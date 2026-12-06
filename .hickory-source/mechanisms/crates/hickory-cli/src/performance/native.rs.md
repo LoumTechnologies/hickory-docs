@@ -318,6 +318,12 @@ pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan
 <a id="f-7c2a7d2033c5-collect"></a>
 ### `collect`
 
+Preserve the exported samples after a user stop. Even if the collector
+exits successfully, the record is partial because the workload ended early.
+A missing export still fails through the existing unavailable path. EventPipe
+needs a live application during export, so its provider interrupts the
+collector before the host cleans up remaining descendants.
+
 A discovered target builds through its language recipe after an explicit start.
 Launch the artifact returned by the build so the collector samples the app
 process. Both discovered and explicit targets use the same report pipeline.
@@ -365,9 +371,16 @@ async fn collect(
             "cwd": cwd,
         });
     }
-    let output = crate::coverage::execute(&plan.profile.argv, cwd, Some(stop)).await?;
+    let collector_first = plan.profile.build.as_ref()
+        .is_some_and(|build| build.recipe.interrupt_collector_first);
+    let output = if collector_first {
+        crate::coverage::execute_collector_first(&plan.profile.argv, cwd, stop).await?
+    } else {
+        crate::coverage::execute(&plan.profile.argv, cwd, Some(stop)).await?
+    };
     run.output = output.text;
     let code = output.code;
+    run.environment["stop_requested"] = json!(output.stop_requested);
     if !plan.profile.finish.is_empty() {
         let finish = crate::coverage::execute(&plan.profile.finish, project, None).await?;
         run.output.push_str(&finish.text);
@@ -381,7 +394,7 @@ async fn collect(
     let raw = std::fs::read_to_string(path)?;
     run.report = Some(hick_profile::parse(&plan.profile.format, &raw)?);
     resolve::bind(root, run, None)?;
-    run.status = if code == Some(0) {
+    run.status = if code == Some(0) && !output.stop_requested {
         "completed"
     } else {
         "partial"

@@ -664,6 +664,7 @@ pub struct ProjectProfiler {
     pub version_argv: &'static [&'static str],
     pub format: &'static str,
     pub report_name: &'static str,
+    pub interrupt_collector_first: bool,
     pub frameworks: fn(&str) -> Vec<String>,
     pub configurations: &'static [&'static str],
     pub artifact_argument: fn(&Path) -> anyhow::Result<String>,

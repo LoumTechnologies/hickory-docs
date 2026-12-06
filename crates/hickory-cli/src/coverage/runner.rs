@@ -45,6 +45,7 @@ pub(super) fn stop(root: &Path, id: &str) -> bool {
 }
 pub(crate) struct Output {
     pub code: Option<i32>,
+    pub stop_requested: bool,
     pub text: String,
 }
 async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
@@ -75,7 +76,20 @@ pub(crate) async fn execute(
 ) -> Result<Output> {
     execute_held(argv,cwd,stop,None,None).await
 }
+pub(crate) async fn execute_collector_first(
+    argv: &[String], cwd: &Path, stop: oneshot::Receiver<()>,
+) -> Result<Output> {
+    execute_process(argv, cwd, Some(stop), None, None, true).await
+}
+
 pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::Receiver<()>>,held:Option<&std::fs::File>,artifacts:Option<&Path>)->Result<Output>{
+    execute_process(argv, cwd, stop, held, artifacts, false).await
+}
+
+async fn execute_process(
+    argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
+    held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool,
+) -> Result<Output> {
     ensure!(!argv.is_empty(), "Empty collector command");
     let mut cmd = tokio::process::Command::new(&argv[0]);
     if artifacts.is_some()&&Path::new(&argv[0]).file_name().is_some_and(|name|name=="dotnet"){cmd.env("DOTNET_CLI_UI_LANGUAGE","en-US");}
@@ -103,25 +117,34 @@ pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::R
     let stderr = tokio::spawn(read(child.stderr.take().unwrap()));
     let stopped = async {
         match stop {
-            Some(r) => {
-                let _ = r.await;
-            }
-            None => std::future::pending::<()>().await,
+            Some(receiver) => receiver.await.is_ok(),
+            None => std::future::pending::<bool>().await,
         }
     };
-    let status = tokio::select! {
-        status=child.wait()=>status?,
-        _=stopped=>{
-            #[cfg(unix)] if let Some(pid)=pid { unsafe {libc::kill(-(pid as i32),libc::SIGINT);} }
-            #[cfg(not(unix))] {child.start_kill()?;}
-            match tokio::time::timeout(Duration::from_secs(15),child.wait()).await {Ok(s)=>s?,Err(_)=>{
+    let (status, stop_requested) = tokio::select! {
+        status=child.wait()=>(status?, false),
+        requested=stopped=>{
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                let target = if interrupt_collector_first { pid as i32 } else { -(pid as i32) };
+                unsafe { libc::kill(target, libc::SIGINT); }
+            }
+            #[cfg(not(unix))] { let _ = interrupt_collector_first; child.start_kill()?; }
+            let status = match tokio::time::timeout(Duration::from_secs(15),child.wait()).await {Ok(s)=>s?,Err(_)=>{
                 #[cfg(unix)] if let Some(pid)=pid {unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}}
                 child.kill().await?; child.wait().await?
-            }}
+            }};
+            #[cfg(unix)]
+            if interrupt_collector_first && let Some(pid) = pid {
+                // The collector has finished exporting before its remaining descendants are reaped.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+            }
+            (status, requested)
         },
         _=tokio::time::sleep(Duration::from_secs(3600))=>{
             #[cfg(unix)] if let Some(pid)=pid {unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}}
-            child.kill().await?; child.wait().await?
+            child.kill().await?;
+            (child.wait().await?, false)
         }
     };
     // Descendant pipes must not hold the API indefinitely after the runner exits.
@@ -132,6 +155,7 @@ pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::R
     .context("Collector descendants retained output pipes")??;
     Ok(Output {
         code: status.code(),
+        stop_requested,
         text,
     })
 }

@@ -167,6 +167,7 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
         version_argv: &["dotnet-trace", "--version"],
         format: "speedscope",
         report_name: "trace.speedscope.json",
+        interrupt_collector_first: true,
         frameworks: declared_launch_frameworks,
         configurations: &["Debug", "Release"],
         artifact_argument: managed_profile_artifact,

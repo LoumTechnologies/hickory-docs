@@ -274,6 +274,8 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
                     }) { Text("Back to profiles") }
                     if (selected != null) {
                         Text("${selected.optString("status")} · ${selected.optString("source_state")} source")
+                        if (selected.optJSONObject("environment")?.optBoolean("stop_requested") == true)
+                            Text("Collection stopped early.")
                         selected.optString("error").takeUnless { it.isBlank() || it == "null" }?.let { Text(it) }
                         if (selected.optString("mode") == "native-profile" && selected.optString("status") == "running") {
                             val id = selected.getString("id")
@@ -282,8 +284,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
                                     stopping = true
                                     jobs.launch {
                                         try {
-                                            engine.request("POST", "/api/performance",
-                                                JSONObject().put("action", "stop").put("id", id))
+                                            engine.stopPerformanceCapture(id)
                                         } catch (cancelled: CancellationException) {
                                             throw cancelled
                                         } catch (failure: Exception) {

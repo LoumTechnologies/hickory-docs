@@ -255,6 +255,13 @@ class Engine(address: String) {
         }
     }
 
+    internal suspend fun stopPerformanceCapture(id: String) {
+        val response = request("POST", "/api/performance", JSONObject().put("action", "stop").put("id", id))
+        check(response.optString("id") == id && response.optString("status") == "stopping") {
+            "The engine did not acknowledge stopping this profile."
+        }
+    }
+
     internal suspend fun startProjectScaffold(spec: JSONObject): String {
         // Stream the accepted preview parameters so a buffered POST cannot be replayed.
         val result = exchange("POST", "/api/scaffold", writeBody = { it.write(spec.toString()) }) { _, stream ->

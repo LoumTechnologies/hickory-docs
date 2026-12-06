@@ -291,6 +291,8 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
                     }) { Text("Back to profiles") }
                     if (selected != null) {
                         Text("${selected.optString("status")} · ${selected.optString("source_state")} source")
+                        if (selected.optJSONObject("environment")?.optBoolean("stop_requested") == true)
+                            Text("Collection stopped early.")
                         selected.optString("error").takeUnless { it.isBlank() || it == "null" }?.let { Text(it) }
                         if (selected.optString("mode") == "native-profile" && selected.optString("status") == "running") {
                             val id = selected.getString("id")
@@ -299,8 +301,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
                                     stopping = true
                                     jobs.launch {
                                         try {
-                                            engine.request("POST", "/api/performance",
-                                                JSONObject().put("action", "stop").put("id", id))
+                                            engine.stopPerformanceCapture(id)
                                         } catch (cancelled: CancellationException) {
                                             throw cancelled
                                         } catch (failure: Exception) {
@@ -364,6 +365,8 @@ A focused native test uses the same mapping and reveal functions with a
 retained editor. The opt-in real-engine witness uses an isolated .NET 10
 `App.csproj` workload and `HICKORY_ANDROID_PROFILE_ORIGIN` to verify discovery,
 Release capture, literal arguments, measured symbols and retained history.
+The long workload signals when it has sampled work. Stopping it through the
+Android client must preserve that trace as a partial run.
 The editor witness verifies that the authored line wins over the generated
 frame line, and that an edited draft or retired request cannot reuse it.
 
@@ -410,6 +413,29 @@ class PerformanceProfilesTest {
         val history = engine.request("POST", "/api/performance", JSONObject().put("action", "list"))
             .getJSONArray("runs")
         assertTrue((0 until history.length()).any { history.getJSONObject(it).getString("id") == id })
+
+        val workspacePath = System.getenv("HICKORY_ANDROID_PROFILE_WORKSPACE")
+            ?: error("A disposable workload directory is required for the stop witness")
+        val stoppedId = engine.startPerformanceCapture(
+            option.request("App.csproj", "Release", "--scenario\nstop {run}"))
+        val ready = java.io.File(workspacePath, ".hick-cache/profile-workload-ready")
+        kotlinx.coroutines.withTimeout(30000) {
+            while (!ready.isFile) kotlinx.coroutines.delay(50)
+        }
+        engine.stopPerformanceCapture(stoppedId)
+        val stopRequest = JSONObject().put("action", "get").put("id", stoppedId)
+        val partial = kotlinx.coroutines.withTimeout(30000) {
+            var report = engine.request("POST", "/api/performance", stopRequest)
+            while (report.getString("status") == "running") {
+                kotlinx.coroutines.delay(100)
+                report = engine.request("POST", "/api/performance", stopRequest)
+            }
+            report
+        }
+        assertEquals(partial.toString(), "partial", partial.getString("status"))
+        assertTrue(partial.getJSONObject("environment").getBoolean("stop_requested"))
+        assertTrue(partial.getJSONObject("report").getJSONArray("threads").length() > 0)
+        assertEquals("current", partial.getString("source_state"))
     }
 
     @Test fun mappedProfileRevealsOnlyMatchingAuthorText() = runBlocking {

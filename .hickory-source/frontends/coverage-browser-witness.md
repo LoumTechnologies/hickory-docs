@@ -566,10 +566,15 @@ class App {
         return result;
     }
     static void Main(string[] args) {
-        if (args.Length != 2 || args[0] != "--scenario" || args[1] != "heavy {run}") Environment.Exit(42);
+        if (args.Length != 2 || args[0] != "--scenario" ||
+            (args[1] != "heavy {run}" && args[1] != "stop {run}")) Environment.Exit(42);
         var watch = System.Diagnostics.Stopwatch.StartNew();
         double result = 0;
         while (watch.ElapsedMilliseconds < 700) result += Hot();
+        if (args[1] == "stop {run}") {
+            System.IO.File.WriteAllText(".hick-cache/profile-workload-ready", "ready");
+            while (watch.ElapsedMilliseconds < 20000) result += Hot();
+        }
         Console.WriteLine(result);
     }
 }
