@@ -392,92 +392,92 @@ pub fn javascript(language: &str, source: &str) -> Result<CandidateScan, String>
         })
     })
 }
-fn heuristic(source: &str, csharp: bool) -> Result<CandidateScan, String> {
+fn csharp_test(node: Node<'_>, source: &str) -> Option<Found> {
+    if node.kind() != "method_declaration" {
+        return None;
+    }
+    let mut children = node.walk();
+    let attributed = node.named_children(&mut children).any(|list| {
+        if list.kind() != "attribute_list" {
+            return false;
+        }
+        let mut children = list.walk();
+        let mut attributes = list.named_children(&mut children);
+        if attributes.next().is_some_and(|first| {
+            first.kind() == "attribute_target_specifier"
+                && !text(first, source).is_some_and(|target| target.trim_end_matches(':').trim() == "method")
+        }) {
+            return false;
+        }
+        let mut children = list.walk();
+        list.named_children(&mut children).filter_map(|attribute| attribute.child_by_field_name("name")).any(|name| {
+            let name = name.child_by_field_name("name").unwrap_or(name);
+            text(name, source).is_some_and(|name| {
+                let name = name.trim_start_matches('@');
+                matches!(name.strip_suffix("Attribute").unwrap_or(name),
+                    "Fact" | "Theory" | "Test" | "TestMethod" | "TestCase" | "TestCaseSource" | "DataTestMethod")
+            })
+        })
+    });
+    if !attributed {
+        return None;
+    }
+    let mut result = named(node, source)?;
+    result.filter = Some(result.name.trim_start_matches('@').to_owned());
+    Some(result)
+}
+
+fn go_candidates(source: &str) -> Result<CandidateScan, String> {
     if source.len() > 2 * 1024 * 1024 {
         return Err("Source test analysis supports up to 2 MiB. Use runner discovery.".into());
     }
     let mut found = vec![];
     let mut offset = 0;
-    let mut attribute: Option<usize> = None;
     let mut block_comment = false;
     let mut raw_string = false;
-    for (row, line) in source.split_inclusive('\n').enumerate() {
+    for line in source.split_inclusive('\n') {
         let trimmed = line.trim();
         let blocked = block_comment || raw_string || trimmed.starts_with("//");
         if trimmed.contains("/*") {
-            block_comment = true
+            block_comment = true;
         }
         if trimmed.contains("*/") {
-            block_comment = false
+            block_comment = false;
         }
-        if !csharp && line.bytes().filter(|byte| *byte == b'`').count() % 2 == 1 {
-            raw_string = !raw_string
+        if line.bytes().filter(|byte| *byte == b'`').count() % 2 == 1 {
+            raw_string = !raw_string;
         }
-        if !blocked && !trimmed.starts_with("/*") {
-            let mut declaration = trimmed;
-            if csharp && trimmed.starts_with('[') {
-                let after = trimmed.trim_start_matches('[').trim_start();
-                if ["Fact", "Theory", "Test", "TestMethod", "TestCase"]
-                    .iter()
-                    .any(|name| {
-                        after.strip_prefix(*name).is_some_and(|tail| {
-                            tail.starts_with(['(', ']', ','])
-                                || tail.starts_with(char::is_whitespace)
-                        })
+        if !blocked {
+            let name = trimmed
+                .strip_prefix("func")
+                .filter(|tail| tail.starts_with(char::is_whitespace))
+                .and_then(|tail| tail.trim_start().split_once('('))
+                .filter(|(_, args)| {
+                    args.split(')').next().is_some_and(|args| {
+                        args.split_whitespace().collect::<String>().contains("*testing.T")
                     })
-                {
-                    attribute = Some(row)
-                }
-                if let Some(end) = trimmed.rfind(']') {
-                    declaration = trimmed[end + 1..].trim()
-                }
-            }
-            let name = if csharp {
-                attribute
-                    .filter(|start| row.saturating_sub(*start) <= 6)
-                    .and_then(|_| declaration.split_once('('))
-                    .and_then(|(head, _)| head.split_whitespace().last())
-                    .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            } else {
-                declaration
-                    .strip_prefix("func")
-                    .filter(|tail| tail.starts_with(char::is_whitespace))
-                    .and_then(|tail| tail.trim_start().split_once('('))
-                    .filter(|(_, args)| {
-                        args.split(')').next().is_some_and(|args| {
-                            args.split_whitespace()
-                                .collect::<String>()
-                                .contains("*testing.T")
-                        })
-                    })
-                    .map(|(name, _)| name.trim())
-                    .filter(|name| {
-                        name.starts_with("Test")
-                            && name.len() > 4
-                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    })
-            };
+                })
+                .map(|(name, _)| name.trim())
+                .filter(|name| {
+                    name.starts_with("Test") && name.len() > 4
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
             if let Some(name) = name {
-                let byte = offset + line.find(name).unwrap_or(0);
                 found.push(Found {
-                    byte,
+                    byte: offset + line.find(name).unwrap_or(0),
                     name: name.into(),
                     filter: Some(name.into()),
                     confidence: Confidence::Heuristic,
                 });
-                attribute = None
-            }
-            if attribute.is_some_and(|start| row.saturating_sub(start) > 6) {
-                attribute = None
             }
         }
         offset += line.len();
     }
-    finish(source,found,false,vec!["Text-recognized candidates only. Use explicit runner discovery to confirm test identities.".into()])
+    finish(source, found, false, vec!["Text-recognized candidates only. Use explicit runner discovery to confirm test identities.".into()])
 }
 pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
     if language == "csharp" {
-        return heuristic(source, true);
+        return scan_grammar(source, &tree_sitter_c_sharp::LANGUAGE.into(), csharp_test);
     }
     if source.len() > 2 * 1024 * 1024 {
         return Err("Source test analysis supports up to 2 MiB. Use runner discovery.".into());
@@ -549,7 +549,7 @@ pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
     finish(source, found, false, vec!["Text-recognized .NET test declarations; use runner discovery to confirm identities.".into()])
 }
 pub fn go(_language: &str, source: &str) -> Result<CandidateScan, String> {
-    heuristic(source, false)
+    go_candidates(source)
 }
 pub fn jvm(language: &str, source: &str) -> Result<CandidateScan, String> {
     let (grammar, package_node, import_node, method_node) = match language {
@@ -809,12 +809,30 @@ end)
     #[test]
     fn empty_script_names_need_runner_discovery_but_whitespace_filters_stay_literal(){let scan=javascript("javascript","test('',()=>{});test('   ',()=>{});").unwrap();assert_eq!(scan.candidates.len(),2);assert!(scan.candidates[0].name_filter.is_none());assert_eq!(scan.candidates[1].name_filter.as_deref(),Some("   "));}
     #[test]
+    fn csharp_candidates_use_method_attributes_and_exact_name_positions() {
+        let source = r####"class Cases {
+    string example = """
+        [Fact] public void Quoted() {}
+        """;
+    // [Fact] public void Commented() {}
+    [Trait("owner", "core"),
+        global::Xunit.FactAttribute]
+    public void Works() {}
+    [method: NUnit.Framework.TestCase(42)]
+    public void @Case(int value) {}
+    [return: Fact]
+    public int Unrelated() => 0;
+    [Fact] public int Property { get; }
+}"####;
+        let scan = detect("csharp", source).unwrap();
+        assert!(scan.syntax_complete, "{scan:?}");
+        assert_eq!(scan.candidates.iter().map(|case| (case.name.as_str(), case.line, case.character, case.name_filter.as_deref(), case.confidence)).collect::<Vec<_>>(),
+            [("Works", 8, 16, Some("Works"), Confidence::Syntax),
+             ("@Case", 10, 16, Some("Case"), Confidence::Syntax)]);
+    }
+
+    #[test]
     fn fallback_candidates_remain_heuristic_and_admission_is_bounded() {
-        let cs = detect("csharp", "[Fact] public void Works() {}\n").unwrap();
-        assert_eq!(cs.candidates[0].name, "Works");
-        assert_eq!(cs.candidates[0].confidence, Confidence::Heuristic);
-        assert!(!cs.syntax_complete);
-        assert!(!cs.notices.is_empty());
         let go=detect("go","var sample = `\nfunc TestFake(t *testing.T) {}\n`\nfunc\tTestReal(t *testing.T) {}\nfunc TestMain(m *testing.M) {}\n").unwrap();
         assert_eq!(
             go.candidates

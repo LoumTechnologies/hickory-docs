@@ -404,7 +404,7 @@ mod tests {
         let root = fixture.path().canonicalize().unwrap();
         let manifest = root.join("Tests.csproj");
         std::fs::write(&manifest, "<Project />").unwrap();
-        let request = request(&root, "Tests.cs", "class Tests {\n    [Fact] public void Selected() {}\n}\n",
+        let request = request(&root, "Tests.cs", "class Tests {\n    [global::Xunit.FactAttribute]\n    public void Selected() {}\n}\n",
             Selection::NameFilter {});
         let admitted = admit(&root, &request).unwrap();
         assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
