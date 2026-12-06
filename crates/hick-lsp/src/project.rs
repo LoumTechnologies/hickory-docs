@@ -314,6 +314,7 @@ pub fn virtual_files(
         files.push(crate::virtual_file::VirtualFile {
             path: path.clone(),
             language_id: crate::lang_detect::language_id(path),
+            executable: entry.executable,
             segments,
         });
     }

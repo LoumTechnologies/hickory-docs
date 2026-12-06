@@ -191,10 +191,10 @@ suspended worker. The debugger transcript includes bounded runner output for
 the selected Maven or Gradle test, including final build messages that arrive
 shortly after the JVM exits. The process receipt uses the Maven or Gradle
 runner's exit code when observed. Stop releases the owned run.
-A selected Java or Kotlin test from a Maven construction also supports
-Debug. Hickory reads the POM from the pinned construction, materializes
-the package privately, and maps debugger positions back to the authoring
-document.
+A selected Java or Kotlin test from a Maven or Gradle construction also
+supports Debug. Hickory binds the build inputs to the pinned construction,
+materializes the package privately, and maps debugger positions back to the
+authoring document.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

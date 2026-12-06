@@ -282,6 +282,7 @@ impl HickBackend {
         Some(VirtualFile {
             path,
             language_id: Some("yaml"),
+            executable: false,
             segments: vec![
                 VirtualSegment {
                     text: input[opening..end].into(),

@@ -562,6 +562,8 @@ pub struct VirtualFile {
     pub path: String,
     /// Language identifier for this file.
     pub language_id: Option<&'static str>,
+    /// Portable executable bit from the authored file or selected tree.
+    pub executable: bool,
     /// Ordered segments that compose this file's content.
     pub segments: Vec<VirtualSegment>,
 }
@@ -576,6 +578,13 @@ edit or breakpoint on the first code line stays in the file body.
 
 <storycode:copy id="f-a254cbbf439c-impl-VirtualFile">
 impl VirtualFile {
+    /// Materialize the same bytes and executable mode visible to the compiler.
+    pub fn project_entry(&self) -> hick_lang::ProjectEntry {
+        let mut entry = hick_lang::ProjectEntry::file(self.written_content().into_bytes());
+        entry.executable = self.executable;
+        entry
+    }
+
     /// Get the full text content of the virtual file.
     pub fn content(&self) -> String {
         let mut out = String::new();
@@ -680,6 +689,7 @@ pub fn build_virtual_files(
         files.push(VirtualFile {
             path,
             language_id,
+            executable: tag.get_attribute("executable") == Some("true"),
             segments,
         });
     }

@@ -47,8 +47,8 @@ pub(crate) async fn start_test_with_sources(
             "The test project manifest changed before preparation"
         );
     }
-    // Re-read the materialized Maven source and POM through normal provider
-    // planning. The optional POM input is for a dry construction preview.
+    // Re-read materialized JVM inputs through normal provider planning.
+    // Its optional manifest input is for a dry construction preview.
     let manifest = launch.construction.as_ref()
         .filter(|_| !matches!(launch.language.as_str(), "java" | "kotlin"))
         .and_then(|_| launch.runtime_manifest.as_ref())
@@ -285,21 +285,38 @@ async fn start_jvm_test(
     let Some(TestDebugPreparation::Jvm { driver, command, source_root }) = plan.preparation else {
         anyhow::bail!("Missing JVM test preparation");
     };
-    let mut captured_wrapper = Vec::new();
-    if let JvmTestDriver::Maven { pom, wrapper_inputs } = &driver {
-        let (relative, _) = launch.runtime_manifest.as_ref().context("Missing admitted Maven POM")?;
-        anyhow::ensure!(root.join(relative) == *pom, "The Maven POM selection changed after admission");
-        for path in wrapper_inputs.iter().flatten() {
-            if scratch.is_some() {
-                captured_wrapper.push((path.clone(), crate::serve::source_tests::digest(&std::fs::read(path)?)));
-            } else {
-                let relative = path.strip_prefix(root)?.to_str().context("Non-UTF-8 Maven wrapper path")?;
-                anyhow::ensure!(launch.expected_sources.contains_key(relative),
-                    "The Maven wrapper selection changed after admission");
-            }
+    let (build, inputs) = match &driver {
+        JvmTestDriver::Maven { pom, wrapper_inputs } => {
+            (pom, wrapper_inputs.iter().flatten().cloned().collect::<Vec<_>>())
         }
-    } else {
-        anyhow::ensure!(scratch.is_none(), "Constructed Gradle test Debug is unavailable");
+        JvmTestDriver::Gradle { settings, script, .. } => {
+            let mut inputs = vec![settings.clone(), script.clone()];
+            if scratch.is_some() && let Some(wrapper) = command.argv.first().map(Path::new).filter(|path| path.is_absolute()) {
+                inputs.push(wrapper.to_owned());
+                let directory = settings.parent().context("Missing Gradle settings folder")?;
+                for name in ["gradle-wrapper.properties", "gradle-wrapper.jar"] {
+                    let path = directory.join("gradle/wrapper").join(name);
+                    if path.symlink_metadata().is_ok() {
+                        inputs.push(path);
+                    }
+                }
+            }
+            (script, inputs)
+        }
+    };
+    if let Some((relative, _)) = &launch.runtime_manifest {
+        anyhow::ensure!(root.join(relative) == *build, "The JVM build file selection changed after admission");
+    }
+    let mut captured_inputs = Vec::new();
+    for path in inputs {
+        let relative = path.strip_prefix(root)?.to_str().context("Non-UTF-8 JVM build input path")?;
+        if let Some((state, _)) = &launch.construction {
+            let hash = crate::serve::test_debug::captured_test_input_hash(state, relative).map_err(anyhow::Error::msg)?;
+            captured_inputs.push((path, hash));
+        } else {
+            anyhow::ensure!(launch.expected_sources.contains_key(relative),
+                "A JVM build input selection changed after admission");
+        }
     }
     let current = || -> Result<()> {
         require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
@@ -307,11 +324,11 @@ async fn start_jvm_test(
             .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
         if let Some((relative, hash)) = &launch.runtime_manifest {
             anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(root.join(relative))?) == hash,
-                "The Maven test POM changed during preparation");
+                "The JVM test build file changed during preparation");
         }
-        for (path, hash) in &captured_wrapper {
+        for (path, hash) in &captured_inputs {
             anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(path)?) == hash,
-                "A constructed Maven wrapper input changed during preparation");
+                "A captured JVM build input changed during preparation");
         }
         anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(&plan.program)?) == launch.target_hash,
             "The JVM test source changed during preparation");
@@ -578,7 +595,7 @@ fn prepare_test_target(launch: &TestLaunch) -> Result<(PathBuf, Option<tempfile:
     } else {
         let mut tree = hick_lang::ProjectTree::default();
         for file in &state.virtual_files {
-            tree.insert(&file.path, hick_lang::ProjectEntry::file(file.written_content().into_bytes()))
+            tree.insert(&file.path, file.project_entry())
                 .map_err(anyhow::Error::msg)?;
         }
         tree
@@ -1055,17 +1072,39 @@ mod owned_runner_witness {
     #[tokio::test]
     #[ignore = "requires the Java debug adapter, Maven, and a saved Java/Kotlin JUnit fixture"]
     async fn live_maven_junit_debug_maps_a_nested_authoring_document() {
+        let fixture = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        let pom = std::fs::read_to_string(fixture.join("pom.xml")).unwrap();
+        let inputs = format!("<h:file path=\"app/pom.xml\">\n{pom}</h:file>\n");
+        jvm_debug_authored(&fixture, &inputs, "app/pom.xml", "maven-surefire").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Java debug adapter, Gradle on PATH, and a saved Java/Kotlin Gradle fixture"]
+    async fn live_gradle_junit_debug_maps_a_nested_authoring_document() {
+        let fixture = PathBuf::from(std::env::var_os("HICK_GRADLE_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        let script = std::fs::read_to_string(fixture.join("app/build.gradle")).unwrap();
+        let properties = std::fs::read_to_string(fixture.join("gradle/wrapper/gradle-wrapper.properties")).unwrap();
+        let inputs = format!(concat!(
+            "<h:file path=\"settings.gradle\">\nrootProject.name = 'fixture'\ninclude ':app'\n</h:file>\n",
+            "<h:file path=\"gradlew\" executable=\"true\">\n#!/bin/sh\nexec gradle \"$@\"\n</h:file>\n",
+            "<h:file path=\"gradle/wrapper/gradle-wrapper.properties\">\n{properties}</h:file>\n",
+            "<h:file path=\"app/build.gradle\">\n{script}</h:file>\n",
+        ), properties = properties, script = script);
+        jvm_debug_authored(&fixture.join("app"), &inputs, "app/build.gradle", "gradle").await;
+    }
+
+    async fn jvm_debug_authored(package: &Path, inputs: &str, manifest: &str, framework: &str) {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
         use crate::serve::debug_bridge::Response;
-        let fixture = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
-        let temporary = tempfile::tempdir_in(fixture.parent().unwrap()).unwrap();
+        let temporary = tempfile::tempdir_in(package.parent().unwrap()).unwrap();
         let workspace = temporary.path().canonicalize().unwrap();
         let path = "guides/sample/Tests.md";
         let document = workspace.join(path);
         std::fs::create_dir_all(document.parent().unwrap()).unwrap();
         let mut text = String::from("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Debug the authored JUnit tests\n");
-        for file in ["pom.xml", "src/test/java/witness/JavaChecks.java", "src/test/kotlin/witness/KotlinChecks.kt"] {
-            let saved = std::fs::read_to_string(fixture.join(file)).unwrap();
+        text.push_str(inputs);
+        for file in ["src/test/java/witness/JavaChecks.java", "src/test/kotlin/witness/KotlinChecks.kt"] {
+            let saved = std::fs::read_to_string(package.join(file)).unwrap();
             text.push_str(&format!("<h:file path=\"app/{file}\">\n{saved}</h:file>\n"));
         }
         text.push_str("</h:doc>\n");
@@ -1083,7 +1122,8 @@ mod owned_runner_witness {
             };
             let admission = crate::serve::test_debug::admit(&workspace, &request).unwrap();
             assert!(admission.plan.available, "{:?}", admission.plan.reason);
-            assert_eq!(admission.launch.runtime_manifest.as_ref().unwrap().0, "app/pom.xml");
+            assert_eq!(admission.plan.framework, framework);
+            assert_eq!(admission.launch.runtime_manifest.as_ref().unwrap().0, manifest);
             assert_eq!(std::fs::read_dir(document.parent().unwrap()).unwrap().count(), 1);
             let breakpoints = [hick_dap::SourceBreakpoints {
                 source: String::new(), source_hash: Some(source_tests::digest(text.as_bytes())),

@@ -63,7 +63,7 @@ fn constructed_test_manifest(
     let name = match language {
         "rust" => "Cargo.toml".into(),
         "go" => "go.mod".into(),
-        "java" | "kotlin" => "pom.xml".into(),
+        "java" | "kotlin" => "JVM build file".into(),
         _ => format!("*.{}", extension.ok_or("No constructed test manifest rule for this language")?),
     };
     let paths: Vec<&str> = if let Some(tree) = &state.selected_project {
@@ -72,17 +72,12 @@ fn constructed_test_manifest(
         state.virtual_files.iter().map(|file| file.path.as_str()).collect()
     };
     loop {
-        if matches!(language, "java" | "kotlin") && paths.iter().any(|text| {
-            let path = Path::new(text);
-            path.parent() == Some(dir) && path.file_name().and_then(|name| name.to_str())
-                .is_some_and(|name| matches!(name, "build.gradle" | "build.gradle.kts"))
-        }) {
-            return Err("Choose an unambiguous Maven test project. Constructed Gradle test projects are not yet supported.".into());
-        }
         let mut matches = paths.iter().copied().filter(|text| {
             let path = Path::new(text);
             path.parent() == Some(dir) && match language {
-                "rust" | "go" | "java" | "kotlin" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
+                "rust" | "go" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
+                "java" | "kotlin" => matches!(path.file_name().and_then(|name| name.to_str()),
+                    Some("pom.xml" | "build.gradle" | "build.gradle.kts")),
                 _ => path.extension().and_then(|value| value.to_str()) == extension,
             }
         });
@@ -90,23 +85,45 @@ fn constructed_test_manifest(
             if matches.next().is_some() {
                 return Err(format!("Constructed test ownership is ambiguous: multiple {name} files in the owning directory"));
             }
-            let bytes = if let Some(tree) = &state.selected_project {
-                let file = tree.get(path).ok_or("Constructed test manifest disappeared")?;
-                if file.kind != hick_lang::EntryKind::File {
-                    return Err("Constructed test manifest is not an ordinary file".into());
+            if matches!(Path::new(path).file_name().and_then(|name| name.to_str()), Some("build.gradle" | "build.gradle.kts")) {
+                let (selected, ambiguous) = dir.ancestors().find_map(|ancestor| {
+                    let mut entries = paths.iter().copied().filter(|text| {
+                        let path = Path::new(text);
+                        path.parent() == Some(ancestor) && matches!(path.file_name().and_then(|name| name.to_str()),
+                            Some("settings.gradle" | "settings.gradle.kts"))
+                    });
+                    Some((entries.next()?, entries.next().is_some()))
+                }).ok_or("No captured Gradle settings file owns the selected test package")?;
+                if ambiguous {
+                    return Err("Constructed Gradle settings are ambiguous".into());
                 }
-                file.bytes.to_vec()
-            } else {
-                state.virtual_files.iter().find(|file| file.path == path)
-                    .ok_or("Constructed test manifest disappeared")?.written_content().into_bytes()
-            };
-            if bytes.len() > 1_048_576 {
-                return Err("Constructed test manifest exceeds the debug preparation budget".into());
+                captured_test_input_hash(state, selected)?;
             }
-            return Ok((path.to_owned(), source_tests::digest(&bytes)));
+            return Ok((path.to_owned(), captured_test_input_hash(state, path)?));
         }
         dir = dir.parent().ok_or_else(|| format!("The constructed test has no admitted {name}"))?;
     }
+}
+
+pub(crate) fn captured_test_input_hash(
+    state: &hick_lsp::document::HickDocumentState,
+    path: &str,
+) -> Result<String, String> {
+    let bytes = if let Some(tree) = &state.selected_project {
+        let file = tree.get(path).ok_or("Constructed test input disappeared")?;
+        if file.kind != hick_lang::EntryKind::File {
+            return Err("Constructed test input is not an ordinary file".into());
+        }
+        std::borrow::Cow::Borrowed(file.bytes.as_ref())
+    } else {
+        let source = state.virtual_files.iter().find(|file| file.path == path)
+            .ok_or("Constructed test input disappeared")?;
+        std::borrow::Cow::Owned(source.written_content().into_bytes())
+    };
+    if bytes.len() > 1_048_576 {
+        return Err("Constructed test input exceeds the debug preparation budget".into());
+    }
+    Ok(source_tests::digest(&bytes))
 }
 
 fn saved_test_manifest(

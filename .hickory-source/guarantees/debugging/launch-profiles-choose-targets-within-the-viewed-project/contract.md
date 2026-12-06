@@ -1064,7 +1064,7 @@ impl Registry {
                 for file in &state.virtual_files {
                     tree.insert(
                         &file.path,
-                        ProjectEntry::file(file.written_content().into_bytes()),
+                        file.project_entry(),
                     )
                     .map_err(anyhow::Error::msg)?;
                 }
