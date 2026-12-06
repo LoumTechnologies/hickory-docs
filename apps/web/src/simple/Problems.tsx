@@ -73,7 +73,10 @@ export function BuildProblemsProvider({buffers, build, setVisible, children}: {
 export function useBuildProblemLineActions(buffer: Buffer, view: EditorView | null) {
   const {build, rows, setVisible} = useContext(BuildProblems);
   const text = buffer.text, path = buffer.file.path, revision = buffer.sourceRevision;
-  const reported = useMemo(() => rows.filter(row => row.path === path && !!row.source_hash), [rows, path]);
+  const reported = useMemo(() => rows.flatMap(row => {
+    const location = row.path === path ? row : row.generated_location;
+    return location?.path === path && location.source_hash ? [{row, location}] : [];
+  }), [rows, path]);
   const [proved, setProved] = useState<{text: string; revision: number; hash: string}>();
   useEffect(() => {
     if (!reported.length || buffer.transient || buffer.resourceDeleted) return;
@@ -88,14 +91,15 @@ export function useBuildProblemLineActions(buffer: Buffer, view: EditorView | nu
 
   if (!view || !build || buffer.transient || buffer.resourceDeleted || proved?.text !== text
       || proved.revision !== revision || authoredSource(view.state) !== text) return [];
-  return reported.flatMap(row => {
-    if (row.source_hash !== proved.hash || row.line < 1 || row.line > view.state.doc.lines) return [];
-    const line = view.state.doc.line(row.line);
-    if (row.column < 1 || row.column > line.length + 1) return [];
+  const lines = text.split("\n");
+  return reported.flatMap(({row, location}) => {
+    if (location.source_hash !== proved.hash ||
+        !validProblemPosition(lines, {line: location.line - 1, character: location.column - 1})) return [];
+    const line = view.state.doc.line(location.line);
     return [{
       at: line.from,
       glyph: "!",
-      label: `Build ${row.severity} ${row.code} at ${row.line}:${row.column}: ${row.message}`,
+      label: `Build ${row.severity} ${row.code} at ${location.line}:${location.column}: ${row.message}`,
       tone: row.severity === "error" ? "#d35c54" : "#a47a26",
       run: () => {
         if (buffer.sourceRevision === revision && buffer.text === text && authoredSource(view.state) === text) {

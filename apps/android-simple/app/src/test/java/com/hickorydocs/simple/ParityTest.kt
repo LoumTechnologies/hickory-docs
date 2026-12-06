@@ -208,6 +208,12 @@ class ParityTest {
             report.copy(sourceHash = null), report.copy(column = 2), report.copy(line = 3))
         assertEquals(mapOf(1 to listOf(report, warning)), buildDiagnosticGutterRows("Source.cs", source, rows))
         assertTrue(buildDiagnosticGutterRows("Source.cs", source + " ", rows).isEmpty())
+        val generated = NativeBuildOutput("Generated.cs", 1, 2, debugHash("code"))
+        val mapped = report.copy(generatedLocation = generated)
+        val gutter = buildDiagnosticGutterRows("Generated.cs", "code", listOf(mapped))
+        assertEquals(generated.column, gutter.getValue(0).single().column)
+        assertTrue(buildDiagnosticGutterRows("Generated.cs", "changed", listOf(mapped)).isEmpty())
+        assertEquals(mapOf(1 to listOf(mapped)), buildDiagnosticGutterRows("Source.cs", source, listOf(mapped)))
     }
 
     @Test fun buildDiagnosticLocationRequiresExactSavedBytesAndValidPosition() {

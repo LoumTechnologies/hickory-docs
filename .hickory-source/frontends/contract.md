@@ -533,6 +533,9 @@ reports, the generated file again before jumping. The browser shows the
 compiler’s original coordinates and can filter by generated file name. Chromium
 verified the authored jump, an ordinary PHP jump in the same report, and that
 changing the generated file makes the authored jump unavailable.
+Both the authored and generated editors show the diagnostic in the gutter
+when their own buffer text matches the corresponding report location.
+Chromium verified the markers on both sides of the PHP mapping.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a

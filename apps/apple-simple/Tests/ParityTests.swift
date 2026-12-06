@@ -27,6 +27,12 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(NativeBuildDiagnostic.gutterLines(path: "File.cs", source: source, reports: reports), [0])
         XCTAssertTrue(NativeBuildDiagnostic.gutterLines(path: "Other.cs", source: source, reports: reports).isEmpty)
         XCTAssertTrue(NativeBuildDiagnostic.gutterLines(path: "File.cs", source: source + " ", reports: reports).isEmpty)
+        var mapped = row(line: 2, column: 1)
+        mapped.generated_location = NativeBuildOutput(path: "Generated.cs", line: 1, column: 2,
+                                                       source_hash: nativeSourceHash("code"))
+        XCTAssertEqual(NativeBuildDiagnostic.gutterLines(path: "Generated.cs", source: "code", reports: [mapped]), [0])
+        XCTAssertTrue(NativeBuildDiagnostic.gutterLines(path: "Generated.cs", source: "changed", reports: [mapped]).isEmpty)
+        XCTAssertEqual(NativeBuildDiagnostic.gutterLines(path: "File.cs", source: source, reports: [mapped]), [1])
     }
 
     func testSolutionBuildRequestKeepsTheInspectedConfigurationAndWorkspace() throws {

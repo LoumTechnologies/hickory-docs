@@ -207,7 +207,7 @@ data class NativeProjectMembership(
     }
 }
 
-data class NativeBuildOutput(val path: String, val sourceHash: String?)
+data class NativeBuildOutput(val path: String, val line: Int, val column: Int, val sourceHash: String?)
 
 data class NativeBuildDiagnostic(
     val path: String, val line: Int, val column: Int, val severity: String,
@@ -225,7 +225,13 @@ internal fun buildDiagnosticLocation(report: NativeBuildDiagnostic, source: Stri
 internal fun buildDiagnosticGutterRows(
     path: String, source: String, reports: List<NativeBuildDiagnostic>,
 ): Map<Int, List<NativeBuildDiagnostic>> {
-    val candidates = reports.filter { it.path == path && it.sourceHash != null }
+    val candidates = reports.mapNotNull { report ->
+        if (report.path == path) return@mapNotNull report.takeIf { it.sourceHash != null }
+        val output = report.generatedLocation?.takeIf { it.path == path && it.sourceHash != null }
+            ?: return@mapNotNull null
+        report.copy(path = output.path, line = output.line, column = output.column,
+            sourceHash = output.sourceHash, generatedLocation = null)
+    }
     if (candidates.isEmpty()) return emptyMap()
     val hash = debugHash(source)
     return candidates.filter { it.sourceHash == hash && buildDiagnosticPosition(it, source) != null }
@@ -481,7 +487,8 @@ class Engine(address: String) {
                 NativeBuildDiagnostic(it.getString("path"), it.getInt("line"), it.getInt("column"),
                     it.getString("severity"), it.getString("code"), it.getString("message"), hash,
                     it.optJSONObject("generated_location")?.let { output ->
-                        NativeBuildOutput(output.getString("path"), output.optional("source_hash"))
+                        NativeBuildOutput(output.getString("path"), output.getInt("line"), output.getInt("column"),
+                            output.optional("source_hash"))
                     })
             }
             NativeBuildReport(diagnostics, done)

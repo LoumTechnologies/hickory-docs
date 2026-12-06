@@ -153,6 +153,8 @@ struct NativePackageEdit: Decodable {
 
 struct NativeBuildOutput: Decodable, Sendable {
     let path: String
+    let line: Int
+    let column: Int
     let source_hash: String?
 }
 
@@ -177,10 +179,15 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
     }
 
     static func gutterLines(path: String, source: String, reports: [Self]) -> Set<Int> {
-        let candidates = reports.filter { $0.hasLocationProof && exactUTF8($0.path, path) }
+        let candidates = reports.compactMap { report -> Self? in
+            if exactUTF8(report.path, path) { return report.hasLocationProof ? report : nil }
+            guard let output = report.generated_location, exactUTF8(output.path, path) else { return nil }
+            return Self(path: output.path, line: output.line, column: output.column,
+                        severity: report.severity, code: report.code, message: report.message, source_hash: output.source_hash)
+        }
         guard !candidates.isEmpty else { return [] }
         let hash = nativeSourceHash(source)
-        return Set(candidates.filter { $0.source_hash == hash && $0.positionFits(source) }.map { $0.line - 1 })
+        return Set(candidates.filter { $0.matches(source, hash: hash) }.map { $0.line - 1 })
     }
 
     private func positionFits(_ source: String) -> Bool {
