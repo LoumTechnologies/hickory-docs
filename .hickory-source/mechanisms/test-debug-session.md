@@ -108,6 +108,11 @@ MSBuild properties to resolve the assembly and to build it. Verify that the
 selected framework belongs to the project's evaluated target list before
 passing the resulting assembly to VSTest.
 
+A project can use MSBuild's cross-targeting syntax with one framework. Probe
+that framework specifically before trusting the test-project flag or assembly
+path, and carry the same selection into the build. Projects with several
+frameworks still require an explicit choice.
+
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
     registry: &Registry,
@@ -893,14 +898,31 @@ where
     if let Some(configuration) = options.configuration {
         build_properties.push(format!("-p:Configuration={configuration}"));
     }
-    let mut probe = vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
-        format!("-p:ArtifactsPath={}", artifacts.display()),
-        "-getProperty:TargetPath,TargetFramework,TargetFrameworks,Configuration,IsTestProject,MSBuildToolsPath".into(),
-    ];
-    probe.extend(build_properties.iter().cloned());
-    let properties = execute(probe).await?;
-    let properties: serde_json::Value = serde_json::from_str(&properties)
-        .context("Could not read the selected .NET project's MSBuild properties")?;
+    let probe = |properties: &[String]| {
+        let mut argv = vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
+            format!("-p:ArtifactsPath={}", artifacts.display()),
+            "-getProperty:TargetPath,TargetFramework,TargetFrameworks,Configuration,IsTestProject,MSBuildToolsPath".into(),
+        ];
+        argv.extend_from_slice(properties);
+        argv
+    };
+    let parse = |output: String| -> Result<serde_json::Value> {
+        serde_json::from_str(&output)
+            .context("Could not read the selected .NET project's MSBuild properties")
+    };
+    let mut properties = parse(execute(probe(&build_properties)).await?)?;
+    let mut selected_framework = options.framework.map(str::to_owned);
+    if selected_framework.is_none() {
+        let targets = properties["Properties"]["TargetFrameworks"].as_str().unwrap_or_default();
+        let mut targets = targets.split(';').map(str::trim).filter(|target| !target.is_empty());
+        if let (Some(target), None) = (targets.next(), targets.next()) {
+            anyhow::ensure!(target.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte)),
+                "MSBuild reported an invalid VSTest target framework");
+            selected_framework = Some(target.to_owned());
+            build_properties.push(format!("-p:TargetFramework={target}"));
+            properties = parse(execute(probe(&build_properties)).await?)?;
+        }
+    }
     let property = |name: &str| -> Result<&str> {
         properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
     };
@@ -913,7 +935,10 @@ where
     }
     let framework = property("TargetFramework")?;
     let declared_targets = property("TargetFrameworks")?;
-    if let Some(selected) = options.framework {
+    if let Some(selected) = selected_framework.as_deref() {
+        anyhow::ensure!(options.framework.is_some()
+            || declared_targets.split(';').filter(|target| !target.trim().is_empty()).count() == 1,
+            "The VSTest target list changed during framework selection");
         anyhow::ensure!(framework.eq_ignore_ascii_case(selected)
             && declared_targets.split(';').any(|target| target.trim().eq_ignore_ascii_case(selected)),
             "MSBuild did not select the requested VSTest target framework");
@@ -1530,11 +1555,19 @@ mod owned_runner_witness {
             let assembly = scratch.join("vstest-project/Project.dll");
             std::fs::create_dir_all(assembly.parent().unwrap()).unwrap();
             std::fs::write(&assembly, "").unwrap();
+            // Watch both probes and the build for a singleton cross-targeting project.
+            let singleton = member == "second";
+            let framework_probes = std::cell::Cell::new(0);
             let argv = prepare_vstest_assembly(Path::new("Project.csproj"), &scratch, &mut helpers, |argv| {
+                let has_target = argv.iter().any(|arg| arg == "-p:TargetFramework=net10.0");
                 let output = if argv[1] == "msbuild" {
+                    let outer = singleton && !has_target;
+                    framework_probes.set(framework_probes.get() + 1);
                     serde_json::json!({"Properties":{
-                        "IsTestProject":"true", "TargetPath":assembly, "TargetFramework":"net10.0",
-                        "TargetFrameworks":"", "MSBuildToolsPath":sdk
+                        "IsTestProject":if outer { "" } else { "true" },
+                        "TargetPath":if outer { None } else { Some(&assembly) },
+                        "TargetFramework":if outer { "" } else { "net10.0" },
+                        "TargetFrameworks":if singleton { "net10.0;" } else { "" }, "MSBuildToolsPath":sdk
                     }}).to_string()
                 } else {
                     if let Some(index) = argv.iter().position(|arg| arg == "--output") {
@@ -1542,11 +1575,14 @@ mod owned_runner_witness {
                         let output = Path::new(&argv[index + 1]);
                         std::fs::create_dir_all(output).unwrap();
                         std::fs::write(output.join("Hickory.TestDebug.VSTest.dll"), "").unwrap();
+                    } else {
+                        assert_eq!(has_target, singleton);
                     }
                     String::new()
                 };
                 std::future::ready(Ok(output))
             }).await.unwrap().unwrap();
+            assert_eq!(framework_probes.get(), if singleton { 2 } else { 1 });
             calls.push(argv[2].clone());
         }
         assert_eq!(helper_builds.get(), 2);

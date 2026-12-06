@@ -2564,7 +2564,7 @@ inspector and retains the runner's transcript and exit status.
 An earlier C# attempt correctly refused a recognized xUnit candidate
 because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target
-project on Unix. It uses the shared engine and debugger session through the
+project on Unix, including projects with one entry in `TargetFrameworks`. It uses the shared engine and debugger session through the
 existing test Debug action. Windows and multi-target projects need separate
 admission and verification.
 On Continue, the debugger transcript includes the selected VSTest case
