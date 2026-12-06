@@ -296,6 +296,113 @@ pub fn ruby(language: &str, source: &str) -> Result<CandidateScan, String> {
     })
 }
 
+</ui:copy>
+
+### Identify PHPUnit methods without running PHP
+
+Resolve explicit namespace imports and base classes in the saved syntax tree.
+Offer a concrete public method only when its class directly extends PHPUnit's
+`TestCase` and the method uses its test naming convention or Test attribute.
+The complete namespace, class and method form the runner selector.
+
+<ui:copy id="phpunit-detector">
+pub(crate) fn php_identifier(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn php_child<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).find(|child| child.kind() == kind)
+}
+
+fn phpunit_method(node: Node<'_>, source: &str) -> Option<Found> {
+    if node.kind() != "method_declaration" || node.child_by_field_name("body").is_none()
+        || php_child(node, "static_modifier").is_some()
+        || php_child(node, "visibility_modifier")
+            .and_then(|modifier| text(modifier, source))
+            .is_some_and(|modifier| !modifier.eq_ignore_ascii_case("public"))
+    {
+        return None;
+    }
+    let body = node.parent()?;
+    let class = body.parent().filter(|parent| parent.kind() == "class_declaration")?;
+    if php_child(class, "abstract_modifier").is_some() { return None; }
+    let parent = class.parent()?;
+    let mut namespace = match parent.kind() {
+        "program" => "",
+        "compound_statement" => {
+            let owner = parent.parent().filter(|owner| owner.kind() == "namespace_definition")?;
+            owner.child_by_field_name("name").and_then(|name| text(name, source)).unwrap_or("")
+        }
+        _ => return None,
+    };
+    let mut imports = std::collections::HashMap::new();
+    let mut preceding = class.prev_named_sibling();
+    while let Some(sibling) = preceding {
+        if sibling.kind() == "namespace_definition" {
+            if sibling.child_by_field_name("body").is_none() {
+                namespace = sibling.child_by_field_name("name").and_then(|name| text(name, source)).unwrap_or("");
+            }
+            break;
+        }
+        if sibling.kind() == "namespace_use_declaration" && sibling.child_by_field_name("type").is_none()
+            && sibling.child_by_field_name("body").is_none()
+        {
+            let mut cursor = sibling.walk();
+            for clause in sibling.named_children(&mut cursor).filter(|node| node.kind() == "namespace_use_clause") {
+                if clause.child_by_field_name("type").is_some() { continue; }
+                let path = text(clause.named_child(0)?, source)?.trim_start_matches('\\');
+                let alias = clause.child_by_field_name("alias").and_then(|alias| text(alias, source))
+                    .unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path));
+                imports.entry(alias.to_ascii_lowercase()).or_insert(path);
+            }
+        }
+        preceding = sibling.prev_named_sibling();
+    }
+    let resolve = |name: &str| {
+        if let Some(absolute) = name.strip_prefix('\\') {
+            return absolute.to_owned();
+        }
+        let (head, tail) = name.split_once('\\').unwrap_or((name, ""));
+        if let Some(target) = imports.get(&head.to_ascii_lowercase()) {
+            return if tail.is_empty() { (*target).to_owned() } else { format!("{target}\\{tail}") };
+        }
+        if namespace.is_empty() { name.to_owned() } else { format!("{namespace}\\{name}") }
+    };
+    let base = text(php_child(class, "base_clause")?.named_child(0)?, source)?;
+    if !resolve(base).eq_ignore_ascii_case("PHPUnit\\Framework\\TestCase") { return None; }
+    let mut item = named(node, source)?;
+    let class_name = text(class.child_by_field_name("name")?, source)?;
+    if !php_identifier(class_name) || !php_identifier(&item.name)
+        || (!namespace.is_empty() && !namespace.split('\\').all(php_identifier))
+    {
+        return None;
+    }
+    let marked = node.child_by_field_name("attributes").is_some_and(|list| {
+        let mut groups = list.walk();
+        list.named_children(&mut groups).any(|group| {
+            let mut attributes = group.walk();
+            group.named_children(&mut attributes).any(|attribute| {
+                attribute.kind() == "attribute" && attribute.named_child(0).and_then(|name| text(name, source))
+                    .is_some_and(|name| resolve(name).eq_ignore_ascii_case("PHPUnit\\Framework\\Attributes\\Test"))
+            })
+        })
+    });
+    if !item.name.starts_with("test") && !marked { return None; }
+    let owner = if namespace.is_empty() { class_name.to_owned() } else { format!("{namespace}\\{class_name}") };
+    item.name = format!("{owner}::{}", item.name);
+    item.filter = Some(item.name.clone());
+    Some(item)
+}
+
+pub fn phpunit(_: &str, source: &str) -> Result<CandidateScan, String> {
+    scan_grammar(source, &tree_sitter_php::LANGUAGE_PHP.into(), phpunit_method)
+}
+
+</ui:copy>
+
+<ui:copy id="python-after-phpunit">
 pub fn python(language: &str, source: &str) -> Result<CandidateScan, String> {
     syntax(language, source, |node, source| {
         if node.kind() != "function_definition" {
@@ -1021,6 +1128,29 @@ Production code has no runner execution dependency. The test-only module exercis
 mod tests {
     use super::*;
     #[test]
+    fn phpunit_detects_the_exact_public_test_methods() {
+        let source = r#"<?php
+namespace Sample\Tests;
+use PHPUnit\Framework\TestCase as BaseTest;
+use PHPUnit\Framework\Attributes\Test;
+final class WidgetTest extends BaseTest {
+    // public function testExample() {}
+    public function testSelected(): void {}
+    #[Test] function selectedByAttribute(): void {}
+    protected function testHelper(): void {}
+    static function testStatic(): void {}
+}
+class Fake { function testOther(): void {} }
+namespace Other;
+class ExactTest extends \PHPUnit\Framework\TestCase { function testExact(): void {} }
+"#;
+        let result = detect("php", source).unwrap();
+        assert!(result.syntax_complete, "{:?}", result.notices);
+        assert_eq!(result.candidates.iter().map(|case| case.name_filter.as_deref().unwrap()).collect::<Vec<_>>(),
+            [r"Sample\Tests\WidgetTest::testSelected", r"Sample\Tests\WidgetTest::selectedByAttribute", "Other\\ExactTest::testExact"]);
+    }
+
+    #[test]
     fn source_test_managed_declaration_discovery_keeps_language_and_excludes_examples() {
         let fsharp = "(* [<Fact>]\nlet Commented () = ()\n*)\n[<Fact>]\nlet Selected () = ()\n";
         let vb = "' <Fact>\nPublic Sub Commented()\nEnd Sub\n<Xunit.Fact>\nPublic Sub Selected()\nEnd Sub\n";
@@ -1037,5 +1167,5 @@ mod tests {
 }
 </ui:copy>
 
-<ui:file path="crates/hick-plugins/src/testing/candidates.rs"><ui:paste select="#test-source-candidate-types"/><ui:paste select="#test-source-candidate-parser"/><ui:paste select="#test-source-python-candidates"/><ui:paste select="#test-source-rust-candidates"/><ui:paste select="#test-source-script-candidates"/><ui:paste select="#test-source-text-candidates"/><ui:paste select="#test-source-jvm-candidates"/><ui:paste select="#test-source-candidate-dispatch"/><ui:paste select="#test-source-witness-prefix"/><ui:paste select="#test-source-python-witness"/><ui:paste select="#test-source-rust-witness"/><ui:paste select="#test-source-script-witness"/><ui:paste select="#test-source-heuristic-witness"/><ui:paste select="#test-source-witness-suffix"/></ui:file>
+<ui:file path="crates/hick-plugins/src/testing/candidates.rs"><ui:paste select="#test-source-candidate-types"/><ui:paste select="#test-source-candidate-parser"/><ui:paste select="#test-source-python-candidates"/><ui:paste select="#phpunit-detector"/><ui:paste select="#python-after-phpunit"/><ui:paste select="#test-source-rust-candidates"/><ui:paste select="#test-source-script-candidates"/><ui:paste select="#test-source-text-candidates"/><ui:paste select="#test-source-jvm-candidates"/><ui:paste select="#test-source-candidate-dispatch"/><ui:paste select="#test-source-witness-prefix"/><ui:paste select="#test-source-python-witness"/><ui:paste select="#test-source-rust-witness"/><ui:paste select="#test-source-script-witness"/><ui:paste select="#test-source-heuristic-witness"/><ui:paste select="#test-source-witness-suffix"/></ui:file>
 </ui:doc>

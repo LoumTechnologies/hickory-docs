@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import socket
 import sys
@@ -197,6 +198,35 @@ public class Checks {{
     (root / path).write_text(source)
     return path, source, target, tests
 
+def prepare_phpunit(root):
+    runner = root / "vendor/bin/phpunit"
+    runner.parent.mkdir(parents=True)
+    shutil.copyfile(Path(os.environ["HICK_PHPUNIT_WITNESS"]), runner)
+    (root / "composer.json").write_text('{"name":"fixture/example","require-dev":{"phpunit/phpunit":"^12"}}\n')
+    test_source = r"""<?php
+namespace Sample\Tests;
+use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
+final class WidgetTest extends TestCase {
+    public static function cases(): array { return [[7], [8]]; }
+    #[DataProvider('cases')]
+    public function testSelected(int $number): void {
+        echo "SELECTED_DATA:$number\n";
+        self::assertGreaterThan(0, $number);
+    }
+    public function testSelectedSibling(): void {
+        echo "PHPUNIT_SIBLING_RAN\n";
+        self::assertTrue(false);
+    }
+}
+"""
+    path, target = "Cases.md", "WidgetTest.php"
+    source = ('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n<h:file path="WidgetTest.php">\n'
+        + test_source + '</h:file>\n</h:doc>\n')
+    (root / path).write_text(source)
+    (root / target).write_text(test_source)
+    return path, source, target, test_source
+
 def prepare_bats(root):
     target = "spec/-a space.bats"
     script = """@test "literal [1]+$" {
@@ -275,6 +305,7 @@ def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
     csharp="--csharp" in sys.argv
+    phpunit="--phpunit" in sys.argv
     bats="--bats" in sys.argv
     busted="--busted" in sys.argv
     fsharp_script="--fsharp-script" in sys.argv
@@ -296,6 +327,8 @@ def main():
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
         if csharp:
             path,source,test_path,test_source=prepare_csharp(root)
+        elif phpunit:
+            path,source,test_path,test_source=prepare_phpunit(root)
         elif bats or busted:
             prepare = prepare_bats if bats else prepare_busted
             path,source,test_path,test_source=prepare(root)
@@ -383,17 +416,21 @@ def main():
                 assert (root / test_path).read_text() == test_source
                 print("PASS authored C#: qualified gutter, one real VSTest case, source navigation and retained editor")
                 return
-            if bats or busted or minitest and not minitest_debug:
+            if phpunit or bats or busted or minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)
                 name = "literal [1]+$" if bats else ("Outer Nested chosen [1]+" if busted else "Example::Chosen#test_shared")
+                if phpunit:
+                    name = r"Sample\Tests\WidgetTest::testSelected"
                 gutter=driver.act("source-tests-gutter",name=name)
                 assert gutter["before"]==gutter["after"],gutter
                 driver.act("source-tests-run")
                 deadline=time.monotonic()+30
                 while time.monotonic()<deadline:
                     result=driver.act("source-tests-refresh-run")["text"]
-                    if bats:
+                    if phpunit:
+                        expected_output = ("SELECTED_DATA:7", "SELECTED_DATA:8", "2 tests, 2 assertions")
+                    elif bats:
                         expected_output = ("1..1", "ok 1 literal [1]+$")
                     elif busted:
                         expected_output = ("CHOSEN_BUSTED_RAN", "1 success / 0 failures / 0 errors")
@@ -404,7 +441,10 @@ def main():
                     time.sleep(.2)
                 else:
                     raise AssertionError(result)
-                if bats or busted:
+                if phpunit:
+                    assert "PHPUNIT_SIBLING_RAN" not in result
+                    assert (root/test_path).read_text()==test_source
+                elif bats or busted:
                     assert "BATS_SIBLING_RAN" not in result and "BUSTED_SIBLING_RAN" not in result
                     assert (root/test_path).read_text()==test_source
                 else:
@@ -416,6 +456,8 @@ def main():
                 assert driver.act("editor-size",path=path)==size
                 assert (root/path).read_text()==source
                 framework = "Bats" if bats else ("Lua Busted" if busted else "Ruby Minitest")
+                if phpunit:
+                    framework = "PHPUnit"
                 print(f"PASS authored {framework}: exact filter, retained editor and saved source")
                 return
             if debug:

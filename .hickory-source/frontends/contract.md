@@ -33,6 +33,13 @@ passes a flag-looking argument, an argument with spaces and an environment
 value, while keeping the Markdown authoring document and generated script
 private.
 
+PHPUnit methods in a class directly extending `TestCase` use the shared source
+test gutter. The provider reads public method names and Test attributes from
+the PHP syntax tree, then invokes the owning Composer project's local PHPUnit
+with the exact namespace, class and method. A Chromium witness ran both data
+sets for a Markdown-authored method and skipped its similarly named sibling.
+It preserved the source bytes, editor instance and dimensions.
+
 The source-test gutter recognizes statically named Lua Busted tests in plain
 and Markdown-authored source. Selecting a named test uses the verified saved
 test file and its qualified Busted filter. A Chromium replay ran one nested

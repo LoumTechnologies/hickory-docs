@@ -32,6 +32,12 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[("php", "php", crate::routing::Highlight::Editor)],
         },
         Interface::ScriptRunner { extensions: &["php"], command: script_command },
+        Interface::TestRunner {
+            plan: phpunit_command,
+            detect: Some(testing::candidates::phpunit),
+            debug: None,
+            scope: testing::Scope::FileFilter,
+        },
         Interface::Lsp {
             candidates: lsp::C_PHP,
             project_dirs: &[],
@@ -42,6 +48,40 @@ pub static PLUGIN: Plugin = Plugin {
 
 fn script_command(path: &std::path::Path) -> Vec<String> {
     vec!["php".into(), "-f".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
+
+fn phpunit_command(root: &Path, file: &Path, name: &str) -> Result<testing::TestCommand, String> {
+    fn plan(root: &Path, file: &Path, name: &str) -> anyhow::Result<testing::TestCommand> {
+        use anyhow::Context;
+        let real = file.canonicalize().context("Save the PHPUnit test file before running it")?;
+        anyhow::ensure!(real.starts_with(root) && real.is_file()
+            && real.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("php")),
+            "Choose a saved PHP test file inside the workspace");
+        let cwd = testing::nearest(root, &real, "composer.json").context("Open the Composer project for this test")?;
+        let manifest = cwd.join("composer.json");
+        let (_, source) = crate::read_project_manifest(root, manifest.strip_prefix(root)?)?;
+        let saved: ComposerManifest = serde_json::from_str(&source)?;
+        let vendor = composer_vendor_directory(&cwd, &saved.config)?;
+        let bin = match saved.config.bin_dir {
+            Some(directory) => composer_local_path(&cwd, Path::new(&directory))?,
+            None => composer_local_path(&cwd, &vendor.strip_prefix(&cwd)?.join("bin"))?,
+        };
+        let runner = bin.join("phpunit").canonicalize().context("Restore the project's local PHPUnit dependency first")?;
+        anyhow::ensure!(runner.starts_with(&cwd) && runner.is_file(), "Use an ordinary PHPUnit runner inside the project");
+        let mut argv = vec!["php".into(), runner.to_str().context("PHPUnit path must be UTF-8")?.into(),
+            "--do-not-cache-result".into(), "--fail-on-empty-test-suite".into()];
+        if !name.is_empty() {
+            let (class, method) = name.split_once("::").context("Choose a qualified PHPUnit test method")?;
+            let identifier = testing::candidates::php_identifier;
+            anyhow::ensure!(name.len() <= 4096 && class.split('\\').all(identifier) && identifier(method),
+                "Choose a qualified PHPUnit test method");
+            let exact = class.replace('\\', r"\\");
+            argv.extend(["--filter".into(), format!(r"~\A{exact}::{method}(?: with data set .+)?\z~")]);
+        }
+        argv.extend(["--".into(), real.to_str().context("PHP test path must be UTF-8")?.into()]);
+        Ok(testing::TestCommand { title: "PHPUnit".into(), cwd, argv })
+    }
+    plan(root, file, name).map_err(|error| format!("{error:#}"))
 }
 
 #[derive(serde::Deserialize)]
@@ -283,6 +323,25 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phpunit_plan_addresses_only_the_saved_file_and_qualified_method() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let runner = project.join("deps/bin/phpunit");
+        std::fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        std::fs::write(&runner, "<?php").unwrap();
+        std::fs::write(project.join("composer.json"), r#"{"config":{"vendor-dir":"deps"}}"#).unwrap();
+        let file = project.join("Widget Test.php");
+        std::fs::write(&file, "<?php").unwrap();
+        let command = testing::test_command(&root, &file, r"Sample\WidgetTest::testValue", "php").unwrap();
+        assert_eq!(command.cwd, project);
+        assert_eq!(command.argv[1], runner.to_str().unwrap());
+        assert_eq!(command.argv[5], r"~\ASample\\WidgetTest::testValue(?: with data set .+)?\z~");
+        assert_eq!(&command.argv[6..], ["--", file.to_str().unwrap()]);
+        assert!(testing::test_command(&root, &file, "testValue.*", "php").is_err());
+    }
 
     #[test]
     fn composer_edits_preserve_the_original_declaration_group_and_bytes() {
