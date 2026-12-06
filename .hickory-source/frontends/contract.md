@@ -586,8 +586,9 @@ dependencies and include replacements when the feed supplies them. Both reports
 appear in Terminal, require a previous restore, and leave dependencies untouched.
 
 A .NET solution filter (`.slnf`) opens in the Projects popover with its
-selected projects. Build, Rebuild, and Clean pass the filter to the SDK
-and use its default configuration. Project paths are resolved relative to
+selected projects. Build, Rebuild, Clean, and Test pass the filter to the
+SDK and use its default configuration. Test supports VSTest and Microsoft
+Testing Platform through the existing runner selection. Project paths are resolved relative to
 the referenced solution, which must be a saved workspace file. The SDK
 can also build dependencies of the selected projects. Review additions to
 or removals from the filter in the same popover. A project must already

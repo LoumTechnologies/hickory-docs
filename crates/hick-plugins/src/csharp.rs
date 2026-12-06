@@ -61,7 +61,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Test,
                         configurations: None,
-                        available: supports_full_dotnet_project_commands,
+                        available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Test)
                         },
@@ -1431,7 +1431,11 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         }
     }
     if mtp {
-        let option = if is_solution_extension(manifest_extension(path)) { "--solution" } else { "--project" };
+        let option = if matches!(manifest_extension(path), "sln" | "slnx" | "slnf") {
+            "--solution"
+        } else {
+            "--project"
+        };
         argv.push(option.into());
     }
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
@@ -2192,7 +2196,8 @@ mod source_scope_tests {
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.members, ["src/App.csproj"]);
         assert!(reading.can_edit_members);
-        assert!(!reading.can_test && !reading.can_pack && !reading.can_analyze && !reading.can_publish);
+        assert!(reading.can_test);
+        assert!(!reading.can_pack && !reading.can_analyze && !reading.can_publish);
         for (operation, command) in [(ProjectBuildOperation::Build, "build"),
             (ProjectBuildOperation::Rebuild, "build"), (ProjectBuildOperation::Clean, "clean")] {
             let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
@@ -2200,6 +2205,13 @@ mod source_scope_tests {
             assert_eq!(plan.argv[1], command);
             assert_eq!(plan.argv.last().unwrap(), root.join(manifest).to_str().unwrap());
         }
+        let target = root.join(manifest);
+        let filter_path = target.to_str().unwrap();
+        let test_plan = || crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, ProjectBuildOperation::Test).unwrap();
+        assert_eq!(test_plan().argv, ["dotnet", "test", "--nologo", filter_path]);
+        std::fs::write(root.join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
+        assert_eq!(test_plan().argv, ["dotnet", "test", "--solution", filter_path]);
         std::fs::write(root.join("src/App.csproj"), r#"<Project><ItemGroup><ProjectReference Include="../../Outside.csproj"/></ItemGroup></Project>"#).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
         for revised in [
