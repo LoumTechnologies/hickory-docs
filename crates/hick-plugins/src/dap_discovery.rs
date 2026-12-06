@@ -111,12 +111,8 @@ pub fn how_to_get(language: &str) -> String {
                    `hick lsp install java` and `hick dap install java`. A `java` on PATH is \
                    also needed to run them — hick installs the server, never a JDK."
             .to_string(),
-        "ruby" => "hick cannot debug Ruby yet, and would rather say so than offer something \
-                   that fails at launch. `rdbg` from the debug gem does not fit the shape \
-                   every other adapter here has: `rdbg --open target.rb` RUNS the program \
-                   and opens a UNIX domain socket, so the program is chosen when the \
-                   adapter starts rather than by a `launch` request. Supporting it means a \
-                   third adapter shape, not a catalogue row."
+        "ruby" => "Choose Test Debug on a Minitest method with the Ruby debug gem available. \
+                   Standalone Ruby launch profiles are unavailable."
             .to_string(),
         // A language with no candidates at all cannot get here through
         // `adapter_for`, but a caller asking directly deserves an answer.

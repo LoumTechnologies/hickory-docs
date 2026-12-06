@@ -1044,6 +1044,8 @@ enum Startup {
     OwnedProcess(std::num::NonZeroU32),
     OwnedJvm,
     OwnedInspector,
+    #[cfg(unix)]
+    OwnedAdapter,
     ExternalAttach,
 }
 
@@ -1064,7 +1066,7 @@ impl Session {
         sources: &[SourceBreakpoints],
         terminals: Option<Arc<hick_term::Terminals>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
-        Self::start_workspace(launch, mapping, breakpoints, sources, terminals, Startup::Launch).await
+        Self::start_workspace(launch, mapping, breakpoints, sources, terminals, Startup::Launch, None).await
     }
 
     /// Attach to a runner-owned child. The caller must retain ownership of the
@@ -1079,7 +1081,7 @@ impl Session {
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
         anyhow::ensure!(!launch.multi_session, "Owned process attachment requires a single-session adapter");
         Self::start_workspace(
-            launch, mapping, breakpoints, sources, terminals, Startup::OwnedProcess(process_id),
+            launch, mapping, breakpoints, sources, terminals, Startup::OwnedProcess(process_id), None,
         ).await
     }
 
@@ -1094,7 +1096,21 @@ impl Session {
         launch.extra["address"] = json!("127.0.0.1");
         launch.extra["port"] = json!(port.get());
         launch.extra["continueOnAttach"] = json!(true);
-        Self::start_workspace(launch, mapping, &[], sources, terminals, Startup::OwnedInspector).await
+        Self::start_workspace(launch, mapping, &[], sources, terminals, Startup::OwnedInspector, None).await
+    }
+
+    /// A runner has already opened a private socket and suspended at bootstrap.
+    #[cfg(unix)]
+    pub async fn attach_to_owned_socket(
+        launch: Launch,
+        stream: tokio::net::UnixStream,
+        mapping: Arc<Mapping>,
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        Self::start_workspace(
+            launch, mapping, &[], sources, terminals, Startup::OwnedAdapter, Some(Adapter::attach_unix(stream)),
+        ).await
     }
 
     async fn start_workspace(
@@ -1104,13 +1120,17 @@ impl Session {
         sources: &[SourceBreakpoints],
         terminals: Option<Arc<hick_term::Terminals>>,
         startup: Startup,
+        connected: Option<Adapter>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
         let mapping = Self::checked_mapping(mapping, sources)?;
         let terminal = terminals.as_ref().map(|registry| {
             registry.reserve_debug(format!("Debug · {}", launch.program.file_name().unwrap_or_default().to_string_lossy()), launch.cwd.clone())
                 .map(|session| Arc::new(LaunchTerminal(session)))
         }).transpose()?;
-        let adapter = Adapter::start(&launch.adapter, launch.transport).await?;
+        let adapter = match connected {
+            Some(adapter) => adapter,
+            None => Adapter::start(&launch.adapter, launch.transport).await?,
+        };
         let extra = launch.extra.clone();
         let result = Self::start_on(adapter, None, &launch, extra, mapping, breakpoints, sources, startup,
             terminal.clone()).await?;
@@ -1155,7 +1175,7 @@ impl Session {
         launch.extra = prepared.launch.clone();
         launch.extra["port"] = json!(debuggee_port.get());
         let (session, statuses) = Self::start_workspace(
-            launch, mapping, &[], sources, terminals, Startup::OwnedJvm,
+            launch, mapping, &[], sources, terminals, Startup::OwnedJvm, None,
         ).await?;
         *session.java_host.lock().await = Some(prepared);
         Ok((session, statuses))
@@ -1206,7 +1226,7 @@ impl Session {
             extra: json!({pid_argument: pid.get()}),
         };
         let (session, _) = Self::start_workspace(
-            launch, mapping, &[], &[], None, Startup::ExternalAttach,
+            launch, mapping, &[], &[], None, Startup::ExternalAttach, None,
         ).await?;
         Ok(session)
     }
@@ -1325,6 +1345,8 @@ impl Session {
                 launch_args["processId"] = json!(process_id.get());
                 "attach"
             }
+            #[cfg(unix)]
+            Startup::OwnedAdapter => "attach",
             Startup::OwnedJvm | Startup::OwnedInspector | Startup::ExternalAttach => "attach",
         };
         adapter

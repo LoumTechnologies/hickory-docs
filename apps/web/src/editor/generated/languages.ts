@@ -224,6 +224,7 @@ export const TEST_DEBUGGABLE_LANGUAGE_IDS: readonly string[] = [
   "javascriptreact",
   "kotlin",
   "python",
+  "ruby",
   "rust",
   "typescript",
   "typescriptreact",

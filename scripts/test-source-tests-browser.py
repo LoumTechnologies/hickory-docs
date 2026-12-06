@@ -70,8 +70,15 @@ class Checks {{
     (root/path).write_text(source)
     return path,source
 
-def prepare_minitest(root):
+def prepare_minitest(root, *, debug=False):
     sentinel = json.dumps(str(root / "ruby-sibling-ran.txt"))
+    selected = (
+        '      selected_value = 41\n'
+        '      assert_equal 42, selected_value # source-test-breakpoint\n'
+    ) if debug else (
+        '      puts "CHOSEN_MINITEST_RAN"\n'
+        '      assert_equal 4, 2 + 2\n'
+    )
     source = (
         '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Minitest filter witness\n'
         '<h:file path="test/witness_test.rb">\n'
@@ -79,9 +86,7 @@ def prepare_minitest(root):
         'module Example\n'
         '  class Chosen < Minitest::Test\n'
         '    def test_shared\n'
-        '      puts "CHOSEN_MINITEST_RAN"\n'
-        '      assert_equal 4, 2 + 2\n'
-        '    end\n'
+        f'{selected}    end\n'
         '  end\n'
         '  class Other < Minitest::Test\n'
         '    def test_shared\n'
@@ -94,14 +99,16 @@ def prepare_minitest(root):
     path = "RubyTests.md"
     (root / path).write_text(source)
     generated = root / "test/witness_test.rb"
-    generated.parent.mkdir()
-    generated.write_text(source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0])
+    if not debug:
+        generated.parent.mkdir()
+        generated.write_text(source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0])
     return path, source
 
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
-    minitest="--minitest" in sys.argv
+    minitest_debug="--minitest-debug" in sys.argv
+    minitest=minitest_debug or "--minitest" in sys.argv
     maven="--maven-kotlin" in sys.argv
     kotlin=maven or "--gradle-kotlin" in sys.argv
     project=None
@@ -111,8 +118,10 @@ def main():
         project=Path(os.environ["HICK_GRADLE_DEBUG_WITNESS"]).resolve()
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
-        debug=project is not None or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if project:
+        debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
+        if minitest:
+            path,source=prepare_minitest(root,debug=minitest_debug)
+        elif project:
             path,source=prepare_jvm_debug(root,project,kotlin=kotlin,maven=maven)
         elif debug:
             native_spec=importlib.util.spec_from_file_location("native_debug_fixture",ROOT/"scripts/test-native-debug.py")
@@ -122,8 +131,6 @@ def main():
             assert (venv/"bin/python").is_file(),"Prepare the explicit debugpy/pytest fixture environment first"
             (root/".venv").symlink_to(venv,target_is_directory=True)
             path="test_doc.md" if captured else "test_choice.py";source=(root/path).read_text()
-        elif minitest:
-            path,source=prepare_minitest(root)
         else:
             (root/"Cargo.toml").write_text('[package]\nname="test_ui_witness"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
             source="#[test] fn ui_source_witness() { assert_eq!(2 + 2, 4); }\n#[test] fn ui_extra_witness() { assert!(true); }\n"
@@ -136,7 +143,7 @@ def main():
             backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html")
-            if minitest:
+            if minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)
                 name="Example::Chosen#test_shared"
@@ -162,9 +169,15 @@ def main():
                 return
             if debug:
                 try:
-                    debug_flow(driver,root,path,source,fixture,
-                               test_name="witness.Checks.chosen" if project else "test_selected",
-                               expected_exit=1 if kotlin else 0, maven=maven)
+                    test_name="Example::Chosen#test_shared" if minitest_debug else (
+                        "witness.Checks.chosen" if project else "test_selected"
+                    )
+                    debug_flow(driver,root,path,source,fixture,test_name=test_name,
+                               expected_exit=1 if kotlin or minitest_debug else 0,
+                               maven=maven, minitest=minitest_debug)
+                    if minitest_debug:
+                        assert not (root/"test").exists()
+                        assert not (root/"ruby-sibling-ran.txt").exists()
                     if project:
                         assert set((root/"guides").iterdir())=={root/path}
                         assert not (root/"guides/app").exists()
@@ -214,7 +227,7 @@ def main():
             if driver:driver.close()
             for process in reversed(processes):fixture.stop(process)
 
-def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expected_exit=0,maven=False):
+def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expected_exit=0,maven=False,minitest=False):
     def wait_state(fragment):
         deadline=time.monotonic()+30
         while time.monotonic()<deadline:
@@ -232,7 +245,7 @@ def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expec
     assert "Process state and exit code are not collected test verdicts" in record,record
     driver.act("source-tests-debug-link");wait_state("paused")
     stops=[event for event in driver.act("debug-wire") if event.get("event")=="stopped"]
-    expression, expected = ("selected_value + 1", "42") if maven else ("selected_value", "41")
+    expression, expected = ("selected_value + 1", "42") if maven or minitest else ("selected_value", "41")
     assert driver.act("debug-watch",expression=expression,expected=expected)==expected
     assert any(event.get("line")==marker-1 for event in stops),(marker,stops)
     fixture.eventually(lambda:any("selected_value = 41" in value for value in driver.act("debug-values")),True)
@@ -254,6 +267,8 @@ def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expec
         output="".join(event.get("output","") for event in events[:index]
                        if event.get("session")==finished["session"] and event.get("event")=="run_output")
         failure = ("Checks.chosen", "BUILD FAILURE") if maven else ("chosen FAILED", "BUILD FAILED")
+        if minitest:
+            failure=("1 runs, 1 assertions, 1 failures", "test_shared")
         assert all(marker in output for marker in failure),output
     driver.act("source-tests-open");records=driver.act("source-tests-debug-records")
     assert "Retained test debug sessions (2)" in records and f"process exit {expected_exit}" in records,records

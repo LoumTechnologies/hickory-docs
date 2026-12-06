@@ -50,7 +50,7 @@ pub(crate) async fn start_test_with_sources(
     // Re-read materialized JVM inputs through normal provider planning.
     // Its optional manifest input is for a dry construction preview.
     let manifest = launch.construction.as_ref()
-        .filter(|_| !matches!(launch.language.as_str(), "java" | "kotlin"))
+        .filter(|_| !matches!(launch.language.as_str(), "java" | "kotlin" | "ruby"))
         .and_then(|_| launch.runtime_manifest.as_ref())
         .map(|(relative, _)| root.join(relative));
     let mut plan = hick_plugins::testing::test_debug_command_with_manifest(
@@ -64,6 +64,12 @@ pub(crate) async fn start_test_with_sources(
     #[cfg(unix)]
     if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. })) {
         return start_jvm_test(registry, &launch, &root, scratch, plan, Arc::new(mapping), sources, on_build).await;
+    }
+    if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::RubyMinitest { .. })) {
+        #[cfg(unix)]
+        return start_ruby_test(registry, launch, &root, scratch, plan, Arc::new(mapping), sources, on_build).await;
+        #[cfg(not(unix))]
+        anyhow::bail!("Minitest Debug requires a Unix runtime.");
     }
     // Discover against the source-side project environment, including a
     // generated target whose host path does not exist. Language selection
@@ -270,6 +276,131 @@ async fn prepare_go_test_binary(
         "The Go binary does not contain one unambiguous test at the selected source");
     Ok(binary)
 }
+#[cfg(unix)]
+async fn start_ruby_test(
+    registry: &Registry,
+    launch: TestLaunch,
+    root: &Path,
+    scratch: Option<tempfile::TempDir>,
+    plan: hick_plugins::testing::TestDebugCommand,
+    mapping: Arc<Mapping>,
+    breakpoints: &[hick_dap::SourceBreakpoints],
+    on_build: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+    use hick_plugins::testing::TestDebugPreparation;
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::Stdio;
+    let Some(TestDebugPreparation::RubyMinitest { mut command, gemfile }) = plan.preparation else {
+        anyhow::bail!("Missing Minitest debug preparation");
+    };
+    let constructed = scratch.is_some();
+    let scratch = match scratch {
+        Some(directory) => directory,
+        None => tempfile::tempdir()?,
+    };
+    if let Some(gemfile) = &gemfile {
+        let lock = gemfile.with_file_name("Gemfile.lock");
+        for path in [gemfile, &lock] {
+            let relative = path.strip_prefix(root)?.to_str().context("Non-UTF-8 Ruby dependency input")?;
+            if let Some((state, _)) = &launch.construction {
+                let hash = crate::serve::test_debug::captured_test_input_hash(state, relative).map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(path)?) == hash,
+                    "A captured Ruby dependency input changed");
+            } else {
+                anyhow::ensure!(launch.expected_sources.contains_key(relative),
+                    "The Ruby dependency input no longer matches admission");
+            }
+        }
+    }
+    let current = || -> Result<()> {
+        require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
+        crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
+            .map_err(|error| anyhow::anyhow!(error.detail().to_owned()))?;
+        anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(&plan.program)?) == launch.target_hash,
+            "The Ruby test source changed during preparation");
+        Ok(())
+    };
+    current()?;
+    let socket_directory = if constructed {
+        tempfile::Builder::new().prefix(".rdbg-").tempdir_in(scratch.path())?.keep()
+    } else {
+        scratch.path().to_owned()
+    };
+    let socket = socket_directory.join("dap");
+    let separator = command.argv.iter().position(|arg| arg == "--").context("Missing Ruby command separator")?;
+    command.argv.insert(separator, "-rdebug/open".into());
+    let mut process = tokio::process::Command::new(&command.argv[0]);
+    process.args(&command.argv[1..]).current_dir(&command.cwd);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"RUBY_DEBUG_") {
+            process.env_remove(name);
+        }
+    }
+    process.env("RUBY_DEBUG_SOCK_PATH", &socket).env("RUBY_DEBUG_NO_RC", "1")
+        .env("BUNDLE_FROZEN", "true")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .process_group(0).kill_on_drop(true);
+    on_build(BuildOutput::Note("Starting the selected Minitest method with a private Ruby debugger socket".into()));
+    let child = process.spawn().context("Starting Ruby with the debug gem")?;
+    let pid = child.id().context("Minitest process identity missing")?;
+    let mut child = TestProcess { child, pid };
+    let mut stdout = tokio::io::BufReader::new(child.child.stdout.take().context("Minitest stdout unavailable")?);
+    let mut stderr = tokio::io::BufReader::new(child.child.stderr.take().context("Minitest stderr unavailable")?);
+    let transcript = crate::debug_sessions::RunnerOutput::default();
+    let mut streams = tokio::task::JoinSet::new();
+    let captured = transcript.clone();
+    streams.spawn(async move { forward_runner_output(&mut stdout, &captured, BuildOutput::Out).await });
+    let captured = transcript.clone();
+    streams.spawn(async move { forward_runner_output(&mut stderr, &captured, BuildOutput::Err).await });
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = child.child.try_wait()? {
+                while streams.join_next().await.is_some() {}
+                let errors = transcript.take().into_iter().filter_map(|row| match row {
+                    BuildOutput::Err(line) => Some(line),
+                    _ => None,
+                }).collect::<Vec<_>>().join("\n");
+                anyhow::bail!("Ruby exited before opening its debugger socket ({status}). Make the debug gem available to the selected interpreter.\n{errors}");
+            }
+            match std::fs::symlink_metadata(&socket) {
+                Ok(metadata) => {
+                    anyhow::ensure!(metadata.file_type().is_socket(), "Ruby debugger handoff was not a socket");
+                    match tokio::net::UnixStream::connect(&socket).await {
+                        Ok(stream) => break Ok(stream),
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.context("Ruby did not open its debugger socket in time")??;
+    current()?;
+    let captured = transcript.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let (status, ()) = tokio::join!(child.child.wait(), async {
+            while streams.join_next().await.is_some() {}
+        });
+        captured.finish(status.ok().and_then(|status| status.code()).map(i64::from));
+    });
+    let runtime = Launch {
+        function_breakpoints: Vec::new(),
+        exception_filters: None,
+        adapter: Vec::new(),
+        transport: hick_dap::Transport::Stdio,
+        adapter_extra: serde_json::json!({}),
+        multi_session: false,
+        program: plan.program,
+        cwd: command.cwd,
+        extra: serde_json::json!({ "localfs": true, "nonstop": true }),
+    };
+    let lifetime = RunnerLifetime { _tasks: tasks, transcript: transcript.clone() };
+    registry.attach_socket_runner(runtime, stream, lifetime, transcript, mapping, breakpoints, scratch).await
+}
+
 #[cfg(unix)]
 async fn start_jvm_test(
     registry: &Registry,

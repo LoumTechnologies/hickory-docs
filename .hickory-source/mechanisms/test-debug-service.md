@@ -83,6 +83,10 @@ fn constructed_test_manifest(
     let host = root.join(target);
     let relative = host.strip_prefix(entry.parent().unwrap_or(root))
         .map_err(|_| "Constructed test target escaped its compiler root")?;
+    if language == "ruby" {
+        let path = relative.to_str().ok_or("Constructed Ruby source is not UTF-8")?;
+        return Ok((path.to_owned(), captured_test_input_hash(state, path)?));
+    }
     let mut dir = relative.parent().ok_or("Constructed test target has no parent")?;
     let extension = hick_plugins::dotnet_project_extension(language);
     let name = match language {
@@ -191,7 +195,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
     let mut runtime_sources = checked_sources.clone();
     let source_uri = crate::launch_profiles::inventory::workspace_source_uri(&scan.input_path)
         .map_err(ApiError::bad_request)?;
-    let constructed_manifest = if matches!(candidate.language.as_str(), "rust" | "go" | "java" | "kotlin")
+    let constructed_manifest = if matches!(candidate.language.as_str(), "rust" | "go" | "java" | "kotlin" | "ruby")
         || hick_plugins::dotnet_project_extension(&candidate.language).is_some()
     {
         scan.debug_state.as_ref().map(|(state, entry)| {
@@ -222,6 +226,13 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
             Some(TestDebugPreparation::GoPackage { manifest, .. }) => Some((manifest.clone(), true)),
             Some(TestDebugPreparation::NodeTestPackage { manifest, .. }) => Some((manifest.clone(), true)),
+            Some(TestDebugPreparation::RubyMinitest { gemfile: Some(gemfile), .. }) => {
+                let lock = gemfile.with_file_name("Gemfile.lock");
+                let (relative, hash) = saved_test_manifest(&root, &lock, &request.analysis.sources)?;
+                runtime_sources.insert(relative, hash);
+                Some((gemfile.clone(), false))
+            }
+            Some(TestDebugPreparation::RubyMinitest { gemfile: None, .. }) => None,
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
             Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom, wrapper_inputs }, .. }) => {
                 for path in wrapper_inputs.iter().flatten() {

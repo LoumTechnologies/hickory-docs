@@ -770,6 +770,24 @@ impl Registry {
         self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), output, None).await
     }
 
+    #[cfg(unix)]
+    pub async fn attach_socket_runner(
+        &self,
+        launch: Launch,
+        stream: tokio::net::UnixStream,
+        runner: impl Send + 'static,
+        output: RunnerOutput,
+        mapping: Arc<Mapping>,
+        sources: &[hick_dap::SourceBreakpoints],
+        scratch: tempfile::TempDir,
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+        self.ensure_session_namespace()?;
+        let (session, statuses) = Session::attach_to_owned_socket(
+            launch, stream, mapping, sources, self.terminals.clone(),
+        ).await?;
+        self.register_runtime(session, Some(scratch), statuses, Some(Box::new(runner)), Some(output), None).await
+    }
+
     pub async fn attach_java_runner(
         &self,
         launch: Launch,

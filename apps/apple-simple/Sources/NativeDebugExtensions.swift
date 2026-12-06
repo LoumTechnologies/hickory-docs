@@ -16,6 +16,7 @@ let nativeDebugExtensions: [String: Bool] = [
     "h": true,
     "hpp": true,
     "java": true,
+    "rb": false,
     "kt": false,
     "kts": false,
     "fs": true,

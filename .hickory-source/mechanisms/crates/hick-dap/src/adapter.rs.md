@@ -278,6 +278,13 @@ impl Adapter {
         Ok(adapter)
     }
 
+    /// The owner has already connected to its private Unix-domain DAP server.
+    #[cfg(unix)]
+    pub fn attach_unix(stream: tokio::net::UnixStream) -> Self {
+        let (read, write) = stream.into_split();
+        Self::wire(Box::new(write), read, None)
+    }
+
     /// A second connection to the same server, sharing its process.
     ///
     /// The process handle stays with the connection that spawned it: killing

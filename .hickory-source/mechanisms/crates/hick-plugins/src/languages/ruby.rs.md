@@ -18,6 +18,10 @@ before planning so the filter must still identify one declared method.
 Minitest accepts the class-qualified name as a literal argument, which
 keeps a method with the same name in another class outside the selection.
 
+Test Debug reuses the selected command. A captured Ruby file can be previewed
+before it exists on disk because the engine will materialize and recheck the
+admitted source before invoking Ruby.
+
 <storycode:copy id="f-17056a3abebc-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -33,7 +37,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[("rb", "ruby", crate::routing::Highlight::Editor)],
         },
         Interface::TestRunner {
-            debug: None,
+            debug: Some(minitest_debug),
             plan: minitest_command,
             detect: Some(testing::candidates::ruby),
             scope: testing::Scope::File,
@@ -74,6 +78,39 @@ fn minitest_command(
     let target = if name.is_empty() { relative.as_ref() } else { name };
     Ok(testing::TestCommand { title: format!("Minitest: {target}"), cwd, argv })
 }
+fn minitest_debug(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    name: &str,
+    captured_source: Option<&std::path::Path>,
+) -> Result<testing::TestDebugCommand, String> {
+    if !cfg!(unix) {
+        return Err("Minitest Debug currently requires a Unix runtime.".into());
+    }
+    if name.is_empty() {
+        return Err("Choose an exact class-qualified Minitest test method.".into());
+    }
+    let preparation = if let Some(source) = captured_source {
+        if source != file {
+            return Err("The captured Ruby source differs from the selected test file.".into());
+        }
+        None
+    } else {
+        let command = minitest_command(root, file, name)?;
+        let gemfile = command.cwd.join("Gemfile");
+        let gemfile = gemfile.is_file().then_some(gemfile);
+        Some(testing::TestDebugPreparation::RubyMinitest { command, gemfile })
+    };
+    Ok(testing::TestDebugCommand {
+        title: format!("Debug Minitest: {name}"),
+        program: file.to_owned(),
+        cwd: file.parent().unwrap_or(root).to_owned(),
+        launch: serde_json::json!({}),
+        framework: "minitest",
+        preparation,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

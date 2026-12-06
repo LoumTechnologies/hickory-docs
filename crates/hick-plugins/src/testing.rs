@@ -86,6 +86,7 @@ pub enum TestDebugPreparation {
     GoPackage { manifest: PathBuf, name: String },
     NodeTestPackage { manifest: PathBuf, spec: serde_json::Value, inspector_worker: bool },
     DotnetVSTest { project: PathBuf },
+    RubyMinitest { command: TestCommand, gemfile: Option<PathBuf> },
     Jvm { driver: JvmTestDriver, command: TestCommand, source_root: PathBuf },
 }
 #[derive(Debug)]
