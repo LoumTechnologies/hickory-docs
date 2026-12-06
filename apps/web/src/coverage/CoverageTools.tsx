@@ -24,6 +24,13 @@ const casesPerPage = 100;
 const maxSelectedCases = 128;
 const dotnetLanguages = ["csharp", "fsharp", "vb"];
 
+type OutcomeFilter = "all" | "failures" | "recoveries" | "other";
+function outcomeChange(change: CoverageTestComparison["changes"][number]): Exclude<OutcomeFilter,"all"> {
+  if (change.other === "passed" && change.selected === "failed") return "failures";
+  if (change.other === "failed" && change.selected === "passed") return "recoveries";
+  return "other";
+}
+
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
   const live=useRef(true),ticket=useRef(0),selectedId=useRef<string|null>(null),listPending=useRef<Promise<void>|null>(null),listTicket=useRef(0);
@@ -52,6 +59,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | CoverageTestComparison | null>(null);
   const [differenceLimit, setDifferenceLimit] = useState(casesPerPage);
+  const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>("all");
   const [timingLimit, setTimingLimit] = useState(casesPerPage);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
   const [verdict, setVerdict] = useState("partial"), [notes, setNotes] = useState("");
@@ -173,7 +181,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const comparisonBasis=useRef("");
   comparisonBasis.current=JSON.stringify([selected?.id,other,metric,comparisonRevision.current]);
   const compare=async()=>{
-    const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);setDifferenceLimit(casesPerPage);setTimingLimit(casesPerPage);
+    const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);setOutcomeFilter("all");setDifferenceLimit(casesPerPage);setTimingLimit(casesPerPage);
     try {const value=await coverageCall<CoverageComparison | CoverageTestComparison>({action:"compare",id:selected?.id,other,metric});if(current(id)&&basis===comparisonBasis.current)setComparison(value);}
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
@@ -286,6 +294,11 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   };
   const navigate = (file: string, line: number | null) =>
     reveal(() => coverageSourceNavigation(selected, file, line, discovery));
+  const outcomeDifferences = comparison && "kind" in comparison ? comparison.changes : [];
+  const outcomeCounts = {failures:0,recoveries:0,other:0};
+  for (const change of outcomeDifferences) outcomeCounts[outcomeChange(change)]++;
+  const visibleDifferences = outcomeFilter === "all" ? outcomeDifferences
+    : outcomeDifferences.filter(change => outcomeChange(change) === outcomeFilter);
   const navigateOtherCase = (caseId: string) => {
     const basis = comparisonBasis.current;
     return reveal(async () => {
@@ -357,8 +370,16 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
         {comparison && "kind" in comparison ? <div role="status">
           <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
             {!comparison.same_source && " The runs used different saved sources."}</p>
-          {comparison.changes.length > 0 && <details open><summary>Test outcome differences</summary>
-            <ul>{comparison.changes.slice(0, differenceLimit).map(change => {
+          {outcomeDifferences.length > 0 && <details open><summary>Test outcome differences</summary>
+            <label>Test outcome filter<select value={outcomeFilter}
+              onChange={event => { setOutcomeFilter(event.target.value as OutcomeFilter); setDifferenceLimit(casesPerPage); }}>
+              <option value="all">All changes ({outcomeDifferences.length})</option>
+              <option value="failures">New failures ({outcomeCounts.failures})</option>
+              <option value="recoveries">Now passing ({outcomeCounts.recoveries})</option>
+              <option value="other">Other changes ({outcomeCounts.other})</option>
+            </select></label>
+            {visibleDifferences.length === 0 && <p role="status">No test outcomes match this filter.</p>}
+            <ul>{visibleDifferences.slice(0, differenceLimit).map(change => {
               const test = comparedCases?.get(change.id);
               return <li key={change.id}>
                 <span>{change.name} · Other: {change.other ?? "unobserved"} → Selected: {change.selected ?? "unobserved"}</span>
@@ -370,7 +391,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
                   onClick={() => { void navigateOtherCase(change.id); }}>Open other source</button>}
               </li>;
             })}</ul>
-            {comparison.changes.length > differenceLimit && <button className="btn"
+            {visibleDifferences.length > differenceLimit && <button className="btn"
               onClick={() => setDifferenceLimit(limit => limit + casesPerPage)}>Show more test differences</button>}
           </details>}
           {comparison.timings && comparison.timings.measured > 0 && <details>

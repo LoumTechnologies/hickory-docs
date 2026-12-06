@@ -1233,6 +1233,28 @@ fn python_junit_retains_failure_identity_and_source() {
 }
 
 #[test]
+fn test_comparison_refuses_other_manifests_in_the_same_directory() {
+    let (_temp, root) = project();
+    let mut selected = store::new_record(&root, &root, &req(json!({"action":"run","language":"csharp"}))).unwrap();
+    selected.manifest = Some("First.csproj".into());
+    selected.identity.scope = "First.csproj".into();
+    selected.identity.collector = "coverlet".into();
+    selected.status = "completed".into();
+    selected.tests = serde_json::from_value(json!([{"id":"Suite.Check","status":"passed",
+        "output":"","path":null,"line":null,"labels":[]}])).unwrap();
+    let mut other = selected.clone();
+    other.tests[0].status = "failed".into();
+    let comparison = results::compare_tests(&root, &selected, &other).unwrap();
+    assert_eq!(comparison["changes"][0]["id"], "Suite.Check");
+    assert_eq!(comparison["changes"][0]["other"], "failed");
+    other.manifest = Some("Second.csproj".into());
+    assert!(results::compare_tests(&root, &selected, &other).unwrap_err().to_string().contains("same saved test scope"));
+    other.manifest = selected.manifest.clone();
+    other.identity.scope = "Second.csproj".into();
+    assert!(results::compare_tests(&root, &selected, &other).unwrap_err().to_string().contains("same saved test scope"));
+}
+
+#[test]
 fn test_comparison_pairs_only_measured_passing_durations() {
     let (_temp, root) = project();
     let mut selected = store::new_record(&root, &root, &req(json!({"action":"run","language":"python"}))).unwrap();

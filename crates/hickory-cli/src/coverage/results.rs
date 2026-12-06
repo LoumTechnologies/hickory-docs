@@ -610,11 +610,12 @@ fn vstest_failure_location(result: roxmltree::Node<'_, '_>, method: &str) -> Opt
 
 pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> Result<Value> {
     let workspace = crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
-    ensure!(selected.project == other.project && selected.language == other.language
+    ensure!(selected.project == other.project && selected.manifest == other.manifest
+        && selected.identity.scope == other.identity.scope && selected.language == other.language
         && !selected.identity.collector.is_empty()
         && selected.identity.collector == other.identity.collector
         && selected.identity.version == other.identity.version,
-        "Test comparison requires the same project and runner version");
+        "Test comparison requires the same saved test scope and runner version");
     fn cases<'a>(run: &'a Record, workspace: &str) -> Result<BTreeMap<&'a str, &'a TestResult>> {
         ensure!(run.workspace_identity_kind.as_deref() == Some("physical-root-v1")
             && run.workspace_id.as_deref() == Some(workspace), "Original test run workspace is unavailable");

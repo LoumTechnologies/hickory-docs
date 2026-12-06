@@ -291,6 +291,8 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
       timings:{measured:1,changes:[{id:"timed",name:"Timed test",selected_ms:145,other_ms:25}]},changes:[
       {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
       {id:"absent",name:"Other test",selected:null,other:"passed",other_has_source:true},
+      {id:"regression",name:"Regression test",selected:"failed",other:"passed"},
+      {id:"not-compared",name:"Previously skipped test",selected:"failed",other:"skipped"},
     ]};
     return body.id === other.id ? delayed ?? other : selected;
   });
@@ -304,6 +306,19 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
   fireEvent.click(screen.getByText("Timing differences (1 of 1 measured passing cases)"));
   expect(screen.getByText("Timed test · 120 ms slower (25 → 145 ms)")).toBeTruthy();
   expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
+  const outcome = screen.getByLabelText("Test outcome filter");
+  fireEvent.change(outcome,{target:{value:"failures"}});
+  expect(screen.getByText(/Regression test · Other: passed → Selected: failed/)).toBeTruthy();
+  expect(screen.queryByText(/Fixed test · Other:/)).toBeNull();
+  expect(screen.queryByText(/Previously skipped test · Other:/)).toBeNull();
+  fireEvent.change(outcome,{target:{value:"recoveries"}});
+  expect(screen.getByText(/Fixed test · Other: failed → Selected: passed/)).toBeTruthy();
+  expect(screen.queryByText(/Regression test · Other:/)).toBeNull();
+  fireEvent.change(outcome,{target:{value:"other"}});
+  expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
+  expect(screen.getByText(/Previously skipped test · Other: skipped → Selected: failed/)).toBeTruthy();
+  fireEvent.change(outcome,{target:{value:"all"}});
+
   expect(surface.call).toHaveBeenCalledWith({action:"compare",id:selected.id,other:other.id,metric:"tests"});
   expect(screen.queryByRole("button",{name:"Open selected source for Other test"})).toBeNull();
   surface.navigate.mockResolvedValue(false);
