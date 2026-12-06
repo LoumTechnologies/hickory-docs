@@ -936,11 +936,13 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
 "#;
     let separate = "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"version.txt\">v1\n</h:file>\n</h:doc>\n";
     let test = "def test_export():\n    assert True\n";
+    let query = "{\"event\":\"install_finished\"}\n";
     write("project.md", source);
     write("implementation.md", separate);
     write("output.txt", "three\n");
     write("version.txt", "v1\n");
     write("test_export.py", test);
+    write("query.json", query);
     write(".gitignore", ".hick-verification-review.json\n");
 
     let node = |id: &str, kind: &str, path: &str, lines: [usize; 2], text: &str| {
@@ -967,6 +969,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
                 node("inline-patch","implementation","project.md",[7,13],source),
                 node("generated","implementation","output.txt",[1,1],"three\n"),
                 node("separate-implementation","implementation","implementation.md",[2,3],separate),
+                node("outcomes","test","query.json",[1,1],query),
                 verifier,
             ],"edges":[
                 link("export-criterion","export-behavior","specifies","explicit"),
@@ -975,6 +978,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
                 link("generated","inline-patch","derives-from","derived"),
                 link("separate-implementation","version-behavior","implements","explicit"),
                 link("named-test","export-criterion","verifies","explicit"),
+                link("outcomes","export-criterion","verifies","explicit"),
             ],
         })
         .to_string(),
@@ -1109,6 +1113,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
     let mut decision = review["selected"].clone();
     decision["candidate"] = deployment.clone();
     decision["stages"][0]["binding"]["candidate"] = deployment;
+    decision["stages"][0]["binding"]["verifier"] = version("outcomes", &hash(query));
     decision["stages"][0]["status"] = json!("unknown");
     decision["stages"][0]["reason"] = json!("signal_only");
     decision["stages"].as_array_mut().unwrap().truncate(1);
@@ -1126,7 +1131,24 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
     let (_, active) = get(&mounted, route).await;
     assert_eq!(active["release_review"]["stages"][0]["correspondence"], "deployment");
     assert_eq!(active["release_review"]["stages"][0]["receipt"]["observation"]["value"]["count"], 3);
+    assert_eq!(active["release_review"]["stages"][0]["verifier_node"], "outcomes");
     assert_eq!(active["verification"]["covered"], json!([]));
+
+    let token = active["freshness_token"].as_str().unwrap();
+    let conditional = format!("{route}&since={token}");
+    let query_path = root.join("query.json");
+    std::fs::write(&query_path, format!("{query}\n")).unwrap();
+    let (_, changed_query) = get(&mounted, &conditional).await;
+    let stage = &changed_query["release_review"]["stages"][0];
+    assert_eq!(stage["correspondence"], "stale");
+    assert_eq!(stage["receipt"]["observation"]["value"]["count"], 3);
+    assert!(stage["verifier_node"].is_null());
+
+    std::fs::remove_file(&query_path).unwrap();
+    let (_, missing_query) = get(&mounted, &conditional).await;
+    let stage = &missing_query["release_review"]["stages"][0];
+    assert_eq!(stage["correspondence"], "unknown");
+    assert!(stage["verifier_node"].is_null());
 
     let previous = journal["readings"][0]["review"]["selected"].take();
     journal["readings"][0]["review"]["history"] = json!([previous]);

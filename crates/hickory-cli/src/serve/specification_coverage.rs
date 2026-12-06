@@ -1726,8 +1726,11 @@ fn release_review(
     let mut stages = Vec::new();
     let mut notices = Vec::new();
     for reading in readings {
-        let Some((target, document)) = reading["target"].as_str().zip(reading["document"].as_str())
-        else {
+        let (Some(target), Some(document), Some(query)) = (
+            reading["target"].as_str(),
+            reading["document"].as_str(),
+            reading["query"].as_str(),
+        ) else {
             continue;
         };
         let Some((node, _)) = nodes.get(target) else {
@@ -1739,7 +1742,7 @@ fn release_review(
             continue;
         }
         if let Some(message) = reading["notice"].as_str() {
-            notices.push(json!({"target":target,"query":reading["query"],"message":message}));
+            notices.push(json!({"target":target,"query":query,"message":message}));
         }
         let review = verification_review(
             Some(&reading["review"].to_string()),
@@ -1748,17 +1751,39 @@ fn release_review(
             edges,
             observed,
         );
-        if let Some(rows) = review["stages"].as_array() {
-            stages.extend(
-                rows.iter()
-                    .filter(|row| {
-                        row["target"] == target
-                            && row["stage"]["binding"]["criterion"]["source"]["document"]
-                                == document
-                            && row["stage"]["binding"]["candidate"]["kind"] == "deployment"
-                    })
-                    .cloned(),
-            );
+        let Some(rows) = review["stages"].as_array() else {
+            continue;
+        };
+        let query_digest = edges
+            .iter()
+            .find(|(edge, _)| {
+                edge.from == query && edge.to == target && edge.relationship == Relationship::Verifies
+                    && edge.claim == Claim::Explicit
+            })
+            .and_then(|_| nodes.get(query))
+            .and_then(|(node, _)| node.anchor.as_ref())
+            .and_then(|anchor| observed.file(anchor.path()))
+            .map(|(_, digest, ..)| digest.as_str());
+        for row in rows {
+            let binding = &row["stage"]["binding"];
+            if row["target"] != target || binding["criterion"]["source"]["document"] != document
+                || binding["candidate"]["kind"] != "deployment" || binding["verifier"]["id"] != query
+            {
+                continue;
+            }
+            let query_matches = query_digest.is_some_and(|digest| binding["verifier"]["revision"] == digest);
+            let mut row = row.clone();
+            if row["correspondence"] == "deployment" {
+                row["correspondence"] = json!(match query_digest {
+                    Some(_) if query_matches => "deployment",
+                    Some(_) => "stale",
+                    None => "unknown",
+                });
+            }
+            if !query_matches {
+                row["verifier_node"] = Value::Null;
+            }
+            stages.push(row);
         }
     }
     json!({"state":"recorded","stages":stages,"notices":notices})
