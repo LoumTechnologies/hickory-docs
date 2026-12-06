@@ -541,9 +541,10 @@ with the existing restore state. Code style includes informational suggestions.
 Both report proposed changes in Problems without writing them.
 **Package vulnerabilities** uses the .NET 10 SDK and configured NuGet audit
 sources to report known advisories for direct and transitive dependencies in
-the saved project's or solution's existing restore graph. The report appears
-in Terminal. The check leaves dependencies untouched and requires a previous
-restore.
+the saved project's or solution's existing restore graph. **Deprecated packages**
+uses the configured package feeds to report deprecated direct and transitive
+dependencies and include replacements when the feed supplies them. Both reports
+appear in Terminal, require a previous restore, and leave dependencies untouched.
 
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.

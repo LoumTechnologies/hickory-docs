@@ -915,7 +915,10 @@ fn is_solution_extension(extension: &str) -> bool {
 }
 
 const DOTNET_AUDIT_PLATFORM: &str = "NuGet (SDK)";
-const DOTNET_AUDIT_LABEL: &str = "Package vulnerabilities";
+const DOTNET_AUDIT_MODES: [(&str, &str); 2] = [
+    ("Package vulnerabilities", "--vulnerable"),
+    ("Deprecated packages", "--deprecated"),
+];
 const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
 const DOTNET_FORMAT_MODES: [(&str, &str); 2] = [("Whitespace", "whitespace"), ("Code style", "style")];
 
@@ -940,9 +943,9 @@ fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Resul
             configuration: label.into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
         }));
     }
-    choices.push(ProjectBuildConfiguration {
-        configuration: DOTNET_AUDIT_LABEL.into(), platform: DOTNET_AUDIT_PLATFORM.into(), framework: None,
-    });
+    choices.extend(DOTNET_AUDIT_MODES.map(|(label, _)| ProjectBuildConfiguration {
+        configuration: label.into(), platform: DOTNET_AUDIT_PLATFORM.into(), framework: None,
+    }));
     Ok(choices)
 }
 
@@ -1191,12 +1194,15 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         if subcommand == "style" { argv.extend(["--severity".into(), "info".into()]); }
         return Ok((cwd, argv).into());
     }
-    if operation == ProjectBuildOperation::Analyze && configuration.is_some_and(|choice|
-        choice.platform == DOTNET_AUDIT_PLATFORM && choice.configuration == DOTNET_AUDIT_LABEL)
+    if let Some(choice) = configuration.filter(|choice|
+        operation == ProjectBuildOperation::Analyze && choice.platform == DOTNET_AUDIT_PLATFORM)
     {
-        // Query the restored dependency graph and configured audit sources
-        // without triggering an implicit restore or changing dependencies.
-        return restore_with_manifest(path, &["dotnet", "package", "list", "--vulnerable",
+        let report = DOTNET_AUDIT_MODES.into_iter()
+            .find_map(|(label, flag)| (label == choice.configuration).then_some(flag))
+            .ok_or_else(|| anyhow::anyhow!("Choose a supported NuGet check"))?;
+        // NuGet takes one report filter per invocation. Both modes use the
+        // restored graph and avoid an implicit restore.
+        return restore_with_manifest(path, &["dotnet", "package", "list", report,
             "--include-transitive", "--no-restore", "--project"]);
     }
     let mtp = operation == ProjectBuildOperation::Test && uses_microsoft_testing_platform(root, &cwd)?;
@@ -1889,7 +1895,7 @@ mod source_scope_tests {
     }
 
     #[test]
-    fn nuget_audit_is_an_analyze_choice_for_saved_project_and_solution() {
+    fn nuget_reports_are_analyze_choices_for_saved_project_and_solution() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         for (name, source) in [
@@ -1899,14 +1905,19 @@ mod source_scope_tests {
             let manifest = std::path::Path::new(name);
             std::fs::write(root.join(manifest), source).unwrap();
             let reading = crate::project_membership(&root, manifest).unwrap();
-            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
-                .find(|choice| choice.configuration == "Package vulnerabilities").unwrap();
-            assert!(!reading.configurations.contains(choice));
-            let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
-                Some(choice), crate::ProjectBuildOperation::Analyze).unwrap();
-            assert_eq!(plan.cwd, root);
-            assert_eq!(plan.argv, ["dotnet", "package", "list", "--vulnerable", "--include-transitive",
-                "--no-restore", "--project", root.join(manifest).to_str().unwrap()]);
+            for (label, flag) in [
+                ("Package vulnerabilities", "--vulnerable"),
+                ("Deprecated packages", "--deprecated"),
+            ] {
+                let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                    .find(|choice| choice.configuration == label).unwrap();
+                assert!(!reading.configurations.contains(choice));
+                let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                    Some(choice), crate::ProjectBuildOperation::Analyze).unwrap();
+                assert_eq!(plan.cwd, root);
+                assert_eq!(plan.argv, ["dotnet", "package", "list", flag, "--include-transitive",
+                    "--no-restore", "--project", root.join(manifest).to_str().unwrap()]);
+            }
         }
     }
 
