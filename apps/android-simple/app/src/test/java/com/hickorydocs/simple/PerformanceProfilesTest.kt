@@ -198,6 +198,9 @@ class PerformanceProfilesTest {
         val remaining = engine.compareProfileScopes(first, second, offset = comparison.getInt("next"))
             .getJSONArray("rows")
         assertEquals(2, remaining.length())
+        val filtered = engine.compareProfileScopes(first, second, filter = " REMOVED ")
+        assertEquals(1, filtered.getInt("total"))
+        assertEquals("removed", filtered.getJSONArray("rows").getJSONObject(0).getJSONObject("frame").getString("name"))
         for (index in 0 until remaining.length()) {
             val row = remaining.getJSONObject(index)
             assertTrue(row.isNull("self_delta"))

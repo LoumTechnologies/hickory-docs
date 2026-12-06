@@ -62,7 +62,9 @@ process instance and collector version. Types missing from either snapshot
 have unavailable changes. Capture a new baseline if an earlier snapshot
 lacks the process identity needed for comparison. In the browser, use
 **Find compared types** to search both snapshots by type name, or choose
-**Show more comparison rows** to continue through the results.
+**Show more comparison rows** to continue through the results. On Apple and
+Android, enter a name in the comparison's filter field before choosing
+**Compare snapshots**, then use the existing page controls.
 
 ## Profile a running Go service
 

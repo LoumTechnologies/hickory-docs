@@ -178,12 +178,17 @@ struct PerformanceComparison: Decodable {
 
     static let pageSize = 100
 
-    static func request(first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int) throws -> [String: Any] {
+    static func request(first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int,
+                        filter: String = "") throws -> [String: Any] {
         guard !exactUTF8(first.id, second.id), first.index >= 0, second.index >= 0, offset >= 0 else {
             throw EngineError(message: "Choose two distinct runs and their measured scopes.")
         }
-        return ["action": first.heapSnapshot ? "compare-heap" : "compare", "id": first.id, "other": second.id,
-                "thread": first.index, "right_thread": second.index, "offset": offset, "limit": pageSize]
+        var payload: [String: Any] = ["action": first.heapSnapshot ? "compare-heap" : "compare",
+            "id": first.id, "other": second.id, "thread": first.index, "right_thread": second.index,
+            "offset": offset, "limit": pageSize]
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty { payload["comparison_filter"] = query }
+        return payload
     }
 }
 
@@ -220,9 +225,9 @@ extension Engine {
     }
 
     func comparePerformanceScopes(
-        first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int
+        first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int, filter: String = ""
     ) async throws -> PerformanceComparison {
-        let payload = try PerformanceComparison.request(first: first, second: second, offset: offset)
+        let payload = try PerformanceComparison.request(first: first, second: second, offset: offset, filter: filter)
         let result: PerformanceComparison = try await request("POST", "/api/performance", body: payload)
         guard exactUTF8(result.left, first.id), exactUTF8(result.right, second.id),
               exactUTF8(result.left_scope, first.name), exactUTF8(result.right_scope, second.name) else {
@@ -644,6 +649,7 @@ private enum PerformanceCaptureKind { case project, service, process }
     @State private var secondIndex: Int?
     @State private var scopes: [RetainedPerformanceRun.Scope] = []
     @State private var scopeOwner: String?
+    @State private var query = ""
     @State private var request: Page?
     @State private var displayed: (Page, PerformanceComparison)?
     @State private var notice = ""
@@ -651,11 +657,13 @@ private enum PerformanceCaptureKind { case project, service, process }
     private struct Page: Equatable {
         let scope: PerformanceScopeChoice
         let offset: Int
+        let filter: String
         private let ticket = UUID()
 
-        init(scope: PerformanceScopeChoice, offset: Int) {
+        init(scope: PerformanceScopeChoice, offset: Int, filter: String) {
             self.scope = scope
             self.offset = offset
+            self.filter = filter
         }
     }
 
@@ -685,8 +693,10 @@ private enum PerformanceCaptureKind { case project, service, process }
                         }
                     }.onChange(of: secondIndex) { _, _ in request = nil; displayed = nil; notice = "" }
                     if let index = secondIndex, scopes.indices.contains(index) {
-                        Button("Compare scope costs") {
-                            request = Page(scope: .init(id: secondID, index: index, name: scopes[index].name), offset: 0)
+                        TextField(first.heapSnapshot ? "Filter compared types" : "Filter compared functions", text: $query)
+                        Button(first.heapSnapshot ? "Compare snapshots" : "Compare scope costs") {
+                            request = Page(scope: .init(id: secondID, index: index, name: scopes[index].name),
+                                offset: 0, filter: query.trimmingCharacters(in: .whitespacesAndNewlines))
                         }
                     }
                 }
@@ -705,6 +715,7 @@ private enum PerformanceCaptureKind { case project, service, process }
         secondIndex = nil
         scopeOwner = nil
         scopes = []
+        query = ""
         request = nil
         displayed = nil
         notice = ""
@@ -728,7 +739,8 @@ private enum PerformanceCaptureKind { case project, service, process }
         guard let page = request, current() else { return }
         notice = "Comparing profiles…"
         do {
-            let result = try await engine.comparePerformanceScopes(first: first, second: page.scope, offset: page.offset)
+            let result = try await engine.comparePerformanceScopes(first: first, second: page.scope,
+                offset: page.offset, filter: page.filter)
             guard current(), !Task.isCancelled, request == page else { return }
             displayed = (page, result)
             notice = ""
@@ -745,15 +757,18 @@ private enum PerformanceCaptureKind { case project, service, process }
             Text(sameSources ? "Same source revision" : "Different source revisions")
         }
         Text(result.scope).font(.caption)
+        if !page.filter.isEmpty {
+            Text(result.rows.isEmpty ? "No matches for “\(page.filter)”" : "Matches for “\(page.filter)”")
+        }
         if !result.rows.isEmpty {
             Text("Showing \(page.offset + 1)–\(page.offset + result.rows.count) of \(result.total)")
         }
         HStack {
             Button("Previous page") {
-                request = Page(scope: page.scope, offset: max(0, page.offset - PerformanceComparison.pageSize))
+                request = Page(scope: page.scope, offset: max(0, page.offset - PerformanceComparison.pageSize), filter: page.filter)
             }.disabled(page.offset == 0)
             Button("Next page") {
-                if let next = result.next { request = Page(scope: page.scope, offset: next) }
+                if let next = result.next { request = Page(scope: page.scope, offset: next, filter: page.filter) }
             }.disabled(result.next == nil)
         }
         ForEach(result.rows.indices, id: \.self) { index in

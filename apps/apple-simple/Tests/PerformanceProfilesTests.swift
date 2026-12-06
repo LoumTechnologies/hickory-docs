@@ -59,6 +59,10 @@ import XCTest
         XCTAssertEqual(request["thread"] as? Int, 1)
         XCTAssertEqual(request["right_thread"] as? Int, 3)
         XCTAssertEqual(request["offset"] as? Int, 100)
+        XCTAssertNil(request["comparison_filter"])
+        let filtered = try PerformanceComparison.request(first: first, second: second, offset: 100, filter: " Heap.Buffer ")
+        XCTAssertEqual(filtered["comparison_filter"] as? String, "Heap.Buffer")
+        XCTAssertEqual(filtered["offset"] as? Int, 100)
         XCTAssertThrowsError(try PerformanceComparison.request(first: first, second: first, offset: 0))
 
         let wire = """

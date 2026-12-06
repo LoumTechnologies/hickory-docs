@@ -23,6 +23,8 @@ Compare starting from a measured scope. Choose the second run and scope
 explicitly, since thread names can change between captures. The engine checks
 measurements for compatibility and reports the source identities. Page through
 its cost differences and leave missing values unavailable.
+Submit a name filter with the scope choice. The request page keeps that filter
+when paging and uses a fresh identity when a new filter is submitted.
 
 Read caller paths on demand when the engine advertises them for the report. Drill into one
 branch at a time and use the recorded weights for that path. Closing the
@@ -497,12 +499,14 @@ internal data class ProfileScopeChoice(val run: String, val index: Int, val name
 
 internal suspend fun Engine.compareProfileScopes(
     left: ProfileScopeChoice, right: ProfileScopeChoice, offset: Int = 0, limit: Int = PROFILE_COMPARISON_PAGE_SIZE,
+    filter: String = "",
 ): JSONObject {
     require(left.run != right.run && left.index >= 0 && right.index >= 0 && offset >= 0)
     val result = request("POST", "/api/performance", JSONObject()
         .put("action", if (left.heapSnapshot) "compare-heap" else "compare").put("id", left.run).put("other", right.run)
         .put("thread", left.index).put("right_thread", right.index)
-        .put("offset", offset).put("limit", limit))
+        .put("offset", offset).put("limit", limit)
+        .put("comparison_filter", filter.trim().takeIf { it.isNotEmpty() }))
     check(result.optString("left") == left.run && result.optString("right") == right.run &&
         result.optString("left_scope") == left.name && result.optString("right_scope") == right.name) {
         "The engine returned a different comparison. Refresh the retained runs."
@@ -511,7 +515,8 @@ internal suspend fun Engine.compareProfileScopes(
 }
 
 private data class ProfileComparisonPage(
-    val right: ProfileScopeChoice, val offset: Int = 0, val request: java.util.UUID = java.util.UUID.randomUUID(),
+    val right: ProfileScopeChoice, val offset: Int = 0, val filter: String = "",
+    val request: java.util.UUID = java.util.UUID.randomUUID(),
 )
 
 @Composable
@@ -522,6 +527,7 @@ private fun ProfileComparisonView(
     var otherId by remember { mutableStateOf<String?>(null) }
     var options by remember(otherId) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedIndex by remember(otherId) { mutableStateOf<Int?>(null) }
+    var query by remember(otherId) { mutableStateOf("") }
     var page by remember(otherId) { mutableStateOf<ProfileComparisonPage?>(null) }
     var result by remember(otherId) { mutableStateOf<Pair<ProfileComparisonPage, JSONObject>?>(null) }
     var notice by remember(otherId) { mutableStateOf("") }
@@ -547,7 +553,7 @@ private fun ProfileComparisonView(
         result = null
         notice = "Comparing profiles…"
         try {
-            val reply = engine.compareProfileScopes(first, requested.right, requested.offset)
+            val reply = engine.compareProfileScopes(first, requested.right, requested.offset, filter = requested.filter)
             if (current() && page == requested && otherId == requested.right.run) {
                 result = requested to reply
                 notice = ""
@@ -561,7 +567,7 @@ private fun ProfileComparisonView(
     }
 
     AlertDialog(onDismissRequest = close, title = { Text("Compare performance profiles") }, text = {
-        key(otherId, page?.offset) {
+        key(otherId, page?.filter, page?.offset) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
                 item { Text("First scope: ${first.name} · ${first.run.take(8)}") }
                 if (otherId == null) {
@@ -594,9 +600,16 @@ private fun ProfileComparisonView(
                     val index = selectedIndex
                     val id = otherId
                     if (id != null && index != null) item {
-                        TextButton(onClick = {
-                            page = ProfileComparisonPage(ProfileScopeChoice(id, index, options[index].getString("name")))
-                        }) { Text("Compare scope costs") }
+                        Column {
+                            OutlinedTextField(query, { query = it }, singleLine = true,
+                                label = { Text(if (first.heapSnapshot) "Filter compared types" else "Filter compared functions") })
+                            TextButton(onClick = {
+                                page = ProfileComparisonPage(
+                                    ProfileScopeChoice(id, index, options[index].getString("name")),
+                                    filter = query.trim(),
+                                )
+                            }) { Text(if (first.heapSnapshot) "Compare snapshots" else "Compare scope costs") }
+                        }
                     }
                 }
                 if (notice.isNotEmpty()) item { Text(notice) }
@@ -611,6 +624,9 @@ private fun ProfileComparisonView(
                             Text(if (compared.getBoolean("same_sources")) "Same source revision" else "Different source revisions")
                         }
                         Text(compared.getString("scope"))
+                        if (shown.filter.isNotEmpty()) {
+                            Text(if (rows.isEmpty()) "No matches for “${shown.filter}”" else "Matches for “${shown.filter}”")
+                        }
                         if (rows.isNotEmpty()) Text("Showing ${shown.offset + 1}–${shown.offset + rows.size} of ${compared.getInt("total")}")
                     }
                     items(rows) { row ->
@@ -1200,6 +1216,9 @@ class PerformanceProfilesTest {
         val remaining = engine.compareProfileScopes(first, second, offset = comparison.getInt("next"))
             .getJSONArray("rows")
         assertEquals(2, remaining.length())
+        val filtered = engine.compareProfileScopes(first, second, filter = " REMOVED ")
+        assertEquals(1, filtered.getInt("total"))
+        assertEquals("removed", filtered.getJSONArray("rows").getJSONObject(0).getJSONObject("frame").getString("name"))
         for (index in 0 until remaining.length()) {
             val row = remaining.getJSONObject(index)
             assertTrue(row.isNull("self_delta"))
