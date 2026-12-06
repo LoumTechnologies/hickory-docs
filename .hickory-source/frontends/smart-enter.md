@@ -359,6 +359,7 @@ resource shared by Apple and Android.
         "sh",
         "bash",
         "zsh",
+        "bats",
         "ksh",
         "shellscript"
       ],

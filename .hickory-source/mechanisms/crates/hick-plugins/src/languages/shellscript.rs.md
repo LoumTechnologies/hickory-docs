@@ -15,6 +15,11 @@ Use the host's POSIX shell for `.sh` and Bash for `.bash`. The chosen
 interpreter receives the script as a file and profile arguments as separate
 values. The same declaration supplies Run to each editor.
 
+Bats files share shell highlighting and indentation. Their own provider
+recognizes test declarations and sends a single workspace-relative file to
+Bats with a literal, anchored name filter. Prefix the file argument with
+`./` so a name beginning with a hyphen cannot become a runner option.
+
 <storycode:copy id="f-700135e00e99-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -42,6 +47,48 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+pub static BATS_PLUGIN: Plugin = Plugin {
+    id: "bats",
+    languages: &["bats"],
+    interfaces: &[
+        Interface::Syntax {
+            file_names: &[],
+            extensions: &[("bats", "bats", crate::routing::Highlight::Editor)],
+        },
+        Interface::TestRunner {
+            plan: bats_command,
+            detect: Some(testing::candidates::bats),
+            debug: None,
+            scope: testing::Scope::File,
+        },
+    ],
+};
+
+fn bats_command(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    name: &str,
+) -> Result<testing::TestCommand, String> {
+    let source = file.strip_prefix(root).map_err(|_| "Bats source is outside the workspace")?;
+    if !source.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("bats")) {
+        return Err("Select a saved .bats test file".into());
+    }
+    let mut argv = vec!["bats".into(), "--tap".into()];
+    if !name.is_empty() {
+        let mut pattern = String::from("^");
+        for ch in name.chars() {
+            if r".^$|()[]*+?{}\".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('$');
+        argv.extend(["--filter".into(), pattern]);
+    }
+    argv.push(format!("./{}", source.display()));
+    Ok(testing::TestCommand { title: "Bats".into(), cwd: root.to_path_buf(), argv })
+}
 
 fn script_command(path: &std::path::Path) -> Vec<String> {
     let interpreter = if path.extension().and_then(|ext| ext.to_str())

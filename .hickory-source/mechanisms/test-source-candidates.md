@@ -172,6 +172,11 @@ Lua uses the syntax tree to read literal Busted `it` declarations. Follow
 `describe` callback bodies outward to form the runner's space-separated name.
 Comments, escaped labels and dynamic groups require runner discovery.
 
+Bats preprocesses declarations line by line before Bash parses the result.
+Recognize ordinary quoted `@test` descriptions and explicit Bash functions
+with a `# @test` marker. These are static candidates. Dynamic registrations
+remain the runner's responsibility.
+
 <ui:copy id="test-source-python-candidates">
 /// Match statically named tests and describe groups whose callbacks directly
 /// contain their declarations. Dynamic contexts have no proven runner name.
@@ -189,6 +194,39 @@ fn busted_call<'a>(node: Node<'_>, source: &'a str, callee: &str) -> Option<&'a 
     }
     let value = text(label.child_by_field_name("content")?, source)?;
     (!value.is_empty() && !value.contains('\\') && !value.chars().any(char::is_control)).then_some(value)
+}
+
+/// Bats recognizes line declarations before normal Bash parsing. Match
+/// ordinary quoted descriptions and the explicit Bash comment syntax.
+pub fn bats(_language: &str, source: &str) -> Result<CandidateScan, String> {
+    if source.len() > 2 * 1024 * 1024 {
+        return Err("Source test analysis supports up to 2 MiB. Narrow the Bats file.".into());
+    }
+    static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r#"^[ \t]*@test[ \t]+(?:"([^"]+)"|'([^']+)')[ \t]+\{"#).unwrap()
+    });
+    static FUNCTION: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\(\))?[ \t]+\{[ \t]+#[ \t]*@test[ \t]*$").unwrap()
+    });
+    let mut start = 0;
+    let mut found = Vec::new();
+    for line in source.split_inclusive('\n') {
+        let row = line.trim_end_matches(['\r', '\n']);
+        let name = HEADER.captures(row).and_then(|m| m.get(1).or_else(|| m.get(2)))
+            .or_else(|| FUNCTION.captures(row).and_then(|m| m.get(1)));
+        if let Some(label) = name.filter(|m| !m.as_str().chars().any(char::is_control)) {
+            let value = label.as_str().to_owned();
+            found.push(Found {
+                byte: start + label.start(),
+                name: value.clone(),
+                filter: Some(value),
+                confidence: Confidence::Heuristic,
+            });
+            if found.len() > 10000 { break; }
+        }
+        start += line.len();
+    }
+    finish(source, found, false, vec!["Static Bats declarations only. Dynamically registered cases need runner discovery.".into()])
 }
 
 pub fn lua(_language: &str, source: &str) -> Result<CandidateScan, String> {
@@ -295,6 +333,15 @@ separate from runner discovery and retain the qualified name without executing
 imports or test code.
 
 <ui:copy id="test-source-python-witness">
+    #[test]
+    fn bats_candidates_cover_both_static_header_forms_and_literal_names() {
+        let source = "# @test \"comment\": ignored\r\n  @test \"adds [1]+$\" {\r\n  :\r\n}\r\nfunction valid_case { # @test\r\n  :\r\n}\r\n";
+        let facts = detect("bats", source).unwrap();
+        assert_eq!(facts.candidates.iter().map(|test| (test.line, test.name_filter.as_deref())).collect::<Vec<_>>(),
+            [(2, Some(r"adds [1]+$")), (5, Some("valid_case"))]);
+        assert!(!facts.syntax_complete);
+    }
+
     #[test]
     fn lua_busted_names_follow_static_describe_contexts() {
         let source = r#"

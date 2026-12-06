@@ -7,6 +7,7 @@
 // language claims a grammar it has not bound.
 
 export type RoutedLanguageId =
+  | "bats"
   | "c"
   | "cpp"
   | "csharp"
@@ -50,6 +51,7 @@ export type RoutedLanguageId =
 
 /** Every routed language id, sorted. */
 export const ROUTED_LANGUAGE_IDS: readonly RoutedLanguageId[] = [
+  "bats",
   "c",
   "cpp",
   "csharp",
@@ -140,6 +142,7 @@ export const EXTENSION_TO_LANGUAGE: Readonly<Record<string, RoutedLanguageId>> =
   "sh": "shellscript",
   "bash": "shellscript",
   "zsh": "shellscript",
+  "bats": "bats",
   "r": "r",
   "dart": "dart",
   "xml": "xml",
@@ -165,6 +168,7 @@ export const FILE_NAME_TO_LANGUAGE: Readonly<Record<string, RoutedLanguageId>> =
 
 /** Languages the editor is expected to draw with a grammar. */
 export const HIGHLIGHTED_LANGUAGES: readonly RoutedLanguageId[] = [
+  "bats",
   "c",
   "cpp",
   "csharp",
@@ -248,6 +252,7 @@ export const RUN_ONLY_SCRIPT_EXTENSIONS: readonly string[] = [
 
 /** Declared providers; this does not claim tools are installed or running. */
 export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {
+  "bats": ["Syntax", "TestRunner"],
   "c": ["Build", "Syntax", "Lsp", "Dap"],
   "cpp": ["ProjectMembers", "Build", "Syntax", "Lsp", "Dap"],
   "csharp": ["Scaffold", "Project", "ProjectMembers", "ProjectPackages", "ImportOrganizer", "Build", "TestRunner", "TypedClient", "Syntax", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "Profiling", "CodeModel", "Runtime"],

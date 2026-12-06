@@ -301,6 +301,7 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &terraform::PLUGIN,
     &dockerfile::PLUGIN,
     &shellscript::PLUGIN,
+    &shellscript::BATS_PLUGIN,
     &r::PLUGIN,
     &dart::PLUGIN,
     &xml::PLUGIN,

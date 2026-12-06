@@ -38,7 +38,7 @@ import { plugin as html } from "./html";
 import { plugin as css } from "./css";
 import { plugin as sql } from "./sql";
 import { plugin as php } from "./php";
-import { plugin as shellscript } from "./shellscript";
+import { bats, plugin as shellscript } from "./shellscript";
 import { plugin as csharp } from "./csharp";
 import { plugin as xml } from "./xml";
 import { plugin as go } from "./go";
@@ -60,7 +60,7 @@ import { plugin as yaml } from "./yaml";
 import { plugin as nix } from "./nix";
 import { plugin as zig } from "./zig";
 
-export const UI_LANGUAGE_PLUGINS: readonly LanguageUiPlugin[] = [elixir, haskell, terraform, dockerfile, scss, less, python, javascript, javascriptreact, typescript, typescriptreact, rust, json, markdown, html, css, sql, php, shellscript, csharp, xml, go, java, c, cpp, kotlin, scala, dart, ruby, swift, lua, groovy, r, fsharp, vb, toml, yaml, nix, zig];
+export const UI_LANGUAGE_PLUGINS: readonly LanguageUiPlugin[] = [elixir, haskell, terraform, dockerfile, scss, less, python, javascript, javascriptreact, typescript, typescriptreact, rust, json, markdown, html, css, sql, php, shellscript, bats, csharp, xml, go, java, c, cpp, kotlin, scala, dart, ruby, swift, lua, groovy, r, fsharp, vb, toml, yaml, nix, zig];
 </storycode:copy>
 <a id="f-84adcd7173b4-UI_LANGUAGE_ALIASES"></a>
 ### `UI_LANGUAGE_ALIASES`

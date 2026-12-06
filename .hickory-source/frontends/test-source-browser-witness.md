@@ -188,6 +188,27 @@ def ruby_program_flow(driver, root, path, source, fixture):
         assert not (root/".hick-launch.json").exists()
     print("PASS standalone Ruby Debug: source pause, profile inputs, Watch, process exit, unchanged editor and saved source")
 
+def prepare_bats(root):
+    target = "spec/-a space.bats"
+    script = """@test "literal [1]+$" {
+  [ 2 -eq 2 ]
+}
+@test "literal 1$" {
+  echo BATS_SIBLING_RAN >&3
+  return 1
+}
+function regular_case { # @test
+  echo BATS_SIBLING_RAN >&3
+  return 1
+}
+"""
+    source = f'<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n<h:file path="{target}">\n{script}</h:file>\n</h:doc>\n'
+    path = "Bats.md"
+    (root/path).write_text(source)
+    (root/target).parent.mkdir()
+    (root/target).write_text(script)
+    return path, source, target, script
+
 def prepare_busted(root):
     target = "spec/a space_spec.lua"
     script = """describe("Outer", function()
@@ -241,6 +262,7 @@ def prepare_run_only_scripts(root, *, fsharp):
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    bats="--bats" in sys.argv
     busted="--busted" in sys.argv
     fsharp_script="--fsharp-script" in sys.argv
     run_only=fsharp_script or "--lua-shell-scripts" in sys.argv
@@ -258,8 +280,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if busted:
-            path,source,test_path,test_source=prepare_busted(root)
+        if bats or busted:
+            prepare = prepare_bats if bats else prepare_busted
+            path,source,test_path,test_source=prepare(root)
         elif run_only:
             path,source,script_runs=prepare_run_only_scripts(root,fsharp=fsharp_script)
         elif ruby_program:
@@ -316,25 +339,29 @@ Use adjacent one-line tests to exercise a test action beside an existing debug a
                     print("DEBUG UI",driver.act("debug-diagnostics"),flush=True)
                     raise
                 return
-            if busted or minitest and not minitest_debug:
+            if bats or busted or minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)
-                name="Outer Nested chosen [1]+" if busted else "Example::Chosen#test_shared"
+                name = "literal [1]+$" if bats else ("Outer Nested chosen [1]+" if busted else "Example::Chosen#test_shared")
                 gutter=driver.act("source-tests-gutter",name=name)
                 assert gutter["before"]==gutter["after"],gutter
                 driver.act("source-tests-run")
                 deadline=time.monotonic()+30
                 while time.monotonic()<deadline:
                     result=driver.act("source-tests-refresh-run")["text"]
-                    expected_output = ("CHOSEN_BUSTED_RAN", "1 success / 0 failures / 0 errors") if busted else (
-                        "CHOSEN_MINITEST_RAN", "1 runs, 1 assertions, 0 failures")
+                    if bats:
+                        expected_output = ("1..1", "ok 1 literal [1]+$")
+                    elif busted:
+                        expected_output = ("CHOSEN_BUSTED_RAN", "1 success / 0 failures / 0 errors")
+                    else:
+                        expected_output = ("CHOSEN_MINITEST_RAN", "1 runs, 1 assertions, 0 failures")
                     if all(fragment in result for fragment in expected_output):
                         break
                     time.sleep(.2)
                 else:
                     raise AssertionError(result)
-                if busted:
-                    assert "BUSTED_SIBLING_RAN" not in result
+                if bats or busted:
+                    assert "BATS_SIBLING_RAN" not in result and "BUSTED_SIBLING_RAN" not in result
                     assert (root/test_path).read_text()==test_source
                 else:
                     assert not (root/"ruby-sibling-ran.txt").exists()
@@ -344,8 +371,8 @@ Use adjacent one-line tests to exercise a test action beside an existing debug a
                 assert driver.act("editor-is-retained",path=path)
                 assert driver.act("editor-size",path=path)==size
                 assert (root/path).read_text()==source
-                print("PASS authored Lua Busted: exact nested filter, retained editor and saved source" if busted else
-                    "PASS authored Ruby Minitest: exact class filter, retained editor and saved source")
+                framework = "Bats" if bats else ("Lua Busted" if busted else "Ruby Minitest")
+                print(f"PASS authored {framework}: exact filter, retained editor and saved source")
                 return
             if debug:
                 try:

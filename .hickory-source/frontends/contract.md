@@ -57,6 +57,12 @@ coverage bridge. It verified retained run history, the exact failure declaration
 mapped authoring navigation and refusal after a draft edit. Native text state,
 selection, scroll and saved fixture bytes were preserved.
 
+Bats test files offer source test actions through the shared runner. The static
+detector recognizes quoted `@test` descriptions and Bash functions marked
+`# @test`. A Chromium replay selected a test with regular-expression
+punctuation from a Markdown-authored file, excluded the sibling bodies, and
+preserved the saved Bash test and the editor geometry.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing
