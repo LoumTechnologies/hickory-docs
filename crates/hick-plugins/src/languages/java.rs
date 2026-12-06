@@ -958,23 +958,28 @@ fn gradle_command_prefix(directory: &Path) -> anyhow::Result<Vec<String>> {
     Ok(vec![runner, "--project-dir".into(), path.into(), "--console=plain".into()])
 }
 
-const GRADLE_CHECKSTYLE_INIT: &str = r#"import org.gradle.api.plugins.quality.Checkstyle
+const GRADLE_ANALYZE_INIT: &str = r#"import org.gradle.api.plugins.quality.Checkstyle
+import org.gradle.api.plugins.quality.Pmd
 
 gradle.projectsEvaluated {
     def root = gradle.rootProject
-    root.tasks.register('hickoryAnalyzeCheckstyle') {
+    root.tasks.register('hickoryAnalyze') {
         def checks = root.allprojects.collectMany { project ->
-            project.tasks.withType(Checkstyle).findAll { it.enabled }
-        }
+            project.tasks.withType(Checkstyle).toList() + project.tasks.withType(Pmd).toList()
+        }.findAll { it.enabled }
         checks.each { check ->
-            check.showViolations = true
+            if (check instanceof Checkstyle) {
+                check.showViolations = true
+            } else {
+                check.consoleOutput = true
+            }
             check.outputs.upToDateWhen { false }
             check.outputs.doNotCacheIf('Hickory needs fresh console findings') { true }
         }
         dependsOn(checks)
         doLast {
             if (checks.empty) {
-                throw new GradleException('This Gradle build has no enabled Checkstyle tasks.')
+                throw new GradleException('This Gradle build has no enabled Checkstyle or PMD tasks.')
             }
         }
     }
@@ -991,10 +996,10 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
         ProjectBuildOperation::Test => argv.push("test".into()),
         ProjectBuildOperation::Analyze => {
-            argv.extend(["--no-configuration-cache", "--continue", ":hickoryAnalyzeCheckstyle"].map(str::to_owned));
+            argv.extend(["--no-configuration-cache", "--continue", ":hickoryAnalyze"].map(str::to_owned));
             let mut plan = ManifestCommand::from((directory.to_owned(), argv));
             plan.input = Some(crate::ManifestCommandInput {
-                flag: "--init-script", filename: "hickory-checkstyle.gradle", contents: GRADLE_CHECKSTYLE_INIT,
+                flag: "--init-script", filename: "hickory-analyze.gradle", contents: GRADLE_ANALYZE_INIT,
             });
             return Ok(plan);
         }
@@ -1012,6 +1017,7 @@ fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let caret = carets.next();
         if let Some(diagnostic) = header.strip_prefix("[ant:checkstyle] ")
             .and_then(checkstyle_console_diagnostic)
+            .or_else(|| gradle_pmd_diagnostic(header))
             .or_else(|| gradle_kotlin_diagnostic(header))
             .or_else(|| gradle_javac_diagnostic(header, caret?))
         {
@@ -1020,6 +1026,20 @@ fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         }
     }
     rows.into_iter().collect()
+}
+
+fn gradle_pmd_diagnostic(header: &str) -> Option<BuildDiagnostic> {
+    static TEXT_ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.java):([0-9]+):\t([a-zA-Z0-9_]+):\t(.+)$").unwrap()
+    });
+    let row = TEXT_ROW.captures(header)?;
+    if !Path::new(&row[1]).is_absolute() { return None; }
+    let line = row[2].parse::<u32>().ok().filter(|line| *line > 0)?;
+    // The text renderer carries neither a column nor a severity per rule.
+    Some(BuildDiagnostic {
+        path: row[1].into(), line, column: 1, column_unit: BuildColumnUnit::Utf16,
+        severity: "warning".into(), code: row[3].into(), message: row[4].into(),
+    })
 }
 
 fn gradle_javac_diagnostic(header: &str, caret: &str) -> Option<BuildDiagnostic> {
@@ -1310,11 +1330,25 @@ mod tests {
         let plan = project_members_build_operation(&root, settings, &reading.manifest_hash,
             None, ProjectBuildOperation::Analyze).unwrap();
         assert_eq!(plan.cwd, root);
-        assert_eq!(&plan.argv[4..], ["--no-configuration-cache", "--continue", ":hickoryAnalyzeCheckstyle"]);
+        assert_eq!(&plan.argv[4..], ["--no-configuration-cache", "--continue", ":hickoryAnalyze"]);
         assert_eq!(plan.input.unwrap().flag, "--init-script");
         let build = project_members_build_operation(&root, settings, &reading.manifest_hash,
             None, ProjectBuildOperation::Build).unwrap();
         assert!(build.input.is_none());
+    }
+
+    #[test]
+    fn gradle_pmd_findings_link_to_the_start_of_the_reported_line() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().canonicalize().unwrap().join("src/with spaces.java");
+        let output = format!("{}:2:\tUnusedPrivateMethod:\tUnused method: helper().\nsrc/other.java:2:\tRule:\tRelative path.", file.display());
+        let rows = project_build_diagnostics(Path::new("settings.gradle.kts"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.path, file.to_str().unwrap());
+        assert_eq!((row.line, row.column), (2, 1));
+        assert_eq!((&*row.severity, &*row.code, &*row.message),
+            ("warning", "UnusedPrivateMethod", "Unused method: helper()."));
     }
 
     #[test]

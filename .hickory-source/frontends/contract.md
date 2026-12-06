@@ -356,9 +356,9 @@ build providers.
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
 Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs
 the test task across the selected build and shows Gradle’s results in the terminal.
-Analyze runs enabled Checkstyle tasks in the selected Gradle build, including
-subproject tasks. A build without enabled Checkstyle tasks reports that in
-the terminal. Checkstyle uses the project's rules and can run its normal
+Analyze runs enabled Checkstyle and PMD tasks in the selected Gradle build,
+including subproject tasks. A build without either analyzer reports that in
+the terminal. Both use the project's rules and can run their normal
 compilation prerequisites. Findings appear in Problems.
 The popover links to existing build scripts for literal top-level includes
 with default locations. The settings popover can add or
@@ -367,9 +367,10 @@ arguments, comments and build scripts. A nested include keeps its parent in
 the build. Computed and composite includes or remapped projects are edited
 in the settings file and resolved by Gradle on explicit Build. Gradle runs from the
 selected settings directory, uses its ordinary wrapper when present, and
-shows positioned javac and Kotlin compiler errors and Gradle Checkstyle
-console findings in Problems. Checkstyle findings retain their rule and
-severity, with exact columns verified on lines without tabs. Kotlin reports
+shows positioned javac and Kotlin compiler errors and Gradle analyzer
+findings in Problems. Checkstyle findings retain their rule and severity,
+with exact columns verified on lines without tabs. PMD console findings show
+the rule as a warning and link to the start of the reported line. Kotlin reports
 can jump through a file URI to the compiler's UTF-16 column when the saved
 source still matches the build observation. Java and Kotlin JUnit declarations
 in conventional Gradle or Maven test source sets offer saved-source Run by
