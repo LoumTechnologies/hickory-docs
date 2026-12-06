@@ -168,7 +168,8 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   </>;
 }
 
-interface ProcessProvider { language: string; label: string }
+interface ProcessProfile { id: string; label: string }
+interface ProcessProvider { language: string; label: string; profiles: ProcessProfile[] }
 
 interface ProfilingProcess {
   pid: number;
@@ -179,12 +180,15 @@ interface ProfilingProcess {
 function ProcessSampling({ busy, active, attach, stop }: {
   busy: boolean;
   active: boolean;
-  attach: (language: string, process: ProfilingProcess) => void;
+  attach: (language: string, process: ProfilingProcess, profile: string) => void;
   stop: () => void;
 }) {
   const [providers, setProviders] = useState<ProcessProvider[]>([]);
   const [language, setLanguage] = useState("");
-  const runtime = providers.find(provider => provider.language === language)?.label;
+  const provider = providers.find(item => item.language === language);
+  const runtime = provider?.label;
+  const [profileChoice, setProfileChoice] = useState("");
+  const profile = profileChoice || provider?.profiles[0]?.id;
   const [processes, setProcesses] = useState<ProfilingProcess[]>();
   const [selected, setSelected] = useState("");
   const [loading, setLoading] = useState(false);
@@ -230,6 +234,7 @@ function ProcessSampling({ busy, active, attach, stop }: {
       <label>Runtime<select value={language} disabled={busy || active || !providers.length} onChange={event => {
         revision.current++;
         setLanguage(event.target.value);
+        setProfileChoice("");
         setProcesses(undefined);
         setSelected("");
         setLoading(false);
@@ -247,8 +252,13 @@ function ProcessSampling({ busy, active, attach, stop }: {
             {processes.map(item => <option key={item.pid} value={item.pid}>{item.name} · PID {item.pid}</option>)}
           </select></label>
         : <p role="status">No running {runtime} processes were found for this user.</p>)}
-      <button type="button" className="btn" disabled={busy || active || !process}
-        onClick={() => { if (process) attach(language, process); }}>Start process recording</button>
+      {provider && provider.profiles.length > 1 && <label>Sampling mode
+        <select value={profile} disabled={busy || active} onChange={event => setProfileChoice(event.target.value)}>
+          {provider.profiles.map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}
+        </select>
+      </label>}
+      <button type="button" className="btn" disabled={busy || active || !process || !profile}
+        onClick={() => { if (process && profile) attach(language, process, profile); }}>Start process recording</button>
       <button type="button" className="btn" disabled={busy || !active} onClick={stop}>Stop process recording</button>
     </div>
     {notice && <p role="status">{notice}</p>}
@@ -413,7 +423,8 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     {!sourceTest && <details open><summary>Human or AI browser profiling</summary><div className="coverage-controls"><label>Chrome CDP URL<input value={url} onChange={e => setUrl(e.target.value)} /></label><label>Page URL contains<input value={page} onChange={e => setPage(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("browser-start", { url, selector: page || undefined }); }}>Start browser CPU profile</button><button className="btn" disabled={pending || !active} title={pending ? "An operation is already in progress." : !active ? "Start a profiling session first." : undefined} onClick={() => { void act("stop"); }}>Stop and collect profile</button></div><p>Exercise the selected browser tab yourself or with an AI. No application instrumentation is required for sampling. Inline TypeScript anchors require source maps with matching original contents; unresolved frames remain in the table.</p></details>}
     {!sourceTest && <ProcessSampling busy={pending}
       active={!!active && selected?.mode === "process-profile"}
-      attach={(language, process) => { void act("attach", {
+      attach={(language, process, profile) => { void act("attach", {
+        profile,
         process: { language, pid: process.pid, start_time: process.start_time },
       }); }}
       stop={() => { void act("stop"); }} />}

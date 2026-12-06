@@ -193,9 +193,11 @@ pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
 };
 
 pub(crate) const MANAGED_PROCESS_PROFILING: Interface = Interface::ProcessProfiling {
+    label: ".NET",
     discover: MANAGED_PROCESS_DISCOVERY,
-    recipe: ProcessProfiler {
-        label: ".NET",
+    profiles: &[ProcessProfiler {
+        id: "cpu",
+        label: "CPU samples",
         argv: &["dotnet-trace", "collect", "--process-id", "{pid}", "--format", "Speedscope",
             "--output", "{recording}"],
         version_argv: &["dotnet-trace", "--version"],
@@ -204,7 +206,7 @@ pub(crate) const MANAGED_PROCESS_PROFILING: Interface = Interface::ProcessProfil
         report_name: "trace.speedscope.json",
         recording_name: "trace.nettrace",
         recording: None,
-    },
+    }],
 };
 
 #[cfg(target_os = "linux")]

@@ -414,8 +414,9 @@ pub enum Interface {
         discover: Option<ProcessDiscovery>,
     },
     ProcessProfiling {
+        label: &'static str,
         discover: Option<ProcessDiscovery>,
-        recipe: ProcessProfiler,
+        profiles: &'static [ProcessProfiler],
     },
     Dap {
         candidates: &'static [DebugCandidate],
@@ -1479,6 +1480,7 @@ pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessProfiler {
+    pub id: &'static str,
     pub label: &'static str,
     pub argv: &'static [&'static str],
     pub version_argv: &'static [&'static str],
@@ -1534,10 +1536,10 @@ fn linux_processes_with_runtime(selected: Option<std::num::NonZeroU32>, library:
     Ok(processes)
 }
 
-pub fn process_profiler(language: &str) -> Option<(ProcessDiscovery, &'static ProcessProfiler)> {
+pub fn process_profiling(language: &str) -> Option<(&'static str, ProcessDiscovery, &'static [ProcessProfiler])> {
     match registry().interface(language, InterfaceKind::ProcessProfiling)? {
-        Interface::ProcessProfiling { discover: Some(discover), recipe } =>
-            Some((*discover, recipe)),
+        Interface::ProcessProfiling { label, discover: Some(discover), profiles } if !profiles.is_empty() =>
+            Some((label, *discover, profiles)),
         _ => None,
     }
 }

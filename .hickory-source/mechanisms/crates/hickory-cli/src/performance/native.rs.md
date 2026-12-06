@@ -530,24 +530,27 @@ pub(super) fn process_providers() -> Value {
         .languages(hick_plugins::InterfaceKind::ProcessProfiling).collect();
     languages.sort_unstable();
     for language in languages {
-        if let Some((_, recipe)) = hick_plugins::process_profiler(language) {
-            providers.entry(recipe.label).or_insert(language);
+        if let Some((label, _, profiles)) = hick_plugins::process_profiling(language) {
+            providers.entry(label).or_insert((language, profiles));
         }
     }
-    json!({"providers": providers.into_iter().map(|(label, language)| {
-        json!({"language":language, "label":label})
+    json!({"providers": providers.into_iter().map(|(label, (language, profiles))| {
+        let profiles: Vec<_> = profiles.iter().map(|recipe| {
+            json!({"id":recipe.id, "label":recipe.label})
+        }).collect();
+        json!({"language":language, "label":label, "profiles":profiles})
     }).collect::<Vec<_>>()})
 }
 
 pub(super) fn process_targets(language: &str) -> Result<Value> {
-    let Some((discover, _)) = hick_plugins::process_profiler(language) else {
+    let Some((_, discover, _)) = hick_plugins::process_profiling(language) else {
         return Ok(json!({"available":false, "processes":[]}));
     };
     Ok(json!({"available":true, "processes":discover(None)?}))
 }
 
 fn check_process(target: &ProcessTarget) -> Result<hick_plugins::RunningProcess> {
-    let (discover, _) = hick_plugins::process_profiler(&target.language)
+    let (_, discover, _) = hick_plugins::process_profiling(&target.language)
         .context("Running-process profiling is unavailable for that language on this host")?;
     discover(Some(target.pid))?.into_iter().find(|process| {
         process.pid == target.pid && process.start_time == target.start_time
@@ -557,8 +560,13 @@ fn check_process(target: &ProcessTarget) -> Result<hick_plugins::RunningProcess>
 pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> Result<Plan> {
     let target = request.process.as_ref().context("Choose a running process")?;
     let process = check_process(target)?;
-    let (_, recipe) = hick_plugins::process_profiler(&target.language)
+    let (_, _, profiles) = hick_plugins::process_profiling(&target.language)
         .context("Process sampler unavailable")?;
+    let recipe = match request.profile.as_deref() {
+        Some(id) => profiles.iter().find(|recipe| recipe.id == id)
+            .with_context(|| format!("Unknown process profile {id}"))?,
+        None => &profiles[0],
+    };
     let directory = store::dir(root)?.join(&run.id);
     std::fs::create_dir(&directory)?;
     let report = directory.join(recipe.report_name);
@@ -588,7 +596,14 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
         (render(recipe.argv, &raw_path, 0), None, Vec::new(), None)
     };
     run.identity.collector = recipe.collector.into();
-    run.identity.configuration = "external process sampling".into();
+    // Keep the original configuration for the default CPU mode so prior captures
+    // remain comparable. Other modes have distinct measurement semantics.
+    run.identity.configuration = if recipe.id == "cpu" {
+        "external process sampling".into()
+    } else {
+        format!("external process sampling ({})", recipe.id)
+    };
+    run.environment["profile"] = json!(recipe.id);
     run.identity.scope = format!("process:{}:{}:{}", target.language, pid, process.start_time);
     run.environment["process"] = json!(process);
     let report_path = relative(root, &report);

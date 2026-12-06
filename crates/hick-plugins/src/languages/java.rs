@@ -33,6 +33,33 @@ const JAVA_SOURCE_PROFILER: ProjectProfiler = ProjectProfiler {
     configurations: &[],
 };
 #[cfg(target_os = "linux")]
+const fn java_process_profile(id: &'static str, label: &'static str, export: ProfilerExport) -> ProcessProfiler {
+    ProcessProfiler {
+        id,
+        label,
+        argv: &["jcmd", "{pid}", "JFR.start", "name=hickory-{run}", "settings=profile",
+            "duration={seconds}s", "maxsize=16m", "dumponexit=true", "filename={recording}"],
+        version_argv: &["java", "--version"],
+        collector: "JDK Flight Recorder",
+        format: "jfr-json",
+        report_name: "jfr.json",
+        recording_name: "trace.jfr",
+        recording: Some(ProcessRecording {
+            stop_argv: &["jcmd", "{pid}", "JFR.stop", "name=hickory-{run}", "filename={recording}"],
+            seconds: 60,
+            export: ProfilerExport {
+                recording_argument: |path| {
+                    anyhow::ensure!(!path.to_string_lossy().contains(['\r', '\n', '\\']),
+                        "JFR process recording path contains a diagnostic command delimiter");
+                    (JFR_EXECUTION_EXPORT.recording_argument)(path)
+                },
+                ..export
+            },
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn java_processes(selected: Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>> {
     linux_processes_with_runtime(selected, "libjvm.so")
 }
@@ -43,29 +70,12 @@ pub static PLUGIN: Plugin = Plugin {
     interfaces: &[
         #[cfg(target_os = "linux")]
         Interface::ProcessProfiling {
+            label: "Java",
             discover: Some(java_processes),
-            recipe: ProcessProfiler {
-                label: "Java",
-                argv: &["jcmd", "{pid}", "JFR.start", "name=hickory-{run}", "settings=profile",
-                    "duration={seconds}s", "maxsize=16m", "dumponexit=true", "filename={recording}"],
-                version_argv: &["java", "--version"],
-                collector: "JDK Flight Recorder",
-                format: "jfr-json",
-                report_name: "jfr.json",
-                recording_name: "trace.jfr",
-                recording: Some(ProcessRecording {
-                    stop_argv: &["jcmd", "{pid}", "JFR.stop", "name=hickory-{run}", "filename={recording}"],
-                    seconds: 60,
-                    export: ProfilerExport {
-                        recording_argument: |path| {
-                            anyhow::ensure!(!path.to_string_lossy().contains(['\r', '\n', '\\']),
-                                "JFR process recording path contains a diagnostic command delimiter");
-                            (JFR_EXECUTION_EXPORT.recording_argument)(path)
-                        },
-                        ..JFR_EXECUTION_EXPORT
-                    },
-                }),
-            },
+            profiles: &[
+                java_process_profile("cpu", "CPU samples", JFR_EXECUTION_EXPORT),
+                java_process_profile("allocation", "Allocation samples", JFR_ALLOCATION_EXPORT),
+            ],
         },
         Interface::Structure {
             languages: &["java"],

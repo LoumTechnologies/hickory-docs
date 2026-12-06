@@ -534,7 +534,8 @@ method. A collector warning about damaged stacks must produce a partial report.
 
 The Java attach witness starts a JVM that already records a baseline. It selects
 the JVM through the provider and process APIs, checks that the stopped profile
-contains samples of the busy method, and confirms that both the JVM and its
+contains CPU samples and sampled allocation bytes for the busy method, and
+confirms that both the JVM and its
 baseline recording survive. The workspace path has a space and a comma to
 exercise the diagnostic command's filename handling.
 
@@ -670,7 +671,12 @@ async fn java_attached_profile_preserves_existing_recording() {
     std::fs::write(&source, r#"
 class External {
     static volatile long sink;
-    static void hot() { for (;;) sink++; }
+    static volatile byte[] allocated;
+    static void hot() {
+        for (;;) {
+            if ((sink++ & 2047) == 0) allocated = new byte[4096];
+        }
+    }
     public static void main(String[] args) {
         System.out.println("ready");
         hot();
@@ -687,41 +693,53 @@ class External {
     }).await.unwrap();
 
     let providers = dispatch(&root, req(json!({"action":"attach-providers"}))).await.unwrap();
-    assert!(providers["providers"].as_array().unwrap().contains(&json!({"language":"java","label":"Java"})));
+    let java = providers["providers"].as_array().unwrap().iter()
+        .find(|provider| provider["language"] == "java").unwrap();
+    assert_eq!(java["profiles"], json!([
+        {"id":"cpu","label":"CPU samples"},
+        {"id":"allocation","label":"Allocation samples"},
+    ]));
     let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"java"}))).await.unwrap();
     let target = targets["processes"].as_array().unwrap().iter().find(|process| process["pid"] == pid).unwrap();
-    let running = dispatch(&root, req(json!({"action":"attach", "process":{
+    let selection = |profile| req(json!({"action":"attach", "profile":profile, "process":{
         "language":"java", "pid":pid, "start_time":target["start_time"]
-    }}))).await.unwrap();
-    let id = running["id"].as_str().unwrap();
+    }}));
+    assert!(dispatch(&root, selection(Some("unknown"))).await.is_err());
+    assert_eq!(store::list(&root).unwrap()["total"], 0);
+
     let check = || async {
         let output = tokio::process::Command::new("jcmd")
             .args([pid.to_string(), "JFR.check".into()]).output().await.unwrap();
         assert!(output.status.success());
         String::from_utf8(output.stdout).unwrap()
     };
-    let name = format!("name=hickory-{id}");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !check().await.contains(&name) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }).await.expect("the JVM never started Hickory's recording");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    dispatch(&root, req(json!({"action":"stop","id":id}))).await.unwrap();
-    let run = finished(&root, id).await;
-    assert_eq!(run["status"], "partial", "error={} output={}", run["error"], run["output"]);
-    assert_eq!(run["source_state"], "unknown");
-    assert!(run["mappings"].as_object().unwrap().is_empty());
-    let sampled = run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
-        thread["rows"].as_array().unwrap().iter().any(|row| {
-            row["frame"]["name"].as_str().is_some_and(|name| name.contains("External") && name.contains("hot"))
-                && row["inclusive_weight"].as_f64().unwrap() > 0.
-        })
-    });
-    assert!(sampled, "the recording missed the app workload");
-    assert!(app.try_wait().unwrap().is_none());
-    let active = check().await;
-    assert!(active.contains("name=baseline") && !active.contains(&name), "{active}");
+    for (profile, unit) in [(None, "samples"), (Some("allocation"), "bytes")] {
+        let running = dispatch(&root, selection(profile)).await.unwrap();
+        let id = running["id"].as_str().unwrap();
+        let name = format!("name=hickory-{id}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !check().await.contains(&name) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }).await.expect("the JVM never started Hickory's recording");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        dispatch(&root, req(json!({"action":"stop","id":id}))).await.unwrap();
+        let run = finished(&root, id).await;
+        assert_eq!(run["status"], "partial", "error={} output={}", run["error"], run["output"]);
+        assert_eq!(run["source_state"], "unknown");
+        assert_eq!(run["environment"]["profile"], profile.unwrap_or("cpu"));
+        assert!(run["mappings"].as_object().unwrap().is_empty());
+        let sampled = run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
+            thread["unit"] == unit && thread["rows"].as_array().unwrap().iter().any(|row| {
+                row["frame"]["name"].as_str().is_some_and(|name| name.contains("External") && name.contains("hot"))
+                    && row["inclusive_weight"].as_f64().unwrap() > 0.
+            })
+        });
+        assert!(sampled, "the recording missed the app workload");
+        assert!(app.try_wait().unwrap().is_none());
+        let active = check().await;
+        assert!(active.contains("name=baseline") && !active.contains(&name), "{active}");
+    }
 }
 
 #[cfg(target_os = "linux")]

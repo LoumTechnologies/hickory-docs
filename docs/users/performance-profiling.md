@@ -18,7 +18,9 @@ per-line timings. Inclusive costs overlap; sampling observations are not calls.
 On Linux, open **Running processes** in the performance panel. Choose **.NET**
 or **Java** under **Runtime**, find the processes, then select the app and start
 recording. .NET uses `dotnet-trace` on PATH. Java uses the JDK's `java`, `jcmd`
-and `jfr` tools on PATH, with a 60-second Flight Recorder session.
+and `jfr` tools on PATH, with a 60-second Flight Recorder session. Before
+starting a Java recording, select **CPU samples** or **Allocation samples**.
+Allocation hotspots are weighted in sampled bytes.
 
 Use **Stop process recording** after exercising the app. The app keeps running,
 and other JVM recordings continue independently. The profile carries the process
