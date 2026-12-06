@@ -2566,6 +2566,15 @@ because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target
 project on Unix, including projects with one entry in `TargetFrameworks`. It uses the shared engine and debugger session through the
 existing test Debug action. The browser Test Debug surface offers a target picker for literal multi-target declarations, with the choice bound to the manifest revision. Browser, Apple and Android use the same revision-bound framework choice for named VSTest Run and Debug. A Run that needs a choice returns before building and retains the selected target in its terminal receipt. The original source observation remains authoritative while the choice is visible. Native rendered acceptance, Windows and evaluated multi-target declarations still need verification.
+The 2026-12-06 Linux engine witness used SDK 10.0.401 with .NET
+8.0.31 and 10.0.12 runtimes. It listed six xUnit cases across the two
+frameworks without executing a body. Four reported occurrences had admitted
+declaration links, including the shared declaration in both frameworks.
+The conditional declaration with different positions remained unlocated.
+One selected .NET 8 Run executed exactly the shared case and preserved the
+saved inputs. A separate real netcoredbg witness selected .NET 10 from the
+same two-framework configuration, stopped at the authored Markdown line
+and kept the generated project private.
 On Continue, the debugger transcript includes the selected VSTest case
 summary and assertion diagnostics, and its process receipt uses the
 observed VSTest helper exit.

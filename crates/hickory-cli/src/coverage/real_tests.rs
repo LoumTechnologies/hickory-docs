@@ -1217,6 +1217,83 @@ async fn real_python_root_replacement_retains_outcome_without_foreign_collector_
  assert_eq!(result["status"],"completed","{result}");assert_eq!(result["tests"].as_array().unwrap().len(),1);assert!(!result["evidence"].is_null());assert_eq!(result["authority"],"historical-unverified");assert_eq!(result["source_state"],"historical");for cache in [".hick-cache",".pytest_cache","__pycache__"]{assert!(!root.join(cache).exists(),"Real collector wrote foreign cache {cache}");}assert_eq!(std::fs::read_to_string(moved.join(".hick-cache/collector-relative")).unwrap(),"original");assert!(dispatch_scoped(&root,scope,req(json!({"action":"run","path":".","language":"python"}))).await.is_err());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore="requires .NET SDK 10.0.401, .NET 8 runtime, and pinned xUnit packages"]
+async fn real_vstest_multi_target_discovery_and_named_run() {
+    use crate::serve::source_tests::{self, Request as SourceRequest, RunRequest, RunInput, Selection};
+    use axum::{Json, extract::State};
+    let directory=tempfile::tempdir().unwrap();
+    let root=directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("global.json"),r#"{"sdk":{"version":"10.0.401","rollForward":"disable"}}"#).unwrap();
+    std::fs::write(root.join("Tests.csproj"),r#"<Project Sdk="Microsoft.NET.Sdk">
+        <PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks><IsTestProject>true</IsTestProject><NuGetAudit>false</NuGetAudit></PropertyGroup>
+        <ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/></ItemGroup>
+        </Project>"#).unwrap();
+    let events=root.join(".hick-cache/bodies");
+    let source=r#"using Xunit;
+using System.IO;
+public class Suite {
+    static void Record(string name) {
+        var path=@"__EVENTS__";
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.AppendAllText(path,name+"\n");
+    }
+    [Fact] public void Shared() { Record(System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription); }
+#if NET8_0
+    [Fact] public void Changed() { Record("wrong"); }
+    [Fact] public void EightOnly() { Record("wrong"); }
+#else
+    [Fact] public void Changed() { Record("wrong"); }
+    [Fact] public void TenOnly() { Record("wrong"); }
+#endif
+}
+"#.replace("__EVENTS__",&events.to_str().unwrap().replace('"',"\"\""));
+    std::fs::write(root.join("Tests.cs"),&source).unwrap();
+    std::fs::write(root.join("Tests.md"),format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"Tests.cs\">\n{source}</h:file>\n</h:doc>\n")).unwrap();
+    let before=snapshot(&root).unwrap();
+    let listing=dispatch(&root,req(json!({"action":"discover","path":"Tests.csproj","language":"csharp","source_locations":false}))).await.unwrap();
+    assert_eq!(listing["tests"].as_array().unwrap().len(),6,"{listing}");
+    assert!(!events.exists());
+    let locations=dispatch(&root,req(json!({"action":"discover-source","path":"Tests.csproj","language":"csharp"}))).await.unwrap();
+    assert_eq!(locations["source_state"],"current","{locations}");
+    assert_eq!(locations["source_hashes"],listing["source_hashes"]);
+    let rows=locations["tests"].as_array().unwrap();
+    assert_eq!(rows.len(),4,"{locations}");
+    let shared=rows.iter().filter(|row|row["id"]=="Suite.Shared").collect::<Vec<_>>();
+    assert_eq!(shared.len(),2);
+    assert_eq!(shared[0]["line"],shared[1]["line"]);
+    assert!(rows.iter().all(|row|row["path"]=="Tests.cs"));
+    assert!(rows.iter().any(|row|row["id"]=="Suite.EightOnly"));
+    assert!(rows.iter().any(|row|row["id"]=="Suite.TenOnly"));
+    let line=shared[0]["line"].as_u64().unwrap();
+    assert_eq!(locations["mappings"]["Tests.cs"][line.to_string()],json!({"path":"Tests.md","line":line+2}));
+    assert!(!events.exists(),"Discovery executed a test body");
+    let analysis=SourceRequest{path:"Tests.cs".into(),source:source.clone(),project_entry:None,sources:BTreeMap::new(),capture:false};
+    let facts=source_tests::scan(&root,&analysis).unwrap();
+    let candidate=facts.candidates.iter().find(|item|item.name=="Shared").unwrap();
+    let mut request=RunRequest{version:1,input:RunInput::Saved{},analysis,fingerprint:facts.fingerprint,candidate_id:candidate.id.clone(),selection:Selection::NameFilter{}};
+    let state=crate::serve::prepare(crate::serve::ServeOptions{target:root.clone(),port:0,params:vec![],executor:crate::ExecutorChoice::Local,key_store_path:None,ui_settings_path:None}).await.unwrap().state;
+    let Json(offer)=source_tests::run(State(state.clone()),Json(request.clone())).await.unwrap();
+    assert_eq!(offer["kind"],"framework_choice");
+    assert!(!events.exists());
+    request.input=RunInput::SavedFramework{framework:"net8.0".into(),manifest_hash:offer["plan"]["framework_choices"]["manifest_hash"].as_str().unwrap().into()};
+    let Json(receipt)=source_tests::run(State(state.clone()),Json(request)).await.unwrap();
+    assert_eq!(receipt["target_framework"],"net8.0");
+    let id=receipt["id"].as_str().unwrap();
+    let mut exit=None;
+    for _ in 0..600 {
+        exit=state.terminals.summaries().into_iter().find(|session|session.id==id).and_then(|session|session.exit_code);
+        if exit.is_some() {break;}
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(exit,Some(0),"{receipt}");
+    let bodies=std::fs::read_to_string(events).unwrap();
+    assert!(bodies.trim().starts_with(".NET 8."),"{bodies}");
+    assert_eq!(bodies.lines().count(),1,"{bodies}");
+    assert_eq!(snapshot(&root).unwrap(),before);
+}
+
 #[tokio::test]
 #[ignore="requires .NET SDK10.0.401 and pinned NuGet packages/reachable restore"]
 async fn real_csharp_discovery_failed_coverage_and_failed_only_rerun(){
