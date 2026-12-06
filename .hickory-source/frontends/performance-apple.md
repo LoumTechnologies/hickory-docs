@@ -71,7 +71,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
         let interval_unit: String
         let rows: [Row]
     }
-    struct Report: Decodable { let threads: [Scope] }
+    struct Report: Decodable { let threads: [Scope]; let format: String? }
     struct Mapping: Decodable { let path: String; let line: Int }
     struct Environment: Decodable { let stop_requested: Bool?; let preferred_scope: Int? }
 
@@ -1083,8 +1083,12 @@ private enum PerformanceCaptureKind { case project, service, process }
                 let row = scope.rows[index]
                 VStack(alignment: .leading) {
                     Text(row.frame.name)
-                    Text("Self \(row.self_weight) · inclusive \(row.inclusive_weight)").font(.caption)
-                    Text("Samples \(count(row.samples)) · calls \(count(row.total_calls)) / \(count(row.primitive_calls))").font(.caption)
+                    if run.report?.format == "dotnet-heapstat" {
+                        Text("\(row.self_weight.formatted()) \(scope.unit)").font(.caption)
+                    } else {
+                        Text("Self \(row.self_weight) · inclusive \(row.inclusive_weight)").font(.caption)
+                        Text("Samples \(count(row.samples)) · calls \(count(row.total_calls)) / \(count(row.primitive_calls))").font(.caption)
+                    }
                     if let target = run.target(for: row.frame) {
                         Button("\(target.path):\(target.line)") { open(target) }
                     } else {

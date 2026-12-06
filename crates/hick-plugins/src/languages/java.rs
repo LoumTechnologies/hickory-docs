@@ -44,7 +44,7 @@ const fn java_process_profile(id: &'static str, label: &'static str, export: Pro
         format: "jfr-json",
         report_name: "jfr.json",
         recording_name: "trace.jfr",
-        recording: Some(ProcessRecording {
+        capture: ProcessCapture::Recording(ProcessRecording {
             stop_argv: &["jcmd", "{pid}", "JFR.stop", "name=hickory-{run}", "filename={recording}"],
             seconds: 60,
             export: ProfilerExport {

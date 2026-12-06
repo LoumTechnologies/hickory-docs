@@ -118,6 +118,11 @@ pub struct Report {
 <a id="f-412a741fe5c5-parse"></a>
 ### `parse`
 
+The .NET heap table's Object Bytes column is a representative per-object
+size. Multiply by the displayed count before summing a type's groups. Keep
+the reported counts in their own scope and keep the collector's original
+summary in the raw evidence. These rows have no call paths.
+
 For pprof, decode the compressed protobuf under a byte limit. Use the declared
 metric names and units so a heap profile can show allocation and live-heap
 weights independently. Reverse location and inline-frame order to recover
@@ -274,6 +279,18 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         }
         return Ok(Report { format: format.into(), threads, raw: raw.into(), limitations });
     }
+    if format == "dotnet-heapstat" {
+        return Ok(Report {
+            format: format.into(),
+            threads: dotnet_heapstat(raw)?,
+            raw: raw.into(),
+            limitations: vec![
+                "Managed heap snapshot after a full GC. Each row represents a reported object type and size group.".into(),
+                "Estimated bytes multiply the collector's representative object size by its count. Totals cover listed types; the original report includes the collector's heap totals.".into(),
+                "This table contains no call paths or object retention paths.".into(),
+            ],
+        });
+    }
     let value: Value = serde_json::from_str(raw)?;
     let (threads,limitations)=match format {
         "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value), None)?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
@@ -294,6 +311,82 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         limitations,
     })
 }
+fn dotnet_heapstat(raw: &str) -> Result<Vec<Thread>> {
+    fn number(input: &str) -> Result<u64> {
+        let digits: String = input.chars().filter(|c|
+            !matches!(c, ',' | '.' | '\'' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2019}')).collect();
+        ensure!(!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()), "Invalid heap statistic");
+        Ok(digits.parse()?)
+    }
+
+    let mut lines = raw.lines();
+    ensure!(lines.by_ref().any(|line| line.split_whitespace().eq(["Object", "Bytes", "Count", "Type"])),
+        "Expected a dotnet-gcdump Object Bytes report");
+    let mut types = BTreeMap::<String, (u64, u64)>::new();
+    for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
+        let (size, rest) = line.split_once("  ").context("Missing heap object size or count")?;
+        let (count, name) = rest.trim_start().split_once("  ").context("Missing heap type")?;
+        let name = name.trim();
+        ensure!(!name.is_empty() && name.len() <= 4096, "Invalid heap type name");
+        let count = number(count)?;
+        let bytes = number(size)?.checked_mul(count).context("Heap size overflow")?;
+        let totals = types.entry(name.to_owned()).or_default();
+        totals.0 = totals.0.checked_add(bytes).context("Heap size overflow")?;
+        totals.1 = totals.1.checked_add(count).context("Heap count overflow")?;
+        ensure!(types.len() <= 32_768, "Heap report has too many types");
+    }
+    ensure!(!types.is_empty(), "Heap report contains no types");
+
+    let scopes = [("Estimated bytes by type", "bytes", "heapstat:bytes"),
+                  ("Objects by type", "objects", "heapstat:objects")];
+    Ok(scopes.into_iter().enumerate().map(|(index, (name, unit, aggregation))| {
+        let mut rows: Vec<_> = types.iter().map(|(name, (bytes, objects))| {
+            let weight = (if index == 0 { *bytes } else { *objects }) as f64;
+            Row {
+                frame: Frame { name: name.clone(), file: None, line: None, column: None, script_id: None },
+                self_weight: weight,
+                inclusive_weight: weight,
+                samples: None,
+                total_calls: None,
+                primitive_calls: None,
+                member_query: None,
+            }
+        }).collect();
+        rows.sort_by(|a, b| b.self_weight.total_cmp(&a.self_weight).then(a.frame.name.cmp(&b.frame.name)));
+        Thread {
+            name: name.into(),
+            unit: unit.into(),
+            aggregation: aggregation.into(),
+            interval_unit: "snapshot".into(),
+            clock: "heap-snapshot".into(),
+            interval_start: 0.,
+            interval_end: 0.,
+            measured_weight: rows.iter().map(|row| row.self_weight).sum(),
+            rows,
+        }
+    }).collect())
+}
+
+#[test]
+fn heapstat_preserves_estimated_bytes_and_object_counts_by_type() {
+    let raw = "9,999  GC Heap bytes\n\
+        Object Bytes     Count  Type\n\
+        1,024      3  Example.Buffer  [Example.dll]\n\
+        256      2  Example.Buffer  [Example.dll]\n\
+        24      7  Other.Type  [Other.dll]\n";
+    let report = parse("dotnet-heapstat", raw).unwrap();
+    assert_eq!(report.raw, raw);
+    let [bytes, objects] = report.threads.as_slice() else { panic!("expected two scopes") };
+    assert_eq!(bytes.unit, "bytes");
+    assert_eq!(bytes.rows[0].frame.name, "Example.Buffer  [Example.dll]");
+    assert_eq!(bytes.rows[0].self_weight, 3584.);
+    assert_eq!(objects.unit, "objects");
+    assert_eq!(objects.measured_weight, 12.);
+    assert!(bytes.rows.iter().all(|row| row.samples.is_none() && row.total_calls.is_none()));
+    assert!(!supports_call_tree(&report.format));
+    assert!(parse("dotnet-heapstat", "Size (Bytes) Count Type\n100  1  A").is_err());
+}
+
 mod pprof {
     use super::*;
     use base64::Engine;

@@ -205,7 +205,23 @@ pub(crate) const MANAGED_PROCESS_PROFILING: Interface = Interface::ProcessProfil
         format: "speedscope",
         report_name: "trace.speedscope.json",
         recording_name: "trace.nettrace",
-        recording: None,
+        capture: ProcessCapture::Streaming,
+    }, ProcessProfiler {
+        id: "gc-heap",
+        label: "Managed heap snapshot (full GC)",
+        argv: &["dotnet-gcdump", "collect", "--process-id", "{pid}", "--timeout", "30",
+            "--output", "{recording}"],
+        version_argv: &["dotnet-gcdump", "--version"],
+        collector: "dotnet-gcdump",
+        format: "dotnet-heapstat",
+        report_name: "heap.txt",
+        recording_name: "heap.gcdump",
+        capture: ProcessCapture::Snapshot(ProfilerExport {
+            argv: &["dotnet-gcdump", "report", "{recording}"],
+            artifact_extension: "gcdump",
+            recording_argument: |path| path.to_str().map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("GC dump path must be UTF-8")),
+        }),
     }],
 };
 

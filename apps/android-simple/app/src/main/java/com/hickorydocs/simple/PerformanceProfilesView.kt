@@ -904,8 +904,12 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                     val target = remember(selected, frame) { profileSource(selected, frame) }
                     Column(Modifier.padding(vertical = 4.dp)) {
                         Text(frame.optString("name"))
-                        Text("Self ${row.quantity("self_weight")} · inclusive ${row.quantity("inclusive_weight")}")
-                        Text("Samples ${row.quantity("samples")} · calls ${row.quantity("total_calls")}")
+                        if (selected.optJSONObject("report")?.optString("format") == "dotnet-heapstat") {
+                            Text("${row.quantity("self_weight")} ${scope.optString("unit")}")
+                        } else {
+                            Text("Self ${row.quantity("self_weight")} · inclusive ${row.quantity("inclusive_weight")}")
+                            Text("Samples ${row.quantity("samples")} · calls ${row.quantity("total_calls")}")
+                        }
                         if (target != null) TextButton(onClick = {
                             val ticket = ++navigation
                             val ownsReveal = { current() && navigation == ticket }

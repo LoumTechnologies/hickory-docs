@@ -1507,7 +1507,14 @@ pub struct ProcessProfiler {
     pub format: &'static str,
     pub report_name: &'static str,
     pub recording_name: &'static str,
-    pub recording: Option<ProcessRecording>,
+    pub capture: ProcessCapture,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProcessCapture {
+    Streaming,
+    Recording(ProcessRecording),
+    Snapshot(ProfilerExport),
 }
 
 /// A runtime-owned recording outlives the start command. A unique name scopes the stop command,

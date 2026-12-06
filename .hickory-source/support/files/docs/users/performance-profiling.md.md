@@ -37,8 +37,13 @@ tools, make them available on the Hickory host's PATH and choose
 **Check profiling tools again**.
 
 Use **Stop process recording** after exercising the app. The app keeps running,
-and other JVM recordings continue independently. The profile carries the process
-identity and sampled stacks. Source identity stays unknown for an external app.
+and other JVM recordings continue independently.
+
+For .NET memory inspection, choose **Managed heap snapshot (full GC)** with
+`dotnet-gcdump` on the engine host's PATH. This capture triggers a full
+garbage collection in the target and finishes after collecting the snapshot.
+Inspect estimated bytes and object counts by type, or open the original
+statistics table. Source identity stays unknown for an external app.
 
 ## Profile a running Go service
 

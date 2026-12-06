@@ -86,7 +86,7 @@ fn render(root: &Path, mut record: Record, full: bool) -> Value {
     if !full {
         record.identity.source_hashes.clear();
     }
-    if full && let Some(report) = &mut record.report {
+    if full && let Some(report) = &mut record.report && report.format != "dotnet-heapstat" {
         for row in report.threads.iter_mut().flat_map(|thread| &mut thread.rows) {
             row.member_query = hick_profile::member_query(&row.frame.name).map(str::to_owned);
         }

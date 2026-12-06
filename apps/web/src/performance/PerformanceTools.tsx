@@ -496,6 +496,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     }).catch(e => { if (current()) setError(String(e)); });
     return () => { enrolled = false; };
   }, [completedRun, pending]);
+  const heapTable = selected?.report?.format === "dotnet-heapstat";
   const rows = useMemo(
     () => scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [],
     [scope, filter],
@@ -535,7 +536,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}
         <button className="btn" onClick={() => { void choose(selected.id); }}>Reload selected profile</button><button className="btn" onClick={() => { inlineEnabled.current = false; selectPerformance(null); }}>Clear inline profiles</button>
         {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setCallTree(null); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
-          {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
+          {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit}{!heapTable && ` · interval ${scope.interval_start}–${scope.interval_end} ${scope.interval_unit} (${scope.clock})`} · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
           {scope && selected.call_tree_available &&
             (callTree?.run === selected.id && callTree.thread === thread
               ? <CallTreeReading key={`${selected.id}:${thread}`} value={callTree} close={() => setCallTree(null)}
@@ -548,8 +549,13 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
                 searchMember={searchMember && (name => { closePanel(); searchMember(name); })} />
               : <button type="button" className="btn" disabled={pending}
                 onClick={() => { void showCallTree(selected.id, thread); }}>Show call tree</button>)}
-          <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
-          <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
+          <label>{heapTable ? "Filter object types" : "Filter functions or source"}<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
+          <table><thead><tr>{heapTable
+            ? <><th>Object type</th><th>{scope?.name}</th></>
+            : <><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></>}</tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
+            if (heapTable) return <tr key={index}>
+              <td>{row.frame.name}</td><td>{row.self_weight.toLocaleString()}</td>
+            </tr>;
             const target = profileTarget(selected, row.frame);
             const query = !target && searchMember ? row.member_query : undefined;
             return <tr key={index}>
@@ -566,7 +572,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
               <td>{row.samples ?? "unavailable"}</td><td>{row.total_calls ?? "unavailable"} / {row.primitive_calls ?? "unavailable"}</td>
             </tr>;
           })}</tbody></table>
-          {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more functions ({rows.length - limit})</button>}
+          {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more {heapTable ? "types" : "functions"} ({rows.length - limit})</button>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
         <div className="coverage-controls"><label>Compare recorded workload<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>Compare profile costs</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (

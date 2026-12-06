@@ -1047,6 +1047,74 @@ class External
     assert!(app.try_wait().unwrap().is_none(), "Stopping the recording terminated its target");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires .NET 10 and dotnet-gcdump; snapshots an existing .NET process"]
+async fn dotnet_heap_snapshot_keeps_type_sizes_and_process_alive() {
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    std::fs::write(external.path().join("Heap.csproj"), r#"
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+  <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit>
+</PropertyGroup></Project>
+"#).unwrap();
+    std::fs::write(external.path().join("Program.cs"), r#"
+using System;
+using System.Threading;
+class RetainedPayload { public readonly byte[] Value = new byte[4096]; }
+class Program {
+    static readonly RetainedPayload[] Retained = new RetainedPayload[256];
+    static void Main() {
+        for (int i = 0; i < Retained.Length; i++) Retained[i] = new RetainedPayload();
+        Console.WriteLine("ready");
+        Thread.Sleep(Timeout.Infinite);
+    }
+}
+"#).unwrap();
+    let build = tokio::process::Command::new("dotnet")
+        .args(["build", "--nologo", "--disable-build-servers", "-c", "Release"])
+        .current_dir(external.path()).output().await.unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
+    let mut app = tokio::process::Command::new("dotnet")
+        .arg(external.path().join("bin/Release/net10.0/Heap.dll"))
+        .stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let pid = app.id().unwrap();
+    let mut lines = tokio::io::BufReader::new(app.stdout.take().unwrap()).lines();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+        .await.unwrap().unwrap().as_deref(), Some("ready"));
+
+    let providers = dispatch(&root, req(json!({"action":"attach-providers"}))).await.unwrap();
+    let runtime = providers["providers"].as_array().unwrap().iter().find(|item| item["language"] == "csharp").unwrap();
+    let snapshot = runtime["profiles"].as_array().unwrap().iter().find(|item| item["id"] == "gc-heap").unwrap();
+    assert_eq!(snapshot["missing_tools"], json!([]));
+    let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"csharp"}))).await.unwrap();
+    let target = targets["processes"].as_array().unwrap().iter().find(|item| item["pid"] == pid).unwrap();
+    let running = dispatch(&root, req(json!({"action":"attach","profile":"gc-heap","process":{
+        "language":"csharp","pid":pid,"start_time":target["start_time"]
+    }}))).await.unwrap();
+    let run = finished(&root, running["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "error={} output={}", run["error"], run["output"]);
+    assert_eq!(run["source_state"], "unknown");
+    assert_eq!(run["call_tree_available"], false);
+    assert!(run["mappings"].as_object().unwrap().is_empty());
+    let report = &run["report"];
+    assert_eq!(report["format"], "dotnet-heapstat");
+    for (index, unit, minimum) in [(0, "bytes", 256.*24.), (1, "objects", 256.)] {
+        let scope = &report["threads"][index];
+        assert_eq!(scope["unit"], unit);
+        assert!(scope["rows"].as_array().unwrap().iter().any(|row| {
+            row["frame"]["name"].as_str().unwrap().starts_with("RetainedPayload  [")
+                && row["self_weight"].as_f64().unwrap() >= minimum
+                && row["samples"].is_null()
+        }), "{scope}");
+    }
+    assert!(report["raw"].as_str().unwrap().contains("Object Bytes"));
+    assert!(app.try_wait().unwrap().is_none());
+}
+
 #[tokio::test]
 #[ignore = "requires dotnet and dotnet-trace; samples a saved C# workload"]
 async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {

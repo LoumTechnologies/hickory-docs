@@ -541,8 +541,11 @@ fn process_tool_paths<'a>(
     host: &hick_project_env::host::Host,
 ) -> std::collections::BTreeMap<&'a str, Option<String>> {
     let mut commands = vec![recipe.argv, recipe.version_argv];
-    if let Some(recording) = recipe.recording {
-        commands.extend([recording.stop_argv, recording.export.argv]);
+    use hick_plugins::ProcessCapture;
+    match recipe.capture {
+        ProcessCapture::Streaming => {}
+        ProcessCapture::Snapshot(export) => commands.push(export.argv),
+        ProcessCapture::Recording(recording) => commands.extend([recording.stop_argv, recording.export.argv]),
     }
     commands.into_iter().filter_map(|argv| argv.first().copied())
         .map(|name| (name, host.executable(name).and_then(|path| path.into_os_string().into_string().ok())))
@@ -726,15 +729,22 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
         })).collect::<Vec<_>>()
     };
     let raw_path = trace.to_string_lossy();
-    let (argv, recording, export_argv, recording_session) = if let Some(session) = recipe.recording {
-        let argument = (session.export.recording_argument)(&trace)?;
+    use hick_plugins::ProcessCapture;
+    let (export, session) = match recipe.capture {
+        ProcessCapture::Streaming => (None, None),
+        ProcessCapture::Snapshot(export) => (Some(export), None),
+        ProcessCapture::Recording(session) => (Some(session.export), Some(session)),
+    };
+    let (argv, recording, export_argv, recording_session) = if let Some(export) = export {
+        let argument = (export.recording_argument)(&trace)?;
+        let seconds = session.map_or(0, |session| session.seconds);
         (
-            render(recipe.argv, &argument, session.seconds),
+            render(recipe.argv, &argument, seconds),
             Some(trace.clone()),
-            render(session.export.argv, &raw_path, session.seconds),
-            Some(RecordingSession {
-                stop_argv: render(session.stop_argv, &argument, session.seconds),
-                seconds: session.seconds,
+            render(export.argv, &raw_path, seconds),
+            session.map(|session| RecordingSession {
+                stop_argv: render(session.stop_argv, &argument, seconds),
+                seconds,
             }),
         )
     } else {
@@ -832,7 +842,9 @@ For an already-running process, a streaming sampler owns its collector process.
 A runtime-managed recorder instead starts a named recording inside the selected
 process. Recheck the process identity before sending its stop command, and give
 the recording a runtime-enforced duration so it expires if the Hickory session
-ends. Feed the resulting artifact through the same export pipeline.
+ends. A one-shot snapshot owns the collector and exports its artifact only
+after successful collection. A cancelled snapshot supplies no measurements.
+All three recipes retain their native report format and collector output.
 
 A discovered target builds through its language recipe after an explicit start.
 Launch the artifact returned by the build so the collector samples the app
@@ -1081,7 +1093,8 @@ async fn collect(
         check_process(target)?;
         run.environment["launch"] = json!({"argv":plan.profile.argv, "cwd":cwd});
     }
-    let collector_first = plan.attachment.is_some() || plan.profile.launch.as_ref()
+    let snapshot = plan.attachment.is_some() && plan.recording.is_some() && plan.recording_session.is_none();
+    let collector_first = (plan.attachment.is_some() && !snapshot) || plan.profile.launch.as_ref()
         .is_some_and(|launch| launch.interrupt_collector_first);
     let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }));
     let output = if let Some(session) = &plan.recording_session {
@@ -1099,6 +1112,13 @@ async fn collect(
     run.output = output.text;
     let code = output.code;
     run.environment["stop_requested"] = json!(output.stop_requested);
+    if snapshot {
+        if output.stop_requested {
+            run.status = "cancelled".into();
+            return Ok(());
+        }
+        ensure!(code == Some(0), "Process snapshot failed: {}", run.output.trim());
+    }
     if !plan.profile.finish.is_empty() {
         let finish = crate::coverage::execute(&plan.profile.finish, project, None).await?;
         run.output.push_str(&finish.text);
@@ -1119,6 +1139,9 @@ async fn collect(
         tokio::task::spawn_blocking(move || parse_artifact(&root, &report, &format)).await??
     };
     let mut report = report;
+    if report.format == "dotnet-heapstat" && run.output.contains("default lossy buffering") {
+        report.limitations.push("The collector used lossy buffering. Large heaps can have incomplete measurements.".into());
+    }
     let incomplete_trace = plan.profile.collector == "dotnet-trace"
         && run.output.contains("Detected a potentially broken trace");
     if incomplete_trace {

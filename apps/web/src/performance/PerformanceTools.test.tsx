@@ -128,6 +128,27 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
+it("shows managed heap rows as object types and switches between bytes and counts", async () => {
+  const typeRow = { ...run.report.threads[0].rows[0], frame: { name: "Sample.Buffer [App.dll]" }, self_weight: 4096 };
+  const heap = { ...run, source_state: "unknown", report: { ...run.report, format: "dotnet-heapstat", threads: [
+    { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow] },
+    { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }] },
+  ] } };
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-providers") return { providers: [] } as never;
+    if (action === "list") return { runs: [heap] } as never;
+    return heap as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /manual-browser.*completed/ }));
+  expect(await screen.findByRole("columnheader", { name: "Object type" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "Sample.Buffer [App.dll]" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "Stack observations" })).toBeNull();
+  fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
+  expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
+});
 it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
   let current = {
     ...run, mode: "endpoint-profile", environment: { preferred_scope: 1 },
