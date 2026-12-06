@@ -1499,8 +1499,18 @@ try {
           const prior = await id.innerText();
           await dialog.getByRole("button", { name: "Rerun failed tests from selected run", exact: true }).click();
           await expect(id).not.toHaveText(prior);
-          await dialog.getByRole("heading", { name: "automated · failed · current source", exact: true }).waitFor({ timeout: 45000 });
+          await dialog.getByRole("heading", { name: `automated · ${request.status ?? "failed"} · current source`, exact: true }).waitFor({ timeout: 45000 });
           value = await dialog.locator("main").innerText(); break;
+        }
+        case "coverage-compare-tests": {
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          await dialog.getByLabel("Compare with", { exact: true }).selectOption(request.other);
+          await dialog.getByLabel("Metric", { exact: true }).selectOption("tests");
+          await dialog.getByRole("button", { name: "Compare test outcomes", exact: true }).click();
+          const differences = dialog.locator("summary").filter({ hasText: "Test outcome differences" });
+          await differences.waitFor();
+          value = await differences.locator("..").innerText();
+          break;
         }
         case "coverage-case-source": {
           const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });

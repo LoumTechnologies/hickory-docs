@@ -257,8 +257,8 @@ import pytest
 class TestProduct:
     @pytest.mark.parametrize("value", [1, 2], ids=["left::case", "right case"])
     def test_choice(self, value):
-        Path("test-body-ran").touch()
-        assert value > 0
+        Path(".hick-cache/test-body-ran").touch()
+        assert value > 1
 """
     source = (
         '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Tests\n'
@@ -284,9 +284,34 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
         fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
         assert driver.act("editor-is-retained", path=path)
         assert driver.act("editor-size", path=path) == size
-    assert not (root/"test-body-ran").exists()
+    assert not (root/".hick-cache/test-body-ran").exists()
     assert (root/path).read_text() == source
-    print("PASS: parameterized pytest discovery opens the authored declaration before execution")
+    driver.act("coverage-open")
+    driver.act("coverage-discover", language="python", test=cases[0])
+    original = driver.act("coverage-run-group", group="")
+    assert f"failed · {cases[0]}" in original and f"passed · {cases[1]}" in original, original
+    original_id = original.split("Run ", 1)[1].split()[0]
+    assert (root/".hick-cache/test-body-ran").exists()
+    driver.act("coverage-close")
+
+    assertion = source.index("assert value > 1")
+    end = assertion + len("assert value > 1")
+    driver.act("source-text-select", path=path, anchor=end - 1, head=end)
+    driver.act("source-text-type", path=path, text="0")
+    driver.act("save")
+    fixed = source.replace("assert value > 1", "assert value > 0")
+    fixture.eventually(lambda: (root/path).read_text(), fixed)
+    # Save publishes the author document. Mirror its generated output for this fixture.
+    generated = root/"test_product.py"
+    generated.write_text(generated.read_text().replace("assert value > 1", "assert value > 0"))
+
+    driver.act("coverage-open")
+    replay = driver.act("coverage-rerun-failed", status="completed")
+    assert f"passed · {cases[0]}" in replay and cases[1] not in replay, replay
+    comparison = driver.act("coverage-compare-tests", other=original_id)
+    assert f"{cases[0]} · Other: failed → Selected: passed" in comparison, comparison
+    assert f"{cases[1]} · Other: passed → Selected: unobserved" in comparison, comparison
+    print("PASS: pytest discovery, authored navigation, and comparison after a saved fix")
 
 
 def main():
