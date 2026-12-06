@@ -37,6 +37,7 @@ pub static PLUGIN: Plugin = Plugin {
                 ("fsx", "fsharp", crate::routing::Highlight::Editor),
             ],
         },
+        Interface::DeclarationFiles { extensions: &["fsi"] },
         Interface::Lsp {
             candidates: &[LspCandidate { bin: "fsautocomplete", args: &[] }],
             project_dirs: &[".hick-cache/servers/dotnet"],

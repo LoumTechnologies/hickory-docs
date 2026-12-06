@@ -322,6 +322,11 @@ export const TEST_DEBUGGABLE_LANGUAGE_IDS: readonly string[] = [
 Declared providers; this does not claim tools are installed or running.
 
 <storycode:copy id="f-15ba527e854f-LANGUAGE_CAPABILITIES">
+/** Declaration file extensions without executable locations. */
+export const DECLARATION_FILE_EXTENSIONS: readonly string[] = [
+  "fsi",
+];
+
 /** Declared providers; this does not claim tools are installed or running. */
 export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {
   "c": ["Build", "Syntax", "Lsp", "Dap"],
@@ -331,7 +336,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "dart": ["Project", "Syntax", "Lsp"],
   "dockerfile": ["Syntax", "Lsp"],
   "elixir": ["Syntax", "Project", "Lsp"],
-  "fsharp": ["Project", "Build", "Syntax", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
+  "fsharp": ["Project", "Build", "Syntax", "DeclarationFiles", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
   "go": ["Project", "ProjectMembers", "ProjectPackages", "TypedClient", "TestRunner", "Syntax", "Lsp", "Dap", "CodeModel"],
   "groovy": ["Syntax"],
   "haskell": ["Syntax", "Project", "Lsp"],

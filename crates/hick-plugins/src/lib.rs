@@ -37,6 +37,7 @@ pub enum InterfaceKind {
     ProjectPackages,
     ImportOrganizer,
     Syntax,
+    DeclarationFiles,
     Structure,
     Lsp,
     Dap,
@@ -240,6 +241,8 @@ pub enum Interface {
         file_names: &'static [(&'static str, &'static str, routing::Highlight)],
         extensions: &'static [(&'static str, &'static str, routing::Highlight)],
     },
+    /// File formats that contain declarations but no executable locations.
+    DeclarationFiles { extensions: &'static [&'static str] },
     Structure {
         languages: &'static [&'static str],
         language: fn(&str) -> &'static str,
@@ -321,6 +324,7 @@ impl Interface {
             Self::ProjectPackages { .. } => InterfaceKind::ProjectPackages,
             Self::ImportOrganizer { .. } => InterfaceKind::ImportOrganizer,
             Self::Syntax { .. } => InterfaceKind::Syntax,
+            Self::DeclarationFiles { .. } => InterfaceKind::DeclarationFiles,
             Self::Structure { .. } => InterfaceKind::Structure,
             Self::Lsp { .. } => InterfaceKind::Lsp,
             Self::Dap { .. } => InterfaceKind::Dap,

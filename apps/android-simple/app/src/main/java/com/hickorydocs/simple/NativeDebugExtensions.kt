@@ -22,7 +22,6 @@ internal val nativeDebugExtensions = mapOf(
     "kt" to false,
     "kts" to false,
     "fs" to true,
-    "fsi" to true,
     "fsx" to true,
     "vb" to true,
     "cs" to true,

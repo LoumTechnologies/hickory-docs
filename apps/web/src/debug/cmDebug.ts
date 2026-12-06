@@ -194,7 +194,7 @@ export function patchDebugTargets(state: EditorState): { path: string; at: numbe
         }
       } else if (text.startsWith("+++ ")) {
         const path = text.slice(4).split("\t")[0].replace(/^b\//, "");
-        target = isDebuggable(languageFromPath(path)) ? { path, at: row.from, end: block.to, lines: [] } : undefined;
+        target = isDebuggable(languageFromPath(path), path) ? { path, at: row.from, end: block.to, lines: [] } : undefined;
         if (target) targets.push(target);
       } else {
         const hunk = text.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
@@ -253,7 +253,7 @@ export function breakpointLine(state: EditorState, line: number): number | null 
       candidate.name === "file" &&
       at.from >= candidate.contentFrom &&
       at.to <= candidate.contentTo &&
-      supportsBreakpoints(languageForBlock(structure, candidate)),
+      supportsBreakpoints(languageForBlock(structure, candidate), candidate.attrs.path),
   );
   if (!block) return null;
 

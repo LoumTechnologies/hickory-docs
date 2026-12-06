@@ -487,8 +487,8 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   const language = languageFromPath(buffer.file.path);
   const literate = usesLiteratePresentation(buffer);
   const workspaceSource = !buffer.transient && buffer.startupWorkspace === undefined;
-  const debuggable = workspaceSource && (literate || isDebuggable(language));
-  const breakpointSource = workspaceSource && (literate || supportsBreakpoints(language));
+  const debuggable = workspaceSource && (literate || isDebuggable(language, buffer.file.path));
+  const breakpointSource = workspaceSource && (literate || supportsBreakpoints(language, buffer.file.path));
   const launchSettings = workspaceSource && !literate && isLaunchSettingsFile(buffer.file.path);
   const debug = useFollowingDebugSession(buffer.file.path,undefined,buffer,()=>!buffer.resourceDeleted&&(current?.()??true),{
     read:()=>{const file=buffer.file,text=buffer.text,namespace=buffer.namespace,revision=buffer.sourceRevision;return {uri:documentUri(file.path),workspace:namespace,namespace,identity:buffer,text,saved:!buffer.dirty&&!buffer.saving&&!buffer.resourceDeleted,current:()=>buffer.file===file&&buffer.sourceRevision===revision&&buffer.text===text&&buffer.namespace===namespace&&!buffer.resourceDeleted&&(current?.()??true)};},subscribe:buffer.subscribe

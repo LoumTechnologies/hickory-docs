@@ -714,7 +714,7 @@ export function PlainFilePane({
       // same layer a document's editor wears, told that every line here
       // is code. Only for a language hick can debug: a gutter that
       // accepts a dot it can never bind is a promise it cannot keep.
-      ...(isDebuggable(language)
+      ...(isDebuggable(language, path)
         ? debugEditor({
             language,
             lineNumbers: false,
@@ -1007,11 +1007,11 @@ export function PlainFilePane({
   // view as state, so this runs again once the editor exists.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !fileRef.current || !isDebuggable(fileRef.current.language)) return;
+    if (!view || !fileRef.current || !isDebuggable(fileRef.current.language, path)) return;
     const pausedLine = debug.pausedLine ?? pausedHere;
     view.dispatch({ effects: debugStateEffects({ ...debug, pausedLine }) });
     if (debug.pausedLine === null && pausedHere !== null) revealLine(view, pausedHere);
-  }, [debug, pausedHere, railView]);
+  }, [debug, pausedHere, railView, path]);
 
   // Diagnostics arrive in LSP line/character coordinates; translate against
   // the live buffer so they stay put while the user types. The workspace's
@@ -1189,7 +1189,7 @@ export function PlainFilePane({
           if (!view) return;
           debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1);
         }}
-        onStart={() => {void launchProfile();}}
+        onStart={file && isDebuggable(file.language, path) ? () => {void launchProfile();} : undefined}
         onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending}
         onAddWatch={() => {
           void askTextRef.current?.("Expression to watch:", "", { agent: true }).then((expression) => {
@@ -1224,7 +1224,7 @@ export function PlainFilePane({
       <div className="output-editor with-right-rail" hidden={merge !== null}>
         <div ref={hostRef} className="editor-cm-host" />
         <RightRail view={railView} />
-        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language)} onStart={()=>{void launchProfile(false, "debug");}} onRun={()=>{void launchProfile(false, "run");}} onProfiles={()=>{void launchProfile(true);}} />
+        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language, path)} onStart={()=>{void launchProfile(false, "debug");}} onRun={()=>{void launchProfile(false, "run");}} onProfiles={()=>{void launchProfile(true);}} />
       </div>
       {railView && !merge && <footer aria-label="Document status" className="recorded-authorship-status">
         <AuthorshipLegend {...authorship} />

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
-import { isDebuggable } from "./languages";
+import { isDebuggable, supportsBreakpoints } from "./languages";
 
 describe("plugin debug capabilities", () => {
   it("offers debugging for every native debug provider", () => {
@@ -8,8 +8,14 @@ describe("plugin debug capabilities", () => {
       expect(isDebuggable(language), language).toBe(capabilities.includes("Dap"));
     }
   });
-  it("keeps React components and unknown files out of standalone debugging", () => {
-    for (const language of ["typescriptreact", "javascriptreact", "unknown", null, undefined]) {
+  it("keeps declaration files out of launch and breakpoint controls", () => {
+    expect(isDebuggable("fsharp", "Library.fs")).toBe(true);
+    expect(supportsBreakpoints("fsharp", "Library.fs")).toBe(true);
+    expect(isDebuggable("fsharp", "Source/Library.FSI")).toBe(false);
+    expect(supportsBreakpoints("fsharp", "Source/Library.FSI")).toBe(false);
+  });
+  it("keeps unknown languages out of standalone debugging", () => {
+    for (const language of ["unknown", null, undefined]) {
       expect(isDebuggable(language)).toBe(false);
     }
   });

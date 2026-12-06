@@ -133,7 +133,7 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
         return captured === live.current.context && completion.state === view.state ? result : null;
       }),
     ];
-    if (exact) extensions.push(...debugEditor({language:languageFromPath(path),onToggleBreakpoint:line=>live.current.debug.toggleBreakpoint(line),onSelectFrame:id=>live.current.debug.selectFrame(id),evaluationOwner: () => inlineEvaluationOwner(live.current.debug),
+    if (exact && isDebuggable(languageFromPath(path), path)) extensions.push(...debugEditor({language:languageFromPath(path),onToggleBreakpoint:line=>live.current.debug.toggleBreakpoint(line),onSelectFrame:id=>live.current.debug.selectFrame(id),evaluationOwner: () => inlineEvaluationOwner(live.current.debug),
       onEvaluate:expression=>live.current.debug.query(expression),onAddWatch:expression=>live.current.debug.addWatch(expression),onSetBreakpointCondition:(line,patch)=>live.current.debug.setBreakpointCondition(line,patch)}));
     view.dispatch({effects:tools.get(view.state) === undefined ? StateEffect.appendConfig.of(tools.of(extensions)) : tools.reconfigure(extensions)});
     return () => { if (view.dom.isConnected) view.dispatch({effects:tools.reconfigure([])}); };
@@ -165,7 +165,7 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
     void launchWithProfiles({uri}, profile=>debug.start(undefined,{},undefined,profile),
       {choose,mode,contextLabel:selection?.latest?"Completed project":"Earlier compatible atomic project",isCurrent:()=>!view || (view.dom.isConnected && view.state.doc.toString()===source.text)});
   };
-  const canDebug = !!active && isDebuggable(languageFromPath(active.path));
+  const canDebug = !!active && isDebuggable(languageFromPath(active.path), active.path);
   const debugDisabledReason = busy ? "The captured code is being registered with the debugger." :
     !context ? "Open a captured source with a known project context." :
     !displayMatches ? "Reload the comparison to match the captured source." :

@@ -587,12 +587,22 @@ Not code.
     expect(breakpointLine(state(), -1)).toBeNull();
   });
 
-  // `DEBUGGABLE_LANGUAGES` is kept in step with `hick_dap::discovery` by hand,
-  // and it had fallen behind: csharp had an adapter, a `hick dap install`
-  // recipe and a Build step, and this list still did not name it — so a `.cs`
-  // block offered no ghost dot, the breakpoint gutter rendered no cells at
-  // all, and a click in the gutter did nothing at all rather than refusing in
-  // words. A file's own extension is what decides, with no `language=`.
+  it("excludes authored F# signatures while retaining implementation breakpoints", () => {
+    const doc = [
+      '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">',
+      '<hick:file path="Library.fsi">',
+      'val answer: int',
+      '</hick:file>',
+      '<hick:file path="Library.fs">',
+      'let answer = 42',
+      '</hick:file>',
+      '</hick:doc>',
+    ].join("\n");
+    const state = EditorState.create({ doc });
+    expect(breakpointLine(state, 2)).toBeNull();
+    expect(breakpointLine(state, 5)).toBe(5);
+  });
+
   it("takes a line of C#, which netcoredbg debugs", () => {
     const doc = `<?xml version="1.0" encoding="UTF-8"?>
 <hick:doc xmlns:hick="http://www.hickorydocs.com/1.0" weave="out.md">

@@ -203,7 +203,7 @@ export function useFollowingDebugSession(path: string, explicitOwner?: string,id
   const direct = useMemo(()=>own ? {...own,start:(program?:string, sources: Record<string, import("./useDebugger").HeldBreakpoint[]> = {}, project?: string, profile?: import("./launchProfiles").LaunchSelection)=> {
     const captured = /^hick-project:\/\/\/[^/]+\//.exec(path)?.[0];
     const initial = Object.fromEntries([...sessions].filter(([owner])=>owner!==ownId).map(([owner,session])=>[wanted.find(host=>host.id===owner)?.path??owner,session] as const).filter(([other])=>other!==path &&
-      isDebuggable(languageFromPath(other)) && (captured ? other.startsWith(captured) : isWorkspaceSource(other)))
+      isDebuggable(languageFromPath(other), other) && (captured ? other.startsWith(captured) : isWorkspaceSource(other)))
       .map(([other,session])=>[documentUri(other),session.breakpoints]));
     if(captured)for(const file of capturedFiles(path)) {
       const uri=capturedDocumentUri(captured,file), held=breakpointPreferences(capturedSourceKey(uri));

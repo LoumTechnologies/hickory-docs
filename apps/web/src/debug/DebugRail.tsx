@@ -84,7 +84,7 @@ export function DebugLaunchRail({ view, onStart, onRun, onProfiles, plainPath, e
       const structure = structureOf(view.state);
       targets.push(...patchDebugTargets(view.state), ...fenceDebugTargets(view.state));
       for (const block of fileBlocksOf(structure)) {
-        if (block.attrs.path && isDebuggable(block.attrs.language ?? languageForBlock(structure, block))) {
+        if (block.attrs.path && isDebuggable(block.attrs.language ?? languageForBlock(structure, block), block.attrs.path)) {
           targets.push({ path: block.attrs.path, at: block.from, end: block.to });
         }
       }
