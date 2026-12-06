@@ -33,6 +33,31 @@ async fn imports_keep_unknown_identity_and_original_evidence() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn profile_history_limits_summaries_and_keeps_original_evidence() {
+    let (_temp, root) = project();
+    let mut run = fresh(&root, &root, &Request::default(), "import").unwrap();
+    let raw = report("app.py");
+    run.report = Some(hick_profile::parse("cprofile-json", &raw).unwrap());
+    run.status = "completed".into();
+    for index in (0..=101).rev() {
+        run.id = format!("{index:032x}");
+        run.started_ms = index;
+        store::save(&root, &run).unwrap();
+    }
+    let history = dispatch(&root, req(json!({"action":"list"}))).await.unwrap();
+    let runs = history["runs"].as_array().unwrap();
+    assert_eq!(history["total"], 102);
+    assert_eq!(runs.len(), 100);
+    for (summary, index) in runs.iter().zip((2..=101).rev()) {
+        assert_eq!(summary["started_ms"], index);
+        assert_eq!(summary["report"]["raw"], "");
+        assert_eq!(summary["report"]["threads"][0]["rows"], json!([]));
+    }
+    let old = dispatch(&root, req(json!({"action":"get","id":run.id}))).await.unwrap();
+    assert_eq!(old["report"]["raw"], raw);
+}
 #[tokio::test]
 async fn captured_hashes_bind_to_literate_source_and_stale_edits_remain_historical() {
     let (_t, root) = project();

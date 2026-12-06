@@ -134,27 +134,6 @@ fn fresh(root: &Path, project: &Path, request: &Request, mode: &str) -> Result<R
 pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
     let root = root.canonicalize()?;
     match request.action.as_str() {
-        "list" => store::list(&root),
-        "get" => store::view(&root, id(&request)?, true),
-        "locations" => locations(&root, &request),
-        "call-tree" => {
-            let id = id(&request)?.to_owned();
-            let thread = request.thread.unwrap_or(0);
-            tokio::task::spawn_blocking(move || {
-                let run = store::load(&root, &id)?;
-                let report = run.report.as_ref().context("Profile unavailable; no call paths recorded")?;
-                let scope = report.threads.get(thread).context("Profile scope index unavailable")?;
-                let mut tree = hick_profile::call_tree(&report.format, &report.raw, thread)?;
-                resolve::bind_tree_sources(&run, scope, &mut tree);
-                Ok(json!({"run": run.id, "thread": thread, "unit": scope.unit, "tree": tree}))
-            }).await?
-        }
-        "inspect" => {
-            let project = project(&root, &request)?;
-            Ok(
-                json!({"profiles":native::config(&root, &project, &request.path)?,"formats":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json"],"browser":"V8 CPU sampling via loopback CDP; source maps or byte-identical JavaScript required for inline anchors","python":"Existing explicit confined saved-Python provider via capture-python","native":"Project-owned argv profiles; process runs with local permissions"}),
-            )
-        }
         "capture-python" => {
             let path = safe_path(&root, &request.path)?;
             let mut record = fresh(&root, path.parent().unwrap(), &request, "confined-python")?;
@@ -172,24 +151,6 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             }
             .await;
             store::finish(&root, &mut record, result);
-            store::view(&root, &record.id, true)
-        }
-        "import" => {
-            let project = project(&root, &request)?;
-            let mut record = fresh(&root, &project, &request, "import")?;
-            record.identity = request.identity.unwrap_or(Identity {
-                collector: "import".into(),
-                version: "unknown".into(),
-                configuration: "unknown".into(),
-                scope: relative(&root, &project),
-                source_hashes: BTreeMap::new(),
-            });
-            let format = request.format.as_deref().context("Format required")?;
-            let raw = request.raw.as_deref().context("Report required")?;
-            record.report = Some(hick_profile::parse(format, raw)?);
-            record.status = "completed".into();
-            resolve::bind(&root, &mut record, None)?;
-            store::save(&root, &record)?;
             store::view(&root, &record.id, true)
         }
         "browser-start" => {
@@ -224,7 +185,50 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             );
             Ok(json!({"id":run,"status":"stopping"}))
         }
-        "compare" => compare(&root, &request),
+        _ => tokio::task::spawn_blocking(move || dispatch_saved(&root, request)).await?,
+    }
+}
+
+fn dispatch_saved(root: &Path, request: Request) -> Result<Value> {
+    match request.action.as_str() {
+        "list" => store::list(root),
+        "get" => store::view(root, id(&request)?, true),
+        "locations" => locations(root, &request),
+        "call-tree" => {
+            let id = id(&request)?;
+            let thread = request.thread.unwrap_or(0);
+            let run = store::load(root, id)?;
+            let report = run.report.as_ref().context("Profile unavailable; no call paths recorded")?;
+            let scope = report.threads.get(thread).context("Profile scope index unavailable")?;
+            let mut tree = hick_profile::call_tree(&report.format, &report.raw, thread)?;
+            resolve::bind_tree_sources(&run, scope, &mut tree);
+            Ok(json!({"run": run.id, "thread": thread, "unit": scope.unit, "tree": tree}))
+        }
+        "inspect" => {
+            let project = project(root, &request)?;
+            Ok(
+                json!({"profiles":native::config(root, &project, &request.path)?,"formats":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json"],"browser":"V8 CPU sampling via loopback CDP; source maps or byte-identical JavaScript required for inline anchors","python":"Existing explicit confined saved-Python provider via capture-python","native":"Project-owned argv profiles; process runs with local permissions"}),
+            )
+        }
+        "import" => {
+            let project = project(root, &request)?;
+            let mut record = fresh(root, &project, &request, "import")?;
+            record.identity = request.identity.unwrap_or(Identity {
+                collector: "import".into(),
+                version: "unknown".into(),
+                configuration: "unknown".into(),
+                scope: relative(root, &project),
+                source_hashes: BTreeMap::new(),
+            });
+            let format = request.format.as_deref().context("Format required")?;
+            let raw = request.raw.as_deref().context("Report required")?;
+            record.report = Some(hick_profile::parse(format, raw)?);
+            record.status = "completed".into();
+            resolve::bind(root, &mut record, None)?;
+            store::save(root, &record)?;
+            store::view(root, &record.id, true)
+        }
+        "compare" => compare(root, &request),
         _ => bail!("Unknown profiling action"),
     }
 }

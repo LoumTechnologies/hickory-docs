@@ -4,8 +4,11 @@ pub(super) fn dir(root: &Path) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for part in [".hick-cache", "profiles"] {
         path.push(part);
-        if !path.exists() {
-            std::fs::create_dir(&path)?;
+        if !path.exists()
+            && let Err(error) = std::fs::create_dir(&path)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
         }
         ensure!(
             !std::fs::symlink_metadata(&path)?.file_type().is_symlink(),
@@ -61,19 +64,30 @@ pub(super) fn source_state(root: &Path, run: &Record) -> &'static str {
 }
 pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
     let mut record = load(root, id)?;
+    if !full {
+        clear_evidence(&mut record);
+    }
+    Ok(render(root, record, full))
+}
+
+fn clear_evidence(record: &mut Record) {
+    record.sources.clear();
+    record.mappings.clear();
+    record.additional_source_paths.clear();
+    record.output.clear();
+    record.frame_sources.clear();
+    if let Some(report) = &mut record.report {
+        report.raw = String::new();
+        for thread in &mut report.threads {
+            thread.rows = Vec::new();
+        }
+    }
+}
+
+fn render(root: &Path, mut record: Record, full: bool) -> Value {
     let state = source_state(root, &record);
     if !full {
-        record.sources.clear();
-        record.mappings.clear();
         record.identity.source_hashes.clear();
-        record.additional_source_paths.clear();
-        record.output.clear();
-        if let Some(report) = &mut record.report {
-            report.raw.clear();
-            for t in &mut report.threads {
-                t.rows.clear();
-            }
-        }
     }
     if full && let Some(report) = &mut record.report {
         for row in report.threads.iter_mut().flat_map(|thread| &mut thread.rows) {
@@ -85,29 +99,31 @@ pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
     value["source_state"] = json!(state);
     value["call_tree_available"] = json!(record.report.as_ref()
         .is_some_and(|report| hick_profile::supports_call_tree(&report.format)));
-    if record.status == "running" && !browser::active(root, id) && !native::active(root, id) {
+    if record.status == "running" && !browser::active(root, &record.id) && !native::active(root, &record.id) {
         value["status"] = json!("interrupted");
     }
-    Ok(value)
+    value
 }
 pub(super) fn list(root: &Path) -> Result<Value> {
-    let mut records = Vec::new();
-    for e in std::fs::read_dir(dir(root)?)? {
-        let p = e?.path();
-        if p.extension().and_then(|p| p.to_str()) == Some("json")
-            && let Some(id) = p.file_stem().and_then(|p| p.to_str())
+    const LIMIT: usize = 100;
+    let mut newest = BTreeMap::new();
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir(root)?)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json")
+            && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
         {
-            records.push(load(root, id)?);
+            let mut record = load(root, id)?;
+            total += 1;
+            clear_evidence(&mut record);
+            newest.insert((record.started_ms, id.to_owned()), record);
+            if newest.len() > LIMIT {
+                newest.pop_first();
+            }
         }
     }
-    records.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
-    let total = records.len();
-    let runs: Result<Vec<_>> = records
-        .into_iter()
-        .take(100)
-        .map(|r| view(root, &r.id, false))
-        .collect();
-    Ok(json!({"runs":runs?,"total":total,"limit":100}))
+    let runs: Vec<_> = newest.into_values().rev().map(|record| render(root, record, false)).collect();
+    Ok(json!({"runs":runs,"total":total,"limit":LIMIT}))
 }
 pub(super) fn finish(root: &Path, record: &mut Record, result: Result<()>) {
     if let Err(error) = result {
