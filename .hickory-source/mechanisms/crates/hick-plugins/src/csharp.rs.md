@@ -20,10 +20,11 @@ Problems can select the verified span. When it reports a project-relative path,
 the console row’s reporting project identifies which same-named file to open.
 Use the MSBuild console logger so Problems can
 recover positioned messages without interpreting terminal redraws. The
-Whitespace and Code style choices run the SDK formatter in verification
+Whitespace, Code style and Analyzer fixes run the SDK formatter in verification
 mode with the workspace's EditorConfig rules and existing restore state.
-Code style includes suggestions, so Problems also consumes the SDK's
-positioned informational findings. These choices use the same guarded
+Analyzer fixes reports diagnostics that have an applicable code fix.
+Code style and Analyzer fixes include suggestions, so Problems also consumes
+the SDK's positioned informational findings. These choices use the same guarded
 source navigation as compiler analysis.
 
 The Projects Test action uses the saved solution or project and the chosen
@@ -1076,7 +1077,11 @@ const DOTNET_AUDIT_MODES: [(&str, &str); 2] = [
 const FANTOMAS_PLATFORM: &str = "Fantomas (tool)";
 const FANTOMAS_LABEL: &str = "F# formatting";
 const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
-const DOTNET_FORMAT_MODES: [(&str, &str); 2] = [("Whitespace", "whitespace"), ("Code style", "style")];
+const DOTNET_FORMAT_MODES: [(&str, &str); 3] = [
+    ("Whitespace", "whitespace"),
+    ("Code style", "style"),
+    ("Analyzer fixes", "analyzers"),
+];
 
 fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     if is_solution_extension(extension) { solution_configurations(extension, source) }
@@ -1419,7 +1424,7 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         let manifest = path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET format manifest path is not UTF-8"))?;
         let mut argv = ["dotnet", "format", subcommand, manifest, "--verify-no-changes", "--no-restore"]
             .map(str::to_owned).to_vec();
-        if subcommand == "style" { argv.extend(["--severity".into(), "info".into()]); }
+        if matches!(subcommand, "style" | "analyzers") { argv.extend(["--severity".into(), "info".into()]); }
         return Ok((cwd, argv).into());
     }
     if let Some(choice) = configuration.filter(|choice|
@@ -2108,7 +2113,7 @@ mod source_scope_tests {
     }
 
     #[test]
-    fn solution_analysis_offers_read_only_whitespace_and_code_style_verification() {
+    fn solution_analysis_offers_read_only_format_and_analyzer_verification() {
         use std::path::Path;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -2130,6 +2135,12 @@ mod source_scope_tests {
             Some(code_style), crate::ProjectBuildOperation::Analyze).unwrap();
         assert_eq!(plan.argv, ["dotnet", "format", "style", root.join(manifest).to_str().unwrap(),
             "--verify-no-changes", "--no-restore", "--severity", "info"]);
+        let analyzers = choices.iter().find(|choice| choice.configuration == "Analyzer fixes").unwrap();
+        assert!(!reading.configurations.contains(analyzers));
+        let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(analyzers), crate::ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.argv, ["dotnet", "format", "analyzers", root.join(manifest).to_str().unwrap(),
+            "--verify-no-changes", "--no-restore", "--severity", "info"]);
         let file = root.join("App.cs");
         let output = format!("\x1b[?1h\x1b={}(1,69): error WHITESPACE: Fix whitespace formatting.\n{}(1,58): info IDE0007: use 'var' instead of explicit type", file.display(), file.display());
         let reports = crate::project_build_diagnostics(manifest, &output).unwrap();
@@ -2137,6 +2148,11 @@ mod source_scope_tests {
         assert_eq!(Path::new(&reports[0].path), file);
         assert!(reports[0].end.is_none());
         assert_eq!((reports[1].column, &*reports[1].code, &*reports[1].severity), (58, "IDE0007", "info"));
+        let output = format!("{}(1,33): info CA1822: Member 'Value' does not access instance data and can be marked as static [{}]",
+            file.display(), root.join("App.csproj").display());
+        let reports = crate::project_build_diagnostics(manifest, &output).unwrap();
+        assert_eq!((reports[0].line, reports[0].column, &*reports[0].code, &*reports[0].severity), (1, 33, "CA1822", "info"));
+        assert_eq!(Path::new(&reports[0].path), file);
     }
 
     #[test]

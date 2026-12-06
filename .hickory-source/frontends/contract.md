@@ -568,10 +568,12 @@ Literate mapping opens the authored line and retains the verified span on
 its generated source. MSBuild diagnostics resolve project-relative paths
 against the reporting project when the console names
 it by absolute path. The action does not apply source fixes.
-The **Whitespace** and **Code style** Analyze choices for C# and Visual Basic
-projects and solutions containing them run the SDK's EditorConfig checks
-with the existing restore state. Code style includes informational suggestions.
-Both report proposed changes in Problems without writing them. **F# formatting**
+The **Whitespace**, **Code style**, and **Analyzer fixes** Analyze choices for
+C# and Visual Basic projects and solutions containing them run the SDK's
+EditorConfig checks with the existing restore state. Analyzer fixes reports
+diagnostics with applicable code fixes. Code style and Analyzer fixes include
+informational suggestions. All three report findings in Problems without
+applying the fixes. **F# formatting**
 uses the installed Fantomas .NET tool to check saved, literal, unconditional
 Compile files for the selected F# project or the F# projects in its solution.
 Problems opens the affected file at its first line. The check leaves files
