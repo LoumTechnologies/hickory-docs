@@ -960,18 +960,34 @@ fn gradle_command_prefix(directory: &Path) -> anyhow::Result<Vec<String>> {
 
 const GRADLE_ANALYZE_INIT: &str = r#"import org.gradle.api.plugins.quality.Checkstyle
 import org.gradle.api.plugins.quality.Pmd
+import org.gradle.api.provider.Property
 
 gradle.projectsEvaluated {
     def root = gradle.rootProject
     root.tasks.register('hickoryAnalyze') {
+        def detektTypes = [
+            'io.gitlab.arturbosch.detekt': 'io.gitlab.arturbosch.detekt.Detekt',
+            'dev.detekt': 'dev.detekt.gradle.Detekt',
+        ]
         def checks = root.allprojects.collectMany { project ->
-            project.tasks.withType(Checkstyle).toList() + project.tasks.withType(Pmd).toList()
+            def types = [Checkstyle, Pmd]
+            detektTypes.each { id, className ->
+                def plugin = project.plugins.findPlugin(id)
+                if (plugin != null) {
+                    types.add(plugin.class.classLoader.loadClass(className))
+                }
+            }
+            types.collectMany { type -> project.tasks.withType(type).toList() }
         }.findAll { it.enabled }
         checks.each { check ->
             if (check instanceof Checkstyle) {
                 check.showViolations = true
-            } else {
+            } else if (check instanceof Pmd) {
                 check.consoleOutput = true
+            } else if (check.autoCorrect instanceof Property) {
+                check.autoCorrect.set(false)
+            } else {
+                check.autoCorrect = false
             }
             check.outputs.upToDateWhen { false }
             check.outputs.doNotCacheIf('Hickory needs fresh console findings') { true }
@@ -979,7 +995,7 @@ gradle.projectsEvaluated {
         dependsOn(checks)
         doLast {
             if (checks.empty) {
-                throw new GradleException('This Gradle build has no enabled Checkstyle or PMD tasks.')
+                throw new GradleException('This Gradle build has no enabled Checkstyle, PMD or Detekt tasks.')
             }
         }
     }
@@ -1018,6 +1034,7 @@ fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if let Some(diagnostic) = header.strip_prefix("[ant:checkstyle] ")
             .and_then(checkstyle_console_diagnostic)
             .or_else(|| gradle_pmd_diagnostic(header))
+            .or_else(|| gradle_detekt_diagnostic(header))
             .or_else(|| gradle_kotlin_diagnostic(header))
             .or_else(|| gradle_javac_diagnostic(header, caret?))
         {
@@ -1039,6 +1056,27 @@ fn gradle_pmd_diagnostic(header: &str) -> Option<BuildDiagnostic> {
     Some(BuildDiagnostic {
         path: row[1].into(), line, column: 1, column_unit: BuildColumnUnit::Utf16,
         severity: "warning".into(), code: row[3].into(), message: row[4].into(),
+    })
+}
+
+fn gradle_detekt_diagnostic(header: &str) -> Option<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.kts?):([0-9]+):([0-9]+)(:?)[ ](.+) \[([a-zA-Z0-9_]+)\]$").unwrap()
+    });
+    // Detekt 2 adds a severity prefix and drops the colon after the column.
+    let (severity, header, uses_prefix) = match header.split_once(": ") {
+        Some(("e", rest)) => ("error", rest, true),
+        Some(("w", rest)) => ("warning", rest, true),
+        Some(("i", rest)) => ("info", rest, true),
+        _ => ("warning", header, false),
+    };
+    let row = ROW.captures(header)?;
+    if !Path::new(&row[1]).is_absolute() || row[4].is_empty() != uses_prefix { return None; }
+    let line = row[2].parse::<u32>().ok().filter(|line| *line > 0)?;
+    let column = row[3].parse::<u32>().ok().filter(|column| *column > 0)?;
+    Some(BuildDiagnostic {
+        path: row[1].into(), line, column, column_unit: BuildColumnUnit::Utf16,
+        severity: severity.into(), code: row[6].into(), message: row[5].into(),
     })
 }
 
@@ -1335,6 +1373,24 @@ mod tests {
         let build = project_members_build_operation(&root, settings, &reading.manifest_hash,
             None, ProjectBuildOperation::Build).unwrap();
         assert!(build.input.is_none());
+    }
+
+    #[test]
+    fn gradle_detekt_uses_absolute_source_and_utf16_columns() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().canonicalize().unwrap().join("src/with spaces.kt");
+        let output = format!("{}:1:37: This expression contains a magic number. [MagicNumber]\nsrc/other.kt:1:37: Relative path. [MagicNumber]", file.display());
+        let rows = project_build_diagnostics(Path::new("settings.gradle.kts"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.path, file.to_str().unwrap());
+        assert_eq!((row.line, row.column), (1, 37));
+        assert_eq!(row.column_unit, BuildColumnUnit::Utf16);
+        assert_eq!((&*row.severity, &*row.code), ("warning", "MagicNumber"));
+        let version_two = format!("e: {}:1:37 This expression contains a magic number. [MagicNumber]", file.display());
+        let rows = project_build_diagnostics(Path::new("settings.gradle.kts"), &version_two).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].severity, &*rows[0].code), ("error", "MagicNumber"));
     }
 
     #[test]
