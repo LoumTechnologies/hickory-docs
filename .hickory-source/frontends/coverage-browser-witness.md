@@ -15,6 +15,11 @@ Use `python3 scripts/test-coverage-browser.py --bats` with Bats and Kcov on
 the engine host. This variant reads the configured group, runs it through the
 coverage panel and follows the generated Bash line to the Markdown editor.
 
+Use `python3 scripts/test-coverage-browser.py --go` with Go on the engine host.
+The browser saves an edit that moves a failing test inside its original file
+block. The fixture updates the generated Go output before replay. The rerun
+links to the new authored line in the same open editor.
+
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
 coverage location. A draft change retires the marks and blocks stale navigation
@@ -147,6 +152,65 @@ def check_lua(driver, fixture, root, path, source, size):
         assert not (root/name).exists()
     print("PASS: rendered Busted failed-only rerun, case links, mapped coverage and stale draft refusal")
 
+def prepare_go_coverage(root):
+    path = "Product.md"
+    app = """package coverage
+func Choose(n int) int {
+ if n > 0 { return 1 }
+ return 0
+}
+"""
+    tests = """package coverage
+import "testing"
+func TestChosen(t *testing.T) { if Choose(1)==1 { t.Fatal("selected failure") } }
+func TestSibling(t *testing.T) { t.Fatal("unexpected sibling") }
+"""
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Go coverage\n'
+        f'<h:file path="app.go">\n{app}</h:file>\n'
+        f'<h:file path="app_test.go">\n{tests}</h:file>\n</h:doc>\n'
+    )
+    (root/path).write_text(source)
+    (root/"app.go").write_text(app)
+    (root/"app_test.go").write_text(tests)
+    (root/"go.mod").write_text("module example.org/coverage\n\ngo 1.22\n")
+    (root/".hick-tests.json").write_text('{"groups":{"selected":{"selectors":["TestChosen"]}}}')
+    return path, source
+
+
+def check_go_coverage(driver, fixture, root, path, source, size):
+    driver.act("coverage-open")
+    listing = driver.act("coverage-discover", language="go", test="TestChosen")
+    assert "discovered · TestSibling" in listing, listing
+    driver.act("coverage-project-groups", language="go", group="selected")
+    first = driver.act("coverage-run-group", group="selected")
+    assert "failed · TestChosen" in first and "unexpected sibling" not in first, first
+
+    driver.act("coverage-close")
+    declaration = source.index("func TestChosen")
+    driver.act("source-text-select", path=path, anchor=declaration, head=declaration)
+    driver.act("source-text-type", path=path, text="\n")
+    driver.act("save")
+    updated = source[:declaration] + "\n" + source[declaration:]
+    fixture.eventually(lambda: (root/path).read_text(), updated)
+    # Save publishes the author document. This fixture updates its generated Go counterpart.
+    test_file = root/"app_test.go"
+    test_file.write_text(test_file.read_text().replace("func TestChosen", "\nfunc TestChosen", 1))
+
+    driver.act("coverage-open")
+    replay = driver.act("coverage-rerun-failed")
+    assert "failed · TestChosen" in replay and "TestSibling" not in replay, replay
+    assert "block-start lines reached" in replay, replay
+    declaration += 1
+    line = updated[:declaration].count("\n") + 1
+    driver.act("coverage-case-source", path=path, line=line, test="failed · TestChosen")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], declaration)
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == updated
+    print("PASS: Go failed-only rerun after save navigates to the new authored declaration")
+
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
@@ -154,7 +218,10 @@ def main():
         root=Path(temporary)/"workspace";root.mkdir()
         lua = "--lua" in sys.argv
         bats = "--bats" in sys.argv
-        if bats:
+        go = "--go" in sys.argv
+        if go:
+            path, source = prepare_go_coverage(root)
+        elif bats:
             path, source = prepare_bats_coverage(root)
         elif lua:
             path, source = prepare_lua(root)
@@ -173,6 +240,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if go:
+                check_go_coverage(driver, fixture, root, path, source, size)
+                return
             if bats:
                 check_bats_coverage(driver, fixture, root, path, source, size)
                 return
