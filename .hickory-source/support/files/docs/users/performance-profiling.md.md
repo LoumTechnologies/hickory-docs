@@ -26,8 +26,10 @@ per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
 ## Profile a .NET test project
 
-On Linux and macOS, select a single-target VSTest project and choose
-**.NET test sampling**. Hickory uses the .NET SDK and `dotnet-trace` on PATH
+On Linux and macOS, select a VSTest project and choose **.NET test sampling**.
+For a project with an explicit target framework list, choose the desired
+framework in the profile name. Select **Debug** or **Release** under
+**Profiling build configuration**. Hickory uses the .NET SDK and `dotnet-trace` on PATH
 to collect sampled stacks from the process that executes the tests. Leave
 **Application arguments** empty to profile the project, or enter one fully
 qualified test name such as `Checkout.Tests.CartTests.AppliesDiscount`.

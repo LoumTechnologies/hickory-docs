@@ -774,12 +774,42 @@ pub(crate) async fn prepare_vstest_assembly<F>(
 where
     F: std::future::Future<Output = Result<String>>,
 {
+    prepare_vstest_assembly_for(project, scratch, helpers, VstestBuildOptions::default(), execute).await
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VstestBuildOptions<'a> {
+    pub framework: Option<&'a str>,
+    pub configuration: Option<&'a str>,
+}
+
+#[cfg(unix)]
+pub(crate) async fn prepare_vstest_assembly_for<F>(
+    project: &Path,
+    scratch: &Path,
+    helpers: &mut VstestHelpers,
+    options: VstestBuildOptions<'_>,
+    execute: impl Fn(Vec<String>) -> F,
+) -> Result<Option<Vec<String>>>
+where
+    F: std::future::Future<Output = Result<String>>,
+{
     let project = project.to_str().context(".NET project path must be UTF-8")?;
     let artifacts = scratch.join("vstest-project");
-    let properties = execute(vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
+    let mut build_properties = Vec::new();
+    if let Some(framework) = options.framework {
+        build_properties.push(format!("-p:TargetFramework={framework}"));
+    }
+    if let Some(configuration) = options.configuration {
+        build_properties.push(format!("-p:Configuration={configuration}"));
+    }
+    let mut probe = vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
         format!("-p:ArtifactsPath={}", artifacts.display()),
-        "-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath".into(),
-    ]).await?;
+        "-getProperty:TargetPath,TargetFramework,TargetFrameworks,Configuration,IsTestProject,MSBuildToolsPath".into(),
+    ];
+    probe.extend(build_properties.iter().cloned());
+    let properties = execute(probe).await?;
     let properties: serde_json::Value = serde_json::from_str(&properties)
         .context("Could not read the selected .NET project's MSBuild properties")?;
     let property = |name: &str| -> Result<&str> {
@@ -788,19 +818,30 @@ where
     if !property("IsTestProject")?.eq_ignore_ascii_case("true") {
         return Ok(None);
     }
-    anyhow::ensure!(
-        !property("TargetFramework")?.is_empty()
-            && property("TargetFrameworks")?.is_empty(),
-        "Choose a single-target VSTest project"
-    );
+    if let Some(configuration) = options.configuration {
+        anyhow::ensure!(property("Configuration")?.eq_ignore_ascii_case(configuration),
+            "MSBuild did not select the requested VSTest build configuration");
+    }
+    let framework = property("TargetFramework")?;
+    let declared_targets = property("TargetFrameworks")?;
+    if let Some(selected) = options.framework {
+        anyhow::ensure!(framework.eq_ignore_ascii_case(selected)
+            && declared_targets.split(';').any(|target| target.trim().eq_ignore_ascii_case(selected)),
+            "MSBuild did not select the requested VSTest target framework");
+    } else {
+        anyhow::ensure!(!framework.is_empty() && declared_targets.is_empty(),
+            "Choose a VSTest project with a single target or an explicit profiling target");
+    }
     let assembly = PathBuf::from(property("TargetPath")?);
     anyhow::ensure!(assembly.starts_with(&artifacts), "MSBuild selected an assembly outside its scratch output");
     let console = PathBuf::from(property("MSBuildToolsPath")?).join("vstest.console.dll");
     anyhow::ensure!(console.is_file(), "The selected .NET SDK does not supply VSTest");
 
-    execute(vec!["dotnet".into(), "build".into(), project.into(), "--artifacts-path".into(),
+    let mut build = vec!["dotnet".into(), "build".into(), project.into(), "--artifacts-path".into(),
         artifacts.to_str().context("Artifact path must be UTF-8")?.into(),
-        "--nologo".into(), "--disable-build-servers".into()]).await?;
+        "--nologo".into(), "--disable-build-servers".into()];
+    build.extend(build_properties);
+    execute(build).await?;
     let assembly = assembly.canonicalize().context(".NET test assembly was not produced")?;
     anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
         "The built .NET test assembly escaped its scratch output");

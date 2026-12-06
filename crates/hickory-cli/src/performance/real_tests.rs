@@ -465,7 +465,7 @@ async fn dotnet_test_profiler_samples_the_selected_vstest_host() {
     std::fs::write(root.join("Work.Tests.csproj"), r#"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net8.0</TargetFrameworks>
     <IsTestProject>true</IsTestProject>
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
@@ -492,29 +492,43 @@ public class Work {
 
     [Fact]
     public void Selected() {
+#if DEBUG || !NET10_0
+        throw new Exception("The selected framework or build configuration was lost");
+#else
         var time = Stopwatch.StartNew();
         double value = 0;
         while (time.ElapsedMilliseconds < 700) value += Hot(10000);
         Assert.True(value > 0);
+#endif
     }
 
     [Fact]
     public void Unselected() { throw new Exception("Test selection was lost"); }
 }
 "#).unwrap();
-    let profile = ".NET test sampling: Work.Tests.csproj";
+    let profile = ".NET test sampling: Work.Tests.csproj (net10.0)";
     let inspect = dispatch(&root, req(json!({"action":"inspect","path":"Work.cs"}))).await.unwrap();
     assert_eq!(inspect["profiles"][profile]["collector"], "dotnet-trace");
+    assert_eq!(inspect["profiles"][profile]["configurations"], json!(["Debug", "Release"]));
+    assert!(inspect["profiles"].get(".NET test sampling: Work.Tests.csproj (net8.0)").is_some());
     let running = dispatch(&root, req(json!({
         "action":"run", "path":"Work.cs", "profile":profile,
-        "arguments":["Work.Selected"], "include_raw":false
+        "arguments":["Work.Selected"], "configuration":"Release", "include_raw":false
     }))).await.unwrap();
     let run = finished(&root, running["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "completed", "error={} output={}", run["error"], run["output"]);
     assert_eq!(run["call_tree_available"], true);
+    assert_eq!(run["environment"]["launch"]["framework"], "net10.0");
+    assert_eq!(run["environment"]["launch"]["configuration"], "Release");
+    let identity: Value = serde_json::from_str(run["identity"]["configuration"].as_str().unwrap()).unwrap();
+    assert_eq!(identity["framework"], "net10.0");
+    assert_eq!(identity["configuration"], "Release");
     let raw: Value = serde_json::from_str(run["report"]["raw"].as_str().unwrap()).unwrap();
     let frames = raw["shared"]["frames"].as_array().unwrap();
-    assert!(frames.iter().any(|frame| frame["name"].as_str().unwrap().contains("testhost.dll")));
+    assert!(frames.iter().any(|frame| {
+        let name = frame["name"].as_str().unwrap();
+        name.contains("Work") && name.contains("Selected")
+    }), "The selected test was absent from the trace");
     assert!(run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
         thread["rows"].as_array().unwrap().iter().any(|row| {
             let name = row["frame"]["name"].as_str().unwrap();

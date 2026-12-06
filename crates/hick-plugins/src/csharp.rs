@@ -156,8 +156,10 @@ pub(crate) const fn managed_test_profiler(extension: &'static str) -> ProjectPro
         label: ".NET test sampling",
         argv: &["dotnet-trace", "collect", "--diagnostic-port", "{diagnostic-port}",
             "--format", "Speedscope", "--output", "{root}/.hick-cache/profiles/{run}/trace.nettrace"],
-        program: ProfilerProgram::VstestHost(declares_vstest),
-        configurations: &[],
+        program: ProfilerProgram::VstestHost {
+            supports: declares_vstest,
+            frameworks: declared_launch_frameworks,
+        },
         ..managed_profiler(extension)
     }
 }

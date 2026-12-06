@@ -877,7 +877,10 @@ pub enum ProfilerProgram {
     SelectedFile,
     /// Run an argv recipe in a selected directory that satisfies the provider's discovery check.
     SelectedDirectory(fn(&Path) -> bool),
-    VstestHost(fn(&str) -> bool),
+    VstestHost {
+        supports: fn(&str) -> bool,
+        frameworks: fn(&str) -> Vec<String>,
+    },
 }
 
 /// Convert a bounded native recording to the profile parser's JSON on stdout.

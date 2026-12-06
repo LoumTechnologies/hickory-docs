@@ -38,7 +38,7 @@ enum ProjectProgram {
     },
     SavedEntry(String),
     SelectedDirectory,
-    VstestHost,
+    VstestHost { framework: Option<String> },
 }
 pub(super) struct Plan {
     profile: Profile,
@@ -111,11 +111,18 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
                         vec![ProjectProgram::SavedEntry(file.to_owned())]
                     }
-                    hick_plugins::ProfilerProgram::VstestHost(supports) => {
-                        if !cfg!(unix) || !supports(&std::fs::read_to_string(&path).unwrap_or_default()) {
-                            continue;
+                    hick_plugins::ProfilerProgram::VstestHost { supports, frameworks } => {
+                        if !cfg!(unix) { continue; }
+                        let source = std::fs::read_to_string(&path).unwrap_or_default();
+                        if !supports(&source) { continue; }
+                        let frameworks = frameworks(&source);
+                        if frameworks.is_empty() {
+                            vec![ProjectProgram::VstestHost { framework: None }]
+                        } else {
+                            frameworks.into_iter().map(|framework| ProjectProgram::VstestHost {
+                                framework: Some(framework),
+                            }).collect()
                         }
-                        vec![ProjectProgram::VstestHost]
                     }
                     hick_plugins::ProfilerProgram::SelectedDirectory(supports) => {
                         if !supports(project) { continue; }
@@ -131,7 +138,8 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                 };
                 for program in programs {
                     let label = match &program {
-                        ProjectProgram::Build { framework: Some(framework), .. } =>
+                        ProjectProgram::Build { framework: Some(framework), .. }
+                        | ProjectProgram::VstestHost { framework: Some(framework) } =>
                             format!("{}: {relative_manifest} ({framework})", recipe.label),
                         ProjectProgram::SelectedDirectory => {
                             let directory = relative(root, project);
@@ -202,7 +210,7 @@ pub(super) fn plan(
         request.configuration.as_deref().is_none_or(|configuration| original.configurations.contains(&configuration)),
         "Choose a build configuration offered by the project profile"
     );
-    if original.launch.as_ref().is_some_and(|launch| matches!(launch.program, ProjectProgram::VstestHost)) {
+    if original.launch.as_ref().is_some_and(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. })) {
         ensure!(request.arguments.len() <= 1 && request.arguments.iter().all(|name| !name.trim().is_empty()),
             "Enter one fully qualified test name, or leave arguments empty to profile the project");
     }
@@ -241,10 +249,11 @@ pub(super) fn plan(
                 "profile": profile,
                 "arguments": request.arguments,
             }),
-            ProjectProgram::VstestHost => json!({
+            ProjectProgram::VstestHost { framework } => json!({
                 "manifest": manifest,
                 "language": launch.language,
                 "test_host": "vstest",
+                "framework": framework,
                 "profile": profile,
                 "arguments": request.arguments,
             }),
@@ -380,7 +389,15 @@ async fn collect_vstest(
     plan: &Plan,
     stop: &mut oneshot::Receiver<()>,
 ) -> Result<crate::coverage::Output> {
-    use crate::test_debug_sessions::{prepare_vstest_assembly, VstestHelpers};
+    use crate::test_debug_sessions::{prepare_vstest_assembly_for, VstestBuildOptions, VstestHelpers};
+
+    let ProjectProgram::VstestHost { framework } = &launch.program else {
+        bail!("Expected a VSTest launch recipe");
+    };
+    let options = VstestBuildOptions {
+        framework: framework.as_deref(),
+        configuration: plan.configuration.as_deref().or_else(|| plan.profile.configurations.first().copied()),
+    };
 
     // A private short path also fits Unix socket address limits when the
     // workspace is deeply nested.
@@ -390,7 +407,7 @@ async fn collect_vstest(
     ensure!(!port.contains([',', ';']), "Diagnostic port path contains a separator");
     let scratch = plan.report.parent().context("Profile scratch directory unavailable")?;
     let mut helpers = VstestHelpers::new();
-    let prepare = prepare_vstest_assembly(&launch.manifest, scratch, &mut helpers, |argv| async move {
+    let prepare = prepare_vstest_assembly_for(&launch.manifest, scratch, &mut helpers, options, |argv| async move {
         let output = crate::coverage::execute_report_export(&argv, cwd).await?;
         ensure!(output.code == Some(0), "VSTest preparation failed: {}", output.text.trim());
         output.report_stdout.context("VSTest preparation did not return stdout")
@@ -403,7 +420,10 @@ async fn collect_vstest(
     test.extend(plan.arguments.iter().cloned());
 
     let trace: Vec<_> = plan.profile.argv.iter().map(|arg| arg.replace("{diagnostic-port}", port)).collect();
-    run.environment["launch"] = json!({"argv":trace, "test_argv":test, "cwd":cwd});
+    run.environment["launch"] = json!({
+        "argv":trace, "test_argv":test, "cwd":cwd,
+        "framework":options.framework, "configuration":options.configuration,
+    });
     let (stop_trace, trace_rx) = oneshot::channel();
     let (stop_tests, tests_rx) = oneshot::channel();
     let trace = crate::coverage::execute_collector_first(&trace, cwd, trace_rx);
@@ -485,7 +505,7 @@ async fn collect(
             cwd = launch.manifest.parent().context("Profiling project has no directory")?;
         }
         let argument = match &launch.program {
-            ProjectProgram::SelectedDirectory | ProjectProgram::VstestHost => None,
+            ProjectProgram::SelectedDirectory | ProjectProgram::VstestHost { .. } => None,
             ProjectProgram::Build { framework, artifact_argument } => {
                 let mut on_output = |_| {};
                 let artifact = tokio::select! {
@@ -512,7 +532,7 @@ async fn collect(
         if let Some(argument) = argument {
             plan.profile.argv.push(argument);
         }
-        if !matches!(launch.program, ProjectProgram::VstestHost) {
+        if !matches!(launch.program, ProjectProgram::VstestHost { .. }) {
             plan.profile.argv.append(&mut plan.arguments);
         }
         run.environment["launch"] = json!({
@@ -522,7 +542,7 @@ async fn collect(
     }
     let collector_first = plan.profile.launch.as_ref()
         .is_some_and(|launch| launch.interrupt_collector_first);
-    let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost));
+    let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }));
     let output = if let Some(launch) = test_host {
         #[cfg(unix)]
         { collect_vstest(run, launch, cwd, &plan, &mut stop).await? }
