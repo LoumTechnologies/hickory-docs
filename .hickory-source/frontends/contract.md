@@ -719,6 +719,10 @@ both endpoints match the saved source.
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
 build products. Positioned Swift compiler messages appear in Problems.
+**Analyze** on `Package.swift` runs the installed SwiftLint
+from the selected package directory, using the project's rules and exclusions.
+SwiftLint findings appear in Problems with their rule names and verified
+source positions.
 **Test** on `pubspec.yaml` runs the selected package’s Dart or Flutter tests according
 to the pubspec’s SDK declarations and Flutter configuration. **Analyze**
 runs the Dart analyzer against the selected package and reports positioned
