@@ -30,10 +30,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |path| is_solution_extension(manifest_extension(path)),
-                configurations: |extension, source| {
-                    if is_solution_extension(extension) { solution_configurations(extension, source) }
-                    else { managed_project_configurations(extension, source) }
-                },
+                configurations: dotnet_build_configurations,
                 command: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Build)
                 }),
@@ -70,7 +67,7 @@ pub static PLUGIN: Plugin = Plugin {
                     },
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Analyze,
-                        configurations: None,
+                        configurations: Some(dotnet_analyze_configurations),
                         available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Analyze)
@@ -917,6 +914,32 @@ fn is_solution_extension(extension: &str) -> bool {
     matches!(extension, "sln" | "slnx")
 }
 
+const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
+
+fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    if is_solution_extension(extension) { solution_configurations(extension, source) }
+    else { managed_project_configurations(extension, source) }
+}
+
+fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let mut choices = dotnet_build_configurations(extension, source)?;
+    let supports_format = |extension| matches!(extension, "csproj" | "vbproj");
+    let can_format = if is_solution_extension(extension) {
+        solution_members(extension, source)?.iter()
+            .any(|member| supports_format(manifest_extension(Path::new(member))))
+    } else {
+        supports_format(extension)
+    };
+    if can_format {
+        // Parentheses are excluded from literal MSBuild platform names, so
+        // the action's SDK label cannot collide with an authored platform.
+        choices.push(ProjectBuildConfiguration {
+            configuration: "Whitespace".into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
+        });
+    }
+    Ok(choices)
+}
+
 fn managed_project_root(source: &str) -> anyhow::Result<roxmltree::Document<'_>> {
     let document = roxmltree::Document::parse(source.trim_start_matches('\u{feff}'))?;
     anyhow::ensure!(document.root_element().has_tag_name("Project"), "Expected an MSBuild project element");
@@ -1084,11 +1107,11 @@ fn build_managed_project_command(
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     use std::sync::LazyLock;
     static ANSI: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
-        regex_lite::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("valid ANSI CSI pattern")
+        regex_lite::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[=>])").expect("valid terminal control pattern")
     });
     static RECORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
-            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,([0-9]+),([0-9]+))?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
+            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,([0-9]+),([0-9]+))?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]|WHITESPACE) *: *(.+)$",
         ).expect("valid MSBuild compiler line pattern")
     });
     let mut seen = std::collections::BTreeSet::new();
@@ -1150,6 +1173,14 @@ fn uses_microsoft_testing_platform(root: &Path, directory: &Path) -> anyhow::Res
 
 fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
     let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
+    if operation == ProjectBuildOperation::Analyze
+        && configuration.is_some_and(|choice| choice.platform == DOTNET_FORMAT_PLATFORM)
+    {
+        let manifest = path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET format manifest path is not UTF-8"))?;
+        let argv = ["dotnet", "format", "whitespace", manifest, "--verify-no-changes", "--no-restore"]
+            .map(str::to_owned).to_vec();
+        return Ok((cwd, argv).into());
+    }
     let mtp = operation == ProjectBuildOperation::Test && uses_microsoft_testing_platform(root, &cwd)?;
     let args: &[&str] = match operation {
         ProjectBuildOperation::Build => &["dotnet", "build", "--nologo"],
@@ -1805,6 +1836,31 @@ mod source_scope_tests {
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
         std::fs::write(root.join(manifest), source.replace(";net10.0-browser", "")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(browser)).is_err());
+    }
+
+    #[test]
+    fn solution_analysis_offers_read_only_whitespace_verification() {
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("App.slnx");
+        std::fs::write(root.join(manifest), r#"<Solution><Project Path="App.csproj" /></Solution>"#).unwrap();
+        std::fs::write(root.join("App.csproj"), "<Project />").unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        let choices = reading.analyze_configurations.as_ref().unwrap();
+        let whitespace = choices.iter().find(|choice| choice.configuration == "Whitespace").unwrap();
+        assert!(!reading.configurations.contains(whitespace));
+        let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(whitespace), crate::ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.argv, ["dotnet", "format", "whitespace", root.join(manifest).to_str().unwrap(),
+            "--verify-no-changes", "--no-restore"]);
+        let file = root.join("App.cs");
+        let output = format!("\x1b[?1h\x1b={}(1,69): error WHITESPACE: Fix whitespace formatting.", file.display());
+        let reports = crate::project_build_diagnostics(manifest, &output).unwrap();
+        assert_eq!((reports[0].column, &*reports[0].code), (69, "WHITESPACE"));
+        assert_eq!(Path::new(&reports[0].path), file);
+        assert!(reports[0].end.is_none());
     }
 
     #[test]
