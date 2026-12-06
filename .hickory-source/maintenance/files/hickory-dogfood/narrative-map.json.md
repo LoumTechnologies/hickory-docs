@@ -14,6 +14,34 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "cv-release-provider-tests",
+      "output": "scripts/test-observe-release.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",
+      "symbol": "Verify provider query scope and history",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-provider-adapters",
+      "output": "scripts/observe-release.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",
+      "symbol": "Constrain read-only provider queries",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-release-journal",
+      "output": "scripts/observe-release.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",
+      "symbol": "Retain bound observations and earlier attempts",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-release-review",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Read release history beside its criterion",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "protected-export-worker",
       "output": "scripts/protected-export-runner.py",
       "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",

@@ -1988,7 +1988,7 @@ type RecordedObservation = { kind: "measurement"; value: unknown } |
   { kind: "unknown" | "unrun" | "blocked"; reason: string };
 type VerificationStageReading = {
   target: string;
-  correspondence: "current_revision" | "stale" | "unknown" | "historical";
+  correspondence: "current_revision" | "stale" | "unknown" | "historical" | "deployment";
   stage: {
     binding: {
       stage: RecordedRevision;
@@ -2014,7 +2014,7 @@ const verificationStageStatus = {
   passed: "Passed", failed: "Failed", unrun: "Unrun", blocked: "Blocked", stale: "Stale", unknown: "Unknown",
 };
 const verificationCorrespondence = {
-  current_revision: "Current revision", stale: "Stale revision", unknown: "Revision unconfirmed", historical: "Earlier attempt",
+  current_revision: "Current revision", stale: "Stale revision", unknown: "Revision unconfirmed", historical: "Earlier attempt", deployment: "Mapped deployment",
 };
 
 function verificationArtifactLink(uri: string): URL | undefined {
@@ -2034,18 +2034,20 @@ function VerificationStageDetails({ row, openVerifier }: { row: VerificationStag
   const missingEvidence = requiresReceipt && !receipt;
   const label = missingEvidence ? "Evidence unavailable" : verificationStageStatus[stage.status];
   const window = binding.scope.window_unix_ms;
+  const release = binding.candidate.kind === "deployment" && row.policy.id === "release-telemetry-review";
+  const stageLabel = release && receipt?.observation.kind === "signal" ? "Provider observation" : `Recorded result ${label}`;
   const revision = (ref: RecordedRevision) => `${ref.id} @ ${ref.revision}`;
   return <details>
-    <summary>{binding.stage.id} · {verificationCorrespondence[row.correspondence]} · Recorded result {label}</summary>
+    <summary>{binding.stage.id} · {verificationCorrespondence[row.correspondence]} · {stageLabel}</summary>
     <dl>
       <dt>Candidate</dt><dd>{revision(candidate)}{binding.candidate.kind === "deployment" && ` · ${binding.candidate.artifact_sha256}`}</dd>
       <dt>Stage and policy</dt><dd>{binding.stage.revision} · {revision(row.policy)}</dd>
       <dt>Verifier</dt><dd>{revision(binding.verifier)}
-        {openVerifier && <button type="button" onClick={openVerifier}>Open verifier</button>}</dd>
+        {openVerifier && <button type="button" onClick={openVerifier}>{release ? "Open saved query" : "Open verifier"}</button>}</dd>
       <dt>Environment</dt><dd>{revision(binding.environment)}</dd>
       <dt>Inputs</dt><dd>{binding.inputs_sha256}</dd>
       <dt>Measured scope</dt><dd>{binding.scope.resource}{window && ` · ${window.start} to ${window.end} Unix ms`}</dd>
-      <dt>Expected</dt><dd><pre>{JSON.stringify(stage.expectation, null, 2)}</pre></dd>
+      {!release && <><dt>Expected</dt><dd><pre>{JSON.stringify(stage.expectation, null, 2)}</pre></dd></>}
       <dt>Reason</dt><dd>{stage.reason.replaceAll("_", " ")}</dd>
       {receipt && <>
         <dt>Observed</dt><dd>
@@ -2109,6 +2111,8 @@ type CoverageReading = { path: string; source_sha256: string; freshness_token?: 
     provenance?: CoverageMetric;
     verification_evidence?: VerificationEvidence[];
     verification_review?: { state: "recorded" | "unavailable"; stages: VerificationStageReading[] } | null;
+    release_review?: { state: "recorded" | "unavailable"; stages: VerificationStageReading[];
+      notices: { target: string; query: string; message: string }[] } | null;
     provenance_evidence?: ProvenanceEvidence[];
   }
 );
@@ -2453,7 +2457,9 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const reviewedDecision = graph?.decisions?.find(row => row.id === selection);
   const value = graph?.[metric];
   const verification = graph?.verification_evidence?.find(row => row.target === selection);
-  const stageRows = graph?.verification_review?.stages.filter(row => row.target === selection) ?? [];
+  const stageRows = [...(graph?.verification_review?.stages ?? []), ...(graph?.release_review?.stages ?? [])]
+    .filter(row => row.target === selection);
+  const releaseNotices = graph?.release_review?.notices.filter(item => item.target === selection) ?? [];
   const inspectVerification = metric === "verification" || openedPassage === selection;
   const provenance = graph?.provenance_evidence?.find(row => row.target === selection);
   const entries = metric === "human_review"
@@ -2479,6 +2485,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
       <p role="status">{actionNotice || notice}</p>
       {metric === "verification" && graph?.verification_review?.state === "unavailable" &&
         <p>Recorded stages are unavailable.</p>}
+      {metric === "verification" && graph?.release_review?.state === "unavailable" &&
+        <p>Release observations are unavailable.</p>}
       {graph && value && <>
         {(Object.keys(coverageMetrics) as CoverageMeasure[]).map(key => {
           const entry = graph[key];
@@ -2510,6 +2518,9 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
           {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
             decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
+          {inspectVerification && !!releaseNotices.length && <ul aria-label="Unavailable release observations">
+            {releaseNotices.map(item => <li key={item.query}>{item.query} · {item.message}</li>)}
+          </ul>}
           {inspectVerification && !!stageRows.length && <section aria-label="Verification stages">
             {stageRows.map((row, index) => {
               const verifier = row.verifier_node ? nodes.get(row.verifier_node) : undefined;

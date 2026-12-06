@@ -59313,6 +59313,27 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "protected-export-tests"
       ]
     },
+    "scripts/observe-release.py": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "cv-provider-adapters",
+        "cv-release-journal"
+      ]
+    },
+    "scripts/test-observe-release.py": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "test",
+      "construction": "fragments",
+      "fragments": [
+        "cv-release-provider-tests"
+      ]
+    },
     "ci/policy.json": {
       "source": ".hickory-source/ci.md"
     },
@@ -66905,7 +66926,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "coverage-decision-review",
         "coverage-retained-evidence",
         "coverage-freshness-token",
-        "coverage-stage-review"
+        "coverage-stage-review",
+        "coverage-release-review"
       ]
     },
     "crates/hickory-cli/src/serve/editor_recovery.rs": {

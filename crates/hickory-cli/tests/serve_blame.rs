@@ -1036,4 +1036,38 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
     assert_eq!(status, 200);
     assert_eq!(unavailable["verification_review"]["state"], "unavailable");
     assert_eq!(unavailable["edges"][3]["compiler_link"], "confirmed");
+
+    // Guarantee: .hickory-source/guarantees/verification/continuous-verification/release-observations.md
+    let deployment = json!({"kind":"deployment","deployment":version("release-5","1"),
+        "artifact_sha256":hash("deployed bytes")});
+    let mut decision = review["selected"].clone();
+    decision["candidate"] = deployment.clone();
+    decision["stages"][0]["binding"]["candidate"] = deployment;
+    decision["stages"][0]["status"] = json!("unknown");
+    decision["stages"][0]["reason"] = json!("signal_only");
+    decision["stages"].as_array_mut().unwrap().truncate(1);
+    let mut receipt: Value = serde_json::from_str(review["receipts"][0].as_str().unwrap()).unwrap();
+    receipt["binding"] = decision["stages"][0]["binding"].clone();
+    receipt["observation"] = json!({"kind":"signal","value":{"count":3},"reason":"Provider aggregate"});
+    let receipt = receipt.to_string();
+    decision["stages"][0]["receipt"]["sha256"] = json!(hash(&receipt));
+    let mut journal = json!({"schema_version":1,"readings":[{
+        "target":"export-criterion","document":"project.md","query":"outcomes",
+        "review":{"schema_version":1,"selected":decision,"history":[],"receipts":[receipt]},
+    }]});
+    let path = root.join(".hick-release-review.json");
+    std::fs::write(&path, journal.to_string()).unwrap();
+    let (_, active) = get(&mounted, route).await;
+    assert_eq!(active["release_review"]["stages"][0]["correspondence"], "deployment");
+    assert_eq!(active["release_review"]["stages"][0]["receipt"]["observation"]["value"]["count"], 3);
+    assert_eq!(active["verification"]["covered"], json!([]));
+
+    let previous = journal["readings"][0]["review"]["selected"].take();
+    journal["readings"][0]["review"]["history"] = json!([previous]);
+    journal["readings"][0]["notice"] = json!("Release mapping is missing or ambiguous");
+    std::fs::write(&path, journal.to_string()).unwrap();
+    let token = active["freshness_token"].as_str().unwrap();
+    let (_, refreshed) = get(&mounted,&format!("{route}&since={token}")).await;
+    assert_eq!(refreshed["release_review"]["stages"][0]["correspondence"], "historical");
+    assert_eq!(refreshed["release_review"]["notices"][0]["message"], "Release mapping is missing or ambiguous");
 }

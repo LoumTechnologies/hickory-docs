@@ -654,6 +654,8 @@ fn read_graph(
     let compiled = compiler_links(root, &manifest, &sha256);
     let retained = project_evidence.then(|| observed.file(VERIFICATION_REVIEW))
         .flatten().map(|(text, hash, ..)| (text.clone(), hash.clone()));
+    let release = project_evidence.then(|| observed.file(RELEASE_REVIEW))
+        .flatten().map(|(text, ..)| text.clone());
     let head = retained.as_ref().and_then(|_| clean_verification_head(root));
     let token = if project_evidence {
         freshness_token(root, focus, &sha256, &manifest, &mut observed).map(|token| {
@@ -724,6 +726,7 @@ fn read_graph(
     let verification_review = verification_review(
         retained.as_ref().map(|(text, _)| text.as_str()), head.as_deref(), &nodes, &edges, &mut observed,
     );
+    let release_review = release_review(release.as_deref(), &nodes, &edges, &mut observed);
     let passage_sources: BTreeMap<_, _> = nodes
         .values()
         .filter_map(|(node, state)| match (&node.anchor, state) {
@@ -752,6 +755,7 @@ fn read_graph(
         "provenance":evidence.as_ref().map(|result| &result.provenance),
         "verification_evidence":evidence.as_ref().map(|result| &result.verification_evidence),
         "verification_review":verification_review,
+        "release_review":release_review,
         "provenance_evidence":evidence.as_ref().map(|result| &result.provenance_evidence),
     }))
 }
@@ -1667,6 +1671,7 @@ fn verification_review(
                         "current_revision"
                     }
                     (Candidate::Source { .. }, Some(_)) => "stale",
+                    (Candidate::Deployment { .. }, _) => "deployment",
                     _ => "unknown",
                 }
             };
@@ -1693,4 +1698,68 @@ fn verification_review(
         })
         .collect::<Vec<_>>();
     json!({"state":"recorded","stages":stages})
+}
+const RELEASE_REVIEW: &str = ".hick-release-review.json";
+
+fn release_review(
+    saved: Option<&str>,
+    nodes: &EvidenceNodes<'_>,
+    edges: &[EdgeObservation<'_>],
+    observed: &mut Observation<'_>,
+) -> Value {
+    let Some(saved) = saved else {
+        return Value::Null;
+    };
+    let unavailable = || json!({"state":"unavailable","stages":[],"notices":[]});
+    if saved.len() > VERIFICATION_REVIEW_LIMIT {
+        return unavailable();
+    }
+    let Ok(journal) = serde_json::from_str::<Value>(saved) else {
+        return unavailable();
+    };
+    if journal["schema_version"] != hick_observe::verification::SCHEMA_VERSION {
+        return unavailable();
+    }
+    let Some(readings) = journal["readings"].as_array() else {
+        return unavailable();
+    };
+    let mut stages = Vec::new();
+    let mut notices = Vec::new();
+    for reading in readings {
+        let Some((target, document)) = reading["target"].as_str().zip(reading["document"].as_str())
+        else {
+            continue;
+        };
+        let Some((node, _)) = nodes.get(target) else {
+            continue;
+        };
+        if !matches!(node.kind, Kind::Behavior | Kind::Requirement)
+            || !matches!(node.anchor.as_ref(), Some(Anchor::Passage { path, .. }) if path == document)
+        {
+            continue;
+        }
+        if let Some(message) = reading["notice"].as_str() {
+            notices.push(json!({"target":target,"query":reading["query"],"message":message}));
+        }
+        let review = verification_review(
+            Some(&reading["review"].to_string()),
+            None,
+            nodes,
+            edges,
+            observed,
+        );
+        if let Some(rows) = review["stages"].as_array() {
+            stages.extend(
+                rows.iter()
+                    .filter(|row| {
+                        row["target"] == target
+                            && row["stage"]["binding"]["criterion"]["source"]["document"]
+                                == document
+                            && row["stage"]["binding"]["candidate"]["kind"] == "deployment"
+                    })
+                    .cloned(),
+            );
+        }
+    }
+    json!({"state":"recorded","stages":stages,"notices":notices})
 }
