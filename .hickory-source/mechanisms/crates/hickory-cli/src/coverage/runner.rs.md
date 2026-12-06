@@ -361,7 +361,7 @@ async fn collect(
         ) {
             Ok(mut tests) => {
                 discovery::source_paths(root, project, &mut tests);
-                if uses_vstest_coverlet(&record.language) || uses_phpunit(&record.language) {
+                if uses_vstest_coverlet(&record.language) || uses_phpunit(&record.language) || uses_minitest_coverage(&record.language) {
                     for test in &mut tests {
                         if !test.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path)) {
                             test.path = None;

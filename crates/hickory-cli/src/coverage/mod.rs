@@ -146,7 +146,7 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     if p.is_dir() {
         return Ok(p);
     }
-    if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover") {
+    if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover" | "run") {
         return Ok(p.ancestors().skip(1).take_while(|directory| directory.starts_with(root))
             .find(|directory| directory.join("Gemfile").is_file()).unwrap_or(root).to_owned());
     }
@@ -536,6 +536,10 @@ fn uses_phpunit(language: &str) -> bool {
 
 fn uses_busted_luacov(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BustedLuaCov)
+}
+
+fn uses_minitest_coverage(language: &str) -> bool {
+    hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::MinitestRubyCoverage)
 }
 
 fn uses_bats_kcov(language: &str) -> bool {

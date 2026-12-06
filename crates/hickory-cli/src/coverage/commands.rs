@@ -198,6 +198,9 @@ pub(super) fn automated(
     if uses_busted_luacov(&record.language) {
         return busted_luacov(root, project, record, selectors, private, None);
     }
+    if uses_minitest_coverage(&record.language) {
+        return minitest_coverage(root, project, record, selectors, private);
+    }
     if uses_bats_kcov(&record.language) {
         return bats_kcov(root, project, record, selectors, private, None);
     }
@@ -596,6 +599,90 @@ fn busted_luacov(
         finish: vec![],
         version: strings(&["busted", "--version"]),
     })
+}
+
+// The saved declarations choose which test files to load. Runtime outcomes
+// come from Minitest, and the same project boundary limits measured files.
+// Ruby counts physical executable lines. Retain zeroes and omit nil entries
+// (comments and other non-executable lines) when writing LCOV.
+const MINITEST_COVERAGE_DRIVER: &str = r##"
+require 'json'
+require 'coverage'
+require 'minitest'
+
+report, results, sources_file = ARGV.shift(3)
+scope = JSON.parse(File.read(sources_file))
+class HickoryCoverageReporter < Minitest::AbstractReporter
+  def initialize(report, results, sources)
+    @report, @results, @sources = report, results, sources
+    @cases = []
+  end
+
+  def record(result)
+    path, line = result.source_location
+    status = result.skipped? ? 'skipped' : (result.passed? ? 'passed' : 'failed')
+    @cases << {name: "#{result.class_name}##{result.name}", status: status, path: path,
+               line: line, message: result.failures.map(&:message).join("\n"), duration_ms: result.time * 1000}
+  end
+
+  def report
+    saved_sources = @sources.each_with_object({}) { |path, paths| paths[path] = true }
+    File.open(@report, 'w') do |file|
+      Coverage.result.each do |path, measured|
+        next unless saved_sources[File.expand_path(path)]
+        file.puts "SF:#{path}"
+        measured.fetch(:lines).each_with_index do |count, index|
+          file.puts "DA:#{index + 1},#{count}" unless count.nil?
+        end
+        file.puts 'end_of_record'
+      end
+    end
+    File.write(@results, JSON.generate(version: 1, cases: @cases))
+  end
+end
+
+Minitest.define_singleton_method(:plugin_hickory_coverage_init) do |_options|
+  reporter << HickoryCoverageReporter.new(report, results, scope.fetch('sources'))
+end
+Minitest.extensions << 'hickory_coverage'
+Coverage.start(lines: true)
+Minitest.autorun
+scope.fetch('tests').each { |path| require path }
+"##;
+
+fn minitest_coverage(
+    root: &Path, project: &Path, record: &mut Record, selectors: &[String], private: PrivateArtifacts,
+) -> Result<Plan> {
+    ensure!(selectors.is_empty(), "Minitest coverage currently runs the discovered project files. Choose All project tests.");
+    let declarations = results::discover_ruby(root, project, &record.identity.source_hashes, &record.metadata)?;
+    let files = declarations.iter().filter_map(|test| test.path.as_deref())
+        .map(|path| safe_path(root, path)).collect::<Result<std::collections::BTreeSet<_>>>()?;
+    ensure!(!files.is_empty(), "The project has no saved Minitest declarations");
+    let sources = record.identity.source_hashes.keys().map(|path| root.join(path))
+        .filter(|path| results::ruby_project_source(project, path))
+        .filter(|path| !path.to_string_lossy().chars().any(char::is_control)).collect::<Vec<_>>();
+    let driver = private.path().join("minitest-coverage.rb");
+    let inputs = private.path().join("sources.json");
+    let report = private.path().join("coverage.lcov");
+    let result = private.path().join("minitest.json");
+    std::fs::write(&driver, MINITEST_COVERAGE_DRIVER)?;
+    std::fs::write(&inputs, serde_json::to_vec(&json!({"tests":files,"sources":sources}))?)?;
+    let mut argv = if project.join("Gemfile").is_file() {
+        strings(&["bundle", "exec", "ruby"])
+    } else {
+        strings(&["ruby"])
+    };
+    let mut version = argv.clone();
+    version.extend(strings(&["-rminitest", "-e", "puts \"#{RUBY_VERSION} / Minitest #{Minitest::VERSION}\""]));
+    argv.extend(strings(&["-Itest", "--"]));
+    for path in [&driver, &report, &result, &inputs] {
+        argv.push(path.to_str().context("Minitest artifact path must be UTF-8")?.into());
+    }
+    record.argv = argv.clone();
+    record.identity.collector = "minitest-ruby-coverage".into();
+    record.identity.configuration = "minitest-ruby-coverage:workspace-snapshot:line".into();
+    Ok(Plan { argv, exact_results: false, expected_case_ids: None, artifacts: Some(private),
+        format: "lcov".into(), report, result, finish: vec![], version })
 }
 
 pub(super) fn bats_files_exact(root: &Path, project: &Path, record: &mut Record, names: &[String], files: &[String]) -> Result<Plan> {

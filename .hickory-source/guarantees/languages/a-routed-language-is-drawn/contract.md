@@ -367,7 +367,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "php": ["Project", "ProjectMembers", "ProjectPackages", "Syntax", "ScriptRunner", "TestCoverage", "TestRunner", "Lsp"],
   "python": ["SessionWrites", "EditorEnvironment", "Structure", "ProjectEnvironment", "Project", "ProjectPackages", "RuntimeObservation", "Profiling", "TypedClient", "TestRunner", "Formula", "Syntax", "Lsp", "Dap", "CodeModel", "Indexer"],
   "r": ["Syntax", "Lsp"],
-  "ruby": ["Structure", "Project", "Syntax", "Dap", "TestRunner", "Lsp"],
+  "ruby": ["Structure", "Project", "ProjectMembers", "Syntax", "Dap", "TestCoverage", "TestRunner", "Lsp"],
   "rust": ["Structure", "Project", "ProjectMembers", "ProjectPackages", "Build", "TestRunner", "Syntax", "Lsp", "Dap"],
   "scala": ["Project", "Syntax", "Lsp"],
   "scss": ["Syntax", "Lsp"],

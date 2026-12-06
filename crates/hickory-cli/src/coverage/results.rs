@@ -450,13 +450,8 @@ pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<Strin
 }
 
 pub(super) fn discover_ruby(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
-    let mut tests = discover_saved_declarations("ruby", root, hashes, metadata, |path| {
-        path.extension().is_some_and(|extension| extension == "rb") && path.starts_with(project)
-            && path.ancestors().skip(1).take_while(|directory| *directory != project).all(|directory| {
-                !matches!(directory.file_name().and_then(|name| name.to_str()), Some(".bundle" | "vendor"))
-                    && directory.join("Gemfile").symlink_metadata().is_err()
-            })
-    })?;
+    let mut tests = discover_saved_declarations("ruby", root, hashes, metadata,
+        |path| ruby_project_source(project, path))?;
     for declaration in &mut tests {
         let name = std::mem::take(&mut declaration.id);
         let path = declaration.path.as_deref().unwrap_or_default();
@@ -465,6 +460,14 @@ pub(super) fn discover_ruby(root: &Path, project: &Path, hashes: &BTreeMap<Strin
         declaration.runner_name = Some(name);
     }
     Ok(tests)
+}
+
+pub(super) fn ruby_project_source(project: &Path, path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rb") && path.starts_with(project)
+        && path.ancestors().skip(1).take_while(|directory| *directory != project).all(|directory| {
+            !matches!(directory.file_name().and_then(|name| name.to_str()), Some(".bundle" | "vendor"))
+                && directory.join("Gemfile").symlink_metadata().is_err()
+        })
 }
 
 // A source listing uses only snapshot-bound declarations. Each language
@@ -593,18 +596,20 @@ pub(super) fn parse(
             })
             .collect());
     }
-    if uses_busted_luacov(language) {
+    if uses_busted_luacov(language) || uses_minitest_coverage(language) {
         let value: Value = serde_json::from_str(raw)?;
-        ensure!(value["version"] == 1, "Unsupported Busted result artifact");
-        let cases = value["cases"].as_array().context("Missing Busted case results")?;
+        ensure!(value["version"] == 1, "Unsupported test result artifact");
+        let cases = value["cases"].as_array().context("Missing structured case results")?;
         return cases.iter().map(|row| {
-            let name = row["name"].as_str().context("Missing Busted case name")?;
+            let name = row["name"].as_str().context("Missing structured case name")?;
             let status = row["status"].as_str().filter(|status| matches!(*status, "passed" | "failed" | "skipped"))
-                .context("Unknown Busted case outcome")?;
+                .context("Unknown structured case outcome")?;
             let path = row["path"].as_str().map(str::to_owned);
             let line = row["line"].as_u64().and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0);
             let output = row["message"].as_str().unwrap_or_default().into();
-            Ok(test(name.into(), status, output, path, line, metadata))
+            let mut result = test(name.into(), status, output, path, line, metadata);
+            result.duration_ms = row["duration_ms"].as_f64().and_then(milliseconds);
+            Ok(result)
         }).collect();
     }
     if language == "go" {

@@ -607,6 +607,42 @@ capture the new line after a saved fix.
 <storycode:copy id="f-19d841a0c554-real_failed_test_keeps_coverage_and_reruns_only_the_failure">
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires Ruby with Minitest"]
+async fn real_minitest_retains_failed_outcomes_and_authored_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = "def answer(passed)\n  if passed\n    42\n  else\n    0\n  end\nend\n";
+    std::fs::write(root.join("answer.rb"), source).unwrap();
+    std::fs::write(root.join("Answer.md"), format!(
+        "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"answer.rb\">\n{source}</h:file>\n</h:doc>\n"
+    )).unwrap();
+    std::fs::write(root.join("answer_test.rb"), concat!(
+        "require 'minitest/autorun'\n",
+        "require_relative 'answer'\n",
+        "class AnswerTest < Minitest::Test\n",
+        "  def test_passed; assert_equal 42, answer(true); end\n",
+        "  def test_failed; assert_equal 7, answer(true); end\n",
+        "  def test_skipped; skip 'optional'; end\n",
+        "end\n",
+    )).unwrap();
+    let started = dispatch(&root, req(json!({"action":"run","path":"answer.rb","language":"ruby"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    let cases = run["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 3, "{run}");
+    let failed = cases.iter().find(|case| case["status"] == "failed").unwrap();
+    assert_eq!(failed["runner_name"], "AnswerTest#test_failed", "{run}");
+    assert_eq!(failed["path"], "answer_test.rb", "{run}");
+    assert_eq!(failed["line"], 5, "{run}");
+    assert!(cases.iter().any(|case| case["status"] == "passed"), "{run}");
+    assert!(cases.iter().any(|case| case["status"] == "skipped"), "{run}");
+    let lines = &run["evidence"]["report"]["files"]["answer.rb"]["lines"];
+    assert_eq!(lines["3"], 2, "{run}");
+    assert_eq!(lines["5"], 0, "{run}");
+    assert_eq!(run["mappings"]["answer.rb"]["3"], json!({"path":"Answer.md","line":5}));
+}
+
+#[tokio::test]
 #[ignore = "requires PHP with Xdebug or PCOV, and a local PHPUnit PHAR"]
 async fn real_phpunit_retains_mapped_line_coverage_and_failed_outcomes() {
     let temp = tempfile::tempdir().unwrap();

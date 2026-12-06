@@ -1605,6 +1605,7 @@ pub enum CoverageProvider {
     BustedLuaCov,
     PhpunitCobertura,
     BatsKcov,
+    MinitestRubyCoverage,
     GoCoverprofile,
 }
 

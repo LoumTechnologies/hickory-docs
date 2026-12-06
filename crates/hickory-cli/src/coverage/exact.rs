@@ -7,6 +7,7 @@ pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
      "busted-luacov" => ("busted-case-v1", "busted-v1"),
      "phpunit-cobertura" => ("phpunit-case-v1", "phpunit-v1"),
      "bats-kcov" => ("bats-case-v1", "bats-v1"),
+     "minitest-ruby-coverage" => ("minitest-case-v1", "minitest-v1"),
      _ => return,
  };
  for test in tests {
@@ -33,6 +34,7 @@ fn same_workspace(previous:&Record,current:&Record)->Result<()>{ensure!(previous
 #[cfg(test)]
 pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{same_workspace(previous,current)?;ensure!(!previous.source_changed_during_run&&previous.identity.source_hashes==current.identity.source_hashes,"Changed failed-test source requires fresh runner discovery");let selection=select(previous,previous.tests.clone())?;build(root,project,current,&selection)}
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
+ ensure!(!uses_minitest_coverage(&previous.language), "Failed-only Minitest replay is unavailable. Run the saved project instead.");
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
  if current.language == "go" {

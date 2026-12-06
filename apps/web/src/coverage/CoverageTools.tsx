@@ -20,7 +20,6 @@ const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCover
 const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
   language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
 ), "typescript", "rust"];
-const discoveryLanguages = [...coverageRunners, "ruby"];
 const casesPerPage = 100;
 
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
@@ -30,7 +29,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   useEffect(()=>{live.current=true;return()=>{live.current=false;ticket.current++;listTicket.current++;listPending.current=null;};},[]);
   const closeSurface=(navigated=false)=>{ticket.current++;close(navigated);};
   const [language, setLanguage] = useState(()=>coverageLanguage(initialLanguage));
-  const [path, setPath] = useState(()=>discoveryLanguages.includes(language) ? initialPath : ".");
+  const [path, setPath] = useState(()=>coverageRunners.includes(language) ? initialPath : ".");
   const [runs, setRuns] = useState<CoverageRun[]>([]), [selected, setSelected] = useState<CoverageRun | null>(null);
   const [group, setGroup] = useState(""), [label, setLabel] = useState(""), [filter, setFilter] = useState("");
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState("");
@@ -135,7 +134,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
   const supported=coverageRunners.includes(language);
-  const canDiscover = discoveryLanguages.includes(language);
+  const canDiscover = coverageRunners.includes(language);
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
   const stableFailure = selected?.mode === "automated" && selected.status === "failed" && selected.source_changed_during_run === false;
   const canRerunGo = selected?.language !== "go" || failed.every(test =>
@@ -143,7 +142,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     !!test.runner_name && /^[\p{L}\p{N}_]+$/u.test(test.runner_name) &&
     selected.tests.filter(other => other.runner_name === test.runner_name).length === 1 &&
     !selected.tests.some(other => other.runner_name?.startsWith(`${test.runner_name}/`)));
-  const canRerun = stableFailure && failed.length > 0 && (selected?.language !== "php" ||
+  const canRerun = selected?.language !== "ruby" && stableFailure && failed.length > 0 && (selected?.language !== "php" ||
     failed.every(test => test.id.startsWith("phpunit-v1:") && test.path && test.runner_name)) && canRerunGo && (selected?.language !== "bats" ||
     failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
     failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));
@@ -208,7 +207,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     {!canDiscover && <p>Use a project directory to read settings or import a coverage report. {language === "kotlin" && "For Kotlin tests, run the appropriate Gradle task and review its test report."}</p>}
     <div className="coverage-controls">
       <label>{canDiscover ? "Project or source file" : "Project directory"}<input value={path} onChange={e => {inputRevision.current++;setPath(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}} /></label>
-      <label>Language<select aria-label="Language" value={language} onChange={e => {inputRevision.current++;setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!canDiscover&&<option value={language}>{language} (collector unavailable)</option>}{discoveryLanguages.map(s => <option key={s} value={s}>{s === "ruby" ? "ruby (saved declarations)" : s}</option>)}</select></label>
+      <label>Language<select aria-label="Language" value={language} onChange={e => {inputRevision.current++;setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!canDiscover&&<option value={language}>{language} (collector unavailable)</option>}{coverageRunners.map(s => <option key={s} value={s}>{s}</option>)}</select></label>
       <label>Group<select aria-label="Group" value={group} onChange={e => setGroup(e.target.value)}><option value="">All project tests</option>{Object.keys(config?.groups ?? {}).map(g => <option key={g}>{g}</option>)}</select></label>
       <label>Labels / history filter (comma separated)<input value={label} onChange={e => setLabel(e.target.value)} placeholder="happy-path, boundary" /></label>
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>

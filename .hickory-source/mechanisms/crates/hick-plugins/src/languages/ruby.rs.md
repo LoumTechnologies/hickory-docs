@@ -66,6 +66,7 @@ pub static PLUGIN: Plugin = Plugin {
             project_dirs: &[],
             installer: None,
         },
+        Interface::TestCoverage(CoverageProvider::MinitestRubyCoverage),
         Interface::TestRunner {
             debug: Some(minitest_debug),
             plan: minitest_command,

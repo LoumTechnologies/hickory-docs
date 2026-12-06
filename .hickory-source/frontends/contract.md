@@ -408,7 +408,14 @@ Ruby’s **Discover saved tests** lists explicit Minitest declarations from
 the selected Gemfile project. It can start from a project directory or an
 ordinary Ruby file. Declaration links use saved-source proof and follow a
 unique Markdown source when available. The panel identifies these rows as
-saved declarations and keeps the coverage run control disabled for Ruby.
+saved declarations.
+
+**Run saved project with coverage** loads the Ruby files that contain
+discovered tests and records the cases Minitest actually runs. Ruby's
+line counters preserve zero hits on executable lines and keep line counts
+available even when a test fails. The run links measured lines back to a
+verified Markdown author. This collector currently runs all discovered
+project files. Test groups and failed-only replay are unavailable.
 
 The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
 syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
