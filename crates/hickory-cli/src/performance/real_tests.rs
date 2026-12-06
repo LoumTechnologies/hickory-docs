@@ -573,6 +573,82 @@ public class Work {
 
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires dotnet and dotnet-trace; observes a running CoreCLR process"]
+async fn dotnet_attached_profile_stops_without_terminating_the_app() {
+    use tokio::io::AsyncBufReadExt;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    std::fs::write(external.path().join("External.csproj"), r#"
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+  <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit>
+</PropertyGroup></Project>
+"#).unwrap();
+    std::fs::write(external.path().join("Program.cs"), r#"
+using System;
+using System.Runtime.CompilerServices;
+class External
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static double Hot(int count)
+    {
+        double sum = 0;
+        for (int i = 0; i < count; i++) sum += Math.Sqrt(i);
+        return sum;
+    }
+    static void Main()
+    {
+        Console.WriteLine("ready");
+        double value = 0;
+        while (true) { value += Hot(10000); if (value < 0) Console.WriteLine(value); }
+    }
+}
+"#).unwrap();
+    let build = tokio::process::Command::new("dotnet")
+        .args(["build", "--nologo", "--disable-build-servers", "-c", "Release"])
+        .current_dir(external.path()).output().await.unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
+    let mut app = tokio::process::Command::new("dotnet")
+        .arg(external.path().join("bin/Release/net10.0/External.dll"))
+        .stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let pid = app.id().unwrap();
+    let mut stdout = tokio::io::BufReader::new(app.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(15), stdout.read_line(&mut line)).await.unwrap().unwrap();
+    assert_eq!(line.trim(), "ready");
+
+    let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"csharp"}))).await.unwrap();
+    let target = targets["processes"].as_array().unwrap().iter().find(|process| process["pid"] == pid).unwrap();
+    let selection = |start_time: &str| req(json!({
+        "action":"attach", "process":{"language":"csharp","pid":pid,"start_time":start_time}
+    }));
+    assert!(dispatch(&root, selection("stale")).await.is_err());
+    assert_eq!(store::list(&root).unwrap()["total"], 0);
+
+    let running = dispatch(&root, selection(target["start_time"].as_str().unwrap())).await.unwrap();
+    let id = running["id"].as_str().unwrap();
+    assert_eq!(running["source_state"], "unknown");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    dispatch(&root, req(json!({"action":"stop","id":id}))).await.unwrap();
+    let run = finished(&root, id).await;
+    assert_eq!(run["status"], "partial", "error={} output={}", run["error"], run["output"]);
+    assert_eq!(run["source_state"], "unknown");
+    assert_eq!(run["environment"]["process"]["pid"], pid);
+    assert!(run["identity"]["source_hashes"].as_object().unwrap().is_empty());
+    assert!(run["mappings"].as_object().unwrap().is_empty());
+    assert!(run["report"]["threads"].as_array().unwrap().iter().any(|scope| {
+        scope["rows"].as_array().unwrap().iter().any(|row| {
+            let name = row["frame"]["name"].as_str().unwrap();
+            name.contains("External") && name.contains("Hot")
+                && row["inclusive_weight"].as_f64().unwrap() > 0.
+        })
+    }), "The attached app's workload was absent from the recording: {}", run["output"]);
+    assert!(app.try_wait().unwrap().is_none(), "Stopping the recording terminated its target");
+}
+
 #[tokio::test]
 #[ignore = "requires dotnet and dotnet-trace; samples a saved C# workload"]
 async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {

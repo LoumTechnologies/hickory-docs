@@ -71,6 +71,7 @@ pub(super) struct Plan {
     arguments: Vec<String>,
     configuration: Option<String>,
     source_test: Option<ProfiledSourceTest>,
+    attachment: Option<ProcessTarget>,
 }
 struct ProfiledSourceTest {
     workspace_id: String,
@@ -278,6 +279,11 @@ saved bytes, verify the project owning its target, and check those bytes
 again after building. A VSTest case is then resolved from its saved source
 range inside the runner. A name observed by the editor cannot widen this
 selection to a project-wide run.
+
+Attaching to an external runtime requires a live same-user process identity
+from the provider's discovery. Check its start time at admission and again
+after version detection, immediately before launching the collector. Never
+associate the external executable with saved workspace source hashes.
 
 <storycode:copy id="f-7c2a7d2033c5-plan">
 fn resolve_saved_entry(root: &Path, package: &Path, entry: &str) -> Result<PathBuf> {
@@ -502,6 +508,7 @@ pub(super) fn plan(
         arguments: request.arguments.clone(),
         configuration: request.configuration.clone(),
         source_test,
+        attachment: None,
     })
 }
 </storycode:copy>
@@ -509,6 +516,63 @@ pub(super) fn plan(
 ### `start`
 
 <storycode:copy id="f-7c2a7d2033c5-start">
+pub(super) fn process_targets(language: &str) -> Result<Value> {
+    let Some((discover, _)) = hick_plugins::process_profiler(language) else {
+        return Ok(json!({"available":false, "processes":[]}));
+    };
+    Ok(json!({"available":true, "processes":discover(None)?}))
+}
+
+fn check_process(target: &ProcessTarget) -> Result<hick_plugins::RunningProcess> {
+    let (discover, _) = hick_plugins::process_profiler(&target.language)
+        .context("Running-process profiling is unavailable for that language on this host")?;
+    discover(Some(target.pid))?.into_iter().find(|process| {
+        process.pid == target.pid && process.start_time == target.start_time
+    }).context("The selected process exited or changed. Refresh the running processes.")
+}
+
+pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> Result<Plan> {
+    let target = request.process.as_ref().context("Choose a running process")?;
+    let process = check_process(target)?;
+    let (_, recipe) = hick_plugins::process_profiler(&target.language)
+        .context("Process sampler unavailable")?;
+    let directory = store::dir(root)?.join(&run.id);
+    std::fs::create_dir(&directory)?;
+    let report = directory.join(recipe.report_name);
+    let trace = directory.join(recipe.recording_name);
+    let pid = process.pid.to_string();
+    let argv = recipe.argv.iter().map(|argument| {
+        argument.replace("{pid}", &pid).replace("{recording}", &trace.to_string_lossy())
+    }).collect();
+    run.identity.collector = recipe.collector.into();
+    run.identity.configuration = "external process sampling".into();
+    run.identity.scope = format!("process:{}:{}:{}", target.language, pid, process.start_time);
+    run.environment["process"] = json!(process);
+    let report_path = relative(root, &report);
+    Ok(Plan {
+        report,
+        profile: Profile {
+            argv,
+            format: recipe.format.into(),
+            report: report_path,
+            collector: recipe.collector.into(),
+            version: String::new(),
+            version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
+            finish: Vec::new(),
+            accepts_arguments: false,
+            test_selector: None,
+            configurations: Vec::new(),
+            launch: None,
+        },
+        recording: None,
+        export_argv: Vec::new(),
+        arguments: Vec::new(),
+        configuration: None,
+        source_test: None,
+        attachment: Some(target.clone()),
+    })
+}
+
 pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan) -> Result<()> {
     let (tx, rx) = oneshot::channel();
     sessions()
@@ -728,7 +792,11 @@ async fn collect(
             "cwd": cwd,
         });
     }
-    let collector_first = plan.profile.launch.as_ref()
+    if let Some(target) = &plan.attachment {
+        check_process(target)?;
+        run.environment["launch"] = json!({"argv":plan.profile.argv, "cwd":cwd});
+    }
+    let collector_first = plan.attachment.is_some() || plan.profile.launch.as_ref()
         .is_some_and(|launch| launch.interrupt_collector_first);
     let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }));
     let output = if let Some(launch) = test_host {

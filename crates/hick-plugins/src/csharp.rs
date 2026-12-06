@@ -189,6 +189,15 @@ pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
     adapter: "netcoredbg",
     pid_argument: "processId",
     discover: MANAGED_PROCESS_DISCOVERY,
+    profiler: Some(ProcessProfiler {
+        argv: &["dotnet-trace", "collect", "--process-id", "{pid}", "--format", "Speedscope",
+            "--output", "{recording}"],
+        version_argv: &["dotnet-trace", "--version"],
+        collector: "dotnet-trace",
+        format: "speedscope",
+        report_name: "trace.speedscope.json",
+        recording_name: "trace.nettrace",
+    }),
 };
 
 #[cfg(target_os = "linux")]

@@ -24,6 +24,14 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Profile a running .NET app
+
+On Linux, open **Running .NET processes** in the performance panel and choose
+**Find running .NET processes**. Select the app and start recording with
+`dotnet-trace` on PATH. Use **Stop process recording** after exercising the app.
+The app keeps running. The recording carries the process selection and sampled
+stacks. Source identity stays unknown for an external app.
+
 ## Profile a .NET test project
 
 On Linux and macOS, select a VSTest project and choose **.NET test sampling**.

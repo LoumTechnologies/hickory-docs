@@ -195,6 +195,35 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
+it("attaches to the observed process identity and stops the recording by run ID", async () => {
+  const running = { ...run, status: "running", mode: "process-profile" };
+  let attached = false;
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-targets") return {
+      available: true, processes: [{ pid: 42, name: "dotnet", start_time: "recorded-start" }],
+    } as never;
+    if (action === "list") return { runs: attached ? [running] : [] } as never;
+    if (action === "attach") attached = true;
+    if (action === "stop") return { id: run.id, status: "stopping" } as never;
+    return running as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(screen.getByText("Running .NET processes"));
+  fireEvent.click(screen.getByRole("button", { name: "Find running .NET processes" }));
+  const process = await screen.findByLabelText("Running .NET process");
+  fireEvent.change(process, { target: { value: "42" } });
+  fireEvent.click(screen.getByRole("button", { name: "Start process recording" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "attach", process: { pid: 42, language: "csharp", start_time: "recorded-start" } })));
+  const stop = screen.getByRole("button", { name: "Stop process recording" }) as HTMLButtonElement;
+  await waitFor(() => expect(stop.disabled).toBe(false));
+  fireEvent.click(stop);
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "stop", id: run.id })));
+});
 </storycode:copy>
 <a id="f-9f4934c1bafd-expression_statement-5"></a>
 ### `expression_statement`

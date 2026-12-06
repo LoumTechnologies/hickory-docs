@@ -159,6 +159,11 @@ The test profile discovers declared VSTest projects from saved XML. It
 reuses managed sampling but starts a listener for the host selected by the
 test runner. The normal application profile still launches the built executable.
 
+The managed sampling recipe reuses the debugger's same-user process discovery.
+The process list reports start times so the caller can distinguish a reused PID
+from the runtime it selected. The collector attaches to the running process
+and owns only its recording.
+
 <storycode:copy id="f-e6a9a65f387a-LSP_INSTALLER">
 /// Sample managed thread stacks from the application process launched by EventPipe.
 pub(crate) const fn managed_profiler(extension: &'static str) -> ProjectProfiler {
@@ -219,6 +224,15 @@ pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
     adapter: "netcoredbg",
     pid_argument: "processId",
     discover: MANAGED_PROCESS_DISCOVERY,
+    profiler: Some(ProcessProfiler {
+        argv: &["dotnet-trace", "collect", "--process-id", "{pid}", "--format", "Speedscope",
+            "--output", "{recording}"],
+        version_argv: &["dotnet-trace", "--version"],
+        collector: "dotnet-trace",
+        format: "speedscope",
+        report_name: "trace.speedscope.json",
+        recording_name: "trace.nettrace",
+    }),
 };
 
 #[cfg(target_os = "linux")]

@@ -263,6 +263,7 @@ pub enum Interface {
         adapter: &'static str,
         pid_argument: &'static str,
         discover: Option<ProcessDiscovery>,
+        profiler: Option<ProcessProfiler>,
     },
     Dap {
         candidates: &'static [DebugCandidate],
@@ -1274,6 +1275,25 @@ pub struct RunningProcess {
 }
 
 pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessProfiler {
+    pub argv: &'static [&'static str],
+    pub version_argv: &'static [&'static str],
+    pub collector: &'static str,
+    pub format: &'static str,
+    pub report_name: &'static str,
+    pub recording_name: &'static str,
+}
+
+pub fn process_profiler(language: &str) -> Option<(ProcessDiscovery, &'static ProcessProfiler)> {
+    match registry().interface(language, InterfaceKind::ProcessAttach)? {
+        Interface::ProcessAttach { discover: Some(discover), profiler: Some(recipe), .. } =>
+            Some((*discover, recipe)),
+        _ => None,
+    }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageProvider {

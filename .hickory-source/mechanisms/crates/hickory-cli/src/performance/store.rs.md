@@ -191,7 +191,7 @@ pub(super) fn finish(root: &Path, record: &mut Record, result: Result<()>) {
         record.status = "unavailable".into();
         record.error = Some(format!("{error:#}"));
     }
-    record.source_changed = (|| -> Result<bool> {
+    record.source_changed = record.mode != "process-profile" && (|| -> Result<bool> {
         let mut current = snapshot(root)?;
         for path in &record.additional_source_paths {
             let digest = resolve::saved_file_digest(root, path).context("Captured profiling input unavailable")?;
