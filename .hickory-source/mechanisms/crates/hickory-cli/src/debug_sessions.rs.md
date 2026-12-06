@@ -93,6 +93,11 @@ breakpoint configuration has its own ordered lane so it remains usable while
 execution waits for a stop. Explicit Stop bypasses both waits and closes the
 adapter. These are engine operation lifetimes, independent of any window's editor.
 
+An owned test runner may finish writing after the adapter reports that its
+worker exited. Keep a bounded tail that the bridge can drain as session output.
+The same tail feeds preparation and live output, so crossing the attach
+boundary never drops the reader or gives a noisy runner a blocking pipe.
+
 A started session, plus what a caller needs to keep talking to it.
 
 <storycode:copy id="f-24a9413a429b-Live">
@@ -129,6 +134,42 @@ pub struct PublishedValues {
     writable: std::collections::HashSet<(i64, String)>,
 }
 
+#[derive(Clone)]
+pub struct RunnerOutput {
+    rows: Arc<std::sync::Mutex<std::collections::VecDeque<BuildOutput>>>,
+    finished: Arc<tokio::sync::watch::Sender<bool>>,
+}
+impl Default for RunnerOutput {
+    fn default() -> Self {
+        Self {
+            rows: Arc::default(),
+            finished: Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
+}
+impl RunnerOutput {
+    pub fn push(&self, row: BuildOutput) {
+        let mut held = self.rows.lock().unwrap();
+        if held.len() == 64 {
+            held.pop_front();
+        }
+        held.push_back(row);
+    }
+
+    pub fn take(&self) -> Vec<BuildOutput> {
+        self.rows.lock().unwrap().drain(..).collect()
+    }
+
+    pub fn finish(&self) {
+        self.finished.send_replace(true);
+    }
+
+    pub async fn wait(&self, limit: Duration) {
+        let mut signal = self.finished.subscribe();
+        let _ = tokio::time::timeout(limit, signal.wait_for(|finished| *finished)).await;
+    }
+}
+
 pub struct Live {
     /// Exact frames from the last interactive stopped response.
     pub published_stack: Mutex<Option<PublishedStack>>,
@@ -152,6 +193,7 @@ pub struct Live {
     scratch: Option<tempfile::TempDir>,
     /// Runner-owned lifetime guard. Stop releases it even when a caller still holds Live.
     runner: Mutex<Option<Box<dyn Send>>>,
+    runner_output: Option<RunnerOutput>,
     /// The thread the program last stopped on, so a caller need not repeat it.
     pub thread_id: Mutex<Option<i64>>,
     last_touched: Mutex<Instant>,
@@ -167,6 +209,16 @@ retire this bounded table instead of granting a new frame an old capability.
 
 <storycode:copy id="debug-reference-provenance">
 impl Live {
+    pub fn take_runner_output(&self) -> Vec<BuildOutput> {
+        self.runner_output.as_ref().map_or_else(Vec::new, RunnerOutput::take)
+    }
+
+    pub async fn wait_for_runner_output(&self) {
+        if let Some(output) = &self.runner_output {
+            output.wait(Duration::from_secs(3)).await;
+        }
+    }
+
     /// A variablesReference is meaningful only where the adapter reported it.
     /// Retire the entire table after motion or thread selection; selecting a
     /// caller still needs that caller's own observed reference roots.
@@ -690,7 +742,7 @@ impl Registry {
         let (session, statuses) = Session::attach_to_owned_process(
             launch, process_id, mapping, &[], sources, self.terminals.clone(),
         ).await?;
-        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), None).await
+        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), None, None).await
     }
 
     pub async fn attach_java_runner(
@@ -699,6 +751,7 @@ impl Registry {
         adapter: hick_plugins::java_debug::Prepared,
         debuggee_port: std::num::NonZeroU16,
         runner: impl Send + 'static,
+        output: RunnerOutput,
         mapping: Arc<Mapping>,
         sources: &[hick_dap::SourceBreakpoints],
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
@@ -706,7 +759,7 @@ impl Registry {
         let (session, statuses) = Session::attach_java_test(
             launch, adapter, debuggee_port, mapping, sources, self.terminals.clone(),
         ).await?;
-        self.register_runtime(session, None, statuses, Some(Box::new(runner)), None).await
+        self.register_runtime(session, None, statuses, Some(Box::new(runner)), Some(output), None).await
     }
 
     /// Retain an adapter session and the scratch directory owned by its launch.
@@ -716,7 +769,7 @@ impl Registry {
         scratch: Option<tempfile::TempDir>,
         statuses: Vec<BreakpointStatus>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
-        self.register_runtime(session, scratch, statuses, None, None).await
+        self.register_runtime(session, scratch, statuses, None, None, None).await
     }
 
     async fn register_runtime(
@@ -725,6 +778,7 @@ impl Registry {
         scratch: Option<tempfile::TempDir>,
         statuses: Vec<BreakpointStatus>,
         runner: Option<Box<dyn Send>>,
+        runner_output: Option<RunnerOutput>,
         browser_on_listen: Option<String>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         let id = match self.next_session_identity() {
@@ -772,6 +826,7 @@ impl Registry {
             browser_on_listen,
             scratch,
             runner: Mutex::new(runner),
+            runner_output,
             thread_id: Mutex::new(None),
             last_touched: Mutex::new(Instant::now()),
         });

@@ -225,7 +225,8 @@ async fn start_jvm_test(
         cwd: plan.cwd,
         extra: serde_json::json!({}),
     };
-    registry.attach_java_runner(runtime, prepared, port, runner, mapping, breakpoints).await
+    let output = runner.transcript.clone();
+    registry.attach_java_runner(runtime, prepared, port, runner, output, mapping, breakpoints).await
 }
 
 #[cfg(unix)]
@@ -233,6 +234,7 @@ struct JvmTestRunner {
     process: TestProcess,
     host: u32,
     output: tokio::task::JoinHandle<()>,
+    transcript: crate::debug_sessions::RunnerOutput,
     gradle_daemon_record: Option<PathBuf>,
     _handoff: tempfile::TempDir,
 }
@@ -240,6 +242,7 @@ struct JvmTestRunner {
 impl Drop for JvmTestRunner {
     fn drop(&mut self) {
         self.output.abort();
+        self.transcript.finish();
         if let Some(record) = &self.gradle_daemon_record
             && let Ok(group) = owned_gradle_group(record, self.process.pid)
             && group != self.process.pid as i32
@@ -305,11 +308,12 @@ mv "$0.tmp" "$0.record"
         let mut stdout = BufReader::new(child.stdout.take().context("Missing JVM test runner output")?);
         let mut stderr = BufReader::new(child.stderr.take().context("Missing JVM test runner error output")?);
         let process = TestProcess { child, pid };
-        let (sender, mut lines) = tokio::sync::mpsc::channel(64);
+        let transcript = crate::debug_sessions::RunnerOutput::default();
+        let captured = transcript.clone();
         let output = tokio::spawn(async move {
             async fn forward(
                 stream: &mut (impl AsyncBufReadExt + Unpin),
-                sender: &tokio::sync::mpsc::Sender<BuildOutput>,
+                captured: &crate::debug_sessions::RunnerOutput,
                 row: fn(String) -> BuildOutput,
             ) {
                 let mut line = Vec::new();
@@ -318,20 +322,22 @@ mv "$0.tmp" "$0.record"
                     match (&mut *stream).take(65536).read_until(b'\n', &mut line).await {
                         Ok(0) | Err(_) => break,
                         _ => {
-                            let _ = sender.try_send(row(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned()));
+                            let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
+                            captured.push(row(text));
                         }
                     }
                 }
             }
             tokio::join!(
-                forward(&mut stdout, &sender, BuildOutput::Out),
-                forward(&mut stderr, &sender, BuildOutput::Err),
+                forward(&mut stdout, &captured, BuildOutput::Out),
+                forward(&mut stderr, &captured, BuildOutput::Err),
             );
+            captured.finish();
         });
-        let mut runner = Self { process, host: 0, output, gradle_daemon_record, _handoff: handoff };
+        let mut runner = Self { process, host: 0, output, transcript, gradle_daemon_record, _handoff: handoff };
         let (host, port) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
-                while let Ok(row) = lines.try_recv() { on_build(row); }
+                for row in runner.transcript.take() { on_build(row); }
                 match std::fs::read_to_string(&record) {
                     Ok(text) => return parse_jdwp_record(&text),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -339,9 +345,8 @@ mv "$0.tmp" "$0.record"
                 }
                 if runner.process.child.try_wait()?.is_some() {
                     // The pipe readers can still have final diagnostics after the child exits.
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
-                        while let Some(row) = lines.recv().await { on_build(row); }
-                    }).await;
+                    runner.transcript.wait(std::time::Duration::from_millis(250)).await;
+                    for row in runner.transcript.take() { on_build(row); }
                     anyhow::bail!("The test runner ended before starting a suspended JVM");
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -391,6 +396,7 @@ gradle.projectsEvaluated {
     target.debug = false
     target.maxParallelForks = 1
     target.forkEvery = 0
+    target.testLogging.showStandardStreams = true
     target.jvmArgs(System.getProperty('hickory.testDebug.agent'))
 }
 "#)?;
@@ -777,7 +783,7 @@ mod owned_runner_witness {
             source: String::new(), source_hash: None, document,
             breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],
         }];
-        let registry = Registry::new();
+        let registry = Arc::new(Registry::new());
         let (id, live, _) = start_test_with_sources(&registry, admitted.launch, &sources, &mut |row| {
             eprintln!("{row:?}");
         }).await.unwrap();
@@ -785,7 +791,24 @@ mod owned_runner_witness {
         let frames = live.session.stack(stop.thread_id).await.unwrap();
         assert_eq!(frames[0].line, Some(line), "{frames:?}");
         assert!(frames[0].in_document, "{frames:?}");
-        registry.stop(&id).await.unwrap();
+        use crate::serve::debug_bridge::{handle, Request as DebugRequest, Response};
+        *live.thread_id.lock().await = Some(stop.thread_id);
+        *live.stopped.lock().await = Some(stop.clone());
+        let generation = *live.stop_generation.lock().await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), handle(
+            &registry, workspace, DebugRequest::Step {
+                session: id.clone(), how: hick_dap::Step::Continue, frame: None,
+                stop: Some(generation), thread: Some(stop.thread_id),
+                request_id: Some("continue-test".into()),
+            },
+        )).await.unwrap();
+        assert!(matches!(result.as_slice(), [
+            Response::RunOutput { session, events },
+            Response::Finished { session: finished, .. },
+        ] if session == &id && finished == &id && events.iter().any(|row|
+            row["category"] == "stdout" && row["text"].as_str().is_some_and(|line| line.contains("BUILD SUCCESS"))
+        )), "{}", serde_json::to_string(&result).unwrap());
+        assert!(live.take_runner_output().is_empty(), "runner rows are delivered once");
         assert!(registry.is_empty().await);
     }
 

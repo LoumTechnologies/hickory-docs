@@ -298,7 +298,7 @@ async fn handle_with(
     // A program can finish during Start itself; retain that Live across reaping.
     let output_live = operation_live.as_ref().cloned().or(started_live);
     if let Some(live) = output_live {
-        let events = live
+        let mut events = live
             .session
             .take_output()
             .into_iter()
@@ -311,6 +311,14 @@ async fn handle_with(
                 event
             })
             .collect::<Vec<_>>();
+        events.extend(live.take_runner_output().into_iter().filter_map(|row| {
+            let (category, text) = match row {
+                BuildOutput::Out(text) => ("stdout", text),
+                BuildOutput::Err(text) => ("stderr", text),
+                _ => return None,
+            };
+            Some(json!({ "category": category, "text": format!("{text}\n") }))
+        }));
         if !events.is_empty() {
             let session = started.or(output_id).or_else(|| {
                 out.iter().find_map(|response| match response {
@@ -1391,6 +1399,8 @@ async fn settle(
         }
         Ok(None) => {
             *live.thread_id.lock().await = None;
+            // A build runner can still be reporting after its worker exits.
+            live.wait_for_runner_output().await;
             registry.reap(session).await;
             vec![Response::Finished {
                 session: session.to_string(),

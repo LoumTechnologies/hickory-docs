@@ -187,7 +187,9 @@ test JVM on loopback. The debugger checks the saved source and owning build
 files before attaching. Gradle uses an isolated init script and an owned
 single-use daemon for its selected test task. The init script checks that the
 evaluated task belongs to the admitted build script before configuring a
-suspended worker. Stop releases the owned run.
+suspended worker. The debugger transcript includes bounded runner output for
+the selected Maven or Gradle test, including final build messages that arrive
+shortly after the JVM exits. Stop releases the owned run.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

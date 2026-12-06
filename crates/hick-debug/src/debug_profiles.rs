@@ -517,7 +517,7 @@ impl Registry {
             on_build,
         )
         .await?;
-        self.register_runtime(session, scratch, statuses, None, profile.browser_on_listen).await
+        self.register_runtime(session, scratch, statuses, None, None, profile.browser_on_listen).await
     }
 }
 pub fn source_document(root: &Path, source: &str) -> Result<PathBuf> {
