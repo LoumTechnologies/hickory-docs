@@ -40,6 +40,12 @@ fn test(
 
 The .NET CLI indents the actual list beneath its marker. Only each contiguous block supplies test identities; retain every native framework block so duplicate unqualified identities can refuse an exact rerun: the process runner retains stdout and stderr together, so first-use welcome or workload diagnostics can follow a valid list. Those messages remain visible output and must never become runnable test names.
 
+Go emits interleaved events across packages. Match each test event to the
+package’s active names and count repeated names within that package. The
+fixture interleaves two identically named tests and checks their output,
+duration, and verdicts. The package-only coverage and replay paths still
+require one package before interpreting coverage paths or compiling a replay.
+
 <storycode:copy id="f-60cbf3a3d12c-discover">
 // Preserve reported zero and omit values the shared frontend cannot represent.
 fn milliseconds(value: f64) -> Option<u64> {
@@ -79,27 +85,36 @@ pub(super) fn go_case_id(package: &str, name: &str, occurrence: usize) -> String
     format!("{package}::{name}::{occurrence}")
 }
 
+#[derive(Default)]
+struct GoPackageRun {
+    active: BTreeMap<String, usize>,
+    occurrences: BTreeMap<String, usize>,
+}
+
 fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
-    let package = go_package(text)?;
     let mut tests: Vec<TestResult> = Vec::new();
-    let mut active = BTreeMap::<String, usize>::new();
-    let mut occurrences = BTreeMap::<String, usize>::new();
-    for event in go_events(text).filter(|event| event["Package"] == package) {
+    let mut packages = BTreeMap::<String, GoPackageRun>::new();
+    for event in go_events(text) {
+        let Some(package) = event["Package"].as_str().filter(|name| !name.is_empty()) else { continue; };
+        if event["Action"] == "start" {
+            packages.entry(package.to_owned()).or_default();
+        }
+        let Some(state) = packages.get_mut(package) else { continue; };
         let Some(name) = event["Test"].as_str() else { continue; };
         match event["Action"].as_str() {
             Some("run") => {
                 ensure!(tests.len() < 4096, "Go run exceeded 4096 observed tests");
-                ensure!(!active.contains_key(name), "Overlapping Go results have the same native name");
-                active.insert(name.into(), tests.len());
-                let occurrence = occurrences.entry(name.into()).or_default();
+                ensure!(!state.active.contains_key(name), "Overlapping Go results have the same native name");
+                state.active.insert(name.into(), tests.len());
+                let occurrence = state.occurrences.entry(name.into()).or_default();
                 *occurrence += 1;
-                let mut case = test(go_case_id(&package, name, *occurrence), "unknown", String::new(), None, None, metadata);
+                let mut case = test(go_case_id(package, name, *occurrence), "unknown", String::new(), None, None, metadata);
                 case.labels = metadata.tests.get(name).cloned().unwrap_or_default();
                 case.runner_name = Some(name.into());
                 tests.push(case);
             }
             Some("output") => {
-                if let Some(index) = active.get(name)
+                if let Some(index) = state.active.get(name)
                     && let Some(output) = event["Output"].as_str()
                     && tests[*index].output.len().saturating_add(output.len()) <= 64 * 1024
                 {
@@ -107,7 +122,7 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
                 }
             }
             Some(action @ ("pass" | "fail" | "skip")) => {
-                if let Some(index) = active.remove(name) {
+                if let Some(index) = state.active.remove(name) {
                     tests[index].duration_ms = event["Elapsed"].as_f64().and_then(seconds_to_milliseconds);
                     tests[index].status = match action {
                         "pass" => "passed",
@@ -119,7 +134,34 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
             _ => {}
         }
     }
+    ensure!(!packages.is_empty(), "No native Go test package started");
     Ok(tests)
+}
+
+#[test]
+fn go_results_separate_interleaved_packages_with_identical_test_names() {
+    let stream = r#"
+{"Action":"run","Package":"unknown","Test":"TestSame"}
+{"Action":"start","Package":"example.com/root"}
+{"Action":"run","Package":"example.com/root","Test":"TestSame"}
+{"Action":"start","Package":"example.com/root/child"}
+{"Action":"run","Package":"example.com/root/child","Test":"TestSame"}
+{"Action":"output","Package":"example.com/root/child","Test":"TestSame","Output":"child output"}
+{"Action":"output","Package":"example.com/root","Test":"TestSame","Output":"root output"}
+{"Action":"fail","Package":"example.com/root/child","Test":"TestSame","Elapsed":0.01}
+{"Action":"pass","Package":"example.com/root","Test":"TestSame","Elapsed":0.02}
+"#;
+    let cases = go_test_results(stream, &Config::default()).unwrap();
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0].id, "example.com/root::TestSame::1");
+    assert_eq!(cases[0].output, "root output");
+    assert_eq!(cases[0].status, "passed");
+    assert_eq!(cases[0].duration_ms, Some(20));
+    assert_eq!(cases[1].id, "example.com/root/child::TestSame::1");
+    assert_eq!(cases[1].output, "child output");
+    assert_eq!(cases[1].status, "failed");
+    assert_eq!(cases[1].duration_ms, Some(10));
+    assert!(go_package(stream).is_err());
 }
 
 pub(super) fn discover_phpunit(raw: &str, metadata: &Config) -> Result<Vec<TestResult>> {
