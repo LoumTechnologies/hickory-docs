@@ -622,6 +622,34 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
         print("PASS: only the measured dist entry and map participate in source freshness")
 
 
+def check_call_tree(driver, root, path, size):
+    identity = {
+        "collector": "recorded-fixture", "version": "1", "configuration": "scope tree",
+        "scope": ".", "source_hashes": {
+            file: hashlib.sha256((root/file).read_bytes()).hexdigest()
+            for file in ("app.py", path)
+        },
+    }
+    report = {
+        "shared": {"frames": [{"name": name} for name in ("first", "other", "hot")]},
+        "profiles": [
+            {"type": "sampled", "name": "samples", "unit": "seconds", "startValue": 0,
+             "endValue": 12, "samples": [[0, 2, 2], [0, 2], [1, 2]], "weights": [2, 3, 7]},
+            {"type": "evented", "name": "events", "unit": "seconds", "startValue": 0,
+             "endValue": 3, "events": [
+                 {"type": kind, "frame": frame, "at": at}
+                 for kind, frame, at in [("O", 1, 0), ("O", 2, 1), ("C", 2, 3), ("C", 1, 3)]
+             ]},
+        ],
+    }
+    driver.act("performance-open")
+    driver.act("performance-import", report=json.dumps(report), identity=identity, format="speedscope")
+    driver.act("performance-call-tree")
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    print("PASS: profile call trees retain separate callers, recursive self cost, and measured scopes")
+
+
 def prepare_profile_source(root, live):
     path = "Workload.md"
     code = "def hot():\n    return 1\nfor _ in range(3):\n    hot()\n"
@@ -689,8 +717,9 @@ def main():
                          if f"--profile-node-{mode}" in sys.argv), None)
         node_profile = node_map is not None or "--profile-node" in sys.argv
         dotnet_profile = "--profile-dotnet" in sys.argv
+        profile_tree = "--profile-call-tree" in sys.argv
         live_profile = "--profile-python" in sys.argv
-        profile_source = live_profile or "--profile-source" in sys.argv
+        profile_source = live_profile or profile_tree or "--profile-source" in sys.argv
         if node_profile:
             path, source = prepare_node_profile(root, node_map)
         elif dotnet_profile:
@@ -731,6 +760,9 @@ def main():
                 return
             if dotnet_profile:
                 check_dotnet_profile(driver, root, path, source, size)
+                return
+            if profile_tree:
+                check_call_tree(driver, root, path, size)
                 return
             if profile_source:
                 check_profile_source(driver, fixture, root, path, source, size, live_profile)

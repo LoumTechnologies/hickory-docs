@@ -116,13 +116,93 @@ pub struct Report {
 <a id="f-412a741fe5c5-parse"></a>
 ### `parse`
 
+The call tree is computed on demand from the original stack records, including
+for reports saved before the tree existed. The same parser supplies weights
+to each exact caller path. At the size or depth cap, retain the measured
+inclusive weight of admitted ancestors without inventing self cost.
+
 <storycode:copy id="f-412a741fe5c5-parse">
+/// Sparse, flat call paths preserve recursion and independent callers.
+#[derive(Default, Serialize)]
+pub struct CallTree {
+    nodes: Vec<CallNode>,
+    truncated: bool,
+    #[serde(skip)]
+    by_path: BTreeMap<(Option<usize>, Frame), usize>,
+}
+
+#[derive(Serialize)]
+struct CallNode {
+    parent: Option<usize>,
+    name: String,
+    self_weight: f64,
+    inclusive_weight: f64,
+}
+
+impl CallTree {
+    fn add(&mut self, stack: &[Frame], weight: f64) -> Result<()> {
+        const MAX_NODES: usize = 8_192;
+        const MAX_DEPTH: usize = 256;
+        let mut parent = None;
+        for (depth, frame) in stack.iter().enumerate() {
+            if depth == MAX_DEPTH {
+                self.truncated = true;
+                return Ok(());
+            }
+            let key = (parent, frame.clone());
+            let index = if let Some(&index) = self.by_path.get(&key) {
+                index
+            } else {
+                if self.nodes.len() == MAX_NODES {
+                    self.truncated = true;
+                    return Ok(());
+                }
+                let index = self.nodes.len();
+                self.by_path.insert(key, index);
+                self.nodes.push(CallNode {
+                    parent,
+                    name: frame.name.chars().take(256).collect(),
+                    self_weight: 0.,
+                    inclusive_weight: 0.,
+                });
+                index
+            };
+            let node = &mut self.nodes[index];
+            node.inclusive_weight += weight;
+            ensure!(node.inclusive_weight.is_finite(), "Call path weight exceeds the numeric range");
+            if depth + 1 == stack.len() {
+                node.self_weight += weight;
+            }
+            parent = Some(index);
+        }
+        Ok(())
+    }
+}
+
+pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
+    ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
+    let input: Value = serde_json::from_str(raw)?;
+    let mut tree = CallTree::default();
+    match format {
+        "chrome-cpu" => {
+            ensure!(scope == 0, "Profile scope index unavailable");
+            chrome::parse(input.get("profile").unwrap_or(&input), Some(&mut tree))?;
+        }
+        "speedscope" => {
+            let threads = speedscope::parse(&input, Some((scope, &mut tree)))?;
+            ensure!(scope < threads.len(), "Profile scope index unavailable");
+        }
+        _ => bail!("This report does not provide call paths"),
+    }
+    Ok(tree)
+}
+
 pub fn parse(format: &str, raw: &str) -> Result<Report> {
     ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
     let value: Value = serde_json::from_str(raw)?;
     let (threads,limitations)=match format {
-        "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value))?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
-        "speedscope" => (speedscope::parse(&value)?,vec!["Per-thread/profile weights; inclusive costs overlap; call counts unavailable".into()]),
+        "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value), None)?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
+        "speedscope" => (speedscope::parse(&value, None)?,vec!["Per-thread/profile weights; inclusive costs overlap; call counts unavailable".into()]),
         "firefox" => (firefox::parse(&value)?,vec!["Processed/symbolicated Firefox profiles; native addresses without source metadata stay unresolved".into()]),
         "cprofile-json" => (cprofile(&value)?,vec!["Deterministic function aggregates include instrumentation overhead; cumulative costs overlap".into()]),
         _ => bail!("Unsupported profile format: {format}"),
@@ -134,6 +214,29 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         raw: raw.into(),
         limitations,
     })
+}
+#[cfg(test)]
+mod call_tree_tests {
+    use super::*;
+
+    #[test]
+    fn v8_call_tree_keeps_caller_and_leaf_weights() {
+        let report = serde_json::json!({
+            "startTime": 0, "endTime": 4000000,
+            "nodes": [
+                {"id": 1, "callFrame": {"functionName": "caller"}, "children": [2]},
+                {"id": 2, "callFrame": {"functionName": "leaf"}}
+            ],
+            "samples": [2, 1], "timeDeltas": [3000000, 1000000]
+        }).to_string();
+        let tree = call_tree("chrome-cpu", &report, 0).unwrap();
+        let [caller, leaf] = tree.nodes.as_slice() else { panic!("Expected two call paths"); };
+        assert_eq!((caller.parent, caller.self_weight, caller.inclusive_weight), (None, 1., 4.));
+        assert_eq!((leaf.parent, leaf.self_weight, leaf.inclusive_weight), (Some(0), 3., 3.));
+        assert!(!tree.truncated);
+        assert!(call_tree("chrome-cpu", &report, 1).is_err());
+        assert!(call_tree("cprofile-json", "{}", 0).is_err());
+    }
 }
 </storycode:copy>
 <a id="f-412a741fe5c5-finite"></a>

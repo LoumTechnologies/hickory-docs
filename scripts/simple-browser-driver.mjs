@@ -1511,7 +1511,7 @@ try {
         case "performance-import": {
           const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
           await panel.locator("summary").filter({hasText:"Import a profile"}).click();
-          await panel.locator("select").filter({ has: page.getByRole("option", { name: "cprofile-json", exact: true }) }).selectOption("cprofile-json");
+          await panel.locator("select").filter({ has: page.getByRole("option", { name: request.format ?? "cprofile-json", exact: true }) }).selectOption(request.format ?? "cprofile-json");
           await panel.getByLabel("Profile file", { exact: true }).setInputFiles({
             name: "recorded-fixture.json",
             mimeType: "application/json",
@@ -1520,6 +1520,25 @@ try {
           await panel.getByLabel("Original identity JSON (optional)", {exact:true}).fill(JSON.stringify(request.identity));
           await panel.getByRole("button", {name:"Import profile",exact:true}).click();
           await panel.getByRole("heading", {name:"recorded-fixture · completed · current source",exact:true}).waitFor();
+          break;
+        }
+        case "performance-call-tree": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          const tree = panel.getByRole("region", { name: "Profile call tree", exact: true });
+          await panel.getByRole("button", { name: "Show call tree", exact: true }).click();
+          await expect(tree.getByRole("row", { name: "first 0.0000 5.0000", exact: true })).toBeVisible();
+          await expect(tree.getByRole("row", { name: "other 0.0000 7.0000", exact: true })).toBeVisible();
+          await tree.getByRole("button", { name: "first", exact: true }).click();
+          await expect(tree.getByRole("row", { name: "hot 3.0000 5.0000", exact: true })).toBeVisible();
+          await tree.getByRole("button", { name: "hot", exact: true }).click();
+          await expect(tree.getByRole("row", { name: "hot 2.0000 2.0000", exact: true })).toBeVisible();
+
+          await panel.getByRole("combobox", { name: /Measured thread/ }).selectOption("1");
+          await expect(tree).toHaveCount(0);
+          await panel.getByRole("button", { name: "Show call tree", exact: true }).click();
+          await expect(tree.getByRole("row", { name: "other 1.0000 3.0000", exact: true })).toBeVisible();
+          await tree.getByRole("button", { name: "other", exact: true }).click();
+          await expect(tree.getByRole("row", { name: "hot 2.0000 2.0000", exact: true })).toBeVisible();
           break;
         }
         case "performance-inspect-project": {

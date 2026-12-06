@@ -13,7 +13,7 @@ This page owns the output construction and the explained fragments below. Source
 
 <storycode:copy id="f-223d38487353-parse">
 use super::*;
-pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
+pub(super) fn parse(v: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
     let frames: Vec<_> = v["shared"]["frames"]
         .as_array()
         .context("Missing Speedscope frames")?
@@ -21,10 +21,12 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
         .map(frame)
         .collect();
     let mut scopes = Vec::new();
-    for p in v["profiles"]
+    for (scope, p) in v["profiles"]
         .as_array()
         .context("Missing Speedscope profiles")?
+        .iter().enumerate()
     {
+        let mut call_tree = tree.as_mut().filter(|(index, _)| *index == scope).map(|(_, tree)| &mut **tree);
         let (unit, multiplier) = unit(p["unit"].as_str().context("Missing profile unit")?)?;
         let start = finite(&p["startValue"])?;
         let end = finite(&p["endValue"])?;
@@ -61,7 +63,9 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
                         1.
                     } * multiplier;
                     measured += weight;
-                    add(&mut rows, &stack?, weight, true);
+                    let stack = stack?;
+                    add(&mut rows, &stack, weight, true);
+                    if let Some(tree) = call_tree.as_deref_mut() { tree.add(&stack, weight)?; }
                 }
             }
             Some("evented") => {
@@ -78,6 +82,7 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
                     if !stack.is_empty() {
                         measured += weight;
                         add(&mut rows, &callstack, weight, false);
+                        if weight > 0. && let Some(tree) = call_tree.as_deref_mut() { tree.add(&callstack, weight)?; }
                     }
                     let index = number(&e["frame"])?;
                     ensure!(index < frames.len(), "Unknown event frame");

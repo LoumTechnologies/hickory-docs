@@ -112,6 +112,15 @@ remain unknown and prevent compatible-cost comparisons.
 Native profiles run with your normal local permissions. They do not change the
 existing confined Python provider's permissions.
 
+## Follow sampled call paths
+
+In a V8 or Speedscope report, choose a measured scope and select **Show call
+tree**. Open a function to inspect its children under that caller. Self cost
+belongs to that path's leaf samples or intervals. Inclusive cost includes time
+in its descendants. The same function can appear under multiple callers or
+repeat within a recursive path. Function-only aggregates remain available in
+the function table.
+
 ## C#, Rust and existing profiler reports
 
 | Workload | Collector/report route | Source availability |

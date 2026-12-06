@@ -13,7 +13,7 @@ This page owns the output construction and the explained fragments below. Source
 
 <storycode:copy id="f-2848d51bca1b-parse">
 use super::*;
-pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
+pub(super) fn parse(v: &Value, mut tree: Option<&mut CallTree>) -> Result<Vec<Thread>> {
     let nodes = v["nodes"].as_array().context("Missing V8 nodes")?;
     ensure!(nodes.len() <= 200_000, "Too many V8 nodes");
     let mut frames = BTreeMap::new();
@@ -87,6 +87,7 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
         };
         weight += delta;
         add(&mut rows, &stack, delta, true);
+        if let Some(tree) = tree.as_deref_mut() { tree.add(&stack, delta)?; }
     }
     Ok(vec![Thread {
         name: "V8 isolate CPU samples".into(),

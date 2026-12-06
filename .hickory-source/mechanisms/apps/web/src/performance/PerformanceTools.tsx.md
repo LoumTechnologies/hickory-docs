@@ -81,11 +81,51 @@ targets always belong to the path shown in the panel.
 Function rows keep their captured source bytes through navigation. Use the
 saved author bytes when a generated function maps to a document. If the
 editor holds different text, the workspace can open the file without using
-the recorded line. For a qualified symbol without usable coordinates, offer
+the recorded line. The optional call tree reads paths for the selected run
+and scope, keeping its caller-specific weights separate from the function
+totals. For a qualified symbol without usable coordinates, offer
 a separate member search. It starts from the trailing identifier and lets
 the workspace provider present source-current candidates for the user.
 
 <storycode:copy id="f-1b2de125f849-PerformancePanel">
+interface ProfileCallTree {
+  run: string;
+  thread: number;
+  unit: string;
+  tree: { nodes: { parent: number | null; name: string; self_weight: number; inclusive_weight: number }[]; truncated: boolean };
+}
+
+function CallTreeReading({ value, close }: { value: ProfileCallTree; close: () => void }) {
+  const [path, setPath] = useState<number[]>([]);
+  const [limit, setLimit] = useState(100);
+  const follow = (next: number[]) => { setPath(next); setLimit(100); };
+  const nodes = value.tree.nodes;
+  const parent = path.at(-1) ?? null;
+  const branches = nodes.map((node, index) => ({ node, index })).filter(({ node }) => node.parent === parent)
+    .sort((a, b) => b.node.inclusive_weight - a.node.inclusive_weight);
+  const parents = new Set(nodes.map(node => node.parent));
+  return <section aria-label="Profile call tree">
+    <h4>Call tree</h4>
+    <button type="button" className="btn" onClick={close}>Hide call tree</button>
+    <nav aria-label="Call path">
+      <button type="button" className="coverage-link" onClick={() => follow([])}>All calls</button>
+      {path.map((index, depth) => <button type="button" className="coverage-link" key={index}
+        onClick={() => follow(path.slice(0, depth + 1))}>{nodes[index].name}</button>)}
+    </nav>
+    {value.tree.truncated && <p>The call tree reached its path or depth limit. Some branches are omitted.</p>}
+    {branches.length === 0 ? <p>No recorded child paths.</p> : <table aria-label="Call path costs">
+      <thead><tr><th>Function</th><th>Self ({value.unit})</th><th>Inclusive ({value.unit})</th></tr></thead>
+      <tbody>{branches.slice(0, limit).map(({ node, index }) => <tr key={index}>
+        <td>{parents.has(index) ? <button type="button" className="coverage-link"
+          onClick={() => follow([...path, index])}>{node.name}</button> : node.name}</td>
+        <td>{node.self_weight.toPrecision(5)}</td><td>{node.inclusive_weight.toPrecision(5)}</td>
+      </tr>)}</tbody>
+    </table>}
+    {branches.length > limit && <button type="button" className="btn"
+      onClick={() => setLimit(count => count + 100)}>Show more call paths ({branches.length - limit})</button>}
+  </section>;
+}
+
 interface ProfileComparison {
   left: string;
   right: string;
@@ -137,6 +177,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [raw, setRaw] = useState(""), [identity, setIdentity] = useState("");
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
   const [otherThread, setOtherThread] = useState("");
+  const [callTree, setCallTree] = useState<ProfileCallTree | null>(null);
   const otherScopes = runs.find(run => run.id === other)?.report?.threads ?? [];
   const [configuration, setConfiguration] = useState("");
   const [argumentsText, setArgumentsText] = useState("");
@@ -189,7 +230,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   const load = async (id: string, current: () => boolean) => {
     const run = await profileCall<PerformanceRun>({ action:"get", id });
     if (!current()) return;
-    setSelected(run);setThread(0);setOther("");setOtherThread("");setComparison(null);
+    setSelected(run);setThread(0);setCallTree(null);setOther("");setOtherThread("");setComparison(null);
     wanted.current = run.id;
     if (inlineEnabled.current) selectPerformance(run);
   };
@@ -211,6 +252,10 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     } finally {
       if (current() && wanted.current === null) wanted.current = selected?.id ?? null;
     }
+  });
+  const showCallTree = (id: string, scopeIndex: number) => perform(async current => {
+    const result = await profileCall<ProfileCallTree>({ action: "call-tree", id, thread: scopeIndex });
+    if (current() && result.run === id && result.thread === scopeIndex) setCallTree(result);
   });
   const compare = (id: string) => perform(async current => {
     const result = await profileCall<ProfileComparison>({action:"compare", id, other, thread, right_thread:Number(otherThread)});
@@ -247,8 +292,13 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh(); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}
         <button className="btn" onClick={() => { void choose(selected.id); }}>Reload selected profile</button><button className="btn" onClick={() => { inlineEnabled.current = false; selectPerformance(null); }}>Clear inline profiles</button>
-        {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
+        {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setCallTree(null); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
           {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
+          {scope && ["chrome-cpu", "speedscope"].includes(selected.report.format) &&
+            (callTree?.run === selected.id && callTree.thread === thread
+              ? <CallTreeReading key={`${selected.id}:${thread}`} value={callTree} close={() => setCallTree(null)} />
+              : <button type="button" className="btn" disabled={pending}
+                onClick={() => { void showCallTree(selected.id, thread); }}>Show call tree</button>)}
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
           <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
             const target = profileTarget(selected, row.frame);
