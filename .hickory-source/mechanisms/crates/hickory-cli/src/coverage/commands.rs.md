@@ -254,7 +254,7 @@ pub(super) fn automated(
         return busted_luacov(root, project, record, selectors, private, None);
     }
     if uses_minitest_coverage(&record.language) {
-        return minitest_coverage(root, project, record, selectors, private);
+        return minitest_coverage(root, project, record, selectors, private, None);
     }
     if uses_bats_kcov(&record.language) {
         return bats_kcov(root, project, record, selectors, private, None);
@@ -681,6 +681,9 @@ fn busted_luacov(
 
 // The saved declarations choose which test files to load. Runtime outcomes
 // come from Minitest, and the same project boundary limits measured files.
+// A replay resolves retained case IDs against fresh declarations. Minitest
+// then checks the loaded method roster and installs an exact qualified
+// filter before running any test methods. The reporter also guards each start.
 // Ruby counts physical executable lines. Retain zeroes and omit nil entries
 // (comments and other non-executable lines) when writing LCOV.
 const MINITEST_COVERAGE_DRIVER: &str = r##"
@@ -691,9 +694,22 @@ require 'minitest'
 report, results, sources_file = ARGV.shift(3)
 scope = JSON.parse(File.read(sources_file))
 class HickoryCoverageReporter < Minitest::AbstractReporter
-  def initialize(report, results, sources)
-    @report, @results, @sources = report, results, sources
+  def initialize(report, results, sources, selection)
+    @report, @results, @sources, @selection = report, results, sources, selection
     @cases = []
+  end
+
+  def prerecord(klass, method)
+    return unless @selection
+    name = "#{klass}##{method}"
+    unless @selection[name] == HickoryCoverageReporter.location(klass, method)
+      raise "Minitest attempted a case outside the requested selection: #{name}"
+    end
+  end
+
+  def self.location(klass, method)
+    path, line = klass.instance_method(method).source_location
+    [File.expand_path(path), line] if path
   end
 
   def record(result)
@@ -719,8 +735,23 @@ class HickoryCoverageReporter < Minitest::AbstractReporter
   end
 end
 
-Minitest.define_singleton_method(:plugin_hickory_coverage_init) do |_options|
-  reporter << HickoryCoverageReporter.new(report, results, scope.fetch('sources'))
+selection = scope.fetch('selection')
+Minitest.define_singleton_method(:plugin_hickory_coverage_init) do |options|
+  if selection
+    candidates = Hash.new { |hash, name| hash[name] = [] }
+    Minitest::Runnable.runnables.each do |klass|
+      klass.runnable_methods.each do |method|
+        name = "#{klass}##{method}"
+        next unless selection.key?(name)
+        candidates[name] << HickoryCoverageReporter.location(klass, method)
+      end
+    end
+    unless selection.all? { |name, location| candidates[name] == [location] }
+      raise 'Minitest could not confirm all requested methods at their saved declarations'
+    end
+    options[:filter] = /\A#{Regexp.union(selection.keys)}\z/
+  end
+  reporter << HickoryCoverageReporter.new(report, results, scope.fetch('sources'), selection)
 end
 Minitest.extensions << 'hickory_coverage'
 Coverage.start(lines: true)
@@ -728,11 +759,40 @@ Minitest.autorun
 scope.fetch('tests').each { |path| require path }
 "##;
 
+pub(super) fn minitest_failed_only(root: &Path, project: &Path, record: &mut Record, previous: &Record) -> Result<Plan> {
+    ensure!(previous.identity.collector == "minitest-ruby-coverage", "Retained run did not use Minitest coverage");
+    let ids = previous.tests.iter().map(|test| &test.id).collect::<std::collections::BTreeSet<_>>();
+    ensure!(ids.len() == previous.tests.len(), "Retained Minitest identities are ambiguous");
+    let failed = previous.tests.iter().filter(|test| test.status == "failed").map(|test| test.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(!failed.is_empty() && failed.iter().all(|id| id.starts_with("minitest-v1:")),
+        "Retained failures need exact Minitest identities and saved source");
+    record.notes = format!("Failed-only rerun of {}. Original Minitest evidence is retained independently.", previous.id);
+    minitest_coverage(root, project, record, &[], PrivateArtifacts::new()?, Some(failed))
+}
+
 fn minitest_coverage(
     root: &Path, project: &Path, record: &mut Record, selectors: &[String], private: PrivateArtifacts,
+    expected_case_ids: Option<std::collections::BTreeSet<String>>,
 ) -> Result<Plan> {
     ensure!(selectors.is_empty(), "Minitest coverage currently runs the discovered project files. Choose All project tests.");
-    let declarations = results::discover_ruby(root, project, &record.identity.source_hashes, &record.metadata)?;
+    let mut declarations = results::discover_ruby(root, project, &record.identity.source_hashes, &record.metadata)?;
+    let selection = if let Some(expected) = &expected_case_ids {
+        exact::qualify("minitest-ruby-coverage", &mut declarations);
+        let mut selected = BTreeMap::new();
+        let mut remaining = expected.clone();
+        for case in declarations.iter().filter(|case| expected.contains(&case.id)) {
+            let name = case.runner_name.as_deref().context("Saved Minitest name missing")?;
+            let path = safe_path(root, case.path.as_deref().context("Saved Minitest path missing")?)?;
+            let line = case.line.context("Saved Minitest line missing")?;
+            ensure!(remaining.remove(&case.id) && selected.insert(name, (path, line)).is_none(),
+                "More than one saved declaration matches a failed Minitest case");
+        }
+        ensure!(remaining.is_empty(), "A failed Minitest case no longer has a matching saved declaration");
+        Some(selected)
+    } else {
+        None
+    };
     let files = declarations.iter().filter_map(|test| test.path.as_deref())
         .map(|path| safe_path(root, path)).collect::<Result<std::collections::BTreeSet<_>>>()?;
     ensure!(!files.is_empty(), "The project has no saved Minitest declarations");
@@ -744,7 +804,7 @@ fn minitest_coverage(
     let report = private.path().join("coverage.lcov");
     let result = private.path().join("minitest.json");
     std::fs::write(&driver, MINITEST_COVERAGE_DRIVER)?;
-    std::fs::write(&inputs, serde_json::to_vec(&json!({"tests":files,"sources":sources}))?)?;
+    std::fs::write(&inputs, serde_json::to_vec(&json!({"tests":files,"sources":sources,"selection":selection}))?)?;
     let mut argv = if project.join("Gemfile").is_file() {
         strings(&["bundle", "exec", "ruby"])
     } else {
@@ -759,7 +819,7 @@ fn minitest_coverage(
     record.argv = argv.clone();
     record.identity.collector = "minitest-ruby-coverage".into();
     record.identity.configuration = "minitest-ruby-coverage:workspace-snapshot:line".into();
-    Ok(Plan { argv, exact_results: false, expected_case_ids: None, artifacts: Some(private),
+    Ok(Plan { argv, exact_results: false, expected_case_ids, artifacts: Some(private),
         format: "lcov".into(), report, result, finish: vec![], version })
 }
 

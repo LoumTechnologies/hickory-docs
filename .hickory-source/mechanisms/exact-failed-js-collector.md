@@ -175,9 +175,14 @@ fn same_workspace(previous:&Record,current:&Record)->Result<()>{ensure!(previous
 #[cfg(test)]
 pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{same_workspace(previous,current)?;ensure!(!previous.source_changed_during_run&&previous.identity.source_hashes==current.identity.source_hashes,"Changed failed-test source requires fresh runner discovery");let selection=select(previous,previous.tests.clone())?;build(root,project,current,&selection)}
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
- ensure!(!uses_minitest_coverage(&previous.language), "Failed-only Minitest replay is unavailable. Run the saved project instead.");
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
+ if uses_minitest_coverage(&current.language) {
+     let plan = commands::minitest_failed_only(root, project, current, previous)?;
+     scope.check(root).map_err(anyhow::Error::msg)?;
+     ensure!(snapshot(root)? == current.identity.source_hashes, "Saved source changed during Minitest selection. Refresh and retry.");
+     return Ok(plan);
+ }
  if current.language == "go" {
      return prepare_go(root, project, current, previous, &scope).await;
  }

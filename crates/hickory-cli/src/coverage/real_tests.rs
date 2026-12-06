@@ -562,15 +562,16 @@ async fn real_minitest_retains_failed_outcomes_and_authored_coverage() {
     std::fs::write(root.join("Answer.md"), format!(
         "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"answer.rb\">\n{source}</h:file>\n</h:doc>\n"
     )).unwrap();
-    std::fs::write(root.join("answer_test.rb"), concat!(
+    let test_source = concat!(
         "require 'minitest/autorun'\n",
         "require_relative 'answer'\n",
         "class AnswerTest < Minitest::Test\n",
-        "  def test_passed; assert_equal 42, answer(true); end\n",
+        "  def test_passed; File.write('unselected.log', 'ran'); assert_equal 42, answer(true); end\n",
         "  def test_failed; assert_equal 7, answer(true); end\n",
         "  def test_skipped; skip 'optional'; end\n",
         "end\n",
-    )).unwrap();
+    );
+    std::fs::write(root.join("answer_test.rb"), test_source).unwrap();
     let started = dispatch(&root, req(json!({"action":"run","path":"answer.rb","language":"ruby"}))).await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "failed", "{run}");
@@ -586,6 +587,28 @@ async fn real_minitest_retains_failed_outcomes_and_authored_coverage() {
     assert_eq!(lines["3"], 2, "{run}");
     assert_eq!(lines["5"], 0, "{run}");
     assert_eq!(run["mappings"]["answer.rb"]["3"], json!({"path":"Answer.md","line":5}));
+    std::fs::remove_file(root.join("unselected.log")).unwrap();
+    std::fs::write(root.join("answer_test.rb"), format!("# moved declaration\n{test_source}")).unwrap();
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, replay["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "failed", "{replay}");
+    let replay_cases = replay["tests"].as_array().unwrap();
+    assert_eq!(replay_cases.len(), 1, "{replay}");
+    assert_eq!(replay_cases[0]["id"], failed["id"]);
+    assert_eq!(replay_cases[0]["line"], 6);
+    assert_eq!(replay["evidence"]["report"]["files"]["answer.rb"]["lines"]["3"], 1);
+    assert!(!root.join("unselected.log").exists());
+
+    // The declaration still exists, but loading the file displaces its method.
+    let changed = format!("{test_source}\nAnswerTest.define_method(:test_failed) {{ File.write('unexpected.log', 'ran') }}\n");
+    std::fs::write(root.join("answer_test.rb"), changed).unwrap();
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let rejected = finished(&root, replay["id"].as_str().unwrap()).await;
+    assert!(rejected["output"].as_str().unwrap().contains("could not confirm all requested methods"), "{rejected}");
+    assert!(rejected["tests"].as_array().unwrap().is_empty());
+    assert!(!root.join("unexpected.log").exists());
+    assert!(!root.join("unselected.log").exists());
+
 }
 
 #[tokio::test]

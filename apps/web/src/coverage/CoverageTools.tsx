@@ -142,7 +142,9 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     !!test.runner_name && /^[\p{L}\p{N}_]+$/u.test(test.runner_name) &&
     selected.tests.filter(other => other.runner_name === test.runner_name).length === 1 &&
     !selected.tests.some(other => other.runner_name?.startsWith(`${test.runner_name}/`)));
-  const canRerun = selected?.language !== "ruby" && stableFailure && failed.length > 0 && (selected?.language !== "php" ||
+  const canRerunRuby = selected?.language !== "ruby" ||
+    failed.every(test => test.id.startsWith("minitest-v1:") && test.path && test.runner_name);
+  const canRerun = canRerunRuby && stableFailure && failed.length > 0 && (selected?.language !== "php" ||
     failed.every(test => test.id.startsWith("phpunit-v1:") && test.path && test.runner_name)) && canRerunGo && (selected?.language !== "bats" ||
     failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
     failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));

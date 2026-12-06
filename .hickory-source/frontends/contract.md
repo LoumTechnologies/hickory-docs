@@ -414,8 +414,10 @@ saved declarations.
 discovered tests and records the cases Minitest actually runs. Ruby's
 line counters preserve zero hits on executable lines and keep line counts
 available even when a test fails. The run links measured lines back to a
-verified Markdown author. This collector currently runs all discovered
-project files. Test groups and failed-only replay are unavailable.
+verified Markdown author. **Rerun failed tests from selected run** checks
+each retained case against its saved declaration and the loaded Minitest
+method before it runs. Replay records a fresh coverage report and preserves
+the earlier run. Minitest coverage test groups remain unavailable.
 
 The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
 syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
