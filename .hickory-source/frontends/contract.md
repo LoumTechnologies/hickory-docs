@@ -153,7 +153,10 @@ The project provider supplies the runner language and the scope. Ruby
 `Gemfile` and PHP `composer.json` coverage open the containing directory.
 PHP offers the action when the saved Composer manifest declares PHPUnit and
 its Test action uses PHPUnit directly. Projects with a custom Composer test
-script keep that script's Test action.
+script keep that script's Test action. Python `pyproject.toml` coverage opens
+the project directory and uses the workspace interpreter for pytest discovery
+and collection. Explicit pytest INI files retain their configuration-specific
+Test action.
 Opening from a .NET manifest keeps the requested test scope even in a folder
 with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same

@@ -232,7 +232,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     } else if uses_phpunit(language) {
         let artifacts = commands::PrivateArtifacts::new()?;
         let report = artifacts.path().join("phpunit-tests.xml");
-        let mut argv = commands::discovery(project, language)?;
+        let mut argv = commands::discovery(root, project, language)?;
         argv.extend(["--list-tests-xml".into(), report.to_str().context("PHPUnit case list path must be UTF-8")?.into()]);
         if let Some(names) = selectors {
             argv.extend(["--filter".into(), commands::phpunit_filter(names, false)?]);
@@ -248,7 +248,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         // reads saved files without loading Bash code or running test bodies.
         (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
     } else {
-        let mut command = commands::discovery(project, language)?;
+        let mut command = commands::discovery(root, project, language)?;
         if let Some(manifest) = manifest {
             command.insert(2, root.join(manifest).to_str().context(".NET manifest path must be UTF-8")?.into());
         }

@@ -89,9 +89,13 @@ pub(super) fn js_runner(project: &Path) -> Result<&'static str> {
 <a id="f-024ef726fd84-python"></a>
 ### `python`
 
+Resolve a uv member against the workspace boundary for both discovery and
+collection. Keep the local virtual environment fallback for stand-alone
+coverage requests without a uv workspace owner.
+
 <storycode:copy id="f-024ef726fd84-python">
-fn python(project: &Path) -> String {
-    hick_project_env::python_interpreter(project, project)
+fn python(root: &Path, project: &Path) -> String {
+    hick_project_env::python_interpreter(project, root)
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| {
             let path = project.join(if cfg!(windows) {
@@ -111,10 +115,10 @@ fn python(project: &Path) -> String {
 pub(super) fn go_test_files() -> Vec<String> {
     strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."])
 }
-pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
+pub(super) fn discovery(root: &Path, project: &Path, language: &str) -> Result<Vec<String>> {
     Ok(match language {
         "python" => vec![
-            python(project),
+            python(root, project),
             "-m".into(),
             "pytest".into(),
             "--collect-only".into(),
@@ -284,7 +288,7 @@ pub(super) fn automated(
         }
         "python" => (
             vec![
-                python(project),
+                python(root, project),
                 "-m".into(),
                 "pytest".into(),
                 "--cov=./".into(),
@@ -297,7 +301,7 @@ pub(super) fn automated(
             "coverage-py",
             "pytest-cov",
             vec![
-                python(project),
+                python(root, project),
                 "-m".into(),
                 "coverage".into(),
                 "--version".into(),

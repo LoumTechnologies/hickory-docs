@@ -100,6 +100,12 @@ pub static PLUGIN: Plugin = Plugin {
             languages: &["python"],
             target: crate::typed_client::emit::Target::Python,
         },
+        Interface::ProjectCoverage {
+            language: |path, _| (path.file_name().and_then(|name| name.to_str()) == Some("pyproject.toml"))
+                .then_some("python"),
+            scope: ProjectCoverageScope::Directory,
+        },
+        Interface::TestCoverage(CoverageProvider::PytestCov),
         Interface::TestRunner {
             debug: Some(test_debug_command),
             plan: test_command,
@@ -440,6 +446,10 @@ fn python_build_and_test_use_the_declared_uv_workspace_interpreter() {
     assert_eq!(&plan.argv[1..4], ["-I", "-S", "-c"]);
     assert_eq!(&plan.argv[5..], ["./module.py"]);
     assert!(reading.can_test);
+    assert_eq!(reading.coverage, Some(ProjectCoverageTarget {
+        path: "package".into(),
+        language: "python",
+    }));
     let test = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
     assert_eq!(test.cwd, member);
     assert_eq!(test.argv, [python.to_str().unwrap(), "-m", "pytest"]);
@@ -447,7 +457,7 @@ fn python_build_and_test_use_the_declared_uv_workspace_interpreter() {
     let ini = Path::new("package/.pytest.ini");
     std::fs::write(root.join(ini), "[pytest]\ntestpaths = checks\n").unwrap();
     let config = project_membership(&root, ini).unwrap();
-    assert!(config.can_test && !config.can_build);
+    assert!(config.can_test && !config.can_build && config.coverage.is_none());
     let test = project_members_build_operation(&root, ini, &config.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
     assert_eq!(test.argv, [python.to_str().unwrap(), "-m", "pytest", "-c", root.join(ini).to_str().unwrap()]);
     std::fs::write(root.join(ini), "[pytest]\n").unwrap();

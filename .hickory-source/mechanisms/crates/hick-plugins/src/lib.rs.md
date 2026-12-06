@@ -1722,6 +1722,7 @@ pub fn process_profiling(language: &str) -> Option<(&'static str, ProcessDiscove
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageProvider {
+    PytestCov,
     VstestCoverlet,
     BustedLuaCov,
     PhpunitCobertura,
