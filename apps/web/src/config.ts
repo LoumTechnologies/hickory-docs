@@ -43,6 +43,17 @@ function readPosthogKey(): string | null {
   return raw;
 }
 
+export interface PublishedSiteDeployment {
+  readonly origin: string;
+  readonly environment: "production" | "staging";
+  readonly release: string;
+  readonly revision: string;
+  readonly path: "/site";
+  readonly event: "landing_viewed";
+}
+
+declare const __HICKORY_SITE_DEPLOYMENT__: PublishedSiteDeployment | null;
+
 export interface WebConfig {
   /** Demo profile: no network at all (`npm run dev:mock`). */
   readonly mock: boolean;
@@ -52,10 +63,12 @@ export interface WebConfig {
   /** The one-line installer shown as the primary call to action. */
   readonly installCommand: string;
   readonly sourceRevision: string | null;
+  readonly siteDeployment: PublishedSiteDeployment | null;
 }
 
 export const config: WebConfig = Object.freeze({
   mock: import.meta.env.VITE_MOCK === "1",
+  siteDeployment: typeof __HICKORY_SITE_DEPLOYMENT__ === "undefined" ? null : __HICKORY_SITE_DEPLOYMENT__,
   sourceRevision: /^[a-f0-9]{40}$/.test(import.meta.env.VITE_SOURCE_REVISION ?? "") ? import.meta.env.VITE_SOURCE_REVISION! : null,
   posthogKey: readPosthogKey(),
   posthogHost: (import.meta.env.VITE_POSTHOG_HOST ?? "https://us.i.posthog.com").replace(

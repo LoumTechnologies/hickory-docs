@@ -120,6 +120,8 @@ jobs:
         if: ${{ !inputs.domains_only }}
         env:
           POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+          HICKORY_SITE_DEPLOYMENT_ORIGIN: https://hickorydocs.com
+          HICKORY_SITE_DEPLOYMENT_ENVIRONMENT: production
         run: |
           just site
 

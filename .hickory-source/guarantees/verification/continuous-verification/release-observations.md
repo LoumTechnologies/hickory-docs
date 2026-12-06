@@ -68,6 +68,24 @@ attempts historical.
 python3 scripts/observe-release.py --query release-query.json --deployments deployments.json
 ```
 
+### Use the Hickory landing page for the PostHog pilot
+
+The existing site deployment labels its existing `landing_viewed` event at the
+canonical `/site` landing page with the Actions build attempt and deployment environment.
+The `release-observation.json` file shipped with that deployment identifies the
+source revision, provider release label, and SHA-256 of the landing page response
+body. Confirm that digest against the served landing page before using it as the
+mapped artifact. The digest covers the landing page HTML and its references to
+bundled assets. Use the actual Pages deployment date and its immutable URL for
+`deployed_at` and `link` in the deployment map. Then use `landing_viewed` and
+the site's existing PostHog project for the resource. Keep the query window
+after that deployment became available.
+
+The tags add deployment metadata to the site's existing capture. The existing
+PostHog write key and Do Not Track handling still govern delivery. Local builds
+omit the release manifest and replaying deployed files on another origin does
+not attach this deployment label.
+
 ## Query only the mapped provider resource
 
 Use bounded responses and refuse redirects so credentials stay scoped to

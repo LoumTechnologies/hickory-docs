@@ -106,6 +106,9 @@ function beacon(event: string, body: unknown) {
 <a id="f-d259c2b0da38-send"></a>
 ### `send`
 
+Label the existing landing-page visit only on the configured deployment origin
+and deployed landing route. Respect Do Not Track before preparing the payload.
+
 <storycode:copy id="f-d259c2b0da38-send">
 export function send(distinctId: string, event: string, properties: ScalarProps) {
   if (trackingRefused()) return;
@@ -115,7 +118,12 @@ export function send(distinctId: string, event: string, properties: ScalarProps)
     console.info("[analytics]", event, properties);
     return;
   }
-  deliver(event, { distinct_id: distinctId, event, properties });
+  const deployment = config.siteDeployment;
+  const captureProperties = deployment && event === deployment.event
+    && location.pathname === deployment.path && location.origin === deployment.origin
+    ? { ...properties, release: deployment.release, environment: deployment.environment }
+    : properties;
+  deliver(event, { distinct_id: distinctId, event, properties: captureProperties });
 }
 </storycode:copy>
 

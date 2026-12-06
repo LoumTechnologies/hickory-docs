@@ -58,5 +58,10 @@ export function send(distinctId: string, event: string, properties: ScalarProps)
     console.info("[analytics]", event, properties);
     return;
   }
-  deliver(event, { distinct_id: distinctId, event, properties });
+  const deployment = config.siteDeployment;
+  const captureProperties = deployment && event === deployment.event
+    && location.pathname === deployment.path && location.origin === deployment.origin
+    ? { ...properties, release: deployment.release, environment: deployment.environment }
+    : properties;
+  deliver(event, { distinct_id: distinctId, event, properties: captureProperties });
 }
