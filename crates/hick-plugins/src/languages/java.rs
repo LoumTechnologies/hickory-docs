@@ -509,17 +509,25 @@ pub(crate) const JVM_TEST_RUNNER: Interface = Interface::TestRunner {
 };
 
 fn jvm_test_debug(
-    root: &Path, file: &Path, name: &str, _manifest: Option<&Path>,
+    root: &Path, file: &Path, name: &str, manifest: Option<&Path>,
 ) -> Result<crate::testing::TestDebugCommand, String> {
-    plan_jvm_test_debug(root, file, name).map_err(|error| format!("{error:#}"))
+    plan_jvm_test_debug(root, file, name, manifest).map_err(|error| format!("{error:#}"))
 }
 
-fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestDebugCommand> {
+fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str, captured_pom: Option<&Path>)
+    -> anyhow::Result<crate::testing::TestDebugCommand>
+{
     use anyhow::{Context, ensure};
     use crate::testing::JvmTestDriver;
     ensure!(cfg!(unix), "JVM test debugging currently requires a Unix runner");
     ensure!(!name.is_empty(), "Choose a JUnit method filter to debug");
-    let (mut command, driver) = plan_jvm_test(root, file, name)?;
+    let (mut command, driver) = if let Some(pom) = captured_pom {
+        ensure!(pom.starts_with(root) && pom.file_name().is_some_and(|name| name == "pom.xml"),
+            "The captured Maven POM is outside the test workspace");
+        maven_test_command(pom.to_owned(), name, None)?
+    } else {
+        plan_jvm_test(root, file, name)?
+    };
     let cwd = command.cwd.clone();
     let (module, title, framework) = match &driver {
         JvmTestDriver::Maven { pom, .. } => {
@@ -540,7 +548,9 @@ fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str) -> anyhow::Result<c
     Ok(crate::testing::TestDebugCommand {
         title,
         cwd,
-        program: file.canonicalize().context("The saved JVM test source is unavailable")?,
+        program: if captured_pom.is_some() { file.to_owned() } else {
+            file.canonicalize().context("The saved JVM test source is unavailable")?
+        },
         launch: serde_json::json!({}),
         framework,
         preparation: Some(crate::testing::TestDebugPreparation::Jvm { driver, command, source_root }),
@@ -555,7 +565,6 @@ fn plan_jvm_test(root: &Path, file: &Path, name: &str)
     -> anyhow::Result<(crate::testing::TestCommand, crate::testing::JvmTestDriver)>
 {
     use anyhow::{Context, ensure};
-    use crate::testing::JvmTestDriver;
     let source_path = file.strip_prefix(root)?;
     let (_, source) = crate::read_project_manifest(root, source_path)?;
     let (language, source_set) = match file.extension().and_then(|extension| extension.to_str()) {
@@ -638,9 +647,17 @@ fn plan_maven_test(root: &Path, pom: std::path::PathBuf, name: &str)
     use anyhow::Context;
     let (_, source) = crate::read_project_manifest(root, &pom)?;
     maven_document(&source)?;
+    let cwd = pom.parent().context("Missing Maven module directory")?;
+    let wrapper_inputs = maven_wrapper_inputs(root, cwd)?;
+    maven_test_command(pom, name, wrapper_inputs)
+}
+
+fn maven_test_command(pom: std::path::PathBuf, name: &str, wrapper_inputs: Option<[std::path::PathBuf; 2]>)
+    -> anyhow::Result<(crate::testing::TestCommand, crate::testing::JvmTestDriver)>
+{
+    use anyhow::Context;
     let cwd = pom.parent().context("Missing Maven module directory")?.to_owned();
     let path = pom.to_str().context("The Maven POM path is not UTF-8")?;
-    let wrapper_inputs = maven_wrapper_inputs(root, &cwd)?;
     let mut argv = maven_command_prefix(wrapper_inputs.as_ref())?;
     argv.extend(["--non-recursive".into(), "--file".into(), path.into(), "test".into()]);
     let title = if name.is_empty() {

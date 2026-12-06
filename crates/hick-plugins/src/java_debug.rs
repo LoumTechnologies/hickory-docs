@@ -278,7 +278,7 @@ pub async fn prepare(
     cache_root: &Path,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<Prepared> {
-    let (server, lsp) = start_host(source, project_dir, cache_root, on_output).await?;
+    let (server, lsp) = start_host(source, project_dir, cache_root, None, on_output).await?;
     let main_class = main_class(&lsp, source).await?;
     let class_paths = class_paths(&lsp, source).await?;
     let port = adapter_port(&lsp).await?;
@@ -299,9 +299,10 @@ pub async fn prepare_attach(
     project_dir: &Path,
     cache_root: &Path,
     source_root: &Path,
+    private_workspace: Option<&Path>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<Prepared> {
-    let (server, lsp) = start_host(source, project_dir, cache_root, on_output).await?;
+    let (server, lsp) = start_host(source, project_dir, cache_root, private_workspace, on_output).await?;
     let port = adapter_port(&lsp).await?;
     Ok(Prepared {
         port,
@@ -315,6 +316,7 @@ async fn start_host(
     source: &Path,
     project_dir: &Path,
     cache_root: &Path,
+    private_workspace: Option<&Path>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<(Child, Lsp)> {
     let found = installed(cache_root).with_context(|| {
@@ -333,9 +335,12 @@ async fn start_host(
     // invisible project it makes for a directory with no build file. Kept
     // per project directory and OUTSIDE the scratch tree, so the second
     // debug session does not pay for the import again.
-    let workspace = cache_root
-        .join(".hick-cache/jdtls")
-        .join(format!("ws-{:x}", seahash(&project_dir.to_string_lossy())));
+    // A constructed project has a unique runtime on each launch. Its
+    // index belongs to that runtime and has nothing useful to reuse.
+    let workspace = private_workspace.map(Path::to_owned).unwrap_or_else(|| {
+        cache_root.join(".hick-cache/jdtls")
+            .join(format!("ws-{:x}", seahash(&project_dir.to_string_lossy())))
+    });
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("creating {}", workspace.display()))?;
 

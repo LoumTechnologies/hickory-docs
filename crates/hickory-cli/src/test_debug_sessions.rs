@@ -47,7 +47,11 @@ pub(crate) async fn start_test_with_sources(
             "The test project manifest changed before preparation"
         );
     }
-    let manifest = launch.construction.as_ref().and_then(|_| launch.runtime_manifest.as_ref())
+    // Re-read the materialized Maven source and POM through normal provider
+    // planning. The optional POM input is for a dry construction preview.
+    let manifest = launch.construction.as_ref()
+        .filter(|_| !matches!(launch.language.as_str(), "java" | "kotlin"))
+        .and_then(|_| launch.runtime_manifest.as_ref())
         .map(|(relative, _)| root.join(relative));
     let mut plan = hick_plugins::testing::test_debug_command_with_manifest(
         &root,
@@ -59,8 +63,7 @@ pub(crate) async fn start_test_with_sources(
     .map_err(anyhow::Error::msg)?;
     #[cfg(unix)]
     if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. })) {
-        anyhow::ensure!(scratch.is_none(), "JVM test Debug requires a saved physical project");
-        return start_jvm_test(registry, &launch, plan, Arc::new(mapping), sources, on_build).await;
+        return start_jvm_test(registry, &launch, &root, scratch, plan, Arc::new(mapping), sources, on_build).await;
     }
     // Discover against the source-side project environment, including a
     // generated target whose host path does not exist. Language selection
@@ -271,35 +274,56 @@ async fn prepare_go_test_binary(
 async fn start_jvm_test(
     registry: &Registry,
     launch: &TestLaunch,
+    root: &Path,
+    scratch: Option<tempfile::TempDir>,
     plan: hick_plugins::testing::TestDebugCommand,
     mapping: Arc<Mapping>,
     breakpoints: &[hick_dap::SourceBreakpoints],
     on_build: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
-    use hick_plugins::testing::TestDebugPreparation;
+    use hick_plugins::testing::{JvmTestDriver, TestDebugPreparation};
     let Some(TestDebugPreparation::Jvm { driver, command, source_root }) = plan.preparation else {
         anyhow::bail!("Missing JVM test preparation");
     };
-    if let hick_plugins::testing::JvmTestDriver::Maven { wrapper_inputs: Some(inputs), .. } = &driver {
-        for path in inputs {
-            let relative = path.strip_prefix(&launch.workspace)?.to_str().context("Non-UTF-8 Maven wrapper path")?;
-            anyhow::ensure!(launch.expected_sources.contains_key(relative),
-                "The Maven wrapper selection changed after admission");
+    let mut captured_wrapper = Vec::new();
+    if let JvmTestDriver::Maven { pom, wrapper_inputs } = &driver {
+        let (relative, _) = launch.runtime_manifest.as_ref().context("Missing admitted Maven POM")?;
+        anyhow::ensure!(root.join(relative) == *pom, "The Maven POM selection changed after admission");
+        for path in wrapper_inputs.iter().flatten() {
+            if scratch.is_some() {
+                captured_wrapper.push((path.clone(), crate::serve::source_tests::digest(&std::fs::read(path)?)));
+            } else {
+                let relative = path.strip_prefix(root)?.to_str().context("Non-UTF-8 Maven wrapper path")?;
+                anyhow::ensure!(launch.expected_sources.contains_key(relative),
+                    "The Maven wrapper selection changed after admission");
+            }
         }
+    } else {
+        anyhow::ensure!(scratch.is_none(), "Constructed Gradle test Debug is unavailable");
     }
     let current = || -> Result<()> {
         require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
         crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
             .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
         if let Some((relative, hash)) = &launch.runtime_manifest {
-            anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(launch.workspace.join(relative))?) == hash,
+            anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(root.join(relative))?) == hash,
                 "The Maven test POM changed during preparation");
         }
+        for (path, hash) in &captured_wrapper {
+            anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(path)?) == hash,
+                "A constructed Maven wrapper input changed during preparation");
+        }
+        anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(&plan.program)?) == launch.target_hash,
+            "The JVM test source changed during preparation");
         Ok(())
     };
     current()?;
+    let private_workspace = scratch.as_ref().map(|runtime| {
+        tempfile::Builder::new().prefix(".hick-jdtls-").tempdir_in(runtime.path())
+            .map(tempfile::TempDir::keep)
+    }).transpose()?;
     let prepared = hick_plugins::java_debug::prepare_attach(
-        &plan.program, &plan.cwd, &launch.workspace, &source_root, on_build,
+        &plan.program, &plan.cwd, &launch.workspace, &source_root, private_workspace.as_deref(), on_build,
     ).await?;
     current()?;
     on_build(BuildOutput::Note(format!("Starting the selected {} test in a suspended JVM", plan.framework)));
@@ -318,7 +342,7 @@ async fn start_jvm_test(
         extra: serde_json::json!({}),
     };
     let output = runner.transcript.clone();
-    registry.attach_java_runner(runtime, prepared, port, runner, output, mapping, breakpoints).await
+    registry.attach_java_runner(runtime, prepared, port, runner, output, mapping, breakpoints, scratch).await
 }
 
 #[cfg(unix)]
@@ -1026,6 +1050,60 @@ mod owned_runner_witness {
         jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "maven-surefire", true).await;
         jvm_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "maven-surefire", true).await;
         jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.rejected", "maven-surefire", false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Java debug adapter, Maven, and a saved Java/Kotlin JUnit fixture"]
+    async fn live_maven_junit_debug_maps_a_nested_authoring_document() {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        use crate::serve::debug_bridge::Response;
+        let fixture = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        let temporary = tempfile::tempdir_in(fixture.parent().unwrap()).unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let path = "guides/sample/Tests.md";
+        let document = workspace.join(path);
+        std::fs::create_dir_all(document.parent().unwrap()).unwrap();
+        let mut text = String::from("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Debug the authored JUnit tests\n");
+        for file in ["pom.xml", "src/test/java/witness/JavaChecks.java", "src/test/kotlin/witness/KotlinChecks.kt"] {
+            let saved = std::fs::read_to_string(fixture.join(file)).unwrap();
+            text.push_str(&format!("<h:file path=\"app/{file}\">\n{saved}</h:file>\n"));
+        }
+        text.push_str("</h:doc>\n");
+        std::fs::write(&document, &text).unwrap();
+        for (name, anchor) in [("witness.JavaChecks.chosen", "int marker"), ("witness.KotlinChecks.chosen", "val marker")] {
+            let line = text.lines().position(|row| row.contains(anchor)).unwrap() as u32 + 1;
+            let analysis = Request {
+                path: path.into(), source: text.clone(), project_entry: None, sources: BTreeMap::new(), capture: false,
+            };
+            let scan = source_tests::scan(&workspace, &analysis).unwrap();
+            let candidate = scan.candidates.iter().find(|case| case.name == name).unwrap();
+            let request = RunRequest {
+                version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint,
+                candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
+            };
+            let admission = crate::serve::test_debug::admit(&workspace, &request).unwrap();
+            assert!(admission.plan.available, "{:?}", admission.plan.reason);
+            assert_eq!(admission.launch.runtime_manifest.as_ref().unwrap().0, "app/pom.xml");
+            assert_eq!(std::fs::read_dir(document.parent().unwrap()).unwrap().count(), 1);
+            let breakpoints = [hick_dap::SourceBreakpoints {
+                source: String::new(), source_hash: Some(source_tests::digest(text.as_bytes())),
+                document: document.clone(),
+                breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],
+            }];
+            let registry = Arc::new(Registry::new());
+            let (id, live, _) = start_test_with_sources(&registry, admission.launch, &breakpoints, &mut |row| eprintln!("{row:?}")).await.unwrap();
+            let stop = live.session.wait_for_stop(std::time::Duration::from_secs(25)).await.unwrap().unwrap();
+            let frames = live.session.stack(stop.thread_id).await.unwrap();
+            assert_eq!(frames[0].line, Some(line), "{frames:?}");
+            assert!(frames[0].in_document, "{frames:?}");
+            let result = continue_selected_test(&registry, &workspace, &id, &live, stop).await;
+            assert!(result.iter().any(|event| matches!(event, Response::Finished { exit_code: Some(0), .. })),
+                "{}", serde_json::to_string(&result).unwrap());
+            assert!(registry.is_empty().await);
+        }
+        assert_eq!(std::fs::read_dir(document.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(document).unwrap(), text);
     }
 
     #[tokio::test]

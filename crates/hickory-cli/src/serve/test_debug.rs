@@ -63,6 +63,7 @@ fn constructed_test_manifest(
     let name = match language {
         "rust" => "Cargo.toml".into(),
         "go" => "go.mod".into(),
+        "java" | "kotlin" => "pom.xml".into(),
         _ => format!("*.{}", extension.ok_or("No constructed test manifest rule for this language")?),
     };
     let paths: Vec<&str> = if let Some(tree) = &state.selected_project {
@@ -71,10 +72,17 @@ fn constructed_test_manifest(
         state.virtual_files.iter().map(|file| file.path.as_str()).collect()
     };
     loop {
+        if matches!(language, "java" | "kotlin") && paths.iter().any(|text| {
+            let path = Path::new(text);
+            path.parent() == Some(dir) && path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| matches!(name, "build.gradle" | "build.gradle.kts"))
+        }) {
+            return Err("Choose an unambiguous Maven test project. Constructed Gradle test projects are not yet supported.".into());
+        }
         let mut matches = paths.iter().copied().filter(|text| {
             let path = Path::new(text);
             path.parent() == Some(dir) && match language {
-                "rust" | "go" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
+                "rust" | "go" | "java" | "kotlin" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
                 _ => path.extension().and_then(|value| value.to_str()) == extension,
             }
         });
@@ -141,15 +149,16 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
     let mut runtime_sources = checked_sources.clone();
     let source_uri = crate::launch_profiles::inventory::workspace_source_uri(&scan.input_path)
         .map_err(ApiError::bad_request)?;
-    let constructed_manifest = if matches!(candidate.language.as_str(), "rust" | "go")
+    let constructed_manifest = if matches!(candidate.language.as_str(), "rust" | "go" | "java" | "kotlin")
         || hick_plugins::dotnet_project_extension(&candidate.language).is_some()
     {
         scan.debug_state.as_ref().map(|(state, entry)| {
             constructed_test_manifest(&root, &candidate.target.path, state, entry, &candidate.language)
         })
     } else { None };
-    let preview_manifest = constructed_manifest.as_ref()
-        .and_then(|value| value.as_ref().ok()).map(|(path, _)| root.join(path));
+    let preview_manifest = constructed_manifest.as_ref().and_then(|value| value.as_ref().ok())
+        .zip(scan.debug_state.as_ref())
+        .map(|((path, _), (_, entry))| entry.parent().unwrap_or(&root).join(path));
     let provider = if let Some(Err(reason)) = &constructed_manifest {
         Err(reason.clone())
     } else {
@@ -161,8 +170,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
     let mut runtime_manifest = constructed_manifest.as_ref()
         .and_then(|result| result.as_ref().ok()).cloned();
     if scan.debug_state.is_some() && provider.as_ref().is_ok_and(|plan| {
-        matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. }
-            | hick_plugins::testing::TestDebugPreparation::NodeTestPackage { .. }))
+        matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::NodeTestPackage { .. }))
     }) {
         return Err(ApiError::unprocessable("This test debugger currently requires a saved physical project"));
     }

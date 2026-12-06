@@ -659,12 +659,13 @@ impl Registry {
         output: RunnerOutput,
         mapping: Arc<Mapping>,
         sources: &[hick_dap::SourceBreakpoints],
+        scratch: Option<tempfile::TempDir>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
         let (session, statuses) = Session::attach_java_test(
             launch, adapter, debuggee_port, mapping, sources, self.terminals.clone(),
         ).await?;
-        self.register_runtime(session, None, statuses, Some(Box::new(runner)), Some(output), None).await
+        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), Some(output), None).await
     }
 
     /// Retain an adapter session and the scratch directory owned by its launch.
