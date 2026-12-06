@@ -1565,7 +1565,7 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     let scan = crate::serve::source_tests::scan(&root, &analysis).unwrap();
     let candidate = scan.candidates.iter().find(|candidate| candidate.target.line == 6).unwrap();
     let scope = crate::serve::resource_inputs::RootIdentity::bind(&root);
-    let launch = super::mtp_source_run(&root, candidate, &scope).await.unwrap().unwrap();
+    let launch = super::mtp_source_run(&root, candidate, &scope, false).await.unwrap().unwrap();
     let expected = cases.iter().filter(|test| test["line"] == 3).map(|test| {
         test["id"].as_str().unwrap().strip_prefix("mtp-uid:").unwrap()
     }).collect::<std::collections::BTreeSet<_>>();

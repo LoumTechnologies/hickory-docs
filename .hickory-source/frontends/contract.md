@@ -2565,7 +2565,7 @@ An earlier C# attempt correctly refused a recognized xUnit candidate
 because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target
 project on Unix, including projects with one entry in `TargetFrameworks`. It uses the shared engine and debugger session through the
-existing test Debug action. The browser Test Debug surface offers a target picker for literal multi-target declarations, with the choice bound to the manifest revision. The Apple and Android test surfaces use the same revision-bound framework choice and validate the returned target identity. Native rendered acceptance, Windows and evaluated multi-target declarations still need verification.
+existing test Debug action. The browser Test Debug surface offers a target picker for literal multi-target declarations, with the choice bound to the manifest revision. Browser, Apple and Android use the same revision-bound framework choice for named VSTest Run and Debug. A Run that needs a choice returns before building and retains the selected target in its terminal receipt. The original source observation remains authoritative while the choice is visible. Native rendered acceptance, Windows and evaluated multi-target declarations still need verification.
 On Continue, the debugger transcript includes the selected VSTest case
 summary and assertion diagnostics, and its process receipt uses the
 observed VSTest helper exit.

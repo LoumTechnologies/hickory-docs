@@ -11,5 +11,7 @@ export interface SourceTestScan {
 
 export interface SourceTestRunRequest {version:1;input:{kind:"saved"}|{kind:"saved_framework";framework:string;manifest_hash:string};analysis:SourceTestRequest;fingerprint:string;candidate_id:string;selection:{kind:"containing_scope"|"name_filter"}}
 export interface SourceTestRunResult extends TerminalSession {
+  target_framework?:string;
   version:1;source_hash:string;source_checked_at_admission:true;source_frozen:false;checked_sources:Record<string,string>;analysis_fingerprint:string;candidate_id:string;candidate_name:string;selection:{kind:"containing_scope"|"name_filter"};
 }
+export type SourceTestRunReply = SourceTestRunResult | {kind:"framework_choice";plan:unknown};

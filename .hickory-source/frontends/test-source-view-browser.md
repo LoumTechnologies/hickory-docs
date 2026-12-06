@@ -18,7 +18,7 @@ import {request as engineRequest} from "../api/client";
 import {api} from "../api/client";
 import type {SourceTestScan,SourceTestCandidate,TestSourcePoint,SourceTestRunResult} from "../api/testSources";
 import {candidatePoint,sourceTestRun,testSourceCurrent,sourceTestDebugChoice,sourceTestFrameworkChoices,selectTestFramework,prepareSourceTestDebug,parseSourceTestDebugJson,type PreparedSourceTestDebug,type SourceTestDebugProcess,type TestSourceSnapshot} from "./TestSources";
-type Run={id:string;name:string;scope:string;state:string;exit:number|null;output:string;sourceHash:string;fingerprint:string;contributors:Record<string,string>};
+type Run={id:string;name:string;scope:string;state:string;exit:number|null;output:string;sourceHash:string;fingerprint:string;contributors:Record<string,string>;targetFramework?:string};
 export function TestSourcesView({visible,close,current,navigate,terminal,buffers,inspection,inspectDebugger}:{inspection:SourceTestInspection|null;buffers:Buffers;visible:boolean;close:()=>void;current:(entry:string)=>TestSourceSnapshot|null;navigate:(point:TestSourcePoint)=>Promise<void>;terminal:(id:string)=>void;inspectDebugger:(owner:Buffer)=>void}) {
   const [entry,setEntry]=useState(""),[query,setQuery]=useState(""),[page,setPage]=useState(0);
   const [observation,setObservation]=useState<{snapshot:TestSourceSnapshot;facts:SourceTestScan}|null>(null);
@@ -27,7 +27,7 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
   const [runs,setRuns]=useState<Run[]>([]),[selected,setSelected]=useState<string|null>(null);
   type DebugRow={key:string;owner:Buffer;host:string;record:SourceTestDebugProcess};
   const [debugs,setDebugs]=useState<DebugRow[]>([]),[selectedDebug,setSelectedDebug]=useState<string|null>(null);
-  const [frameworkPicker,setFrameworkPicker]=useState<{name:string;values:readonly string[];choose:(value:string)=>void}|null>(null);
+  const [frameworkPicker,setFrameworkPicker]=useState<{action:"Run"|"Debug";name:string;values:readonly string[];choose:(value:string)=>void}|null>(null);
   const debugTicket=useRef(0),debugOperation=useRef<number|null>(null),debugAbort=useRef<(()=>void)|null>(null),shown=useRef(visible);shown.current=visible;
   const ownerObservation=useRef(new Map<string,Buffer>()),observed=useRef(observation);observed.current=observation;
   const hostRevision=useSyncExternalStore(subscribePlainDebugSessions,plainDebugSessionsSnapshot,plainDebugSessionsSnapshot);
@@ -65,11 +65,41 @@ rechecks it before launch.
   const inspected=useRef<SourceTestInspection|null>(null);
   useEffect(()=>{if(!visible||!inspection||inspection===inspected.current||now?.request.path!==inspection.path||!!inspection.owner&&(buffers.values.get(inspection.path)!==inspection.owner||inspection.owner.sourceRevision!==inspection.revision))return;inspected.current=inspection;setQuery(inspection.name);void read();},[visible,inspection,now?.request.path]);
   async function run(candidate:SourceTestCandidate,selection:"name_filter"|"containing_scope") {
-    if(busy.current||!observation)return;const snapshot=latest.current(entry.trim());if(!snapshot)return;
+    if(busy.current||!observation)return;
+    const held=observation,sourceEntry=entry.trim(),snapshot=latest.current(sourceEntry);
+    if(!snapshot)return;
+    const intent=debugTicket.current;
+    const owners=ownerObservation.current;
+    const currentChoice=()=>{
+      const next=latest.current(sourceEntry);
+      return shown.current&&intent===debugTicket.current&&observed.current===held&&!!next&&next.executionCurrent!==false
+        &&testSourceCurrent(held.snapshot,held.facts,next)
+        &&Object.keys(held.facts.source_hashes).every(path=>{
+          const owner=buffers.values.get(path);
+          return owners.get(path)===owner&&(!owner||!owner.dirty&&!owner.saving&&!owner.resourceDeleted);
+        });
+    };
     busy.current=true;setRunning(true);setNotice("");
-    try {const request=sourceTestRun(observation.snapshot,observation.facts,snapshot,candidate.id,selection);
-      const reply:SourceTestRunResult=await api.runSourceTest(request);
-      setRuns(items=>[{id:reply.id,name:candidate.name,scope:selection==="name_filter"?"name filter":candidate.run_scope,state:reply.state,exit:reply.exit_code??null,output:"",sourceHash:reply.source_hash,fingerprint:reply.analysis_fingerprint,contributors:reply.checked_sources},...items]);setSelected(reply.id);
+    try {
+      const request=sourceTestRun(held.snapshot,held.facts,snapshot,candidate.id,selection);
+      let reply=await api.runSourceTest(request);
+      let targetFramework:string|undefined;
+      if("kind" in reply&&reply.kind==="framework_choice"){
+        if(!currentChoice())throw Error("Test run choice retired while reading frameworks. Refresh candidates.");
+        const choice=sourceTestDebugChoice(held.snapshot,held.facts,snapshot,candidate.id,selection);
+        const choices=sourceTestFrameworkChoices(choice,reply.plan);
+        if(!choices)throw Error("The test runner returned no target frameworks.");
+        targetFramework=await new Promise<string>((resolve,reject)=>{
+          debugAbort.current=()=>reject(Error("Test run framework selection cancelled."));
+          setFrameworkPicker({action:"Run",name:candidate.name,values:choices.values,choose:resolve});
+        });
+        if(intent===debugTicket.current){setFrameworkPicker(null);debugAbort.current=null;}
+        if(!currentChoice())throw Error("Test run choice retired before framework selection. Refresh candidates.");
+        reply=await api.runSourceTest(selectTestFramework(choice,choices,targetFramework).request);
+      }
+      if(!("id" in reply)||reply.target_framework!==targetFramework)throw Error("The test run receipt does not identify the selected target framework.");
+      const result:SourceTestRunResult=reply;
+      setRuns(items=>[{id:result.id,name:candidate.name,scope:selection==="name_filter"?"name filter":candidate.run_scope,state:result.state,exit:result.exit_code??null,output:"",sourceHash:result.source_hash,fingerprint:result.analysis_fingerprint,contributors:result.checked_sources,targetFramework},...items]);setSelected(result.id);
       setNotice("Run admitted against saved bytes. Files remain mutable while it executes.");
     }catch(error){setNotice(String(error));}finally{busy.current=false;setRunning(false);}
   }
@@ -106,7 +136,7 @@ rechecks it before launch.
       if(choices){
         const framework=await new Promise<string>((resolve,reject)=>{
           debugAbort.current=()=>reject(Error('Test Debug framework selection cancelled.'));
-          setFrameworkPicker({name:candidate.name,values:choices.values,choose:resolve});
+          setFrameworkPicker({action:"Debug",name:candidate.name,values:choices.values,choose:resolve});
         });
         if(id===debugTicket.current){setFrameworkPicker(null);debugAbort.current=null;}
         if(!currentChoice())throw Error('Test Debug choice retired before framework selection. Refresh candidates.');
@@ -150,8 +180,8 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
     {observation&&<p>{valid?"Source observation":"Stale observation — refresh before running"} · {observation.facts.scope} · {observation.facts.syntax_complete?"parsed":"partial syntax"}</p>}
     {now?.executionCurrent===false&&<p role="status">Save this current owned source before Run or Debug. Deleted, saving and unsaved editors remain readable but cannot authorize execution.</p>}
     {notice&&<p role="status">{notice}</p>}
-    {frameworkPicker&&<div role="group" aria-label="Test Debug target framework">
-      <strong>Debug {frameworkPicker.name} using</strong>
+    {frameworkPicker&&<div role="group" aria-label={`Test ${frameworkPicker.action} target framework`}>
+      <strong>{frameworkPicker.action} {frameworkPicker.name} using</strong>
       {frameworkPicker.values.map(value=><button key={value} disabled={!valid||!debugSourceReady} onClick={()=>frameworkPicker.choose(value)}>{value}</button>)}
       <button onClick={invalidateDebug}>Cancel framework selection</button>
     </div>}
@@ -163,7 +193,7 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
     {observation&&candidates.length===0&&<p>No source candidates returned. This does not prove the project has no tests.</p>}
     {last>0&&<p><button disabled={!index} title={!index ? "You’re on the first page." : undefined} onClick={()=>setPage(index-1)}>Previous</button>{index+1}/{last+1}<button disabled={index===last} title={index===last ? "You’re on the last page." : undefined} onClick={()=>setPage(index+1)}>Next</button></p>}
     <details open><summary>Retained test debug sessions ({debugs.length})</summary><p>Process state and exit code are not collected test verdicts. No entry breakpoint is inserted; execution continues until your breakpoint or completion.</p>{debugs.map(item=><button key={item.key} aria-pressed={selectedDebug===item.key} onClick={()=>setSelectedDebug(item.key)}>{item.record.choice.candidateName} · {item.record.choice.selection.kind} · {item.record.phase}{item.record.exitCode===null?'':` · process exit ${item.record.exitCode}`}</button>)}{debugs.filter(item=>item.key===selectedDebug).map(item=><div key={item.key}><button onClick={()=>openDebug(item)}>Open this debugger/source</button><p>{item.record.message??'No collected case result is available for this debug process.'}</p><details><summary>Saved selection and revisions checked at admission</summary><pre>{JSON.stringify(item.record.binding,null,2)}</pre></details></div>)}</details>
-    <details open><summary>Retained test runs ({runs.length})</summary>{runs.map(item=><button key={item.id} aria-pressed={selected===item.id} onClick={()=>{setSelected(item.id);void refreshRun(item.id);}}>{item.name} · {item.scope} · {item.state}{item.exit===null?"":` · exit ${item.exit}`}</button>)}{record&&<div><button onClick={()=>{void refreshRun(record.id);}}>Refresh this run</button><button onClick={()=>terminal(record.id)}>Open terminal output</button><details><summary>Saved revisions checked at admission</summary><p>Files were not frozen during execution. These revisions identify this run, not current verification.</p><code>{record.fingerprint}</code><pre>{JSON.stringify({target:record.sourceHash,contributors:record.contributors},null,2)}</pre></details><pre>{record.output||"Select or refresh this run to read its output."}</pre></div>}</details>
+    <details open><summary>Retained test runs ({runs.length})</summary>{runs.map(item=><button key={item.id} aria-pressed={selected===item.id} onClick={()=>{setSelected(item.id);void refreshRun(item.id);}}>{item.name} · {item.scope}{item.targetFramework?` · ${item.targetFramework}`:""} · {item.state}{item.exit===null?"":` · exit ${item.exit}`}</button>)}{record&&<div><button onClick={()=>{void refreshRun(record.id);}}>Refresh this run</button><button onClick={()=>terminal(record.id)}>Open terminal output</button><details><summary>Saved revisions checked at admission</summary><p>Files were not frozen during execution. These revisions identify this run, not current verification.</p><code>{record.fingerprint}</code><pre>{JSON.stringify({target:record.sourceHash,contributors:record.contributors},null,2)}</pre></details><pre>{record.output||"Select or refresh this run to read its output."}</pre></div>}</details>
   </section>,document.body);
 }
 </ui:copy>
@@ -208,6 +238,23 @@ it('waits for the declared framework and binds the selected plan to Start',async
  await screen.findByRole('button',{name:'Open this debugger/source'});
  expect(debug.startSourceTest.mock.calls[0][0].choice.request.input).toEqual({kind:'saved_framework',framework:'net10.0',manifest_hash:manifest});
  expect(debug.startSourceTest.mock.calls[0][0].plan.target_framework).toBe('net10.0');
+});
+it('offers the target before a named Run and never submits a cancelled choice',async()=>{
+ const {plan}=fixture(),manifest='b'.repeat(64);
+ const offer={kind:'framework_choice',plan:{...plan,available:false,framework_choices:{values:['net8.0','net10.0'],manifest_hash:manifest}}};
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce(offer as never);
+ await read();
+ fireEvent.click(screen.getByRole('button',{name:'Run name filter'}));
+ await screen.findByRole('group',{name:'Test Run target framework'});
+ fireEvent.click(screen.getByRole('button',{name:'Cancel framework selection'}));
+ await waitFor(()=>expect((screen.getByRole('button',{name:'Run name filter'}) as HTMLButtonElement).disabled).toBe(false));
+ expect(api.runSourceTest).toHaveBeenCalledTimes(1);
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce(offer as never);
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce({id:'terminal-id',state:'running',target_framework:'net10.0',source_hash:hash,analysis_fingerprint:'facts',checked_sources:{'test_cases.py':hash}} as never);
+ fireEvent.click(screen.getByRole('button',{name:'Run name filter'}));
+ fireEvent.click(await screen.findByRole('button',{name:'net10.0'}));
+ await screen.findByRole('button',{name:/test_selected.*net10.0.*running/});
+ expect(vi.mocked(api.runSourceTest).mock.calls[2][0].input).toEqual({kind:'saved_framework',framework:'net10.0',manifest_hash:manifest});
 });
 it('reports unavailable or legacy plans without ordinary Debug or Run fallback',async()=>{for(const patch of [{available:false,reason:'Provider scope unavailable'},{test_debug_protocol:0}]){const {plan,debug}=fixture();vi.mocked(request).mockResolvedValueOnce({...plan,...patch});await read();fireEvent.click(screen.getByRole('button',{name:'Debug name filter'}));await waitFor(()=>expect(screen.getByRole('status').textContent).toMatch(/Provider scope unavailable|protocol 1/));expect(debug.startSourceTest).not.toHaveBeenCalled();expect(api.runSourceTest).not.toHaveBeenCalled();cleanup();}});
 it('retains a terminal phase delivered before the adopted row mounts',async()=>{const {debug}=fixture();debug.startSourceTest.mockImplementationOnce(async(prepared:PreparedSourceTestDebug)=>{const running={session:'debug-owned',choice:retainedSourceTestDebugChoice(prepared.choice),binding:sourceTestDebugBinding(prepared),phase:'running',exitCode:null,message:null};debug.sourceTestProcesses=()=>[{...running,phase:'process exited',exitCode:0}];return running;});await read();fireEvent.click(screen.getByRole('button',{name:'Debug name filter'}));await screen.findByRole('button',{name:/test_selected.*process exited.*process exit 0/});});

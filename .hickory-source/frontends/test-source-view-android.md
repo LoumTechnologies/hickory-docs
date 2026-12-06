@@ -27,7 +27,7 @@ class TestSourcesModel {
     var entry by mutableStateOf("");var query by mutableStateOf("");var page by mutableIntStateOf(0)
     var reading by mutableStateOf(false);var running by mutableStateOf(false);var notice by mutableStateOf("")
     var observation by mutableStateOf<Pair<TestSourceSnapshot,SourceTestScan>?>(null)
-    data class Run(val id:String,val name:String,val scope:String,val state:String,val exit:Int?,val output:String="",val sourceHash:String,val fingerprint:String,val contributors:Map<String,String>)
+    data class Run(val id:String,val name:String,val scope:String,val state:String,val exit:Int?,val output:String="",val sourceHash:String,val fingerprint:String,val contributors:Map<String,String>,val targetFramework:String?=null)
     var runs by mutableStateOf<List<Run>>(emptyList());var selected by mutableStateOf<String?>(null)
     private val debugChoices=TestDebugChoices()
     private var debugTicket=UUID.randomUUID()
@@ -41,6 +41,7 @@ class TestSourcesModel {
     data class DebugRun(val id:String,val name:String,val candidateID:String,val inputPath:String,val inputHash:String,val framework:String,val selection:String,val fingerprint:String,val contributors:Map<String,String>,val state:String="running",val exit:Int?=null,val terminalID:String?=null,val targetFramework:String?=null)
     var debugRuns by mutableStateOf<List<DebugRun>>(emptyList());private set
     var frameworkChoices by mutableStateOf<List<String>>(emptyList());private set
+    var frameworkAction by mutableStateOf("Debug");private set
     private var frameworkSelection:kotlinx.coroutines.CompletableDeferred<String?>?=null
     fun chooseFramework(value:String?) {
         val pending=frameworkSelection;frameworkSelection=null;frameworkChoices=emptyList()
@@ -71,15 +72,41 @@ Execution requires the model to construct an explicit saved-source request. Prev
 
 <ui:copy id="source-test-view-android-1">
     suspend fun run(candidate:SourceTestCandidate,selection:TestSourceSelection,workspace:Workspace) {
-        if(running)return;val (before,facts)=observation ?: return;val now=snapshot(workspace) ?: return;val engine=workspace.engine ?: return
+        if(running||debugging)return
+        val held=observation ?: return;val (before,facts)=held;val now=snapshot(workspace) ?: return
+        val engine=workspace.engine ?: return;val buffer=workspace.currentBuffer ?: return
+        val intent=debugTicket;val owners=workspace.buffers.toMap()
+        fun currentChoice():Boolean {
+            val latest=snapshot(workspace) ?: return false
+            return debugTicket==intent&&workspace.showTests&&workspace.testSources===this&&workspace.engine===engine
+                &&workspace.currentBuffer===buffer&&observation===held&&testSourceCurrent(before,facts,latest)
+                &&facts.sourceHashes.keys.all{path->val owner=workspace.buffers[path];owners[path]===owner&&(owner==null||!owner.dirty&&!owner.saving&&!owner.resourceDeleted)}
+        }
         running=true;notice=""
-        try {val reply=engine.request("POST","/api/tests/run-source",sourceTestRun(before,facts,now,candidate.id,selection))
-            val id=reply.getString("id");runs=listOf(Run(id,candidate.name,if(selection==TestSourceSelection.NAME_FILTER) "name filter" else candidate.runScope,reply.getString("state"),if(reply.isNull("exit_code")) null else reply.getInt("exit_code"),sourceHash=reply.getString("source_hash"),fingerprint=reply.getString("analysis_fingerprint"),contributors=reply.getJSONObject("checked_sources").let {hashes->hashes.keys().asSequence().associateWith {hashes.getString(it)}}))+runs;selected=id
+        try {
+            val request=sourceTestRun(before,facts,now,candidate.id,selection)
+            var reply=engine.request("POST","/api/tests/run-source",request)
+            var target:String?=null
+            if(reply.optString("kind")=="framework_choice"){
+                require(currentChoice()){"Test run framework choice retired. Refresh candidates."}
+                val context=TestDebugContext(workspace,engine,this,buffer,held,0)
+                val choice=TestDebugChoices().offer(context,before,facts,candidate.id,selection)
+                val plan=TestDebugPlan.decode(reply.getJSONObject("plan"),choice)
+                val choices=plan.frameworkChoices() ?: error("The test runner returned no target frameworks.")
+                val pending=kotlinx.coroutines.CompletableDeferred<String?>()
+                frameworkSelection=pending;frameworkChoices=choices.values;frameworkAction="Run"
+                target=try{pending.await()}finally{if(frameworkSelection===pending)chooseFramework(null)}
+                if(!currentChoice()||target==null)return
+                request.put("input",choices.input(target))
+                reply=engine.request("POST","/api/tests/run-source",request)
+            }
+            require((reply.opt("target_framework") as? String)==target&&reply.has("id")){"The test run receipt does not identify the selected target framework."}
+            val id=reply.getString("id");runs=listOf(Run(id,candidate.name,if(selection==TestSourceSelection.NAME_FILTER) "name filter" else candidate.runScope,reply.getString("state"),if(reply.isNull("exit_code")) null else reply.getInt("exit_code"),sourceHash=reply.getString("source_hash"),fingerprint=reply.getString("analysis_fingerprint"),contributors=reply.getJSONObject("checked_sources").let {hashes->hashes.keys().asSequence().associateWith {hashes.getString(it)}},targetFramework=target))+runs;selected=id
             notice="Run admitted against saved bytes. Files remain mutable while it executes."
         }catch(error:Exception){notice=error.message.orEmpty()}finally{running=false}
     }
     suspend fun debug(candidate:SourceTestCandidate,selection:TestSourceSelection,workspace:Workspace) {
-        if(debugging)return
+        if(debugging||running)return
         val observed=observation ?: return;val before=observed.first;val facts=observed.second
         val buffer=workspace.currentBuffer ?: return;val engine=workspace.engine ?: return;val debugger=workspace.debugger ?: return
         val namespace=debugger.sourceLineage.epoch
@@ -99,7 +126,7 @@ Execution requires the model to construct an explicit saved-source request. Prev
             val choices=plan.frameworkChoices()
             if(choices!=null){
                 val pending=kotlinx.coroutines.CompletableDeferred<String?>()
-                frameworkSelection=pending;frameworkChoices=choices.values
+                frameworkSelection=pending;frameworkChoices=choices.values;frameworkAction="Debug"
                 target=try {pending.await()} finally {
                     if(frameworkSelection===pending)chooseFramework(null)
                 }
@@ -201,7 +228,7 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
             (facts.notices+facts.unsupportedLanguages.map {"No source detector: $it"}+facts.unclassifiedOutputs.map {"Unclassified output: $it"}).forEach {Text(it,fontSize=12.sp)}
         }
         if(model.frameworkChoices.isNotEmpty()){
-            Text("Choose a Test Debug target framework",fontSize=12.sp)
+            Text("Choose a Test ${model.frameworkAction} target framework",fontSize=12.sp)
             model.frameworkChoices.forEach {value->
                 TextButton(enabled=valid,onClick={model.chooseFramework(value)}){Text(value)}
             }
@@ -235,7 +262,7 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
             TextButton(onClick={workspace.showTests=false}){Text("Return to editor debugger controls")}
         }
         HorizontalDivider();Text("Retained test runs (${model.runs.size})")
-        model.runs.forEach {run->TextButton(onClick={model.selected=run.id;workspace.runCommand {model.refreshRun(run.id,workspace)}}){Text("${run.name} · ${run.scope} · ${run.state}${run.exit?.let {" · exit $it"} ?: ""}")}}
+        model.runs.forEach {run->TextButton(onClick={model.selected=run.id;workspace.runCommand {model.refreshRun(run.id,workspace)}}){Text("${run.name} · ${run.scope}${run.targetFramework?.let{" · $it"} ?: ""} · ${run.state}${run.exit?.let {" · exit $it"} ?: ""}")}}
         model.runs.firstOrNull {it.id==model.selected}?.let {run->
             TextButton(onClick={workspace.runCommand {model.refreshRun(run.id,workspace)}}){Text("Refresh this run")}
             TextButton(onClick={workspace.terminal.id=run.id;workspace.terminal.error="";workspace.show("terminal");workspace.showTests=false}){Text("Open terminal output")}

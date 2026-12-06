@@ -116,6 +116,18 @@ class TestDebugTest {
             }
             val bytes=descriptor.toString().toByteArray()
             exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}
+        }
+        server.createContext("/api/tests/run-source"){exchange->
+            val request=JSONObject(exchange.requestBody.bufferedReader().readText())
+            requests.add(request)
+            val selected=request.getJSONObject("input")
+            val result=if(selected.getString("kind")=="saved_framework"){
+                JSONObject().put("id","run-owned").put("state","running").put("source_hash",reply.get().getString("source_hash"))
+                    .put("analysis_fingerprint",reply.get().getString("analysis_fingerprint")).put("checked_sources",JSONObject())
+                    .put("target_framework",selected.getString("framework"))
+            }else JSONObject().put("kind","framework_choice").put("plan",reply.get())
+            val bytes=result.toString().toByteArray()
+            exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}
         };server.start()
         val engine=Engine("http://127.0.0.1:${server.address.port}");val workspace=Workspace(this);workspace.engine=engine
         val file=FileNode("cases.md","cases.md",false,emptyList(),null,null);val buffer=DocumentBuffer(file,FileText("source","saved"))
@@ -127,6 +139,12 @@ class TestDebugTest {
         val descriptor=JSONObject().put("version",1).put("test_debug_protocol",1).put("available",false).put("workspace_id",facts.workspaceID).put("input_path",facts.inputPath).put("input_hash",hash).put("source_hash",hash).put("analysis_fingerprint",facts.fingerprint).put("candidate_id",candidate.id).put("candidate_name",candidate.name).put("selection",JSONObject().put("kind","name_filter")).put("language",candidate.language).put("framework","VSTest").put("source_uri",languageURI(facts.inputPath)).put("notices",org.json.JSONArray())
         descriptor.put("framework_choices",JSONObject().put("values",org.json.JSONArray(listOf("net8.0","net10.0"))).put("manifest_hash",hash));reply.set(descriptor)
         try {
+            val run=async{model.run(candidate,TestSourceSelection.NAME_FILTER,workspace)}
+            repeat(100){if(model.frameworkChoices.isEmpty())kotlinx.coroutines.delay(10)}
+            assertEquals("Run",model.frameworkAction);assertEquals(1,requests.size)
+            model.chooseFramework("net8.0");run.await()
+            assertEquals("net8.0",model.runs.single().targetFramework)
+            assertEquals(2,requests.size);assertTrue(sent.isEmpty())
             val cancelled=async{model.debug(candidate,TestSourceSelection.NAME_FILTER,workspace)}
             repeat(100){if(model.frameworkChoices.isEmpty())kotlinx.coroutines.delay(10)}
             assertEquals(listOf("net8.0","net10.0"),model.frameworkChoices);assertTrue(sent.isEmpty())
@@ -138,7 +156,7 @@ class TestDebugTest {
             model.chooseFramework("net10.0");selected.await()
             val input=sent.single{it.getString("op")=="start_test"}.getJSONObject("source_test").getJSONObject("input")
             assertEquals("net10.0",input.getString("framework"));assertEquals(hash,input.getString("manifest_hash"))
-            assertEquals(3,requests.size)
+            assertEquals(5,requests.size)
         }finally{model.closeDebugPreparation();debug.close();server.stop(0)}
     }
 

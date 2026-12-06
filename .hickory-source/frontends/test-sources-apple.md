@@ -169,6 +169,16 @@ final class TestSourcesTests:XCTestCase {
         var offered=base;offered.available=false;offered.framework_choices=SourceTestFrameworkChoices(values:["net8.0","net10.0"],manifest_hash:String(repeating:"a",count:64))
         ResponseProtocol.status=200;ResponseProtocol.responsesByPath["/api/tests/debug-plan"]=try JSONEncoder().encode(offered)
         defer{space.showTests=false;ResponseProtocol.responsesByPath=[:];debug.close()}
+        let offerObject=try JSONSerialization.jsonObject(with:JSONEncoder().encode(offered))
+        ResponseProtocol.responsesByPath["/api/tests/run-source"]=try JSONSerialization.data(withJSONObject:["kind":"framework_choice","plan":offerObject])
+        let run=Task{await model.run(facts.candidates[0],.nameFilter,workspace:space)}
+        for _ in 0..<200{if !model.frameworkChoices.isEmpty{break};try await Task.sleep(for:.milliseconds(5))}
+        guard !model.frameworkChoices.isEmpty else{space.showTests=false;await run.value;XCTFail("No Run framework choice");return}
+        XCTAssertEqual(model.frameworkAction,"Run")
+        ResponseProtocol.responsesByPath["/api/tests/run-source"]=try JSONSerialization.data(withJSONObject:["id":"run-owned","state":"running","source_hash":base.source_hash,"analysis_fingerprint":base.analysis_fingerprint,"checked_sources":facts.source_hashes,"target_framework":"net8.0"])
+        model.chooseFramework("net8.0");await run.value
+        XCTAssertEqual(model.runs.first?.targetFramework,"net8.0")
+        XCTAssertTrue(sent.isEmpty)
         let cancelled=Task{await model.debug(facts.candidates[0],.nameFilter,workspace:space)}
         for _ in 0..<200{if !model.frameworkChoices.isEmpty{break};try await Task.sleep(for:.milliseconds(5))}
         XCTAssertEqual(model.frameworkChoices,["net8.0","net10.0"]);XCTAssertTrue(sent.isEmpty)

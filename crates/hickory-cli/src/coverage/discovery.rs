@@ -232,6 +232,7 @@ async fn bind_mtp_locations(
 pub(crate) async fn mtp_source_run(
     root: &Path, candidate: &crate::serve::source_tests::Candidate,
     scope: &crate::serve::resource_inputs::RootIdentity,
+    framework_selected: bool,
 ) -> Result<Option<hick_plugins::ManifestCommand>> {
     scope.check(root).map_err(anyhow::Error::msg)?;
     let target = &candidate.target;
@@ -246,6 +247,7 @@ pub(crate) async fn mtp_source_run(
     if !uses_mtp_runner(&plan.argv) {
         return Ok(None);
     }
+    ensure!(!framework_selected, "Microsoft Testing Platform requires its own target selection. Discover runner cases.");
     let source = crate::serve::source_tests::saved_source(root, &target.path)
         .map_err(anyhow::Error::msg)?;
     ensure!(crate::serve::source_tests::digest(source.as_bytes()) == target.hash,

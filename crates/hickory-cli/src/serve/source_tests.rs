@@ -564,10 +564,6 @@ pub async fn run(
             "Unsupported source-test protocol. Update the app and engine together.",
         ));
     }
-    match request.input {
-        RunInput::Saved {} => {}
-        RunInput::SavedFramework { .. } => return Err(ApiError::unprocessable("A framework selection is supported only by Test Debug")),
-    }
     let root_lease=state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
     let root = state.index.root().to_path_buf();
     let (scan, request) = tokio::task::spawn_blocking(move || {
@@ -583,6 +579,17 @@ pub async fn run(
     .map_err(ApiError::unprocessable)?;
     if state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?!=root_lease{return Err(ApiError::conflict("Workspace changed during source-test acquisition; no process was started."));}
     let (candidate, name) = select_saved_candidate(&scan, &request)?;
+    let selected_framework = match &request.input {
+        RunInput::Saved {} => None,
+        RunInput::SavedFramework { framework, .. } => {
+            if !cfg!(unix) || !matches!(request.selection, Selection::NameFilter {})
+                || hick_plugins::dotnet_project_extension(&candidate.language).is_none()
+            {
+                return Err(ApiError::unprocessable("This test run does not accept a target framework"));
+            }
+            Some(framework.clone())
+        }
+    };
     #[cfg(unix)]
     if matches!(request.selection, Selection::NameFilter {})
         && hick_plugins::dotnet_project_extension(&candidate.language).is_some()
@@ -593,10 +600,14 @@ pub async fn run(
         let fingerprint = scan.fingerprint.clone();
         let root = state.index.root();
         let checked = check_saved_sources(root, &scan.source_hashes)?;
-        let (profile, workspace, run_root, scratch, checked_sources) =
-            if let Some(command) = crate::coverage::mtp_source_run(root, candidate, &state.resource_root).await
+        // An authored project has no physical runner to discover until it is
+        // materialized privately. A physical MTP project keeps its UID path.
+        let mtp = if scan.scope == "plain" {
+            crate::coverage::mtp_source_run(root, candidate, &state.resource_root, selected_framework.is_some()).await
                 .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?
-            {
+        } else { None };
+        let (profile, workspace, run_root, scratch, checked_sources) =
+            if let Some(command) = mtp {
                 let cwd = command.cwd.strip_prefix(root)
                     .map_err(|_| ApiError::unprocessable("The selected test project escaped the workspace"))?;
                 let cwd = if cwd.as_os_str().is_empty() { ".".into() } else { cwd.to_string_lossy().replace('\\', "/") };
@@ -611,6 +622,9 @@ pub async fn run(
                     let request = request.clone();
                     move || super::test_debug::admit(&root, &request)
                 }).await.map_err(|error| ApiError::internal(error.to_string()))??;
+                if admitted.plan.framework_choices.is_some() {
+                    return Ok(Json(json!({"kind":"framework_choice","plan":admitted.plan})));
+                }
                 if !admitted.plan.available {
                     return Err(ApiError::unprocessable(admitted.plan.reason.unwrap_or_else(|| "The selected VSTest case is unavailable".into())));
                 }
@@ -639,6 +653,9 @@ pub async fn run(
         result["source_checked_at_admission"] = json!(true);
         result["source_frozen"] = json!(false);
         result["checked_sources"] = json!(checked_sources);
+        if let Some(framework) = selected_framework {
+            result["target_framework"] = json!(framework);
+        }
         return Ok(Json(result));
     }
     let body = super::test_run::RunBody {
@@ -692,6 +709,40 @@ pub async fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn named_run_framework_offer_has_no_terminal_or_materialization() {
+        for authored in [false,true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks><IsTestProject>true</IsTestProject></PropertyGroup></Project>"#;
+            let tests = "using Xunit; class Tests { [Fact] public void Selected() {} }";
+            let (path, text) = if authored {
+                ("Tests.md",format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"Tests.csproj\">\n{project}\n</h:file>\n<h:file path=\"Tests.cs\">\n{tests}\n</h:file>\n</h:doc>\n"))
+            } else {
+                std::fs::write(root.join("Tests.csproj"),project).unwrap();
+                ("Tests.cs",tests.into())
+            };
+            std::fs::write(root.join(path),&text).unwrap();
+            let state = super::super::prepare(super::super::ServeOptions {
+                target:root.clone(),port:0,params:vec![],executor:crate::ExecutorChoice::Local,
+                key_store_path:None,ui_settings_path:None,
+            }).await.unwrap().state;
+            let analysis = Request { path:path.into(),source:text,project_entry:None,sources:BTreeMap::new(),capture:false };
+            let facts = scan(&root,&analysis).unwrap();
+            let candidate = facts.candidates.iter().find(|case|case.name=="Selected").unwrap();
+            let mut intent = RunRequest { version:1,input:RunInput::Saved{},analysis,fingerprint:facts.fingerprint,candidate_id:candidate.id.clone(),selection:Selection::NameFilter{} };
+            let terminals = state.terminals.summaries().len();
+            let Json(offer) = run(State(state.clone()),Json(intent.clone())).await.unwrap();
+            assert_eq!(offer["kind"],"framework_choice");
+            assert_eq!(offer["plan"]["framework_choices"]["values"],json!(["net8.0","net10.0"]));
+            assert_eq!(state.terminals.summaries().len(),terminals);
+            if authored { assert!(!root.join("Tests.csproj").exists());assert!(!root.join("Tests.cs").exists()); }
+            intent.input=RunInput::SavedFramework{framework:"net10.0".into(),manifest_hash:"0".repeat(64)};
+            assert!(run(State(state.clone()),Json(intent)).await.is_err());
+            assert_eq!(state.terminals.summaries().len(),terminals);
+        }
+    }
     #[test]
     fn source_test_scan_is_read_only_and_binds_supplied_text() {
         let temp = tempfile::tempdir().unwrap();

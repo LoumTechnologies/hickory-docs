@@ -29,6 +29,23 @@ it('waits for the declared framework and binds the selected plan to Start',async
  expect(debug.startSourceTest.mock.calls[0][0].choice.request.input).toEqual({kind:'saved_framework',framework:'net10.0',manifest_hash:manifest});
  expect(debug.startSourceTest.mock.calls[0][0].plan.target_framework).toBe('net10.0');
 });
+it('offers the target before a named Run and never submits a cancelled choice',async()=>{
+ const {plan}=fixture(),manifest='b'.repeat(64);
+ const offer={kind:'framework_choice',plan:{...plan,available:false,framework_choices:{values:['net8.0','net10.0'],manifest_hash:manifest}}};
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce(offer as never);
+ await read();
+ fireEvent.click(screen.getByRole('button',{name:'Run name filter'}));
+ await screen.findByRole('group',{name:'Test Run target framework'});
+ fireEvent.click(screen.getByRole('button',{name:'Cancel framework selection'}));
+ await waitFor(()=>expect((screen.getByRole('button',{name:'Run name filter'}) as HTMLButtonElement).disabled).toBe(false));
+ expect(api.runSourceTest).toHaveBeenCalledTimes(1);
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce(offer as never);
+ vi.mocked(api.runSourceTest).mockResolvedValueOnce({id:'terminal-id',state:'running',target_framework:'net10.0',source_hash:hash,analysis_fingerprint:'facts',checked_sources:{'test_cases.py':hash}} as never);
+ fireEvent.click(screen.getByRole('button',{name:'Run name filter'}));
+ fireEvent.click(await screen.findByRole('button',{name:'net10.0'}));
+ await screen.findByRole('button',{name:/test_selected.*net10.0.*running/});
+ expect(vi.mocked(api.runSourceTest).mock.calls[2][0].input).toEqual({kind:'saved_framework',framework:'net10.0',manifest_hash:manifest});
+});
 it('reports unavailable or legacy plans without ordinary Debug or Run fallback',async()=>{for(const patch of [{available:false,reason:'Provider scope unavailable'},{test_debug_protocol:0}]){const {plan,debug}=fixture();vi.mocked(request).mockResolvedValueOnce({...plan,...patch});await read();fireEvent.click(screen.getByRole('button',{name:'Debug name filter'}));await waitFor(()=>expect(screen.getByRole('status').textContent).toMatch(/Provider scope unavailable|protocol 1/));expect(debug.startSourceTest).not.toHaveBeenCalled();expect(api.runSourceTest).not.toHaveBeenCalled();cleanup();}});
 it('retains a terminal phase delivered before the adopted row mounts',async()=>{const {debug}=fixture();debug.startSourceTest.mockImplementationOnce(async(prepared:PreparedSourceTestDebug)=>{const running={session:'debug-owned',choice:retainedSourceTestDebugChoice(prepared.choice),binding:sourceTestDebugBinding(prepared),phase:'running',exitCode:null,message:null};debug.sourceTestProcesses=()=>[{...running,phase:'process exited',exitCode:0}];return running;});await read();fireEvent.click(screen.getByRole('button',{name:'Debug name filter'}));await screen.findByRole('button',{name:/test_selected.*process exited.*process exit 0/});});
 it('refuses Debug while its source owns an active session and leaves independent candidate reads available',async()=>{const {debug}=fixture();debug.isActive=()=>true;fireEvent.click(screen.getByRole('button',{name:'Refresh candidates'}));await screen.findByText('test_selected');expect((screen.getByRole('button',{name:'Debug name filter'}) as HTMLButtonElement).disabled).toBe(true);expect((screen.getByRole('button',{name:'Refresh candidates'}) as HTMLButtonElement).disabled).toBe(false);expect(request).not.toHaveBeenCalled();});
