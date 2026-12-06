@@ -533,8 +533,9 @@ host ID to the recorded process. A complete trace contains the test's hot
 method. A collector warning about damaged stacks must produce a partial report.
 
 The service witness starts actual Go profiling handlers on an ephemeral
-loopback port. It verifies the heap scope, preserves original bytes, and leaves
-source identity unknown. Separate HTTP fixtures check the CPU request duration,
+loopback port. The heap and allocation profiles identify a retained allocation.
+The timed contention profiles distinguish the waiter and lock holder. External
+service profiles preserve original bytes and leave source identity unknown. Separate HTTP fixtures check the CPU request duration,
 the measured interval, and the cancelled history item when Hickory closes a
 request before the service sends a response.
 
@@ -749,7 +750,7 @@ async fn stopping_service_capture_closes_request_and_records_no_measurements() {
 
 #[tokio::test]
 #[ignore = "requires Go; profiles a local service with genuine pprof handlers"]
-async fn go_service_profile_captures_heap_from_live_endpoint() {
+async fn go_service_profiles_captures_heap_allocations_and_contention() {
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -765,17 +766,41 @@ import (
     "net/http"
     _ "net/http/pprof"
     "runtime"
+    "sync"
+    "time"
 )
 var retained []byte
 //go:noinline
 func allocate() []byte { return make([]byte, 8<<20) }
+//go:noinline
+func hold(lock *sync.Mutex, entered chan struct{}) {
+    lock.Lock()
+    close(entered)
+    time.Sleep(20*time.Millisecond)
+    lock.Unlock()
+}
+//go:noinline
+func waitForUnlock(lock *sync.Mutex) {
+    lock.Lock()
+    lock.Unlock()
+}
 func main() {
+    runtime.SetBlockProfileRate(1)
+    runtime.SetMutexProfileFraction(1)
     listener, err := net.Listen("tcp4", "127.0.0.1:0")
     if err != nil { log.Fatal(err) }
     fmt.Println("http://" + listener.Addr().String())
     http.HandleFunc("/retain", func(w http.ResponseWriter, r *http.Request) {
         retained = allocate()
         runtime.GC()
+        w.WriteHeader(http.StatusNoContent)
+    })
+    http.HandleFunc("/contend", func(w http.ResponseWriter, r *http.Request) {
+        var lock sync.Mutex
+        entered := make(chan struct{})
+        go hold(&lock, entered)
+        <-entered
+        waitForUnlock(&lock)
         w.WriteHeader(http.StatusNoContent)
     })
     log.Fatal(http.Serve(listener, nil))
@@ -794,7 +819,7 @@ func main() {
 
     let providers = dispatch(&root, req(json!({"action":"endpoint-providers"}))).await.unwrap();
     assert!(providers["providers"].as_array().unwrap().iter().any(|provider|
-        provider["language"] == "go" && provider["profiles"].as_array().unwrap().len() == 2));
+        provider["language"] == "go" && provider["profiles"].as_array().unwrap().len() == 5));
     for invalid in ["http://192.0.2.1:6060", "http://localhost:6060", "http://127.0.0.1:6060/file"] {
         let result = dispatch(&root, req(json!({
             "action":"endpoint-capture", "language":"go", "profile":"heap", "url":invalid
@@ -818,23 +843,47 @@ func main() {
     assert!(redirected.to_string().contains("HTTP 302"));
     responder.await.unwrap();
     assert_eq!(store::list(&root).unwrap()["total"], 0);
-    let response = reqwest::Client::builder().no_proxy().build().unwrap()
-        .get(format!("{origin}/retain")).send().await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client.get(format!("{origin}/retain")).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 204);
-    let run = dispatch(&root, req(json!({
-        "action":"endpoint-capture", "language":"go", "profile":"heap", "url":origin
-    }))).await.unwrap();
-    assert_eq!(run["status"], "completed");
-    assert_eq!(run["source_state"], "unknown");
-    assert!(run["mappings"].as_object().unwrap().is_empty());
-    let report = &run["report"];
-    assert!(report["raw"].as_str().is_some_and(|raw| !raw.is_empty()));
-    let scopes = report["threads"].as_array().unwrap();
-    assert!(scopes.iter().any(|scope| scope["aggregation"] == "pprof:inuse_space"
-        && scope["unit"] == "bytes" && scope["rows"].as_array().unwrap().iter().any(|row|
-            row["frame"]["name"] == "main.allocate" && row["inclusive_weight"].as_f64().unwrap() > 0.)));
+    for (profile, expected) in [("heap", "pprof:inuse_space"), ("allocations", "pprof:alloc_space")] {
+        let run = dispatch(&root, req(json!({
+            "action":"endpoint-capture", "language":"go", "profile":profile, "url":origin
+        }))).await.unwrap();
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["source_state"], "unknown");
+        assert!(run["mappings"].as_object().unwrap().is_empty());
+        let report = &run["report"];
+        assert!(report["raw"].as_str().is_some_and(|raw| !raw.is_empty()));
+        let preferred = run["environment"]["preferred_scope"].as_u64().unwrap() as usize;
+        let scope = &report["threads"][preferred];
+        assert_eq!(scope["aggregation"], expected);
+        assert_eq!(scope["unit"], "bytes");
+        assert!(scope["rows"].as_array().unwrap().iter().any(|row|
+            row["frame"]["name"] == "main.allocate" && row["inclusive_weight"].as_f64().unwrap() > 0.));
+    }
+    for (profile, symbol) in [("blocking", "main.waitForUnlock"), ("mutex", "main.hold")] {
+        let running = dispatch(&root, req(json!({
+            "action":"endpoint-start", "language":"go", "profile":profile, "url":origin, "seconds":1
+        }))).await.unwrap();
+        for _ in 0..8 {
+            let response = client.get(format!("{origin}/contend")).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 204);
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+        let run = finished(&root, running["id"].as_str().unwrap()).await;
+        assert_eq!(run["status"], "completed", "{}", run["error"]);
+        let preferred = run["environment"]["preferred_scope"].as_u64().unwrap() as usize;
+        let scope = &run["report"]["threads"][preferred];
+        assert_eq!(scope["aggregation"], "pprof:delay");
+        assert_eq!(scope["unit"], "seconds");
+        assert_eq!(scope["clock"], "recording-duration");
+        assert!(scope["interval_end"].as_f64().unwrap() >= 0.9);
+        assert!(scope["rows"].as_array().unwrap().iter().any(|row|
+            row["frame"]["name"] == symbol && row["inclusive_weight"].as_f64().unwrap() > 0.), "{scope}");
+    }
     assert!(service.try_wait().unwrap().is_none());
-    assert_eq!(store::list(&root).unwrap()["total"], 1);
+    assert_eq!(store::list(&root).unwrap()["total"], 4);
 }
 
 #[cfg(target_os = "linux")]

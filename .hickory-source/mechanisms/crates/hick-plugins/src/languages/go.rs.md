@@ -11,6 +11,12 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-9b16480d1289-PLUGIN"></a>
 ### `PLUGIN`
 
+The service profiles use the running application's standard Go handlers.
+Retained heap and cumulative allocations select different metrics from the
+pprof response. Blocking measures waiting stacks. Mutex contention measures
+the stacks that held up other goroutines. The contention recipes request a
+timed delta while the service's runtime records the events.
+
 Go profiling uses the selected package's tests. Find its module through
 `go.mod` and check for saved test files without invoking Go. The heap, blocking
 and mutex recipes use different runtime measurements and collector identities.
@@ -57,7 +63,7 @@ pub static PLUGIN: Plugin = Plugin {
                     path: "/debug/pprof/profile",
                     format: "pprof",
                     aggregation: "pprof:cpu",
-                    timed: true,
+                    duration_parameter: Some("seconds"),
                 },
                 EndpointProfiler {
                     id: "heap",
@@ -66,7 +72,34 @@ pub static PLUGIN: Plugin = Plugin {
                     path: "/debug/pprof/heap",
                     format: "pprof",
                     aggregation: "pprof:inuse_space",
-                    timed: false,
+                    duration_parameter: None,
+                },
+                EndpointProfiler {
+                    id: "allocations",
+                    label: "Allocation snapshot",
+                    collector: "Go HTTP pprof",
+                    path: "/debug/pprof/allocs",
+                    format: "pprof",
+                    aggregation: "pprof:alloc_space",
+                    duration_parameter: None,
+                },
+                EndpointProfiler {
+                    id: "blocking",
+                    label: "Goroutine blocking",
+                    collector: "Go HTTP pprof",
+                    path: "/debug/pprof/block",
+                    format: "pprof",
+                    aggregation: "pprof:delay",
+                    duration_parameter: Some("seconds"),
+                },
+                EndpointProfiler {
+                    id: "mutex",
+                    label: "Mutex contention",
+                    collector: "Go HTTP pprof",
+                    path: "/debug/pprof/mutex",
+                    format: "pprof",
+                    aggregation: "pprof:delay",
+                    duration_parameter: Some("seconds"),
                 },
             ],
         },

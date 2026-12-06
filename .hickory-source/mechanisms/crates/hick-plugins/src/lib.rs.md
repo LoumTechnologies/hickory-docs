@@ -1492,7 +1492,7 @@ pub struct EndpointProfiler {
     pub path: &'static str,
     pub format: &'static str,
     pub aggregation: &'static str,
-    pub timed: bool,
+    pub duration_parameter: Option<&'static str>,
 }
 
 pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>>;

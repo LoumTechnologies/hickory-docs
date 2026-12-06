@@ -473,7 +473,7 @@ pub(super) fn endpoint_providers() -> Value {
         let Interface::EndpointProfiling { label, profiles } =
             registry().interface(language, InterfaceKind::EndpointProfiling)? else { return None };
         let profiles: Vec<_> = profiles.iter().map(|recipe| {
-            json!({"id":recipe.id,"label":recipe.label,"timed":recipe.timed})
+            json!({"id":recipe.id,"label":recipe.label,"timed":recipe.duration_parameter.is_some()})
         }).collect();
         Some(json!({"language":language,"label":label,"profiles":profiles}))
     }).collect();
@@ -508,14 +508,15 @@ pub(super) fn plan_endpoint(request: &Request, run: &mut Record) -> Result<Endpo
     let origin = local_profile_origin(request.url.as_deref().context("Enter a loopback HTTP origin")?)?;
     let mut url = origin.clone();
     url.set_path(recipe.path);
-    let seconds = if recipe.timed { request.seconds.unwrap_or(5) } else {
+    let seconds = if let Some(parameter) = recipe.duration_parameter {
+        let seconds = request.seconds.unwrap_or(5);
+        ensure!((1..=30).contains(&seconds), "Choose a capture duration from 1 to 30 seconds");
+        url.query_pairs_mut().append_pair(parameter, &seconds.to_string());
+        seconds
+    } else {
         ensure!(request.seconds.is_none(), "This profile captures a snapshot");
         0
     };
-    if recipe.timed {
-        ensure!((1..=30).contains(&seconds), "Choose a capture duration from 1 to 30 seconds");
-        url.query_pairs_mut().append_pair("seconds", &seconds.to_string());
-    }
     run.identity.collector = recipe.collector.into();
     run.identity.configuration = recipe.id.into();
     run.identity.scope = format!("endpoint:{origin}{}", recipe.path);
@@ -541,8 +542,9 @@ pub(super) async fn capture_endpoint(plan: EndpointPlan, run: &mut Record) -> Re
     }
     let format = recipe.format;
     let report = tokio::task::spawn_blocking(move || parse_profile_bytes(format, bytes)).await??;
-    ensure!(report.threads.iter().any(|scope| scope.aggregation == recipe.aggregation),
-        "The profiling handler did not return the selected measurement");
+    let preferred = report.threads.iter().position(|scope| scope.aggregation == recipe.aggregation)
+        .context("The profiling handler did not return the selected measurement")?;
+    run.environment["preferred_scope"] = json!(preferred);
     run.report = Some(report);
     run.status = "completed".into();
     Ok(())

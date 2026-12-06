@@ -43,9 +43,17 @@ identity and sampled stacks. Source identity stays unknown for an external app.
 
 Open **Running services** in the performance panel. Enter the origin of your
 service's existing loopback pprof listener, such as `http://127.0.0.1:6060`.
-Choose **CPU samples** with a duration between 1 and 30 seconds or
-**Heap snapshot** for the service's current pprof heap report. Hickory stores
-the original report with the captured stacks. Source identity stays unknown
+Choose a profile for the measurement you want.
+
+- **CPU samples** measures CPU use over 1 to 30 seconds.
+- **Heap snapshot** opens on retained bytes.
+- **Allocation snapshot** opens on cumulative allocated bytes.
+- **Goroutine blocking** shows waiting stacks over 1 to 30 seconds. The service
+  must enable sampling with `runtime.SetBlockProfileRate`.
+- **Mutex contention** shows lock-holder stacks over 1 to 30 seconds. The service
+  must enable sampling with `runtime.SetMutexProfileFraction`.
+
+Hickory stores the original report with the captured stacks. Source identity stays unknown
 for a separately running service. Use **Stop service capture** during a timed
 capture to close the request while the service stays running. History shows the
 cancelled capture without a measurements report.

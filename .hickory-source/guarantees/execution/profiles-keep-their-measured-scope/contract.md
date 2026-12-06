@@ -196,7 +196,10 @@ it("profiles the chosen saved test without replacing its source selection with l
   })));
 });
 it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
-  let current = { ...run, mode: "endpoint-profile" };
+  let current = {
+    ...run, mode: "endpoint-profile", environment: { preferred_scope: 1 },
+    report: { ...run.report, threads: [run.report.threads[0], { ...run.report.threads[0], name: "inuse_space", unit: "bytes" }] },
+  };
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action, profile } = body as { action: string; profile?: string };
@@ -234,6 +237,7 @@ it("starts a timed service capture, stops its run, and can take a heap snapshot"
   fireEvent.click(screen.getByRole("button", { name: "Capture service profile" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
     expect.objectContaining({ action: "endpoint-start", profile: "heap", seconds: undefined })));
+  await waitFor(() => expect((screen.getByLabelText("Measured thread / profile scope") as HTMLSelectElement).value).toBe("1"));
 });
 it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
   "attaches to the observed %s process identity and stops by run ID", async (runtime, language, profile) => {

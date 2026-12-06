@@ -278,6 +278,11 @@ function ProcessSampling({ busy, active, attach, stop }: {
   </details>;
 }
 
+function preferredScope(run: PerformanceRun): number {
+  const preferred = (run.environment as { preferred_scope?: unknown } | null)?.preferred_scope;
+  return typeof preferred === "number" && Number.isInteger(preferred) && run.report?.threads[preferred] ? preferred : 0;
+}
+
 interface ServiceProfile { id: string; label: string; timed: boolean }
 interface ServiceProvider { language: string; label: string; profiles: ServiceProfile[] }
 
@@ -438,9 +443,10 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const load = async (id: string, current: () => boolean) => {
     const run = await profileCall<PerformanceRun>({ action:"get", id, include_raw: false });
     if (!current()) return;
-    setSelected(run);setThread(0);setCallTree(null);setOther("");setOtherThread("");setComparison(null);
+    const scope = preferredScope(run);
+    setSelected(run);setThread(scope);setCallTree(null);setOther("");setOtherThread("");setComparison(null);
     wanted.current = run.id;
-    if (inlineEnabled.current) selectPerformance(run);
+    if (inlineEnabled.current) selectPerformance(run, scope);
   };
   const choose = (id: string) => {
     wanted.current = id;
@@ -483,8 +489,10 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     const current = () => enrolled && live.current && wanted.current === completedRun;
     void profileCall<PerformanceRun>({ action: "get", id: completedRun, include_raw: false }).then(run => {
       if (!current()) return;
+      const scope = preferredScope(run);
       setSelected(run);
-      if (inlineEnabled.current) selectPerformance(run);
+      setThread(scope);
+      if (inlineEnabled.current) selectPerformance(run, scope);
     }).catch(e => { if (current()) setError(String(e)); });
     return () => { enrolled = false; };
   }, [completedRun, pending]);
