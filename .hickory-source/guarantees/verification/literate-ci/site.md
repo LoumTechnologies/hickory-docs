@@ -661,6 +661,8 @@ and checks the narrow layout. It also refuses accidental API requests.
 
 <book:copy id="ci-static-browser-test">
 import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import type { CiPublication } from "../src/embed/CiPublication";
 
 test("a static CI publication renders the real document and keeps edits local", async ({ page }) => {
   test.skip(!process.env.HICKORY_CI_PREVIEW, "Requires the exported local CI site");
@@ -689,6 +691,50 @@ test("a static CI publication renders the real document and keeps edits local", 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole("heading", { name: "Literate CI, run locally" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("PR evidence keeps the captured failure and refuses it at the repaired revision", async ({ page }) => {
+  const failedPath = process.env.HICKORY_CI_PR_FAILED;
+  const passedPath = process.env.HICKORY_CI_PR_PASSED;
+  test.skip(!failedPath || !passedPath, "Requires the two selected PR evidence files");
+
+  const failed = JSON.parse(await readFile(failedPath!, "utf8")) as CiPublication;
+  const passed = JSON.parse(await readFile(passedPath!, "utf8")) as CiPublication;
+  const reviewLink = (publication: CiPublication) => {
+    const run = publication.github!;
+    const query = new URLSearchParams({
+      repository: run.repository, pr: run.pr, run: run.run, attempt: run.attempt,
+      revision: publication.tested_revision!,
+    });
+    return "/ci.html?" + query;
+  };
+  expect(failed.github?.pr).toBe(passed.github?.pr);
+  expect(failed.tested_revision).not.toBe(passed.tested_revision);
+  expect(failed.checks[0].status).toBe("failed");
+  expect(passed.checks[0].status).toBe("passed");
+
+  await page.goto(reviewLink(failed));
+  await page.getByLabel("Selected evidence JSON").setInputFiles(failedPath!);
+  await expect(page.getByText("Tested commit " + failed.tested_revision, { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Pull request #" + failed.github!.pr })).toBeVisible();
+  await expect(page.locator(".cm-content")).toBeVisible();
+  const screenshot = page.getByRole("img", { name: "Captured verifier failure" });
+  await expect(screenshot).toBeVisible();
+  await expect.poll(() => screenshot.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  await page.getByText("Bound inputs", { exact: true }).click();
+  await expect(page.getByText("ci/pr-export-rows.txt", { exact: false }).last()).toBeVisible();
+  await page.getByText("Captured command logs", { exact: true }).click();
+  await expect(page.getByText("Expected 3 exported rows. Observed 2.", { exact: true })).toBeVisible();
+
+  await page.goto(reviewLink(passed));
+  await page.getByLabel("Selected evidence JSON").setInputFiles(failedPath!);
+  await expect(page.getByRole("alert")).toContainText("does not match the requested PR, revision and run attempt");
+  await expect(page.getByRole("heading", { name: "Literate PR evidence" })).toHaveCount(0);
+  await page.getByLabel("Selected evidence JSON").setInputFiles(passedPath!);
+  await expect(page.getByText("Tested commit " + passed.tested_revision, { exact: true })).toBeVisible();
+  await expect(screenshot).toHaveCount(0);
+  await page.getByText("Captured command logs", { exact: true }).click();
+  await expect(page.getByText("Expected 3 exported rows. Observed 3.", { exact: true })).toBeVisible();
 });
 </book:copy>
 <book:file path="apps/web/e2e/ciPublication.spec.ts"><book:paste select="#ci-static-browser-test"/></book:file>
