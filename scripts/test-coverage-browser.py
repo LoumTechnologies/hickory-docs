@@ -235,6 +235,57 @@ public class App {
     return path, source
 
 
+def prepare_vstest_solution(root):
+    path, source = prepare_vstest_coverage(root)
+    manifest_path = root/"App.Tests.csproj"
+    manifest = manifest_path.read_text()
+    first = root/"AppTests"
+    first.mkdir()
+    manifest_path.unlink()
+    (root/"App.cs").rename(first/"App.cs")
+    source = source.replace('path="App.cs"', 'path="AppTests/App.cs"')
+    (first/"App.Tests.csproj").write_text(manifest.replace(
+        '    <Compile Remove="Product/**/*.cs" />\n', ""
+    ).replace('Include="Product/Product.csproj"', 'Include="../Product/Product.csproj"'))
+    more = root/"More"
+    more.mkdir()
+    (more/"More.Tests.csproj").write_text(manifest.replace(
+        '    <Compile Remove="Product/**/*.cs" />\n', ""
+    ).replace('Include="Product/Product.csproj"', 'Include="../Product/Product.csproj"'))
+    second = """using Xunit;
+public class MoreCases {
+    [Fact] public void Additional() { System.IO.File.AppendAllText(__EVENTS__, "more"); Assert.True(true); }
+}
+""".replace("__EVENTS__", json.dumps(str(root/"case-events.log")))
+    (more/"Cases.cs").write_text(second)
+    source = source.replace("</h:doc>", f'<h:file path="More/Cases.cs">\n{second}</h:file>\n</h:doc>')
+    (root/path).write_text(source)
+    (root/"Cases.slnx").write_text(
+        '<Solution><Project Path="AppTests/App.Tests.csproj"/><Project Path="More/More.Tests.csproj"/>'
+        '<Project Path="Product/Product.csproj"/></Solution>'
+    )
+    return path, source
+
+
+def check_vstest_solution(driver, fixture, root, path, source, size):
+    for name, declaration in [
+        ("App.Positive", "    [Fact] public void Positive()"),
+        ("MoreCases.Additional", "    [Fact] public void Additional()"),
+    ]:
+        driver.act("coverage-open")
+        listing = driver.act("coverage-discover", language="csharp", test=name)
+        assert "discovered · App.Positive" in listing and "discovered · MoreCases.Additional" in listing, listing
+        offset = source.index(declaration)
+        line = source[:offset].count("\n") + 1
+        driver.act("coverage-case-source", path=path, line=line, test=f"discovered · {name}")
+        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+        assert driver.act("editor-is-retained", path=path)
+        assert driver.act("editor-size", path=path) == size
+        assert not (root/"case-events.log").exists(), "Solution discovery ran test bodies"
+    assert (root/path).read_text() == source
+    print("PASS: .NET solution discovery opens authored declarations from two test projects")
+
+
 def check_vstest_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     listing = driver.act("coverage-discover", language="csharp", test="App.Negative")
@@ -383,9 +434,12 @@ def main():
         bats = "--bats" in sys.argv
         go = "--go" in sys.argv
         dotnet = "--dotnet" in sys.argv
+        dotnet_solution = "--dotnet-solution" in sys.argv
         pytest = "--pytest" in sys.argv
         if pytest:
             path, source = prepare_pytest_coverage(root)
+        elif dotnet_solution:
+            path, source = prepare_vstest_solution(root)
         elif dotnet:
             path, source = prepare_vstest_coverage(root)
         elif go:
@@ -411,6 +465,9 @@ def main():
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
             if pytest:
                 check_pytest_discovery(driver, fixture, root, path, source, size)
+                return
+            if dotnet_solution:
+                check_vstest_solution(driver, fixture, root, path, source, size)
                 return
             if dotnet:
                 check_vstest_coverage(driver, fixture, root, path, source, size)
