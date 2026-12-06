@@ -60,6 +60,14 @@ pub static PLUGIN: Plugin = Plugin {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
                         },
                     },
+                    AdditionalProjectCommand {
+                        operation: ProjectBuildOperation::Test,
+                        configurations: None,
+                        available: |_| true,
+                        command: |root, path, source, configuration| {
+                            build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Test)
+                        },
+                    },
                 ],
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
@@ -1058,7 +1066,7 @@ fn build_managed_project_command(
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
     }
-    build_dotnet_manifest(path, configuration, operation)
+    build_dotnet_manifest(root, path, configuration, operation)
 }
 
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -1088,14 +1096,36 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+fn uses_microsoft_testing_platform(root: &Path, directory: &Path) -> anyhow::Result<bool> {
+    for ancestor in directory.ancestors().take_while(|path| path.starts_with(root)) {
+        let settings = ancestor.join("global.json");
+        match std::fs::symlink_metadata(&settings) {
+            Ok(_) => {
+                let (_, source) = read_project_manifest(root, settings.strip_prefix(root)?)?;
+                let settings: serde_json::Value =
+                    serde_json::from_str(&strip_jsonc(source.trim_start_matches('\u{feff}')))
+                        .map_err(|error| anyhow::anyhow!("Could not read .NET test settings in global.json: {error}"))?;
+                return Ok(settings.pointer("/test/runner").and_then(|value| value.as_str())
+                    .is_some_and(|runner| runner.eq_ignore_ascii_case("Microsoft.Testing.Platform")));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
+    let mtp = operation == ProjectBuildOperation::Test && uses_microsoft_testing_platform(root, &cwd)?;
     let args: &[&str] = match operation {
         ProjectBuildOperation::Build => &["dotnet", "build", "--nologo"],
         ProjectBuildOperation::Rebuild => &["dotnet", "build", "--nologo", "--no-incremental"],
         ProjectBuildOperation::Clean => &["dotnet", "clean", "--nologo"],
         ProjectBuildOperation::Publish => &["dotnet", "publish", "--nologo"],
         ProjectBuildOperation::Pack => &["dotnet", "pack", "--nologo"],
-        ProjectBuildOperation::Test => anyhow::bail!("Use the .NET test runner for project tests"),
+        ProjectBuildOperation::Test if mtp => &["dotnet", "test"],
+        ProjectBuildOperation::Test => &["dotnet", "test", "--nologo"],
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {
@@ -1113,8 +1143,11 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
             }
         }
     }
+    if mtp {
+        let option = if is_solution_extension(manifest_extension(path)) { "--solution" } else { "--project" };
+        argv.push(option.into());
+    }
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
-    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
     Ok((cwd, argv).into())
 }
 
@@ -1712,6 +1745,10 @@ mod source_scope_tests {
             Some(browser), crate::ProjectBuildOperation::Pack).unwrap();
         assert_eq!(pack.argv, ["dotnet", "pack", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
             "-p:TargetFrameworks=net10.0-browser", root.join(manifest).to_str().unwrap()]);
+        let test = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(browser), crate::ProjectBuildOperation::Test).unwrap();
+        assert_eq!(test.argv, ["dotnet", "test", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
+            "--framework", "net10.0-browser", root.join(manifest).to_str().unwrap()]);
         let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
         assert!(crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
             Some(&unoffered), crate::ProjectBuildOperation::Pack).is_err());
@@ -1737,6 +1774,46 @@ mod source_scope_tests {
             assert_eq!(crate::project_build_diagnostics(manifest,
                 "Source.cs(3,4): error CS0103: Unknown name [App.csproj]").unwrap()[0].code, "CS0103");
         }
+    }
+
+    #[test]
+    fn managed_project_test_binds_the_saved_manifest_and_runner() {
+        use crate::{project_members_build_operation, project_membership, ProjectBuildOperation};
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let solution = Path::new("nested/My Workspace.slnx");
+        let project = Path::new("nested/App Tests.csproj");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join(solution), r#"<Solution><Project Path="App Tests.csproj"/></Solution>"#).unwrap();
+        std::fs::write(root.join(project), r#"<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#).unwrap();
+        let launch = |manifest, option| {
+            let reading = project_membership(&root, manifest).unwrap();
+            assert!(reading.can_test);
+            let configuration = reading.configurations.iter().find(|choice| choice.configuration == "Release").unwrap();
+            let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(configuration), ProjectBuildOperation::Test).unwrap();
+            assert_eq!(plan.cwd, root.join("nested"));
+            assert_eq!(&plan.argv[..2], ["dotnet", "test"]);
+            assert!(plan.argv.iter().any(|argument| argument == "-p:Configuration=Release"));
+            assert_eq!(plan.argv.last().unwrap(), root.join(manifest).to_str().unwrap());
+            if let Some(flag) = option {
+                assert_eq!(plan.argv[plan.argv.len() - 2], flag);
+                assert!(!plan.argv.iter().any(|argument| argument == "--nologo"));
+            } else {
+                assert_eq!(plan.argv[2], "--nologo");
+                assert!(!plan.argv.iter().any(|argument| matches!(argument.as_str(), "--solution" | "--project")));
+            }
+        };
+        launch(solution, None);
+        std::fs::write(root.join("global.json"), "{ // runner\n \"test\": { \"runner\": \"Microsoft.Testing.Platform\" } }").unwrap();
+        launch(solution, Some("--solution"));
+        launch(project, Some("--project"));
+        std::fs::write(root.join("nested/global.json"), "{}").unwrap();
+        launch(project, None);
+        let reading = project_membership(&root, project).unwrap();
+        std::fs::write(root.join(project), "<Project/>").unwrap();
+        assert!(project_members_build_operation(&root, project, &reading.manifest_hash, None, ProjectBuildOperation::Test).is_err());
     }
 
     #[test]

@@ -463,6 +463,12 @@ A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing
 an emoji remained readable with its precise jump unavailable.
 
+The **Test** action on a saved .NET solution or project runs the selected
+manifest with the chosen build configuration, platform and project target
+framework when specified. It uses the nearest workspace `global.json` to
+choose the Microsoft Testing Platform command form when configured. The SDK
+runs the suite and reports its results in Hickory’s terminal.
+
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.
 It opens a terminal and reports compiler locations in Workspace Problems.
