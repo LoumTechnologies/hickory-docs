@@ -1158,8 +1158,8 @@ pub async fn files(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
 
 /// Walk the root and assemble the tree. Same walker configuration as
 /// `hick-search`'s indexer: gitignore honoured even outside a git repository,
-/// hidden files skipped except the root launch configuration, `.hick-cache` and
-/// `node_modules` never entered.
+/// dotfiles skipped except the root launch configuration and registered project
+/// membership manifests. `.hick-cache` and `node_modules` are never entered.
 fn file_tree(root: &std::path::Path, index: &super::store::DocIndex) -> (Vec<TreeNode>, bool) {
     let mut top: Vec<TreeNode> = Vec::new();
     let mut documents: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -1191,7 +1191,11 @@ fn file_tree(root: &std::path::Path, index: &super::store::DocIndex) -> (Vec<Tre
                     return false;
                 }
             }
-            !entry.file_name().as_encoded_bytes().starts_with(b".") && entry.file_name() != "node_modules"
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                return entry.file_type().is_some_and(|kind| kind.is_file())
+                    && hick_plugins::has_project_members(std::path::Path::new(entry.file_name()));
+            }
+            entry.file_name() != "node_modules"
         })
         .build();
     for entry in walker.flatten() {

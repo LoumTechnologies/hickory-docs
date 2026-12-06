@@ -9,6 +9,24 @@ pub static PLUGIN: Plugin = Plugin {
             language: |_| "lua",
             grammar: |_| Some(tree_sitter_lua::LANGUAGE.into()),
         },
+        Interface::Project {
+            markers: &[".busted"],
+        },
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| name == ".busted",
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: |_, manifest, _, _| lua_syntax_check(manifest),
+                rebuild: None,
+                clean: None,
+                diagnostics: lua_syntax_diagnostics,
+                source_extensions: &["lua"],
+            }),
+            edit: None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("lua", "lua", crate::routing::Highlight::Editor)],
@@ -28,6 +46,73 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+const LUA_SYNTAX_DRIVER: &str = r#"
+local status = 0
+for _, path in ipairs(arg) do
+  local chunk, message = loadfile(path, "t")
+  if not chunk then
+    local line, detail
+    if message:sub(1, #path + 1) == path .. ":" then
+      line, detail = message:sub(#path + 2):match("^(%d+): (.*)$")
+    end
+    detail = (detail or message):gsub("[\r\n]", " ")
+    io.write("Lua syntax: ", path, "\t", line or "0", "\t", detail, "\n")
+    status = 1
+  end
+end
+os.exit(status)
+"#;
+
+fn lua_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Busted project directory")?;
+    let files = super::saved_syntax_paths(cwd, "Lua",
+        |path| path.extension().is_some_and(|extension| extension == "lua"),
+        |path| matches!(path.file_name().and_then(|name| name.to_str()),
+            Some("lua_modules" | ".luarocks" | "vendor"))
+            || path.join(".busted").symlink_metadata().is_ok(),
+    )?;
+    let argv = ["lua", "-E", "-e", LUA_SYNTAX_DRIVER, "--", "-"]
+        .into_iter().map(str::to_owned).chain(files).collect();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn lua_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    output.lines().filter_map(|row| {
+        let mut fields = row.strip_prefix("Lua syntax: ./")?.splitn(3, '\t');
+        let path = fields.next()?;
+        let line = fields.next()?.parse::<u32>().ok()?;
+        let message = fields.next()?;
+        if !path.ends_with(".lua") || message.is_empty() { return None; }
+        Some(BuildDiagnostic {
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            severity: "error".to_owned(), code: "SyntaxError".to_owned(), message: message.to_owned(),
+        })
+    }).take(512).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn lua_syntax_build_scopes_saved_sources_and_reports_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = Path::new(".busted");
+    std::fs::write(root.join(manifest), "error('configuration must not execute')").unwrap();
+    for folder in ["src", "nested", "lua_modules"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("path with spaces.lua"), "local x =").unwrap();
+    }
+    std::fs::write(root.join("nested/.busted"), "").unwrap();
+    std::fs::write(root.join("-valid.lua"), "error('source must not execute')").unwrap();
+    let project = project_membership(&root, manifest).unwrap();
+    assert!(project.can_build);
+    let plan = project_members_build(&root, manifest, &project.manifest_hash, None).unwrap();
+    assert_eq!(&plan.argv[4..], ["--", "-", "./-valid.lua", "./src/path with spaces.lua"]);
+    let rows = lua_syntax_diagnostics("Lua syntax: ./src/path with spaces.lua\t2\tunexpected symbol\nLua syntax: ./binary.lua\t0\tattempt to load a binary chunk");
+    assert_eq!(rows.iter().map(|row| (row.path.as_str(), row.line)).collect::<Vec<_>>(),
+        [("src/path with spaces.lua", 2), ("binary.lua", 0)]);
+}
 
 fn busted_command(
     root: &std::path::Path,

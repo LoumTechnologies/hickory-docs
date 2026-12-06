@@ -15,6 +15,22 @@ This page owns the output construction and the explained fragments below. Source
 use super::*;
 
 #[test]
+fn file_tree_lists_hidden_project_manifests_but_not_other_dotfiles() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("package");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join(".busted"), "").unwrap();
+    std::fs::write(nested.join(".env"), "private").unwrap();
+    let index = crate::serve::store::DocIndex::scan(root.path()).unwrap();
+    let (tree, truncated) = file_tree(root.path(), &index);
+    assert!(!truncated);
+    let package = tree.iter().find(|node| node.path == "package").unwrap();
+    let children = package.children.as_ref().unwrap();
+    assert!(children.iter().any(|node| node.path == "package/.busted" && node.project_members));
+    assert!(!children.iter().any(|node| node.path == "package/.env"));
+}
+
+#[test]
 fn build_columns_use_utf16_only_for_valid_saved_positions() {
     use hick_plugins::BuildColumnUnit::{UnicodeScalar, Utf8Byte};
     let source = "first\r\n😀x\r\n".as_bytes();

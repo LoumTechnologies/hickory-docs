@@ -57,6 +57,12 @@ test file and its qualified Busted filter. A Chromium replay ran one nested
 test containing pattern punctuation and excluded a sibling with the same
 short name. The editor, its geometry and both saved files stayed unchanged.
 
+**Build** on `.busted` checks saved Lua syntax using the engine host's Lua
+interpreter. It compiles text chunks without executing their bodies or
+loading the Busted configuration. Nested Busted projects and dependency
+directories are outside the check. Problems can open the reported line in
+Lua or follow a verified mapping to the authored Markdown.
+
 The coverage panel also offers Lua discovery and line coverage through Busted
 and LuaCov with its LCOV reporter. The real collector witness selects a
 qualified group, retains its failed test and reached and missed lines, and
