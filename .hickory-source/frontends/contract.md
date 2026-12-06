@@ -576,7 +576,9 @@ package’s dependencies to see what it requires and which packages require it.
 NuGet labels each resolved package as Top-level or Transitive using the
 saved framework's root dependencies. Runtime-specific restore targets use
 their base framework. When the restore output lacks the matching framework
-record the popover leaves the label blank. Following Required by toward a
+record the popover leaves the label blank. npm labels installations using the
+selected workspace package's matching lockfile declarations. A nested version can be Transitive while another
+installation of the same name is Top-level. Following Required by toward a
 Top-level package explains what brought a transitive package into the graph.
 Each version and reverse link is resolved within the same framework or runtime
 target. A dependency without a unique package match retains its saved requirement

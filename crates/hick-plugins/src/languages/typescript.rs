@@ -865,12 +865,11 @@ fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
         anyhow::ensure!(saved.get(key).filter(|value| !group(value)) == owner.get(key).filter(|value| !group(value)),
             "package-lock.json dependency declarations differ from the saved manifest");
     }
-    let mut pending = std::collections::VecDeque::new();
-    for declaration in npm_declarations(manifest, source)? {
-        if let Some(package) = npm_installation(entries, &member, &declaration.name) {
-            pending.push_back(package);
-        }
-    }
+    let mut pending = npm_declarations(manifest, source)?.iter()
+        .filter_map(|declaration| npm_installation(entries, &member, &declaration.name))
+        .collect::<std::collections::VecDeque<_>>();
+    let direct_paths = pending.iter().map(|package| package.path)
+        .collect::<std::collections::HashSet<_>>();
     let mut visited = std::collections::HashSet::new();
     let mut packages = Vec::new();
     let (mut output_bytes, mut edge_count) = (0, 0);
@@ -905,7 +904,7 @@ fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
         }
         anyhow::ensure!(output_bytes <= LIMIT as usize, "npm graph exceeds the inspection limit");
         packages.push(ResolvedPackage {
-            direct: None,
+            direct: Some(direct_paths.contains(path)),
             name: name.to_owned(), version: version.to_owned(), target: None,
             source: Some(path.to_owned()), dependencies: Some(dependencies),
         });
@@ -1388,9 +1387,9 @@ mod npm_package_tests {
         let root = fixture.path();
         let manifest = Path::new("apps/web/package.json");
         std::fs::create_dir_all(root.join(manifest.parent().unwrap())).unwrap();
-        std::fs::write(root.join(manifest), r#"{"dependencies":{"parent":"^1"},"devDependencies":{"other":"2"}}"#).unwrap();
+        std::fs::write(root.join(manifest), r#"{"dependencies":{"parent":"^1","@scope/child":"2"},"devDependencies":{"other":"2"}}"#).unwrap();
         let lock = r#"{"lockfileVersion":3,"packages":{"":{},
-            "apps/web":{"dependencies":{"parent":"^1"},"devDependencies":{"other":"2"}},
+            "apps/web":{"dependencies":{"parent":"^1","@scope/child":"2"},"devDependencies":{"other":"2"}},
             "node_modules/parent":{"version":"1","dependencies":{"@scope/child":"1","missing":"2"}},
             "node_modules/parent/node_modules/@scope/child":{"version":"1"},
             "node_modules/@scope/child":{"version":"2"},
@@ -1399,10 +1398,15 @@ mod npm_package_tests {
         let inventory = project_packages(root, manifest).unwrap();
         assert!(!inventory.can_restore);
         assert!(inventory.can_edit);
-        assert_eq!(inventory.packages[1].conditions, ["Development"]);
+        assert_eq!(inventory.packages.iter().find(|row| row.name == "other").unwrap().conditions, ["Development"]);
         let Some(PackageRestoreReading::Available { source, packages }) = inventory.restore else { panic!("missing npm graph") };
         assert_eq!(source, "package-lock.json");
-        assert_eq!(packages.len(), 3);
+        assert_eq!(packages.len(), 4);
+        let classification = |source| packages.iter().find(|row| row.source.as_deref() == Some(source)).unwrap().direct;
+        assert_eq!(classification("node_modules/parent"), Some(true));
+        assert_eq!(classification("node_modules/other"), Some(true));
+        assert_eq!(classification("node_modules/@scope/child"), Some(true));
+        assert_eq!(classification("node_modules/parent/node_modules/@scope/child"), Some(false));
         let edges = packages.iter().find(|row| row.name == "parent").unwrap().dependencies.as_ref().unwrap();
         assert_eq!(edges[0].version.as_deref(), Some("1"));
         assert_eq!(edges[0].source.as_deref(), Some("node_modules/parent/node_modules/@scope/child"));
