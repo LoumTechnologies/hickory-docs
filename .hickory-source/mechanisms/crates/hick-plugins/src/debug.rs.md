@@ -18,35 +18,13 @@ pub const PORT_PLACEHOLDER: &str = "{port}";
 <a id="f-33040be2b1fc-Transport"></a>
 ### `Transport`
 
-How an adapter expects to be talked to.
-Three of the four ecosystems this product most wants to debug do NOT
-speak DAP over stdio, which is the single reason Go, JavaScript,
-TypeScript and Ruby were reported as debuggable and could not work:
-* `dlv dap` — "Starts a headless TCP server communicating via Debug
-Adaptor Protocol", in delve's own help text.
-* `js-debug` — prints "Debug server listening at ::1:8123" and never
-reads stdin.
-* `rdbg --open` — a UNIX domain socket, or TCP with `--port`.
-Only debugpy, netcoredbg and codelldb speak stdio, and those are exactly
-the three that had a live test and worked. Everything without one was
-broken.
+A transport describes both the wire and when its endpoint exists. Debugpy
+speaks stdio, Delve needs a TCP server, and Ruby opens a private Unix socket
+during program startup. A Ruby launch therefore needs the admitted program
+and its working directory before the adapter can be reached.
 
 <storycode:copy id="f-33040be2b1fc-Transport">
-/// How an adapter expects to be talked to.
-///
-/// Three of the four ecosystems this product most wants to debug do NOT
-/// speak DAP over stdio, which is the single reason Go, JavaScript,
-/// TypeScript and Ruby were reported as debuggable and could not work:
-///
-/// * `dlv dap` — "Starts a headless TCP server communicating via Debug
-///   Adaptor Protocol", in delve's own help text.
-/// * `js-debug` — prints "Debug server listening at ::1:8123" and never
-///   reads stdin.
-/// * `rdbg --open` — a UNIX domain socket, or TCP with `--port`.
-///
-/// Only debugpy, netcoredbg and codelldb speak stdio, and those are exactly
-/// the three that had a live test and worked. Everything without one was
-/// broken.
+/// Where the adapter speaks DAP and who starts its endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Transport {
     /// The adapter reads requests on stdin and writes on stdout.
@@ -64,6 +42,9 @@ pub enum Transport {
     /// needs LSP, which this crate must not know about — so the crate that
     /// owns both ends does the asking and hands the port here.
     Attached(u16),
+    /// The Ruby program is also the adapter. The launch owner starts it and
+    /// connects to its private socket before releasing the first instruction.
+    RubyProgram,
 }
 
 </storycode:copy>
@@ -91,6 +72,7 @@ pub enum DebugRecipe {
     /// An adapter that runs INSIDE a language server, and is obtained by
     /// asking it. There is nothing here to spawn.
     LanguageServerHosted,
+    RubyDebugGem,
 }
 
 </storycode:copy>

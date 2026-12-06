@@ -3214,6 +3214,7 @@ dependencies = [
  "hick-project-env",
  "hick-term",
  "ignore",
+ "libc",
  "regex",
  "serde",
  "serde_json",

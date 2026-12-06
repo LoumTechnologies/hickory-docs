@@ -1105,11 +1105,12 @@ impl Session {
         launch: Launch,
         stream: tokio::net::UnixStream,
         mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
         sources: &[SourceBreakpoints],
         terminals: Option<Arc<hick_term::Terminals>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
         Self::start_workspace(
-            launch, mapping, &[], sources, terminals, Startup::OwnedAdapter, Some(Adapter::attach_unix(stream)),
+            launch, mapping, breakpoints, sources, terminals, Startup::OwnedAdapter, Some(Adapter::attach_unix(stream)),
         ).await
     }
 

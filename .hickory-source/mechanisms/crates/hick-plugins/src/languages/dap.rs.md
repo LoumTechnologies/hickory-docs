@@ -15,6 +15,15 @@ Related contracts: [Use the adapter’s transport and the current measured langu
 
 <storycode:copy id="f-3fdb9991751a-C_PYTHON">
 use crate::{DebugCandidate as Candidate, DebugRecipe as Recipe, Transport};
+pub const C_RUBY: &[Candidate] = &[Candidate {
+    adapter: "rdbg",
+    launch_keys: crate::DebugLaunchKeys { just_my_code: None, stop_at_entry: Some("stopOnEntry") },
+    recipe: Recipe::RubyDebugGem,
+    transport: Transport::RubyProgram,
+    hosted: false,
+    launch: "{}",
+    multi_session: false,
+}];
 pub const C_PYTHON: &[Candidate] = &[Candidate {
     adapter: "debugpy",
     launch_keys: crate::DebugLaunchKeys { just_my_code: Some("justMyCode"), stop_at_entry: Some("stopOnEntry") },

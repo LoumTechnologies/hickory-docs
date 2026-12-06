@@ -1261,6 +1261,7 @@ impl Profile {
                 Some("rust") => vec!["cargo".into(), "run".into(), "--".into()],
                 Some("go") => vec!["go".into(), "run".into(), absolute.clone()],
                 Some("java") => vec!["java".into(), absolute.clone()],
+                Some("ruby") => vec!["ruby".into(), "--".into(), absolute.clone()],
                 Some("csharp" | "fsharp" | "vb") => vec!["dotnet".into(), "run".into(), "--".into()],
                 _ => {
                     return Err(format!(

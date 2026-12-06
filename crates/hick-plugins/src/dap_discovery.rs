@@ -111,8 +111,8 @@ pub fn how_to_get(language: &str) -> String {
                    `hick lsp install java` and `hick dap install java`. A `java` on PATH is \
                    also needed to run them — hick installs the server, never a JDK."
             .to_string(),
-        "ruby" => "Choose Test Debug on a Minitest method with the Ruby debug gem available. \
-                   Standalone Ruby launch profiles are unavailable."
+        "ruby" => "Install the Ruby debug gem for the selected Ruby interpreter. \
+                   The debugger needs a Unix runtime and creates an owned local socket."
             .to_string(),
         // A language with no candidates at all cannot get here through
         // `adapter_for`, but a caller asking directly deserves an answer.
@@ -226,6 +226,28 @@ fn resolve(candidate: &Candidate, root: &Path, project_only: bool) -> Option<Dis
             crate::java::installed(root)?;
             Some(Discovered {
                 command: Vec::new(),
+                origin,
+                adapter: candidate.adapter,
+                transport: candidate.transport,
+                multi_session: candidate.multi_session,
+                hosted: candidate.hosted,
+                launch_extra: launch_extra(candidate),
+                launch_keys: candidate.launch_keys,
+            })
+        }
+        Recipe::RubyDebugGem => {
+            if !cfg!(unix) { return None; }
+            let dirs = if project_only { project_dirs(root) } else { machine_dirs() };
+            let ruby = search(&dirs, "ruby")?;
+            let available = std::process::Command::new(&ruby)
+                .args(["--disable=rubyopt", "-e", "exit Gem::Specification.find_all_by_name('debug').empty? ? 1 : 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status().is_ok_and(|status| status.success());
+            if !available { return None; }
+            Some(Discovered {
+                command: vec![ruby, "-rdebug/open".into()],
                 origin,
                 adapter: candidate.adapter,
                 transport: candidate.transport,
@@ -460,20 +482,8 @@ mod tests {
                 "`{language}` is advertised as debuggable and has no adapter candidate"
             );
         }
-        // The other direction, which is the one that has bitten: a
-        // language must not be advertised without an adapter that can
-        // actually drive it. JavaScript and TypeScript were, until the
-        // session tree existed; Ruby still is.
-        let language = "ruby";
-        assert!(
-            !known_languages().contains(&language),
-            "`{language}` is advertised as debuggable and nothing here can drive its \
-             adapter yet. See `how_to_get` for what it needs."
-        );
-        assert!(
-            !how_to_get(language).is_empty(),
-            "`{language}` must still say what it would take"
-        );
+        assert!(known_languages().contains(&"ruby"));
+        assert_eq!(candidates("ruby")[0].transport, Transport::RubyProgram);
     }
     use super::*;
     use std::fs;

@@ -104,9 +104,60 @@ def prepare_minitest(root, *, debug=False):
         generated.write_text(source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0])
     return path, source
 
+def prepare_ruby_program(root, *, plain):
+    profile = json.dumps({"version": 1, "profiles": [{
+        "id": "ruby-app", "name": "Ruby application", "program": "app.rb",
+        "args": ["profile argument"], "env": {"HICKORY_RUBY_WITNESS": "profile environment"},
+        "default": True,
+    }]})
+    program = (
+        'value = 41\n'
+        'puts "#{ENV.fetch(\'HICKORY_RUBY_WITNESS\')}:#{ARGV.fetch(0)}:#{value}" # ruby-launch-breakpoint\n'
+        'exit 3\n'
+    )
+    if plain:
+        path,source = "app.rb",program
+        (root/".hick-launch.json").write_text(profile + "\n")
+    else:
+        path = "RubyProgram.md"
+        source = (
+            '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n'
+            f'<h:file path="app.rb">\n{program}</h:file>\n'
+            f'<h:file path=".hick-launch.json">\n{profile}\n</h:file>\n</h:doc>\n'
+        )
+    (root / path).write_text(source)
+    return path, source
+
+def ruby_program_flow(driver, root, path, source, fixture):
+    driver.act("file-command",command="Open File",path=path)
+    driver.act("remember-editor",path=path)
+    size=driver.act("editor-size",path=path)
+    marker=next(index for index,line in enumerate(source.splitlines(),1) if "ruby-launch-breakpoint" in line)
+    driver.act("debug-breakpoint",line=marker)
+    driver.act("debug-start",path="app.rb")
+    fixture.eventually(lambda:any("paused" in state for state in driver.act("debug-state")),True)
+    assert any(event.get("line")==marker-1 for event in driver.act("debug-wire") if event.get("event")=="stopped")
+    assert driver.act("debug-watch",expression="value + 1",expected="42")=="42"
+    driver.act("debug-continue",shortcutPath=path)
+    fixture.eventually(lambda:any(event.get("event")=="finished" for event in driver.act("debug-wire")),True)
+    events=driver.act("debug-wire")
+    finish=next(index for index,event in enumerate(events) if event.get("event")=="finished")
+    assert events[finish]["exit_code"]==3,events[finish]
+    output="".join(row.get("output","") for row in events[:finish] if row.get("event")=="run_output")
+    assert "profile environment:profile argument:41" in output,output
+    assert driver.act("editor-is-retained",path=path)
+    assert driver.act("editor-size",path=path)==size
+    assert (root/path).read_text()==source
+    if path != "app.rb":
+        assert not (root/"app.rb").exists()
+        assert not (root/".hick-launch.json").exists()
+    print("PASS standalone Ruby Debug: source pause, profile inputs, Watch, process exit, unchanged editor and saved source")
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    ruby_plain="--ruby-program-plain" in sys.argv
+    ruby_program=ruby_plain or "--ruby-program" in sys.argv
     minitest_debug="--minitest-debug" in sys.argv
     minitest=minitest_debug or "--minitest" in sys.argv
     maven="--maven-kotlin" in sys.argv
@@ -119,7 +170,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if minitest:
+        if ruby_program:
+            path,source=prepare_ruby_program(root,plain=ruby_plain)
+        elif minitest:
             path,source=prepare_minitest(root,debug=minitest_debug)
         elif project:
             path,source=prepare_jvm_debug(root,project,kotlin=kotlin,maven=maven)
@@ -143,6 +196,14 @@ def main():
             backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html")
+            if ruby_program:
+                try:
+                    ruby_program_flow(driver,root,path,source,fixture)
+                except Exception:
+                    print("DEBUG WIRE",driver.act("debug-wire"),flush=True)
+                    print("DEBUG UI",driver.act("debug-diagnostics"),flush=True)
+                    raise
+                return
             if minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)

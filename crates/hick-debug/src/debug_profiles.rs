@@ -498,7 +498,7 @@ impl Registry {
             context.fingerprint()
         )));
         let mapping = context.mapping(&root)?;
-        let (session, statuses) = self.start_discovered_session(
+        self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
                 exception_filters: exception_filters.cloned(),
@@ -510,14 +510,15 @@ impl Registry {
                 cwd,
                 extra,
             },
-            adapter.hosted.then_some((root.as_path(), install_root)),
+            adapter.hosted.then_some((root.clone(), install_root)),
             mapping,
             breakpoints,
             sources,
             on_build,
+            scratch,
+            profile.browser_on_listen,
         )
-        .await?;
-        self.register_runtime(session, scratch, statuses, None, None, profile.browser_on_listen).await
+        .await
     }
 }
 pub fn source_document(root: &Path, source: &str) -> Result<PathBuf> {

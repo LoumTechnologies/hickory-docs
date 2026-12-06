@@ -1,4 +1,4 @@
-use super::lsp;
+use super::{dap, lsp};
 use crate::*;
 pub static PLUGIN: Plugin = Plugin {
     id: "ruby",
@@ -10,6 +10,11 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Syntax {
             file_names: &[],
             extensions: &[("rb", "ruby", crate::routing::Highlight::Editor)],
+        },
+        Interface::Dap {
+            candidates: dap::C_RUBY,
+            project_dirs: &[],
+            installer: None,
         },
         Interface::TestRunner {
             debug: Some(minitest_debug),

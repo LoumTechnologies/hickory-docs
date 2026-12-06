@@ -288,15 +288,8 @@ async fn start_ruby_test(
     on_build: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
     use hick_plugins::testing::TestDebugPreparation;
-    use std::os::unix::fs::FileTypeExt;
-    use std::process::Stdio;
     let Some(TestDebugPreparation::RubyMinitest { mut command, gemfile }) = plan.preparation else {
         anyhow::bail!("Missing Minitest debug preparation");
-    };
-    let constructed = scratch.is_some();
-    let scratch = match scratch {
-        Some(directory) => directory,
-        None => tempfile::tempdir()?,
     };
     if let Some(gemfile) = &gemfile {
         let lock = gemfile.with_file_name("Gemfile.lock");
@@ -321,71 +314,14 @@ async fn start_ruby_test(
         Ok(())
     };
     current()?;
-    let socket_directory = if constructed {
-        tempfile::Builder::new().prefix(".rdbg-").tempdir_in(scratch.path())?.keep()
-    } else {
-        scratch.path().to_owned()
-    };
-    let socket = socket_directory.join("dap");
     let separator = command.argv.iter().position(|arg| arg == "--").context("Missing Ruby command separator")?;
     command.argv.insert(separator, "-rdebug/open".into());
     let mut process = tokio::process::Command::new(&command.argv[0]);
-    process.args(&command.argv[1..]).current_dir(&command.cwd);
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"RUBY_DEBUG_") {
-            process.env_remove(name);
-        }
-    }
-    process.env("RUBY_DEBUG_SOCK_PATH", &socket).env("RUBY_DEBUG_NO_RC", "1")
-        .env("BUNDLE_FROZEN", "true")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .process_group(0).kill_on_drop(true);
-    on_build(BuildOutput::Note("Starting the selected Minitest method with a private Ruby debugger socket".into()));
-    let child = process.spawn().context("Starting Ruby with the debug gem")?;
-    let pid = child.id().context("Minitest process identity missing")?;
-    let mut child = TestProcess { child, pid };
-    let mut stdout = tokio::io::BufReader::new(child.child.stdout.take().context("Minitest stdout unavailable")?);
-    let mut stderr = tokio::io::BufReader::new(child.child.stderr.take().context("Minitest stderr unavailable")?);
-    let transcript = crate::debug_sessions::RunnerOutput::default();
-    let mut streams = tokio::task::JoinSet::new();
-    let captured = transcript.clone();
-    streams.spawn(async move { forward_runner_output(&mut stdout, &captured, BuildOutput::Out).await });
-    let captured = transcript.clone();
-    streams.spawn(async move { forward_runner_output(&mut stderr, &captured, BuildOutput::Err).await });
-    let stream = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        loop {
-            if let Some(status) = child.child.try_wait()? {
-                while streams.join_next().await.is_some() {}
-                let errors = transcript.take().into_iter().filter_map(|row| match row {
-                    BuildOutput::Err(line) => Some(line),
-                    _ => None,
-                }).collect::<Vec<_>>().join("\n");
-                anyhow::bail!("Ruby exited before opening its debugger socket ({status}). Make the debug gem available to the selected interpreter.\n{errors}");
-            }
-            match std::fs::symlink_metadata(&socket) {
-                Ok(metadata) => {
-                    anyhow::ensure!(metadata.file_type().is_socket(), "Ruby debugger handoff was not a socket");
-                    match tokio::net::UnixStream::connect(&socket).await {
-                        Ok(stream) => break Ok(stream),
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    }).await.context("Ruby did not open its debugger socket in time")??;
+    process.args(&command.argv[1..]).current_dir(&command.cwd)
+        .env("BUNDLE_FROZEN", "true");
+    on_build(BuildOutput::Note("Starting the selected Minitest method with the Ruby debugger".into()));
+    let runner = hick_debug::debug_sessions::prepare_ruby_runner(process).await?;
     current()?;
-    let captured = transcript.clone();
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(async move {
-        let (status, ()) = tokio::join!(child.child.wait(), async {
-            while streams.join_next().await.is_some() {}
-        });
-        captured.finish(status.ok().and_then(|status| status.code()).map(i64::from));
-    });
     let runtime = Launch {
         function_breakpoints: Vec::new(),
         exception_filters: None,
@@ -397,8 +333,7 @@ async fn start_ruby_test(
         cwd: command.cwd,
         extra: serde_json::json!({ "localfs": true, "nonstop": true }),
     };
-    let lifetime = RunnerLifetime { _tasks: tasks, transcript: transcript.clone() };
-    registry.attach_socket_runner(runtime, stream, lifetime, transcript, mapping, breakpoints, scratch).await
+    registry.attach_ruby_runner(runtime, runner, mapping, &[], breakpoints, scratch, None).await
 }
 
 #[cfg(unix)]

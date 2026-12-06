@@ -242,7 +242,11 @@ construction. Hickory materializes the selected test privately, attaches
 to the Ruby debug gem over a private socket, and binds breakpoints back to
 the authoring document. The Chromium Debug replay checks the exact authored
 pause, scoped Watch, retained exit code 1, and exclusion of the same-named
-method. Standalone Ruby launch and structured case discovery remain open.
+method. Standalone Ruby Debug uses the same process owner and the existing
+launch profiles. The Chromium replay checks a saved Ruby file and a
+Markdown-authored program, including profile arguments and environment,
+the selected source breakpoint, Watch, and retained process exit code 3.
+Structured Ruby case discovery and native runtime acceptance remain open.
 
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build

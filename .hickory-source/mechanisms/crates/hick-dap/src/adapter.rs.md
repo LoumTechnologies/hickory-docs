@@ -153,6 +153,7 @@ impl Adapter {
             Transport::Stdio => Adapter::spawn(command).await,
             Transport::Tcp => Adapter::connect_tcp(command).await,
             Transport::Attached(port) => Adapter::attach(port).await,
+            Transport::RubyProgram => bail!("Ruby Debug requires an owned program launch"),
         }
     }
 
@@ -163,6 +164,7 @@ impl Adapter {
             Transport::Stdio => Self::spawn_inner(command, true).await,
             Transport::Tcp => Self::connect_tcp_inner(command, true).await,
             Transport::Attached(_) => bail!("Private attached-adapter capture is unavailable"),
+            Transport::RubyProgram => bail!("Ruby Debug requires an owned program launch"),
         }
     }
 

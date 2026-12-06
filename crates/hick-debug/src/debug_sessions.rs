@@ -118,6 +118,127 @@ impl RunnerOutput {
     }
 }
 
+#[cfg(unix)]
+pub struct PreparedRubyRunner {
+    stream: tokio::net::UnixStream,
+    lifetime: RubyRunnerLifetime,
+}
+
+#[cfg(unix)]
+struct RubyRunnerLifetime {
+    tasks: tokio::task::JoinSet<()>,
+    output: RunnerOutput,
+    _directory: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Drop for RubyRunnerLifetime {
+    fn drop(&mut self) {
+        self.tasks.abort_all();
+        self.output.finish(None);
+    }
+}
+
+#[cfg(unix)]
+struct RubyProcess {
+    child: tokio::process::Child,
+    pid: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RubyProcess {
+    fn drop(&mut self) {
+        unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL); }
+        let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(unix)]
+async fn forward_ruby_output(
+    stream: impl tokio::io::AsyncBufRead + Unpin,
+    output: &RunnerOutput,
+    event: fn(String) -> BuildOutput,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut stream = stream;
+    loop {
+        let mut bytes = Vec::new();
+        match (&mut stream).take(8192).read_until(b'\n', &mut bytes).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => output.push(event(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_owned())),
+        }
+    }
+}
+
+/// Launch Ruby paused in its boot module, before executing the admitted file.
+/// Test and application Debug own the same socket and process lifecycle.
+#[cfg(unix)]
+pub async fn prepare_ruby_runner(
+    mut process: tokio::process::Command,
+) -> Result<PreparedRubyRunner> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::Stdio;
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("dap");
+    let supplied = process.as_std().get_envs().map(|(key, _)| key.to_owned()).collect::<Vec<_>>();
+    for name in std::env::vars_os().map(|(key, _)| key).chain(supplied) {
+        if name.as_encoded_bytes().starts_with(b"RUBY_DEBUG_") {
+            process.env_remove(name);
+        }
+    }
+    process.env("RUBY_DEBUG_SOCK_PATH", &socket).env("RUBY_DEBUG_NO_RC", "1")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .process_group(0).kill_on_drop(true);
+    let child = process.spawn().context("Starting Ruby with the debug gem")?;
+    let pid = child.id().context("Ruby process identity missing")?;
+    let mut child = RubyProcess { child, pid };
+    let stdout = tokio::io::BufReader::new(child.child.stdout.take().context("Ruby stdout unavailable")?);
+    let stderr = tokio::io::BufReader::new(child.child.stderr.take().context("Ruby stderr unavailable")?);
+    let transcript = RunnerOutput::default();
+    let mut streams = tokio::task::JoinSet::new();
+    let captured = transcript.clone();
+    streams.spawn(async move { forward_ruby_output(stdout, &captured, BuildOutput::Out).await });
+    let captured = transcript.clone();
+    streams.spawn(async move { forward_ruby_output(stderr, &captured, BuildOutput::Err).await });
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = child.child.try_wait()? {
+                while streams.join_next().await.is_some() {}
+                let errors = transcript.take().into_iter().filter_map(|row| match row {
+                    BuildOutput::Err(line) => Some(line),
+                    _ => None,
+                }).collect::<Vec<_>>().join("\n");
+                anyhow::bail!("Ruby exited before opening its debugger socket ({status}). Make the debug gem available to the selected interpreter.\n{errors}");
+            }
+            match std::fs::symlink_metadata(&socket) {
+                Ok(metadata) => {
+                    anyhow::ensure!(metadata.file_type().is_socket(), "Ruby debugger handoff was not a socket");
+                    match tokio::net::UnixStream::connect(&socket).await {
+                        Ok(stream) => break Ok(stream),
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.context("Ruby did not open its debugger socket in time")??;
+    let captured = transcript.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let (status, ()) = tokio::join!(child.child.wait(), async {
+            while streams.join_next().await.is_some() {}
+        });
+        captured.finish(status.ok().and_then(|status| status.code()).map(i64::from));
+    });
+    Ok(PreparedRubyRunner {
+        stream,
+        lifetime: RubyRunnerLifetime { tasks, output: transcript, _directory: directory },
+    })
+}
+
 pub struct Live {
     /// Exact frames from the last interactive stopped response.
     pub published_stack: Mutex<Option<PublishedStack>>,
@@ -362,10 +483,10 @@ impl Registry {
             let mapping = Mapping::captured(&context.tree, scratch.path(), &id, &path)?;
             (scratch.path().join(&path), mapping)
         };
-        let install_root = self.host_root.as_deref().unwrap_or(scratch.path());
-        let adapter = hick_dap::adapter_for(&entry, install_root)?;
+        let install_root = self.host_root.as_deref().unwrap_or(scratch.path()).to_owned();
+        let adapter = hick_dap::adapter_for(&entry, &install_root)?;
         let program = hick_dap::build(&entry, scratch.path(), scratch.path(), on_build).await?;
-        let (session, statuses) = self.start_discovered_session(
+        self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
                 exception_filters: exception_filters.cloned(),
@@ -377,14 +498,15 @@ impl Registry {
                 cwd: scratch.path().into(),
                 extra: serde_json::json!({}),
             },
-            adapter.hosted.then_some((scratch.path(), install_root)),
+            adapter.hosted.then_some((scratch.path().to_owned(), install_root.as_path())),
             mapping,
             breakpoints,
             sources,
             on_build,
+            Some(scratch),
+            None,
         )
-        .await?;
-        self.register(session, Some(scratch), statuses).await
+        .await
     }
 
     /// Start a session over one document, in a scratch clone of its project
@@ -500,7 +622,7 @@ impl Registry {
         // of "build failed" is the thing this exists to prevent.
         let program = hick_dap::build(&entry, scratch.path(), project, on_build).await?;
 
-        let (session, statuses) = self.start_discovered_session(
+        self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
                 exception_filters: exception_filters.cloned(),
@@ -512,15 +634,15 @@ impl Registry {
                 cwd: scratch.path().to_path_buf(),
                 extra: serde_json::json!({}),
             },
-            adapter.hosted.then_some((scratch.path(), project)),
+            adapter.hosted.then_some((scratch.path().to_owned(), project)),
             mapping,
             breakpoints,
             sources,
             on_build,
+            Some(scratch),
+            None,
         )
-        .await?;
-
-        self.register(session, Some(scratch), statuses).await
+        .await
     }
 
     /// Start a session over a file that is not a document, in its own
@@ -578,7 +700,7 @@ impl Registry {
         } else {
             serde_json::json!({})
         };
-        let (session, statuses) = self.start_discovered_session(
+        self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
                 exception_filters: exception_filters.cloned(),
@@ -590,32 +712,58 @@ impl Registry {
                 cwd,
                 extra,
             },
-            adapter.hosted.then_some((root, root)),
+            adapter.hosted.then_some((root.to_owned(), root)),
             Mapping::identity(file),
             breakpoints,
             sources,
             on_build,
+            None,
+            None,
         )
-        .await?;
-        self.register(session, None, statuses).await
+        .await
     }
 
     async fn start_discovered_session(
         &self,
-        launch: Launch,
-        java_roots: Option<(&Path, &Path)>,
+        mut launch: Launch,
+        java_roots: Option<(PathBuf, &Path)>,
         mapping: Mapping,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
-    ) -> Result<(Session, Vec<BreakpointStatus>)> {
+        scratch: Option<tempfile::TempDir>,
+        browser_on_listen: Option<String>,
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         let mapping = Arc::new(mapping);
-        if let Some((project_root, install_root)) = java_roots {
-            return Session::start_java_with_sources(
-                launch, project_root, install_root, mapping, breakpoints, sources, on_build, self.terminals.clone(),
-            ).await;
+        if launch.transport == hick_dap::Transport::RubyProgram {
+            #[cfg(not(unix))]
+            anyhow::bail!("Ruby Debug requires a Unix runtime");
+            #[cfg(unix)]
+            {
+                let (ruby, adapter_args) = launch.adapter.split_first().context("Ruby interpreter unavailable")?;
+                let mut command = tokio::process::Command::new(ruby);
+                let arguments: Vec<String> = launch.extra.get("args").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+                let environment: std::collections::BTreeMap<String, String> =
+                    launch.extra.get("env").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+                command.args(adapter_args).arg("--").arg(&launch.program).args(arguments)
+                    .envs(environment).current_dir(&launch.cwd);
+                let stop_at_entry = launch.extra["stopOnEntry"].as_bool().unwrap_or(false);
+                launch.extra = serde_json::json!({ "localfs": true, "nonstop": !stop_at_entry });
+                on_build(BuildOutput::Note("Starting Ruby with a private debugger socket".into()));
+                let runner = prepare_ruby_runner(command).await?;
+                return self.attach_ruby_runner(
+                    launch, runner, mapping, breakpoints, sources, scratch, browser_on_listen,
+                ).await;
+            }
         }
-        self.start_runtime(launch, mapping, breakpoints, sources).await
+        let (session, statuses) = if let Some((project_root, install_root)) = java_roots {
+            Session::start_java_with_sources(
+                launch, &project_root, install_root, mapping, breakpoints, sources, on_build, self.terminals.clone(),
+            ).await?
+        } else {
+            self.start_runtime(launch, mapping, breakpoints, sources).await?
+        };
+        self.register_runtime(session, scratch, statuses, None, None, browser_on_listen).await
     }
 
     pub async fn start_runtime(
@@ -651,21 +799,23 @@ impl Registry {
     }
 
     #[cfg(unix)]
-    pub async fn attach_socket_runner(
+    pub async fn attach_ruby_runner(
         &self,
         launch: Launch,
-        stream: tokio::net::UnixStream,
-        runner: impl Send + 'static,
-        output: RunnerOutput,
+        runner: PreparedRubyRunner,
         mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
-        scratch: tempfile::TempDir,
+        scratch: Option<tempfile::TempDir>,
+        browser_on_listen: Option<String>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
+        let PreparedRubyRunner { stream, lifetime } = runner;
+        let output = lifetime.output.clone();
         let (session, statuses) = Session::attach_to_owned_socket(
-            launch, stream, mapping, sources, self.terminals.clone(),
+            launch, stream, mapping, breakpoints, sources, self.terminals.clone(),
         ).await?;
-        self.register_runtime(session, Some(scratch), statuses, Some(Box::new(runner)), Some(output), None).await
+        self.register_runtime(session, scratch, statuses, Some(Box::new(lifetime)), Some(output), browser_on_listen).await
     }
 
     pub async fn attach_java_runner(
