@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
 import { selectedPerformance } from "./selection";
+import { openLocation } from "../lib/revealLine";
 import { request } from "../api/client";
 vi.mock("../api/client", () => ({ request: vi.fn() }));
 vi.mock("../lib/revealLine", () => ({ openLocation: vi.fn() }));
@@ -34,6 +35,26 @@ it("keeps sampled calls unavailable and unresolved native frames visible", async
   expect(await screen.findByText("V8 · completed · historical source")).toBeTruthy();
   expect((screen.getByRole("button", { name: /hot · native\/unresolved/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText("unavailable / unavailable")).toBeTruthy();
+});
+it.each([false, true])("carries the captured author into hotspot navigation (changed=%s)", async changed => {
+  const author = "# Workload\nbody\n";
+  const frame = {...run.report.threads[0].rows[0].frame,file:"app.py",line:1};
+  const captured = {...run, source_changed:changed, sources:{"Workload.md":author},
+    identity:{...run.identity,source_hashes:{"Workload.md":"a".repeat(64)}},
+    mappings:{"app.py":{1:{path:"Workload.md",line:2}}},
+    report:{...run.report,threads:[{...run.report.threads[0],rows:[{...run.report.threads[0].rows[0],frame}]}]}};
+  vi.mocked(openLocation).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const {action} = body as {action:string};
+    return (action === "list" ? {runs:[captured]} : action === "inspect" ? {profiles:{}} : captured) as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  const target = await screen.findByRole("button",{name:/hot · app.py:1/}) as HTMLButtonElement;
+  expect(target.disabled).toBe(changed);
+  fireEvent.click(target);
+  if (changed) expect(openLocation).not.toHaveBeenCalled();
+  else expect(openLocation).toHaveBeenCalledWith("Workload.md",2,undefined,true,author);
 });
 it("starts real manual profiling through the shared endpoint", async () => {
   vi.mocked(request).mockReset(); vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);

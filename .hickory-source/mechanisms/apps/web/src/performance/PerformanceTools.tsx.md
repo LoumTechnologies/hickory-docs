@@ -49,6 +49,11 @@ Inspect the current file independently from capture and history. When the path
 changes, drop the old selection and ignore any late response so the offered
 targets always belong to the path shown in the panel.
 
+Function rows keep their captured source bytes through navigation. Use the
+saved author bytes when a generated function maps to a document. If the
+editor holds different text, the workspace can open the file without using
+the recorded line.
+
 <storycode:copy id="f-1b2de125f849-PerformancePanel">
 interface ProfileComparison {
   left: string;
@@ -62,6 +67,17 @@ interface ProfileComparison {
   scope: string;
   rows: { frame: ProfileFrame; left: ProfileRow | null; right: ProfileRow | null; self_delta: number | null }[];
   total: number;
+}
+
+function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
+  if (!frame.file || frame.line == null || run.source_changed) return null;
+  const mapping = run.mappings[frame.file]?.[frame.line];
+  const path = mapping?.path ?? frame.file;
+  const line = mapping?.line ?? frame.line;
+  const source = run.sources[path];
+  if (typeof source !== "string" || !run.identity.source_hashes[path] ||
+    !Number.isInteger(line) || line < 1) return null;
+  return {path,line,source,mapped:!!mapping};
 }
 
 export function PerformancePanel({ initialPath = ".", close }: { initialPath?: string; close: () => void }) {
@@ -193,7 +209,26 @@ export function PerformancePanel({ initialPath = ".", close }: { initialPath?: s
         {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
           {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
-          <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((r, index) => { const file = r.frame.file, line = r.frame.line, mapping = file && line ? selected.mappings[file]?.[line] : null; const mapped = !!file && !!line && !!selected.sources[mapping?.path ?? file]; return <tr key={index}><td><button className="coverage-link" disabled={!mapped} title={!mapped ? "This frame has no resolved source location." : undefined} onClick={() => { if (file && line) { closePanel(); openLocation(mapping?.path ?? file, mapping?.line ?? line); } }}>{r.frame.name} · {file ?? "native/unresolved"}:{line ?? "unknown"}{mapping ? " → document" : mapped ? "" : " · unresolved source"}</button></td><td>{r.self_weight.toPrecision(5)}</td><td>{r.inclusive_weight.toPrecision(5)}</td><td>{r.samples ?? "unavailable"}</td><td>{r.total_calls ?? "unavailable"} / {r.primitive_calls ?? "unavailable"}</td></tr>; })}</tbody></table>{rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more functions ({rows.length - limit})</button>}
+          <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
+            const target = profileTarget(selected, row.frame);
+            return <tr key={index}>
+              <td><button className="coverage-link" disabled={!target}
+                title={!target ? "This frame has no captured source location." : undefined}
+                onClick={() => {
+                  if (!target) return;
+                  if (target.line > target.source.split("\n").length) {
+                    setError("The recorded function line is outside its captured source.");
+                    return;
+                  }
+                  closePanel();
+                  openLocation(target.path, target.line, undefined, true, target.source);
+                }}>{row.frame.name} · {row.frame.file ?? "native/unresolved"}:{row.frame.line ?? "unknown"}
+                {target?.mapped ? " → document" : target ? "" : " · unresolved source"}</button></td>
+              <td>{row.self_weight.toPrecision(5)}</td><td>{row.inclusive_weight.toPrecision(5)}</td>
+              <td>{row.samples ?? "unavailable"}</td><td>{row.total_calls ?? "unavailable"} / {row.primitive_calls ?? "unavailable"}</td>
+            </tr>;
+          })}</tbody></table>
+          {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more functions ({rows.length - limit})</button>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
         <div className="coverage-controls"><label>Compare recorded workload<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>Compare profile costs</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
