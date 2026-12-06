@@ -404,6 +404,11 @@ Markdown-authored program, including profile arguments and environment,
 the selected source breakpoint, Watch, and retained process exit code 3.
 Structured Ruby case discovery and native runtime acceptance remain open.
 
+The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
+syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
+Syntax errors use the shared Problems view and can open either their authored
+Markdown line or the verified compiler location.
+
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
