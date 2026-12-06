@@ -442,6 +442,13 @@ A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing
 an emoji remained readable with its precise jump unavailable.
 
+The **Publish** action in the .NET project and solution popover runs the
+SDK's publish command for the saved manifest and selected build configuration.
+It opens a terminal and reports compiler locations in Workspace Problems.
+The SDK and project settings determine the local output layout. Publishing
+uses the same guard against a changed manifest or overlapping output
+operations as Build, Rebuild, and Clean.
+
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,
 properties and conditions. An omitted version remains unspecified in this

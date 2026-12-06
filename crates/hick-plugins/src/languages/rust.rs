@@ -27,6 +27,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: cargo_manifest_build,
                 rebuild: None,
                 clean: Some(cargo_manifest_clean),
+                publish: None,
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
             }),

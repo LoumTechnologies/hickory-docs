@@ -246,7 +246,7 @@ struct NativeBuildReport: Decodable {
 }
 
 enum NativeProjectOperation: String, CaseIterable {
-    case build, rebuild, clean
+    case build, rebuild, clean, publish
 }
 
 struct NativeProjectMembership: Decodable {
@@ -272,6 +272,7 @@ struct NativeProjectMembership: Decodable {
     let can_edit_members: Bool?
     let can_rebuild: Bool?
     let can_clean: Bool?
+    let can_publish: Bool?
 
     func supports(_ operation: NativeProjectOperation) -> Bool {
         guard buildHash != nil else { return false }
@@ -279,6 +280,7 @@ struct NativeProjectMembership: Decodable {
         case .build: return true
         case .rebuild: return can_rebuild == true
         case .clean: return can_clean == true
+        case .publish: return can_publish == true
         }
     }
 

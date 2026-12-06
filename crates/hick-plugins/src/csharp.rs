@@ -42,6 +42,9 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Clean)
                 }),
+                publish: Some(|root, path, source, configuration| {
+                    build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
+                }),
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
             }),
@@ -1074,6 +1077,7 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
         ProjectBuildOperation::Build => &["dotnet", "build", "--nologo"],
         ProjectBuildOperation::Rebuild => &["dotnet", "build", "--nologo", "--no-incremental"],
         ProjectBuildOperation::Clean => &["dotnet", "clean", "--nologo"],
+        ProjectBuildOperation::Publish => &["dotnet", "publish", "--nologo"],
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {
@@ -1792,8 +1796,14 @@ EndGlobalSection
         let clean = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
             None, crate::ProjectBuildOperation::Clean).unwrap();
         assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", root.join(manifest).to_str().unwrap()]);
+        assert!(reading.can_publish);
+        let publish = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, crate::ProjectBuildOperation::Publish).unwrap();
+        assert_eq!(publish.argv, ["dotnet", "publish", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        assert!(crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, crate::ProjectBuildOperation::Publish).is_err());
     }
 
     #[test]

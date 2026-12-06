@@ -92,6 +92,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Clean)),
+                publish: None,
                 diagnostics: typescript_build_diagnostics,
                 source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
             }),
@@ -445,6 +446,7 @@ fn typescript_project_command(
         ProjectBuildOperation::Build => {}
         ProjectBuildOperation::Rebuild => argv.push("--force".into()),
         ProjectBuildOperation::Clean => argv.push("--clean".into()),
+        ProjectBuildOperation::Publish => anyhow::bail!("TypeScript publish is unavailable through project builds"),
     }
     Ok((cwd.to_owned(), argv).into())
 }

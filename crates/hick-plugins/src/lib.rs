@@ -1058,6 +1058,7 @@ pub enum ProjectBuildOperation {
     Build,
     Rebuild,
     Clean,
+    Publish,
 }
 
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
@@ -1070,6 +1071,8 @@ pub struct ProjectMembershipBuild {
     pub command: BuildManifestCommand,
     pub rebuild: Option<BuildManifestCommand>,
     pub clean: Option<BuildManifestCommand>,
+    /// Run the provider's local deployment packaging command in the owned terminal.
+    pub publish: Option<BuildManifestCommand>,
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
@@ -1107,6 +1110,7 @@ pub struct ProjectMembership {
     pub can_build: bool,
     pub can_rebuild: bool,
     pub can_clean: bool,
+    pub can_publish: bool,
     pub can_edit_members: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
@@ -1140,6 +1144,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_build: available_build.is_some(),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
+        can_publish: available_build.is_some_and(|build| build.publish.is_some()),
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
@@ -1286,6 +1291,8 @@ pub fn project_members_build_operation(
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
+        ProjectBuildOperation::Publish => build.publish
+            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Publish"))?,
     };
     let path = root.join(relative);
     let command = plan(&root, &path, &source, configuration)?;

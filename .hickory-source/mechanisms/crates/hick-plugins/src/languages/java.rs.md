@@ -175,6 +175,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
+                publish: None,
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
             }),
@@ -250,6 +251,7 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
+                publish: None,
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
                 diagnostics: gradle_build_diagnostics,
                 source_extensions: &["java", "kt", "kts"],
@@ -376,6 +378,7 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         ProjectBuildOperation::Build => &["compile"],
         ProjectBuildOperation::Rebuild => &["clean", "compile"],
         ProjectBuildOperation::Clean => &["clean"],
+        ProjectBuildOperation::Publish => anyhow::bail!("Maven publish is unavailable through project builds"),
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
@@ -913,6 +916,7 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
     match operation {
         ProjectBuildOperation::Build => argv.push("build".into()),
         ProjectBuildOperation::Clean => argv.push("clean".into()),
+        ProjectBuildOperation::Publish => anyhow::bail!("Gradle publish is unavailable through project builds"),
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())

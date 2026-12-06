@@ -22,6 +22,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |_, manifest, _, _| ruby_syntax_check(manifest),
                 rebuild: None,
                 clean: None,
+                publish: None,
                 diagnostics: ruby_syntax_diagnostics,
                 source_extensions: &["rb"],
             }),
