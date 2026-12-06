@@ -269,7 +269,7 @@ async fn collect(
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
     let go_files = if record.mode == "automated" && record.language == "go" {
-        let argv = ["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."].map(str::to_owned);
+        let argv = commands::go_test_files();
         tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifact_path))
             .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
     } else {

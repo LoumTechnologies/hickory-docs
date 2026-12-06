@@ -70,6 +70,9 @@ fn python(project: &Path) -> String {
         })
         .unwrap_or_else(|| "python3".into())
 }
+pub(super) fn go_test_files() -> Vec<String> {
+    strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."])
+}
 pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
     Ok(match language {
         "python" => vec![

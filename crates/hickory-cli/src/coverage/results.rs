@@ -298,7 +298,7 @@ fn saved_test_declarations(language: &str, root: &Path, path: &str, expected: &s
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct GoPackageFiles {
+pub(super) struct GoPackageFiles {
     dir: PathBuf,
     import_path: String,
     #[serde(default)]
@@ -307,24 +307,36 @@ struct GoPackageFiles {
     x_test_go_files: Vec<String>,
 }
 
+impl GoPackageFiles {
+    pub(super) fn checked(metadata: &str, project: &Path, import_path: &str) -> Result<Self> {
+        let package: Self = serde_json::from_str(metadata)?;
+        ensure!(package.dir == project && package.import_path == import_path,
+            "Go test file listing belongs to another package");
+        Ok(package)
+    }
+
+    pub(super) fn declarations(self, root: &Path, hashes: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<(String, u32)>>> {
+        let files = self.test_go_files.into_iter().chain(self.x_test_go_files).collect::<std::collections::BTreeSet<_>>();
+        ensure!(files.len() <= 512, "Go source links exceed the package file limit");
+        let mut declarations = BTreeMap::<String, Vec<(String, u32)>>::new();
+        for file in files {
+            ensure!(file.ends_with("_test.go") && !file.contains(['/', '\\']), "Invalid Go test source path");
+            let path = store::relative(root, &self.dir.join(file));
+            let hash = hashes.get(&path).context("Go test source is outside the saved run snapshot")?;
+            let names = saved_test_declarations("go", root, &path, hash).context("Saved Go test declarations unavailable")?;
+            for (name, lines) in names {
+                declarations.entry(name).or_default().extend(lines.into_iter().map(|line| (path.clone(), line)));
+            }
+        }
+        Ok(declarations)
+    }
+}
+
 /// Link a native Go name only when it has one observed outcome and one
 /// declaration among the ordinary files selected for that package build.
 pub(super) fn bind_go_declarations(root: &Path, project: &Path, record: &Record, metadata: &str, tests: &mut [TestResult]) -> Result<()> {
-    let package: GoPackageFiles = serde_json::from_str(metadata)?;
-    ensure!(package.dir == project && package.import_path == go_package(&record.output)?,
-        "Go test file listing belongs to another package");
-    let files = package.test_go_files.into_iter().chain(package.x_test_go_files).collect::<std::collections::BTreeSet<_>>();
-    ensure!(files.len() <= 512, "Go source links exceed the package file limit");
-    let mut declarations = BTreeMap::<String, Vec<(String, u32)>>::new();
-    for file in files {
-        ensure!(file.ends_with("_test.go") && !file.contains(['/', '\\']), "Invalid Go test source path");
-        let path = store::relative(root, &project.join(file));
-        let hash = record.identity.source_hashes.get(&path).context("Go test source is outside the saved run snapshot")?;
-        let names = saved_test_declarations("go", root, &path, hash).context("Saved Go test declarations unavailable")?;
-        for (name, lines) in names {
-            declarations.entry(name).or_default().extend(lines.into_iter().map(|line| (path.clone(), line)));
-        }
-    }
+    let package = GoPackageFiles::checked(metadata, project, &go_package(&record.output)?)?;
+    let declarations = package.declarations(root, &record.identity.source_hashes)?;
     let mut counts = BTreeMap::<String, usize>::new();
     for name in tests.iter().filter_map(|case| case.runner_name.as_ref()) {
         *counts.entry(name.clone()).or_default() += 1;

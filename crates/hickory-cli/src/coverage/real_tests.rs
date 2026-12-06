@@ -269,9 +269,24 @@ func TestSibling(t *testing.T) {}
     assert_eq!(rerun["tests"][0]["id"], cases[0]["id"]);
     assert_eq!(rerun["evidence"]["report"]["files"]["app.go"]["lines"]["4"], 0, "{rerun}");
 
-    std::fs::write(root.join("go.mod"), "module example.org/coverage\n\ngo 1.22\n// changed\n").unwrap();
+    let fixed = tests.replace("func TestChosen", "\nfunc TestChosen").replace("Choose(1) == 1", "Choose(1) != 1");
+    std::fs::write(root.join("app_test.go"), &fixed).unwrap();
+    std::fs::write(root.join("Product.md"), author.replace(tests, &fixed)).unwrap();
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, replay["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "completed", "{replay}");
+    assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
+    assert_eq!(replay["tests"][0]["id"], cases[0]["id"]);
+    assert_eq!(replay["tests"][0]["status"], "passed");
+    assert_eq!(replay["tests"][0]["line"], 4);
+    let historical = dispatch(&root, req(json!({"action":"get","id":run["id"]}))).await.unwrap();
+    assert_eq!(historical["tests"][0]["status"], "failed");
+    assert_eq!(historical["tests"][0]["line"], 3);
+
+    std::fs::rename(root.join("app_test.go"), root.join("moved_test.go")).unwrap();
     let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
-    assert!(refused.to_string().contains("original saved package sources"), "{refused}");
+    assert!(refused.to_string().contains("original file"), "{refused}");
+    std::fs::rename(root.join("moved_test.go"), root.join("app_test.go")).unwrap();
 
     std::fs::write(root.join("external_test.go"), r#"package coverage_test
 import "testing"

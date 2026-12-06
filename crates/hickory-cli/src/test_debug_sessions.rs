@@ -225,6 +225,13 @@ pub(crate) async fn start_test_with_sources(
     registry.register(session, scratch, statuses).await
 }
 
+pub(crate) fn go_test_symbol_locations(listing: &str) -> impl Iterator<Item = (&str, &Path)> {
+    listing.lines().filter_map(|line| {
+        let (symbol, path) = line.strip_prefix("TEXT ")?.split_once("(SB) ")?;
+        Some((symbol.rsplit_once('.')?.1, Path::new(path)))
+    })
+}
+
 pub(crate) async fn prepare_go_test_binary(
     cwd: &Path,
     source: &Path,
@@ -273,9 +280,7 @@ pub(crate) async fn prepare_go_test_binary(
     objdump.current_dir(cwd).args(["tool", "objdump", "-s", &symbol]).arg(&binary);
     let (listing, _) = test_preparation_output(objdump).await.context("Checking the compiled Go test identity")?;
     let listing = std::str::from_utf8(&listing)?;
-    let mut declarations = listing.lines().filter_map(|line| {
-        line.strip_prefix("TEXT ")?.split_once("(SB) ").map(|(_, path)| Path::new(path))
-    });
+    let mut declarations = go_test_symbol_locations(listing).map(|(_, path)| path);
     anyhow::ensure!(declarations.next() == Some(source) && declarations.next().is_none(),
         "The Go binary does not contain one unambiguous test at the selected source");
     Ok(binary)

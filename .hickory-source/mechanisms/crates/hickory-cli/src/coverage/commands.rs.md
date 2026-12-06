@@ -108,6 +108,9 @@ fn python(project: &Path) -> String {
 ### `discovery`
 
 <storycode:copy id="f-024ef726fd84-discovery">
+pub(super) fn go_test_files() -> Vec<String> {
+    strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."])
+}
 pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
     Ok(match language {
         "python" => vec![

@@ -85,11 +85,12 @@ in the package's active saved test files and in the observed run. It can
 follow the declaration into its Markdown author when the author is unique.
 The active package listing determines which files contribute links.
 
-Go failed-only coverage replay compiles the original saved package and checks
-the instrumented binary's listing before running it. It supports unique
-top-level failures without recorded subtests and keeps the original run
-available. Changed saved sources or duplicate native names require a new
-package run.
+Go failed-only coverage replay checks the instrumented test binary before
+running unique top-level failures without recorded subtests. After a save,
+each failed name needs one current declaration and one compiled symbol in
+its original file. The declaration can move within that file. The replay
+stores the current source snapshot and keeps the earlier result and position
+available in the original run.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
