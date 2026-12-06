@@ -61,7 +61,7 @@ it("keeps changed or unversioned runner listings readable without positional aut
 <ui:file path="apps/web/src/coverage/CoverageSurface.ts"><ui:paste select="#coverage-surface-navigation"/></ui:file>
 These view witnesses inject the product's own surface adapter to control reply ordering. They prove that a newer selection or a closed surface cannot reinstall old editor coverage, that pending history reads coalesce, and that fresh discovery replaces old result rows. A host navigation refusal keeps the report readable. They do not simulate or certify a third-party test runner.
 
-A case filter witness checks the retained status counts and combines exact status with text. It hides all rows and checks that replay still uses the selected run ID.
+A large-run witness verifies that only one page renders and that search can find cases from any page. A case filter witness checks the retained status counts and combines exact status with text. It hides all rows and checks that replay still uses the selected run ID.
 
 The replay witness compares two historical failures. The stable original can
 be replayed after a later save, while source that changed during the original
@@ -137,6 +137,27 @@ it.each([false, true])("admits historical failures only from stable runs (change
   await screen.findByText(/failed · test_app.py::test_case/);
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
+});
+it("pages large runs and searches across the whole case list", async () => {
+  const run = record("a");
+  run.tests = Array.from({length: 225}, (_, index) => ({
+    id: `case_${index}`, status:"passed", output:"", path:null, line:null, labels:[],
+  }));
+  const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  await screen.findByText("Cases 1–100 of 225");
+  expect(screen.getAllByText(/^passed · case_/)).toHaveLength(100);
+  expect(screen.queryByText(/passed · case_224/)).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Next test cases"}));
+  expect(screen.getByText("Cases 101–200 of 225")).toBeTruthy();
+  expect(screen.getAllByText(/^passed · case_/)).toHaveLength(100);
+  const filter = screen.getByRole("searchbox",{name:"Filter test cases"});
+  fireEvent.change(filter,{target:{value:"case_224"}});
+  expect(screen.getByText(/passed · case_224/)).toBeTruthy();
+  expect(screen.getByText("Showing 1 of 225 cases.")).toBeTruthy();
+  fireEvent.change(filter,{target:{value:""}});
+  expect(screen.getByText("Cases 1–100 of 225")).toBeTruthy();
 });
 it("filters cases locally while failed-only replay uses the whole selected run", async () => {
   const run = record("a");

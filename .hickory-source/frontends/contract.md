@@ -81,7 +81,8 @@ against current source.
 
 The coverage panel filters discovered cases and retained results by test name,
 path, status or label. Counts beside the exact status choices describe the
-whole listing. The filters affect the visible rows. Failed-only replay
+whole listing. Large lists render one page at a time after filtering the
+whole listing. Failed-only replay
 uses the whole selected run.
 
 A stable discovery listing can link any provider's reported test location to

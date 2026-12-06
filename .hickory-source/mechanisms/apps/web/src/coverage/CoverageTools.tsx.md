@@ -51,6 +51,8 @@ const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCover
 const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
   language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
 ), "typescript", "rust"];
+const casesPerPage = 100;
+
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
   const live=useRef(true),ticket=useRef(0),selectedId=useRef<string|null>(null),listPending=useRef<Promise<void>|null>(null),listTicket=useRef(0);
@@ -66,6 +68,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [discovered, setDiscovered] = useState<CoverageRun["tests"]>([]), [config, setConfig] = useState<CoverageRun["metadata"] | null>(null);
   const [caseFilter, setCaseFilter] = useState("");
   const [caseStatus, setCaseStatus] = useState("");
+  const [casePage, setCasePage] = useState(0);
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | null>(null);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
@@ -86,7 +89,7 @@ Deduplicate history reads so a slow list cannot accumulate interval requests. Su
   // Watch only the product's own collector records; never CI or post-commit checks.
   useEffect(()=>{if(!runs.some(run=>run.status==="running"))return;const timer=setInterval(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},2000);return()=>clearInterval(timer);},[runs,refresh]);
   const inputs=useRef("");inputs.current=path+"\0"+language;
-  const install=(run:CoverageRun)=>{setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
+  const install=(run:CoverageRun)=>{setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
 </storycode:copy>
 
 Each explicit operation receives a ticket. A newer selection or command retires older replies, without pretending that a runner already admitted by the engine was canceled. Project settings and discovery additionally retain their requested input scope. A discovery reply clears the selected run view so it cannot accidentally show old results as newly discovered cases.
@@ -104,7 +107,7 @@ Each explicit operation receives a ticket. A newer selection or command retires 
   const choose=useCallback(async(id:string)=>{
     retireNavigation?.();
     const request=++ticket.current;setPending(true);setError("");
-    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setSelected(run);selectedId.current=run.id;setPath(run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
+    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setCasePage(0);setSelected(run);selectedId.current=run.id;setPath(run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
     catch(error){if(current(request))setError(String(error));}finally{if(current(request))setPending(false);}
   },[coverageCall,selectCoverage,retireNavigation,current]);
   useEffect(()=>{if(initialSelectedId&&initialSelectedId!==selectedId.current)void choose(initialSelectedId);},[initialSelectedId,choose]);
@@ -127,7 +130,7 @@ Each explicit operation receives a ticket. A newer selection or command retires 
   const discover=async()=>{
     retireNavigation?.();
     const id=++ticket.current,basis=inputs.current;setPending(true);setError("");setComparison(null);
-    try {const value=await coverageCall<CoverageDiscovery>({action:"discover",path,language});if(current(id)&&inputs.current===basis){setDiscovered(value.tests);setConfig(value.metadata);setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);}}
+    try {const value=await coverageCall<CoverageDiscovery>({action:"discover",path,language});if(current(id)&&inputs.current===basis){setCasePage(0);setDiscovered(value.tests);setConfig(value.metadata);setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);}}
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
   const comparisonBasis=useRef("");comparisonBasis.current=JSON.stringify([selected?.id,other,metric]);
@@ -165,12 +168,16 @@ Measurement rows, source ownership and reported results remain separate. Use the
   }
   const visibleCaseStatus = caseStatusCounts.has(caseStatus) ? caseStatus : "";
   const caseTerms = caseFilter.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const shownCases = results.flatMap((test, index) => {
+  const matchedCases = results.flatMap((test, index) => {
     if (visibleCaseStatus && test.status !== visibleCaseStatus) return [];
     const fields = [test.runner_name, test.id, test.path, test.status, ...test.labels];
     const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
     return matches ? [{test, key: `${test.id}:${index}`}] : [];
   });
+  const casePageCount = Math.ceil(matchedCases.length / casesPerPage);
+  const visibleCasePage = Math.min(casePage, Math.max(0, casePageCount - 1));
+  const firstCaseIndex = visibleCasePage * casesPerPage;
+  const shownCases = matchedCases.slice(firstCaseIndex, firstCaseIndex + casesPerPage);
   const navigate=async(file:string,line:number|null)=>{
     const id=++ticket.current;setPending(true);setError("");
     try {
@@ -232,7 +239,7 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
     {error && <p className="error" role="alert">{error}</p>}
 </storycode:copy>
 
-Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. The status choices report totals for the entire listing. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
+Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. The status choices report totals for the entire listing. Filter the whole listing before taking the visible page, so a case outside the current page is still searchable. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
 
 <storycode:copy id="coverage-surface-evidence-view">
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
@@ -255,16 +262,23 @@ Retain run/checkpoint history, measurement denominators, branch-data limits, raw
       <details open><summary>Test discovery and results ({results.length})</summary>
         {!selected&&discovered.length>0&&<p>{discovery?`${discovery.discovery==="source"?"Saved declarations":"Runner listing"} from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
         {results.length > 0 && <label>Filter test cases<input type="search" value={caseFilter}
-          onChange={event => setCaseFilter(event.target.value)} placeholder="Name, path, status, or label" /></label>}
+          onChange={event => { setCaseFilter(event.target.value); setCasePage(0); }} placeholder="Name, path, status, or label" /></label>}
         {results.length === 0 && <p>No individual test results available.</p>}
         {(caseStatusCounts.size > 1 || visibleCaseStatus) && <label>Test status<select value={visibleCaseStatus}
-          onChange={event => setCaseStatus(event.target.value)}>
+          onChange={event => { setCaseStatus(event.target.value); setCasePage(0); }}>
           <option value="">All statuses ({results.length})</option>
           {[...caseStatusCounts].sort(([left], [right]) => left.localeCompare(right)).map(([status, count]) =>
             <option key={status} value={status}>{status} ({count})</option>)}
         </select></label>}
-        {(caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
-          <p role="status">{shownCases.length === 0 ? "No test cases match." : `Showing ${shownCases.length} of ${results.length} cases.`}</p>}
+        {casePageCount > 1 ? <div className="coverage-controls">
+          <button className="btn" disabled={visibleCasePage === 0}
+            onClick={() => setCasePage(visibleCasePage - 1)}>Previous test cases</button>
+          <span role="status">Cases {firstCaseIndex + 1}–{firstCaseIndex + shownCases.length} of {matchedCases.length}
+            {matchedCases.length !== results.length && ` (${results.length} total)`}</span>
+          <button className="btn" disabled={visibleCasePage + 1 === casePageCount}
+            onClick={() => setCasePage(visibleCasePage + 1)}>Next test cases</button>
+        </div> : (caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
+          <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
         {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;

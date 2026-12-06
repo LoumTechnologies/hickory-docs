@@ -64,6 +64,27 @@ it.each([false, true])("admits historical failures only from stable runs (change
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
 });
+it("pages large runs and searches across the whole case list", async () => {
+  const run = record("a");
+  run.tests = Array.from({length: 225}, (_, index) => ({
+    id: `case_${index}`, status:"passed", output:"", path:null, line:null, labels:[],
+  }));
+  const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  await screen.findByText("Cases 1–100 of 225");
+  expect(screen.getAllByText(/^passed · case_/)).toHaveLength(100);
+  expect(screen.queryByText(/passed · case_224/)).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Next test cases"}));
+  expect(screen.getByText("Cases 101–200 of 225")).toBeTruthy();
+  expect(screen.getAllByText(/^passed · case_/)).toHaveLength(100);
+  const filter = screen.getByRole("searchbox",{name:"Filter test cases"});
+  fireEvent.change(filter,{target:{value:"case_224"}});
+  expect(screen.getByText(/passed · case_224/)).toBeTruthy();
+  expect(screen.getByText("Showing 1 of 225 cases.")).toBeTruthy();
+  fireEvent.change(filter,{target:{value:""}});
+  expect(screen.getByText("Cases 1–100 of 225")).toBeTruthy();
+});
 it("filters cases locally while failed-only replay uses the whole selected run", async () => {
   const run = record("a");
   run.status = "failed";
