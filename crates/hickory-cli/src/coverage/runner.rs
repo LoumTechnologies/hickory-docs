@@ -334,15 +334,8 @@ async fn collect(
     record.evidence = Some(if vstest {
         ensure!(record.error.is_none(), "VSTest returned incomplete test results");
         let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
-        let reports = vstest_report_paths(artifacts.path(), &trx_results)?;
-        let mut total = 0;
-        let mut measured = Vec::new();
-        for report in reports {
-            let raw = artifacts.read(&report, 16 * 1024 * 1024)?;
-            total += raw.len();
-            ensure!(total <= 32 * 1024 * 1024, "Combined Coverlet reports exceed 32 MiB");
-            measured.push(bind_report(&raw)?);
-        }
+        let reports = read_vstest_measurements(artifacts, &trx_results)?;
+        let measured = reports.iter().map(|raw| bind_report(raw)).collect::<Result<Vec<_>>>()?;
         merge_vstest_evidence(measured)?
     } else {
         let report = if uses_bats_kcov(&record.language) && record.mode == "automated" {
@@ -424,19 +417,55 @@ fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<Str
     }).collect()
 }
 
-fn vstest_report_paths(root: &Path, trx_results: &[String]) -> Result<Vec<PathBuf>> {
+fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results: &[String]) -> Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    let root = artifacts.path();
     let mut copies = std::collections::BTreeSet::new();
+    // Identical XML can belong to several collectors. Account for each
+    // attachment independently, even when its digest is already present.
+    let mut expected = BTreeMap::new();
+    let mut total = 0;
     for trx in trx_results {
+        let empty = vstest_executed_no_tests(trx)?;
         let attachments = vstest_logger_copies(root, trx)?;
+        if empty && attachments.is_empty() { continue; }
         ensure!(attachments.len() == 1, "Expected one declared Coverlet attachment per VSTest result");
-        copies.extend(attachments);
+        let copy = attachments.into_iter().next().unwrap();
+        ensure!(copies.insert(copy.clone()), "VSTest declared the same attachment more than once");
+        let raw = artifacts.read(&copy, 16 * 1024 * 1024)?;
+        total += raw.len();
+        ensure!(total <= 32 * 1024 * 1024, "Combined Coverlet reports exceed 32 MiB");
+        let (remaining, measured) = expected.entry(Sha256::digest(raw.as_bytes())).or_insert((0usize, 0usize));
+        *remaining += 1;
+        *measured += usize::from(!empty);
     }
+
     let mut originals = find_reports(root, "coverage.cobertura.xml")?;
     originals.retain(|path| !copies.contains(path));
-    ensure!(copies.len() == trx_results.len() && originals.len() == copies.len(),
-        "Native VSTest results and original Coverlet reports do not agree");
+    ensure!(originals.len() == copies.len(), "Native VSTest results and original Coverlet reports do not agree");
     originals.sort();
-    Ok(originals)
+    let mut reports = Vec::new();
+    for original in originals {
+        let raw = artifacts.read(&original, 16 * 1024 * 1024)?;
+        let (remaining, measured) = expected.get_mut(&Sha256::digest(raw.as_bytes()))
+            .filter(|(remaining, _)| *remaining > 0).context("A Coverlet report has no matching VSTest attachment")?;
+        *remaining -= 1;
+        if *measured > 0 {
+            *measured -= 1;
+            reports.push(raw);
+        }
+    }
+    Ok(reports)
+}
+
+fn vstest_executed_no_tests(trx: &str) -> Result<bool> {
+    let document = roxmltree::Document::parse(trx)?;
+    let mut counters = document.descendants().filter(|node|
+        node.has_tag_name("Counters") && node.parent().is_some_and(|parent| parent.has_tag_name("ResultSummary")));
+    let Some(summary) = counters.next() else { return Ok(false) };
+    Ok(counters.next().is_none() && summary.attribute("total") == Some("0")
+        && summary.attribute("executed") == Some("0")
+        && !document.descendants().any(|node| node.has_tag_name("UnitTestResult")))
 }
 
 // For overlapping files a hit in any project proves line reachability.

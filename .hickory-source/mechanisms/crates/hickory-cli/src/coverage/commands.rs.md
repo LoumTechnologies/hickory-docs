@@ -122,7 +122,9 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
         ],
         "rust" => strings(&["cargo", "test", "--", "--list"]),
         "go" => strings(&["go", "test", "-overlay=", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
-        language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
+        // Keep one project’s listing together. A concurrent no-match
+        // message can otherwise interrupt another project’s case list.
+        language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests", "-m:1"]),
         language if uses_phpunit(language) => hick_plugins::phpunit_project_command(project)?,
         language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {

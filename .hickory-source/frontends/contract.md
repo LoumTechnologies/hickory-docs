@@ -154,7 +154,9 @@ manifest and requires a fresh run if its saved text changed.
 When several test projects return complete VSTest and Coverlet results,
 the run retains every test result and uses hits from any report for line
 reachability. On files measured by multiple reports, execution counts and
-combined branch totals are unknown. The original reports remain available.
+combined branch totals are unknown. When failed-only replay matches no
+tests in a project, that project’s zero-execution report does not contribute
+to the coverage denominator. The original measured reports remain available.
 
 On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored

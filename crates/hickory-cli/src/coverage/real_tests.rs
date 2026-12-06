@@ -966,7 +966,7 @@ async fn solution_coverage_combines_line_reachability_across_test_projects() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let test_project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include="../Product/Product.csproj"/><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/><PackageReference Include="coverlet.collector" Version="6.0.4"/></ItemGroup></Project>"#;
-    for (name, argument, result) in [("A", 1, 1), ("B", -1, -1)] {
+    for (name, argument, result) in [("A", 1, 1), ("B", -1, 1)] {
         std::fs::create_dir(root.join(name)).unwrap();
         std::fs::write(root.join(name).join(format!("{name}.csproj")), test_project).unwrap();
         std::fs::write(root.join(name).join("Case.cs"),
@@ -979,7 +979,7 @@ async fn solution_coverage_combines_line_reachability_across_test_projects() {
     std::fs::write(root.join("All.slnx"), r#"<Solution><Project Path="A/A.csproj"/><Project Path="B/B.csproj"/><Project Path="Product/Product.csproj"/></Solution>"#).unwrap();
     let started = dispatch(&root, req(json!({"action":"run","path":"All.slnx","language":"csharp"}))).await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
-    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["status"], "failed", "{run}");
     let names: std::collections::BTreeSet<_> = run["tests"].as_array().unwrap().iter()
         .map(|test| test["id"].as_str().unwrap()).collect();
     assert_eq!(names, std::collections::BTreeSet::from(["ACase.Check", "BCase.Check"]));
@@ -993,6 +993,19 @@ async fn solution_coverage_combines_line_reachability_across_test_projects() {
     assert_eq!(code["line_counts"], false);
     assert!(code["branches"].is_null());
     assert!(code["branch_totals"].as_object().unwrap().is_empty());
+    let restarted = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, restarted["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "failed", "{replay}");
+    let tests = replay["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1, "{replay}");
+    assert_eq!(tests[0]["id"], "BCase.Check");
+    let report = &replay["evidence"]["report"];
+    assert_eq!(report["format"], "cobertura");
+    let code = &report["files"]["Product/Product.cs"];
+    assert_eq!(code["line_counts"], true);
+    assert_eq!(code["lines"]["6"], 0);
+    assert_eq!(code["lines"]["7"], 1);
+
 }
 
 #[tokio::test]
