@@ -586,8 +586,8 @@ dependencies and include replacements when the feed supplies them. Both reports
 appear in Terminal, require a previous restore, and leave dependencies untouched.
 
 A .NET solution filter (`.slnf`) opens in the Projects popover with its
-selected projects. Build, Rebuild, Clean, and Test pass the filter to the
-SDK with the configuration selected from the referenced solution. Analyze
+selected projects. Build, Rebuild, Clean, Test, Pack, and Publish pass the
+filter to the SDK with the configuration selected from the referenced solution. Analyze
 also uses the filter for SDK checks and limits F# formatting to selected
 F# projects. Test supports VSTest and Microsoft
 Testing Platform through the existing runner selection. Project paths are resolved relative to

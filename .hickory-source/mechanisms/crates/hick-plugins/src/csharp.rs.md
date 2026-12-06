@@ -47,7 +47,9 @@ underlying solution's relative path when adding a project and the selected
 array index when removing one. Review changes to the filter itself as
 a source draft. Build and Test can pick a configuration from the same
 underlying solution. The operation checks that the choice is still offered
-before passing it to the SDK with the filter. Analyze uses these build
+before passing it to the SDK with the filter. Pack and Publish use the
+same scope and leave output placement to the selected projects’ settings.
+Analyze uses these build
 choices and adds language-specific checks according to the selected
 projects. Fantomas receives only the selected F# projects’ literal saved
 source paths.
@@ -107,7 +109,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Publish,
                         configurations: None,
-                        available: supports_full_dotnet_project_commands,
+                        available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
                         },
@@ -115,7 +117,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Pack,
                         configurations: None,
-                        available: supports_full_dotnet_project_commands,
+                        available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
                         },
@@ -1629,10 +1631,6 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
     Ok(ManifestCommand { cwd, argv, env, input: None })
 }
 
-fn supports_full_dotnet_project_commands(source: &str) -> bool {
-    !source.trim_start_matches('\u{feff}').trim_start().starts_with('{')
-}
-
 struct SolutionFilterSelection {
     projects: Vec<String>,
     declared: std::collections::BTreeMap<String, String>,
@@ -2393,7 +2391,7 @@ mod source_scope_tests {
         assert!(reading.can_edit_members);
         assert!(reading.can_test);
         assert!(reading.can_analyze);
-        assert!(!reading.can_pack && !reading.can_publish);
+        assert!(reading.can_pack && reading.can_publish);
         for (operation, command) in [(ProjectBuildOperation::Build, "build"),
             (ProjectBuildOperation::Rebuild, "build"), (ProjectBuildOperation::Clean, "clean")] {
             let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
@@ -2404,6 +2402,12 @@ mod source_scope_tests {
         let release = reading.configurations.iter().find(|choice| choice.configuration == "Release").unwrap();
         let chosen = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(release)).unwrap();
         assert_eq!(&chosen.argv[3..5], ["-p:Configuration=Release", "-p:Platform=Any CPU"]);
+        for (operation, verb) in [(ProjectBuildOperation::Pack, "pack"), (ProjectBuildOperation::Publish, "publish")] {
+            let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(release), operation).unwrap();
+            assert_eq!(plan.argv, ["dotnet", verb, "--nologo", "-p:Configuration=Release",
+                "-p:Platform=Any CPU", root.join(manifest).to_str().unwrap()]);
+        }
         let invalid = crate::ProjectBuildConfiguration { configuration: "Missing".into(), ..release.clone() };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&invalid)).is_err());
         let modes = reading.analyze_configurations.as_ref().unwrap();
