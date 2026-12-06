@@ -24,6 +24,15 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Profile a .NET test project
+
+On Linux and macOS, select a single-target VSTest project and choose
+**.NET test sampling**. Hickory uses the .NET SDK and `dotnet-trace` on PATH
+to collect sampled stacks from the process that executes the tests. Leave
+**Application arguments** empty to profile the project, or enter one fully
+qualified test name such as `Checkout.Tests.CartTests.AppliesDiscount`.
+Open **Call tree** to follow paths from the test into the code it exercised.
+
 ## Record a Go package's test heap
 
 Enter a package folder or one of its saved files under **Project or saved file**.

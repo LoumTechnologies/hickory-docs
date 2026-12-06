@@ -2695,10 +2695,11 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 
 bool listOnly = args.Length == 3 && args[2] == "--list";
+bool profileOnly = (args.Length == 4 || args.Length == 5) && args[2] == "--profile";
 bool runOnly = args.Length == 7 && args[6] == "--run";
 int firstLine = 0;
 int lastLine = 0;
-if (!listOnly && ((args.Length != 6 && !runOnly)
+if (!listOnly && !profileOnly && ((args.Length != 6 && !runOnly)
     || !int.TryParse(args[3], out firstLine) || firstLine < 1
     || !int.TryParse(args[4], out lastLine) || lastLine < firstLine
     || string.IsNullOrWhiteSpace(args[5])))
@@ -2736,6 +2737,24 @@ try
         }).ToArray();
         Console.WriteLine(JsonSerializer.Serialize(new { kind = "discovered", version = 1, cases }));
         return 0;
+    }
+
+    if (profileOnly)
+    {
+        var requested = assemblyCases.Where(test => args.Length == 4
+            || string.Equals(test.FullyQualifiedName, args[4], StringComparison.Ordinal)).ToArray();
+        if (requested.Length == 0)
+            throw new InvalidOperationException("VSTest found no tests for the profiling selection.");
+
+        var result = new Run();
+        using var host = new Host(Path.GetFullPath(args[3]));
+        wrapper.RunTestsWithCustomTestHost(requested, settings, result, host);
+        if (result.Complete is not { IsAborted: false, IsCanceled: false } completed
+            || completed.TestRunStatistics is not { ExecutedTests: > 0 } profileStatistics)
+            throw new InvalidOperationException("VSTest did not complete a profiled test.");
+        Console.WriteLine(JsonSerializer.Serialize(new { kind = "finished", executed = profileStatistics.ExecutedTests,
+            failed = profileStatistics[TestOutcome.Failed] }));
+        return profileStatistics[TestOutcome.Failed] != 0 ? 1 : 0;
     }
 
     string source = Path.GetFullPath(args[2]);
@@ -2817,12 +2836,16 @@ sealed class Discovery : ITestDiscoveryEventsHandler
 
 Use the structured VSTest callback to identify the host. Hold the callback until the caller confirms configuration. For a host the helper launches directly, verify readiness against its own child PID. Keep child output off the protocol stream.
 
+The profiling launch gives the private EventPipe address only to the test
+host. VSTest's controller and discovery processes run without that address.
+The collector resumes the host after the EventPipe session is ready.
+
 <ui:copy id="vstest-owned-host">
-sealed class Host : ITestHostLauncher2, IDisposable
+sealed class Host(string? diagnosticPort = null) : ITestHostLauncher2, IDisposable
 {
     private Process? process;
     private bool announced;
-    public bool IsDebug => true;
+    public bool IsDebug => diagnosticPort is null;
     public int LaunchTestHost(TestProcessStartInfo info) => LaunchTestHost(info, default);
 
     public int LaunchTestHost(TestProcessStartInfo info, CancellationToken cancellation)
@@ -2838,9 +2861,20 @@ sealed class Host : ITestHostLauncher2, IDisposable
         if (info.EnvironmentVariables is not null)
             foreach (var pair in info.EnvironmentVariables)
                 start.Environment[pair.Key] = pair.Value;
-        start.Environment["VSTEST_HOST_DEBUG"] = "1";
+        if (diagnosticPort is null)
+            start.Environment["VSTEST_HOST_DEBUG"] = "1";
+        else
+        {
+            start.Environment.Remove("VSTEST_HOST_DEBUG");
+            start.Environment["DOTNET_DiagnosticPorts"] = diagnosticPort;
+        }
 
         process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the VSTest host.");
+        if (diagnosticPort is not null)
+        {
+            _ = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+            return process.Id;
+        }
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(20));
         string prefix = $"Process Id: {process.Id},";
@@ -2863,7 +2897,7 @@ sealed class Host : ITestHostLauncher2, IDisposable
 
     public bool AttachDebuggerToProcess(int pid, CancellationToken cancellation)
     {
-        if (pid <= 0)
+        if (diagnosticPort is not null || pid <= 0)
             return false;
         if (process is null)
             process = Process.GetProcessById(pid);

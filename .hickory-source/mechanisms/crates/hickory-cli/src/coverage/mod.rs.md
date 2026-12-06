@@ -23,7 +23,7 @@ mod discovery;
 ### `use_declaration`
 
 <storycode:copy id="f-670d7c0cde38-use_declaration">
-pub(crate) use runner::{execute, execute_collector_first, execute_report_export};
+pub(crate) use runner::{Output, execute, execute_collector_first, execute_report_export};
 </storycode:copy>
 <a id="f-670d7c0cde38-mapping"></a>
 ### `mapping`

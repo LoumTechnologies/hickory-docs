@@ -2,7 +2,7 @@
 mod exact;
 mod commands;
 mod discovery;
-pub(crate) use runner::{execute, execute_collector_first, execute_report_export};
+pub(crate) use runner::{Output, execute, execute_collector_first, execute_report_export};
 mod mapping;
 #[cfg(test)]
 mod real_tests;

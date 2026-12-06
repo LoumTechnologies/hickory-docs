@@ -116,7 +116,7 @@ pub static PLUGIN: Plugin = Plugin {
         MANAGED_DEBUGGER,
         MANAGED_PROCESS_ATTACH,
         MANAGED_COVERAGE,
-        Interface::ProjectProfiling(&[managed_profiler("csproj")]),
+        Interface::ProjectProfiling(&[managed_profiler("csproj"), managed_test_profiler("csproj")]),
         Interface::CodeModel {
             bin: "hick-model-csharp",
         },
@@ -155,6 +155,10 @@ requires .NET 11, which prevents tool installation on a .NET 10 SDK. A private
 SDK project gives class and namespace blocks the project context the server
 requires. Authored projects keep their own framework and compiler settings.
 
+The test profile discovers declared VSTest projects from saved XML. It
+reuses managed sampling but starts a listener for the host selected by the
+test runner. The normal application profile still launches the built executable.
+
 <storycode:copy id="f-e6a9a65f387a-LSP_INSTALLER">
 /// Sample managed thread stacks from the application process launched by EventPipe.
 pub(crate) const fn managed_profiler(extension: &'static str) -> ProjectProfiler {
@@ -175,6 +179,27 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> ProjectProfiler
             artifact_argument: managed_profile_artifact,
         },
     }
+}
+
+pub(crate) const fn managed_test_profiler(extension: &'static str) -> ProjectProfiler {
+    ProjectProfiler {
+        label: ".NET test sampling",
+        argv: &["dotnet-trace", "collect", "--diagnostic-port", "{diagnostic-port}",
+            "--format", "Speedscope", "--output", "{root}/.hick-cache/profiles/{run}/trace.nettrace"],
+        program: ProfilerProgram::VstestHost(declares_vstest),
+        configurations: &[],
+        ..managed_profiler(extension)
+    }
+}
+
+fn declares_vstest(source: &str) -> bool {
+    roxmltree::Document::parse(source.trim_start_matches('\u{feff}')).is_ok_and(|xml| {
+        xml.descendants().any(|node| {
+            node.has_tag_name("IsTestProject") && node.text().is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+                || node.has_tag_name("PackageReference") && node.attribute("Include")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Microsoft.NET.Test.Sdk"))
+        })
+    })
 }
 
 fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String> {

@@ -456,6 +456,73 @@ async fn node_collector_profile_runs_an_automated_workload_and_keeps_real_sample
     assert_eq!(run["mappings"]["app.js"]["1"]["path"], "app.md");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires .NET 10, dotnet-trace and the xUnit/VSTest test packages"]
+async fn dotnet_test_profiler_samples_the_selected_vstest_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("Work.Tests.csproj"), r#"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+</Project>
+"#).unwrap();
+    std::fs::write(root.join("Work.cs"), r#"
+using System;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Xunit;
+
+public class Work {
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static double Hot(int n) {
+        double value = 0;
+        for (int i = 0; i < n; i++) value += Math.Sqrt(i);
+        return value;
+    }
+
+    [Fact]
+    public void Selected() {
+        var time = Stopwatch.StartNew();
+        double value = 0;
+        while (time.ElapsedMilliseconds < 700) value += Hot(10000);
+        Assert.True(value > 0);
+    }
+
+    [Fact]
+    public void Unselected() { throw new Exception("Test selection was lost"); }
+}
+"#).unwrap();
+    let profile = ".NET test sampling: Work.Tests.csproj";
+    let inspect = dispatch(&root, req(json!({"action":"inspect","path":"Work.cs"}))).await.unwrap();
+    assert_eq!(inspect["profiles"][profile]["collector"], "dotnet-trace");
+    let running = dispatch(&root, req(json!({
+        "action":"run", "path":"Work.cs", "profile":profile,
+        "arguments":["Work.Selected"], "include_raw":false
+    }))).await.unwrap();
+    let run = finished(&root, running["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "error={} output={}", run["error"], run["output"]);
+    assert_eq!(run["call_tree_available"], true);
+    let raw: Value = serde_json::from_str(run["report"]["raw"].as_str().unwrap()).unwrap();
+    let frames = raw["shared"]["frames"].as_array().unwrap();
+    assert!(frames.iter().any(|frame| frame["name"].as_str().unwrap().contains("testhost.dll")));
+    assert!(run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
+        thread["rows"].as_array().unwrap().iter().any(|row| {
+            let name = row["frame"]["name"].as_str().unwrap();
+            name.contains("Work") && name.contains("Hot") && row["inclusive_weight"].as_f64().unwrap() > 0.
+        })
+    }));
+}
+
 #[tokio::test]
 #[ignore = "requires dotnet and dotnet-trace; samples a saved C# workload"]
 async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {

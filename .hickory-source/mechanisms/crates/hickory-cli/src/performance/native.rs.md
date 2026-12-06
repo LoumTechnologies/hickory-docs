@@ -54,6 +54,7 @@ enum ProjectProgram {
     },
     SavedEntry(String),
     SelectedDirectory,
+    VstestHost,
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-Plan"></a>
@@ -174,6 +175,12 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
                         vec![ProjectProgram::SavedEntry(file.to_owned())]
                     }
+                    hick_plugins::ProfilerProgram::VstestHost(supports) => {
+                        if !cfg!(unix) || !supports(&std::fs::read_to_string(&path).unwrap_or_default()) {
+                            continue;
+                        }
+                        vec![ProjectProgram::VstestHost]
+                    }
                     hick_plugins::ProfilerProgram::SelectedDirectory(supports) => {
                         if !supports(project) { continue; }
                         vec![ProjectProgram::SelectedDirectory]
@@ -238,7 +245,10 @@ When a provider exports a native recording, reserve its sibling artifact path
 and pass the provider's exporter argv directly to the shared runner. Check the
 workspace recording path before the exporter consumes it and parse its stdout
 with the same parser used for imported data. File-producing collectors also
-reuse the import parser. Read artifacts under the transport limits, and
+reuse the import parser. VSTest exposes a private socket only to the owned
+test host, with separate lifetimes for the runner and collector. Reading a
+trace from the outer test command would measure the controller.
+Read artifacts under the transport limits, and
 encode a binary pprof report only for its retained representation.
 
 <storycode:copy id="f-7c2a7d2033c5-plan">
@@ -275,6 +285,10 @@ pub(super) fn plan(
         request.configuration.as_deref().is_none_or(|configuration| original.configurations.contains(&configuration)),
         "Choose a build configuration offered by the project profile"
     );
+    if original.launch.as_ref().is_some_and(|launch| matches!(launch.program, ProjectProgram::VstestHost)) {
+        ensure!(request.arguments.len() <= 1 && request.arguments.iter().all(|name| !name.trim().is_empty()),
+            "Enter one fully qualified test name, or leave arguments empty to profile the project");
+    }
     ensure!(!original.argv.is_empty(), "Empty profiling command");
     ensure!(
         ["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json", "pprof"]
@@ -307,6 +321,13 @@ pub(super) fn plan(
                 "manifest": manifest,
                 "language": launch.language,
                 "framework": framework,
+                "profile": profile,
+                "arguments": request.arguments,
+            }),
+            ProjectProgram::VstestHost => json!({
+                "manifest": manifest,
+                "language": launch.language,
+                "test_host": "vstest",
                 "profile": profile,
                 "arguments": request.arguments,
             }),
@@ -454,6 +475,93 @@ fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profi
     hick_profile::parse(format, &raw)
 }
 
+#[cfg(unix)]
+async fn collect_vstest(
+    run: &mut Record,
+    launch: &ProjectLaunch,
+    cwd: &Path,
+    plan: &Plan,
+    stop: &mut oneshot::Receiver<()>,
+) -> Result<crate::coverage::Output> {
+    use crate::test_debug_sessions::{prepare_vstest_assembly, VstestHelpers};
+
+    // A private short path also fits Unix socket address limits when the
+    // workspace is deeply nested.
+    let socket_dir = tempfile::Builder::new().prefix("hick-trace-").tempdir()?;
+    let port = socket_dir.path().join("port");
+    let port = port.to_str().context("Diagnostic port path must be UTF-8")?;
+    ensure!(!port.contains([',', ';']), "Diagnostic port path contains a separator");
+    let scratch = plan.report.parent().context("Profile scratch directory unavailable")?;
+    let mut helpers = VstestHelpers::new();
+    let prepare = prepare_vstest_assembly(&launch.manifest, scratch, &mut helpers, |argv| async move {
+        let output = crate::coverage::execute_report_export(&argv, cwd).await?;
+        ensure!(output.code == Some(0), "VSTest preparation failed: {}", output.text.trim());
+        output.report_stdout.context("VSTest preparation did not return stdout")
+    });
+    let mut test = tokio::select! {
+        prepared = prepare => prepared?,
+        _ = &mut *stop => bail!("Profiling stopped while preparing the VSTest assembly"),
+    }.context("The selected project is not a supported VSTest project")?;
+    test.extend(["--profile".into(), port.into()]);
+    test.extend(plan.arguments.iter().cloned());
+
+    let trace: Vec<_> = plan.profile.argv.iter().map(|arg| arg.replace("{diagnostic-port}", port)).collect();
+    run.environment["launch"] = json!({"argv":trace, "test_argv":test, "cwd":cwd});
+    let (stop_trace, trace_rx) = oneshot::channel();
+    let (stop_tests, tests_rx) = oneshot::channel();
+    let trace = crate::coverage::execute_collector_first(&trace, cwd, trace_rx);
+    let tests = crate::coverage::execute(&test, cwd, Some(tests_rx));
+    tokio::pin!(trace, tests);
+
+    let (trace, tests, stopped) = tokio::select! {
+        traces = &mut trace => {
+            let tests = finish_profile_process(tests.as_mut(), stop_tests, stop, traces.as_ref().is_ok_and(|trace| trace.code == Some(0))).await;
+            (traces, tests, false)
+        }
+        outcome = &mut tests => {
+            let trace = finish_profile_process(trace.as_mut(), stop_trace, stop, outcome.is_ok()).await;
+            (trace, outcome, false)
+        }
+        _ = &mut *stop => {
+            let _ = stop_tests.send(());
+            let _ = stop_trace.send(());
+            let (trace, tests) = tokio::join!(&mut trace, &mut tests);
+            (trace, tests, true)
+        }
+    };
+    let trace = trace?;
+    let tests = tests?;
+    let text = format!("{}\n{}", tests.text, trace.text);
+    if trace.code != Some(0) && !stopped {
+        run.output = text;
+        bail!("Could not collect the VSTest host's trace");
+    }
+    Ok(crate::coverage::Output {
+        code: tests.code,
+        stop_requested: stopped || tests.stop_requested || trace.stop_requested,
+        text,
+        report_stdout: None,
+    })
+}
+
+#[cfg(unix)]
+async fn finish_profile_process(
+    mut process: std::pin::Pin<&mut impl std::future::Future<Output = Result<crate::coverage::Output>>>,
+    sender: oneshot::Sender<()>,
+    stop: &mut oneshot::Receiver<()>,
+    wait_for_exit: bool,
+) -> Result<crate::coverage::Output> {
+    if wait_for_exit {
+        tokio::select! {
+            result = process.as_mut() => return result,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
+            _ = stop => {},
+        }
+    }
+    let _ = sender.send(());
+    process.await
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -480,7 +588,7 @@ async fn collect(
             cwd = launch.manifest.parent().context("Profiling project has no directory")?;
         }
         let argument = match &launch.program {
-            ProjectProgram::SelectedDirectory => None,
+            ProjectProgram::SelectedDirectory | ProjectProgram::VstestHost => None,
             ProjectProgram::Build { framework, artifact_argument } => {
                 let mut on_output = |_| {};
                 let artifact = tokio::select! {
@@ -507,7 +615,9 @@ async fn collect(
         if let Some(argument) = argument {
             plan.profile.argv.push(argument);
         }
-        plan.profile.argv.extend(plan.arguments);
+        if !matches!(launch.program, ProjectProgram::VstestHost) {
+            plan.profile.argv.append(&mut plan.arguments);
+        }
         run.environment["launch"] = json!({
             "argv": plan.profile.argv,
             "cwd": cwd,
@@ -515,7 +625,13 @@ async fn collect(
     }
     let collector_first = plan.profile.launch.as_ref()
         .is_some_and(|launch| launch.interrupt_collector_first);
-    let output = if collector_first {
+    let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost));
+    let output = if let Some(launch) = test_host {
+        #[cfg(unix)]
+        { collect_vstest(run, launch, cwd, &plan, &mut stop).await? }
+        #[cfg(not(unix))]
+        { let _ = launch; bail!("VSTest profiling requires Unix diagnostic sockets"); }
+    } else if collector_first {
         crate::coverage::execute_collector_first(&plan.profile.argv, cwd, stop).await?
     } else {
         crate::coverage::execute(&plan.profile.argv, cwd, Some(stop)).await?
