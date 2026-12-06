@@ -297,6 +297,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [requestedPath] = useState(() => new URLSearchParams(window.location.search).get("path"));
   const workspaceIdentity=useRef(workspaceRoot);workspaceIdentity.current=workspaceRoot;
   const [showEverywhere, setShowEverywhere] = useState(false);
+  const [profileMemberSearch, setProfileMemberSearch] = useState<{ name: string; scope: string } | null>(null);
   const [showProblems, setShowProblems] = useState(false);
   const [buildProblems, setBuildProblems] = useState<BuildProblemsInput>();
   const [showWorkspaceSearch, setShowWorkspaceSearch] = useState(false);
@@ -327,6 +328,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const owner = agentOwner.current, agent = owner.session;
   const agentCurrent = () => connectedNow.current && agentOwner.current === owner;
   const overlayCurrent = () => connectedNow.current && overlayWorkspace() === overlayScope;
+  const searchProfileMember = (name: string) => {
+    if (!overlayCurrent()) return;
+    setProfileMemberSearch({ name, scope: overlayScope });
+    setShowEverywhere(true);
+  };
   const performanceOpen = performanceScope === overlayScope && overlayCurrent();
   const togglePerformance = usePerformanceToggle(
     performanceOpen, open => setPerformanceScope(open ? overlayScope : null),
@@ -859,6 +865,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
           open={openFileVisit} coverage={coverageTree} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
             acquire: file => buffers.open(file),
             built: setBuildProblems,
+            searchProfileMember,
             saved: path => {
               const project = buffers.values.get(path);
               return !project || (!project.dirty && !project.saving && !project.resourceDeleted);
@@ -1032,7 +1039,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       }}
       resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} /></div>
     {performanceOpen && createPortal(
-      <PerformancePanel key={overlayScope} close={() => setPerformanceScope(null)} />, document.body)}
+      <PerformancePanel key={overlayScope} searchMember={searchProfileMember} close={() => setPerformanceScope(null)} />, document.body)}
     <SimpleCoverageView key={`coverage:${overlayScope}`} visible={showCoverage} workspace={overlayScope} path={buffer?.file.path??null} language={buffer?.file.language??"unsupported"} close={navigated=>{setShowCoverage(false);if(!navigated&&buffer)editorForBuffer(buffer)?.view.focus();}} navigate={async(location:CoverageSourceNavigation,current)=>{
       const originCurrent = () => overlayCurrent() && current();
       if (!originCurrent()) return false;
@@ -1069,7 +1076,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         openFolderReadme(folder ? folder.children ?? [] : workspaceFiles, overlayCurrent);
       }}
     />}
-    <SearchEverywhereView visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
+    <SearchEverywhereView memberRequest={profileMemberSearch?.scope === overlayScope ? profileMemberSearch : undefined} visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) editorForBuffer(buffer)?.view.focus(); }} />
     {newProjectScope !== null && newProjectScope === overlayScope && <NewProjectDialog
       key={newProjectScope} current={overlayCurrent}
@@ -1202,6 +1209,7 @@ type ProjectTreeActions = {
   saved: (path: string) => boolean;
   acquire: (file: FileNode) => Promise<Buffer>;
   built: (input: BuildProblemsInput) => void;
+  searchProfileMember: (name: string) => void;
 };
 
 type ProjectPackage = { name: string; requirement: string | null; conditions: string[] };
@@ -1645,7 +1653,7 @@ function Tree({ nodes, open, projectActions, coverage }: {
       {node.project_members && <ProjectFileReading file={node} kind="projects" actions={projectActions} open={open} />}
       {node.project_packages && <ProjectFileReading file={node} kind="packages" actions={projectActions} open={open} />}
       {node.project_profile && <PerformanceTools key={projectActions.workspace}
-        path={node.path} contextual disabled={!projectActions.workspace || !projectActions.saved(node.path)} />}
+        path={node.path} searchMember={projectActions.searchProfileMember} contextual disabled={!projectActions.workspace || !projectActions.saved(node.path)} />}
     </span>}</li>;
   })}</ul>;
 }

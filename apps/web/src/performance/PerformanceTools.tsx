@@ -32,13 +32,13 @@ export function usePerformanceToggle(
   return () => invoke(id);
 }
 
-export function PerformanceTools({ path, contextual = false, disabled = false }: { path?: string | null; contextual?: boolean; disabled?: boolean }) {
+export function PerformanceTools({ path, contextual = false, disabled = false, searchMember }: { path?: string | null; contextual?: boolean; disabled?: boolean; searchMember?: (name: string) => void }) {
   const [open, setOpen] = useState(false);
   const toggle = usePerformanceToggle(open, setOpen, path ?? null, disabled);
   return <><button type="button" className={contextual ? undefined : "btn"} disabled={disabled} aria-haspopup="dialog"
     aria-label={contextual ? `Profile ${path}` : undefined}
     title={contextual ? (disabled ? "Save the project before profiling" : "Performance profiles") : undefined}
-    onClick={() => { void toggle(); }}>{contextual ? "◷" : "Performance profiles"}</button>{open && createPortal(<PerformancePanel initialPath={path ?? "."} close={() => setOpen(false)} />, document.body)}</>;
+    onClick={() => { void toggle(); }}>{contextual ? "◷" : "Performance profiles"}</button>{open && createPortal(<PerformancePanel initialPath={path ?? "."} searchMember={searchMember} close={() => setOpen(false)} />, document.body)}</>;
 }
 interface ProfileComparison {
   left: string;
@@ -65,7 +65,17 @@ function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
   return {path,line,source,mapped:!!mapping};
 }
 
-export function PerformancePanel({ initialPath = ".", close }: { initialPath?: string; close: () => void }) {
+// Extract the final identifier of recognizable qualified function names.
+// Search results are workspace declarations, never coordinates from the trace.
+function memberQuery(name: string) {
+  return name.split("(", 1)[0].trim().match(/(?:\.|::)([\p{L}_][\p{L}\p{N}_]*)$/u)?.[1];
+}
+
+export function PerformancePanel({ initialPath = ".", close, searchMember }: {
+  initialPath?: string;
+  close: () => void;
+  searchMember?: (name: string) => void;
+}) {
   const live = useRef(true);
   const operation = useRef(0);
   const historyRequest = useRef(0);
@@ -196,6 +206,7 @@ export function PerformancePanel({ initialPath = ".", close }: { initialPath?: s
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
           <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
             const target = profileTarget(selected, row.frame);
+            const query = !target && searchMember ? memberQuery(row.frame.name) : undefined;
             return <tr key={index}>
               <td><button className="coverage-link" disabled={!target}
                 title={!target ? "This frame has no captured source location." : undefined}
@@ -208,7 +219,10 @@ export function PerformancePanel({ initialPath = ".", close }: { initialPath?: s
                   closePanel();
                   openLocation(target.path, target.line, undefined, true, target.source);
                 }}>{row.frame.name} · {row.frame.file ?? "native/unresolved"}:{row.frame.line ?? "unknown"}
-                {target?.mapped ? " → document" : target ? "" : " · unresolved source"}</button></td>
+                {target?.mapped ? " → document" : target ? "" : " · unresolved source"}</button>
+                {query && searchMember && <button type="button" className="coverage-link"
+                  onClick={() => { closePanel(); searchMember(query); }}>Search workspace for {query}</button>}
+              </td>
               <td>{row.self_weight.toPrecision(5)}</td><td>{row.inclusive_weight.toPrecision(5)}</td>
               <td>{row.samples ?? "unavailable"}</td><td>{row.total_calls ?? "unavailable"} / {row.primitive_calls ?? "unavailable"}</td>
             </tr>;

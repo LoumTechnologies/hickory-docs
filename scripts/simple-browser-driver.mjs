@@ -1542,14 +1542,19 @@ try {
             if (await row.count()) break;
           }
           await expect(row.first().getByRole("cell", { name: "unavailable / unavailable", exact: true })).toBeVisible();
-          await expect(row.first().getByRole("button")).toBeDisabled();
+          await expect(row.first().getByRole("button", { name: /App\.Hot/ })).toBeDisabled();
           const inclusiveWeight = Number(await row.first().getByRole("cell").nth(2).innerText());
           expect(inclusiveWeight).toBeGreaterThan(0);
 
           const evidence = panel.locator("details").filter({ has: page.getByText("Environment, source identity and original evidence", { exact: true }) });
           await evidence.locator("summary").click();
           value = JSON.parse(await evidence.locator("pre").first().innerText());
-          await panel.getByRole("button", { name: "Close", exact: true }).click();
+          await row.first().getByRole("button", { name: "Search workspace for Hot", exact: true }).click();
+          await panel.waitFor({ state: "detached" });
+          const search = page.getByRole("dialog", { name: "Search Everywhere", exact: true });
+          await expect(search.getByRole("combobox", { name: "Search scope", exact: true })).toHaveValue("member");
+          await expect(search.getByRole("combobox", { name: "Search files, types, members and actions", exact: true })).toHaveValue("Hot");
+          await search.getByRole("button", { name: "Close Search Everywhere", exact: true }).click();
           break;
         }
         case "performance-capture-python": {

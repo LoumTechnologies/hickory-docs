@@ -7,10 +7,17 @@ import type {WorkspaceCommand} from "./WorkspaceCommands";
 import {useWorkspaceAnalysisRunner} from "./WorkspaceLanguages";
 import {everywhereTargets,searchEverywhere,type SearchKind,type SearchTarget} from "./SearchEverywhere";
 import {openLocation} from "../lib/revealLine";
-export function SearchEverywhereView({visible,setVisible,buffers,files,analysis,commands,openFile,focusCurrent}:{visible:boolean;setVisible:(value:boolean)=>void;buffers:Buffers;files:FileNode[];analysis:WorkspaceAnalysis;commands:WorkspaceCommand[];openFile:(path:string)=>void;focusCurrent:()=>void}) {
+export function SearchEverywhereView({visible,setVisible,buffers,files,analysis,commands,openFile,focusCurrent,memberRequest}:{memberRequest?:{name:string};visible:boolean;setVisible:(value:boolean)=>void;buffers:Buffers;files:FileNode[];analysis:WorkspaceAnalysis;commands:WorkspaceCommand[];openFile:(path:string)=>void;focusCurrent:()=>void}) {
   useSyncExternalStore(analysis.subscribe,analysis.snapshot);
   const [query,setQuery]=useState(""),[kind,setKind]=useState<SearchKind|"all">("all"),[selected,setSelected]=useState(0),[notice,setNotice]=useState("");const input=useRef<HTMLInputElement>(null);
   const run=useWorkspaceAnalysisRunner(analysis,buffers,files);
+  useEffect(() => {
+    if (!memberRequest) return;
+    setQuery(memberRequest.name);
+    setKind("member");
+    setSelected(0);
+    setNotice("");
+  }, [memberRequest]);
   useEffect(()=>{if(visible)input.current?.focus();},[visible]);
   useEffect(()=>{const key=(event:KeyboardEvent)=>{const primary=navigator.platform.includes("Mac")?event.metaKey:event.ctrlKey;if(primary&&!event.shiftKey&&!event.altKey&&event.key.toLowerCase()==="p"&&!event.isComposing){event.preventDefault();event.stopPropagation();setVisible(true);}};window.addEventListener("keydown",key);return()=>window.removeEventListener("keydown",key);},[setVisible]);
   useEffect(()=>{if(visible)document.getElementById(`simple-everywhere-${selected}`)?.scrollIntoView?.({block:"nearest"});},[selected,visible]);

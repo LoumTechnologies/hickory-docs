@@ -61,7 +61,9 @@ retained result, and that no generated program is written into the workspace. Us
 project's profiler from its Files row. The fixture selects Release, checks
 literal argument boundaries, and looks for the measured managed method in
 the sampled scopes. A symbol without captured coordinates has a disabled
-source button, and sample counts leave call counts unavailable.
+source button, and sample counts leave call counts unavailable. The separate
+workspace search opens with the managed method name and member scope while
+leaving the editor geometry and source intact.
 
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
