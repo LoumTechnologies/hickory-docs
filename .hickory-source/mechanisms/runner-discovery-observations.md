@@ -99,7 +99,8 @@ async fn vstest_source_locations(
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("sln" | "slnx"))
     }
     let manifests = if let Some(manifest) = manifest {
-        validate_solution_filter(root, manifest, files)?.members
+        let inventory = validate_dotnet_manifest(root, manifest, files)?;
+        if is_project(manifest) { vec![manifest.to_owned()] } else { inventory.members }
     } else {
         let names = files.keys().filter(|path| root.join(path).parent() == Some(project));
         let solutions = names.clone().filter(|path| is_solution(path)).collect::<Vec<_>>();
@@ -195,7 +196,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     let metadata = config(project)?;
     let before = snapshot(root)?;
     if let Some(manifest) = manifest {
-        validate_solution_filter(root, manifest, &before)?;
+        validate_dotnet_manifest(root, manifest, &before)?;
     }
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
@@ -233,7 +234,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     } else {
         let mut command = commands::discovery(project, language)?;
         if let Some(manifest) = manifest {
-            command.insert(2, root.join(manifest).to_str().context("Solution filter path must be UTF-8")?.into());
+            command.insert(2, root.join(manifest).to_str().context(".NET manifest path must be UTF-8")?.into());
         }
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
         #[allow(unused_mut)]

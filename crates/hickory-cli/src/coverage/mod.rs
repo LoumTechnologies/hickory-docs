@@ -136,27 +136,28 @@ fn config(project: &Path) -> Result<Config> {
     }
     serde_json::from_str(&std::fs::read_to_string(file)?).context("Invalid .hick-tests.json")
 }
-// Keep explicit filter scope separate from the directory used to execute
+// Keep explicit .NET manifest scope separate from the directory used to execute
 // tools and resolve relative source paths. Directory requests keep their
 // existing runner selection.
-fn solution_filter(request: &Request) -> Option<&str> {
+fn dotnet_manifest(request: &Request) -> Option<&str> {
     (uses_vstest_coverlet(&request.language)
-        && Path::new(&request.path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("slnf")))
+        && matches!(Path::new(&request.path).extension().and_then(|ext| ext.to_str()),
+            Some("csproj" | "fsproj" | "vbproj" | "sln" | "slnx" | "slnf")))
         .then_some(request.path.as_str())
 }
 
-fn validate_solution_filter(
+fn validate_dotnet_manifest(
     root: &Path, manifest: &str, sources: &BTreeMap<String, String>,
 ) -> Result<hick_plugins::ProjectMembership> {
     let path = safe_path(root, manifest)?;
     ensure!(path == root.join(manifest) && path.is_file() && store::relative(root, &path) == manifest,
-        "Choose an ordinary saved solution filter by its workspace-relative path");
+        "Choose an ordinary saved .NET manifest by its workspace-relative path");
     let inventory = hick_plugins::project_membership(root, Path::new(manifest))?;
-    ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved solution filter changed or is outside the source snapshot");
+    ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved .NET manifest changed or is outside the source snapshot");
     let plan = hick_plugins::project_members_build_operation(root, Path::new(manifest), &inventory.manifest_hash,
         None, hick_plugins::ProjectBuildOperation::Test)?;
     ensure!(!plan.argv.iter().any(|argument| argument == "--solution"),
-        "Coverage for solution filters requires VSTest with Coverlet");
+        "Coverage for .NET manifests requires VSTest with Coverlet");
     Ok(inventory)
 }
 
@@ -172,11 +173,11 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     if p.is_dir() {
         return Ok(p);
     }
-    if solution_filter(request).is_some() {
-        ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved solution filter");
+    if dotnet_manifest(request).is_some() {
+        ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved .NET manifest");
         ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run"),
-            "This action does not accept a solution filter");
-        return Ok(p.parent().context("Missing solution filter directory")?.to_owned());
+            "This action does not accept a .NET manifest");
+        return Ok(p.parent().context("Missing .NET manifest directory")?.to_owned());
     }
     if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover" | "run") {
         return Ok(p.ancestors().skip(1).take_while(|directory| directory.starts_with(root))
@@ -220,7 +221,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover" => {
             let project = project(&root, &request)?;
-            discovery::inspect(&root, &project, &request.language, solution_filter(&request), request.source_locations.unwrap_or(true)).await
+            discovery::inspect(&root, &project, &request.language, dotnet_manifest(&request), request.source_locations.unwrap_or(true)).await
         }
         "run" | "manual-start" => {
             let project = project(&root, &request)?;
@@ -346,7 +347,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover-source" => {
             let project = project(&root, &request)?;
-            discovery::inspect_vstest_locations(&root, &project, &request.language, solution_filter(&request)).await
+            discovery::inspect_vstest_locations(&root, &project, &request.language, dotnet_manifest(&request)).await
         }
         "compare" => {
             let a = store::load(&root, id(&request)?)?;
@@ -425,7 +426,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             if let Some(manifest) = previous.manifest.as_deref() {
                 ensure!(record.manifest.as_deref() == Some(manifest)
                     && previous.identity.source_hashes.get(manifest) == record.identity.source_hashes.get(manifest),
-                    "The saved solution filter changed. Run the current tests before replaying failures.");
+                    "The saved .NET manifest changed. Run the current tests before replaying failures.");
             }
             let plan = exact::prepare(&root, &project, &mut record, &previous).await?;
             store::save(&root, &record)?;

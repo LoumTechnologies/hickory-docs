@@ -117,6 +117,14 @@ it.each([false, true])("opens coverage with an active solution filter (embedded=
     action:"discover", path, language:"csharp", source_locations:false,
   }));
 });
+it.each([["Project.csproj", "csharp"], ["Project.fsproj", "fsharp"], ["Project.vbproj", "vb"], ["All.slnx", "csharp"]])(
+  "opens %s with its .NET coverage runner", (path, language) => {
+    const surface = client(async () => ({runs:[]}));
+    render(<CoveragePanel close={() => {}} client={surface} initialLanguage="xml" initialPath={path}/>);
+    expect((screen.getByLabelText("Project or source file") as HTMLInputElement).value).toBe(path);
+    expect((screen.getByLabelText("Language") as HTMLSelectElement).value).toBe(language);
+  },
+);
 it.each([false, true])("shows .NET names before source and guards the later snapshot (changed=%s)", async changed => {
   const run = record("a");
   const initial: CoverageDiscovery = {

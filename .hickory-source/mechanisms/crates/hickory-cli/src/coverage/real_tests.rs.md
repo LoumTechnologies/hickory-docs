@@ -1007,10 +1007,25 @@ async fn solution_filter_coverage_preserves_scope_in_discovery_collection_and_re
     assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
     assert!(!root.join("Excluded/bin").exists());
 
+    // A neighboring project makes the folder an ambiguous dotnet test
+    // target. The explicit project still finds and runs its own tests.
+    std::fs::write(root.join("Selected/Neighbor.csproj"), "<Project />").unwrap();
+    let selected = "Selected/Selected.csproj";
+    let listed = dispatch(&root, req(json!({"action":"discover","path":selected,"language":"csharp","source_locations":false}))).await.unwrap();
+    assert_eq!(listed["manifest"], selected);
+    assert_eq!(listed["tests"].as_array().unwrap().len(), 2, "{listed}");
+    let started = dispatch(&root, req(json!({"action":"run","path":selected,"language":"csharp"}))).await.unwrap();
+    let run_project = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run_project["status"], "failed", "{run_project}");
+    assert_eq!(run_project["identity"]["scope"], selected);
+    assert!(run_project["evidence"]["report"]["files"].get("Product/Product.cs").is_some(), "{run_project}");
     std::fs::write(root.join(manifest), filter.replace("Selected/Selected", "Excluded/Excluded")).unwrap();
     let error = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
-    assert!(error.to_string().contains("solution filter changed"), "{error:#}");
+    assert!(error.to_string().contains(".NET manifest changed"), "{error:#}");
     assert!(!root.join("Excluded/bin").exists());
+    let solution = dispatch(&root, req(json!({"action":"discover","path":"All.slnx","language":"csharp","source_locations":false}))).await.unwrap();
+    assert_eq!(solution["manifest"], "All.slnx");
+    assert_eq!(solution["tests"].as_array().unwrap().len(), 3, "{solution}");
 }
 
 #[tokio::test]

@@ -340,9 +340,9 @@ pub(super) fn automated(
         }
     }
     if let Some(manifest) = record.manifest.as_deref() {
-        validate_solution_filter(root, manifest, &record.identity.source_hashes)?;
+        validate_dotnet_manifest(root, manifest, &record.identity.source_hashes)?;
         let path = root.join(manifest);
-        let path = path.to_str().context("Solution filter path must be UTF-8")?;
+        let path = path.to_str().context(".NET manifest path must be UTF-8")?;
         argv.insert(2, path.to_owned());
         version.insert(2, path.to_owned());
     }

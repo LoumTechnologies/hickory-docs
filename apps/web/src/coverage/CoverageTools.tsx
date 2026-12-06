@@ -31,8 +31,11 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const closeSurface=(navigated=false)=>{ticket.current++;close(navigated);};
   const [language, setLanguage] = useState(() => {
     const detected = coverageLanguage(initialLanguage);
-    // A .slnf is a .NET target even when the editor classifies its text as JSON.
-    return /\.slnf$/i.test(initialPath) && !dotnetLanguages.includes(detected) ? "csharp" : detected;
+    // The saved manifest determines the runner even if its text is XML or JSON.
+    if (/\.fsproj$/i.test(initialPath)) return "fsharp";
+    if (/\.vbproj$/i.test(initialPath)) return "vb";
+    if (/\.csproj$/i.test(initialPath)) return "csharp";
+    return /\.sln[xf]?$/i.test(initialPath) && !dotnetLanguages.includes(detected) ? "csharp" : detected;
   });
   const [path, setPath] = useState(()=>coverageRunners.includes(language) ? initialPath : ".");
   const [runs, setRuns] = useState<CoverageRun[]>([]), [selected, setSelected] = useState<CoverageRun | null>(null);

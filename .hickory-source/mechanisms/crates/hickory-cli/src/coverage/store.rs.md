@@ -264,7 +264,7 @@ pub(super) fn new_record(root: &Path, project: &Path, request: &Request) -> Resu
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
         project: relative(root, project),
-        manifest: solution_filter(request).map(str::to_owned),
+        manifest: dotnet_manifest(request).map(str::to_owned),
         language: request.language.clone(),
         group,
         metadata,
@@ -273,7 +273,7 @@ pub(super) fn new_record(root: &Path, project: &Path, request: &Request) -> Resu
             collector: "pending".into(),
             version: "unknown".into(),
             configuration: String::new(),
-            scope: solution_filter(request).map_or_else(|| relative(root, project), str::to_owned),
+            scope: dotnet_manifest(request).map_or_else(|| relative(root, project), str::to_owned),
             source_hashes: snapshot(root)?,
         },
         argv: vec![],
