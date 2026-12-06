@@ -1257,6 +1257,7 @@ pub enum ProjectBuildOperation {
     Publish,
     Pack,
     Test,
+    Analyze,
 }
 
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
@@ -1327,6 +1328,7 @@ pub struct ProjectMembership {
     pub can_publish: bool,
     pub can_pack: bool,
     pub can_test: bool,
+    pub can_analyze: bool,
     pub test_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub pack_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub can_edit_members: bool,
@@ -1368,6 +1370,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_publish: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Publish, source).is_some()),
         can_pack: pack.is_some(),
         can_test: test.is_some(),
+        can_analyze: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Analyze, source).is_some()),
         test_configurations: test.and_then(|entry| entry.configurations)
             .map(|read| read(extension, source)).transpose()?,
         pack_configurations: pack.and_then(|entry| entry.configurations)
@@ -1524,7 +1527,7 @@ pub fn project_members_build_operation(
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack | ProjectBuildOperation::Test => build.additional_command(operation, &source)
+        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack | ProjectBuildOperation::Test | ProjectBuildOperation::Analyze => build.additional_command(operation, &source)
             .map(|entry| entry.command)
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer {operation:?}"))?,
     };

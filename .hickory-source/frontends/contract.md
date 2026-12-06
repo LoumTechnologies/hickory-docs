@@ -665,7 +665,10 @@ Both languages report suite results in the project terminal.
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
 build products. Positioned Swift compiler messages appear in Problems.
 **Test** on `pubspec.yaml` runs the selected package’s Dart or Flutter tests according
-to the pubspec’s SDK declarations and Flutter configuration.
+to the pubspec’s SDK declarations and Flutter configuration. **Analyze**
+runs the Dart analyzer against the selected package and reports positioned
+diagnostics in Problems. Flutter analysis uses the existing package
+resolution and prefers the Dart executable bundled with its SDK.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to

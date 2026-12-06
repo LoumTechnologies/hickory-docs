@@ -125,7 +125,7 @@ final class ParityTests: XCTestCase {
     func testStandaloneBuildRequestKeepsTheInspectedFramework() throws {
         let hash = String(repeating: "a", count: 64)
         let wire = Data("""
-        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"can_test":true,"last_test":{"terminal":"prior-test","title":"Test","exit_code":9},"test_configurations":[{"configuration":"verify","platform":"Workflow"}],"pack_configurations":[{"configuration":"archive","platform":"Workflow"}],"members":["App.csproj"],
+        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"can_test":true,"can_analyze":true,"last_test":{"terminal":"prior-test","title":"Test","exit_code":9},"test_configurations":[{"configuration":"verify","platform":"Workflow"}],"pack_configurations":[{"configuration":"archive","platform":"Workflow"}],"members":["App.csproj"],
          "configurations":[{"configuration":"Release","platform":"AnyCPU","framework":"net10.0"}]}
         """.utf8)
         let reading = try JSONDecoder().decode(NativeProjectMembership.self, from: wire)
@@ -149,6 +149,8 @@ final class ParityTests: XCTestCase {
         let rerun = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: nil, operation: .test, repeatTest: reading.last_test?.terminal)
         XCTAssertEqual(rerun["repeat_test"] as? String, "prior-test")
         XCTAssertNil(rerun["configuration"])
+        let analyze = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: nil, operation: .analyze)
+        XCTAssertEqual(analyze["operation"] as? String, "analyze")
         XCTAssertEqual((test["configuration"] as? [String: String])?["configuration"], "verify")
         XCTAssertThrowsError(try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: archive, operation: .test))
         XCTAssertEqual((publish["configuration"] as? [String: String])?["framework"], "net10.0")

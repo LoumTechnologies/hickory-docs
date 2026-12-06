@@ -452,7 +452,7 @@ fn typescript_project_command(
         ProjectBuildOperation::Build => {}
         ProjectBuildOperation::Rebuild => argv.push("--force".into()),
         ProjectBuildOperation::Clean => argv.push("--clean".into()),
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack | ProjectBuildOperation::Test => anyhow::bail!("TypeScript artifact commands are unavailable through project builds"),
+        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack | ProjectBuildOperation::Test | ProjectBuildOperation::Analyze => anyhow::bail!("This TypeScript compiler configuration does not offer the selected action"),
     }
     Ok((cwd.to_owned(), argv).into())
 }

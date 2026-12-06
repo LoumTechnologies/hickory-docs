@@ -331,6 +331,7 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         ProjectBuildOperation::Pack => &["package"],
         ProjectBuildOperation::Publish => anyhow::bail!("Maven Publish is unavailable through project builds"),
         ProjectBuildOperation::Test => &["test"],
+        ProjectBuildOperation::Analyze => anyhow::bail!("This Maven manifest does not expose Analyze"),
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
@@ -871,6 +872,7 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         ProjectBuildOperation::Pack => argv.push("assemble".into()),
         ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
         ProjectBuildOperation::Test => argv.push("test".into()),
+        ProjectBuildOperation::Analyze => anyhow::bail!("This Gradle manifest does not expose Analyze"),
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())

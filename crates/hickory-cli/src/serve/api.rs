@@ -608,7 +608,7 @@ pub async fn project_members(
         "last_test": last_test,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
         "configurations": reading.configurations, "can_rebuild": reading.can_rebuild, "can_clean": reading.can_clean,
-        "can_test": reading.can_test, "test_configurations": reading.test_configurations,
+        "can_test": reading.can_test, "can_analyze": reading.can_analyze, "test_configurations": reading.test_configurations,
         "can_publish": reading.can_publish, "can_pack": reading.can_pack, "pack_configurations": reading.pack_configurations,
         "can_edit_members": reading.can_edit_members,
     })))
@@ -962,6 +962,7 @@ pub async fn build_project_members(
         ProjectBuildOperation::Publish => "Publish",
         ProjectBuildOperation::Pack => "Pack",
         ProjectBuildOperation::Test => "Test",
+        ProjectBuildOperation::Analyze => "Analyze",
     };
     let sources = if request.operation == ProjectBuildOperation::Clean {
         None

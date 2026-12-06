@@ -211,7 +211,7 @@ struct NativeBuildReport: Decodable {
 }
 
 enum NativeProjectOperation: String, CaseIterable {
-    case build, rebuild, clean, publish, pack, test
+    case build, rebuild, clean, publish, pack, test, analyze
 }
 
 struct NativeProjectMembership: Decodable {
@@ -250,6 +250,7 @@ struct NativeProjectMembership: Decodable {
     let can_pack: Bool?
     let pack_configurations: [Configuration]?
     let can_test: Bool?
+    let can_analyze: Bool?
     let test_configurations: [Configuration]?
     let last_test: TestTerminal?
 
@@ -262,12 +263,13 @@ struct NativeProjectMembership: Decodable {
         case .publish: return can_publish == true
         case .pack: return can_pack == true
         case .test: return can_test == true
+        case .analyze: return can_analyze == true
         }
     }
 
     var editHash: String? { can_edit_members == true ? guardedHash : nil }
     var buildHash: String? {
-        [can_build, can_rebuild, can_clean, can_publish, can_pack, can_test].contains(true) ? guardedHash : nil
+        [can_build, can_rebuild, can_clean, can_publish, can_pack, can_test, can_analyze].contains(true) ? guardedHash : nil
     }
 
     private var guardedHash: String? {

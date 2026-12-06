@@ -193,6 +193,7 @@ enum class NativeProjectOperation(val wire: String, val label: String) {
     PUBLISH("publish", "Publish"),
     PACK("pack", "Pack"),
     TEST("test", "Test"),
+    ANALYZE("analyze", "Analyze"),
 }
 
 data class NativeProjectTestTerminal(val id: String, val exitCode: Int?)
@@ -211,6 +212,7 @@ data class NativeProjectMembership(
     val canTest: Boolean = false,
     val testConfigurations: List<NativeBuildConfiguration>? = null,
     val lastTest: NativeProjectTestTerminal? = null,
+    val canAnalyze: Boolean = false,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> canBuild
@@ -219,6 +221,7 @@ data class NativeProjectMembership(
         NativeProjectOperation.PUBLISH -> canPublish
         NativeProjectOperation.PACK -> canPack
         NativeProjectOperation.TEST -> canTest
+        NativeProjectOperation.ANALYZE -> canAnalyze
     }
 }
 
@@ -461,11 +464,11 @@ class Engine(address: String) {
             NativeProjectTestTerminal(id, (test.opt("exit_code") as? Number)?.toInt())
         }
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
-            hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack", "can_test").any { wire.opt(it) == true } },
+            hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack", "can_test", "can_analyze").any { wire.opt(it) == true } },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
             wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"),
-            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest)
+            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest, wire.opt("can_analyze") == true)
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,

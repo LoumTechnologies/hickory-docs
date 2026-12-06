@@ -1126,6 +1126,7 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         ProjectBuildOperation::Pack => &["dotnet", "pack", "--nologo"],
         ProjectBuildOperation::Test if mtp => &["dotnet", "test"],
         ProjectBuildOperation::Test => &["dotnet", "test", "--nologo"],
+        ProjectBuildOperation::Analyze => anyhow::bail!("This .NET manifest does not expose Analyze"),
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {

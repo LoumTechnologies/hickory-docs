@@ -1349,6 +1349,7 @@ type ProjectReading = {
   can_publish?: boolean;
   can_pack?: boolean;
   can_test?: boolean;
+  can_analyze?: boolean;
   last_test?: { terminal: string; title: string; exit_code: number | null } | null;
   test_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   pack_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
@@ -1538,7 +1539,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "pack" | "test" | "restore" | "resolve" | "check-updates" | "update-report", repeatTest?: string) {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "pack" | "test" | "analyze" | "restore" | "resolve" | "check-updates" | "update-report", repeatTest?: string) {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
@@ -1548,6 +1549,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
       || (action === "publish" && !result.can_publish)
       || (action === "pack" && !result.can_pack)
       || (action === "test" && !result.can_test)
+      || (action === "analyze" && !result.can_analyze)
       || (action === "resolve" && !result.can_resolve)
       || (action === "check-updates" && !result.can_check_updates)
       || (action === "update-report" && !result.can_read_updates)) return;
@@ -1568,7 +1570,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         }
         return;
       }
-      const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish" || action === "pack" || action === "test";
+      const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish" || action === "pack" || action === "test" || action === "analyze";
       const actionConfigurations = action === "pack" ? result.pack_configurations
         : action === "test" ? result.test_configurations : null;
       const selected = actionConfigurations ? (action === "pack" ? packChoice : testChoice) : buildChoice;
@@ -1750,7 +1752,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
       {result.can_test && result.last_test?.exit_code != null && <button type="button"
         disabled={restoring || !actions.saved(file.path)}
         onClick={() => void startManifestCommand(result, "test", result.last_test?.terminal)}>Rerun last test</button>}
-      {(result.can_build || result.can_rebuild || result.can_clean || result.can_publish || result.can_pack || result.can_test) && <>
+      {(result.can_build || result.can_rebuild || result.can_clean || result.can_publish || result.can_pack || result.can_test || result.can_analyze) && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>
           <option value="">Default</option>
@@ -1790,6 +1792,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_test && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before testing"}
           onClick={() => void startManifestCommand(result, "test")}>Test</button>}
+        {result.can_analyze && <button type="button" disabled={restoring || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? undefined : "Save the manifest before analysis"}
+          onClick={() => void startManifestCommand(result, "analyze")}>Analyze</button>}
       </>}
       {restoreError && <p role="status">{restoreError}</p>}
     </>;

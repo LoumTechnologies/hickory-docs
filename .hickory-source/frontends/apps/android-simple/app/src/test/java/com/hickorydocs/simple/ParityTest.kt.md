@@ -319,7 +319,7 @@ class ParityTest {
             ]}""")
         }
         server.createContext("/api/project-members") {
-            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_edit_members":true,"can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"can_test":true,"last_test":{"terminal":"prior-test","title":"Test","exit_code":9},"test_configurations":[{"configuration":"verify","platform":"Workflow"}],
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_edit_members":true,"can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"can_test":true,"can_analyze":true,"last_test":{"terminal":"prior-test","title":"Test","exit_code":9},"test_configurations":[{"configuration":"verify","platform":"Workflow"}],
                 "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
         }
         server.createContext("/api/project-members/plan") {
@@ -414,6 +414,8 @@ class ParityTest {
             val rerun = posts.remove()
             assertEquals("prior-test", rerun.getString("repeat_test"))
             assertTrue(!rerun.has("configuration"))
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null, NativeProjectOperation.ANALYZE))
+            assertEquals("analyze", posts.remove().getString("operation"))
             assertTrue(runCatching {
                 engine.buildProjectMembers(manifest, workspace, reading.copy(canPublish = false), selected,
                     operation = NativeProjectOperation.PUBLISH)
