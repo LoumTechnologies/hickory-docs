@@ -6,6 +6,34 @@
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "mac-keymap-tests",
+      "output": "apps/apple-simple/Tests/WorkspaceCommandsTests.swift",
+      "page": ".hickory-source/frontends/workspace-commands-apple-tests.md",
+      "symbol": "Verify Mac shortcut presets and sequence dispatch",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "mac-keymap-sequences",
+      "output": "apps/apple-simple/Sources/WorkspaceCommandButton.swift",
+      "page": ".hickory-source/frontends/workspace-command-button-apple.md",
+      "symbol": "mac keymap sequences",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "mac-keymap-settings",
+      "output": "apps/apple-simple/Sources/WorkspaceCommandButton.swift",
+      "page": ".hickory-source/frontends/workspace-command-button-apple.md",
+      "symbol": "mac keymap settings",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "mac-keymap-bindings",
+      "output": "apps/apple-simple/Sources/WorkspaceCommandButton.swift",
+      "page": ".hickory-source/frontends/workspace-command-button-apple.md",
+      "symbol": "mac keymap bindings",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "mac-caret-language-tests",
       "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
       "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",

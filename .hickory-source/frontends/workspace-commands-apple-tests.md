@@ -28,5 +28,84 @@ import XCTest
 }
 </ui:copy>
 
-<ui:file path="apps/apple-simple/Tests/WorkspaceCommandsTests.swift"><ui:paste select="#simple-workspace-commands-apple-tests"/></ui:file>
+## Check the shortcuts alongside the command catalog
+
+A label is not enough to establish a usable preset. Verify every binding
+names a bundled or Mac command, every preset has unambiguous dispatch, and
+clearing or replacing a shortcut stays in the chosen preset. Sequence cases
+exercise mismatched keys, expiration, cancellation and an intervening key
+between Shift taps.
+
+<ui:copy id="mac-keymap-tests">
+
+#if os(macOS)
+import AppKit
+
+@MainActor final class MacShortcutTests: XCTestCase {
+    func testEveryPresetResolvesToKnownCommandsWithoutConflicts() {
+        let catalog = Set((SimpleCommandCatalog.descriptors + macEditorCommandDescriptors).map(\.id))
+        for preset in MacKeymap.allCases {
+            let bindings = preset.defaults
+            XCTAssertTrue(Set(bindings.keys).isSubset(of: catalog), preset.title)
+            for (id, binding) in bindings {
+                XCTAssertNil(preset.conflict(for: binding, command: id, overrides: [:]), "\(preset.title): \(id)")
+            }
+            XCTAssertNotEqual(bindings["editor.complete"], .unbound)
+        }
+        XCTAssertEqual(MacKeymap.vscode.defaults["shell.fileSearch"], .key("p", .command))
+        XCTAssertEqual(MacKeymap.jetbrains.defaults["symbol.actions"], .key("\r", .option))
+        XCTAssertEqual(MacKeymap.xcode.defaults["editor.complete"], .key("\\", .control))
+        XCTAssertEqual(MacKeymap.visualStudio.defaults["editor.complete"], .key("j", .control))
+    }
+
+    func testOverridesArePerPresetAndRejectNativeAndChordPrefixConflicts() throws {
+        let replacements: MacKeymap.Overrides = [
+            "vscode": ["editor.complete": .key(" ", [.control, .option]), "problem.next": .unbound],
+        ]
+        let decoded = MacKeymap.overrides(from: try JSONEncoder().encode(replacements))
+        XCTAssertEqual(MacKeymap.vscode.bindings(decoded)["editor.complete"], .key(" ", [.control, .option]))
+        XCTAssertEqual(MacKeymap.vscode.bindings(decoded)["problem.next"], MacKeyBinding.unbound)
+        XCTAssertEqual(MacKeymap.jetbrains.bindings(decoded)["editor.complete"], .key(" ", .control))
+        XCTAssertEqual(MacKeymap.visualStudio.conflict(for: .key("r", .control), command: "editor.complete", overrides: [:]), "symbol.rename")
+        XCTAssertNotNil(MacKeymap.xcode.conflict(for: .key("c", .command), command: "editor.complete", overrides: [:]))
+        XCTAssertTrue(MacKeymap.overrides(from: Data("invalid".utf8)).isEmpty)
+    }
+
+    func testTwoStepShortcutsRetireOnMismatchTimeoutOrCancellation() {
+        var route = MacKeySequence()
+        let map = MacKeymap.visualStudio.defaults
+        let k = MacKeyStroke("k", .control), d = MacKeyStroke("d", .control), x = MacKeyStroke("x", .control)
+        XCTAssertEqual(route.key(k, at: 0, bindings: map), .awaitingSecond)
+        XCTAssertEqual(route.key(d, at: 0.3, bindings: map), .command("document.format"))
+        XCTAssertEqual(route.key(k, at: 1, bindings: map), .awaitingSecond)
+        XCTAssertEqual(route.key(x, at: 1.3, bindings: map), .command("source.templates"))
+        XCTAssertEqual(route.key(k, at: 2, bindings: map), .awaitingSecond)
+        XCTAssertEqual(route.key(d, at: 3.5, bindings: map), .propagate)
+        XCTAssertEqual(route.key(k, at: 4, bindings: map), .awaitingSecond)
+        XCTAssertTrue(route.cancel())
+        XCTAssertEqual(route.key(d, at: 4.1, bindings: map), .propagate)
+        XCTAssertEqual(route.key(k, at: 5, bindings: map), .awaitingSecond)
+        XCTAssertEqual(route.key(MacKeyStroke("j", .control), at: 5.2, bindings: map), .propagate)
+        XCTAssertEqual(route.key(d, at: 5.3, bindings: map), .propagate)
+    }
+
+    func testDoubleShiftNeedsTwoTapsWithoutAnInterveningKey() {
+        var route = MacKeySequence()
+        XCTAssertFalse(route.shift(at: 0))
+        XCTAssertFalse(route.shift(at: 0.1))
+        route.releaseShift()
+        XCTAssertTrue(route.shift(at: 0.2))
+        route.releaseShift()
+        XCTAssertFalse(route.shift(at: 0.3))
+        route.resetShift()
+        route.releaseShift()
+        XCTAssertFalse(route.shift(at: 0.4))
+        route.releaseShift()
+        XCTAssertFalse(route.shift(at: 1))
+    }
+}
+#endif
+</ui:copy>
+
+<ui:file path="apps/apple-simple/Tests/WorkspaceCommandsTests.swift"><ui:paste select="#simple-workspace-commands-apple-tests"/><ui:paste select="#mac-keymap-tests"/></ui:file>
 </ui:doc>

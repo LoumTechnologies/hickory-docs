@@ -315,6 +315,7 @@ struct WorkspaceView: View {
         .onDisappear { workspace.debugger?.closeRecordedFence() }
         #if os(macOS)
         .background(WindowGuard(workspace: workspace))
+        .background(MacWorkspaceKeySequences(workspace: workspace, commands: { menuCommands }))
         .focusedSceneValue(\.simpleOpenDirectory, openDirectory)
         .focusedSceneValue(\.simpleNewWindow, newWindow)
         .onOpenURL { url in
@@ -330,6 +331,7 @@ struct WorkspaceView: View {
             } else {
                 Text("Welcome to Hickory Docs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 #if os(macOS)
+                MacKeyboardPresetPicker()
                 if LocalWorkspaceHost.isAvailable {
                     Button("Open or Create Directory…", action: openDirectory)
                         .buttonStyle(.borderedProminent)

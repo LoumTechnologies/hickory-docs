@@ -5464,6 +5464,25 @@ bytes, inode and modification time. See
 and
 `target/parity-rendered-android.sgYIt7/continuation-receipts/final-android-_u1dxqit/clangd-hierarchy/rendered-android-clangd-hierarchy.json`.
 
+## Use familiar shortcut presets on macOS
+
+The welcome screen offers Hickory Default, VS Code, JetBrains, Xcode and
+Visual Studio (Windows). The choice is optional and can change in Settings.
+Each preset uses existing workspace commands for completion, parameter hints,
+search, navigation, refactoring and debugging. A shortcut override belongs
+to its preset. A command remains reachable through the menu or command search
+when its shortcut is unassigned.
+
+Single strokes use native menu key equivalents. Visual Studio's two-step
+shortcuts require an editor with keyboard focus, and JetBrains opens Search
+Everywhere with two presses of Shift. A shortcut requests the same review
+or debugger eligibility checks as its menu command.
+
+The focused Mac checks verify command coverage, conflict-free presets,
+override persistence and isolation, sequence expiration and the existing
+workspace command and search behavior. See the
+[Mac keymap construction](workspace-command-button-apple.md#describe-the-preset-as-bindings-for-existing-commands).
+
 ## Request language help at the Mac caret
 
 A typed provider trigger such as the period after `Product("Notebook", 800)`

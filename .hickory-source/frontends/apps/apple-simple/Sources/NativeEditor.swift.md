@@ -7551,6 +7551,7 @@ presentation so an opening parenthesis can show its arguments.
         buffer.showCaretCompletions = { [weak self] in self?.invoke(signature: false) ?? false }
         buffer.showCaretSignature = { [weak self] in self?.invoke(signature: true) ?? false }
         buffer.caretLanguageChanged = { [weak self] in self?.sourceOrSelectionChanged() }
+        buffer.hasSourceKeyboardFocus = { [weak self] in self?.focused == true }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             self?.route(event) == true ? nil : event
         }

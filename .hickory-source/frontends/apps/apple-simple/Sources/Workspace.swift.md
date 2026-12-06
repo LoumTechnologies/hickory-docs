@@ -448,6 +448,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var showCaretCompletions: (() -> Bool)?
     @ObservationIgnored var showCaretSignature: (() -> Bool)?
     @ObservationIgnored var caretLanguageChanged: (() -> Void)?
+    @ObservationIgnored var hasSourceKeyboardFocus: (() -> Bool)?
     #endif
     var language: NativeLanguage? {
         didSet {
@@ -660,6 +661,7 @@ struct StartupSourceObservation {
     var gitHistory=GitHistoryModel()
     var profileMemberSearch: ProfileMemberSearch?
     var showEverywhere = false
+    var everywhereKind = "all"
     var showAnalysis = false
     var showDevelopmentBuild = false
     func startAnalysis() {

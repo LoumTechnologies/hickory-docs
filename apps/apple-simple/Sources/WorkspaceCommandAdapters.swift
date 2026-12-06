@@ -1,10 +1,26 @@
 import Foundation
+
+#if os(macOS)
+let macEditorCommandDescriptors = [
+    CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable"),
+    CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor"),
+    CommandDescriptor(id: "editor.insertElement", label: "Insert element…", group: "Edit", requires: "writable"),
+    CommandDescriptor(id: "shell.fileSearch", label: "Go to File…", group: "Edit", requires: "always"),
+    CommandDescriptor(id: "shell.actionSearch", label: "Find Command…", group: "Edit", requires: "always"),
+    CommandDescriptor(id: "debug.breakpoint", label: "Toggle Breakpoint", group: "Debug", requires: "editor"),
+    CommandDescriptor(id: "debug.continue", label: "Continue", group: "Debug", requires: "always"),
+    CommandDescriptor(id: "debug.over", label: "Step Over", group: "Debug", requires: "always"),
+    CommandDescriptor(id: "debug.in", label: "Step Into", group: "Debug", requires: "always"),
+    CommandDescriptor(id: "debug.out", label: "Step Out", group: "Debug", requires: "always"),
+]
+#endif
+
 extension Workspace {
     func commands(ui:[String:()->Void]=[:])->[WorkspaceCommand] {
         var handlers:[String:()->Void]=[
             "file.open":{self.chooseFileCommand("Open File")},"file.new":{self.newTab()},
             "file.save":{Task {await self.save()}},"file.saveAs":{self.chooseFileCommand("Save As")},"file.saveAll":{Task {await self.saveAll()}},"file.refresh":{Task {await self.refresh()}},"file.close":{if let tab=self.activeTab {self.close(tab)}},
-            "shell.search":{self.showEverywhere=true},"edit.find":{self.currentBuffer?.showFind=true},"workspace.find":{self.showWorkspaceSearch=true},
+            "shell.search":{self.openEverywhere(scope: "all")},"edit.find":{self.currentBuffer?.showFind=true},"workspace.find":{self.showWorkspaceSearch=true},
             "agent.proposals":{Task{await self.agentProposals.open(self)}},
             "source.templates":{Task{await self.sourceTemplates.open(self)}},
             "source.history":{Task{await self.sourceHistory.open(self)}},
@@ -30,16 +46,58 @@ extension Workspace {
         }
         var descriptors = SimpleCommandCatalog.descriptors
         #if os(macOS)
-        descriptors += [
-            CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable"),
-            CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor"),
-        ]
+        descriptors.insert(contentsOf: macEditorCommandDescriptors, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
         handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }
         handlers["editor.signature"] = { _ = self.currentBuffer?.showCaretSignature?() }
+        handlers["editor.insertElement"] = { self.currentBuffer?.openElementForm() }
+        handlers["shell.fileSearch"] = { self.openEverywhere(scope: "file") }
+        handlers["shell.actionSearch"] = { self.openEverywhere(scope: "action") }
+        handlers["debug.breakpoint"] = {
+            guard let debug = self.debugger, let buffer = self.currentBuffer,
+                  let line = languagePosition(buffer.text, buffer.selection.location)["line"],
+                  inlineDebugPath(buffer.text, path: buffer.file.path, line: line) != nil else { return }
+            debug.toggle(buffer, line: line)
+        }
+        for step in ["continue", "over", "in", "out"] {
+            handlers["debug." + step] = { self.debugger?.step(step) }
+        }
         #endif
         handlers.merge(ui){_,new in new}
-        return workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers,descriptors:descriptors)
+        let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers,descriptors:descriptors)
+        #if os(macOS)
+        return commands.map { command in
+            guard command.reason == nil, let reason = macCommandReason(command.id) else { return command }
+            var unavailable = command
+            unavailable.reason = reason
+            return unavailable
+        }
+        #else
+        return commands
+        #endif
     }
+
+    #if os(macOS)
+    private func macCommandReason(_ id: String) -> String? {
+        switch id {
+        case "debug.breakpoint":
+            return debugger == nil ? "Connect to a workspace to set breakpoints." : nil
+        case "debug.continue":
+            return debugger?.canResume == true ? nil : "Wait for a confirmed paused debugger session."
+        case "debug.over", "debug.in", "debug.out":
+            return debugger?.canInspectFrame == true ? nil : "Select a frame at the current debugger stop."
+        case "editor.insertElement":
+            return currentBuffer?.canAuthorElements == true ? nil : "Choose a document that allows elements."
+        default:
+            return nil
+        }
+    }
+    #endif
+
+    func openEverywhere(scope: String) {
+        everywhereKind = scope
+        showEverywhere = true
+    }
+
     func openEverywhere(_ target:SearchTarget,commands:[WorkspaceCommand]) async {
         if let id=target.commandID {
             guard let command=commands.first(where:{$0.id==id}),command.reason==nil else {status=target.reason ?? "Command unavailable. Refresh Search Everywhere.";return}

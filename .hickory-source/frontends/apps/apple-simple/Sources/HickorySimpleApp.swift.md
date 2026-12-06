@@ -102,9 +102,9 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
             CommandGroup(after: .textEditing) {
                 EditorNavigationSettings()
                 ForEach(menuCommands.filter {$0.group=="Edit"}) {WorkspaceCommandButton(command:workspace.menuPresentation($0))}
-                Button("Insert element…") { workspace.currentBuffer?.openElementForm() }
-                    .disabled(workspace.currentBuffer?.canAuthorElements != true)
-                    .keyboardShortcut("i", modifiers: .command)
+            }
+            CommandMenu("Debug") {
+                ForEach(menuCommands.filter { $0.group == "Debug" }) { WorkspaceCommandButton(command: $0) }
             }
             CommandMenu("Panes") {
                 ForEach(menuCommands.filter {$0.group=="View"}) {WorkspaceCommandButton(command:$0)}
@@ -126,6 +126,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
             }
         }
         .defaultSize(width: 760, height: 580)
+        Settings { MacKeyboardSettings() }
         #else
         WindowGroup("Hickory Docs", id: "workspace", for: SimpleWindowLaunch.self) { $launch in
             SimpleWindowRoot(launch: launch)
