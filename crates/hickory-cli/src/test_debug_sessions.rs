@@ -762,9 +762,13 @@ async fn prepare_dotnet_runner(
 }
 
 #[cfg(unix)]
+pub(crate) type VstestHelpers = BTreeMap<PathBuf, (PathBuf, same_file::Handle)>;
+
+#[cfg(unix)]
 pub(crate) async fn prepare_vstest_assembly<F>(
     project: &Path,
     scratch: &Path,
+    helpers: &mut VstestHelpers,
     execute: impl Fn(Vec<String>) -> F,
 ) -> Result<Option<Vec<String>>>
 where
@@ -772,13 +776,6 @@ where
 {
     let project = project.to_str().context(".NET project path must be UTF-8")?;
     let artifacts = scratch.join("vstest-project");
-    let helper_dir = scratch.join("vstest-helper");
-    let helper_output = scratch.join("vstest-helper-output");
-    std::fs::create_dir(&helper_dir)?;
-    let helper_project = helper_dir.join("Hickory.TestDebug.VSTest.csproj");
-    std::fs::write(&helper_project, include_str!("test_debug_vstest/Hickory.TestDebug.VSTest.csproj"))?;
-    std::fs::write(helper_dir.join("Program.cs"), include_str!("test_debug_vstest/Program.cs"))?;
-
     let properties = execute(vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
         format!("-p:ArtifactsPath={}", artifacts.display()),
         "-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath".into(),
@@ -808,11 +805,28 @@ where
     anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
         "The built .NET test assembly escaped its scratch output");
 
-    execute(vec!["dotnet".into(), "build".into(),
-        helper_project.to_str().context("VSTest helper path must be UTF-8")?.into(),
-        "--output".into(), helper_output.to_str().context("VSTest helper output must be UTF-8")?.into(),
-        "--nologo".into(), "--disable-build-servers".into()]).await?;
-    let helper = helper_output.join("Hickory.TestDebug.VSTest.dll");
+    let helper = if let Some((helper, identity)) = helpers.get(&console) {
+        anyhow::ensure!(std::fs::symlink_metadata(helper)?.is_file()
+            && same_file::Handle::from_path(helper)? == *identity,
+            "The cached VSTest helper was replaced");
+        helper.clone()
+    } else {
+        let helper_dir = scratch.join("vstest-helper");
+        let helper_output = scratch.join("vstest-helper-output");
+        std::fs::create_dir(&helper_dir)?;
+        let helper_project = helper_dir.join("Hickory.TestDebug.VSTest.csproj");
+        std::fs::write(&helper_project, include_str!("test_debug_vstest/Hickory.TestDebug.VSTest.csproj"))?;
+        std::fs::write(helper_dir.join("Program.cs"), include_str!("test_debug_vstest/Program.cs"))?;
+
+        execute(vec!["dotnet".into(), "build".into(),
+            helper_project.to_str().context("VSTest helper path must be UTF-8")?.into(),
+            "--output".into(), helper_output.to_str().context("VSTest helper output must be UTF-8")?.into(),
+            "--nologo".into(), "--disable-build-servers".into()]).await?;
+        let helper = helper_output.join("Hickory.TestDebug.VSTest.dll");
+        anyhow::ensure!(std::fs::symlink_metadata(&helper)?.is_file(), "Missing physical VSTest helper");
+        helpers.insert(console.clone(), (helper.clone(), same_file::Handle::from_path(&helper)?));
+        helper
+    };
     let mut argv = vec!["dotnet".into(), "exec".into()];
     for path in [&helper, &console, &assembly] {
         argv.push(path.to_str().context("VSTest input path must be UTF-8")?.into());
@@ -830,7 +844,7 @@ async fn prepare_dotnet_argv(
     scratch: &Path,
 ) -> Result<Vec<String>> {
     let cwd = project.parent().context(".NET project directory unavailable")?;
-    let mut argv = prepare_vstest_assembly(project, scratch, |argv| async move {
+    let mut argv = prepare_vstest_assembly(project, scratch, &mut VstestHelpers::new(), |argv| async move {
         let mut command = tokio::process::Command::new(&argv[0]);
         command.args(&argv[1..]).current_dir(cwd)
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
@@ -1358,6 +1372,44 @@ mod owned_runner_witness {
         let result = PendingRunner::start(command, None).await;
         let error = result.err().expect("self PID refused");
         assert!(error.to_string().contains("own process group"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn vstest_assembly_preparation_reuses_helper_only_for_same_sdk() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut helpers = VstestHelpers::new();
+        let mut calls = Vec::new();
+        let helper_builds = std::cell::Cell::new(0);
+        for (member, sdk_name) in [("first", "sdk-a"), ("second", "sdk-a"), ("third", "sdk-b")] {
+            let sdk = temp.path().join(sdk_name);
+            std::fs::create_dir_all(&sdk).unwrap();
+            std::fs::write(sdk.join("vstest.console.dll"), "").unwrap();
+            let scratch = temp.path().join(member);
+            let assembly = scratch.join("vstest-project/Project.dll");
+            std::fs::create_dir_all(assembly.parent().unwrap()).unwrap();
+            std::fs::write(&assembly, "").unwrap();
+            let argv = prepare_vstest_assembly(Path::new("Project.csproj"), &scratch, &mut helpers, |argv| {
+                let output = if argv[1] == "msbuild" {
+                    serde_json::json!({"Properties":{
+                        "IsTestProject":"true", "TargetPath":assembly, "TargetFramework":"net10.0",
+                        "TargetFrameworks":"", "MSBuildToolsPath":sdk
+                    }}).to_string()
+                } else {
+                    if let Some(index) = argv.iter().position(|arg| arg == "--output") {
+                        helper_builds.set(helper_builds.get() + 1);
+                        let output = Path::new(&argv[index + 1]);
+                        std::fs::create_dir_all(output).unwrap();
+                        std::fs::write(output.join("Hickory.TestDebug.VSTest.dll"), "").unwrap();
+                    }
+                    String::new()
+                };
+                std::future::ready(Ok(output))
+            }).await.unwrap().unwrap();
+            calls.push(argv[2].clone());
+        }
+        assert_eq!(helper_builds.get(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_ne!(calls[0], calls[2]);
     }
 
     #[tokio::test]

@@ -62,6 +62,7 @@ async fn attach_vstest_source(
         _ => return Ok(()),
     };
     let mut locations = BTreeMap::new();
+    let mut helpers = crate::test_debug_sessions::VstestHelpers::new();
     for (index, manifest) in manifests.into_iter().filter(|path| is_project(path)).enumerate() {
         ensure!(files.contains_key(&manifest), "VSTest project is outside the saved listing");
         scope.check(root).map_err(anyhow::Error::msg)?;
@@ -83,7 +84,7 @@ async fn attach_vstest_source(
             artifacts.check()?;
             Ok::<_, anyhow::Error>(output.text)
         };
-        let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly(file, &work, execute).await? else { continue };
+        let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly(file, &work, &mut helpers, execute).await? else { continue };
         argv.push("--list".into());
         let output = execute(argv).await?;
         let mut frames = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())

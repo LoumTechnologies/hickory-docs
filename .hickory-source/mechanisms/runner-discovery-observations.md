@@ -61,6 +61,7 @@ leaves the provider's case listing and generated-file locations readable.
 For a .NET project or solution, discovery can enrich the existing listing
 with locations from its built VSTest assemblies. Use the saved solution's
 declared membership and private assembly preparation per test project.
+Reuse one private helper per SDK console within the discovery request.
 Hold each member directory before starting commands and merge locations
 by native ID across the solution. A repeated identity remains unlocated.
 An unsupported project, ambiguous case or unavailable adapter location
@@ -98,6 +99,7 @@ async fn attach_vstest_source(
         _ => return Ok(()),
     };
     let mut locations = BTreeMap::new();
+    let mut helpers = crate::test_debug_sessions::VstestHelpers::new();
     for (index, manifest) in manifests.into_iter().filter(|path| is_project(path)).enumerate() {
         ensure!(files.contains_key(&manifest), "VSTest project is outside the saved listing");
         scope.check(root).map_err(anyhow::Error::msg)?;
@@ -119,7 +121,7 @@ async fn attach_vstest_source(
             artifacts.check()?;
             Ok::<_, anyhow::Error>(output.text)
         };
-        let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly(file, &work, execute).await? else { continue };
+        let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly(file, &work, &mut helpers, execute).await? else { continue };
         argv.push("--list".into());
         let output = execute(argv).await?;
         let mut frames = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
