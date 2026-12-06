@@ -1384,6 +1384,26 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     assert_eq!(terminal.code, Some(0), "{}", terminal.text);
     assert!(terminal.text.contains("total: 2"), "{}", terminal.text);
 
+    let full = dispatch(&root, req(json!({"action":"run","language":"csharp","path":"Tests.csproj"}))).await.unwrap();
+    let full = finished(&root, full["id"].as_str().unwrap()).await;
+    assert_eq!(full["status"], "failed", "{full}");
+    let full_cases = full["tests"].as_array().unwrap();
+    assert_eq!(full_cases.len(), 4, "{full}");
+    let failed_ids = full_cases.iter().filter(|test| test["status"] == "failed")
+        .map(|test| test["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    let expected_failures = cases.iter().filter(|test| test["line"] == 9)
+        .map(|test| test["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(failed_ids, expected_failures);
+    assert!(failed_ids.contains(failing["id"].as_str().unwrap()));
+    let from_history = dispatch(&root, req(json!({"action":"rerun-failed","id":full["id"]}))).await.unwrap();
+    let from_history = finished(&root, from_history["id"].as_str().unwrap()).await;
+    assert_eq!(from_history["status"], "failed", "{from_history}");
+    assert_eq!(from_history["tests"].as_array().unwrap().iter().map(|test| test["id"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>(), expected_failures);
+    let replay_lines = &from_history["evidence"]["report"]["files"]["Product/Product.cs"]["lines"];
+    assert_eq!(replay_lines["6"], 0, "{from_history}");
+    assert!(replay_lines["7"].as_u64().is_some_and(|hits| hits > 0), "{from_history}");
+
     let request = json!({"action":"run-discovered","language":"csharp","path":"Tests.csproj",
         "discovery_fingerprint":observed["fingerprint"],"case_id":passing["id"]});
     let started = dispatch(&root, req(request.clone())).await.unwrap();

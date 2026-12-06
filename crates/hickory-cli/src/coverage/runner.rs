@@ -245,6 +245,57 @@ pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artif
         .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
 }
 
+// Keep the established MSTest name path when every result has a distinct
+// replayable method. Otherwise, promote a full suite only after its TRX GUIDs
+// agree with a current structured runner roster.
+async fn resolve_mtp_suite_cases(
+    root: &Path, project: &Path, scope: &crate::serve::resource_inputs::RootIdentity,
+    record: &Record, documents: &[String], observed: &[TestResult],
+) -> Result<Option<Vec<TestResult>>> {
+    let names = observed.iter().filter_map(exact::mtp_filter_name).collect::<std::collections::BTreeSet<_>>();
+    if names.len() == observed.len() {
+        return Ok(None);
+    }
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    if snapshot(root)? != record.identity.source_hashes {
+        return Ok(None);
+    }
+    let mut native = Vec::new();
+    for raw in documents {
+        native.extend(results::parse_mtp(raw, &record.output, &record.metadata, project, true)?);
+    }
+    let ids = native.iter().map(|case| case.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    if ids.len() != native.len() || native.len() != observed.len() {
+        return Ok(None);
+    }
+    let listing = discovery::inspect(root, project, &record.language, record.manifest.as_deref(), true).await?;
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    if listing["case_selection"] != "mtp-uid" || listing["source_state"] != "current"
+        || listing["workspace_id"].as_str() != record.workspace_id.as_deref()
+        || serde_json::from_value::<BTreeMap<String, String>>(listing["source_hashes"].clone())? != record.identity.source_hashes
+    {
+        return Ok(None);
+    }
+    let roster = serde_json::from_value::<Vec<TestResult>>(listing["tests"].clone())?
+        .into_iter().map(|case| (case.id.clone(), case)).collect::<BTreeMap<_, _>>();
+    if ids.len() != roster.len() || !ids.iter().all(|id| roster.contains_key(*id)) {
+        return Ok(None);
+    }
+
+    discovery::source_paths(root, project, &mut native);
+    for (case, previous) in native.iter_mut().zip(observed) {
+        case.labels = previous.labels.clone();
+        let selected = &roster[&case.id];
+        if !case.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path))
+            || case.line.is_none()
+        {
+            case.path = selected.path.clone();
+            case.line = selected.line;
+        }
+    }
+    Ok(Some(native))
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -387,6 +438,13 @@ async fn collect(
                     case.path = Some(path.clone());
                     case.line = Some(*line);
                 }
+            }
+        }
+        if mtp && plan.expected_case_ids.is_none() && !output.stop_requested && record.error.is_none() {
+            match resolve_mtp_suite_cases(root, project, scope, record, &trx_results, &record.tests).await {
+                Ok(Some(native)) => record.tests = native,
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "Microsoft Testing Platform suite case identities unavailable"),
             }
         }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}

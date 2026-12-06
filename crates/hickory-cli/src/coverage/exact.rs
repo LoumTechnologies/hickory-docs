@@ -202,6 +202,16 @@ fn prepare_mtp_uids(
     Ok(plan)
 }
 
+pub(super) fn mtp_filter_name(case: &TestResult) -> Option<&str> {
+    let display = case.runner_name.as_deref()?;
+    (case.id.rsplit_once('.').is_some_and(|(_, method)| method == display)
+        && case.id.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })).then_some(display)
+}
+
 async fn prepare_mtp(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
     requested: &BTreeSet<String>,
@@ -217,13 +227,8 @@ async fn prepare_mtp(
     let mut wanted = std::collections::BTreeSet::new();
     let mut displays = std::collections::BTreeSet::new();
     for failure in previous.tests.iter().filter(|test| requested.contains(&test.id)) {
-        let display = failure.runner_name.as_deref().context("Replay requires a retained plain MSTest case")?;
-        ensure!(failure.id.rsplit_once('.').is_some_and(|(_, method)| method == display)
-            && failure.id.split('.').all(|part| {
-                let mut bytes = part.bytes();
-                bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            }) && previous.tests.iter().filter(|case| case.id == failure.id).count() == 1,
+        let display = mtp_filter_name(failure).context("A failed MSTest case has no unique exact filter identity")?;
+        ensure!(previous.tests.iter().filter(|case| case.id == failure.id).count() == 1,
             "A failed MSTest case has no unique exact filter identity");
         ensure!(wanted.insert(failure.id.clone()) && displays.insert(display),
             "The failed MSTest cases have ambiguous display names");
