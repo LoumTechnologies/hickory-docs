@@ -32,8 +32,12 @@ fn file_tree_lists_hidden_project_manifests_but_not_other_dotfiles() {
 
 #[test]
 fn build_columns_use_utf16_only_for_valid_saved_positions() {
-    use hick_plugins::BuildColumnUnit::{UnicodeScalar, UnicodeScalarWithoutTabs, Utf8Byte};
+    use hick_plugins::BuildColumnUnit::{UnicodeScalar, UnicodeScalarWithoutTabs, Utf16, Utf8Byte};
     let source = "first\r\n😀x\r\n".as_bytes();
+    assert_eq!(build_utf16_column(source, 2, 2, Utf16), None);
+    assert_eq!(build_utf16_column(source, 2, 3, Utf16), Some(3));
+    assert_eq!(build_utf16_column(source, 2, 4, Utf16), Some(4));
+    assert_eq!(build_utf16_column(source, 2, 5, Utf16), None);
     assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalar), Some(3));
     assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalarWithoutTabs), Some(3));
     assert_eq!(build_utf16_column(b"indent\ttarget", 1, 9, UnicodeScalarWithoutTabs), None);
@@ -70,6 +74,7 @@ fn build_diagnostics_follow_current_authored_lines_and_keep_generated_proof() {
     let snapshot = build_source_snapshot(&root, &["php"]);
     let diagnostic = hick_plugins::BuildDiagnostic {
         path: "app.php".into(), line: 2, column: 4, column_unit: hick_plugins::BuildColumnUnit::Utf8Byte,
+        end: Some(hick_plugins::BuildDiagnosticEnd { line: 2, column: 6 }),
         severity: "error".into(), code: "Parse error".into(), message: "Invalid PHP".into(),
     };
     let report = || build_diagnostic_rows(&root, Some(&snapshot), vec![diagnostic.clone()]);
@@ -80,15 +85,25 @@ fn build_diagnostics_follow_current_authored_lines_and_keep_generated_proof() {
     assert_eq!(mapped[0]["source_hash"], snapshot["Words.md"].hash);
     assert_eq!(mapped[0]["generated_location"]["path"], "app.php");
     assert_eq!(mapped[0]["generated_location"]["column"], 4);
+    assert_eq!(mapped[0]["generated_location"]["end"], json!({"line": 2, "column": 6}));
+    assert!(mapped[0].get("end").is_none());
 
     std::fs::write(root.join("Words.md"), format!("# edit\n{authored}")).unwrap();
     let direct = report();
     assert_eq!(direct[0]["path"], "app.php");
     assert_eq!(direct[0]["source_hash"], snapshot["app.php"].hash);
     assert!(direct[0].get("generated_location").is_none());
+    assert_eq!(direct[0]["end"], json!({"line": 2, "column": 6}));
+    let invalid = hick_plugins::BuildDiagnostic {
+        end: Some(hick_plugins::BuildDiagnosticEnd { line: 2, column: 60 }), ..diagnostic.clone()
+    };
+    let invalid = build_diagnostic_rows(&root, Some(&snapshot), vec![invalid]);
+    assert!(invalid[0].get("end").is_none());
 
     std::fs::write(root.join("app.php"), "<?php\necho 1;\n").unwrap();
-    assert!(report()[0]["source_hash"].is_null());
+    let stale = report();
+    assert!(stale[0]["source_hash"].is_null());
+    assert!(stale[0].get("end").is_none());
 }
 
 #[test]

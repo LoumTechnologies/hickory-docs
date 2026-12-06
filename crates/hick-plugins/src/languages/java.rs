@@ -414,7 +414,7 @@ fn checkstyle_console_diagnostic(row: &str) -> Option<BuildDiagnostic> {
     let column = reported_column.filter(|column| *column > 0);
     Some(BuildDiagnostic {
         path: path.into(), line, column: column.unwrap_or(1),
-        column_unit: if column.is_some() { BuildColumnUnit::UnicodeScalarWithoutTabs } else { BuildColumnUnit::Utf16 },
+        column_unit: if column.is_some() { BuildColumnUnit::UnicodeScalarWithoutTabs } else { BuildColumnUnit::Utf16 }, end: None,
         severity: match &record[1] { "ERROR" => "error", "INFO" => "info", _ => "warning" }.into(),
         code: record[6].into(), message: record[5].into(),
     })
@@ -445,7 +445,7 @@ fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
                 && Path::new(&row.path).ends_with(&record[2])
         })) { continue; }
         rows.insert(BuildDiagnostic {
-            path: record[2].into(), line, column, column_unit: BuildColumnUnit::Utf16WithTabStops,
+            path: record[2].into(), line, column, column_unit: BuildColumnUnit::Utf16WithTabStops, end: None,
             severity: if &record[1] == "ERROR" { "error" } else { "warning" }.into(),
             code: String::new(), message: record[5].into(),
         });
@@ -1054,7 +1054,7 @@ fn gradle_pmd_diagnostic(header: &str) -> Option<BuildDiagnostic> {
     let line = row[2].parse::<u32>().ok().filter(|line| *line > 0)?;
     // The text renderer carries neither a column nor a severity per rule.
     Some(BuildDiagnostic {
-        path: row[1].into(), line, column: 1, column_unit: BuildColumnUnit::Utf16,
+        path: row[1].into(), line, column: 1, column_unit: BuildColumnUnit::Utf16, end: None,
         severity: "warning".into(), code: row[3].into(), message: row[4].into(),
     })
 }
@@ -1075,7 +1075,7 @@ fn gradle_detekt_diagnostic(header: &str) -> Option<BuildDiagnostic> {
     let line = row[2].parse::<u32>().ok().filter(|line| *line > 0)?;
     let column = row[3].parse::<u32>().ok().filter(|column| *column > 0)?;
     Some(BuildDiagnostic {
-        path: row[1].into(), line, column, column_unit: BuildColumnUnit::Utf16,
+        path: row[1].into(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
         severity: severity.into(), code: row[6].into(), message: row[5].into(),
     })
 }
@@ -1097,7 +1097,7 @@ fn gradle_javac_diagnostic(header: &str, caret: &str) -> Option<BuildDiagnostic>
     if line == 0 { return None; }
     Some(BuildDiagnostic {
         path: record[1].trim_start().into(), line, column: u32::try_from(offset + 1).ok()?,
-        column_unit: BuildColumnUnit::Utf16WithTabStops,
+        column_unit: BuildColumnUnit::Utf16WithTabStops, end: None,
         severity: record[3].into(), code: String::new(), message: record[4].into(),
     })
 }
@@ -1130,7 +1130,7 @@ fn gradle_kotlin_diagnostic(header: &str) -> Option<BuildDiagnostic> {
     };
     if path.chars().any(char::is_control) { return None; }
     Some(BuildDiagnostic {
-        path, line, column, column_unit: BuildColumnUnit::Utf16,
+        path, line, column, column_unit: BuildColumnUnit::Utf16, end: None,
         severity: if &record[1] == "e" { "error".into() } else { "warning".into() },
         code: String::new(), message: record[7].into(),
     })

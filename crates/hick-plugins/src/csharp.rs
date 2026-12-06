@@ -1088,7 +1088,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     });
     static RECORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
-            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,[0-9]+,[0-9]+)?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
+            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,([0-9]+),([0-9]+))?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
         ).expect("valid MSBuild compiler line pattern")
     });
     let mut seen = std::collections::BTreeSet::new();
@@ -1099,7 +1099,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let (Ok(line), Ok(column)) = (record[2].parse::<u32>(),
             record.get(3).map_or(Ok(1), |column| column.as_str().parse::<u32>())) else { continue };
         if line == 0 || column == 0 { continue; }
-        let message = &record[6];
+        let message = &record[8];
         let origin = Path::new(&record[1]);
         let reporting_dir = message.rsplit_once(" [")
             .and_then(|(_, suffix)| suffix.strip_suffix(']'))
@@ -1113,8 +1113,14 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
             None => origin.to_owned(),
         };
         let Some(path) = path.to_str() else { continue };
-        let row = BuildDiagnostic { path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16,
-            severity: record[4].into(), code: record[5].into(), message: message.into() };
+        let end = record.get(4).zip(record.get(5)).and_then(|(end_line, end_column)| {
+            Some(crate::BuildDiagnosticEnd {
+                line: end_line.as_str().parse().ok()?,
+                column: end_column.as_str().parse().ok()?,
+            })
+        });
+        let row = BuildDiagnostic { path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16, end,
+            severity: record[6].into(), code: record[7].into(), message: message.into() };
         if seen.insert(row.clone()) {
             rows.push(row);
         }
@@ -1943,6 +1949,8 @@ EndGlobalSection
         assert_eq!(Path::new(&rows[0].path), root.join("sub project/Demo.cs"));
         assert_eq!(Path::new(&rows[1].path), root.join("library/Demo.cs"));
         assert_eq!((rows[0].line, rows[0].column), (1, 68));
+        assert_eq!(rows[0].end.map(|end| (end.line, end.column)), Some((1, 75)));
+        assert!(rows[1].end.is_none());
         assert_eq!((rows[1].line, rows[1].column), (2, 1));
     }
 

@@ -509,7 +509,7 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     for record in output.split(['\r', '\n']).filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
             severity: record[4].into(), code: record.get(5).map_or("", |code| code.as_str()).into(),
             message: record[6].into(),
         });

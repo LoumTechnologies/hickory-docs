@@ -1209,12 +1209,18 @@ fn observe_build_source(path: &std::path::Path) -> Option<(BuildSourceStamp, Vec
 /// Convert provider columns against the saved bytes that also prove the location.
 fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins::BuildColumnUnit) -> Option<u32> {
     use hick_plugins::BuildColumnUnit;
-    if unit == BuildColumnUnit::Utf16 { return Some(column); }
     let text = std::str::from_utf8(source).ok()?;
     let line = text.split('\n').nth(line.checked_sub(1)? as usize)?.trim_end_matches('\r');
     let index = column.checked_sub(1)? as usize;
     if unit == BuildColumnUnit::UnicodeScalarWithoutTabs && line.contains('\t') { return None; }
-    let offset = if unit == BuildColumnUnit::AsciiLine {
+    let offset = if unit == BuildColumnUnit::Utf16 {
+        let mut offset = 0;
+        for character in line.chars() {
+            if offset == index { break; }
+            offset += character.len_utf16();
+        }
+        return (offset == index).then_some(column);
+    } else if unit == BuildColumnUnit::AsciiLine {
         // Native compilers may report display or byte columns. On a printable
         // ASCII row the standard one-based coordinates coincide.
         if !line.bytes().all(|byte| (b' '..=b'~').contains(&byte)) { return None; }
@@ -1388,10 +1394,16 @@ fn build_diagnostic_rows(
 ) -> Vec<Value> {
     use std::collections::BTreeMap;
     let checked = rows.into_iter().map(|mut row| {
+        // A range is only meaningful in the same proved bytes as its start.
+        let end = row.end.take();
         let hash = sources.and_then(|entries| entries.get(&row.path)).and_then(|expected| {
             let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
             if &observed != expected { return None; }
             row.column = build_utf16_column(&bytes, row.line, row.column, row.column_unit)?;
+            row.end = end.and_then(|mut end| {
+                end.column = build_utf16_column(&bytes, end.line, end.column, row.column_unit)?;
+                ((end.line, end.column) > (row.line, row.column)).then_some(end)
+            });
             Some(expected.hash.as_str())
         });
         (row, hash)
@@ -1428,6 +1440,11 @@ fn build_diagnostic_rows(
             value["generated_location"] = json!({
                 "path": row.path, "line": row.line, "column": row.column, "source_hash": hash,
             });
+            // The Markdown projection proves the authored line. Keep the
+            // exact span on the generated source where its columns apply.
+            if let Some(end) = value.as_object_mut().and_then(|diagnostic| diagnostic.remove("end")) {
+                value["generated_location"]["end"] = end;
+            }
             value["path"] = json!(path);
             value["line"] = json!(line);
             value["column"] = json!(1);

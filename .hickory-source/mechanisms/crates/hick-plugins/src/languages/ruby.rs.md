@@ -167,7 +167,7 @@ fn gemspec_pack_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if path != manifest || !path.ends_with(".gemspec") { return None; }
         let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
         Some(BuildDiagnostic {
-            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".to_owned(), code: "SyntaxError".to_owned(), message: format!("syntax error{error}"),
         })
     }).take(512).collect()
@@ -260,7 +260,7 @@ fn ruby_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let (line, column) = (record[2].parse().ok()?, record[3].parse().ok()?);
         if !Path::new(path).is_absolute() || line == 0 || column == 0 { return None; }
         Some(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
             severity: match &record[4] { "E" | "F" => "error", "I" => "info", _ => "warning" }.into(),
             code: record.get(5).map_or("", |code| code.as_str()).into(),
             message: record[6].into(),
@@ -279,7 +279,7 @@ fn ruby_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if !path.ends_with(".rb") { return None; }
         let message = format!("syntax error{}", detail.trim_end_matches(" (SyntaxError)"));
         Some(BuildDiagnostic {
-            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".to_owned(), code: "SyntaxError".to_owned(), message,
         })
     }).take(512).collect()

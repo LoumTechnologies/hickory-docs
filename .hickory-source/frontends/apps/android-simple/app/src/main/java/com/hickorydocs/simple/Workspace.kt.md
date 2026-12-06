@@ -586,7 +586,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         if (!ownsRequest() || !foreground() || !cleanBuildDestination(report.path, saved.text)) return false
         val location = buildDiagnosticLocation(report, saved.text, saved.hash) ?: return false
         var revealed = false
-        openSemanticLocation(location, expectedSource = saved.text,
+        openSemanticLocation(location, expectedSource = saved.text, selectionEnd = report.end?.offsetIn(saved.text),
             isCurrent = { ownsRequest() && cleanBuildDestination(report.path, saved.text) },
             onRevealed = { revealed = true; showProblems = false })
         return revealed
@@ -1346,7 +1346,7 @@ Open the destination before checking a cross-file provider name. If the current 
         val (next, location) = navigationTrail.step(direction, currentSemanticLocation()); navigationTrail = next
         if (location != null) openSemanticLocation(location, recordHistory = false, allowDirty = true)
     }
-    suspend fun openSemanticLocation(location: SemanticLocation, recordHistory: Boolean = true, allowDirty: Boolean = false, expectedSource: String? = null, isCurrent: () -> Boolean = {true}, onRevealed: () -> Unit = {}) {
+    suspend fun openSemanticLocation(location: SemanticLocation, recordHistory: Boolean = true, allowDirty: Boolean = false, expectedSource: String? = null, selectionEnd: Int? = null, isCurrent: () -> Boolean = {true}, onRevealed: () -> Unit = {}) {
         if(!isCurrent())return
         val departed = currentSemanticLocation()
         val path = location.path ?: return
@@ -1365,7 +1365,8 @@ Open the destination before checking a cross-file provider name. If the current 
             status = "Source changed. Refresh the query before navigating."
             return
         }
-        if (buffer.selectSourceRange(offset, offset, source)) { if (recordHistory) navigationTrail = navigationTrail.record(departed, location); buffer.focusSource?.invoke(); onRevealed() }
+        val head = selectionEnd?.coerceIn(offset, source.length) ?: offset
+        if (buffer.selectSourceRange(offset, head, source)) { if (recordHistory) navigationTrail = navigationTrail.record(departed, location); buffer.focusSource?.invoke(); onRevealed() }
     }
     private var debugRevealTicket=0L
     suspend fun revealDebug(path: String, line: Int) {

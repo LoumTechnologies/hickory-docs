@@ -226,16 +226,25 @@ data class NativeProjectMembership(
     }
 }
 
-data class NativeBuildOutput(val path: String, val line: Int, val column: Int, val sourceHash: String?)
+data class NativeBuildEnd(val line: Int, val column: Int) {
+    fun offsetIn(source: String): Int? {
+        if (line < 1 || column < 1) return null
+        val offset = languageOffset(source, JSONObject().put("line", line - 1).put("character", column - 1)) ?: return null
+        return offset.takeUnless { it in source.indices && source[it].isLowSurrogate() }
+    }
+}
+
+data class NativeBuildOutput(val path: String, val line: Int, val column: Int, val sourceHash: String?, val end: NativeBuildEnd? = null)
 
 data class NativeBuildDiagnostic(
     val path: String, val line: Int, val column: Int, val severity: String,
     val code: String, val message: String, val sourceHash: String?,
     val generatedLocation: NativeBuildOutput? = null,
+    val end: NativeBuildEnd? = null,
 ) {
     fun compilerDiagnostic(): NativeBuildDiagnostic? = generatedLocation?.let { output ->
         copy(path = output.path, line = output.line, column = output.column,
-            sourceHash = output.sourceHash, generatedLocation = null)
+            sourceHash = output.sourceHash, generatedLocation = null, end = output.end)
     }
 }
 
@@ -519,14 +528,17 @@ class Engine(address: String) {
         val wire = request("GET", "/api/project-members/build-diagnostics?$query")
         return withContext(Dispatchers.Default) {
             val done = wire.getBoolean("done")
+            fun end(row: JSONObject) = row.optJSONObject("end")?.let {
+                NativeBuildEnd(it.optInt("line"), it.optInt("column"))
+            }
             val diagnostics = wire.getJSONArray("diagnostics").objects().map {
                 val hash = it.optional("source_hash")?.takeIf { done && it.matches(Regex("[a-f0-9]{64}")) }
                 NativeBuildDiagnostic(it.getString("path"), it.getInt("line"), it.getInt("column"),
                     it.getString("severity"), it.getString("code"), it.getString("message"), hash,
                     it.optJSONObject("generated_location")?.let { output ->
                         NativeBuildOutput(output.getString("path"), output.getInt("line"), output.getInt("column"),
-                            output.optional("source_hash"))
-                    })
+                            output.optional("source_hash"), end(output))
+                    }, end(it))
             }
             NativeBuildReport(diagnostics, done)
         }

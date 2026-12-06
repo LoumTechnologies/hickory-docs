@@ -1308,7 +1308,9 @@ function RustSourcePane(props: WorkspaceDocumentProps & { modules: RustSourceMod
       const reveal = (path: string) => {
         if (path !== buffer.file.path || currentRustSource(buffer) !== pane) return;
         const position = claimRevealPosition(path, buffer.text, pane.surface.input);
-        if (position && pane.surface.reveal(position.line - 1, position.character)) position.onRevealed?.();
+        const end = position?.selectionEnd;
+        if (position && pane.surface.reveal(position.line - 1, position.character,
+          end && {row: end.line - 1, character: end.character})) position.onRevealed?.();
       };
       const stopReveal = onRevealLine(reveal);
       reveal(buffer.file.path);
@@ -2285,7 +2287,10 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       if (position.character === undefined) { revealLine(view, position.line - 1); return; }
       if (position.line > view.state.doc.lines || position.character > view.state.doc.line(position.line).length) { setDebugNotice("Location no longer fits this source. Query again."); return; }
       const anchor = view.state.doc.line(position.line).from + position.character;
-      view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) }); view.focus();
+      const end = position.selectionEnd;
+      const endLine = end && end.line <= view.state.doc.lines ? view.state.doc.line(end.line) : undefined;
+      const head = end && endLine && end.character <= endLine.length ? endLine.from + end.character : anchor;
+      view.dispatch({ selection: { anchor, head: Math.max(anchor, head) }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) }); view.focus();
     };
     reveal(); return onRevealLine(path => { if (path === buffer.file.path) reveal(); });
   }, [view, buffer]);

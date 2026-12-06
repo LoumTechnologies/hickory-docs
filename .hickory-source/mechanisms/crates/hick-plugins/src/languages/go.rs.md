@@ -886,7 +886,7 @@ fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     for record in output.lines().filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf8Byte,
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".into(), code: String::new(), message: record[4].into(),
         });
         if rows.len() == 512 { break; }

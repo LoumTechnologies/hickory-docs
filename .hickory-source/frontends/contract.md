@@ -509,8 +509,10 @@ runs the suite and reports its results in Hickory’s terminal.
 compiler analyzers and build-time code-style analysis enabled. It uses the
 selected build configuration and existing restore state. It writes ordinary
 build outputs and reports positioned findings in Problems. MSBuild
-diagnostics link to the start of the reported range and resolve
-project-relative paths against the reporting project when the console names
+diagnostics select the full range when both positions match saved source.
+Literate mapping opens the authored line and retains the verified span on
+its generated source. MSBuild diagnostics resolve project-relative paths
+against the reporting project when the console names
 it by absolute path. The action does not apply source fixes.
 
 The **Publish** action in the .NET project and solution popover runs the

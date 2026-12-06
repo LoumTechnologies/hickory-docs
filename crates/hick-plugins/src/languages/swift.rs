@@ -86,7 +86,7 @@ fn swift_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let (Ok(line), Ok(column)) = (record[2].parse::<u32>(), record[3].parse::<u32>()) else { continue };
         if line == 0 || column == 0 { continue; }
         rows.insert(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: record[4].into(), code: String::new(), message: record[5].into(),
         });
         if rows.len() == 512 { break; }

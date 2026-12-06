@@ -163,7 +163,7 @@ fn dart_analysis_row(row: &str) -> Option<BuildDiagnostic> {
     let (line, column) = (line.parse().ok()?, column.parse().ok()?);
     if !path.ends_with(".dart") || line == 0 || column == 0 { return None; }
     Some(BuildDiagnostic {
-        path: path.clone(), line, column, column_unit: BuildColumnUnit::Utf16,
+        path: path.clone(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
         severity: severity.into(), code: code.to_ascii_lowercase(), message: message.clone(),
     })
 }

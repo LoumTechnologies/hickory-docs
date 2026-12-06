@@ -456,7 +456,7 @@ fn typescript_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     for record in output.lines().filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf16,
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
             severity: record[4].into(), code: record[5].into(), message: record[6].into(),
         });
         if rows.len() == 512 { break; }
@@ -663,7 +663,7 @@ fn eslint_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let (Ok(line), Ok(column)) = (record[1].parse::<u32>(), record[2].parse::<u32>()) else { continue };
         if line == 0 || column == 0 { continue; }
         rows.push(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16,
+            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
             severity: record[3].into(),
             code: record.get(5).map_or("", |code| code.as_str()).into(),
             message: record[4].into(),

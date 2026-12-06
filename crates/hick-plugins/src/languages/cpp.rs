@@ -215,7 +215,7 @@ fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
             .filter(|(_, code)| code.contains('-') && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
             .unwrap_or((&record[5], ""));
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::AsciiLine,
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::AsciiLine, end: None,
             severity: if &record[4] == "warning" { "warning" } else { "error" }.into(),
             code: code.into(), message: message.into(),
         });

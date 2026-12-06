@@ -344,7 +344,7 @@ fn python_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if !python_syntax_path(Path::new(path)) || line == 0 || column == 0 { return None; }
         let code = &record[4];
         Some(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
             severity: if code == "invalid-syntax" { "error" } else { "warning" }.into(),
             code: code.into(), message: record[5].into(),
         })
@@ -360,7 +360,7 @@ fn python_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let path = path.strip_prefix("./")?;
         if !python_syntax_path(Path::new(path)) || column == 0 { return None; }
         Some(BuildDiagnostic {
-            path: path.to_owned(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            path: path.to_owned(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
             severity: "error".to_owned(), code, message,
         })
     }).take(512).collect()

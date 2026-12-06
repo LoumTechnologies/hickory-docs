@@ -88,7 +88,7 @@ fn lua_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let message = fields.next()?;
         if !path.ends_with(".lua") || message.is_empty() { return None; }
         Some(BuildDiagnostic {
-            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".to_owned(), code: "SyntaxError".to_owned(), message: message.to_owned(),
         })
     }).take(512).collect()

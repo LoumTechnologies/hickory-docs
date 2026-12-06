@@ -162,7 +162,7 @@ fn php_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let (message, path) = location.rsplit_once(" in ./")?;
         let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
         Some(BuildDiagnostic {
-            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".to_owned(), code: code.to_owned(), message: message.to_owned(),
         })
     }).take(512).collect()
@@ -188,7 +188,7 @@ fn php_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let line = record[2].parse::<u32>().ok().filter(|line| *line > 0)?;
         if !Path::new(path).is_absolute() { return None; }
         Some(BuildDiagnostic {
-            path: path.into(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            path: path.into(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte, end: None,
             severity: "error".into(), code: String::new(), message: record[3].into(),
         })
     });

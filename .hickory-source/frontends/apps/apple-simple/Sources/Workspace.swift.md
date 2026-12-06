@@ -759,7 +759,7 @@ struct StartupSourceObservation {
         let location = SemanticLocation(uri: languageURI(problem.path), line: problem.line - 1, character: problem.column - 1)
         guard exactUTF8(location.path, problem.path) else { return false }
         var revealed = false
-        await openSemanticLocation(location, expectedSource: saved.text,
+        await openSemanticLocation(location, expectedSource: saved.text, selectionEnd: problem.end?.offset(in: saved.text),
             isCurrent: { ownsRequest() && self.cleanBuildDestination(problem.path, expectedSource: saved.text) },
             onRevealed: { revealed = true; showProblems = false })
         return revealed
@@ -1562,7 +1562,7 @@ exercise these decisions.
         let endsIdentifier = end == scalars.endIndex || !continuesIdentifier(scalars[end])
         return startsIdentifier && endsIdentifier
     }
-    func openSemanticLocation(_ location: SemanticLocation, recordHistory: Bool = true, allowDirty: Bool = false, expectedSource: String? = nil, isCurrent: @escaping () -> Bool = {true}, onRevealed: () -> Void = {}) async {
+    func openSemanticLocation(_ location: SemanticLocation, recordHistory: Bool = true, allowDirty: Bool = false, expectedSource: String? = nil, selectionEnd: Int? = nil, isCurrent: @escaping () -> Bool = {true}, onRevealed: () -> Void = {}) async {
         guard isCurrent(), !Task.isCancelled else { return }
         sourcePreparation = UUID()
         let departed = currentSemanticLocation()
@@ -1597,7 +1597,8 @@ exercise these decisions.
         }
         for _ in 0..<20 {
             guard ownsEditor() else { return }
-            if buffer.selectSourceRange?(NSRange(location: offset, length: 0), source) == true { if recordHistory { navigationTrail.record(from: departed, to: location) }; buffer.focusSource?(); onRevealed(); return }
+            let head = selectionEnd.map { min((source as NSString).length, max(offset, $0)) } ?? offset
+            if buffer.selectSourceRange?(NSRange(location: offset, length: head - offset), source) == true { if recordHistory { navigationTrail.record(from: departed, to: location) }; buffer.focusSource?(); onRevealed(); return }
             try? await Task.sleep(for: .milliseconds(25))
         }
         if ownsEditor() { status = "Opened \(path); editor could not reveal the position. Query again once it is ready." }

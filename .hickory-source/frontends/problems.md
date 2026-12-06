@@ -15,7 +15,10 @@ the background while the process publishes output. The provider decodes
 reported coordinates and the engine checks each path against the workspace.
 The build binds coordinates only when the saved source matches snapshots
 taken before and after its terminal output. Navigation rechecks those bytes
-against the destination. Each row also offers file navigation when the
+against the destination. When a provider supplies an exclusive end, use the
+same saved bytes to validate it and select the full span. A line-only
+Markdown mapping retains the verified span on the generated destination.
+Each row also offers file navigation when the
 coordinate cannot be applied. A mapped jump requires the generated file and
 its Markdown source to match the report. The browser also displays the
 compiler’s generated location so readers can identify the file it checked.
@@ -64,6 +67,7 @@ interface BuildLocation {
   line: number;
   column: number;
   source_hash?: string | null;
+  end?: {line: number; column: number};
 }
 interface BuildDiagnostic extends BuildLocation {
   severity: string;
@@ -176,7 +180,8 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
   captureOrigin: () => { current: () => boolean; editorCurrent: () => boolean };
   findFile: (path: string) => FileNode | undefined;
   revealBuildProblem: (path: string, line: number, character: number, source: string,
-    current: () => boolean, originCurrent: () => boolean) => Promise<boolean>;
+    current: () => boolean, originCurrent: () => boolean,
+    selectionEnd?: {line: number; character: number}) => Promise<boolean>;
 }) {
   const problems = useWorkspaceProblems(buffers), panel = useRef<HTMLDivElement>(null);
   const language = useWorkspaceLanguageLookup();
@@ -227,7 +232,11 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
     if (!navigation.current() || !navigation.origin()) return false;
     const saved = await verifiedBuildSource(row, cache);
     if (!saved || !navigation.current() || !navigation.origin()) return false;
-    const revealed = await revealBuildProblem(row.path, row.line, row.column - 1, saved.content, navigation.current, navigation.editorCurrent);
+    const end = row.end && {line: row.end.line, character: row.end.column - 1};
+    const selectionEnd = end && (end.line > row.line || end.line === row.line && end.character > row.column - 1)
+      && validProblemPosition(saved.content.split("\n"), {line: end.line - 1, character: end.character}) ? end : undefined;
+    const revealed = await revealBuildProblem(row.path, row.line, row.column - 1, saved.content,
+      navigation.current, navigation.editorCurrent, selectionEnd);
     if (revealed && navigation.current()) {
       navigation.admit();
       setVisible(false);
@@ -325,7 +334,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
             Open {row.path}
           </button>
           {row.generated_location && <button type="button" disabled={!row.generated_location.source_hash}
-            onClick={() => void openBuildFromList({...row, ...row.generated_location, generated_location: undefined})}>
+            onClick={() => void openBuildFromList({...row, ...row.generated_location, end: row.generated_location?.end, generated_location: undefined})}>
             Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}
           </button>}
           <div>{row.line}:{row.column} · {row.severity} {row.code} · {row.message}</div>

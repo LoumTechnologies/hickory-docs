@@ -163,11 +163,12 @@ it("leaves a guarded position for its active editor and waits for the caret to m
   let acknowledged = false;
   revealLine("a.py", 1, 1, {
     source: "ab", current: () => true, accepts: editor => editor === active,
+    selectionEnd: {line: 1, character: 2},
     onRevealed: () => { acknowledged = true; },
   });
   expect(claimRevealPosition("a.py", "ab", other)).toBeNull();
   const request = claimRevealPosition("a.py", "ab", active);
-  expect(request).toMatchObject({line: 1, character: 1});
+  expect(request).toMatchObject({line: 1, character: 1, selectionEnd: {line: 1, character: 2}});
   expect(acknowledged).toBe(false);
   request?.onRevealed?.();
   expect(acknowledged).toBe(true);

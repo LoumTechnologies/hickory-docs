@@ -151,11 +151,25 @@ struct NativePackageEdit: Decodable {
     }
 }
 
+struct NativeBuildEnd: Decodable, Sendable {
+    let line: Int
+    let column: Int
+
+    func offset(in source: String) -> Int? {
+        guard line > 0, column > 0,
+              let offset = languageOffset(source, ["line": line - 1, "character": column - 1]) else { return nil }
+        let text = source as NSString
+        guard offset < text.length else { return offset }
+        return (0xDC00...0xDFFF).contains(text.character(at: offset)) ? nil : offset
+    }
+}
+
 struct NativeBuildOutput: Decodable, Sendable {
     let path: String
     let line: Int
     let column: Int
     let source_hash: String?
+    var end: NativeBuildEnd? = nil
 }
 
 struct NativeBuildDiagnostic: Decodable, Sendable {
@@ -168,11 +182,12 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
     let source_hash: String?
 
     var generated_location: NativeBuildOutput? = nil
+    var end: NativeBuildEnd? = nil
 
     var compilerDiagnostic: Self? {
         guard let output = generated_location else { return nil }
         return Self(path: output.path, line: output.line, column: output.column,
-                    severity: severity, code: code, message: message, source_hash: output.source_hash)
+                    severity: severity, code: code, message: message, source_hash: output.source_hash, end: output.end)
     }
 
     var hasLocationProof: Bool { source_hash != nil && line > 0 && column > 0 }

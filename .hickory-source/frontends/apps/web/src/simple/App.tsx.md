@@ -789,7 +789,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     return {current: () => focusEpoch.current === focus && editorCurrent(), editorCurrent};
   }
   async function revealBuildProblem(path: string, line: number, character: number, source: string,
-    current: () => boolean, originCurrent: () => boolean,
+    current: () => boolean, originCurrent: () => boolean, selectionEnd?: {line: number; character: number},
   ) {
     const file = findPath(path);
     if (!file || file.dir) return false;
@@ -797,22 +797,24 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       if (target.text !== source || target.dirty || target.saving || target.resourceDeleted) {
         throw new Error("Build source changed. Run the build again for a current location.");
       }
-    } });
+    } }, selectionEnd);
   }
   function recordVisit(departed: SemanticLocation | null, path: string, start: {line: number; character: number}) {
     trail.record(departed, {uri: documentUri(path), range: {start, end: start}});
     refreshTrail(value => value + 1);
   }
-  function revealVisit(opened: OpenedFile, departed: SemanticLocation | null, line: number, character?: number, record = true) {
+  function revealVisit(opened: OpenedFile, departed: SemanticLocation | null, line: number, character?: number, record = true,
+    selectionEnd?: {line: number; character: number}) {
     if (!opened.current()) return;
     const {text: source, file: {path}} = opened.buffer;
     if (record) recordVisit(departed, path, {line: line - 1, character: character ?? 0});
-    revealLine(path, line, character, {source, current: opened.current});
+    revealLine(path, line, character, {source, current: opened.current, selectionEnd});
   }
-  async function openLine(file: FileNode, line: number, character: number, options: OpenFileOptions) {
+  async function openLine(file: FileNode, line: number, character: number, options: OpenFileOptions,
+    selectionEnd?: {line: number; character: number}) {
     const departed = currentLocation(), opened = await open(file, options);
     if (!opened?.current()) return false;
-    revealVisit(opened, departed, line, character);
+    revealVisit(opened, departed, line, character, true, selectionEnd);
     return true;
   }
   function navigateHistory(direction: -1 | 1) {

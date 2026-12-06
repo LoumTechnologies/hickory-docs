@@ -58,6 +58,7 @@ type RevealGuard = {
   current: () => boolean;
   accepts?: (editor: HTMLElement) => boolean;
   onRevealed?: () => void;
+  selectionEnd?: {line: number; character: number};
 };
 const pending = new Map<string, {line: number; character?: number; guard?: RevealGuard}>();
 
@@ -149,7 +150,8 @@ export function claimReveal(path: string): number | null {
   return line.line;
 }
 /** Consume the same one-shot request while retaining its optional UTF-16 column. */
-export function claimRevealPosition(path: string, source?: string, editor?: HTMLElement): {line: number; character?: number; onRevealed?: () => void} | null {
+export function claimRevealPosition(path: string, source?: string, editor?: HTMLElement): {line: number; character?: number; onRevealed?: () => void;
+  selectionEnd?: RevealGuard["selectionEnd"]} | null {
   const location = pending.get(path);
   if (!location) return null;
   const {line, character, guard} = location;
@@ -158,7 +160,8 @@ export function claimRevealPosition(path: string, source?: string, editor?: HTML
   pending.delete(path);
   if (guard && source !== guard.source) return null;
   const onRevealed = guard?.onRevealed;
-  return {line, ...(character === undefined ? {} : {character}), ...(onRevealed ? {onRevealed} : {})};
+  return {line, ...(character === undefined ? {} : {character}), ...(onRevealed ? {onRevealed} : {}),
+    ...(guard?.selectionEnd ? {selectionEnd: guard.selectionEnd} : {})};
 }
 
 </storycode:copy>

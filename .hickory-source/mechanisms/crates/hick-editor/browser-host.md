@@ -4081,7 +4081,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     return { x, y, width: rect.width, height: ROW_HEIGHT };
   }
 
-  function revealLocation(row: number, character = 0) {
+  function revealLocation(row: number, character = 0, end?: {row: number; character: number}) {
     historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(row) || row < 0
       || !Number.isSafeInteger(character) || character < 0) return false;
@@ -4092,7 +4092,10 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     interaction++;
     input.focus({ preventScroll: true });
     verticalGoal = undefined;
-    showSelection({ start: offset, end: offset, direction: "none" }, true);
+    const endLine = end && snapshot.line(end.row);
+    const head = end && endLine && end.character >= 0 && endLine.start + end.character <= contentEnd(endLine)
+      ? Math.max(offset, endLine.start + end.character) : offset;
+    showSelection({ start: offset, end: head, direction: head === offset ? "none" : "forward" }, true);
     return true;
   }
 
