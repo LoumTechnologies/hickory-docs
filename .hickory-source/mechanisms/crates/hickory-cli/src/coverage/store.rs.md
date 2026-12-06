@@ -147,6 +147,11 @@ pub(super) fn load(root: &Path, id: &str) -> Result<Record> {
 <a id="f-bbbe6f7b752d-snapshot"></a>
 ### `snapshot`
 
+A confined profiler capture saves observation receipts under `.hick/runs`.
+Exclude this generated store before hashing a workspace so recording or
+evicting a run cannot change its own source identity. Other files under
+`.hick` still take part in the snapshot.
+
 <storycode:copy id="f-bbbe6f7b752d-snapshot">
 pub fn snapshot(root: &Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
@@ -154,6 +159,9 @@ pub fn snapshot(root: &Path) -> Result<BTreeMap<String, String>> {
         .hidden(false)
         .follow_links(false)
         .filter_entry(|e| {
+            if e.file_type().is_some_and(|kind| kind.is_dir()) && e.path().ends_with(".hick/runs") {
+                return false;
+            }
             !e.file_name().to_str().is_some_and(|n| {
                 [
                     ".git",

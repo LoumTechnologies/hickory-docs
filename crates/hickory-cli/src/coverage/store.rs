@@ -103,6 +103,9 @@ pub fn snapshot(root: &Path) -> Result<BTreeMap<String, String>> {
         .hidden(false)
         .follow_links(false)
         .filter_entry(|e| {
+            if e.file_type().is_some_and(|kind| kind.is_dir()) && e.path().ends_with(".hick/runs") {
+                return false;
+            }
             !e.file_name().to_str().is_some_and(|n| {
                 [
                     ".git",

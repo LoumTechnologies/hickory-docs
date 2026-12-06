@@ -481,16 +481,43 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     print("PASS: pytest outcomes and timing differences link to authored test source")
 
 
-def prepare_profile_source(root):
+def prepare_profile_source(root, live):
     path = "Workload.md"
-    code = "def hot():\n    return 1\nhot()\n"
+    code = "def hot():\n    return 1\nfor _ in range(3):\n    hot()\n"
     source = f'# Workload\n<hick:file path="app.py">\n{code}</hick:file>\n'
     (root/path).write_text(source)
-    (root/"app.py").write_text(code)
+    if not live:
+        (root/"app.py").write_text(code)
     return path, source
 
 
-def check_profile_source(driver, fixture, root, path, source, size):
+def check_profile_source(driver, fixture, root, path, source, size, live):
+    hotspot = f"hot · {path}:3" if live else "hot · app.py:1 → document"
+    driver.act("performance-open")
+    if live:
+        driver.act("performance-capture-python", path=path, hotspot=hotspot)
+    else:
+        import_profile_source(driver, root, path)
+    driver.act("performance-hotspot", path=path, hotspot=hotspot)
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("def hot"))
+
+    driver.act("append", path=path, text="\n# unsaved edit\n")
+    draft = driver.act("construction-source", path=path)
+    position = driver.act("editor-position", path=path, anchor=0, head=0)
+    driver.act("performance-open", via="search")
+    driver.act("performance-hotspot", path=path, hotspot=hotspot, retained=True, stale=True,
+               runMode="confined-python" if live else "import")
+    assert driver.act("editor-position", path=path)["head"] == position["head"]
+    assert driver.act("construction-source", path=path) == draft
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    if live:
+        assert not (root/"app.py").exists()
+    print("PASS: profiler hotspots reach matching author text and preserve a changed draft")
+
+
+def import_profile_source(driver, root, path):
     identity = {
         "collector": "recorded-fixture", "version": "1", "configuration": "function-profile",
         "scope": ".", "source_hashes": {
@@ -502,22 +529,7 @@ def check_profile_source(driver, fixture, root, path, source, size):
         "name":"hot","file":"app.py","line":1,"total_calls":3,"primitive_calls":3,
         "self_seconds":0.1,"cumulative_seconds":0.2,
     }]})
-    driver.act("performance-open")
     driver.act("performance-import", report=report, identity=identity)
-    driver.act("performance-hotspot", path=path)
-    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("def hot"))
-
-    driver.act("append", path=path, text="\n# unsaved edit\n")
-    draft = driver.act("construction-source", path=path)
-    position = driver.act("editor-position", path=path, anchor=0, head=0)
-    driver.act("performance-open", via="search")
-    driver.act("performance-hotspot", path=path, retained=True, stale=True)
-    assert driver.act("editor-position", path=path)["head"] == position["head"]
-    assert driver.act("construction-source", path=path) == draft
-    assert driver.act("editor-is-retained", path=path)
-    assert driver.act("editor-size", path=path) == size
-    assert (root/path).read_text() == source
-    print("PASS: profiler hotspots reach matching author text and preserve a changed draft")
 
 
 def main():
@@ -532,9 +544,10 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
-        profile_source = "--profile-source" in sys.argv
+        live_profile = "--profile-python" in sys.argv
+        profile_source = live_profile or "--profile-source" in sys.argv
         if profile_source:
-            path, source = prepare_profile_source(root)
+            path, source = prepare_profile_source(root, live_profile)
         elif pytest:
             path, source = prepare_pytest_coverage(root)
         elif dotnet_mixed:
@@ -565,7 +578,7 @@ def main():
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
             if profile_source:
-                check_profile_source(driver, fixture, root, path, source, size)
+                check_profile_source(driver, fixture, root, path, source, size, live_profile)
                 return
             if pytest:
                 check_pytest_discovery(driver, fixture, root, path, source, size)

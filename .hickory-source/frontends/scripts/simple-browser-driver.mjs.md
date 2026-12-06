@@ -1567,12 +1567,31 @@ try {
           await panel.getByRole("heading", {name:"recorded-fixture · completed · current source",exact:true}).waitFor();
           break;
         }
+        case "performance-capture-python": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          await panel.getByLabel("Project or saved file", { exact: true }).fill(request.path);
+          await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
+          await panel.getByRole("button", { name: "Profile saved Python confined", exact: true }).click();
+          const result = panel.getByRole("heading", { name: / · (completed|partial|unavailable) · .* source$/ })
+            .or(panel.getByRole("alert")).first();
+          await result.waitFor();
+          if (await result.innerText() !== "cpython-cprofile-v1 · completed · current source") {
+            throw Error([await result.innerText(), await panel.getByRole("alert").allTextContents()].join("\n"));
+          }
+          await panel.getByLabel("Filter functions or source", { exact: true }).fill("hot");
+          const row = panel.getByRole("row").filter({
+            has: page.getByRole("button", { name: request.hotspot, exact: true }),
+          });
+          await row.getByRole("cell", { name: "3 / 3", exact: true }).waitFor();
+          break;
+        }
         case "performance-hotspot": {
           const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
           if (request.retained) {
-            await panel.getByRole("navigation",{name:"Profile run history"}).getByRole("button",{name:/import · completed/}).click();
+            await panel.getByRole("navigation",{name:"Profile run history"}).getByRole("button",{name: request.runMode === "confined-python" ? /confined-python · completed/ : /import · completed/}).click();
           }
-          await panel.getByRole("button", {name:"hot · app.py:1 → document",exact:true}).click();
+          await panel.getByLabel("Filter functions or source", { exact: true }).fill("hot");
+          await panel.getByRole("button", {name: request.hotspot ?? "hot · app.py:1 → document", exact: true}).click();
           await panel.waitFor({state:"detached"});
           if (request.stale) {
             const view = page.locator("summary").filter({ hasText: /^View$/ });
