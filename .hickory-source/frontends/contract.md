@@ -371,6 +371,11 @@ runs its clean phase, and Rebuild runs clean then compile. Pack runs the
 reactor's package phase, including the earlier lifecycle phases and any
 tests configured there. Test runs the selected reactor through the test phase
 and shows Maven’s results in the terminal.
+The Packages popover on pom.xml reads direct and managed dependencies
+authored in the POM and its profiles. **Restore packages** resolves
+dependencies and prints Maven's effective tree for the selected reactor.
+**Check for package updates** runs the Versions Maven Plugin in Terminal.
+Both commands use the saved POM and Maven wrapper when present.
 **Analyze** is available when the saved POM declares Maven Checkstyle.
 The Analyze picker offers Maven's default command-line configuration and
 literal execution IDs for the `check` goal declared in that POM. Selecting an

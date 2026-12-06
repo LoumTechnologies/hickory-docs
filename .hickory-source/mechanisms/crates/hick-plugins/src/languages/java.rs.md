@@ -221,6 +221,23 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["pom.xml"],
+            read: |_, source| maven_package_requirements(source),
+            read_restore: |_| None,
+            restore_command: |root, manifest, source| maven_package_command(root, manifest, source, &[
+                "org.apache.maven.plugins:maven-dependency-plugin:resolve",
+                "org.apache.maven.plugins:maven-dependency-plugin:tree",
+            ]),
+            resolve_command: None,
+            check_updates: Some(|root, manifest, source| maven_package_command(root, manifest, source, &[
+                "org.codehaus.mojo:versions-maven-plugin:display-dependency-updates",
+            ])),
+            update_report: None,
+            shared_versions: None,
+            edit: |_| None,
+        },
         Interface::RecordingImport(&[
             RecordingImporter {
                 id: "java-execution",
@@ -474,9 +491,7 @@ fn maven_checkstyle_command(
     Ok(plan)
 }
 
-fn maven_project_command(root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation)
-    -> anyhow::Result<ManifestCommand>
-{
+fn maven_invocation(root: &Path, config: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     check_project_build_members(root, config, source, maven_modules)?;
     let cwd = config.parent().context("Missing Maven project directory")?;
@@ -484,6 +499,13 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
     let wrapper_inputs = maven_wrapper_inputs(root, cwd)?;
     let mut argv = maven_command_prefix(wrapper_inputs.as_ref())?;
     argv.extend(["--file".into(), pom.into()]);
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn maven_project_command(root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation)
+    -> anyhow::Result<ManifestCommand>
+{
+    let mut command = maven_invocation(root, config, source)?;
     let phases: &[&str] = match operation {
         ProjectBuildOperation::Build => &["compile"],
         ProjectBuildOperation::Rebuild => &["clean", "compile"],
@@ -496,8 +518,8 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
             "--fail-at-end", "-Dcheckstyle.consoleOutput=true", "org.apache.maven.plugins:maven-checkstyle-plugin:check",
         ],
     };
-    argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
-    Ok((cwd.to_owned(), argv).into())
+    command.argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
+    Ok(command)
 }
 
 fn checkstyle_console_diagnostic(row: &str) -> Option<BuildDiagnostic> {
@@ -1756,6 +1778,95 @@ mod tests {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/></storycode:file>
+### Inspect Maven requirements and resolve the selected reactor
+
+Read dependencies declared directly in the POM and its profiles, including
+dependency management entries. Keep Maven property references as authored.
+Listing a profile dependency does not imply that the profile is active.
+Resolve and update checks reuse the build provider's POM, wrapper and reactor
+validation. Maven determines the effective dependency tree and available
+updates, then prints those reports in the existing terminal.
+
+<storycode:copy id="maven-package-reading">
+fn maven_package_requirements(source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    use anyhow::Context;
+    let document = maven_document(source)?;
+    let project = document.root_element();
+    let profiles = maven_children(project, "profiles").flat_map(|profiles| maven_children(profiles, "profile"));
+    let mut packages = Vec::new();
+    for container in std::iter::once(project).chain(profiles) {
+        let text = |element, tag| maven_children(element, tag).next().and_then(|node| node.text())
+            .map(str::trim).filter(|text| !text.is_empty());
+        let profile = container.has_tag_name("profile").then(|| text(container, "id").unwrap_or("(unnamed)"));
+        let sections = std::iter::once((container, false))
+            .chain(maven_children(container, "dependencyManagement").map(|section| (section, true)));
+        for (section, managed) in sections {
+            for dependency in maven_children(section, "dependencies").flat_map(|entries| maven_children(entries, "dependency")) {
+                let group = text(dependency, "groupId").context("Maven dependency has no groupId")?;
+                let artifact = text(dependency, "artifactId").context("Maven dependency has no artifactId")?;
+                let mut conditions = Vec::new();
+                if let Some(profile) = profile { conditions.push(format!("Profile {profile}")); }
+                if managed { conditions.push("Dependency management".into()); }
+                if let Some(scope) = text(dependency, "scope") { conditions.push(format!("Scope {scope}")); }
+                if let Some(kind) = text(dependency, "type") { conditions.push(format!("Type {kind}")); }
+                if let Some(classifier) = text(dependency, "classifier") {
+                    conditions.push(format!("Classifier {classifier}"));
+                }
+                if text(dependency, "optional") == Some("true") { conditions.push("Optional".into()); }
+                packages.push(ProjectPackage {
+                    name: format!("{group}:{artifact}"),
+                    requirement: text(dependency, "version").map(str::to_owned),
+                    conditions,
+                });
+            }
+        }
+    }
+    Ok(packages)
+}
+
+fn maven_package_command(
+    root: &Path, manifest: &Path, source: &str, goals: &[&str],
+) -> anyhow::Result<Option<ManifestCommand>> {
+    let mut command = maven_invocation(root, manifest, source)?;
+    command.argv.extend(goals.iter().map(|goal| (*goal).to_owned()));
+    Ok(Some(command))
+}
+
+#[cfg(test)]
+#[test]
+fn maven_packages_keep_authored_scopes_and_launch_read_only_reports() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("pom.xml");
+    let source = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+        <dependencies><dependency><groupId>example</groupId><artifactId>runtime</artifactId>
+            <version>${runtime.version}</version><optional>true</optional></dependency></dependencies>
+        <dependencyManagement><dependencies><dependency><groupId>example</groupId><artifactId>bom</artifactId>
+            <version>2</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>
+        <profiles><profile><id>ci</id><dependencies><dependency><groupId>example</groupId><artifactId>tests</artifactId>
+            <scope>test</scope><classifier>fixture</classifier></dependency></dependencies></profile></profiles>
+        <build><plugins><plugin><dependencies><dependency><groupId>plugin</groupId><artifactId>ignored</artifactId>
+            </dependency></dependencies></plugin></plugins></build>
+    </project>"#;
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    assert_eq!(reading.packages.len(), 3);
+    assert_eq!(reading.packages[0].name, "example:runtime");
+    assert_eq!(reading.packages[0].requirement.as_deref(), Some("${runtime.version}"));
+    assert_eq!(reading.packages[0].conditions, ["Optional"]);
+    assert_eq!(reading.packages[1].conditions, ["Dependency management", "Scope import", "Type pom"]);
+    assert_eq!(reading.packages[2].conditions, ["Profile ci", "Scope test", "Classifier fixture"]);
+    assert_eq!(reading.packages[2].requirement, None);
+    let restore = project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+    assert_eq!(restore.cwd, root);
+    assert_eq!(&restore.argv[3..], ["--file", root.join(manifest).to_str().unwrap(),
+        "org.apache.maven.plugins:maven-dependency-plugin:resolve", "org.apache.maven.plugins:maven-dependency-plugin:tree"]);
+    let check = project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
+    assert_eq!(check.argv.last().unwrap(), "org.codehaus.mojo:versions-maven-plugin:display-dependency-updates");
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+</storycode:copy>
+
+<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/><storycode:paste select="#maven-package-reading"/></storycode:file>
 
 </storycode:doc>
