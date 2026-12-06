@@ -7,6 +7,24 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["composer.json"],
         },
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| name == "composer.json",
+            read: |_, _, source| {
+                serde_json::from_str::<ComposerManifest>(source)?;
+                Ok(Vec::new())
+            },
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: |_, manifest, source, _| php_syntax_check(manifest, source),
+                rebuild: None,
+                clean: None,
+                diagnostics: php_syntax_diagnostics,
+                source_extensions: &["php"],
+            }),
+            edit: None,
+        },
         Interface::ProjectPackages {
             extensions: &[],
             file_names: &["composer.json"],
@@ -49,6 +67,81 @@ pub static PLUGIN: Plugin = Plugin {
 
 fn script_command(path: &std::path::Path) -> Vec<String> {
     vec!["php".into(), "-f".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
+
+const PHP_LINT_DRIVER: &str = r#"
+$files = array_slice($argv, 1);
+$groups = PHP_VERSION_ID >= 80300 ? [$files] : array_chunk($files, 1);
+$status = 0;
+foreach ($groups as $group) {
+    $child = proc_open(array_merge([PHP_BINARY, '-n', '-l'], $group),
+        [0 => STDIN, 1 => STDOUT, 2 => STDERR], $pipes);
+    if (!is_resource($child)) { fwrite(STDERR, "Could not start PHP lint.\n"); exit(1); }
+    if (proc_close($child) !== 0) { $status = 1; }
+}
+exit($status);
+"#;
+
+fn php_syntax_check(manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Composer project directory")?;
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    let vendor = composer_vendor_directory(cwd, &saved.config)?;
+    let configured_bin = saved.config.bin_dir.as_deref()
+        .map(|path| composer_local_path(cwd, Path::new(path))).transpose()?;
+    let mut directories = vec![cwd.to_owned()];
+    let mut files = Vec::new();
+    let mut entries = 0;
+    let mut argument_bytes = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            entries += 1;
+            anyhow::ensure!(entries <= 16_384, "The PHP syntax check exceeds its project scan limit");
+            if kind.is_dir() {
+                if path == vendor || configured_bin.as_ref() == Some(&path)
+                    || matches!(entry.file_name().to_str(), Some(".git" | ".hick-cache" | "vendor" | "node_modules"))
+                    || path.join("composer.json").symlink_metadata().is_ok()
+                {
+                    continue;
+                }
+                directories.push(path);
+            } else if kind.is_file() && path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("php"))
+            {
+                let relative = path.strip_prefix(cwd)?.to_str().context("PHP source paths must be UTF-8")?;
+                anyhow::ensure!(!relative.chars().any(char::is_control), "PHP source path contains control characters");
+                // PHP lint treats '--' as an end-of-options marker before a
+                // script argument, so pass explicit relative paths instead.
+                let argument = format!("./{relative}");
+                argument_bytes += argument.len() + 4;
+                anyhow::ensure!(argument_bytes <= 24_000, "PHP source paths exceed the terminal command limit");
+                files.push(argument);
+            }
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "The project has no saved PHP files to check");
+    files.sort();
+    let argv = ["php", "-n", "-r", PHP_LINT_DRIVER, "--"].into_iter().map(str::to_owned)
+        .chain(files).collect();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn php_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    output.lines().filter_map(|row| {
+        let row = row.trim().strip_prefix("PHP ").unwrap_or(row.trim());
+        let (code, details) = row.split_once(": ")?;
+        if !matches!(code, "Parse error" | "Fatal error") { return None; }
+        let (location, line) = details.rsplit_once(" on line ")?;
+        let (message, path) = location.rsplit_once(" in ./")?;
+        let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+        Some(BuildDiagnostic {
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            severity: "error".to_owned(), code: code.to_owned(), message: message.to_owned(),
+        })
+    }).take(512).collect()
 }
 
 pub fn phpunit_project_command(cwd: &Path) -> anyhow::Result<Vec<String>> {
@@ -328,6 +421,28 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn php_syntax_check_plans_only_the_selected_composer_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let manifest = Path::new("composer.json");
+        std::fs::write(root.join(manifest), r#"{"config":{"vendor-dir":"deps"}}"#).unwrap();
+        for directory in ["deps", "nested", "src"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+            std::fs::write(root.join(directory).join("example.php"), "<?php").unwrap();
+        }
+        std::fs::write(root.join("nested/composer.json"), "{}").unwrap();
+        std::fs::write(root.join("-literal.php"), "<?php").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_build);
+        let plan = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        assert_eq!(&plan.argv[5..], ["./-literal.php", "./src/example.php"]);
+        let errors = php_syntax_diagnostics("PHP Parse error: unexpected token in ./src/hello world.php on line 12\nErrors parsing ./src/hello world.php");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, "src/hello world.php");
+        assert_eq!(errors[0].line, 12);
+    }
 
     #[test]
     fn phpunit_plan_addresses_only_the_saved_file_and_qualified_method() {

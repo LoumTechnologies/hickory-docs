@@ -518,6 +518,12 @@ manifest. Composer resolves with minimal changes and installs the result.
 Chromium used this action after saving the reviewed constraint and confirmed
 the new release in both the lockfile and installed inventory.
 
+A Composer project also offers **Build** from its project popover. It uses
+PHP CLI syntax checking on saved project files without executing them.
+Chromium opened two parse errors in Workspace Problems and followed one to
+its saved line. The fixture confirmed dependency output and a nested
+Composer project were excluded from the check.
+
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
 workspace, the selected member uses its owning npm root. Hickory matches
