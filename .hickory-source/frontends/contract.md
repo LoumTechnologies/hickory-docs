@@ -216,7 +216,9 @@ remain unlocated.
 Microsoft Testing Platform can supply source locations and exact case
 selection when its built test modules support JSON discovery and report
 distinct case GUIDs. Coverage runs filter by those GUIDs and verify the
-returned TRX case set. Multiple cases can share a display name. Locations
+returned TRX case set. Multiple cases can share a display name. After an exact
+selected run or rerun, Hickory retains discovery's declaration link for a
+result that supplies no source location. Locations
 must point into the saved workspace snapshot. When GUIDs are ambiguous,
 Hickory can still link unique display names to their source.
 The panel displays the native case listing while structured discovery loads.

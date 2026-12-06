@@ -43,6 +43,7 @@ pub(super) struct Plan {
     pub argv: Vec<String>,
     pub exact_results: bool,
     pub expected_case_ids: Option<std::collections::BTreeSet<String>>,
+    pub selected_declarations: BTreeMap<String, (String, u32)>,
     pub artifacts: Option<PrivateArtifacts>,
     pub format: String,
     pub report: PathBuf,
@@ -204,6 +205,7 @@ pub(super) fn plan(
             go_replay: Vec::new(),
             exact_results:false,
             expected_case_ids: None,
+            selected_declarations: BTreeMap::new(),
             argv: profile.argv.clone(),
             artifacts: None,
             format: profile.format.clone(),
@@ -445,6 +447,7 @@ pub(super) fn automated(
         go_replay: Vec::new(),
         exact_results:false,
             expected_case_ids: None,
+            selected_declarations: BTreeMap::new(),
         argv,
         artifacts: Some(private),
         format: format.into(),
@@ -491,6 +494,7 @@ fn phpunit_coverage(project: &Path, record: &mut Record, selectors: &[String], p
         argv,
         exact_results: false,
         expected_case_ids: None,
+        selected_declarations: BTreeMap::new(),
         artifacts: Some(private),
         format: "cobertura".into(),
         report,
@@ -730,6 +734,7 @@ fn busted_luacov(
         argv,
         exact_results: selection.is_some(),
         expected_case_ids: None,
+        selected_declarations: BTreeMap::new(),
         artifacts: Some(private),
         format: "lcov".into(),
         report,
@@ -897,7 +902,7 @@ fn minitest_coverage(
     record.argv = argv.clone();
     record.identity.collector = "minitest-ruby-coverage".into();
     record.identity.configuration = "minitest-ruby-coverage:workspace-snapshot:line".into();
-    Ok(Plan { go_replay: Vec::new(), argv, exact_results: false, expected_case_ids, artifacts: Some(private),
+    Ok(Plan { go_replay: Vec::new(), argv, exact_results: false, expected_case_ids, selected_declarations: BTreeMap::new(), artifacts: Some(private),
         format: "lcov".into(), report, result, finish: vec![], version })
 }
 
@@ -960,6 +965,7 @@ fn bats_kcov(
         argv,
         exact_results: false,
         expected_case_ids: None,
+        selected_declarations: BTreeMap::new(),
         artifacts: Some(private),
         format: "cobertura".into(),
         report,

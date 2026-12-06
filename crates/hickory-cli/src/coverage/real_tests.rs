@@ -1158,7 +1158,7 @@ fn provider_report_cleanup_keeps_held_private_parent_and_refuses_aliased_childre
 #[cfg(unix)]
 #[tokio::test]
 async fn collector_source_change_during_version_preflight_refuses_before_bodies(){
- let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{go_replay:vec![],argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,expected_case_ids:None,format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
+ let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{go_replay:vec![],argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,expected_case_ids:None,selected_declarations:BTreeMap::new(),format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
 }
 
 #[tokio::test]
@@ -1355,6 +1355,8 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     std::fs::write(root.join("Tests.csproj"), r#"<Project Sdk="MSTest.Sdk/4.5.3"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit><MicrosoftTestingExtensionsCodeCoverageVersion>18.4.1</MicrosoftTestingExtensionsCodeCoverageVersion></PropertyGroup><ItemGroup><Compile Remove="Product/**/*.cs"/><ProjectReference Include="Product/Product.csproj"/></ItemGroup></Project>"#).unwrap();
     let source = "using Microsoft.VisualStudio.TestTools.UnitTesting;\n[TestClass] public class Passing {\n[TestMethod] public void Check() => Assert.AreEqual(1, Product.Select(true));\n}\n[TestClass] public class Failing {\n[TestMethod] public void Check() => Assert.AreEqual(1, Product.Select(false));\n}\n";
     std::fs::write(root.join("Cases.cs"), source).unwrap();
+    let authored = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Cases\n<h:file path=\"Cases.cs\">\n{source}</h:file>\n</h:doc>\n");
+    std::fs::write(root.join("Cases.md"), &authored).unwrap();
     let quick = dispatch(&root, req(json!({"action":"discover","language":"csharp","path":"Tests.csproj","source_locations":false}))).await.unwrap();
     assert_eq!(quick["can_run_cases"], false);
     assert!(quick["tests"].as_array().unwrap().iter().all(|test| test["id"] == "Check"));
@@ -1373,6 +1375,9 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(run["tests"].as_array().unwrap().len(), 1, "{run}");
     assert_eq!(run["tests"][0]["id"], passing["id"]);
+    assert_eq!(run["tests"][0]["path"], "Cases.cs");
+    assert_eq!(run["tests"][0]["line"], 3);
+    assert_eq!(run["mappings"]["Cases.cs"]["3"], json!({"path":"Cases.md","line":6}));
     let report = &run["evidence"]["report"];
     assert_eq!(report["format"], "cobertura");
     assert_eq!(report["files"]["Product/Product.cs"]["lines"]["6"], 1, "{run}");
@@ -1382,6 +1387,10 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     assert_eq!(replay["status"], "completed", "{replay}");
     assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
     assert_eq!(replay["tests"][0]["id"], passing["id"]);
+    assert_eq!(replay["tests"][0]["path"], "Cases.cs");
+    assert_eq!(replay["tests"][0]["line"], 3);
+    assert_eq!(replay["mappings"]["Cases.cs"]["3"], json!({"path":"Cases.md","line":6}));
+    assert_eq!(std::fs::read_to_string(root.join("Cases.md")).unwrap(), authored);
     std::fs::write(root.join("Cases.cs"), format!("// edited\n{source}")).unwrap();
     let error = dispatch(&root, req(request)).await.unwrap_err();
     assert!(error.to_string().contains("Saved test discovery changed"), "{error:#}");

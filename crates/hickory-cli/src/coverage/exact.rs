@@ -56,8 +56,19 @@ fn native_provider(language: &str, project: &Path) -> Result<&'static str> {
 
 // Microsoft Testing Platform accepts native test GUIDs. Preserve that identity
 // through both selection and TRX validation, including duplicate display names.
-// Clients select case identities from a fingerprinted listing. Reproduce
-// that observation before giving the exact adapters a source-bound roster.
+// Keep only declarations in the selected identity set and saved snapshot so
+// verified runner results can link back to the same authored source.
+fn selected_declarations(
+    cases: &[TestResult], wanted: &BTreeSet<String>, sources: &BTreeMap<String, String>,
+) -> BTreeMap<String, (String, u32)> {
+    cases.iter().filter_map(|case| {
+        let path = case.path.as_ref()?;
+        let line = case.line.filter(|line| *line > 0)?;
+        (wanted.contains(&case.id) && sources.contains_key(path)).then(|| (case.id.clone(), (path.clone(), line)))
+    }).collect()
+}
+
+// Reproduce the client's fingerprinted listing before admitting case selection.
 pub(super) async fn prepare_discovered(
     root: &Path, project: &Path, current: &mut Record, request: &Request,
 ) -> Result<commands::Plan> {
@@ -88,6 +99,7 @@ pub(super) async fn prepare_discovered(
     }
     let mut plan = prepare(root, project, current, &previous, &wanted).await?;
     ensure!(sources == current.identity.source_hashes, "Saved source changed during case selection. Discover tests again.");
+    plan.selected_declarations = selected_declarations(&previous.tests, &wanted, &sources);
     plan.expected_case_ids = Some(wanted);
     current.notes = "Coverage for selected cases from verified saved discovery.".into();
     Ok(plan)
@@ -183,6 +195,7 @@ fn prepare_mtp_uids(
     plan.argv.push("--filter-uid".into());
     plan.argv.extend(uids);
     plan.argv.extend(["--ignore-exit-code".into(), "8".into()]);
+    plan.selected_declarations = selected_declarations(cases, wanted, &current.identity.source_hashes);
     plan.expected_case_ids = Some(wanted.clone());
     current.argv = plan.argv.clone();
     current.notes = "Coverage for selected Microsoft Testing Platform cases from verified saved discovery.".into();

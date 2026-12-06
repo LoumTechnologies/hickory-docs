@@ -451,6 +451,16 @@ async fn collect(
             ensure!(actual.len() == record.tests.len() && actual == *expected
                 && record.tests.iter().all(|case| matches!(case.status.as_str(), "passed" | "failed" | "skipped")),
                 "Exact collector results differ from the selected cases; partial observed results are retained");
+            // Keep a collector's failure location. Otherwise, carry forward the
+            // exact declaration from discovery for navigation and source mapping.
+            for case in &mut record.tests {
+                if (case.path.is_none() || case.line.is_none())
+                    && let Some((path, line)) = plan.selected_declarations.get(&case.id)
+                {
+                    case.path = Some(path.clone());
+                    case.line = Some(*line);
+                }
+            }
         }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}
     }
