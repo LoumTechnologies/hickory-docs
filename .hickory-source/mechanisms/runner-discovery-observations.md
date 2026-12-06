@@ -55,8 +55,9 @@ pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]
 Pytest collection supplies native node IDs. Only after the saved snapshot
 stabilizes do we locate those collected cases in source. For parameterized
 cases we keep the full native ID and use its method name for the link. A
-single declaration can supply a location to many distinct cases. The shared
-source mapper can take a listed location into the matching Markdown author.
+single declaration can supply a location to many distinct cases. Apply the
+shared source mapper to every provider's stable locations. A mapping error
+leaves the provider's case listing and generated-file locations readable.
 
 Plan through the existing provider, then observe the real runner between two saved snapshots. The fingerprint binds workspace, project, language, captured bytes and reported names/locations. The listing does not become execution authority or a test result. Capture the physical root before planning and hold the project directory through execution. If that root disappears or is replaced, retain the observed names and output as historical, clear location claims, and avoid reading replacement source to bless an equal-byte listing.
 
@@ -102,16 +103,17 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     }
     let state = if original{source_state(&before, &after)}else{"historical"};
     let mut mappings = BTreeMap::new();
-    if state == "current" && language == "python" {
-        results::bind_pytest_declarations(root, &before, &mut tests);
-        let mut locations = BTreeMap::<String, Vec<u32>>::new();
-        for test in &tests {
-            if let (Some(path), Some(line)) = (&test.path, test.line) {
-                locations.entry(path.clone()).or_default().push(line);
-            }
+    if state == "current" {
+        if language == "python" {
+            results::bind_pytest_declarations(root, &before, &mut tests);
         }
+        let mut locations = BTreeMap::new();
+        mapping::extend_test_locations(&mut locations, &tests);
         if !locations.is_empty() {
-            mappings = crate::source_mapping::capture(root, &before, &locations)?;
+            match crate::source_mapping::capture(root, &before, &locations) {
+                Ok(captured) => mappings = captured,
+                Err(error) => tracing::debug!(%error, "Discovery author locations unavailable"),
+            }
         }
     }
     let project = store::relative(root, project);
@@ -124,12 +126,37 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
 }
 </ui:copy>
 
-Focused model witnesses preserve pre-run bytes, distinguish empty snapshots and reject escaped/unresolvable paths. They do not certify provider output.
+The Bats witness discovers saved declarations without starting an interpreter.
+It verifies the same case identity under one author and under competing authors.
+The model checks also preserve pre-run bytes, distinguish empty snapshots and
+reject escaped or unresolved paths.
 
 <ui:copy id="runner-discovery-observation-2">
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn bats_discovery_maps_unique_authored_declarations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let tests = "@test \"choice\" {\n  true\n}\n";
+        let author = format!(
+            "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Tests\n<h:file path=\"tests.bats\">\n{tests}</h:file>\n</h:doc>\n"
+        );
+        std::fs::write(root.join("tests.bats"), tests).unwrap();
+        std::fs::write(root.join("Tests.md"), &author).unwrap();
+        let listing = inspect(&root, &root, "bats").await.unwrap();
+        assert_eq!(listing["discovery"], "source");
+        assert_eq!(listing["tests"][0]["runner_name"], "choice");
+        assert_eq!(listing["tests"][0]["path"], "tests.bats");
+        assert_eq!(listing["mappings"]["tests.bats"]["1"], json!({"path":"Tests.md","line":4}));
+
+        std::fs::write(root.join("Other.md"), format!("# Other author\n{author}")).unwrap();
+        let shared = inspect(&root, &root, "bats").await.unwrap();
+        assert_eq!(shared["tests"], listing["tests"]);
+        assert!(shared["mappings"]["tests.bats"]["1"].is_null());
+    }
+
     #[test]
     fn discovery_observation_does_not_relabel_old_listing_with_new_source() {
         let before = BTreeMap::from([("test.py".into(), "before".into())]);

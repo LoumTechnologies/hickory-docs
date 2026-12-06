@@ -78,16 +78,17 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     }
     let state = if original{source_state(&before, &after)}else{"historical"};
     let mut mappings = BTreeMap::new();
-    if state == "current" && language == "python" {
-        results::bind_pytest_declarations(root, &before, &mut tests);
-        let mut locations = BTreeMap::<String, Vec<u32>>::new();
-        for test in &tests {
-            if let (Some(path), Some(line)) = (&test.path, test.line) {
-                locations.entry(path.clone()).or_default().push(line);
-            }
+    if state == "current" {
+        if language == "python" {
+            results::bind_pytest_declarations(root, &before, &mut tests);
         }
+        let mut locations = BTreeMap::new();
+        mapping::extend_test_locations(&mut locations, &tests);
         if !locations.is_empty() {
-            mappings = crate::source_mapping::capture(root, &before, &locations)?;
+            match crate::source_mapping::capture(root, &before, &locations) {
+                Ok(captured) => mappings = captured,
+                Err(error) => tracing::debug!(%error, "Discovery author locations unavailable"),
+            }
         }
     }
     let project = store::relative(root, project);
@@ -101,6 +102,28 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn bats_discovery_maps_unique_authored_declarations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let tests = "@test \"choice\" {\n  true\n}\n";
+        let author = format!(
+            "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Tests\n<h:file path=\"tests.bats\">\n{tests}</h:file>\n</h:doc>\n"
+        );
+        std::fs::write(root.join("tests.bats"), tests).unwrap();
+        std::fs::write(root.join("Tests.md"), &author).unwrap();
+        let listing = inspect(&root, &root, "bats").await.unwrap();
+        assert_eq!(listing["discovery"], "source");
+        assert_eq!(listing["tests"][0]["runner_name"], "choice");
+        assert_eq!(listing["tests"][0]["path"], "tests.bats");
+        assert_eq!(listing["mappings"]["tests.bats"]["1"], json!({"path":"Tests.md","line":4}));
+
+        std::fs::write(root.join("Other.md"), format!("# Other author\n{author}")).unwrap();
+        let shared = inspect(&root, &root, "bats").await.unwrap();
+        assert_eq!(shared["tests"], listing["tests"]);
+        assert!(shared["mappings"]["tests.bats"]["1"].is_null());
+    }
+
     #[test]
     fn discovery_observation_does_not_relabel_old_listing_with_new_source() {
         let before = BTreeMap::from([("test.py".into(), "before".into())]);

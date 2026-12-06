@@ -79,6 +79,10 @@ source. Results from a run during which the source changed stay readable.
 A later save can still be replayed when the provider verifies the failed cases
 against current source.
 
+A stable discovery listing can link any provider's reported test location to
+its unique saved Markdown author. Competing authors leave the link on the
+generated file.
+
 Pytest discovery links collected cases to unique declarations in saved source.
 Parameters keep their native case identities and can share a declaration.
 Pytest coverage results carry the runner's declaration file and line, with

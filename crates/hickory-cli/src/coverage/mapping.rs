@@ -14,10 +14,17 @@ pub(super) fn capture(
                 .collect()
         })
         .unwrap_or_default();
-    for test in &record.tests {
+    extend_test_locations(&mut locations, &record.tests);
+    crate::source_mapping::capture(root, &record.identity.source_hashes, &locations)
+}
+
+pub(super) fn extend_test_locations(
+    locations: &mut BTreeMap<String, Vec<u32>>,
+    tests: &[TestResult],
+) {
+    for test in tests {
         if let (Some(path), Some(line)) = (&test.path, test.line.filter(|line| *line > 0)) {
             locations.entry(path.clone()).or_default().push(line);
         }
     }
-    crate::source_mapping::capture(root, &record.identity.source_hashes, &locations)
 }

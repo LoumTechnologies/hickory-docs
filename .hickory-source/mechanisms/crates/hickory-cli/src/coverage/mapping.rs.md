@@ -14,7 +14,7 @@ Related contracts: [Coverage retains its measured scope](../../../../../guarante
 ### `capture`
 
 Capture authored positions for measured lines and for retained test
-declarations together. Both require the generated and authored bytes to
+declarations together. Discovery uses the same declaration inputs. Both require the generated and authored bytes to
 match the run's saved snapshot. Competing authors leave the generated file
 as the source destination.
 
@@ -35,12 +35,19 @@ pub(super) fn capture(
                 .collect()
         })
         .unwrap_or_default();
-    for test in &record.tests {
+    extend_test_locations(&mut locations, &record.tests);
+    crate::source_mapping::capture(root, &record.identity.source_hashes, &locations)
+}
+
+pub(super) fn extend_test_locations(
+    locations: &mut BTreeMap<String, Vec<u32>>,
+    tests: &[TestResult],
+) {
+    for test in tests {
         if let (Some(path), Some(line)) = (&test.path, test.line.filter(|line| *line > 0)) {
             locations.entry(path.clone()).or_default().push(line);
         }
     }
-    crate::source_mapping::capture(root, &record.identity.source_hashes, &locations)
 }
 </storycode:copy>
 
