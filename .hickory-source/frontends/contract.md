@@ -585,6 +585,12 @@ uses the configured package feeds to report deprecated direct and transitive
 dependencies and include replacements when the feed supplies them. Both reports
 appear in Terminal, require a previous restore, and leave dependencies untouched.
 
+A .NET solution filter (`.slnf`) opens in the Projects popover with its
+selected projects. Build, Rebuild, and Clean pass the filter to the SDK
+and use its default configuration. Project paths are resolved relative to
+the referenced solution, which must be a saved workspace file. The SDK
+can also build dependencies of the selected projects.
+
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.
 It opens a terminal and reports compiler locations in Workspace Problems.

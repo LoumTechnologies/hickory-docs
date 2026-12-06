@@ -38,6 +38,12 @@ Code style and Analyzer fixes include suggestions, so Problems also consumes
 the SDK's positioned informational findings. These choices use the same guarded
 source navigation as compiler analysis.
 
+A solution filter's solution path is relative to the filter, but selections
+are relative to the underlying solution. Resolve them against that solution
+and check that each selected project appears there. At build admission walk
+the selected saved project references and pass the filter itself to the SDK,
+which also follows its build dependencies. The full solution stays untouched.
+
 The Projects Test action uses the saved solution or project and the chosen
 build configuration. The closest workspace `global.json` determines whether
 the command uses the VSTest positional manifest or the Microsoft Testing
@@ -56,27 +62,27 @@ pub static PLUGIN: Plugin = Plugin {
             catalog: crate::scaffold::catalog,
         },
         Interface::Project {
-            markers: &["*.csproj", "*.sln", "*.slnx"],
+            markers: &["*.csproj", "*.sln", "*.slnx", "*.slnf"],
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
-                supports: |_, _| true,
+                supports: |path, _| manifest_extension(path) != "slnf",
                 plan: |root, path, source, change| match manifest_extension(path) {
                     "sln" => edit_sln_membership(path, source, change),
                     "slnx" => edit_slnx_membership(path, source, change),
                     _ => edit_managed_project_references(root, path, source, change),
                 },
             }),
-            extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
+            extensions: &["sln", "slnx", "slnf", "csproj", "fsproj", "vbproj"],
             matches_name: |_| false,
-            read: |_, path, source| {
-                let extension = manifest_extension(path);
-                if is_solution_extension(extension) { solution_members(extension, source) }
-                else { managed_project_references(source) }
+            read: |root, path, source| match manifest_extension(path) {
+                "slnf" => solution_filter_members(root, path, source),
+                extension if is_solution_extension(extension) => solution_members(extension, source),
+                _ => managed_project_references(source),
             },
             build: Some(ProjectMembershipBuild {
                 build_available: None,
-                requires_members: |path| is_solution_extension(manifest_extension(path)),
+                requires_members: |path| matches!(manifest_extension(path), "sln" | "slnx" | "slnf"),
                 configurations: dotnet_build_configurations,
                 command: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Build)
@@ -91,7 +97,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Publish,
                         configurations: None,
-                        available: |_| true,
+                        available: supports_full_dotnet_project_commands,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
                         },
@@ -99,7 +105,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Pack,
                         configurations: None,
-                        available: |_| true,
+                        available: supports_full_dotnet_project_commands,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
                         },
@@ -107,7 +113,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Test,
                         configurations: None,
-                        available: |_| true,
+                        available: supports_full_dotnet_project_commands,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Test)
                         },
@@ -115,7 +121,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Analyze,
                         configurations: Some(dotnet_analyze_configurations),
-                        available: |_| true,
+                        available: supports_full_dotnet_project_commands,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Analyze)
                         },
@@ -1195,8 +1201,11 @@ const DOTNET_FORMAT_MODES: [(&str, &str); 3] = [
 ];
 
 fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
-    if is_solution_extension(extension) { solution_configurations(extension, source) }
-    else { managed_project_configurations(extension, source) }
+    match extension {
+        "slnf" => Ok(Vec::new()),
+        extension if is_solution_extension(extension) => solution_configurations(extension, source),
+        _ => managed_project_configurations(extension, source),
+    }
 }
 
 fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
@@ -1381,6 +1390,9 @@ fn edit_managed_project_references(
 fn build_managed_project_command(
     root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
 ) -> anyhow::Result<ManifestCommand> {
+    if manifest_extension(path) == "slnf" {
+        return build_solution_filter(root, path, source, operation);
+    }
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
     }
@@ -1590,6 +1602,48 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         Vec::new()
     };
     Ok(ManifestCommand { cwd, argv, env, input: None })
+}
+
+fn supports_full_dotnet_project_commands(source: &str) -> bool {
+    !source.trim_start_matches('\u{feff}').trim_start().starts_with('{')
+}
+
+fn solution_filter_members(root: &Path, filter: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::{Context, ensure};
+    #[derive(serde::Deserialize)]
+    struct Filter { solution: FilteredSolution }
+    #[derive(serde::Deserialize)]
+    struct FilteredSolution { path: String, projects: Vec<String> }
+
+    let filter_directory = filter.parent().context("Missing solution filter directory")?.strip_prefix(root)?;
+    let reading: Filter = serde_json::from_str(source.trim_start_matches('\u{feff}'))
+        .context("Invalid .NET solution filter")?;
+    ensure!(!reading.solution.path.trim().is_empty(), "A solution filter must name a solution");
+    let solution = project_member_path(filter_directory, &reading.solution.path)?;
+    let solution = Path::new(&solution);
+    let extension = manifest_extension(solution);
+    ensure!(is_solution_extension(extension), "A solution filter must name a .sln or .slnx file");
+    let (_, solution_source) = read_project_manifest(root, solution)?;
+    let solution_directory = solution.parent().context("Missing filtered solution directory")?;
+    let declared = solution_members(extension, &solution_source)?.into_iter()
+        .map(|member| project_member_path(solution_directory, &member))
+        .collect::<anyhow::Result<std::collections::HashSet<_>>>()?;
+    reading.solution.projects.into_iter().map(|member| {
+        ensure!(!member.trim().is_empty(), "A solution filter has an empty project path");
+        let project = project_member_path(solution_directory, &member)?;
+        ensure!(declared.contains(&project), "The filtered project {project} is not in its solution");
+        Ok(manifest_relative_member(filter_directory, &project))
+    }).collect()
+}
+
+fn build_solution_filter(root: &Path, path: &Path, source: &str, operation: ProjectBuildOperation)
+    -> anyhow::Result<ManifestCommand>
+{
+    check_project_build_members(root, path, source, |root, file, text| {
+        if manifest_extension(file) == "slnf" { solution_filter_members(root, file, text) }
+        else { managed_project_references(text) }
+    })?;
+    build_dotnet_manifest(root, path, None, operation)
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
@@ -2262,6 +2316,40 @@ mod source_scope_tests {
         std::fs::write(&props, "<Project><PropertyGroup><ArtifactsPath>../../outside</ArtifactsPath></PropertyGroup></Project>").unwrap();
         assert!(matches!(crate::project_packages(&root, manifest).unwrap().restore,
             Some(crate::PackageRestoreReading::Unavailable { .. })));
+    }
+
+    #[test]
+    fn solution_filter_projects_preserve_the_sdk_build_scope() {
+        use crate::ProjectBuildOperation;
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("filters/Focus.slnf");
+        for directory in ["filters", "src"] { std::fs::create_dir(root.join(directory)).unwrap(); }
+        std::fs::write(root.join("App.slnx"), r#"<Solution><Project Path="src/App.csproj"/><Project Path="src/Other.csproj"/></Solution>"#).unwrap();
+        std::fs::write(root.join("src/App.csproj"), "<Project />").unwrap();
+        let source = r#"{"solution":{"path":"../App.slnx","projects":["src\\App.csproj"]}}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        assert_eq!(reading.members, ["src/App.csproj"]);
+        assert!(!reading.can_edit_members);
+        assert!(!reading.can_test && !reading.can_pack && !reading.can_analyze && !reading.can_publish);
+        for (operation, command) in [(ProjectBuildOperation::Build, "build"),
+            (ProjectBuildOperation::Rebuild, "build"), (ProjectBuildOperation::Clean, "clean")] {
+            let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                None, operation).unwrap();
+            assert_eq!(plan.argv[1], command);
+            assert_eq!(plan.argv.last().unwrap(), root.join(manifest).to_str().unwrap());
+        }
+        std::fs::write(root.join("src/App.csproj"), r#"<Project><ItemGroup><ProjectReference Include="../../Outside.csproj"/></ItemGroup></Project>"#).unwrap();
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        for revised in [
+            source.replace("../App.slnx", "../../App.slnx"),
+            source.replace("App.csproj", "Absent.csproj"),
+        ] {
+            std::fs::write(root.join(manifest), revised).unwrap();
+            assert!(crate::project_membership(&root, manifest).is_err());
+        }
     }
 
     #[test]
