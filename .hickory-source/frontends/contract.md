@@ -38,6 +38,10 @@ and LuaCov with its LCOV reporter. The real collector witness selects a
 qualified group, retains its failed test and reached and missed lines, and
 maps those lines back to the unchanged authoring document. Collector artifacts
 stay in the private run directory. This provider records group attribution.
+The rendered Chromium panel discovered Lua cases, ran the configured group, and
+jumped from a covered row to the exact saved authoring line through an alternate
+namespace prefix. Editing the document draft retired its gutter marks and
+blocked the stale jump while retaining the editor, caret and saved source.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 

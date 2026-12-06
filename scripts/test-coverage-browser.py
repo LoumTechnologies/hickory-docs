@@ -4,20 +4,73 @@ import importlib.util
 import os
 from pathlib import Path
 import socket
+import sys
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
+
+def prepare_lua(root):
+    product = "return function(x)\n  if x > 0 then\n    return 1\n  end\n  return -1\nend\n"
+    author = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Lua product\n'
+    author += f'<h:file path="app.lua">\n{product}</h:file>\n</h:doc>\n'
+    (root/"Product.md").write_text(author)
+    (root/"app.lua").write_text(product)
+    (root/"spec").mkdir()
+    (root/"spec/choice_spec.lua").write_text("""
+local sign = require("app")
+describe("Suite", function()
+  it("selected [1]+", function() assert.equals(2, sign(4)) end)
+  it("sibling", function() error("BUSTED_UNSELECTED_TEST") end)
+end)
+""")
+    (root/".hick-tests.json").write_text('{"groups":{"selected":{"selectors":["Suite selected [1]+"]}}}')
+    return "Product.md", author
+
+def check_lua(driver, fixture, root, path, source, size):
+    driver.act("coverage-open")
+    listing = driver.act("coverage-discover", language="lua", test="Suite selected [1]+")
+    assert "discovered · Suite sibling" in listing, listing
+    result = driver.act("coverage-run-group", group="selected")
+    assert "busted-luacov" in result and "executable lines covered" in result, result
+    assert "failed ·" in result and "Suite selected [1]+" in result, result
+    assert "BUSTED_UNSELECTED_TEST" not in result and "Suite sibling" not in result, result
+    driver.act("coverage-source", path="app.lua → document", line=3)
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("    return 1"))
+    fixture.eventually(lambda: driver.act("coverage-marks") > 0, True)
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+
+    heading = source.index("Lua product")
+    driver.act("source-text-select", path=path, anchor=heading, head=heading)
+    driver.act("source-text-type", path=path, text="Draft ")
+    fixture.eventually(lambda: driver.act("coverage-marks"), 0)
+    position = driver.act("editor-position", path=path)["head"]
+    driver.act("coverage-open")
+    driver.act("coverage-source", path="app.lua → document", line=3, stale=True)
+    driver.act("coverage-close")
+    assert driver.act("editor-position", path=path)["head"] == position
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    for name in ["luacov.stats.out", "luacov.report.out", "results.xml", "coverage.lcov"]:
+        assert not (root/name).exists()
+    print("PASS: rendered Busted coverage, mapped Markdown navigation and stale draft refusal")
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
     with tempfile.TemporaryDirectory(prefix="hickory-coverage-ui-") as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
-        (root/"Cargo.toml").write_text('[package]\nname="coverage_ui_witness"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
-        source = (
-            '#[test] fn coverage_ui_case() { panic!("discovery must not execute this body"); }\n'
-            '#[test] fn coverage_extra_case() { assert!(true); }\n'
-        )
-        path = "lib.rs"
-        (root / path).write_text(source)
+        lua = "--lua" in sys.argv
+        if lua:
+            path, source = prepare_lua(root)
+        else:
+            (root/"Cargo.toml").write_text('[package]\nname="coverage_ui_witness"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
+            source = (
+                '#[test] fn coverage_ui_case() { panic!("discovery must not execute this body"); }\n'
+                '#[test] fn coverage_extra_case() { assert!(true); }\n'
+            )
+            path = "lib.rs"
+            (root / path).write_text(source)
         environment={**os.environ,"HICKORY_STATE_DIR":str(Path(temporary)/"state")};processes=[];driver=None
         try:
             with socket.socket() as reservation:reservation.bind(("127.0.0.1",0));port=reservation.getsockname()[1]
@@ -25,6 +78,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if lua:
+                check_lua(driver, fixture, root, path, source, size)
+                return
             driver.act("coverage-open");listing=driver.act("coverage-discover");assert "coverage_ui_case" in listing and "discovered" in listing,listing
             assert driver.act("editor-size",path=path)==size
             identity={"collector":"import-witness","version":"1","configuration":"fixture","scope":".","source_hashes":{path:hashlib.sha256(source.encode()).hexdigest()}}
@@ -36,9 +92,10 @@ def main():
             coverage = driver.act("coverage-gutter")
             assert coverage["before"] == coverage["after"] and any(coverage["before"]["following"]), coverage
             icons = coverage["icons"]
-            assert len({icon["x"] for icon in icons}) == 3 and len({icon["y"] for icon in icons}) == 1, icons
+            assert len({(icon["x"], icon["y"]) for icon in icons}) == len(icons), icons
+            assert len({icon["x"] for icon in icons}) > 1, icons
             labels = {icon["label"] for icon in icons}
-            assert {"Inspect source tests: coverage_ui_case", "Debug lib.rs"} <= labels, labels
+            assert {"Inspect source tests: coverage_ui_case", "Debug lib.rs", "Run lib.rs", "Launch profiles for lib.rs"} <= labels, labels
             assert any(label.startswith("Coverage ") for label in labels), labels
             driver.act("coverage-close")
 

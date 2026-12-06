@@ -1257,7 +1257,7 @@ async fn imported_sources_cannot_escape_the_workspace() {
 #[test]
 fn generated_coverage_maps_only_matching_bytes_to_document() {
     let (_temp, root) = project();
-    let source = "# App\n\n<hick:file path=\"app.py\">\nprint('hello')\n</hick:file>\n";
+    let source = "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# App\n<h:file path=\"app.py\">\nprint('hello')\n</h:file>\n</h:doc>\n";
     std::fs::write(root.join("app.md"), source).unwrap();
     let mut record = store::new_record(
         &root,

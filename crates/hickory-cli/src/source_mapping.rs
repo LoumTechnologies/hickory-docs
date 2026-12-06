@@ -20,9 +20,8 @@ pub fn capture(
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if format!("{:x}", Sha256::digest(source.as_bytes())) != *hash
-            || !source.contains("<hick:file")
-        {
+        // The XML parser resolves the namespace; the prefix is author-chosen.
+        if !source.contains(":file") || format!("{:x}", Sha256::digest(source.as_bytes())) != *hash {
             continue;
         }
         let Ok(state) = hick_lsp::document::HickDocumentState::from_source(&source) else {

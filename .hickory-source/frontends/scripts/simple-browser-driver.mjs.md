@@ -1471,13 +1471,33 @@ try {
         case "coverage-close": await page.getByRole("button",{name:"Close coverage",exact:true}).click();break;
         case "coverage-state": value=await page.getByRole("dialog",{name:"Tests and code coverage",exact:true}).innerText();break;
         case "coverage-discover": {
-          const dialog=page.getByRole("dialog",{name:"Tests and code coverage",exact:true});await dialog.getByLabel("Project or source file",{exact:true}).fill(".");await dialog.getByRole("button",{name:"Discover runner cases",exact:true}).click();await dialog.getByText(/discovered · coverage_ui_case/).waitFor({timeout:45000});value=await dialog.innerText();break;
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          if (request.language) await dialog.getByLabel("Language", { exact: true }).selectOption(request.language);
+          await dialog.getByLabel("Project or source file", { exact: true }).fill(".");
+          await dialog.getByRole("button", { name: "Discover runner cases", exact: true }).click();
+          await dialog.getByText(request.test ? `discovered · ${request.test}` : /discovered · coverage_ui_case/).waitFor({ timeout: 45000 });
+          value = await dialog.innerText(); break;
+        }
+        case "coverage-run-group": {
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          await dialog.getByLabel("Group", { exact: true }).selectOption(request.group);
+          await dialog.getByRole("button", { name: "Run saved project with coverage", exact: true }).click();
+          await dialog.getByRole("heading", { name: "automated · failed · current source", exact: true }).waitFor({ timeout: 45000 });
+          expect(await dialog.getByRole("button", { name: "Rerun failed tests from selected run", exact: true }).isDisabled()).toBe(true);
+          value = await dialog.locator("main").innerText(); break;
         }
         case "coverage-import": {
           const dialog=page.getByRole("dialog",{name:"Tests and code coverage",exact:true});await dialog.locator("summary").filter({hasText:"Import a standard report"}).click();await dialog.getByLabel("Report contents",{exact:true}).fill(request.report);await dialog.getByLabel("Original identity JSON (optional)",{exact:true}).fill(JSON.stringify(request.identity));await dialog.getByRole("button",{name:"Import report",exact:true}).click();await dialog.getByText(/executable lines covered/,{exact:false}).waitFor();value=await dialog.innerText();break;
         }
         case "coverage-source": {
-          const dialog=page.getByRole("dialog",{name:"Tests and code coverage",exact:true});await dialog.getByRole("button",{name:request.path,exact:true}).last().click();if(request.stale)await dialog.getByRole("alert").filter({hasText:"Source changed"}).waitFor();else await dialog.waitFor({state:"detached"});break;
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          const scope = request.line === undefined ? dialog : dialog.getByRole("row").filter({
+            has: page.locator("td:nth-child(2)").and(page.getByRole("cell", { name: String(request.line), exact: true })),
+          });
+          await scope.getByRole("button", { name: request.path, exact: true }).last().click();
+          if (request.stale) await dialog.getByRole("alert").filter({ hasText: "Source changed" }).waitFor();
+          else await dialog.waitFor({ state: "detached" });
+          break;
         }
         case "templates-open":{
           if(request.via==='search'){await menu('Edit','Search Everywhere');const search=page.getByRole('dialog',{name:'Search Everywhere',exact:true});await search.getByRole('combobox',{name:'Search scope',exact:true}).selectOption('action');await search.getByRole('combobox',{name:'Search files, types, members and actions',exact:true}).fill('Insert reusable template');await search.getByRole('option').filter({hasText:'Insert reusable template'}).first().click();}else await menu('Edit','Insert reusable template…');
