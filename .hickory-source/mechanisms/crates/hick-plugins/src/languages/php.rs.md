@@ -35,7 +35,7 @@ pub static PLUGIN: Plugin = Plugin {
             check_updates: None,
             update_report: None,
             shared_versions: None,
-            edit: |_| None,
+            edit: |_| Some(edit_composer_requirement),
         },
         Interface::Syntax {
             file_names: &[],
@@ -200,6 +200,44 @@ fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<O
 }
 </storycode:copy>
 
+### Review a Composer requirement change
+
+New requirements go in `require`. Updates and removals keep the existing
+scope, including `require-dev`. Leave Composer constraint resolution to
+Restore. Propose one manifest-only edit through the same guarded review as npm.
+
+<storycode:copy id="composer-edit">
+
+fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
+    let (name, requirement) = match change {
+        PackageEdit::Set { name, version } => (name, Some(version.as_str())),
+        PackageEdit::Remove { name } => (name, None),
+    };
+    static PACKAGE_NAME: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$").unwrap()
+    });
+    static PLATFORM_NAME: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(php(-64bit|-debug|-ipv6|-zts)?|hhvm|composer(-plugin-api|-runtime-api)?|(ext|lib)-[a-z0-9][a-z0-9_.-]*)$").unwrap()
+    });
+    let declarations = composer_packages(manifest, source)?;
+    let canonical = name.to_ascii_lowercase();
+    let legacy_exact = declarations.iter().any(|item| item.name == *name);
+    anyhow::ensure!(name.len() <= 255
+        && (canonical == *name || legacy_exact)
+        && (PACKAGE_NAME.is_match(&canonical) || PLATFORM_NAME.is_match(&canonical)),
+        "Enter a Composer package or platform requirement name");
+    anyhow::ensure!(!declarations.iter().any(|item| item.name.eq_ignore_ascii_case(name) && item.name != *name),
+        "Use the exact spelling of the saved Composer requirement");
+    if let Some(requirement) = requirement {
+        anyhow::ensure!(!requirement.trim().is_empty() && requirement.len() <= 1024
+            && !requirement.chars().any(char::is_control), "Enter a Composer version constraint");
+    }
+    let updated = super::json::edit_json_package_requirement(source, name, requirement, &["require", "require-dev"])?;
+    composer_packages(manifest, &updated)?;
+    Ok(updated)
+}
+</storycode:copy>
+
 ### Verify saved scope and installed versions
 
 <storycode:copy id="composer-witness">
@@ -207,6 +245,28 @@ fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_edits_preserve_the_original_declaration_group_and_bytes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let manifest = Path::new("composer.json");
+        let source = "{\r\n  \"name\": \"fixture/app\",\r\n  \"require-dev\": {\"fixture/test\": \"^2\"},\r\n  \"extra\": {\"keep\": true}\r\n}\r\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let saved = project_packages(&root, manifest).unwrap();
+        let propose = |change| project_package_edit(&root, manifest, &saved.manifest_hash, &change)
+            .map(|(_, after)| after);
+        let set = |name: &str, version: &str| PackageEdit::Set { name: name.into(), version: version.into() };
+        assert_eq!(propose(set("fixture/test", "^3 || ^4")).unwrap(), source.replace("^2", "^3 || ^4"));
+        assert_eq!(propose(PackageEdit::Remove { name: "fixture/test".into() }).unwrap(),
+            source.replace("\"fixture/test\": \"^2\"", ""));
+        assert_eq!(propose(set("ext-json", "*")).unwrap(),
+            source.replace("{\"keep\": true}", "{\"keep\": true},\r\n  \"require\": {\"ext-json\": \"*\"}"));
+        assert!(propose(set("bad name", "1")).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        let ambiguous = r#"{"require":{"fixture/test":"1"},"require-dev":{"fixture/test":"2"}}"#;
+        assert!(edit_composer_requirement(&root, manifest, ambiguous, &set("fixture/test", "3")).is_err());
+    }
 
     #[test]
     fn composer_manifest_uses_guarded_restore_and_reads_installed_packages() {
@@ -251,6 +311,6 @@ mod tests {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/php.rs"><storycode:paste select="#f-087f7a38d451-PLUGIN"/><storycode:paste select="#composer-inventory"/><storycode:paste select="#composer-install"/><storycode:paste select="#composer-witness"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/php.rs"><storycode:paste select="#f-087f7a38d451-PLUGIN"/><storycode:paste select="#composer-inventory"/><storycode:paste select="#composer-install"/><storycode:paste select="#composer-edit"/><storycode:paste select="#composer-witness"/></storycode:file>
 
 </storycode:doc>

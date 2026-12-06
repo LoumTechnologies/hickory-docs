@@ -24,6 +24,7 @@ projects. Clean asks TypeScript to remove the selected graph's outputs.
 
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
+use super::json::{edit_json_package_requirement, json_object_members, json_object_node, json_object_tree};
 use crate::*;
 fn node_profile_entry(source: &str) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_str(source).ok()?;
@@ -746,16 +747,13 @@ fn npm_link_path(path: &str) -> bool {
 
 ### Prepare a localized npm manifest patch
 
-Decode keys from the parsed source, including escaped keys, and locate the
-member by its original byte range. Refuse edits when multiple declarations
-claim that name. For additions, extend the regular dependency group or add it
-if absent. Copy the spacing of adjacent members so unrelated manifest content
-does not get reserialized. Validate both the input JSON and the resulting
-proposal. The shared manifest guard and draft review own publication.
+Validate npm names and requirements here, then use the [shared JSON package
+editor](json.rs.md#edit-json-package-requirements) to preserve saved formatting.
+Re-read the npm declarations before returning the proposal to the guarded
+draft review.
 
 <storycode:copy id="npm-package-edit">
 fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
-    use anyhow::Context;
     let (name, version) = match change {
         PackageEdit::Set { name, version } => (name, Some(version)),
         PackageEdit::Remove { name } => (name, None),
@@ -767,107 +765,10 @@ fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -
         anyhow::ensure!(!version.trim().is_empty() && version.len() <= 1024
             && !version.chars().any(char::is_control), "Enter an npm package requirement");
     }
-    let json = source.trim_start_matches('\u{feff}');
-    let _: serde_json::Value = serde_json::from_str(json)?;
-    // Parentheses select the object-expression grammar. All byte positions
-    // refer to this wrapper, which is discarded after replacing one range.
-    let mut parsed = format!("({json})");
-    let tree = json_object_tree(&parsed)?;
-    let object = json_object_node(&tree)?;
-    let members = json_object_members(object, &parsed)?;
-    let mut existing = None;
-    let mut regular = None;
-    for (key, _) in NPM_GROUPS {
-        let Some((_, pair)) = members.iter().find(|(member, _)| member == key) else { continue };
-        let group = pair.child_by_field_name("value").context("Missing npm dependency group")?;
-        let declarations = json_object_members(group, &parsed)?;
-        if let Some(index) = declarations.iter().position(|(candidate, _)| candidate == name) {
-            anyhow::ensure!(existing.is_none(), "This dependency is declared in multiple npm groups");
-            let node = declarations[index].1;
-            let removal = if index > 0 {
-                declarations[index - 1].1.end_byte()..node.end_byte()
-            } else if let Some((_, next)) = declarations.get(1) {
-                node.start_byte()..next.start_byte()
-            } else {
-                node.byte_range()
-            };
-            existing = Some((node, removal));
-        }
-        if key == "dependencies" { regular = Some((group, declarations)); }
-    }
-    let (range, replacement) = match (existing, version) {
-        (Some((pair, _)), Some(version)) => {
-            let value = pair.child_by_field_name("value").context("Missing npm requirement")?;
-            anyhow::ensure!(value.kind() == "string", "Expected a string npm requirement");
-            (value.byte_range(), serde_json::to_string(version)?)
-        }
-        (Some((_, removal)), None) => (removal, String::new()),
-        (None, None) => anyhow::bail!("This npm dependency is not declared"),
-        (None, Some(version)) => {
-            let key = serde_json::to_string(name)?;
-            let value = serde_json::to_string(version)?;
-            if let Some((group, declarations)) = regular {
-                npm_member_insertion(group, &declarations, &parsed, &key, &value)
-            } else {
-                npm_member_insertion(object, &members, &parsed, "\"dependencies\"", &format!("{{{key}: {value}}}"))
-            }
-        }
-    };
-    parsed.replace_range(range, &replacement);
-    let result = format!("{}{}", &source[..source.len() - json.len()], &parsed[1..parsed.len() - 1]);
+    let groups = NPM_GROUPS.map(|(key, _)| key);
+    let result = edit_json_package_requirement(source, name, version.map(String::as_str), &groups)?;
     npm_declarations(Path::new("package.json"), &result)?;
     Ok(result)
-}
-
-fn json_object_tree(wrapped: &str) -> anyhow::Result<tree_sitter::Tree> {
-    use anyhow::Context;
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_javascript::LANGUAGE.into())?;
-    let tree = parser.parse(wrapped, None).context("Cannot locate manifest members")?;
-    anyhow::ensure!(!tree.root_node().has_error(), "Cannot safely locate manifest members");
-    Ok(tree)
-}
-
-fn json_object_node(tree: &tree_sitter::Tree) -> anyhow::Result<tree_sitter::Node<'_>> {
-    use anyhow::Context;
-    fn child<'a>(node: tree_sitter::Node<'a>, kind: &str) -> Option<tree_sitter::Node<'a>> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor).find(|child| child.kind() == kind)
-    }
-    child(tree.root_node(), "expression_statement")
-        .and_then(|node| child(node, "parenthesized_expression"))
-        .and_then(|node| child(node, "object"))
-        .context("Expected a JSON manifest object")
-}
-
-fn json_object_members<'tree>(object: tree_sitter::Node<'tree>, source: &str)
-    -> anyhow::Result<Vec<(String, tree_sitter::Node<'tree>)>>
-{
-    use anyhow::Context;
-    anyhow::ensure!(object.kind() == "object", "Expected a JSON manifest object");
-    let mut seen = std::collections::HashSet::new();
-    let mut cursor = object.walk();
-    object.named_children(&mut cursor).filter(|node| node.kind() != "comment").map(|pair| {
-        let key = pair.child_by_field_name("key").context("Missing JSON manifest member name")?;
-        let name: String = serde_json::from_str(&source[key.byte_range()])?;
-        anyhow::ensure!(seen.insert(name.clone()), "Duplicate JSON manifest member: {name}");
-        Ok((name, pair))
-    }).collect()
-}
-
-fn npm_member_insertion(
-    object: tree_sitter::Node<'_>, members: &[(String, tree_sitter::Node<'_>)],
-    source: &str, key: &str, value: &str,
-) -> (std::ops::Range<usize>, String) {
-    let start = object.start_byte() + 1;
-    let Some((_, first)) = members.first() else {
-        return (start..start, format!("{key}: {value}"));
-    };
-    let last = members.last().expect("nonempty members").1.end_byte();
-    let gap = &source[start..first.start_byte()];
-    let style = first.child_by_field_name("key").zip(first.child_by_field_name("value"))
-        .map_or(": ", |(key, value)| &source[key.end_byte()..value.start_byte()]);
-    (last..last, format!(",{gap}{key}{style}{value}"))
 }
 </storycode:copy>
 

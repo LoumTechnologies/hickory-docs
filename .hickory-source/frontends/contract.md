@@ -483,6 +483,10 @@ from Composer's saved inventory. **Restore packages** runs Composer on the
 inspected saved manifest without scripts or plugins. Chromium restored a
 local dependency with networking disabled, read its installed version from
 a custom vendor directory, and kept the saved manifest unchanged.
+Composer requirement changes go through the shared draft preview. Additions
+default to `require`; updates and removals use the existing declaration group.
+Chromium applied a constraint change to the draft, checked that the manifest
+and lockfile stayed untouched, then saved and restored the offline dependency.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
