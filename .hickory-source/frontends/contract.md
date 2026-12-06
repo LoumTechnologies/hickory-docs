@@ -163,7 +163,8 @@ at a member, using the same Cargo working directory as Projects Test.
 JavaScript and TypeScript `package.json` coverage uses the package directory
 and the declared Vitest or Jest runner. A plain runner command or a missing
 Test script allows the shortcut. Packages with custom scripts or lifecycle
-hooks keep their configured Test action.
+hooks keep their configured Test action. Lua `.busted` Projects Test and
+coverage run in the configuration’s directory.
 Opening from a .NET manifest keeps the requested test scope even in a folder
 with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same

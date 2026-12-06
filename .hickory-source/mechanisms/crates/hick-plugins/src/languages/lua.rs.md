@@ -20,6 +20,12 @@ saved chunk in text mode without calling it. The driver disables environment
 startup hooks and exits before Lua considers its script operand. Dependency
 directories and nested Busted projects stay out of the project scan.
 
+Test runs Busted from the selected configuration's directory. The coverage
+shortcut opens the same directory so Busted reads that project's default
+configuration before collecting cases or running with LuaCov. The focused
+planning witness checks the directory and keeps configuration evaluation out
+of the Projects reading.
+
 For source tests, Busted receives the selected file and a Lua pattern anchored
 at both ends. Escape punctuation so that the qualified test name has a literal
 match. Use the nearest project `.busted` directory when present.
@@ -45,6 +51,11 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &[".busted", ".luacheckrc"],
         },
+        Interface::ProjectCoverage {
+            language: |path, _| (path.file_name()?.to_str()? == ".busted").then_some("lua"),
+            scope: ProjectCoverageScope::Directory,
+            requires_test: true,
+        },
         Interface::ProjectMembers {
             extensions: &[],
             matches_name: |name| name == ".busted",
@@ -56,7 +67,12 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|_, manifest, _, _| lua_syntax_check(manifest)),
                 rebuild: None,
                 clean: None,
-                additional_commands: &[],
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, _, _| busted_suite(manifest),
+                }],
                 diagnostics: lua_syntax_diagnostics,
                 source_extensions: &["lua"],
             }),
@@ -127,6 +143,15 @@ for _, path in ipairs(arg) do
 end
 os.exit(status)
 "#;
+
+fn busted_suite(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Busted project directory")?;
+    let config = manifest.to_str().context("The Busted config path must be UTF-8")?;
+    let argv = ["busted", "--ignore-lua", "--config-file", config]
+        .map(str::to_owned).to_vec();
+    Ok((cwd.to_owned(), argv).into())
+}
 
 fn lua_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
@@ -227,6 +252,18 @@ fn lua_syntax_build_scopes_saved_sources_and_reports_lines() {
     std::fs::write(root.join("-valid.lua"), "error('source must not execute')").unwrap();
     let project = project_membership(&root, manifest).unwrap();
     assert!(project.can_build);
+    let nested = Path::new("nested/.busted");
+    let suite = project_membership(&root, nested).unwrap();
+    assert!(suite.can_test);
+    assert_eq!(suite.coverage, Some(ProjectCoverageTarget {
+        path: "nested".into(),
+        language: "lua",
+    }));
+    let command = project_members_build_operation(&root, nested, &suite.manifest_hash,
+        None, ProjectBuildOperation::Test).unwrap();
+    assert_eq!(command.cwd, root.join("nested"));
+    assert_eq!(command.argv, ["busted", "--ignore-lua", "--config-file",
+        root.join(nested).to_str().unwrap()]);
     let plan = project_members_build(&root, manifest, &project.manifest_hash, None).unwrap();
     assert_eq!(&plan.argv[4..], ["--", "-", "./-valid.lua", "./src/path with spaces.lua"]);
     let rows = lua_syntax_diagnostics("Lua syntax: ./src/path with spaces.lua\t2\tunexpected symbol\nLua syntax: ./binary.lua\t0\tattempt to load a binary chunk");
