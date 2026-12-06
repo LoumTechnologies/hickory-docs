@@ -528,10 +528,10 @@ Literate mapping opens the authored line and retains the verified span on
 its generated source. MSBuild diagnostics resolve project-relative paths
 against the reporting project when the console names
 it by absolute path. The action does not apply source fixes.
-The **Whitespace** Analyze choice for C# and Visual Basic projects and
-solutions containing them runs the SDK's EditorConfig whitespace check
-with the existing restore state. It reports formatting changes in
-Problems without writing those changes.
+The **Whitespace** and **Code style** Analyze choices for C# and Visual Basic
+projects and solutions containing them run the SDK's EditorConfig checks
+with the existing restore state. Code style includes informational suggestions.
+Both report proposed changes in Problems without writing them.
 
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.

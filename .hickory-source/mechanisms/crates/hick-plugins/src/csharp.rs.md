@@ -20,9 +20,11 @@ Problems can select the verified span. When it reports a project-relative path,
 the console row’s reporting project identifies which same-named file to open.
 Use the MSBuild console logger so Problems can
 recover positioned messages without interpreting terminal redraws. The
-Whitespace choice runs the SDK formatter in verification mode, using the
-workspace's EditorConfig rules and existing restore state. Its findings
-use the same guarded source navigation.
+Whitespace and Code style choices run the SDK formatter in verification
+mode with the workspace's EditorConfig rules and existing restore state.
+Code style includes suggestions, so Problems also consumes the SDK's
+positioned informational findings. These choices use the same guarded
+source navigation as compiler analysis.
 
 The Projects Test action uses the saved solution or project and the chosen
 build configuration. The closest workspace `global.json` determines whether
@@ -1046,6 +1048,7 @@ fn is_solution_extension(extension: &str) -> bool {
 }
 
 const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
+const DOTNET_FORMAT_MODES: [(&str, &str); 2] = [("Whitespace", "whitespace"), ("Code style", "style")];
 
 fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     if is_solution_extension(extension) { solution_configurations(extension, source) }
@@ -1064,9 +1067,9 @@ fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Resul
     if can_format {
         // Parentheses are excluded from literal MSBuild platform names, so
         // the action's SDK label cannot collide with an authored platform.
-        choices.push(ProjectBuildConfiguration {
-            configuration: "Whitespace".into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
-        });
+        choices.extend(DOTNET_FORMAT_MODES.map(|(label, _)| ProjectBuildConfiguration {
+            configuration: label.into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
+        }));
     }
     Ok(choices)
 }
@@ -1242,7 +1245,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     });
     static RECORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
-            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,([0-9]+),([0-9]+))?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]|WHITESPACE) *: *(.+)$",
+            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,([0-9]+),([0-9]+))?)?\) *: *(error|warning|info) +([A-Z][A-Z0-9]*[0-9]|WHITESPACE) *: *(.+)$",
         ).expect("valid MSBuild compiler line pattern")
     });
     let mut seen = std::collections::BTreeSet::new();
@@ -1304,12 +1307,16 @@ fn uses_microsoft_testing_platform(root: &Path, directory: &Path) -> anyhow::Res
 
 fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
     let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
-    if operation == ProjectBuildOperation::Analyze
-        && configuration.is_some_and(|choice| choice.platform == DOTNET_FORMAT_PLATFORM)
+    if let Some(choice) = configuration.filter(|choice|
+        operation == ProjectBuildOperation::Analyze && choice.platform == DOTNET_FORMAT_PLATFORM)
     {
+        let subcommand = DOTNET_FORMAT_MODES.into_iter()
+            .find_map(|(label, mode)| (label == choice.configuration).then_some(mode))
+            .ok_or_else(|| anyhow::anyhow!("Choose a supported .NET formatting check"))?;
         let manifest = path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET format manifest path is not UTF-8"))?;
-        let argv = ["dotnet", "format", "whitespace", manifest, "--verify-no-changes", "--no-restore"]
+        let mut argv = ["dotnet", "format", subcommand, manifest, "--verify-no-changes", "--no-restore"]
             .map(str::to_owned).to_vec();
+        if subcommand == "style" { argv.extend(["--severity".into(), "info".into()]); }
         return Ok((cwd, argv).into());
     }
     let mtp = operation == ProjectBuildOperation::Test && uses_microsoft_testing_platform(root, &cwd)?;
@@ -1981,7 +1988,7 @@ mod source_scope_tests {
     }
 
     #[test]
-    fn solution_analysis_offers_read_only_whitespace_verification() {
+    fn solution_analysis_offers_read_only_whitespace_and_code_style_verification() {
         use std::path::Path;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -1997,12 +2004,19 @@ mod source_scope_tests {
             Some(whitespace), crate::ProjectBuildOperation::Analyze).unwrap();
         assert_eq!(plan.argv, ["dotnet", "format", "whitespace", root.join(manifest).to_str().unwrap(),
             "--verify-no-changes", "--no-restore"]);
+        let code_style = choices.iter().find(|choice| choice.configuration == "Code style").unwrap();
+        assert!(!reading.configurations.contains(code_style));
+        let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(code_style), crate::ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.argv, ["dotnet", "format", "style", root.join(manifest).to_str().unwrap(),
+            "--verify-no-changes", "--no-restore", "--severity", "info"]);
         let file = root.join("App.cs");
-        let output = format!("\x1b[?1h\x1b={}(1,69): error WHITESPACE: Fix whitespace formatting.", file.display());
+        let output = format!("\x1b[?1h\x1b={}(1,69): error WHITESPACE: Fix whitespace formatting.\n{}(1,58): info IDE0007: use 'var' instead of explicit type", file.display(), file.display());
         let reports = crate::project_build_diagnostics(manifest, &output).unwrap();
         assert_eq!((reports[0].column, &*reports[0].code), (69, "WHITESPACE"));
         assert_eq!(Path::new(&reports[0].path), file);
         assert!(reports[0].end.is_none());
+        assert_eq!((reports[1].column, &*reports[1].code, &*reports[1].severity), (58, "IDE0007", "info"));
     }
 
     #[test]
