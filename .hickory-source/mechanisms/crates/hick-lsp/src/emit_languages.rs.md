@@ -71,6 +71,17 @@ fn main() {
         println!("  \"{id}\",");
     }
     println!("];\n");
+    println!("/** Languages with a source Test Debug planner. */");
+    println!("export const TEST_DEBUGGABLE_LANGUAGE_IDS: readonly string[] = [");
+    for id in &ids {
+        if matches!(
+            hick_plugins::registry().interface(id, hick_plugins::InterfaceKind::TestRunner),
+            Some(hick_plugins::Interface::TestRunner { debug: Some(_), .. })
+        ) {
+            println!("  \"{id}\",");
+        }
+    }
+    println!("];\n");
     println!("/** Declared providers; this does not claim tools are installed or running. */");
     println!(
         "export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {{"

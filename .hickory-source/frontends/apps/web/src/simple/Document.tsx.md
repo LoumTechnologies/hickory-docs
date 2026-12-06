@@ -122,7 +122,7 @@ import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
 import { Buffer } from "./buffers";
 import { hickLangReady, loadHickLang } from "../editor/hickLang";
 import { languageFromPath } from "../editor/languages";
-import { isDebuggable } from "../debug/languages";
+import { isDebuggable, supportsBreakpoints } from "../debug/languages";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 import { IDLE_SESSION } from "../debug/useDebugger";
 import { debugEditor, debugStateEffects, revealLine, breakpointLine, setRunOutput } from "../debug/cmDebug";
@@ -488,6 +488,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   const literate = usesLiteratePresentation(buffer);
   const workspaceSource = !buffer.transient && buffer.startupWorkspace === undefined;
   const debuggable = workspaceSource && (literate || isDebuggable(language));
+  const breakpointSource = workspaceSource && (literate || supportsBreakpoints(language));
   const launchSettings = workspaceSource && !literate && isLaunchSettingsFile(buffer.file.path);
   const debug = useFollowingDebugSession(buffer.file.path,undefined,buffer,()=>!buffer.resourceDeleted&&(current?.()??true),{
     read:()=>{const file=buffer.file,text=buffer.text,namespace=buffer.namespace,revision=buffer.sourceRevision;return {uri:documentUri(file.path),workspace:namespace,namespace,identity:buffer,text,saved:!buffer.dirty&&!buffer.saving&&!buffer.resourceDeleted,current:()=>buffer.file===file&&buffer.sourceRevision===revision&&buffer.text===text&&buffer.namespace===namespace&&!buffer.resourceDeleted&&(current?.()??true)};},subscribe:buffer.subscribe
@@ -665,7 +666,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   // Attach debugger state to the existing editor. Callbacks read the current
   // session so tab moves and incoming DAP events cannot retain obsolete verbs.
   useEffect(() => {
-    if (!view || !debuggable || literate && !parserReady) return;
+    if (!view || !breakpointSource || literate && !parserReady) return;
     const compartment = new Compartment();
     view.dispatch({ effects: StateEffect.appendConfig.of(compartment.of(debugEditor({ language: literate ? undefined : language,
       lineNumbers: false, numberBreakpoints: true,
@@ -677,9 +678,9 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       onSetBreakpointCondition: (line, patch) => debugRef.current.setBreakpointCondition(line, patch),
     }))) });
     return () => { view.dispatch({ effects: compartment.reconfigure([]) }); };
-  }, [view, debuggable, language, literate, parserReady]);
+  }, [view, breakpointSource, language, literate, parserReady]);
   useEffect(() => {
-    if (!view || !debuggable || literate && !parserReady) return;
+    if (!view || !breakpointSource || literate && !parserReady) return;
     const reading = terminalReadings.get(buffer);
     if (reading?.revision === buffer.sourceRevision) {
       view.dispatch({ effects: setRunOutput.of({ text: reading.text, program: reading.program, launchAt: reading.at }) });
@@ -690,7 +691,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       const key=JSON.stringify([debug.observationScope?.run??null,debug.threadStop??null,debug.selectedThread??null,debug.selectedFrame,positionLine]);
       if(debugPositions.get(buffer)!==key){debugPositions.set(buffer,key);if(debugBinding?.interaction===editorForBuffer(buffer)?.interaction){const line=view.state.doc.line(positionLine+1);view.dispatch({effects:EditorView.scrollIntoView(line.from,{y:"nearest"})});}}
     }
-  }, [view, debuggable, debug, changed,positionCurrent,positionLine,debugBinding, literate, parserReady]);
+  }, [view, breakpointSource, debug, changed,positionCurrent,positionLine,debugBinding, literate, parserReady]);
   useEffect(() => {
     if (!view || editors.get(buffer)?.view !== view || !view.dom.isConnected) return;
     const reveal = () => {
@@ -848,7 +849,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
         onRun={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
         onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
-    {(debuggable || launchSettings && debug.status !== "idle") && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}
+    {(debuggable || (breakpointSource || launchSettings) && debug.status !== "idle") && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}
       status={debug.status} program={debug.program} message={debug.message} offerInstall={debug.offerInstall}
       onInstall={offer => api.installTool(offer.kind, offer.language).then(() => undefined)}
       variableRoots={debug.variableRoots} editVariable={debug.editVariable} setExpression={debug.setExpression} variableEditPending={debug.variableEditPending} valueNode={debug.valueNode} valueHistory={debug.valueHistory} valueNotice={debug.valueNotice} expandValue={debug.expandValue} collapseValue={debug.collapseValue} closeValues={debug.closeValues} refreshState={debug.refreshState} positionSourceBound={debug.positionSourceBound} sourceTestIntent={debug.sourceTestIntent} sourceTest={debug.sourceTest} releaseSourceTest={debug.releaseSourceTest} launchNotices={debug.launchNotices} breakpointNotice={debug.breakpointNotice} breakpointIntentions={debug.breakpointIntentions} modules={debug.modules} disassembly={debug.disassembly} exceptionInfo={debug.exceptionInfo} functionBreakpoints={debug.functionBreakpoints} smartStep={debug.smartStep} onRunTo={debug.runTo} onJumpTo={debug.jumpTo} variables={debug.variables} threads={debug.threads} selectedThread={debug.selectedThread} threadStop={debug.threadStop} threadPending={debug.threadPending} threadSelecting={debug.threadSelecting} threadMessage={debug.threadMessage} frameVariablesPending={debug.frameVariablesPending} frameVariablesMessage={debug.frameVariablesMessage} stackMessage={debug.stackMessage} historicalFrames={debug.historicalFrames} observationScope={debug.observationScope} readThreads={debug.readThreads} selectThread={debug.selectThread}
@@ -857,7 +858,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       watches={debug.watches} exitCode={debug.exitCode} buildOutput={debug.buildOutput}
       onSelectFrame={id => {debug.selectFrame(id);const captured=debug.captureFrame?.(id);if(!captured){setDebugNotice("Debugger frame changed; select it again from the current stack.");return;}const frame=captured.frame;if((frame.source_reference??0)>0){debug.readAdapterSource?.(id);return;}const path=frame.in_document?buffer.file.path:frame.source,line=frame.in_document?frame.line:frame.source_line;if(path)openCapturedLocation(path,line==null?null:line+1,frame.source_hash??null,captured.current,frame.source_reference);}}
       onStep={debug.step} onJumpHere={() => debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1)}
-      onStart={() => start(debug.program ?? undefined, launchSettings)} onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending} onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
+      onStart={debuggable || launchSettings ? () => start(debug.program ?? undefined, launchSettings) : undefined} onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending} onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
       exceptionFilters={debug.exceptionFilters} exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} query={debug.query} completeExpression={debug.completeExpression} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />}
     {debugNotice && <div role="alert" className="notice">{debugNotice}</div>}
     {authoring.dialog}

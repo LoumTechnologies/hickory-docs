@@ -37,17 +37,26 @@ Debug availability comes from the same language plugins as the native host.
 
 <storycode:copy id="f-66164abc20c9-DEBUGGABLE_LANGUAGES">
 // Debug availability comes from the same language plugins as the native host.
-import { DEBUGGABLE_LANGUAGE_IDS } from "../editor/generated/languages";
+import { DEBUGGABLE_LANGUAGE_IDS, TEST_DEBUGGABLE_LANGUAGE_IDS } from "../editor/generated/languages";
 
 export const DEBUGGABLE_LANGUAGES = new Set(DEBUGGABLE_LANGUAGE_IDS);
+const TEST_DEBUGGABLE_LANGUAGES = new Set(TEST_DEBUGGABLE_LANGUAGE_IDS);
 
 </storycode:copy>
 <a id="f-66164abc20c9-isDebuggable"></a>
 ### `isDebuggable`
 
+Only a standalone debugger can offer ordinary Debug. A source Test Debug
+planner also makes a language eligible for breakpoint placement. The engine
+still checks the saved test and its runner when the user chooses Test Debug.
+
 <storycode:copy id="f-66164abc20c9-isDebuggable">
 export function isDebuggable(language: string | null | undefined): boolean {
   return !!language && DEBUGGABLE_LANGUAGES.has(language);
+}
+
+export function supportsBreakpoints(language: string | null | undefined): boolean {
+  return !!language && (DEBUGGABLE_LANGUAGES.has(language) || TEST_DEBUGGABLE_LANGUAGES.has(language));
 }
 </storycode:copy>
 

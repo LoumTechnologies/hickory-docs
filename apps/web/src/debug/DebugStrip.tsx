@@ -259,7 +259,7 @@ export interface DebugStripProps {
   /** Move the instruction pointer to the caret's line, where supported. */
   onJumpHere: () => void;
   /** Start a new session over the same file — the re-run after "finished". */
-  onStart: () => void;
+  onStart?: () => void;
   onStop: () => void;
   onRestart?: () => void;
   breakpointMute?: { muted: boolean; pending: boolean; toggle: () => void };
@@ -529,7 +529,7 @@ export function DebugStrip(props: DebugStripProps) {
       {/* The way back in, once the session is over: the server reaped it
           with the program, so the only meaningful verb left is a fresh
           start — with the breakpoints kept locally for exactly this. */}
-      {over && !props.offerInstall && !testChoice && (
+      {over && !props.offerInstall && !testChoice && props.onStart && (
         <IconButton
           glyph="▶"
           label="Debug again"
@@ -851,7 +851,7 @@ export function DebugStrip(props: DebugStripProps) {
           {props.message}
         </span>
       )}
-      {props.offerInstall && !testChoice && (
+      {props.offerInstall && !testChoice && props.onStart && (
         <MissingTool
           offer={props.offerInstall}
           detail={props.message}

@@ -200,7 +200,11 @@ Gradle authoring document and uses the source-test gutter to start a selected
 JUnit method. It checks the exact paused line, a local and its watch value,
 gutter overflow, Stop, Continue with a recorded exit code, and exclusion of
 a sibling test. It also checks the retained editor, geometry and saved
-Markdown throughout the flow.
+Markdown throughout the flow. The Kotlin variant runs a deliberately failing
+assertion. It checks the inline local, the runner’s failure output before
+completion and the retained nonzero process exit. Browser breakpoint support
+comes from the provider’s test debugger capability even when the provider
+offers no standalone launch.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

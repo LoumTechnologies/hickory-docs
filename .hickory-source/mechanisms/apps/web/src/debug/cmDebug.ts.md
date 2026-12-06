@@ -54,7 +54,7 @@ import {
 import type { DecorationSet } from "@codemirror/view";
 import type { BindState, Frame, Variable } from "./client";
 import { wrapGutterMarkers } from "../editor/wrapGutter";
-import { isDebuggable } from "./languages";
+import { isDebuggable, supportsBreakpoints } from "./languages";
 import { languageFromPath } from "../editor/languages";
 import { languageForBlock, proseFences } from "../editor/hickDoc";
 import { structureOf } from "../editor/wysiwyg";
@@ -324,7 +324,7 @@ export function breakpointLine(state: EditorState, line: number): number | null 
   // is the blank-line one, and the block is the whole file.
   const whole = state.facet(wholeFileLanguage);
   if (whole !== null) {
-    if (!isDebuggable(whole)) return null;
+    if (!supportsBreakpoints(whole)) return null;
     for (let number = line + 1; number <= doc.lines; number += 1) {
       if (doc.line(number).text.trim().length > 0) return number - 1;
     }
@@ -343,7 +343,7 @@ export function breakpointLine(state: EditorState, line: number): number | null 
       candidate.name === "file" &&
       at.from >= candidate.contentFrom &&
       at.to <= candidate.contentTo &&
-      isDebuggable(languageForBlock(structure, candidate)),
+      supportsBreakpoints(languageForBlock(structure, candidate)),
   );
   if (!block) return null;
 
@@ -2102,6 +2102,10 @@ describe("a plain file's breakpoints", () => {
 
   it("refuses every line of a language hick cannot debug", () => {
     expect(breakpointLine(plain("justfile"), 0)).toBeNull();
+  });
+
+  it("offers breakpoints to a language with a test-only debugger", () => {
+    expect(breakpointLine(plain("kotlin"), 0)).toBe(0);
   });
 });
 

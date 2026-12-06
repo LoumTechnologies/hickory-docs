@@ -638,6 +638,10 @@ describe("a plain file's breakpoints", () => {
   it("refuses every line of a language hick cannot debug", () => {
     expect(breakpointLine(plain("justfile"), 0)).toBeNull();
   });
+
+  it("offers breakpoints to a language with a test-only debugger", () => {
+    expect(breakpointLine(plain("kotlin"), 0)).toBe(0);
+  });
 });
 
 
