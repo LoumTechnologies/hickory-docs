@@ -142,11 +142,11 @@ pub static PLUGIN: Plugin = Plugin {
                 updates_exit_code: None,
                 report_on_stderr: false,
                 fold_name: None,
-                can_review: None,
+                can_review: Some(maven_update_can_review),
                 can_review_shared: None,
             }),
             shared_versions: None,
-            edit: |_| None,
+            edit: |_| Some(edit_maven_requirement),
         },
         Interface::RecordingImport(&[
             RecordingImporter {
@@ -311,29 +311,12 @@ fn edit_maven_modules(
             let group = groups.next();
             ensure!(groups.next().is_none(), "Review multiple Maven modules sections in the POM");
             let container = group.unwrap_or(project);
-            let range = container.range();
-            let tag = &text[range.clone()];
-            let qualified = tag[1..].split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '>'))
-                .next().context("Missing Maven XML element name")?;
-            let prefix = qualified.split_once(':').map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
-            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let path = escape_xml_path(path);
-            let entry = format!("<{prefix}module>{path}</{prefix}module>");
-            let entry = if group.is_some() { format!("  {entry}") }
-                else { format!("  <{prefix}modules>{newline}    {entry}{newline}  </{prefix}modules>") };
-            if tag.ends_with("/>") {
-                after.replace_range(range.end - 2..range.end, &format!(">{newline}{entry}{newline}</{qualified}>"));
-            } else {
-                let close = range.start + tag.rfind("</").context("Missing Maven XML closing tag")?;
-                let line_start = text[..close].rfind('\n').map_or(0, |index| index + 1);
-                if text[line_start..close].trim().is_empty() {
-                    let indent = &text[line_start..close];
-                    let entry = entry.split(newline).map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join(newline);
-                    after.insert_str(line_start, &format!("{entry}{newline}"));
-                } else {
-                    after.insert_str(close, &format!("{newline}{entry}{newline}"));
-                }
-            }
+            after = maven_insert_child(text, container, |prefix, newline| {
+                let entry = format!("<{prefix}module>{path}</{prefix}module>");
+                if group.is_some() { format!("  {entry}") }
+                else { format!("  <{prefix}modules>{newline}    {entry}{newline}  </{prefix}modules>") }
+            })?;
         }
         ProjectMembershipChange::Remove { .. } => {
             let entries = maven_module_entries(root, &root.join(config), project)?;
@@ -346,6 +329,35 @@ fn edit_maven_modules(
         }
     }
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
+}
+
+fn maven_insert_child(
+    text: &str, container: roxmltree::Node<'_, '_>,
+    format_child: impl FnOnce(&str, &str) -> String,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let range = container.range();
+    let tag = &text[range.clone()];
+    let qualified = tag[1..].split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '>'))
+        .next().context("Missing Maven XML element name")?;
+    let prefix = qualified.split_once(':').map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let entry = format_child(&prefix, newline);
+    let mut after = text.to_owned();
+    if tag.ends_with("/>") {
+        after.replace_range(range.end - 2..range.end, &format!(">{newline}{entry}{newline}</{qualified}>"));
+    } else {
+        let close = range.start + tag.rfind("</").context("Missing Maven XML closing tag")?;
+        let line_start = text[..close].rfind('\n').map_or(0, |index| index + 1);
+        if text[line_start..close].trim().is_empty() {
+            let indent = &text[line_start..close];
+            let entry = entry.split(newline).map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join(newline);
+            after.insert_str(line_start, &format!("{entry}{newline}"));
+        } else {
+            after.insert_str(close, &format!("{newline}{entry}{newline}"));
+        }
+    }
+    Ok(after)
 }
 
 fn maven_checkstyle_plugins<'doc, 'input: 'doc>(
@@ -1683,9 +1695,14 @@ mod tests {
     }
 }
 fn maven_package_requirements(source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
-    use anyhow::Context;
     let document = maven_document(source)?;
-    let project = document.root_element();
+    Ok(maven_package_declarations(document.root_element())?.into_iter().map(|(_, package)| package).collect())
+}
+
+fn maven_package_declarations<'doc, 'input: 'doc>(
+    project: roxmltree::Node<'doc, 'input>,
+) -> anyhow::Result<Vec<(roxmltree::Node<'doc, 'input>, ProjectPackage)>> {
+    use anyhow::Context;
     let profiles = maven_children(project, "profiles").flat_map(|profiles| maven_children(profiles, "profile"));
     let mut packages = Vec::new();
     for container in std::iter::once(project).chain(profiles) {
@@ -1707,11 +1724,11 @@ fn maven_package_requirements(source: &str) -> anyhow::Result<Vec<ProjectPackage
                     conditions.push(format!("Classifier {classifier}"));
                 }
                 if text(dependency, "optional") == Some("true") { conditions.push("Optional".into()); }
-                packages.push(ProjectPackage {
+                packages.push((dependency, ProjectPackage {
                     name: format!("{group}:{artifact}"),
                     requirement: text(dependency, "version").map(str::to_owned),
                     conditions,
-                });
+                }));
             }
         }
     }
@@ -1815,10 +1832,7 @@ fn read_maven_updates(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<Vec<Pa
             (name, line)
         } else {
             let (name, rest) = line.split_once(char::is_whitespace).context("Invalid Maven dependency update row")?;
-            let (group, artifact) = name.split_once(':').context("Invalid Maven package identity")?;
-            let valid = |part: &str| !part.is_empty() && part.len() <= 255 &&
-                part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
-            ensure!(valid(group) && valid(artifact), "Invalid Maven package identity");
+            ensure!(maven_package_coordinate(name).is_some(), "Invalid Maven package identity");
             let rest = rest.trim_start();
             if rest == "..." {
                 wrapped = Some(name);
@@ -1866,4 +1880,102 @@ fn maven_inline_updates_keep_scopes_and_reject_incomplete_reports() {
     assert_eq!((&*rows[1].target, &*rows[1].latest), ("Dependency management", "3.0"));
     assert!((provider.parse)(manifest, &root, b"[INFO] BUILD SUCCESS\n").is_err());
     assert!((provider.parse)(manifest, &root, &report[..report.len()-20]).is_err());
+}
+fn maven_editable_declaration(package: &ProjectPackage) -> bool {
+    package.conditions.iter().all(|scope| !scope.starts_with("Profile ") && !scope.starts_with("Classifier "))
+}
+
+fn maven_package_coordinate(name: &str) -> Option<(&str, &str)> {
+    let (group, artifact) = name.split_once(':')?;
+    let valid = |part: &str| !part.is_empty() && part.len() <= 255 &&
+        part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
+    (valid(group) && valid(artifact)).then_some((group, artifact))
+}
+
+fn maven_literal_version(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && value.bytes().all(|byte|
+        byte.is_ascii_alphanumeric() || b"_.-+".contains(&byte))
+}
+
+fn maven_update_can_review(update: &PackageUpdate, declaration: &ProjectPackage) -> bool {
+    let managed = declaration.conditions.iter().any(|condition| condition == "Dependency management");
+    maven_editable_declaration(declaration) && declaration.requirement.as_deref() == Some(update.resolved.as_str())
+        && maven_literal_version(&update.resolved) && maven_literal_version(&update.latest)
+        && update.target == if managed { "Dependency management" } else { "Dependencies" }
+}
+
+fn edit_maven_requirement(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let (name, update) = match change {
+        PackageEdit::Set { name, version } => (name.as_str(), Some(version.as_str())),
+        PackageEdit::Remove { name } => (name.as_str(), None),
+    };
+    let (group, artifact) = maven_package_coordinate(name).context("Enter a literal Maven package as groupId:artifactId")?;
+    ensure!(update.is_none_or(maven_literal_version), "Enter a literal Maven version");
+
+    let text = source.trim_start_matches('\u{feff}');
+    let document = maven_document(text)?;
+    let project = document.root_element();
+    let mut matches = maven_package_declarations(project)?.into_iter().filter(|(_, package)| package.name == name);
+    let selected = matches.next();
+    ensure!(matches.next().is_none(), "The POM declares this dependency more than once");
+    let after = if let Some((node, package)) = selected {
+        ensure!(maven_editable_declaration(&package), "Review profile and classified dependencies in the POM");
+        let mut after = text.to_owned();
+        if let Some(update) = update {
+            let version = package.requirement.as_deref().filter(|value| maven_literal_version(value))
+                .context("Review property-managed, inherited or ranged versions in the POM")?;
+            let mut elements = maven_children(node, "version");
+            let element = elements.next().context("The Maven dependency has no literal version element")?;
+            ensure!(elements.next().is_none(), "The Maven dependency has multiple versions");
+            let range = element.range();
+            let tag = &text[range.clone()];
+            let start = tag.find('>').context("The version element has no opening tag")? + 1;
+            let end = tag.rfind("</").filter(|end| *end >= start).context("The version element has no closing tag")?;
+            let value = &tag[start..end];
+            ensure!(value.trim() == version, "Review the nonliteral version element in the POM");
+            let start = range.start + start + value.len() - value.trim_start().len();
+            after.replace_range(start..start + version.len(), update);
+        } else {
+            ensure!(!node.descendants().any(|child| child.is_comment()), "Review this commented dependency in the POM");
+            after.replace_range(whole_source_line(text, node.range()), "");
+        }
+        after
+    } else {
+        let update = update.context("This POM does not declare the selected dependency")?;
+        let mut groups = maven_children(project, "dependencies");
+        let dependencies = groups.next();
+        ensure!(groups.next().is_none(), "The POM has multiple dependency sections");
+        maven_insert_child(text, dependencies.unwrap_or(project), |prefix, newline| {
+            let pad = if dependencies.is_some() { "  " } else { "    " };
+            let entry = format!("{pad}<{prefix}dependency>{newline}{pad}  <{prefix}groupId>{group}</{prefix}groupId>{newline}{pad}  <{prefix}artifactId>{artifact}</{prefix}artifactId>{newline}{pad}  <{prefix}version>{update}</{prefix}version>{newline}{pad}</{prefix}dependency>");
+            if dependencies.is_some() { entry }
+            else { format!("  <{prefix}dependencies>{newline}{entry}{newline}  </{prefix}dependencies>") }
+        })?
+    };
+    let checked = maven_package_requirements(&after)?;
+    let mut matches = checked.iter().filter(|package| package.name == name);
+    let correct = match (matches.next(), update) {
+        (Some(package), Some(version)) => package.requirement.as_deref() == Some(version) && matches.next().is_none(),
+        (None, None) => true,
+        _ => false,
+    };
+    ensure!(correct, "The proposed dependency change did not select its intended POM entry");
+    Ok(format!("{}{after}", &source[..source.len() - text.len()]))
+}
+
+#[cfg(test)]
+#[test]
+fn maven_package_review_keeps_literal_xml_and_refuses_shared_versions() {
+    let root = Path::new(".");
+    let manifest = Path::new("pom.xml");
+    let pom = "\u{feff}<m:project xmlns:m=\"http://maven.apache.org/POM/4.0.0\">\r\n  <m:dependencies>\r\n    <m:dependency><m:groupId>example</m:groupId><m:artifactId>app</m:artifactId><m:version> 1.0 </m:version></m:dependency>\r\n    \r\n  </m:dependencies>\r\n</m:project>\r\n";
+    let set = |name: &str, version: &str| PackageEdit::Set { name: name.into(), version: version.into() };
+    let review = |source: &str, change: &PackageEdit| edit_maven_requirement(root, manifest, source, change);
+    assert_eq!(review(pom, &set("example:app", "2.0.Final")).unwrap(), pom.replace(" 1.0 ", " 2.0.Final "));
+    assert!(review(&pom.replace(" 1.0 ", " ${shared.version} "), &set("example:app", "2.0")).is_err());
+    let added = review(pom, &set("example:added", "3.0")).unwrap();
+    assert!(added.contains("<m:artifactId>added</m:artifactId>"));
+    assert_eq!(review(&added, &PackageEdit::Remove { name: "example:added".into() }).unwrap(), pom);
+    assert!(review(pom, &PackageEdit::Remove { name: "example:app".into() }).unwrap().contains(""));
 }

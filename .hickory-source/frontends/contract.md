@@ -376,7 +376,11 @@ authored in the POM and its profiles. **Restore packages** resolves
 dependencies and prints Maven's effective tree for the selected reactor.
 **Check for package updates** shows available versions for the selected
 POM's effective dependencies and dependency management. **Check in Terminal**
-runs the Versions Maven Plugin across the selected reactor. These commands
+runs the Versions Maven Plugin across the selected reactor. A reported update
+for one matching literal version can open guarded draft review. Profile,
+classified, and property-managed requirements stay available for direct
+POM editing. The popover can also add or remove ordinary dependency
+declarations in the draft. These commands
 use the saved POM and Maven wrapper when present.
 **Analyze** is available when the saved POM declares Maven Checkstyle.
 The Analyze picker offers Maven's default command-line configuration and
