@@ -1464,9 +1464,14 @@ try {
           await differences.waitFor();
           value = await differences.locator("..").innerText();
           if (request.test) {
-            await dialog.getByRole("button", { name: `Open selected source for ${request.test}`, exact: true }).click();
-            await dialog.waitFor({ state: "detached" });
-            await editor(request.path).waitFor();
+            const side = request.sourceRun === "other" ? "other" : "selected";
+            await dialog.getByRole("button", { name: `Open ${side} source for ${request.test}`, exact: true }).click();
+            if (request.stale) {
+              await expect(dialog.getByRole("alert")).toContainText("Source changed");
+            } else {
+              await dialog.waitFor({ state: "detached" });
+              await editor(request.path).waitFor();
+            }
           }
           break;
         }

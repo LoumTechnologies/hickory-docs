@@ -292,7 +292,10 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     assert f"failed · {cases[0]}" in original and f"passed · {cases[1]}" in original, original
     original_id = original.split("Run ", 1)[1].split()[0]
     assert (root/".hick-cache/test-body-ran").exists()
-    driver.act("coverage-close")
+    driver.act("coverage-rerun-failed")
+    decorator = source.index("    @pytest.mark.parametrize")
+    driver.act("coverage-compare-tests", other=original_id, test=cases[1], path=path, sourceRun="other")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], decorator)
 
     assertion = source.index("assert value > 1")
     end = assertion + len("assert value > 1")
@@ -308,7 +311,13 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     replay = driver.act("coverage-rerun-failed", status="completed")
     assert f"passed · {cases[0]}" in replay and cases[1] not in replay, replay
-    comparison = driver.act("coverage-compare-tests", other=original_id, test=cases[0], path=path)
+    position = driver.act("editor-position", path=path)["head"]
+    comparison = driver.act("coverage-compare-tests", other=original_id, test=cases[1], path=path,
+                            sourceRun="other", stale=True)
+    assert driver.act("editor-position", path=path)["head"] == position
+    assert driver.act("editor-is-retained", path=path)
+    assert (root/path).read_text() == fixed
+    driver.act("coverage-compare-tests", other=original_id, test=cases[0], path=path)
     assert f"{cases[0]} · Other: failed → Selected: passed" in comparison, comparison
     assert f"{cases[1]} · Other: passed → Selected: unobserved" in comparison, comparison
     # Pytest's retained declaration starts at the parametrization decorator.
