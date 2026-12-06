@@ -20,6 +20,11 @@ The browser saves an edit that moves a failing test inside its original file
 block. The fixture updates the generated Go output before replay. The rerun
 links to the new authored line in the same open editor.
 
+Use `python3 scripts/test-coverage-browser.py --pytest` with
+`HICK_COVERAGE_PYTHON_ENV` set to a virtual environment containing pytest.
+Both parameter cases appear under their native IDs and open the same authored
+declaration without executing a test body or replacing the editor.
+
 Use `python3 scripts/test-coverage-browser.py --dotnet` with .NET SDK 10.0.401
 and access to the pinned test packages. The witness runs a real xUnit project
 through VSTest and Coverlet, replays only the failure, and opens the assertion's
@@ -278,6 +283,46 @@ def check_vstest_coverage(driver, fixture, root, path, source, size):
     print("PASS: VSTest failure replay opens the authored assertion in the retained browser editor")
 
 
+def prepare_pytest_coverage(root):
+    path = "Tests.md"
+    tests = """from pathlib import Path
+import pytest
+
+class TestProduct:
+    @pytest.mark.parametrize("value", [1, 2], ids=["left::case", "right case"])
+    def test_choice(self, value):
+        Path("test-body-ran").touch()
+        assert value > 0
+"""
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Tests\n'
+        f'<h:file path="test_product.py">\n{tests}</h:file>\n</h:doc>\n'
+    )
+    (root/path).write_text(source)
+    (root/"test_product.py").write_text(tests)
+    environment = Path(os.environ["HICK_COVERAGE_PYTHON_ENV"]).resolve()
+    (root/".venv").symlink_to(environment, target_is_directory=True)
+    return path, source
+
+
+def check_pytest_discovery(driver, fixture, root, path, source, size):
+    cases = ["test_product.py::TestProduct::test_choice[left::case]",
+             "test_product.py::TestProduct::test_choice[right case]"]
+    offset = source.index("    def test_choice")
+    line = source[:offset].count("\n") + 1
+    for case in cases:
+        driver.act("coverage-open")
+        listing = driver.act("coverage-discover", language="python", test=case)
+        assert all(f"discovered · {native}" in listing for native in cases), listing
+        driver.act("coverage-case-source", path=path, line=line, test=f"discovered · {case}")
+        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+        assert driver.act("editor-is-retained", path=path)
+        assert driver.act("editor-size", path=path) == size
+    assert not (root/"test-body-ran").exists()
+    assert (root/path).read_text() == source
+    print("PASS: parameterized pytest discovery opens the authored declaration before execution")
+
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
@@ -287,7 +332,10 @@ def main():
         bats = "--bats" in sys.argv
         go = "--go" in sys.argv
         dotnet = "--dotnet" in sys.argv
-        if dotnet:
+        pytest = "--pytest" in sys.argv
+        if pytest:
+            path, source = prepare_pytest_coverage(root)
+        elif dotnet:
             path, source = prepare_vstest_coverage(root)
         elif go:
             path, source = prepare_go_coverage(root)
@@ -310,6 +358,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if pytest:
+                check_pytest_discovery(driver, fixture, root, path, source, size)
+                return
             if dotnet:
                 check_vstest_coverage(driver, fixture, root, path, source, size)
                 return
