@@ -90,7 +90,7 @@ pub static PLUGIN: Plugin = Plugin {
             target: crate::typed_client::emit::Target::TypeScript,
         },
         Interface::TestRunner {
-            debug: None,
+            debug: Some(test_debug_command),
             plan: test_command,
             detect: Some(crate::testing::candidates::javascript),
             scope: crate::testing::Scope::FileFilter,
@@ -138,9 +138,16 @@ pub static PLUGIN: Plugin = Plugin {
 
 A source declaration supplies a literal name filter, not a discovered concrete case. Preserve those bytes, including whitespace, while selecting the exact native file. Jest positional paths and Vitest substring paths cannot establish this file scope. Reuse the native specification adapter used by retained failed-only collection; it checks the original physical package and saved source before loading bodies, uses private caches, and refuses an unknown project/harness. No tool is installed implicitly.
 
+Jest uses the same selection and the inspected package manifest for Debug.
+The engine requests in-process execution so the selected test runs inside
+the Node session that owns the source breakpoints, including breakpoints
+mapped through the project's TypeScript transform.
+
 <storycode:copy id="f-1d2ae9a2e366-test_command">
-pub(super) fn test_command(root:&std::path::Path,file:&std::path::Path,name:&str)->Result<crate::testing::TestCommand,String>{
- use crate::testing::{TestCommand,nearest};use sha2::{Digest,Sha256};
+fn native_test_selection(
+ root: &std::path::Path, file: &std::path::Path, name: &str,
+) -> Result<(std::path::PathBuf, String, serde_json::Value), String> {
+ use crate::testing::nearest;use sha2::{Digest,Sha256};
  let root=root.canonicalize().map_err(|error|error.to_string())?;let file=file.canonicalize().map_err(|error|error.to_string())?;
  if !file.starts_with(&root){return Err("Test file is outside the original workspace".into())}
  let rel=file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\',"/");
@@ -151,7 +158,38 @@ pub(super) fn test_command(root:&std::path::Path,file:&std::path::Path,name:&str
  #[cfg(unix)]let(dev,ino)={use std::os::unix::fs::MetadataExt;let metadata=std::fs::metadata(&dir).map_err(|error|error.to_string())?;(metadata.dev().to_string(),metadata.ino().to_string())};
  #[cfg(not(unix))]let(dev,ino):(String,String)={return Err("Native JavaScript source Run physical project binding is unavailable on this host".into())};
  let spec=serde_json::json!({"mode":"source","provider":provider,"project":dir,"project_dev":dev,"project_ino":ino,"file":file,"source_hash":hash,"pattern":if name.is_empty(){None}else{Some(name)}});
- Ok(TestCommand{title:if name.is_empty(){format!("test: {rel}")}else{format!("test name filter: {name} · {rel}")},cwd:dir,argv:vec!["node".into(),"--input-type=module".into(),"--eval".into(),crate::testing::JAVASCRIPT_TEST_DRIVER.into(),spec.to_string()]})
+ Ok((dir, rel, spec))
+}
+
+pub(super) fn test_command(root:&std::path::Path,file:&std::path::Path,name:&str)->Result<crate::testing::TestCommand,String>{
+ let (cwd, rel, spec) = native_test_selection(root, file, name)?;
+ Ok(crate::testing::TestCommand{title:if name.is_empty(){format!("test: {rel}")}else{format!("test name filter: {name} · {rel}")},cwd,argv:vec!["node".into(),"--input-type=module".into(),"--eval".into(),crate::testing::JAVASCRIPT_TEST_DRIVER.into(),spec.to_string()]})
+}
+
+pub(super) fn test_debug_command(
+ root: &std::path::Path, file: &std::path::Path, name: &str, _manifest: Option<&std::path::Path>,
+) -> Result<crate::testing::TestDebugCommand, String> {
+ use crate::testing::{TestDebugCommand, TestDebugPreparation};
+ use sha2::{Digest, Sha256};
+ if name.is_empty() {
+     return Err("Choose a Jest test name filter to debug".into());
+ }
+ let (cwd, rel, mut spec) = native_test_selection(root, file, name)?;
+ if spec["provider"] != "jest" {
+     return Err("This test runner has no in-process debugger recipe. Jest is supported.".into());
+ }
+ let manifest = cwd.join("package.json");
+ let (_, saved) = crate::read_project_manifest(root, &manifest).map_err(|error| format!("{error:#}"))?;
+ spec["mode"] = serde_json::json!("debug");
+ spec["manifest_hash"] = serde_json::json!(format!("{:x}", Sha256::digest(saved.as_bytes())));
+ Ok(TestDebugCommand {
+     title: format!("Debug Jest test name filter: {name} · {rel}"),
+     cwd,
+     program: file.to_owned(),
+     launch: serde_json::json!({"sourceMaps": true, "autoAttachChildProcesses": false}),
+     framework: "jest",
+     preparation: Some(TestDebugPreparation::JestPackage { manifest, spec }),
+ })
 }
 </storycode:copy>
 

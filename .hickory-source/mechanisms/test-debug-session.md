@@ -76,6 +76,12 @@ symbols so an external test with the same name cannot widen the selection.
 Delve launches only the verified binary and receives the existing source
 mapping, including when the package came from a literate construction.
 
+For Jest, keep test execution in the same Node process as the debugger.
+The private bootstrap reads its runner from the saved package and checks the
+file and case-sensitive name filter using the same native selection as Run.
+Putting the bootstrap and Jest cache in the private runtime preserves the
+user's project layout.
+
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
     registry: &Registry,
@@ -124,6 +130,20 @@ pub(crate) async fn start_test_with_sources(
     // remains based on the selected runtime target, not Markdown input.
     let host_target = launch.workspace.join(&launch.target);
     let adapter = hick_dap::adapter_for(&host_target, &launch.workspace)?;
+    if let Some(hick_plugins::testing::TestDebugPreparation::JestPackage { manifest, spec }) = &plan.preparation {
+        anyhow::ensure!(scratch.is_none(), "Jest test Debug requires a saved physical project");
+        let (admitted, hash) = launch.runtime_manifest.as_ref().context("Missing admitted Jest package manifest")?;
+        anyhow::ensure!(root.join(admitted) == *manifest && spec["manifest_hash"] == hash.as_str(),
+            "The Jest package manifest changed after admission");
+        let runtime = tempfile::tempdir()?;
+        let entry = runtime.path().join("jest-debug.mjs");
+        std::fs::write(&entry, hick_plugins::testing::JAVASCRIPT_TEST_DRIVER)?;
+        let mut spec = spec.clone();
+        spec["artifacts"] = serde_json::json!(runtime.path());
+        plan.launch["args"] = serde_json::json!([spec.to_string()]);
+        plan.program = entry;
+        scratch = Some(runtime);
+    }
     if launch.language == "python"
         && let Some(python) = hick_project_env::python_interpreter(
             launch.input.parent().unwrap_or(&launch.workspace),
@@ -888,6 +908,49 @@ Cargo JSON identifies each emitted test executable under a retained owned target
 #[cfg(all(test, unix))]
 mod owned_runner_witness {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a Jest fixture and the js-debug adapter"]
+    async fn live_jest_debug_stops_in_the_selected_file_and_keeps_literal_filter() {
+        let workspace = PathBuf::from(std::env::var_os("HICK_JEST_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        for (path, receipt) in [("selected.test.cjs", "selected-ran"), ("selected.test.ts", "typescript-ran")] {
+            jest_test_debug(&workspace, path, receipt).await;
+        }
+    }
+
+    async fn jest_test_debug(workspace: &Path, path: &str, receipt: &str) {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let document = workspace.join(path);
+        let source = std::fs::read_to_string(&document).unwrap();
+        let line = source.lines().position(|line| line.contains("const marker")).unwrap() as u32 + 1;
+        let analysis = Request { path: path.into(), source, project_entry: None, sources: BTreeMap::new(), capture: false };
+        let scan = source_tests::scan(workspace, &analysis).unwrap();
+        let candidate = scan.candidates.iter().find(|case| case.name == "chosen + tax").unwrap();
+        let request = RunRequest {
+            version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint,
+            candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
+        };
+        let admission = crate::serve::test_debug::admit(workspace, &request).unwrap();
+        assert!(admission.plan.available, "{:?}", admission.plan.reason);
+        assert_eq!(admission.plan.framework, "jest");
+        assert_eq!(admission.launch.runtime_manifest.as_ref().unwrap().0, "package.json");
+        let sources = [hick_dap::SourceBreakpoints {
+            source: String::new(), source_hash: None, document,
+            breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],
+        }];
+        let registry = Arc::new(Registry::new());
+        let (id, live, _) = start_test_with_sources(&registry, admission.launch, &sources, &mut |_| {}).await.unwrap();
+        let stop = live.session.wait_for_stop(std::time::Duration::from_secs(20)).await.unwrap().unwrap();
+        let frames = live.session.stack(stop.thread_id).await.unwrap();
+        assert_eq!(frames[0].line, Some(line), "{frames:?}");
+        assert!(frames[0].in_document, "{frames:?}");
+        let result = continue_selected_test(&registry, workspace, &id, &live, stop).await;
+        assert!(result.iter().any(|event| matches!(event, crate::serve::debug_bridge::Response::Finished { .. })),
+            "{}", serde_json::to_string(&result).unwrap());
+        assert!(workspace.join(receipt).is_file());
+        assert!(!workspace.join("sibling-ran").exists());
+        assert!(registry.is_empty().await);
+    }
 
     #[tokio::test]
     #[ignore = "requires Go and Delve on PATH"]

@@ -1857,6 +1857,10 @@ The saved test Debug providers include pytest with debugpy, Cargo with
 LLDB, and Go with Delve. Go compiles a private test binary, verifies there
 is exactly one compiled target at the selected declaration's source, and
 uses the same debugger actions for saved files and literate constructions.
+In saved JavaScript and TypeScript projects declaring Jest, Test Debug uses
+the project runner in-band, with an exact file and case-sensitive source name
+filter. It uses the same Node debugger and source-map handling as ordinary
+JavaScript debugging.
 An earlier C# attempt correctly refused a recognized xUnit candidate
 because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target

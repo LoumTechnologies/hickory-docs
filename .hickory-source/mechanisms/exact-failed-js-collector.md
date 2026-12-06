@@ -48,6 +48,23 @@ if(spec.mode==='discover'){
  const {createVitest}=await import(pathToFileURL(require.resolve('vitest/node')).href);
  const ctx=await createVitest('test',{watch:false,run:true,cache:false,reporters:['json'],outputFile:result,coverage:{enabled:false}},{cacheDir:path.join(directory,'vite-cache')});
  try{await ctx.init();assertProject();const collected=await ctx.collectTests(await ctx.globTestSpecifications());if(collected.unhandledErrors.length)throw Error('Native Vitest collection failed');await ctx.report('onFinished',ctx.state.getFiles(),collected.unhandledErrors);assertProject();const native=JSON.parse(fs.readFileSync(result,'utf8'));process.stdout.write('HICKORY_NATIVE_DISCOVERY_V1 '+JSON.stringify(native)+'\n');}finally{await ctx.close();}
+}else if(spec.mode==='debug'){
+ const file=source(spec.file,spec.source_hash);
+ const manifest=path.join(spec.project,'package.json');
+ source(manifest,spec.manifest_hash);
+ if(spec.provider!=='jest'||typeof spec.pattern!=='string'||!spec.pattern)throw Error('Choose a Jest test name filter');
+ const pattern=scopedPattern(spec.pattern);
+ if(pattern===null)throw Error('This Node runtime cannot express a case-sensitive Jest source name filter');
+ const options={_: [file],$0:'hickory-jest-debug',runTestsByPath:true,runInBand:true,watch:false,watchAll:false,coverage:false,cacheDirectory:path.join(spec.artifacts,'jest-cache'),testNamePattern:pattern};
+ const {configs}=await jestCore()('jest-config').readConfigs(options,[spec.project]);
+ if(configs.length!==1)throw Error('Source selection requires one qualified Jest project');
+ source(file,spec.source_hash);
+ source(manifest,spec.manifest_hash);
+ const {results}=await require('jest').runCLI(options,[spec.project]);
+ for(const suite of results.testResults)reportedSource({name:suite.testFilePath},file);
+ if(results.numPassedTests+results.numFailedTests===0)throw Error('No Jest tests executed for the selected file and name filter');
+ process.exitCode=results.success?0:1;
+ assertProject();
 }else if(spec.mode==='source'){
  const file=source(spec.file,spec.source_hash);let pattern=spec.pattern??undefined;
  if(pattern!==undefined&&spec.provider==='jest'){pattern=scopedPattern(pattern);if(pattern===null)throw Error('This runtime cannot express case-sensitive source name filters; use runner discovery or explicitly run the containing file');}
