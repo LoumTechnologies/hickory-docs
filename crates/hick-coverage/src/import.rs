@@ -163,7 +163,14 @@ fn python(raw: &str) -> Result<BTreeMap<String, FileCoverage>> {
 }
 
 fn cobertura(raw: &str) -> Result<BTreeMap<String, FileCoverage>> {
-    let doc = roxmltree::Document::parse(raw)?;
+    // PHPUnit emits this fixed declaration. Do not enable DTD processing.
+    const DECLARATION: &str = r#"<!DOCTYPE coverage SYSTEM "http://cobertura.sourceforge.net/xml/coverage-04.dtd">"#;
+    let raw = if raw.contains(DECLARATION) {
+        std::borrow::Cow::Owned(raw.replacen(DECLARATION, "", 1))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let doc = roxmltree::Document::parse(&raw)?;
     let mut files = BTreeMap::<String, FileCoverage>::new();
     let sources: Vec<_> = doc
         .descendants()

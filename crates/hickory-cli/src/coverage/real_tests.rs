@@ -551,6 +551,50 @@ async fn real_manual_python_process_flushes_coverage_on_stop() {
     assert!(end["manual_verdict"].is_null());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires PHP with Xdebug or PCOV, and a local PHPUnit PHAR"]
+async fn real_phpunit_retains_mapped_line_coverage_and_failed_outcomes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("vendor/bin")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::copy(std::env::var("HICK_PHPUNIT_WITNESS").unwrap(), root.join("vendor/bin/phpunit")).unwrap();
+    std::fs::write(root.join("composer.json"), "{}").unwrap();
+    std::fs::write(root.join("phpunit.xml"), r#"<phpunit><testsuites><testsuite name="unit"><directory>tests</directory></testsuite></testsuites><source><include><directory suffix=".php">src</directory></include></source></phpunit>"#).unwrap();
+    let source = "<?php\nfunction value(bool $flag): int {\n    if ($flag) {\n        return 42;\n    }\n    return 0;\n}\n";
+    let authored = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Coverage\n<h:file path=\"src/Value.php\">\n{source}</h:file>\n</h:doc>\n");
+    std::fs::write(root.join("src/Value.php"), source).unwrap();
+    std::fs::write(root.join("Value.md"), &authored).unwrap();
+    let tests = r#"<?php
+namespace Fixture;
+use PHPUnit\Framework\TestCase;
+require_once __DIR__.'/../src/Value.php';
+final class ValueTest extends TestCase {
+    public function testPassed(): void { self::assertSame(42, \value(true)); }
+    public function testFailed(): void { self::assertSame(5, \value(true)); }
+}
+"#;
+    std::fs::write(root.join("tests/ValueTest.php"), tests).unwrap();
+    let discovery = dispatch(&root, req(json!({"action":"discover","path":".","language":"php"}))).await.unwrap();
+    assert_eq!(discovery["tests"].as_array().unwrap().len(), 2, "{discovery}");
+    let started = dispatch(&root, req(json!({"action":"run","path":".","language":"php"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    let cases = run["tests"].as_array().unwrap();
+    assert!(cases.iter().any(|case| case["id"] == "Fixture\\ValueTest::testFailed"
+        && case["status"] == "failed" && case["path"] == "tests/ValueTest.php" && case["line"] == 7), "{run}");
+    assert!(cases.iter().any(|case| case["status"] == "passed"), "{run}");
+    let lines = &run["evidence"]["report"]["files"]["src/Value.php"]["lines"];
+    assert!(lines["4"].as_u64().is_some_and(|hits| hits > 0), "{run}");
+    assert_eq!(lines["6"], 0, "{run}");
+    assert_eq!(run["mappings"]["src/Value.php"]["4"], json!({"path":"Value.md","line":7}));
+    assert_eq!(std::fs::read_to_string(root.join("Value.md")).unwrap(), authored);
+    assert!(!root.join(".phpunit.cache").exists());
+}
+
+
 #[tokio::test]
 #[ignore = "requires pytest-cov; verifies failed-run evidence and targeted reruns"]
 async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {

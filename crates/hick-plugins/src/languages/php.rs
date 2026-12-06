@@ -32,6 +32,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[("php", "php", crate::routing::Highlight::Editor)],
         },
         Interface::ScriptRunner { extensions: &["php"], command: script_command },
+        Interface::TestCoverage(CoverageProvider::PhpunitCobertura),
         Interface::TestRunner {
             plan: phpunit_command,
             detect: Some(testing::candidates::phpunit),
@@ -50,6 +51,21 @@ fn script_command(path: &std::path::Path) -> Vec<String> {
     vec!["php".into(), "-f".into(), path.to_string_lossy().into_owned(), "--".into()]
 }
 
+pub fn phpunit_project_command(cwd: &Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let (_, source) = crate::read_project_manifest(cwd, Path::new("composer.json"))?;
+    let saved: ComposerManifest = serde_json::from_str(&source)?;
+    let vendor = composer_vendor_directory(&cwd, &saved.config)?;
+    let bin = match saved.config.bin_dir {
+        Some(directory) => composer_local_path(&cwd, Path::new(&directory))?,
+        None => composer_local_path(&cwd, &vendor.strip_prefix(&cwd)?.join("bin"))?,
+    };
+    let runner = bin.join("phpunit").canonicalize().context("Restore the project's local PHPUnit dependency first")?;
+    anyhow::ensure!(runner.starts_with(&cwd) && runner.is_file(), "Use an ordinary PHPUnit runner inside the project");
+    Ok(vec!["php".into(), runner.to_str().context("PHPUnit path must be UTF-8")?.into(),
+        "--do-not-cache-result".into(), "--fail-on-empty-test-suite".into()])
+}
+
 fn phpunit_command(root: &Path, file: &Path, name: &str) -> Result<testing::TestCommand, String> {
     fn plan(root: &Path, file: &Path, name: &str) -> anyhow::Result<testing::TestCommand> {
         use anyhow::Context;
@@ -58,18 +74,7 @@ fn phpunit_command(root: &Path, file: &Path, name: &str) -> Result<testing::Test
             && real.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("php")),
             "Choose a saved PHP test file inside the workspace");
         let cwd = testing::nearest(root, &real, "composer.json").context("Open the Composer project for this test")?;
-        let manifest = cwd.join("composer.json");
-        let (_, source) = crate::read_project_manifest(root, manifest.strip_prefix(root)?)?;
-        let saved: ComposerManifest = serde_json::from_str(&source)?;
-        let vendor = composer_vendor_directory(&cwd, &saved.config)?;
-        let bin = match saved.config.bin_dir {
-            Some(directory) => composer_local_path(&cwd, Path::new(&directory))?,
-            None => composer_local_path(&cwd, &vendor.strip_prefix(&cwd)?.join("bin"))?,
-        };
-        let runner = bin.join("phpunit").canonicalize().context("Restore the project's local PHPUnit dependency first")?;
-        anyhow::ensure!(runner.starts_with(&cwd) && runner.is_file(), "Use an ordinary PHPUnit runner inside the project");
-        let mut argv = vec!["php".into(), runner.to_str().context("PHPUnit path must be UTF-8")?.into(),
-            "--do-not-cache-result".into(), "--fail-on-empty-test-suite".into()];
+        let mut argv = phpunit_project_command(&cwd)?;
         if !name.is_empty() {
             let (class, method) = name.split_once("::").context("Choose a qualified PHPUnit test method")?;
             let identifier = testing::candidates::php_identifier;

@@ -23,6 +23,7 @@ pub mod routing;
 pub mod scaffold;
 pub mod session_writes;
 pub mod testing;
+pub use languages::php::phpunit_project_command;
 pub mod typed_client;
 pub use debug::{DebugCandidate, DebugLaunchKeys, DebugRecipe, PORT_PLACEHOLDER, Transport};
 pub use install::{Asset, Installer};
@@ -1406,6 +1407,7 @@ pub fn process_profiling(language: &str) -> Option<(&'static str, ProcessDiscove
 pub enum CoverageProvider {
     VstestCoverlet,
     BustedLuaCov,
+    PhpunitCobertura,
     BatsKcov,
     GoCoverprofile,
 }

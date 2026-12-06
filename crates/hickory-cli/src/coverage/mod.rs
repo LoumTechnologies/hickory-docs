@@ -526,6 +526,10 @@ fn uses_vstest_coverlet(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::VstestCoverlet)
 }
 
+fn uses_phpunit(language: &str) -> bool {
+    hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::PhpunitCobertura)
+}
+
 fn uses_busted_luacov(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BustedLuaCov)
 }

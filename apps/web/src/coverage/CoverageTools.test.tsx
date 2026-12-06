@@ -40,7 +40,7 @@ it("passes source identity through Main coverage and closes only for an accepted
   fireEvent.click(await screen.findByText(/passed · case/));
   const link = screen.getByRole("button", {name: "Open source line 2"});
   fireEvent.click(link);
-  expect(navigate).toHaveBeenCalledWith({path: "app.py", line: 2, sourceHash, sourceState: "historical", runId: report.id}, expect.any(Function));
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith({path: "app.py", line: 2, sourceHash, sourceState: "historical", runId: report.id}, expect.any(Function)));
   expect(screen.getByRole("dialog", {name: "Tests and code coverage"})).toBeTruthy();
   await act(async () => { release(false); await held; });
   fireEvent.click(link);

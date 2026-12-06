@@ -123,6 +123,11 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
         "rust" => strings(&["cargo", "test", "--", "--list"]),
         "go" => strings(&["go", "test", "-overlay=", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
+        language if uses_phpunit(language) => {
+            let mut argv = hick_plugins::phpunit_project_command(project)?;
+            argv.push("--list-tests".into());
+            argv
+        }
         language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
             let runner = js_runner(project)?;
@@ -228,6 +233,9 @@ pub(super) fn plan(
 The private pytest report uses the xUnit format that includes its collected
 file and zero-based declaration line. This lets the retained result reach
 the saved test declaration even when the workspace uses pytest's defaults.
+PHPUnit uses the Composer project's local runner and source configuration.
+Keep its Cobertura, JUnit and analysis cache paths in the held artifact
+directory. A group selector matches the qualified method and its data sets.
 
 <storycode:copy id="f-024ef726fd84-automated">
 pub(super) fn automated(
@@ -243,6 +251,9 @@ pub(super) fn automated(
         "Selectors cannot be runner options"
     );
     let mut private = PrivateArtifacts::new()?;
+    if uses_phpunit(&record.language) {
+        return phpunit_coverage(project, record, selectors, private);
+    }
     if uses_busted_luacov(&record.language) {
         return busted_luacov(root, project, record, selectors, private, None);
     }
@@ -432,6 +443,40 @@ Kcov reports line reachability for the run group. It can report a failed test
 alongside valid source-bound coverage.
 
 <storycode:copy id="f-024ef726fd84-manual_profile">
+fn phpunit_coverage(project: &Path, record: &mut Record, selectors: &[String], private: PrivateArtifacts) -> Result<Plan> {
+    let mut argv = hick_plugins::phpunit_project_command(project)?;
+    let version = vec![argv[0].clone(), argv[1].clone(), "--version".into()];
+    argv.splice(1..1, ["-d".into(), "xdebug.mode=coverage".into()]);
+    let report = private.path().join("coverage.xml");
+    let result = private.path().join("junit.xml");
+    argv.extend(strings(&[
+        "--coverage-cobertura", report.to_str().context("PHPUnit coverage path must be UTF-8")?,
+        "--log-junit", result.to_str().context("PHPUnit results path must be UTF-8")?,
+        "--cache-directory", private.path().to_str().context("PHPUnit cache path must be UTF-8")?,
+    ]));
+    if !selectors.is_empty() {
+        let filters = selectors.iter().map(|name| {
+            let literal = regex::escape(name).replace('~', r"\~");
+            if name.contains(" with data set ") { literal } else { format!("{literal}(?: with data set .+)?") }
+        }).collect::<Vec<_>>().join("|");
+        argv.extend(["--filter".into(), format!(r"~\A(?:{filters})\z~")]);
+    }
+    record.argv = argv.clone();
+    record.identity.collector = "phpunit-cobertura".into();
+    record.identity.configuration = "phpunit:project-configuration:line".into();
+    Ok(Plan {
+        argv,
+        exact_results: false,
+        expected_case_ids: None,
+        artifacts: Some(private),
+        format: "cobertura".into(),
+        report,
+        result,
+        finish: vec![],
+        version,
+    })
+}
+
 /// Encode Lua string literals without relying on JSON-specific escape syntax.
 fn lua_string(value: &str) -> String {
     use std::fmt::Write;

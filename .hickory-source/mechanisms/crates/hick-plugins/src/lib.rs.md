@@ -111,6 +111,7 @@ pub mod session_writes;
 
 <storycode:copy id="f-ff0c576452e2-testing">
 pub mod testing;
+pub use languages::php::phpunit_project_command;
 </storycode:copy>
 <a id="f-ff0c576452e2-typed_client"></a>
 ### `typed_client`
@@ -1602,6 +1603,7 @@ pub fn process_profiling(language: &str) -> Option<(&'static str, ProcessDiscove
 pub enum CoverageProvider {
     VstestCoverlet,
     BustedLuaCov,
+    PhpunitCobertura,
     BatsKcov,
     GoCoverprofile,
 }

@@ -144,7 +144,7 @@ mod nix;
 ### `php`
 
 <storycode:copy id="f-0786fc45b7c7-php">
-mod php;
+pub(crate) mod php;
 </storycode:copy>
 <a id="f-0786fc45b7c7-python"></a>
 ### `python`

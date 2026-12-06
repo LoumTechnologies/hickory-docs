@@ -20,7 +20,7 @@ mod lsp_install;
 mod lua;
 mod markdown;
 mod nix;
-mod php;
+pub(crate) mod php;
 mod python;
 mod r;
 mod react;

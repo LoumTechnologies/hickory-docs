@@ -40,6 +40,13 @@ with the exact namespace, class and method. A Chromium witness ran both data
 sets for a Markdown-authored method and skipped its similarly named sibling.
 It preserved the source bytes, editor instance and dimensions.
 
+The coverage panel discovers PHPUnit tests and collects line coverage from
+the Composer project's local runner and configured source set. A real
+PHPUnit and Xdebug run retained passing and failing outcomes, the failing
+declaration's saved location, and reached and missed lines from an authored
+PHP file. It mapped the reached line back to the Markdown source and kept
+the analysis cache in the private run directory.
+
 The source-test gutter recognizes statically named Lua Busted tests in plain
 and Markdown-authored source. Selecting a named test uses the verified saved
 test file and its qualified Busted filter. A Chromium replay ran one nested

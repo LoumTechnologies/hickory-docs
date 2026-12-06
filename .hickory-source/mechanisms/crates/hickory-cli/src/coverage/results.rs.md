@@ -123,6 +123,13 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
 }
 
 pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<TestResult> {
+    if uses_phpunit(language) {
+        return text.lines().skip_while(|row| !matches!(row.trim(), "Available test:" | "Available tests:"))
+            .skip(1).take_while(|row| row.starts_with(" - "))
+            .filter_map(|row| row.strip_prefix(" - ").filter(|name| name.contains("::")))
+            .map(|name| test(name.into(), "discovered", String::new(), None, None, metadata))
+            .take(4096).collect();
+    }
     if language == "go" {
         return go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())
             .filter_map(|event| {
@@ -271,9 +278,12 @@ Coverage
 comparison keeps its stricter same-source requirement.
 
 Retain per-case elapsed time only when the producer reports it. Go events
-and pytest JUnit use seconds, VSTest emits a TRX time span, and JavaScript
+and PHPUnit and pytest JUnit use seconds, VSTest emits a TRX time span, and JavaScript
 assertion reports use milliseconds. Keep unknown durations absent and do not
 substitute whole-run timing.
+
+Use PHPUnit's class, case name and one-based declaration line from the native
+JUnit logger. A failed assertion does not erase the coverage report.
 
 VSTest reports failures through TRX. Open the frame belonging to the failed
 test method, skipping assertion helpers and exception messages. Use the
@@ -602,6 +612,24 @@ pub(super) fn parse(
     }
     if uses_bats_kcov(language) {
         return parse_bats(raw, metadata);
+    }
+    if uses_phpunit(language) {
+        let doc = roxmltree::Document::parse(raw)?;
+        ensure!(matches!(doc.root_element().tag_name().name(), "testsuites" | "testsuite"), "Invalid PHPUnit JUnit report");
+        return doc.descendants().filter(|node| node.has_tag_name("testcase")).map(|node| {
+            let class = node.attribute("class").context("Missing PHPUnit test class")?;
+            let name = node.attribute("name").context("Missing PHPUnit test name")?;
+            let problem = node.children().find(|child| child.has_tag_name("failure") || child.has_tag_name("error"));
+            let status = if problem.is_some() { "failed" }
+                else if node.children().any(|child| child.has_tag_name("skipped")) { "skipped" }
+                else { "passed" };
+            let path = node.attribute("file").map(str::to_owned);
+            let line = node.attribute("line").and_then(|line| line.parse::<u32>().ok()).filter(|line| *line > 0);
+            let mut case = test(format!("{class}::{name}"), status,
+                problem.and_then(|child| child.text()).unwrap_or_default().into(), path, line, metadata);
+            case.duration_ms = node.attribute("time").and_then(|time| time.parse().ok()).and_then(seconds_to_milliseconds);
+            Ok(case)
+        }).collect();
     }
     if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;
