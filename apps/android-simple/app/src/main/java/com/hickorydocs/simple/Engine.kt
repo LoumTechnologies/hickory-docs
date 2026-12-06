@@ -34,7 +34,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 
-data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false, val projectMembers: Boolean = false)
+data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false, val projectMembers: Boolean = false, val projectProfile: Boolean = false)
 data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
@@ -367,7 +367,7 @@ class Engine(address: String) {
     suspend fun files(): Pair<String, List<FileNode>> {
         val response = request("GET", "/api/files")
         fun decode(array: JSONArray): List<FileNode> = array.objects().map {
-            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true, it.opt("project_members") == true)
+            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true, it.opt("project_members") == true, it.opt("project_profile") == true)
         }
         sourceRootAddress=response.optional("root_path")
         sourceWorkspaceID=response.optional("workspace_id")?.takeIf{it.matches(Regex("[a-f0-9]{32}"))}

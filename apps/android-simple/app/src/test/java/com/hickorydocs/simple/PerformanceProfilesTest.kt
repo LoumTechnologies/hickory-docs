@@ -1,6 +1,6 @@
 package com.hickorydocs.simple
 
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -104,6 +104,69 @@ class PerformanceProfilesTest {
             val row = remaining.getJSONObject(index)
             assertTrue(row.isNull("self_delta"))
             assertTrue(row.isNull("left") xor row.isNull("right"))
+        }
+    }
+
+    @Test(timeout = 90000) fun opensDiscoveredNodeManifestAndRevealsMappedTypeScript() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_NODE_PROFILE_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val background = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val workspace = Workspace(background)
+        try {
+            workspace.engine = engine
+            workspace.rootFiles = engine.files().second
+            val project = workspace.rootFiles.single { it.path == "package.json" }
+            assertTrue(project.projectProfile)
+            assertTrue(project.projectPackages)
+            val source = workspace.rootFiles.single { it.path == "Workload.md" }
+            val buffer = workspace.loadBuffer(source)
+            workspace.show(sourceTab(source.path))
+            assertTrue(workspace.openPerformanceProfiles(project))
+            val panel = workspace.performanceRequest ?: error("Profile form was not opened")
+            assertEquals(project.path, panel.project)
+            assertSame(buffer, workspace.currentBuffer)
+            val path = panel.project ?: error("Profile form lost its project")
+            val option = engine.nativeProfilerOptions(path).single()
+            assertEquals("Node.js CPU sampling: package.json", option.label)
+            val id = engine.startPerformanceCapture(option.request(path, null, "heavy {run}"))
+            val request = JSONObject().put("action", "get").put("id", id)
+            val run = kotlinx.coroutines.withTimeout(30000) {
+                var result = engine.request("POST", "/api/performance", request)
+                while (result.getString("status") == "running") {
+                    kotlinx.coroutines.delay(100)
+                    result = engine.request("POST", "/api/performance", request)
+                }
+                result
+            }
+            assertEquals("completed", run.getString("status"))
+            assertEquals("current", run.getString("source_state"))
+            val thread = run.getJSONObject("report").getJSONArray("threads").getJSONObject(0)
+            val rows = thread.getJSONArray("rows")
+            val frame = (0 until rows.length()).map { rows.getJSONObject(it).getJSONObject("frame") }
+                .first { it.getString("name") == "hot" && it.optString("file").endsWith(".ts") }
+            val target = profileSource(run, frame) ?: error("No captured TypeScript source")
+            assertEquals(source.path, target.path)
+            val editor = buffer.state
+            val original = buffer.text
+            assertTrue(workspace.revealProfileSource(target) { workspace.performanceRequest === panel })
+            assertEquals(original.indexOf("function hot"), editor.selection.start)
+            buffer.applySourceEdits(listOf(NativeSourceEdit(0, 0, "# Draft\n")), original)
+            val selection = buffer.state.selection
+            assertFalse(workspace.revealProfileSource(target) { workspace.performanceRequest === panel })
+            assertEquals(selection, editor.selection)
+            assertSame(editor, buffer.state)
+
+            val manifest = workspace.loadBuffer(project)
+            manifest.applySourceEdits(listOf(NativeSourceEdit(0, 0, " ")), manifest.text)
+            workspace.performanceRequest = null
+            assertFalse(workspace.openPerformanceProfiles(project))
+            assertNull(workspace.performanceRequest)
+            assertEquals("Save this project before profiling.", workspace.status)
+        } finally {
+            workspace.buffers.values.forEach { it.language?.close() }
+            workspace.sourceTestIndex?.stop()
+            background.cancel()
         }
     }
 

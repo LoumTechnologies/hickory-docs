@@ -2657,8 +2657,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }) {
                     val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
                     Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    if (!node.dir && node.projectMembers) ProjectMembershipMenu(node, workspace)
-                    if (!node.dir && node.projectPackages) PackageReadingMenu(node, workspace)
+                    if (!node.dir) FileProjectRail(node, workspace)
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
                 }
@@ -2667,16 +2666,62 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
     }
 }
-@Composable private fun ProjectMembershipMenu(node: FileNode, workspace: Workspace) {
+private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packages("▤"), Profile("◷") }
+
+@Composable private fun FileProjectRail(node: FileNode, workspace: Workspace) {
+    val actions = buildList {
+        if (node.projectMembers) add(FileProjectAction.Projects)
+        if (node.projectPackages) add(FileProjectAction.Packages)
+        if (node.projectProfile) add(FileProjectAction.Profile)
+    }
+    if (actions.isEmpty()) return
+
+    val server = workspace.engine
+    val identity = server?.sourceWorkspaceID
+    val epoch = workspace.sourceNavigationEpoch
+    var expanded by remember(server, identity, epoch, node.path, actions) { mutableStateOf(false) }
+    var selected by remember(server, identity, epoch, node.path, actions) { mutableStateOf<FileProjectAction?>(null) }
+    fun label(action: FileProjectAction): String = when (action) {
+        FileProjectAction.Projects -> "Projects in ${node.name}"
+        FileProjectAction.Packages -> "Packages in ${node.name}"
+        FileProjectAction.Profile -> "Profile ${node.name}"
+    }
+    fun choose(action: FileProjectAction) {
+        expanded = false
+        if (workspace.engine !== server || workspace.sourceNavigationEpoch != epoch || server?.sourceWorkspaceID != identity) return
+        if (action == FileProjectAction.Profile) workspace.openPerformanceProfiles(node)
+        else if (identity != null) selected = action
+    }
+    Box {
+        val only = actions.singleOrNull()
+        if (only != null) {
+            GutterHint(label(only)) { GutterRailIcon(only.glyph, label(only), 24.dp) { choose(only) } }
+        } else {
+            val more = "More actions for ${node.name}"
+            GutterHint(more) { GutterRailIcon("⋯", more, 24.dp) { expanded = true } }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    actions.forEach { action ->
+                        GutterHint(label(action)) { GutterRailIcon(action.glyph, label(action), 24.dp) { choose(action) } }
+                    }
+                }
+            }
+        }
+        if (node.projectMembers) ProjectMembershipMenu(node, workspace, { selected == FileProjectAction.Projects }) { selected = null }
+        if (node.projectPackages) PackageReadingMenu(node, workspace, { selected == FileProjectAction.Packages }) { selected = null }
+    }
+}
+
+@Composable private fun ProjectMembershipMenu(node: FileNode, workspace: Workspace, open: () -> Boolean, close: () -> Unit) {
+    val visible = open()
     val scope = rememberCoroutineScope()
     val engine = workspace.engine
     val identity = engine?.sourceWorkspaceID
     val epoch = workspace.sourceNavigationEpoch
-    var open by remember(engine, identity, epoch, node.path) { mutableStateOf(false) }
-    var reading by remember(engine, identity, epoch, node.path, open) { mutableStateOf<NativeProjectMembership?>(null) }
-    var failure by remember(engine, identity, epoch, node.path, open) { mutableStateOf<String?>(null) }
+    var reading by remember(engine, identity, epoch, node.path, visible) { mutableStateOf<NativeProjectMembership?>(null) }
+    var failure by remember(engine, identity, epoch, node.path, visible) { mutableStateOf<String?>(null) }
     var building by remember(engine, identity, epoch, node.path) { mutableStateOf(false) }
-    var attempted by remember(engine, identity, epoch, node.path, open) { mutableStateOf(false) }
+    var attempted by remember(engine, identity, epoch, node.path, visible) { mutableStateOf(false) }
     var selection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
     var chooseConfiguration by remember(reading) { mutableStateOf(false) }
     var memberLimit by remember(reading) { mutableStateOf(50) }
@@ -2686,8 +2731,8 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         workspace.sourceNavigationEpoch == epoch
     fun saved() = workspace.buffers[node.path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
 
-    LaunchedEffect(engine, identity, epoch, node.path, open) {
-        if (!open || engine == null || identity == null) return@LaunchedEffect
+    LaunchedEffect(engine, identity, epoch, node.path, visible) {
+        if (!open() || engine == null || identity == null) return@LaunchedEffect
         try {
             val result = engine.projectMembers(node.path, identity)
             if (current()) reading = result
@@ -2699,17 +2744,17 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 
     // Closing Projects cancels planning and invalidates the lease before it can offer a review.
-    LaunchedEffect(open, reading, pendingEdit) {
+    LaunchedEffect(visible, reading, pendingEdit) {
         val (member, removing) = pendingEdit ?: return@LaunchedEffect
         val result = reading ?: return@LaunchedEffect
-        if (!open || engine == null || identity == null || !saved() || building ||
+        if (!open() || engine == null || identity == null || !saved() || building ||
             workspace.changes.mode != null) {
             pendingEdit = null
             return@LaunchedEffect
         }
         failure = null
         val reviewSnapshot = workspace.changes.actionSnapshot
-        val readingCurrent = { open && current() && reading === result }
+        val readingCurrent = { open() && current() && reading === result }
         val lease = workspace.sourceAcquisitionLease(external = {
             readingCurrent() && workspace.changes.mode == null && workspace.changes.actionSnapshot == reviewSnapshot
         })
@@ -2731,7 +2776,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 JSONArray().put(JSONObject().put("range", range).put("newText", replacement.text))))
             workspace.changes.offer(if (removing) "Remove $member" else "Add $member",
                 edit, mapOf(node.path to before), workspace, ::current)
-            open = false
+            close()
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -2742,8 +2787,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 
     Box {
-        GutterRailIcon("▤", "Projects in ${node.name}", 24.dp) { if (identity != null) open = true }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = visible, onDismissRequest = close) {
             Column(Modifier.width(310.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
                 Text(node.name, style = MaterialTheme.typography.titleSmall)
                 val result = reading
@@ -2755,7 +2799,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                         val listed = workspace.workspaceFolder(path.substringBeforeLast('/', ""))?.firstOrNull { it.path == path && !it.dir }
                         TextButton(enabled = listed != null, onClick = {
                             if (listed != null && current()) {
-                                open = false
+                                close()
                                 scope.launch { workspace.open(listed) }
                             }
                         }) { Text(path) }
@@ -2806,7 +2850,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                                                 workspace.watchBuild(engine, identity, node.path, id)
                                             }
                                             workspace.show("terminal")
-                                            open = false
+                                            close()
                                         }
                                     } catch (error: kotlinx.coroutines.CancellationException) {
                                         throw error
@@ -2828,18 +2872,18 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 }
 
-@Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
+@Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace, open: () -> Boolean, close: () -> Unit) {
+    val visible = open()
     val scope = rememberCoroutineScope()
     val engine = workspace.engine
     val identity = engine?.sourceWorkspaceID
-    var open by remember(engine, identity, node.path) { mutableStateOf(false) }
-    var reading by remember(engine, identity, node.path, open) { mutableStateOf<NativePackageReading?>(null) }
-    var failure by remember(engine, identity, node.path, open) { mutableStateOf<String?>(null) }
+    var reading by remember(engine, identity, node.path, visible) { mutableStateOf<NativePackageReading?>(null) }
+    var failure by remember(engine, identity, node.path, visible) { mutableStateOf<String?>(null) }
     var restorePending by remember(engine, identity, node.path) { mutableStateOf(false) }
-    var restoreAttempted by remember(engine, identity, node.path, open) { mutableStateOf(false) }
+    var restoreAttempted by remember(engine, identity, node.path, visible) { mutableStateOf(false) }
     var restoreError by remember(engine, identity, node.path) { mutableStateOf<String?>(null) }
-    LaunchedEffect(engine, identity, node.path, open) {
-        if (!open || engine == null || identity == null) return@LaunchedEffect
+    LaunchedEffect(engine, identity, node.path, visible) {
+        if (!open() || engine == null || identity == null) return@LaunchedEffect
         try {
             val result = engine.projectPackages(node.path, identity)
             if (workspace.engine === engine && engine.sourceWorkspaceID == identity) reading = result
@@ -2850,8 +2894,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
     }
     Box {
-        GutterRailIcon("▤", "Packages in ${node.name}", 24.dp) { if (identity != null) open = true }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = visible, onDismissRequest = close) {
             Column(Modifier.width(310.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
                 Text(node.name, style = MaterialTheme.typography.titleSmall)
                 val result = reading
@@ -2870,7 +2913,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                                             workspace.terminal.id = id
                                             workspace.terminal.error = ""
                                             workspace.show("terminal")
-                                            open = false
+                                            close()
                                         }
                                     } catch (error: kotlinx.coroutines.CancellationException) {
                                         throw error
@@ -2889,8 +2932,8 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                         }
                         restoreError?.let { Text(it, fontSize = 12.sp) }
                     }
-                    if ((result.editHash != null || result.updateReportHash != null) && engine != null && identity != null && open) {
-                        PackageEditControls(node, workspace, engine, identity, result, restorePending) { open = false }
+                    if ((result.editHash != null || result.updateReportHash != null) && engine != null && identity != null && open()) {
+                        PackageEditControls(node, workspace, engine, identity, result, restorePending) { close() }
                     }
                     PackageReadingContent(result)
                 }

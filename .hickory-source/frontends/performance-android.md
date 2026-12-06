@@ -37,6 +37,30 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class PerformancePanelRequest(val project: String?)
+
+internal fun Workspace.performancePathSaved(path: String): Boolean =
+    buffers[path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
+
+internal fun Workspace.openPerformanceProfiles(project: FileNode? = null): Boolean {
+    if (engine == null) {
+        status = "Connect to a workspace to open performance profiles."
+        return false
+    }
+    if (project != null) {
+        if (project.dir || !project.projectProfile || workspaceFile(project.path) != project) {
+            status = "The profiling project changed. Refresh the workspace."
+            return false
+        }
+        if (!performancePathSaved(project.path)) {
+            status = "Save this project before profiling."
+            return false
+        }
+    }
+    performanceRequest = PerformancePanelRequest(project?.path)
+    return true
+}
+
 internal data class ProfileSource(val path: String, val line: Int, val text: String)
 
 internal fun profileSource(run: JSONObject, frame: JSONObject): ProfileSource? {
@@ -108,10 +132,10 @@ internal suspend fun Engine.nativeProfilerOptions(path: String): List<NativeProf
 
 @Composable
 private fun NativeProfileCapture(
-    workspace: Workspace, engine: Engine, current: () -> Boolean, opened: (String) -> Unit,
+    workspace: Workspace, engine: Engine, project: String?, current: () -> Boolean, opened: (String) -> Unit,
 ) {
     val jobs = rememberCoroutineScope()
-    var path by remember { mutableStateOf(workspace.currentBuffer?.file?.path ?: ".") }
+    var path by remember(project) { mutableStateOf(project ?: workspace.currentBuffer?.file?.path ?: ".") }
     var options by remember { mutableStateOf(emptyList<NativeProfilerOption>()) }
     var selected by remember { mutableStateOf<NativeProfilerOption?>(null) }
     var configuration by remember { mutableStateOf<String?>(null) }
@@ -144,7 +168,7 @@ private fun NativeProfileCapture(
             }
         }
     }
-    TextButton(enabled = !busy && path.isNotBlank(), onClick = {
+    fun discover() {
         perform {
             val found = engine.nativeProfilerOptions(path)
             if (current()) {
@@ -155,7 +179,11 @@ private fun NativeProfileCapture(
                 if (found.isEmpty()) notice = "No project profiling providers are available for this path."
             }
         }
-    }) { Text("Find project profiles") }
+    }
+    LaunchedEffect(project) {
+        if (project != null) discover()
+    }
+    TextButton(enabled = !busy && path.isNotBlank(), onClick = ::discover) { Text("Find project profiles") }
     options.forEach { option ->
         Row {
             RadioButton(selected == option, enabled = !busy, onClick = {
@@ -179,12 +207,11 @@ private fun NativeProfileCapture(
         if (option.acceptsArguments) OutlinedTextField(
             arguments, { arguments = it }, label = { Text("Arguments (one per line)") }, enabled = !busy,
         )
-        val edited = workspace.buffers[path]?.let { it.dirty || it.saving || it.resourceDeleted } == true
+        val edited = !workspace.performancePathSaved(path)
         if (edited) Text("Save this project or file before profiling.")
         TextButton(enabled = !busy && !edited, onClick = {
             perform {
-                val buffer = workspace.buffers[path]
-                check(buffer == null || (!buffer.dirty && !buffer.saving && !buffer.resourceDeleted)) {
+                check(workspace.performancePathSaved(path)) {
                     "Save this project or file before profiling."
                 }
                 val id = engine.startPerformanceCapture(option.request(path, configuration, arguments))
@@ -339,9 +366,9 @@ private fun ProfileComparisonView(
 }
 
 @Composable
-internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close: () -> Unit) {
+internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, request: PerformancePanelRequest, close: () -> Unit) {
     val jobs = rememberCoroutineScope()
-    var capturing by remember(engine) { mutableStateOf(false) }
+    var capturing by remember(request) { mutableStateOf(request.project != null) }
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selection by remember(engine) { mutableStateOf<String?>(null) }
@@ -352,7 +379,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
     var reportNotice by remember(engine) { mutableStateOf("") }
     var navigation by remember(engine) { mutableIntStateOf(0) }
     var stopping by remember(engine, selection) { mutableStateOf(false) }
-    val current = { workspace.showPerformance && workspace.engine === engine }
+    val current = { workspace.performanceRequest === request && workspace.engine === engine }
 
     LaunchedEffect(engine, refresh) {
         historyNotice = "Reading profiles…"
@@ -403,7 +430,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
         val back = { capturing = false }
         AlertDialog(onDismissRequest = back, title = { Text("New profile") }, text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
-                NativeProfileCapture(workspace, engine, { current() && capturing }) { id ->
+                NativeProfileCapture(workspace, engine, request.project, { current() && capturing }) { id ->
                     navigation++
                     reportNotice = "Reading selected profile…"
                     selection = id
@@ -524,7 +551,10 @@ A focused native test uses the same mapping and reveal functions with a
 retained editor. The opt-in real-engine witness uses an isolated .NET 10
 `App.csproj` workload and `HICKORY_ANDROID_PROFILE_ORIGIN` to verify discovery,
 Release capture, literal arguments, measured symbols and retained history.
-The comparison witness imports two owned recordings with distinct scope
+The Node project witness opens the Files action for a discovered manifest, uses
+its provider to profile a compiled entry under `dist`, and follows the
+result back to its authored TypeScript block. It also refuses an unsaved
+manifest and an edited authoring draft. The comparison witness imports two owned recordings with distinct scope
 names and functions. It checks a signed delta, paging, and missing costs.
 The long workload signals when it has sampled work. Stopping it through the
 Android client must preserve that trace as a partial run.
@@ -534,7 +564,7 @@ frame line, and that an edited draft or retired request cannot reuse it.
 <ui:copy id="android-performance-reader-witness">
 package com.hickorydocs.simple
 
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -638,6 +668,69 @@ class PerformanceProfilesTest {
             val row = remaining.getJSONObject(index)
             assertTrue(row.isNull("self_delta"))
             assertTrue(row.isNull("left") xor row.isNull("right"))
+        }
+    }
+
+    @Test(timeout = 90000) fun opensDiscoveredNodeManifestAndRevealsMappedTypeScript() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_NODE_PROFILE_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val background = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val workspace = Workspace(background)
+        try {
+            workspace.engine = engine
+            workspace.rootFiles = engine.files().second
+            val project = workspace.rootFiles.single { it.path == "package.json" }
+            assertTrue(project.projectProfile)
+            assertTrue(project.projectPackages)
+            val source = workspace.rootFiles.single { it.path == "Workload.md" }
+            val buffer = workspace.loadBuffer(source)
+            workspace.show(sourceTab(source.path))
+            assertTrue(workspace.openPerformanceProfiles(project))
+            val panel = workspace.performanceRequest ?: error("Profile form was not opened")
+            assertEquals(project.path, panel.project)
+            assertSame(buffer, workspace.currentBuffer)
+            val path = panel.project ?: error("Profile form lost its project")
+            val option = engine.nativeProfilerOptions(path).single()
+            assertEquals("Node.js CPU sampling: package.json", option.label)
+            val id = engine.startPerformanceCapture(option.request(path, null, "heavy {run}"))
+            val request = JSONObject().put("action", "get").put("id", id)
+            val run = kotlinx.coroutines.withTimeout(30000) {
+                var result = engine.request("POST", "/api/performance", request)
+                while (result.getString("status") == "running") {
+                    kotlinx.coroutines.delay(100)
+                    result = engine.request("POST", "/api/performance", request)
+                }
+                result
+            }
+            assertEquals("completed", run.getString("status"))
+            assertEquals("current", run.getString("source_state"))
+            val thread = run.getJSONObject("report").getJSONArray("threads").getJSONObject(0)
+            val rows = thread.getJSONArray("rows")
+            val frame = (0 until rows.length()).map { rows.getJSONObject(it).getJSONObject("frame") }
+                .first { it.getString("name") == "hot" && it.optString("file").endsWith(".ts") }
+            val target = profileSource(run, frame) ?: error("No captured TypeScript source")
+            assertEquals(source.path, target.path)
+            val editor = buffer.state
+            val original = buffer.text
+            assertTrue(workspace.revealProfileSource(target) { workspace.performanceRequest === panel })
+            assertEquals(original.indexOf("function hot"), editor.selection.start)
+            buffer.applySourceEdits(listOf(NativeSourceEdit(0, 0, "# Draft\n")), original)
+            val selection = buffer.state.selection
+            assertFalse(workspace.revealProfileSource(target) { workspace.performanceRequest === panel })
+            assertEquals(selection, editor.selection)
+            assertSame(editor, buffer.state)
+
+            val manifest = workspace.loadBuffer(project)
+            manifest.applySourceEdits(listOf(NativeSourceEdit(0, 0, " ")), manifest.text)
+            workspace.performanceRequest = null
+            assertFalse(workspace.openPerformanceProfiles(project))
+            assertNull(workspace.performanceRequest)
+            assertEquals("Save this project before profiling.", workspace.status)
+        } finally {
+            workspace.buffers.values.forEach { it.language?.close() }
+            workspace.sourceTestIndex?.stop()
+            background.cancel()
         }
     }
 

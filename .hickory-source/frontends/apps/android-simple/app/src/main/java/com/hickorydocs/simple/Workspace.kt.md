@@ -463,7 +463,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         set(value){if(!value&&templatesVisible)sourceTemplates.close();templatesVisible=value}
     var testSources by mutableStateOf(TestSourcesModel())
     var coverage by mutableStateOf(SimpleCoverageState())
-    var showPerformance by mutableStateOf(false)
+    internal var performanceRequest by mutableStateOf<PerformancePanelRequest?>(null)
     private var coverageVisible by mutableStateOf(false)
     var showCoverage: Boolean
         get() = coverageVisible
@@ -1075,7 +1075,7 @@ cache after that selection is retired.
             agent.debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
             debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
             debugger?.onLocation = { path, line -> workspaceScope.launch { revealDebug(path, line) } }
-            buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();showPerformance=false;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
+            buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();performanceRequest=null;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
             if (preview == null) { layout = PaneLayout.workspaceDefault(); focused = "document-group" }
             else buffers[preview.source.path] = preview.editor
             if (requestedTabIsCurrent) { requestedGeneration = generation; requestedNavigation = foregroundNavigation }
