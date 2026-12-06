@@ -7,6 +7,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PerformanceProfilesTest {
+    @Test fun processCaptureUsesObservedPidAndStartTime() = runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = java.util.concurrent.ConcurrentLinkedQueue<JSONObject>()
+        val id = "9".repeat(32)
+        server.createContext("/api/performance") { exchange ->
+            val body = JSONObject(exchange.requestBody.bufferedReader().use { it.readText() })
+            requests.add(body)
+            val response = when (body.getString("action")) {
+                "attach-providers" -> """{"providers":[{"language":"java","label":"Java","profiles":[
+                    {"id":"cpu","label":"CPU samples","missing_tools":["jcmd"]},
+                    {"id":"allocation","label":"Allocation samples","missing_tools":[]}]}]}"""
+                "attach-targets" -> """{"available":true,"processes":[{"pid":42,"name":"java","start_time":"observed-start"}]}"""
+                "attach" -> """{"id":"$id","status":"running"}"""
+                "stop" -> """{"id":"$id","status":"stopping"}"""
+                else -> error("Unexpected profiling request $body")
+            }.toByteArray()
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
+        server.start()
+        try {
+            val engine = Engine("http://127.0.0.1:${server.address.port}")
+            val runtime = engine.processProfilerRuntimes().single()
+            val (unavailable, available) = runtime.profiles
+            val process = engine.profileProcesses(runtime.language).single()
+            assertEquals(listOf("jcmd"), unavailable.missingTools)
+            assertTrue(runCatching { runtime.request(unavailable, process) }.isFailure)
+            assertEquals(id, engine.startPerformanceCapture(runtime.request(available, process)))
+            engine.stopPerformanceCapture(id)
+            val (_, discover, attach, stop) = requests.toList()
+            assertEquals("java", discover.getString("language"))
+            assertEquals("allocation", attach.getString("profile"))
+            val target = attach.getJSONObject("process")
+            assertEquals("java", target.getString("language"))
+            assertEquals(42L, target.getLong("pid"))
+            assertEquals("observed-start", target.getString("start_time"))
+            assertEquals(id, stop.getString("id"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun serviceCaptureUsesProviderRecipeAndStopsTheReturnedRun() = runBlocking {
         val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         val requests = java.util.concurrent.ConcurrentLinkedQueue<JSONObject>()

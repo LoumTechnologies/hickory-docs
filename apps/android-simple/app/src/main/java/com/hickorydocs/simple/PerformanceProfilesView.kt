@@ -314,6 +314,144 @@ private fun ServiceProfileCapture(engine: Engine, current: () -> Boolean, opened
     if (notice.isNotEmpty()) Text(notice)
 }
 
+internal data class ProcessProfileMode(val id: String, val label: String, val missingTools: List<String>)
+internal data class ProcessProfileRuntime(val language: String, val label: String, val profiles: List<ProcessProfileMode>) {
+    fun request(mode: ProcessProfileMode, process: ProfileProcess): JSONObject {
+        require(mode in profiles && mode.missingTools.isEmpty())
+        return JSONObject().put("action", "attach").put("profile", mode.id)
+            .put("process", JSONObject().put("language", language)
+                .put("pid", process.pid).put("start_time", process.startTime))
+    }
+}
+internal data class ProfileProcess(val pid: Long, val name: String, val startTime: String)
+
+internal suspend fun Engine.processProfilerRuntimes(): List<ProcessProfileRuntime> =
+    request("POST", "/api/performance", JSONObject().put("action", "attach-providers"))
+        .optJSONArray("providers").objects().map { provider ->
+            val profiles = provider.getJSONArray("profiles").objects().map { profile ->
+                val tools = profile.optJSONArray("missing_tools")
+                val missing = if (tools == null) emptyList() else (0 until tools.length()).map(tools::getString)
+                ProcessProfileMode(profile.getString("id"), profile.getString("label"), missing)
+            }
+            ProcessProfileRuntime(provider.getString("language"), provider.getString("label"), profiles)
+        }
+
+internal suspend fun Engine.profileProcesses(language: String): List<ProfileProcess> {
+    val result = request("POST", "/api/performance", JSONObject().put("action", "attach-targets").put("language", language))
+    check(result.optBoolean("available")) { "Process discovery is unavailable on the Hickory host." }
+    return result.optJSONArray("processes").objects().map { process ->
+        ProfileProcess(process.getLong("pid"), process.getString("name"), process.getString("start_time"))
+    }
+}
+
+@Composable
+private fun <T> ProcessProfileMenu(
+    title: String, options: List<T>, selected: T?, enabled: Boolean, label: (T) -> String, choose: (T) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }, enabled = enabled && options.isNotEmpty()) {
+            Text(selected?.let(label) ?: title)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { option ->
+                DropdownMenuItem(text = { Text(label(option)) }, onClick = { open = false; choose(option) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessProfileCapture(engine: Engine, current: () -> Boolean, opened: (String) -> Unit) {
+    val jobs = rememberCoroutineScope()
+    var runtimes by remember(engine) { mutableStateOf(emptyList<ProcessProfileRuntime>()) }
+    var language by remember(engine) { mutableStateOf("") }
+    var modeId by remember(engine) { mutableStateOf("") }
+    var processes by remember(engine) { mutableStateOf(emptyList<ProfileProcess>()) }
+    var target by remember(engine) { mutableStateOf<ProfileProcess?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf("") }
+    val runtime = runtimes.firstOrNull { it.language == language }
+    val mode = runtime?.profiles?.firstOrNull { it.id == modeId } ?: runtime?.profiles?.firstOrNull()
+
+    fun perform(work: suspend () -> Unit) {
+        if (!current() || busy) return
+        busy = true
+        notice = ""
+        jobs.launch {
+            try {
+                work()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (current()) notice = failure.message ?: "Could not use the process profiler."
+            } finally {
+                if (current()) busy = false
+            }
+        }
+    }
+    fun selectRuntime(next: String) {
+        if (language != next) {
+            language = next
+            modeId = ""
+            processes = emptyList()
+            target = null
+        }
+    }
+    fun refreshTools() = perform {
+        val found = engine.processProfilerRuntimes()
+        if (current()) {
+            runtimes = found
+            if (found.none { it.language == language }) selectRuntime(found.firstOrNull()?.language.orEmpty())
+            if (found.isEmpty()) notice = "Process profiling is unavailable on the Hickory host."
+        }
+    }
+    LaunchedEffect(engine) { refreshTools() }
+
+    if (runtimes.isNotEmpty()) {
+        ProcessProfileMenu("Choose runtime", runtimes, runtime, !busy, { it.label }) {
+            selectRuntime(it.language)
+            notice = ""
+        }
+    }
+    if (runtime != null && mode != null) {
+        if (runtime.profiles.size > 1) {
+            ProcessProfileMenu("Choose sampling mode", runtime.profiles, mode, !busy, { it.label }) { modeId = it.id }
+        }
+        TextButton(enabled = !busy, onClick = {
+            perform {
+                processes = emptyList()
+                target = null
+                val found = engine.profileProcesses(runtime.language)
+                if (current()) {
+                    processes = found
+                    if (found.isEmpty()) notice = "No running ${runtime.label} processes were found."
+                }
+            }
+        }) { Text("Find running processes") }
+        if (processes.isNotEmpty()) {
+            ProcessProfileMenu("Choose process", processes, target, !busy, { "${it.name} · PID ${it.pid}" }) { target = it }
+        }
+        if (mode.missingTools.isNotEmpty()) {
+            Text("Add these profiling tools to the Hickory host PATH: ${mode.missingTools.joinToString()}")
+        }
+        val process = target
+        TextButton(enabled = !busy && mode.missingTools.isEmpty() && process != null, onClick = {
+            if (process != null) perform {
+                val id = engine.startPerformanceCapture(runtime.request(mode, process))
+                if (current()) opened(id)
+            }
+        }) { Text("Start process recording") }
+    }
+    TextButton(enabled = !busy, onClick = ::refreshTools) { Text("Check profiling tools again") }
+    if (busy) Text("Contacting the profiler…")
+    if (notice.isNotEmpty()) Text(notice)
+}
+
+private enum class ProfileCaptureKind(val title: String) {
+    Project("New profile"), Service("Running service"), Process("Running process"),
+}
+
 private const val PROFILE_COMPARISON_PAGE_SIZE = 100
 
 internal data class ProfileScopeChoice(val run: String, val index: Int, val name: String)
@@ -580,8 +718,7 @@ private fun ProfileCallTreeView(
 @Composable
 internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, request: PerformancePanelRequest, close: () -> Unit) {
     val jobs = rememberCoroutineScope()
-    var capturing by remember(request) { mutableStateOf(request.project != null) }
-    var serviceCapture by remember(request) { mutableStateOf(false) }
+    var capture by remember(request) { mutableStateOf(if (request.project == null) null else ProfileCaptureKind.Project) }
     var treeScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -641,19 +778,24 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     val selected = report?.takeIf { it.optString("id") == selection }
     val scopes = selected?.optJSONObject("report")?.optJSONArray("threads").objects()
     val scope = scopes.getOrNull(scopeIndex)
-    if (capturing) {
-        val back = { capturing = false }
-        AlertDialog(onDismissRequest = back, title = { Text(if (serviceCapture) "Running service" else "New profile") }, text = {
+    val captureKind = capture
+    if (captureKind != null) {
+        val back = { capture = null }
+        val captureCurrent = { current() && capture == captureKind }
+        AlertDialog(onDismissRequest = back, title = { Text(captureKind.title) }, text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
                 val opened: (String) -> Unit = { id ->
                     navigation++
                     reportNotice = "Reading selected profile…"
                     selection = id
                     refresh++
-                    capturing = false
+                    capture = null
                 }
-                if (serviceCapture) ServiceProfileCapture(engine, { current() && capturing && serviceCapture }, opened)
-                else NativeProfileCapture(workspace, engine, request.project, { current() && capturing && !serviceCapture }, opened)
+                when (captureKind) {
+                    ProfileCaptureKind.Project -> NativeProfileCapture(workspace, engine, request.project, captureCurrent, opened)
+                    ProfileCaptureKind.Service -> ServiceProfileCapture(engine, captureCurrent, opened)
+                    ProfileCaptureKind.Process -> ProcessProfileCapture(engine, captureCurrent, opened)
+                }
             }
         }, confirmButton = { TextButton(onClick = back) { Text("Back to profiles") } })
         return
@@ -675,8 +817,9 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     AlertDialog(onDismissRequest = close, title = { Text("Performance profiles") }, text = {
         key(selection) { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
             if (selection == null) {
-                item { TextButton(onClick = { serviceCapture = false; capturing = true }) { Text("New profile") } }
-                item { TextButton(onClick = { serviceCapture = true; capturing = true }) { Text("Profile running service") } }
+                item { TextButton(onClick = { capture = ProfileCaptureKind.Project }) { Text("New profile") } }
+                item { TextButton(onClick = { capture = ProfileCaptureKind.Service }) { Text("Profile running service") } }
+                item { TextButton(onClick = { capture = ProfileCaptureKind.Process }) { Text("Profile running process") } }
                 if (historyNotice.isNotEmpty()) item { Text(historyNotice) }
                 items(history) { run ->
                     TextButton(onClick = {
@@ -703,7 +846,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                             Text("Collection stopped early.")
                         selected.optString("error").takeUnless { it.isBlank() || it == "null" }?.let { Text(it) }
                         val mode = selected.optString("mode")
-                        if ((mode == "native-profile" || mode == "endpoint-profile") && selected.optString("status") == "running") {
+                        if ((mode == "native-profile" || mode == "endpoint-profile" || mode == "process-profile") && selected.optString("status") == "running") {
                             val id = selected.getString("id")
                             TextButton(enabled = !stopping, onClick = {
                                 if (!stopping && current() && selection == id) {
@@ -721,7 +864,14 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                                         }
                                     }
                                 }
-                            }) { Text(if (stopping) "Stopping…" else if (mode == "endpoint-profile") "Stop service capture" else "Stop collection") }
+                            }) {
+                                Text(when {
+                                    stopping -> "Stopping…"
+                                    mode == "endpoint-profile" -> "Stop service capture"
+                                    mode == "process-profile" -> "Stop process recording"
+                                    else -> "Stop collection"
+                                })
+                            }
                         }
                     }
                 }

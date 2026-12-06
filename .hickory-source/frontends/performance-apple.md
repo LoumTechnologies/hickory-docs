@@ -17,6 +17,9 @@ only for the selected active run.
 The history popover also opens a capture for a running service. Read the host
 provider list when opening that form and send an address and, for a timed mode,
 a sampling duration. Open the preferred measurement when the report arrives.
+The process picker uses the engine's runtime and tool list. Send the selected
+process ID and its observed start time with the attach request, then use the
+returned run to poll or stop the recording.
 
 A comparison starts from the displayed scope and asks for a second retained
 run and scope. The explicit indices let the engine compare captures with
@@ -161,6 +164,30 @@ struct ServicePerformanceOption: Identifiable {
     }
 }
 
+struct ProcessPerformanceMode: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let missing_tools: [String]?
+}
+struct ProfileProcess: Decodable, Hashable {
+    let pid: UInt32
+    let name: String
+    let start_time: String
+}
+struct ProcessPerformanceRuntime: Decodable {
+    let language: String
+    let label: String
+    let profiles: [ProcessPerformanceMode]
+
+    func launchBody(mode: ProcessPerformanceMode, process: ProfileProcess) throws -> [String: Any] {
+        guard let recipe = profiles.first(where: { $0.id == mode.id }), (recipe.missing_tools ?? []).isEmpty else {
+            throw EngineError(message: "The selected process sampler is unavailable.")
+        }
+        let target: [String: Any] = ["language": language, "pid": process.pid, "start_time": process.start_time]
+        return ["action": "attach", "profile": recipe.id, "process": target]
+    }
+}
+
 struct PerformanceScopeChoice: Hashable {
     let id: String
     let index: Int
@@ -274,6 +301,19 @@ extension Engine {
         return options.providers.flatMap { provider in
             provider.profiles.map { ServicePerformanceOption(language: provider.language, provider: provider.label, profile: $0) }
         }
+    }
+
+    func processProfilerRuntimes() async throws -> [ProcessPerformanceRuntime] {
+        struct Reply: Decodable { let providers: [ProcessPerformanceRuntime] }
+        let result: Reply = try await request("POST", "/api/performance", body: ["action": "attach-providers"])
+        return result.providers
+    }
+
+    func profileProcesses(language: String) async throws -> [ProfileProcess] {
+        struct Reply: Decodable { let available: Bool; let processes: [ProfileProcess] }
+        let result: Reply = try await request("POST", "/api/performance", body: ["action": "attach-targets", "language": language])
+        guard result.available else { throw EngineError(message: "Process discovery is unavailable on the Hickory host.") }
+        return result.processes
     }
 
     func startPerformanceCapture(_ body: [String: Any]) async throws -> String {
@@ -529,6 +569,111 @@ struct ProfileMemberSearch: Identifiable {
     }
 }
 
+@MainActor private struct ProcessPerformanceCaptureForm: View {
+    let engine: Engine
+    let current: () -> Bool
+    let opened: (String) -> Void
+    @State private var runtimes: [ProcessPerformanceRuntime] = []
+    @State private var language = ""
+    @State private var modeID = ""
+    @State private var processes: [ProfileProcess] = []
+    @State private var process: ProfileProcess?
+    @State private var busy = false
+    @State private var notice = ""
+
+    private func clearTargets() {
+        modeID = ""
+        processes = []
+        process = nil
+    }
+
+    private func perform(_ work: @escaping () async throws -> Void) {
+        guard current(), !busy else { return }
+        busy = true
+        notice = ""
+        Task {
+            defer { if current() { busy = false } }
+            do { try await work() } catch {
+                if current() { notice = error.localizedDescription }
+            }
+        }
+    }
+
+    private func refreshTools() {
+        perform {
+            let found = try await engine.processProfilerRuntimes()
+            guard current() else { return }
+            runtimes = found
+            if !found.contains(where: { $0.language == language }) {
+                language = found.first?.language ?? ""
+                clearTargets()
+                modeID = found.first?.profiles.first?.id ?? ""
+            } else if let runtime = found.first(where: { $0.language == language }),
+                      !runtime.profiles.contains(where: { $0.id == modeID }) {
+                modeID = runtime.profiles.first?.id ?? ""
+            }
+            if found.isEmpty { notice = "Process profiling is unavailable on the Hickory host." }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if !runtimes.isEmpty {
+                Picker("Runtime", selection: $language) {
+                    ForEach(runtimes, id: \.language) { runtime in Text(runtime.label).tag(runtime.language) }
+                }.onChange(of: language) { _, value in
+                    clearTargets()
+                    modeID = runtimes.first(where: { $0.language == value })?.profiles.first?.id ?? ""
+                }
+            }
+            if let runtime = runtimes.first(where: { $0.language == language }) {
+                if runtime.profiles.count > 1 {
+                    Picker("Sampling mode", selection: $modeID) {
+                        ForEach(runtime.profiles) { mode in Text(mode.label).tag(mode.id) }
+                    }
+                }
+                Button("Find running processes") {
+                    perform {
+                        processes = []
+                        process = nil
+                        let found = try await engine.profileProcesses(language: runtime.language)
+                        guard current(), language == runtime.language else { return }
+                        processes = found
+                        if found.isEmpty { notice = "No running \(runtime.label) processes were found." }
+                    }
+                }
+                if !processes.isEmpty {
+                    Picker("Running process", selection: $process) {
+                        Text("Choose process").tag(nil as ProfileProcess?)
+                        ForEach(processes, id: \.self) { target in
+                            Text("\(target.name) · PID \(target.pid)").tag(Optional(target))
+                        }
+                    }
+                }
+                if let mode = runtime.profiles.first(where: { $0.id == modeID }) ?? runtime.profiles.first {
+                    let missing = mode.missing_tools ?? []
+                    if !missing.isEmpty {
+                        Text("Add these profiling tools to the Hickory host PATH: \(missing.joined(separator: ", "))")
+                    }
+                    Button("Start process recording") {
+                        guard let process else { return }
+                        perform {
+                            let body = try runtime.launchBody(mode: mode, process: process)
+                            let id = try await engine.startPerformanceCapture(body)
+                            if current() { opened(id) }
+                        }
+                    }.disabled(process == nil || !missing.isEmpty)
+                }
+            }
+            Button("Check profiling tools again", action: refreshTools)
+            if busy { ProgressView("Contacting the profiler…") }
+            if !notice.isEmpty { Text(notice) }
+        }.disabled(busy).onAppear(perform: refreshTools)
+    }
+}
+
+private enum PerformanceCaptureKind { case project, service, process }
+
 @MainActor private struct PerformanceComparisonView: View {
     let engine: Engine
     let first: PerformanceScopeChoice
@@ -737,7 +882,7 @@ struct ProfileMemberSearch: Identifiable {
     let engine: Engine
     let request: PerformancePanelRequest
     @State private var captureForm: UUID?
-    @State private var serviceCapture = false
+    @State private var captureKind = PerformanceCaptureKind.project
     @State private var comparison: PerformanceScopeChoice?
     @State private var callTreeScope: PerformanceScopeChoice?
     @State private var stopping = false
@@ -821,11 +966,16 @@ struct ProfileMemberSearch: Identifiable {
                             .id(first.id)
                     } else if let form = captureForm {
                         Button("Back to profiles") { captureForm = nil }
-                        if serviceCapture {
+                        switch captureKind {
+                        case .service:
                             ServicePerformanceCaptureForm(engine: engine,
                                 current: { current && captureForm == form },
                                 opened: showStartedCapture).id(form)
-                        } else {
+                        case .process:
+                            ProcessPerformanceCaptureForm(engine: engine,
+                                current: { current && captureForm == form },
+                                opened: showStartedCapture).id(form)
+                        case .project:
                             PerformanceCaptureForm(workspace: workspace, engine: engine,
                                 path: request.project ?? workspace.currentBuffer?.file.path ?? ".",
                                 discoverOnOpen: request.project != nil,
@@ -833,8 +983,9 @@ struct ProfileMemberSearch: Identifiable {
                                 opened: showStartedCapture).id(form)
                         }
                     } else if selection == nil {
-                        Button("New profile") { serviceCapture = false; captureForm = UUID() }
-                        Button("Profile running service") { serviceCapture = true; captureForm = UUID() }
+                        Button("New profile") { captureKind = .project; captureForm = UUID() }
+                        Button("Profile running service") { captureKind = .service; captureForm = UUID() }
+                        Button("Profile running process") { captureKind = .process; captureForm = UUID() }
                         if !historyNotice.isEmpty { Text(historyNotice) }
                         ForEach(history) { run in
                             Button("\(run.identity.collector) · \(run.status) · \(run.source_state) · \(run.id.prefix(8))") {
@@ -897,8 +1048,13 @@ struct ProfileMemberSearch: Identifiable {
         Text("\(run.status) · \(run.source_state) source").font(.subheadline)
         if run.environment?.stop_requested == true { Text("Collection stopped early.") }
         if let error = run.error { Text(error) }
-        if run.mode == "native-profile" || run.mode == "endpoint-profile", run.status == "running" {
-            Button(stopping ? "Stopping…" : (run.mode == "endpoint-profile" ? "Stop service capture" : "Stop collection")) {
+        if run.mode == "native-profile" || run.mode == "endpoint-profile" || run.mode == "process-profile", run.status == "running" {
+            let label = switch run.mode {
+            case "endpoint-profile": "Stop service capture"
+            case "process-profile": "Stop process recording"
+            default: "Stop collection"
+            }
+            Button(stopping ? "Stopping…" : label) {
                 stop(run.id)
             }.disabled(stopping)
         }
@@ -1000,6 +1156,22 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testProcessProfileUsesObservedProcessIdentity() throws {
+        let source = """
+        {"language":"java","label":"Java","profiles":[{"id":"cpu","label":"CPU samples","missing_tools":["jcmd"]},{"id":"allocation","label":"Allocation samples","missing_tools":[]}]}
+        """
+        let runtime = try JSONDecoder().decode(ProcessPerformanceRuntime.self, from: Data(source.utf8))
+        let process = ProfileProcess(pid: 42, name: "java", start_time: "observed-start")
+        XCTAssertThrowsError(try runtime.launchBody(mode: runtime.profiles[0], process: process))
+        let body = try runtime.launchBody(mode: runtime.profiles[1], process: process)
+        XCTAssertEqual(body["action"] as? String, "attach")
+        XCTAssertEqual(body["profile"] as? String, "allocation")
+        let target = try XCTUnwrap(body["process"] as? [String: Any])
+        XCTAssertEqual(target["language"] as? String, "java")
+        XCTAssertEqual(target["pid"] as? UInt32, 42)
+        XCTAssertEqual(target["start_time"] as? String, "observed-start")
+    }
+
     func testServiceProfileUsesProviderModeAndDuration() throws {
         let source = """
         {"language":"go","label":"Go pprof","profiles":[{"id":"mutex","label":"Mutex contention","timed":true},{"id":"heap","label":"Heap snapshot","timed":false}]}

@@ -2,6 +2,22 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testProcessProfileUsesObservedProcessIdentity() throws {
+        let source = """
+        {"language":"java","label":"Java","profiles":[{"id":"cpu","label":"CPU samples","missing_tools":["jcmd"]},{"id":"allocation","label":"Allocation samples","missing_tools":[]}]}
+        """
+        let runtime = try JSONDecoder().decode(ProcessPerformanceRuntime.self, from: Data(source.utf8))
+        let process = ProfileProcess(pid: 42, name: "java", start_time: "observed-start")
+        XCTAssertThrowsError(try runtime.launchBody(mode: runtime.profiles[0], process: process))
+        let body = try runtime.launchBody(mode: runtime.profiles[1], process: process)
+        XCTAssertEqual(body["action"] as? String, "attach")
+        XCTAssertEqual(body["profile"] as? String, "allocation")
+        let target = try XCTUnwrap(body["process"] as? [String: Any])
+        XCTAssertEqual(target["language"] as? String, "java")
+        XCTAssertEqual(target["pid"] as? UInt32, 42)
+        XCTAssertEqual(target["start_time"] as? String, "observed-start")
+    }
+
     func testServiceProfileUsesProviderModeAndDuration() throws {
         let source = """
         {"language":"go","label":"Go pprof","profiles":[{"id":"mutex","label":"Mutex contention","timed":true},{"id":"heap","label":"Heap snapshot","timed":false}]}
