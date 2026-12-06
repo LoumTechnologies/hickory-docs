@@ -163,6 +163,11 @@ then uses the shared saved-manifest guard and leaves readable short compiler
 output in the terminal. Problems converts the compiler's scalar columns
 against the same bytes that prove each saved location.
 
+The workspace lockfile retains all members' packages. A package manifest
+identifies its own root by local package name and version, so only that
+crate's reachable dependencies can receive Top-level or Transitive labels.
+A lockfile edge that does not resolve uniquely can withhold a classification.
+
 <storycode:copy id="f-e752d4988cd1-test_command">
 // Read the authored workspace membership without invoking Cargo or touching Cargo.lock.
 fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
@@ -878,7 +883,8 @@ fn cargo_locked_packages(
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
     use std::io::Read;
     use anyhow::Context;
-    let lock = cargo_workspace_directory(root, manifest, source)?.join("Cargo.lock");
+    let workspace = cargo_workspace_directory(root, manifest, source)?;
+    let lock = workspace.join("Cargo.lock");
     let metadata = match std::fs::symlink_metadata(&lock) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -943,7 +949,61 @@ fn cargo_locked_packages(
             dependencies: Some(dependencies),
         });
     }
+    if let Some((name, version)) = cargo_lock_root(root, &workspace, source) {
+        let roles = cargo_lock_roles(&packages, &name, &version);
+        for (package, direct) in packages.iter_mut().zip(roles) {
+            package.direct = direct;
+        }
+    }
     Ok(Some((lock, packages)))
+}
+
+fn cargo_lock_root(root: &Path, workspace: &Path, source: &str) -> Option<(String, String)> {
+    let manifest: toml::Value = toml::from_str(source).ok()?;
+    let name = cargo_literal_package(&manifest)?.to_owned();
+    let version = match manifest.get("package")?.get("version") {
+        Some(toml::Value::String(version)) => version.clone(),
+        Some(value) if value.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+            let (_, source) = read_project_manifest(root, &workspace.join("Cargo.toml")).ok()?;
+            let workspace: toml::Value = toml::from_str(&source).ok()?;
+            workspace.get("workspace")?.get("package")?.get("version")?.as_str()?.to_owned()
+        }
+        None => "0.0.0".to_owned(),
+        _ => return None,
+    };
+    Some((name, version))
+}
+
+// Keep the workspace lockfile visible. Assign roles only to the selected
+// crate's reachable dependencies, using resolved IDs rather than package names.
+fn cargo_lock_roles(packages: &[ResolvedPackage], name: &str, version: &str) -> Vec<Option<bool>> {
+    let mut roles = vec![None; packages.len()];
+    let indexes = packages.iter().enumerate().map(|(index, package)| {
+        ((package.name.as_str(), package.version.as_str(), package.source.as_deref()), index)
+    }).collect::<std::collections::HashMap<_, _>>();
+    let Some(&root) = indexes.get(&(name, version, None)) else { return roles };
+    let edges = |index: usize| packages[index].dependencies.iter().flatten();
+    let resolve = |edge: &crate::ResolvedPackageDependency| {
+        indexes.get(&(edge.name.as_str(), edge.version.as_deref()?, edge.source.as_deref())).copied()
+    };
+
+    let uncertain = edges(root).filter(|edge| resolve(edge).is_none())
+        .map(|edge| edge.name.as_str()).collect::<std::collections::HashSet<_>>();
+    let mut pending = edges(root).filter_map(resolve).filter(|&index| index != root)
+        .collect::<Vec<_>>();
+    for &index in &pending {
+        roles[index] = Some(true);
+    }
+    let mut visited = vec![false; packages.len()];
+    visited[root] = true;
+    while let Some(index) = pending.pop() {
+        if std::mem::replace(&mut visited[index], true) { continue; }
+        if roles[index].is_none() && !uncertain.contains(packages[index].name.as_str()) {
+            roles[index] = Some(false);
+        }
+        pending.extend(edges(index).filter_map(resolve).filter(|&next| !visited[next]));
+    }
+    roles
 }
 
 #[cfg(test)]
@@ -1141,6 +1201,13 @@ dependencies = ["simple", "helper 2.0.0", "helper 1.0.0 (registry+https://exampl
 [[package]]
 name = "simple"
 version = "1.2.3"
+dependencies = ["leaf", "helper 1.0.0 (git+https://example.com/helper#abc)"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+[[package]]
+name = "unrelated"
+version = "1.0.0"
 [[package]]
 name = "helper"
 version = "1.0.0"
@@ -1157,7 +1224,15 @@ version = "2.0.0"
         let Some(PackageRestoreReading::Available { packages, .. }) = reading.restore else {
             panic!("Expected read-only lockfile dependency relationships");
         };
-        assert_eq!(packages.len(), 5);
+        assert_eq!(packages.len(), 7);
+        let role = |name, version, source| packages.iter().find(|row| row.name == name &&
+            row.version == version && row.source.as_deref() == source).unwrap().direct;
+        assert_eq!(role("demo", "0.1.0", None), None);
+        assert_eq!(role("simple", "1.2.3", None), Some(true));
+        assert_eq!(role("leaf", "1.0.0", None), Some(false));
+        assert_eq!(role("unrelated", "1.0.0", None), None);
+        assert_eq!(role("helper", "1.0.0", Some("registry+https://example.com/index")), Some(true));
+        assert_eq!(role("helper", "1.0.0", Some("git+https://example.com/helper#abc")), None);
         let edges = packages.iter().find(|item| item.name == "demo").unwrap().dependencies.as_ref().unwrap();
         assert_eq!(edges[0].version.as_deref(), Some("1.2.3"));
         assert_eq!(edges[1].version.as_deref(), Some("2.0.0"));
