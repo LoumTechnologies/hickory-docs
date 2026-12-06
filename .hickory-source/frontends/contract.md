@@ -46,6 +46,10 @@ PHPUnit and Xdebug run retained passing and failing outcomes, the failing
 declaration's saved location, and reached and missed lines from an authored
 PHP file. It mapped the reached line back to the Markdown source and kept
 the analysis cache in the private run directory.
+Failed-only PHPUnit reruns bind the retained case name and source file to a
+new XML listing, verify the exact filtered set, and retain new coverage.
+A real collector test reran only a named failed data set after a save and
+refused to rerun it after the data set was renamed.
 
 The source-test gutter recognizes statically named Lua Busted tests in plain
 and Markdown-authored source. Selecting a named test uses the verified saved

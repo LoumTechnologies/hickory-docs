@@ -573,18 +573,22 @@ use PHPUnit\Framework\TestCase;
 require_once __DIR__.'/../src/Value.php';
 final class ValueTest extends TestCase {
     public function testPassed(): void { self::assertSame(42, \value(true)); }
-    public function testFailed(): void { self::assertSame(5, \value(true)); }
+    public static function values(): array { return [[42], 'chosen [+]' => [5]]; }
+    #[\PHPUnit\Framework\Attributes\DataProvider('values')]
+    public function testCase(int $expected): void { self::assertSame($expected, \value(true)); }
 }
 "#;
     std::fs::write(root.join("tests/ValueTest.php"), tests).unwrap();
     let discovery = dispatch(&root, req(json!({"action":"discover","path":".","language":"php"}))).await.unwrap();
-    assert_eq!(discovery["tests"].as_array().unwrap().len(), 2, "{discovery}");
+    assert_eq!(discovery["tests"].as_array().unwrap().len(), 3, "{discovery}");
     let started = dispatch(&root, req(json!({"action":"run","path":".","language":"php"}))).await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "failed", "{run}");
     let cases = run["tests"].as_array().unwrap();
-    assert!(cases.iter().any(|case| case["id"] == "Fixture\\ValueTest::testFailed"
-        && case["status"] == "failed" && case["path"] == "tests/ValueTest.php" && case["line"] == 7), "{run}");
+    let failed = cases.iter().find(|case| case["status"] == "failed").unwrap();
+    assert_eq!(failed["runner_name"], r#"Fixture\ValueTest::testCase with data set "chosen [+]""#, "{run}");
+    assert_eq!(failed["path"], "tests/ValueTest.php", "{run}");
+    assert_eq!(failed["line"], 9, "{run}");
     assert!(cases.iter().any(|case| case["status"] == "passed"), "{run}");
     let lines = &run["evidence"]["report"]["files"]["src/Value.php"]["lines"];
     assert!(lines["4"].as_u64().is_some_and(|hits| hits > 0), "{run}");
@@ -592,6 +596,21 @@ final class ValueTest extends TestCase {
     assert_eq!(run["mappings"]["src/Value.php"]["4"], json!({"path":"Value.md","line":7}));
     assert_eq!(std::fs::read_to_string(root.join("Value.md")).unwrap(), authored);
     assert!(!root.join(".phpunit.cache").exists());
+    // A harmless source edit forces a fresh listing before selecting the data set.
+    std::fs::write(root.join("tests/ValueTest.php"), tests.replacen("<?php", "<?php\n// saved revision", 1)).unwrap();
+    let rerun = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let rerun = finished(&root, rerun["id"].as_str().unwrap()).await;
+    assert_eq!(rerun["status"], "failed", "{rerun}");
+    let rerun_cases = rerun["tests"].as_array().unwrap();
+    assert_eq!(rerun_cases.len(), 1, "{rerun}");
+    assert_eq!(rerun_cases[0]["id"], failed["id"]);
+    assert_eq!(rerun_cases[0]["line"], 10);
+    assert!(!rerun["evidence"].is_null(), "{rerun}");
+
+    // Renaming the data set makes the old native identity unavailable.
+    std::fs::write(root.join("tests/ValueTest.php"), tests.replace("chosen [+]", "renamed")).unwrap();
+    let missing = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await;
+    assert!(missing.unwrap_err().to_string().contains("no longer"), "must refuse a removed data set");
 }
 
 

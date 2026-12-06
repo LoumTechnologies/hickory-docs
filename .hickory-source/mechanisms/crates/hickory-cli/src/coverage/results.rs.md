@@ -122,14 +122,38 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
     Ok(tests)
 }
 
+pub(super) fn discover_phpunit(raw: &str, metadata: &Config) -> Result<Vec<TestResult>> {
+    let doc = roxmltree::Document::parse(raw)?;
+    let suite = doc.root_element();
+    ensure!(suite.tag_name().name() == "testSuite", "Invalid PHPUnit XML case list");
+    let cases = suite.children().find(|node| node.tag_name().name() == "tests")
+        .context("Missing PHPUnit case inventory")?;
+    cases.children().filter(|node| node.tag_name().name() == "testClass")
+        .flat_map(|class| class.children().filter(|node| node.tag_name().name() == "testMethod")
+            .map(move |method| (class, method))).map(|(class, method)| {
+        let owner = class.attribute("name").context("Missing PHPUnit class name")?;
+        let method_name = method.attribute("name").context("Missing PHPUnit method name")?;
+        let file = class.attribute("file").context("Missing PHPUnit declaration path")?;
+        let base = format!("{owner}::{method_name}");
+        let native = method.attribute("id").context("Missing PHPUnit case ID")?;
+        let suffix = native.strip_prefix(&base).context("PHPUnit case ID differs from its declaration")?;
+        // PHPUnit's JUnit logger and regular expression filter use the display
+        // form. The XML list puts both named and positional data keys after '#'.
+        let display = if suffix.is_empty() {
+            base
+        } else {
+            let key = suffix.strip_prefix('#').context("Unknown PHPUnit case suffix")?;
+            if key.parse::<i64>().is_ok_and(|value| value.to_string() == key) {
+                format!("{base} with data set #{key}")
+            } else {
+                format!("{base} with data set \"{key}\"")
+            }
+        };
+        Ok(test(display, "discovered", String::new(), Some(file.to_owned()), None, metadata))
+    }).collect()
+}
+
 pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<TestResult> {
-    if uses_phpunit(language) {
-        return text.lines().skip_while(|row| !matches!(row.trim(), "Available test:" | "Available tests:"))
-            .skip(1).take_while(|row| row.starts_with(" - "))
-            .filter_map(|row| row.strip_prefix(" - ").filter(|name| name.contains("::")))
-            .map(|name| test(name.into(), "discovered", String::new(), None, None, metadata))
-            .take(4096).collect();
-    }
     if language == "go" {
         return go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())
             .filter_map(|event| {

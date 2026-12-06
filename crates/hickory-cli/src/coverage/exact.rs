@@ -5,6 +5,7 @@ pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
  let (schema, prefix) = match provider {
      "jest" | "vitest" => ("js-case-v1", "js-v1"),
      "busted-luacov" => ("busted-case-v1", "busted-v1"),
+     "phpunit-cobertura" => ("phpunit-case-v1", "phpunit-v1"),
      "bats-kcov" => ("bats-case-v1", "bats-v1"),
      _ => return,
  };
@@ -40,7 +41,7 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  if uses_bats_kcov(&current.language) {
      return prepare_bats(root, project, current, previous, &scope).await;
  }
- let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
+ let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_phpunit(language)=>"phpunit-cobertura",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
  let result={
   let mut captured=None;
   for _ in 0..3{
@@ -52,6 +53,16 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
    let sources:BTreeMap<String,String>=serde_json::from_value(observation["source_hashes"].clone())?;
    let metadata=config(project)?;if snapshot(root)?!=sources{continue;}
    let cases:Vec<TestResult>=serde_json::from_value(observation["tests"].clone())?;let selection=select(previous,cases)?;
+   if uses_phpunit(&current.language) {
+    let names = phpunit_selection(root,project,&sources,&selection)?;
+    let filtered = discovery::inspect_filtered_phpunit(root,project,&current.language,&names,&scope).await?;
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
+    if filtered["source_state"]!="current"||serde_json::from_value::<BTreeMap<String,String>>(filtered["source_hashes"].clone())?!=sources{continue;}
+    let matches:Vec<TestResult>=serde_json::from_value(filtered["tests"].clone())?;
+    let ids=matches.iter().map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();
+    ensure!(ids.len()==matches.len()&&ids==selection.wanted,"PHPUnit's native filter did not select exactly the failed cases");
+   }
    if uses_vstest_coverlet(&current.language){
     let filtered=discovery::inspect_filtered_vstest(root,project,&current.language,&selection.wanted.iter().cloned().collect::<Vec<_>>(),&scope).await?;scope.check(root).map_err(anyhow::Error::msg)?;
     ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
@@ -216,7 +227,27 @@ async fn prepare_bats(
     Ok(plan)
 }
 
+fn phpunit_selection(
+    root: &Path, project: &Path, sources: &BTreeMap<String,String>, selection: &FailedSelection,
+) -> Result<Vec<String>> {
+    selection.cases.iter().filter(|case| selection.wanted.contains(&case.id)).map(|case| {
+        let file = case.path.as_deref().context("PHPUnit case has no saved declaration path")?;
+        let name = case.runner_name.as_deref().context("PHPUnit case has no native name")?;
+        ensure!(case.id.starts_with("phpunit-v1:") && sources.contains_key(file)
+            && safe_path(root, file)?.starts_with(project), "PHPUnit case is outside its saved project");
+        Ok(name.to_owned())
+    }).collect()
+}
+
 fn build(root:&Path,project:&Path,record:&mut Record,selection:&FailedSelection)->Result<commands::Plan>{
+ if selection.provider == "phpunit-cobertura" {
+     let names = phpunit_selection(root, project, &record.identity.source_hashes, selection)?;
+     let mut plan = commands::automated(root, project, record, &[])?;
+     plan.argv.extend(["--filter".into(), commands::phpunit_filter(&names, false)?]);
+     plan.expected_case_ids = Some(selection.wanted.clone());
+     record.argv = plan.argv.clone();
+     return Ok(plan);
+ }
  if selection.provider == "busted-luacov" {
      let mut roster = commands::BustedSelection::new();
      for case in selection.cases.iter().filter(|case| selection.wanted.contains(&case.id)) {

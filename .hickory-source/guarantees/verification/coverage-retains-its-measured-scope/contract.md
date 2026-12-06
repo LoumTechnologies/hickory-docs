@@ -107,6 +107,24 @@ A held request must leave the report readable, and a retired request must
 leave it open for a fresh click.
 
 <storycode:copy id="coverage-main-source-link-witness">
+it("offers a PHP failed-only rerun for source-bound case identities", async () => {
+  const failure = {id: "phpunit-v1:case", runner_name: "Fixture\\WidgetTest::testCase with data set #0", status: "failed",
+    output: "", path: "tests/WidgetTest.php", line: 2, labels: []};
+  const current = {...run, mode: "automated", status: "failed", language: "php", source_state: "current",
+    source_changed_during_run: false, tests: [failure]};
+  const legacy = {...current, id: "b".repeat(32), tests: [{...failure, id: failure.runner_name}]};
+  vi.mocked(coverageCall).mockImplementation(async body => (body.action === "list" ? {runs: [current, legacy]}
+    : body.id === legacy.id ? legacy : current) as never);
+  render(<CoveragePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", {name: new RegExp(legacy.id.slice(0, 8))}));
+  const button = screen.getByRole("button", {name: "Rerun failed tests from selected run"});
+  expect(button).toHaveProperty("disabled", true);
+  fireEvent.click(screen.getByRole("button", {name: new RegExp(current.id.slice(0, 8))}));
+  await waitFor(() => expect(button).toHaveProperty("disabled", false));
+  fireEvent.click(button);
+  await waitFor(() => expect(coverageCall).toHaveBeenCalledWith(expect.objectContaining({action: "rerun-failed", id: current.id})));
+});
+
 it("passes source identity through Main coverage and closes only for an accepted navigation", async () => {
   const sourceHash = "b".repeat(64);
   const report = {...run, source_changed_during_run: false, identity: {...run.identity, source_hashes: {"app.py": sourceHash}},

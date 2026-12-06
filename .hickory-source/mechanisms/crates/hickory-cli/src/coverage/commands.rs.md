@@ -123,11 +123,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
         "rust" => strings(&["cargo", "test", "--", "--list"]),
         "go" => strings(&["go", "test", "-overlay=", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
-        language if uses_phpunit(language) => {
-            let mut argv = hick_plugins::phpunit_project_command(project)?;
-            argv.push("--list-tests".into());
-            argv
-        }
+        language if uses_phpunit(language) => hick_plugins::phpunit_project_command(project)?,
         language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
             let runner = js_runner(project)?;
@@ -443,6 +439,20 @@ Kcov reports line reachability for the run group. It can report a failed test
 alongside valid source-bound coverage.
 
 <storycode:copy id="f-024ef726fd84-manual_profile">
+pub(super) fn phpunit_filter(selectors: &[String], include_data_sets: bool) -> Result<String> {
+    ensure!(!selectors.is_empty(), "Select at least one PHPUnit case");
+    let filters = selectors.iter().map(|name| {
+        let literal = regex::escape(name).replace('~', r"\~");
+        if include_data_sets && !name.contains(" with data set ") {
+            format!("{literal}(?: with data set .+)?")
+        } else {
+            literal
+        }
+    }).collect::<Vec<_>>().join("|");
+    ensure!(filters.len() <= 32_768, "PHPUnit selection exceeds the native filter limit");
+    Ok(format!(r"~\A(?:{filters})\z~"))
+}
+
 fn phpunit_coverage(project: &Path, record: &mut Record, selectors: &[String], private: PrivateArtifacts) -> Result<Plan> {
     let mut argv = hick_plugins::phpunit_project_command(project)?;
     let version = vec![argv[0].clone(), argv[1].clone(), "--version".into()];
@@ -455,11 +465,7 @@ fn phpunit_coverage(project: &Path, record: &mut Record, selectors: &[String], p
         "--cache-directory", private.path().to_str().context("PHPUnit cache path must be UTF-8")?,
     ]));
     if !selectors.is_empty() {
-        let filters = selectors.iter().map(|name| {
-            let literal = regex::escape(name).replace('~', r"\~");
-            if name.contains(" with data set ") { literal } else { format!("{literal}(?: with data set .+)?") }
-        }).collect::<Vec<_>>().join("|");
-        argv.extend(["--filter".into(), format!(r"~\A(?:{filters})\z~")]);
+        argv.extend(["--filter".into(), phpunit_filter(selectors, true)?]);
     }
     record.argv = argv.clone();
     record.identity.collector = "phpunit-cobertura".into();

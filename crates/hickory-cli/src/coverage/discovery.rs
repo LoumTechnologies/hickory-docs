@@ -130,6 +130,10 @@ pub(super) async fn inspect(root: &Path, project: &Path, language: &str, source_
 }
 pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,VstestLocations::Skip).await}
 pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),VstestLocations::Skip).await}
+pub(super) async fn inspect_filtered_phpunit(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{
+    ensure!(uses_phpunit(language), "Filtered PHPUnit discovery requires a PHP project");
+    observe(root,project,language,scope,Some(selectors),VstestLocations::Skip).await
+}
 async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
@@ -152,6 +156,18 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         }
         #[cfg(not(unix))]
         bail!("Structured VSTest discovery is unavailable on this engine host");
+    } else if uses_phpunit(language) {
+        let artifacts = commands::PrivateArtifacts::new()?;
+        let report = artifacts.path().join("phpunit-tests.xml");
+        let mut argv = commands::discovery(project, language)?;
+        argv.extend(["--list-tests-xml".into(), report.to_str().context("PHPUnit case list path must be UTF-8")?.into()]);
+        if let Some(names) = selectors {
+            argv.extend(["--filter".into(), commands::phpunit_filter(names, false)?]);
+        }
+        let output = runner::execute_held(&argv, project, None, Some(&held), Some(artifacts.path())).await?;
+        ensure!(output.code == Some(0), "PHPUnit discovery failed: {}", output.text);
+        let xml = artifacts.read(&report, 8 * 1024 * 1024)?;
+        (results::discover_phpunit(&xml, &metadata)?, output.text, "runner")
     } else if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
@@ -184,7 +200,9 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let after = if original{snapshot(root)?}else{BTreeMap::new()};
     if !original{for test in &mut tests{test.path=None;test.line=None;}}
     else if kind == "runner"{source_paths(root, project, &mut tests);}
-    if uses_busted_luacov(language) {
+    if uses_phpunit(language) {
+        exact::qualify("phpunit-cobertura", &mut tests);
+    } else if uses_busted_luacov(language) {
         exact::qualify("busted-luacov", &mut tests);
     } else if matches!(language, "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact")
         && let Ok(provider) = commands::js_runner(project)
