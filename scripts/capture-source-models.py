@@ -57,12 +57,14 @@ INDEX_QUERY = """{ sourceIndex {
 
 class ModelSession:
     """One bounded line protocol and one compiler session for a full export."""
+    MAX_RESPONSE_BYTES = 384 * 1024 * 1024
+
     def __init__(self, command, root, timeout=120):
         self.process = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, start_new_session=True)
+            stderr=subprocess.PIPE, start_new_session=True)
         self.stderr_tail = deque(maxlen=16)
         def read_stderr():
-            for line in self.process.stderr: self.stderr_tail.append(line[:2000])
+            for line in self.process.stderr: self.stderr_tail.append(line[:2000].decode('utf-8', errors='replace'))
         self.stderr_reader = threading.Thread(target=read_stderr, daemon=True)
         self.stderr_reader.start()
         self.timeout = timeout
@@ -70,10 +72,10 @@ class ModelSession:
         def read():
             try:
                 while True:
-                    line = self.process.stdout.readline(128 * 1024 * 1024 + 1)
+                    line = self.process.stdout.readline(self.MAX_RESPONSE_BYTES + 1)
                     if not line:
                         raise EOFError('Code model closed before answering')
-                    if len(line.encode()) > 128 * 1024 * 1024 or not line.endswith('\n'):
+                    if len(line) > self.MAX_RESPONSE_BYTES or not line.endswith(b'\n'):
                         raise ValueError('Code model response exceeds capture bound')
                     self.responses.put(json.loads(line))
             except Exception as error:
@@ -82,7 +84,7 @@ class ModelSession:
         self.reader.start()
 
     def query(self, text, *, timeout=None):
-        self.process.stdin.write(json.dumps(dict(query=text)) + '\n')
+        self.process.stdin.write((json.dumps(dict(query=text)) + '\n').encode('utf-8'))
         self.process.stdin.flush()
         try:
             result = self.responses.get(timeout=self.timeout if timeout is None else timeout)
@@ -108,6 +110,9 @@ class ModelSession:
                 self.process.terminate()
         except ProcessLookupError:
             pass
+        except PermissionError:
+            if self.process.poll() is None:
+                raise
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:

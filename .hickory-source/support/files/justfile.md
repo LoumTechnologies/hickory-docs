@@ -200,6 +200,9 @@ site:
     cp scripts/install.sh apps/web/public/install.sh
     npm ci --prefix code-models/typescript --no-fund --no-audit
     cargo build --locked -p hickory-cli --bin hick
+    # Supply the export grammar beside the CLI, as the installer does. A
+    # cached binary may have been built from a different checkout path.
+    node scripts/build-static-highlights.mjs target/debug/hick-export/static-highlights.mjs
     target/debug/hick project export project.md --output apps/web/public/source --model typescript=code-models/typescript/hick-model-typescript --install-dependencies --source-url "https://github.com/LoumTechnologies/hickory-docs/blob/{revision}/"
     cd apps/web
     HICKORY_SITE_ONLY=1 VITE_POSTHOG_KEY="$key" npm run build:site

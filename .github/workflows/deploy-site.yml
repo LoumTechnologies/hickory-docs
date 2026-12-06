@@ -122,6 +122,8 @@ jobs:
           POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
           HICKORY_SITE_DEPLOYMENT_ORIGIN: https://hickorydocs.com
           HICKORY_SITE_DEPLOYMENT_ENVIRONMENT: production
+          # The full static source export indexes all declared TypeScript files.
+          NODE_OPTIONS: --max-old-space-size=8192
         run: |
           just site
 
