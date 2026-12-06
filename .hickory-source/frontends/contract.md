@@ -2198,7 +2198,7 @@ preserving the editor frame and saved text.
 C, C++ and Go also contribute local outline entries. Chromium showed a C
 prototype, a C++ member declaration and a Go receiver method in the same
 Markdown author and followed the Go method to its exact name. The C fixture
-kept a function-pointer variable outside the outline.
+kept a function-pointer variable outside the outline. A second Chromium check used comma-separated C and C++ declarators. It listed each function beside its original name and opened the second C++ member in its Markdown author.
 
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the

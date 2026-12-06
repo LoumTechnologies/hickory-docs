@@ -629,7 +629,7 @@ fn definition_kind(node_kind: &str) -> Option<&'static str> {
 
 </storycode:copy>
 <a id="f-c5b2cd2e7e50-name_of"></a>
-### `name_of`
+### Declaration names
 
 
 The local outline uses the same grammar registry and declaration kinds as
@@ -640,7 +640,8 @@ detectors. Kotlin properties take their name from the nested declaration so
 the outline selects the identifier inside the property. C and C++ declarators
 can wrap names in pointers, parentheses and qualifiers. Resolve the name
 through those wrappers and use the innermost modifier to distinguish a
-function from a data pointer.
+function from a data pointer. Walk each declarator in source order, retaining
+the range of its own name and using its own declaration line in the graph.
 
 <storycode:copy id="f-c5b2cd2e7e50-name_of">
 /// One local outline entry. Its positions select the identifier in UTF-16.
@@ -681,13 +682,25 @@ fn native_callable_name(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// Walk declarator siblings independently so one pointer variable cannot
+/// hide the functions declared in the same statement.
+fn definition_names<'tree, 'cursor>(
+    node: Node<'tree>,
+    cursor: &'cursor mut tree_sitter::TreeCursor<'tree>,
+) -> impl Iterator<Item = (Node<'tree>, Node<'tree>)> + 'cursor {
+    let native = matches!(node.kind(), "function_definition" | "declaration" | "field_declaration")
+        && node.child_by_field_name("declarator").is_some();
+    let declarations = native.then(|| node.children_by_field_name("declarator", cursor));
+    let ordinary = (!native).then(|| name_node(node)).flatten().map(|name| (name, node));
+    declarations.into_iter().flatten().filter_map(move |declarator| {
+        let name = native_callable_name(declarator)?;
+        let span = if node.kind() == "function_definition" { node } else { declarator };
+        Some((name, span))
+    }).chain(ordinary)
+}
+
 /// Resolve the grammar's declared name without inspecting references.
 fn name_node(node: Node<'_>) -> Option<Node<'_>> {
-    if matches!(node.kind(), "function_definition" | "declaration" | "field_declaration")
-        && let Some(declarator) = node.child_by_field_name("declarator")
-    {
-        return native_callable_name(declarator);
-    }
     if matches!(node.kind(), "class_specifier" | "struct_specifier" | "enum_specifier")
         && node.child_by_field_name("body").is_none()
     {
@@ -730,15 +743,14 @@ pub fn outline(language: &str, source: &str) -> Option<Vec<OutlineEntry>> {
     let mut cursor = tree.walk();
     loop {
         let node = cursor.node();
-        if let Some(kind) = definition_kind(node.kind())
-            && let Some(name) = name_node(node).filter(|name| !name.is_missing())
-            && let Some(start) = position(name.start_position())
-            && let Some(end) = position(name.end_position())
-        {
-            if result.len() == 4096 {
-                return None;
+        if let Some(kind) = definition_kind(node.kind()) {
+            let mut children = node.walk();
+            for (name, _) in definition_names(node, &mut children) {
+                if name.is_missing() { continue; }
+                let (Some(start), Some(end)) = (position(name.start_position()), position(name.end_position())) else { continue; };
+                if result.len() == 4096 { return None; }
+                result.push(OutlineEntry { name: source.get(name.byte_range())?.into(), kind, start, end });
             }
-            result.push(OutlineEntry { name: source.get(name.byte_range())?.into(), kind, start, end });
         }
         if cursor.goto_first_child() {
             continue;
@@ -751,10 +763,6 @@ pub fn outline(language: &str, source: &str) -> Option<Vec<OutlineEntry>> {
     }
 }
 
-/// The identifier a definition node names.
-fn name_of(node: Node<'_>, source: &str) -> Option<String> {
-    Some(source.get(name_node(node)?.byte_range())?.to_owned())
-}
 
 </storycode:copy>
 <a id="f-c5b2cd2e7e50-walk"></a>
@@ -792,15 +800,18 @@ fn walk(node: Node, source: &str, out: &mut FileStructure, depth: usize) {
     if depth > 200 {
         return;
     }
-    if let Some(kind) = definition_kind(node.kind())
-        && let Some(name) = name_of(node, source)
-    {
-        out.definitions.push(Definition {
-            name: if out.language == "csharp" { name.trim_start_matches('@').into() } else { name },
-            kind: kind.to_string(),
-            start_line: node.start_position().row,
-            end_line: node.end_position().row,
-        });
+    if let Some(kind) = definition_kind(node.kind()) {
+        let mut children = node.walk();
+        for (name, span) in definition_names(node, &mut children) {
+            let Some(name) = source.get(name.byte_range()).filter(|name| !name.is_empty()) else { continue; };
+            let name = if out.language == "csharp" { name.trim_start_matches('@') } else { name };
+            out.definitions.push(Definition {
+                name: name.into(),
+                kind: kind.into(),
+                start_line: span.start_position().row,
+                end_line: span.end_position().row,
+            });
+        }
     }
 
     if let Some(reference) = call_reference(node, source, &out.language) {
@@ -1040,6 +1051,24 @@ class Report:
                 let line = source.lines().nth(entry.start.0 as usize).unwrap();
                 assert_eq!(&line[entry.start.1 as usize..entry.end.1 as usize], entry.name, "{language}");
             }
+        }
+    }
+
+    #[test]
+    fn c_family_outline_and_graph_list_functions_after_other_declarators() {
+        let cases = [
+            ("c", "lib.c", "int (*callback)(int),\n    first(void),\n    *second(void);\n", [("first", (1, 4)), ("second", (2, 5))]),
+            ("cpp", "lib.hpp", "struct Library {\n    int field, first(),\n        (*callback)(int), second();\n};\n", [("first", (1, 15)), ("second", (2, 26))]),
+        ];
+        for (language, path, source, expected) in cases {
+            let entries = outline(language, source).unwrap();
+            let functions = entries.iter().filter(|item| item.kind == "function")
+                .map(|item| (item.name.as_str(), item.start)).collect::<Vec<_>>();
+            assert_eq!(functions, expected, "{language}");
+            let structure = analyze(path, source).unwrap();
+            let functions = structure.definitions.iter().filter(|item| item.kind == "function")
+                .map(|item| (item.name.as_str(), item.start_line as u32)).collect::<Vec<_>>();
+            assert_eq!(functions, expected.map(|(name, (line, _))| (name, line)), "{language}");
         }
     }
 
