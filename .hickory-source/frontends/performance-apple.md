@@ -5,6 +5,11 @@ The View command and Search Everywhere open a SwiftUI popover in the existing
 workspace. Read run history separately from a selected report. Retain the
 collector's scope, units and counts, and preserve unknown counts in the display.
 
+Discover a saved path's available project profilers before launching a capture.
+Use the provider's configuration list and argument support. A run returns its
+own retained identity. Poll that identity separately from history, and send Stop
+only for the selected active native run.
+
 The engine supplies captured source and can map a generated frame to its
 authoring document. Check the authoring text, captured hash, editor identity
 and navigation intent before revealing a line. A stopped run can still contain
@@ -47,6 +52,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
 
     let id: String
     let status: String
+    let mode: String
     let source_state: String
     let source_changed: Bool
     let identity: Identity
@@ -75,6 +81,26 @@ struct PerformanceSource: Equatable {
     let hash: String
 }
 
+struct NativePerformanceOption: Decodable {
+    let configurations: [String]?
+    let accepts_arguments: Bool?
+
+    func launchBody(path: String, label: String, configuration: String?, arguments: String) throws -> [String: Any] {
+        var body: [String: Any] = ["action": "run", "path": path, "profile": label]
+        if let configuration {
+            guard configurations?.contains(configuration) == true else {
+                throw EngineError(message: "Choose a build configuration offered by this profiler.")
+            }
+            body["configuration"] = configuration
+        }
+        if accepts_arguments == true && !arguments.isEmpty {
+            body["arguments"] = arguments.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+        }
+        return body
+    }
+}
+
 extension Engine {
     func performanceHistory() async throws -> [RetainedPerformanceRun] {
         struct History: Decodable { let runs: [RetainedPerformanceRun] }
@@ -86,6 +112,27 @@ extension Engine {
         let report: RetainedPerformanceRun = try await request("POST", "/api/performance", body: ["action": "get", "id": id])
         guard exactUTF8(id, report.id) else { throw EngineError(message: "The engine returned a different profile.") }
         return report
+    }
+
+    func nativeProfilerOptions(path: String) async throws -> [String: NativePerformanceOption] {
+        struct Options: Decodable { let profiles: [String: NativePerformanceOption] }
+        let options: Options = try await request("POST", "/api/performance", body: ["action": "inspect", "path": path])
+        return options.profiles
+    }
+
+    func startPerformanceCapture(_ body: [String: Any]) async throws -> String {
+        struct Start: Decodable { let id: String }
+        let start: Start = try await request("POST", "/api/performance", body: body)
+        guard !start.id.isEmpty else { throw EngineError(message: "The engine did not return a profile run.") }
+        return start.id
+    }
+
+    func stopPerformanceCapture(id: String) async throws {
+        struct Stop: Decodable { let id: String; let status: String }
+        let stop: Stop = try await request("POST", "/api/performance", body: ["action": "stop", "id": id])
+        guard exactUTF8(stop.id, id), stop.status == "stopping" else {
+            throw EngineError(message: "The engine did not acknowledge stopping this profile.")
+        }
     }
 }
 
@@ -118,10 +165,109 @@ extension Engine {
     }
 }
 
+@MainActor private struct PerformanceCaptureForm: View {
+    let workspace: Workspace
+    let engine: Engine
+    let current: () -> Bool
+    let opened: (String) -> Void
+    @State var path: String
+    @State private var options: [String: NativePerformanceOption] = [:]
+    @State private var label = ""
+    @State private var configuration = ""
+    @State private var arguments = ""
+    @State private var busy = false
+    @State private var notice = ""
+
+    init(workspace: Workspace, engine: Engine, path: String, current: @escaping () -> Bool, opened: @escaping (String) -> Void) {
+        self.workspace = workspace
+        self.engine = engine
+        self.current = current
+        self.opened = opened
+        _path = State(initialValue: path)
+    }
+
+    private var saved: Bool {
+        guard let buffer = workspace.buffers[path] else { return true }
+        return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            TextField("Saved project or file", text: $path)
+                .onChange(of: path) { _, _ in
+                    options = [:]
+                    label = ""
+                    configuration = ""
+                    arguments = ""
+                    notice = ""
+                }
+            Button("Find project profiles") {
+                let requestedPath = path
+                perform {
+                    let found = try await engine.nativeProfilerOptions(path: requestedPath)
+                    guard current(), exactUTF8(path, requestedPath) else { return }
+                    options = found
+                    label = found.count == 1 ? found.keys.first ?? "" : ""
+                    configuration = ""
+                    arguments = ""
+                    if found.isEmpty { notice = "No project profiling providers are available for this path." }
+                }
+            }.disabled(path.isEmpty)
+            if !options.isEmpty {
+                Picker("Profiler", selection: $label) {
+                    Text("Choose a profiler").tag("")
+                    ForEach(options.keys.sorted(), id: \.self) { name in Text(name).tag(name) }
+                }.onChange(of: label) { _, _ in
+                    configuration = ""
+                    arguments = ""
+                }
+            }
+            if let option = options[label] {
+                if let choices = option.configurations, !choices.isEmpty {
+                    Picker("Build configuration", selection: $configuration) {
+                        Text("Project default").tag("")
+                        ForEach(choices, id: \.self) { name in Text(name).tag(name) }
+                    }
+                }
+                if option.accepts_arguments == true {
+                    TextField("Arguments (one per line)", text: $arguments, axis: .vertical)
+                        .lineLimit(2...5)
+                }
+                if !saved { Text("Save this project or file before profiling.") }
+                Button("Run profiler profile") {
+                    perform {
+                        guard saved else { throw EngineError(message: "Save this project or file before profiling.") }
+                        let body = try option.launchBody(path: path, label: label,
+                            configuration: configuration.isEmpty ? nil : configuration, arguments: arguments)
+                        let id = try await engine.startPerformanceCapture(body)
+                        if current() { opened(id) }
+                    }
+                }.disabled(!saved)
+            }
+            if busy { ProgressView("Contacting the profiler…") }
+            if !notice.isEmpty { Text(notice) }
+        }.disabled(busy)
+    }
+
+    private func perform(_ work: @escaping () async throws -> Void) {
+        guard current(), !busy else { return }
+        busy = true
+        notice = ""
+        Task {
+            defer { if current() { busy = false } }
+            do { try await work() } catch {
+                if current() { notice = error.localizedDescription }
+            }
+        }
+    }
+}
+
 @MainActor struct PerformanceProfilesView: View {
     let workspace: Workspace
     let engine: Engine
     let epoch: UUID
+    @State private var captureForm: UUID?
+    @State private var stopping = false
     @State private var history: [RetainedPerformanceRun] = []
     @State private var selection: String?
     @State private var report: RetainedPerformanceRun?
@@ -143,6 +289,7 @@ extension Engine {
 
     private func close() {
         reveal = UUID()
+        captureForm = nil
         workspace.showPerformance = false
         workspace.currentBuffer?.focusSource?()
     }
@@ -152,6 +299,7 @@ extension Engine {
         report = nil
         reportNotice = ""
         scopeIndex = 0
+        stopping = false
         selection = id
     }
 
@@ -160,12 +308,24 @@ extension Engine {
             HStack {
                 Text("Performance profiles").font(.headline)
                 Spacer()
-                Button("Refresh") { reveal = UUID(); report = nil; revision = UUID() }
+                if captureForm == nil { Button("Refresh") { reveal = UUID(); report = nil; revision = UUID() } }
                 Button("Close", action: close)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if selection == nil {
+                    if let form = captureForm {
+                        Button("Back to profiles") { captureForm = nil }
+                        PerformanceCaptureForm(workspace: workspace, engine: engine,
+                            path: workspace.currentBuffer?.file.path ?? ".",
+                            current: { current && captureForm == form },
+                            opened: { id in
+                                captureForm = nil
+                                select(id)
+                                revision = UUID()
+                            }
+                        ).id(form)
+                    } else if selection == nil {
+                        Button("New profile") { captureForm = UUID() }
                         if !historyNotice.isEmpty { Text(historyNotice) }
                         ForEach(history) { run in
                             Button("\(run.identity.collector) · \(run.status) · \(run.source_state) · \(run.id.prefix(8))") {
@@ -184,7 +344,7 @@ extension Engine {
         }
         .padding()
         .frame(idealWidth: 540, idealHeight: 580)
-        .onDisappear { reveal = UUID() }
+        .onDisappear { reveal = UUID(); captureForm = nil }
         .onKeyPress(.escape) { close(); return .handled }
         .task(id: revision) {
             let requestRevision = revision
@@ -203,11 +363,20 @@ extension Engine {
             let requestRevision = revision
             reportNotice = "Reading selected profile…"
             do {
-                let result = try await engine.performanceReport(id: id)
-                guard current, !Task.isCancelled, revision == requestRevision, selection == id else { return }
-                report = result
                 scopeIndex = 0
-                reportNotice = ""
+                var first = true
+                while current, !Task.isCancelled, revision == requestRevision, selection == id {
+                    let result = try await engine.performanceReport(id: id)
+                    guard current, !Task.isCancelled, revision == requestRevision, selection == id else { return }
+                    report = result
+                    if first || result.status != "running" { reportNotice = "" }
+                    if result.status != "running" {
+                        stopping = false
+                        break
+                    }
+                    first = false
+                    try await Task.sleep(for: .seconds(2))
+                }
             } catch {
                 if current, !Task.isCancelled, revision == requestRevision, selection == id { reportNotice = error.localizedDescription }
             }
@@ -218,6 +387,9 @@ extension Engine {
         Text("\(run.status) · \(run.source_state) source").font(.subheadline)
         if run.environment?.stop_requested == true { Text("Collection stopped early.") }
         if let error = run.error { Text(error) }
+        if run.mode == "native-profile", run.status == "running" {
+            Button(stopping ? "Stopping…" : "Stop collection") { stop(run.id) }.disabled(stopping)
+        }
         if let scopes = run.report?.threads, scopes.indices.contains(scopeIndex) {
             let scope = scopes[scopeIndex]
             if scopes.count > 1 {
@@ -243,11 +415,26 @@ extension Engine {
                 }
             }
         } else {
-            Text(run.status == "running" ? "Collection is still running. Refresh for the latest report." : "No measured scopes in this profile.")
+            Text(run.status == "running" ? "Collection is still running." : "No measured scopes in this profile.")
         }
     }
 
     private func count(_ value: UInt64?) -> String { value.map { String($0) } ?? "unavailable" }
+
+    private func stop(_ id: String) {
+        guard current, selection == id, !stopping,
+              report?.id == id, report?.mode == "native-profile", report?.status == "running" else { return }
+        stopping = true
+        Task {
+            do { try await engine.stopPerformanceCapture(id: id) }
+            catch {
+                if current, selection == id, report?.status == "running" {
+                    stopping = false
+                    reportNotice = error.localizedDescription
+                }
+            }
+        }
+    }
 
     private func open(_ target: PerformanceSource) {
         let ticket = UUID()
@@ -270,7 +457,9 @@ extension Engine {
 
 <ui:file path="apps/apple-simple/Sources/PerformanceProfilesView.swift"><ui:paste select="#apple-performance-reader"/></ui:file>
 
-This witness decodes a retained record and uses its mapped line in a cached
+The request witness checks that a provider controls build configurations and
+that multiline argument input preserves literal argument boundaries. The source
+witness decodes a retained record and uses its mapped line in a cached
 editor. It checks that a stale or retired jump preserves the draft and caret.
 
 <ui:copy id="apple-performance-reader-witness">
@@ -278,11 +467,26 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testProfilerRequestPreservesProviderOptionsAndArgumentBoundaries() throws {
+        let option = NativePerformanceOption(configurations: ["Debug", "Release"], accepts_arguments: true)
+        let body = try option.launchBody(path: "App.csproj", label: ".NET sampling: App.csproj",
+            configuration: "Release", arguments: "--scenario\r\nheavy {run}\n\n spaced ")
+        XCTAssertEqual(body["path"] as? String, "App.csproj")
+        XCTAssertEqual(body["configuration"] as? String, "Release")
+        XCTAssertEqual(body["arguments"] as? [String], ["--scenario", "heavy {run}", "", " spaced "])
+        XCTAssertThrowsError(try option.launchBody(path: "App.csproj", label: ".NET sampling: App.csproj",
+            configuration: "Other", arguments: ""))
+        let fixed = NativePerformanceOption(configurations: nil, accepts_arguments: nil)
+        let fixedBody = try fixed.launchBody(path: ".", label: "project collector", configuration: nil, arguments: "ignored")
+        XCTAssertNil(fixedBody["arguments"])
+    }
+
+
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"
         let hash = nativeSourceHash(text)
         let values: [String: Any] = [
-            "id": "saved", "status": "partial", "source_state": "current", "source_changed": false,
+            "id": "saved", "status": "partial", "mode": "native-profile", "source_state": "current", "source_changed": false,
             "identity": ["collector": "test", "source_hashes": [path: hash]],
             "environment": ["stop_requested": true],
             "sources": [path: text], "mappings": ["app.swift": ["1": ["path": path, "line": 2]]],
