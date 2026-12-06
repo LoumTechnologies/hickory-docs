@@ -927,7 +927,7 @@ pub async fn project_members(
         "workspace_id": workspace, "members": reading.members,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
         "configurations": reading.configurations, "can_rebuild": reading.can_rebuild, "can_clean": reading.can_clean,
-        "can_publish": reading.can_publish,
+        "can_publish": reading.can_publish, "can_pack": reading.can_pack,
         "can_edit_members": reading.can_edit_members,
     })))
 }
@@ -1265,6 +1265,7 @@ pub async fn build_project_members(
         ProjectBuildOperation::Rebuild => "Rebuild",
         ProjectBuildOperation::Clean => "Clean",
         ProjectBuildOperation::Publish => "Publish",
+        ProjectBuildOperation::Pack => "Pack",
     };
     let plan = |root: &std::path::Path, manifest: &std::path::Path, hash: &str| {
         hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)

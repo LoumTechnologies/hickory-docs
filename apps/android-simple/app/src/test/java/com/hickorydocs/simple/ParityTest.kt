@@ -247,7 +247,7 @@ class ParityTest {
             ]}""")
         }
         server.createContext("/api/project-members") {
-            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_edit_members":true,"can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_edit_members":true,"can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,
                 "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
         }
         server.createContext("/api/project-members/plan") {
@@ -315,6 +315,12 @@ class ParityTest {
             val publish = posts.remove()
             assertEquals("publish", publish.getString("operation"))
             assertEquals("net10.0", publish.getJSONObject("configuration").getString("framework"))
+            assertTrue(reading.canPack)
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected,
+                operation = NativeProjectOperation.PACK))
+            val pack = posts.remove()
+            assertEquals("pack", pack.getString("operation"))
+            assertEquals("net10.0", pack.getJSONObject("configuration").getString("framework"))
             assertTrue(runCatching {
                 engine.buildProjectMembers(manifest, workspace, reading.copy(canPublish = false), selected,
                     operation = NativeProjectOperation.PUBLISH)

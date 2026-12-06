@@ -58,9 +58,14 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Clean)
                 }),
-                publish: Some(|root, path, source, configuration| {
-                    build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
-                }),
+                artifact_commands: &[
+                    (ProjectBuildOperation::Publish, |root, path, source, configuration| {
+                        build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
+                    }),
+                    (ProjectBuildOperation::Pack, |root, path, source, configuration| {
+                        build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
+                    }),
+                ],
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
             }),
@@ -1192,6 +1197,7 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
         ProjectBuildOperation::Rebuild => &["dotnet", "build", "--nologo", "--no-incremental"],
         ProjectBuildOperation::Clean => &["dotnet", "clean", "--nologo"],
         ProjectBuildOperation::Publish => &["dotnet", "publish", "--nologo"],
+        ProjectBuildOperation::Pack => &["dotnet", "pack", "--nologo"],
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {
@@ -1200,7 +1206,13 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
         argv.push(format!("-p:Configuration={}", choice.configuration));
         argv.push(format!("-p:Platform={}", choice.platform));
         if let Some(framework) = &choice.framework {
-            argv.extend(["--framework".into(), framework.clone()]);
+            if operation == ProjectBuildOperation::Pack {
+                // Pack runs the outer multi-target build. Narrow its framework
+                // list with the MSBuild property rather than a publish CLI flag.
+                argv.push(format!("-p:TargetFrameworks={framework}"));
+            } else {
+                argv.extend(["--framework".into(), framework.clone()]);
+            }
         }
     }
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
@@ -1808,7 +1820,14 @@ mod source_scope_tests {
             Some(browser), crate::ProjectBuildOperation::Clean).unwrap();
         assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
             "--framework", "net10.0-browser", root.join(manifest).to_str().unwrap()]);
+        assert!(reading.can_pack);
+        let pack = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(browser), crate::ProjectBuildOperation::Pack).unwrap();
+        assert_eq!(pack.argv, ["dotnet", "pack", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
+            "-p:TargetFrameworks=net10.0-browser", root.join(manifest).to_str().unwrap()]);
         let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
+        assert!(crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(&unoffered), crate::ProjectBuildOperation::Pack).is_err());
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
         std::fs::write(root.join(manifest), source.replace(";net10.0-browser", "")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(browser)).is_err());

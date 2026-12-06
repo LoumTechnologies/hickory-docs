@@ -191,6 +191,7 @@ enum class NativeProjectOperation(val wire: String, val label: String) {
     REBUILD("rebuild", "Rebuild"),
     CLEAN("clean", "Clean"),
     PUBLISH("publish", "Publish"),
+    PACK("pack", "Pack"),
 }
 
 data class NativeProjectMembership(
@@ -201,12 +202,14 @@ data class NativeProjectMembership(
     val canClean: Boolean = false,
     val editHash: String? = null,
     val canPublish: Boolean = false,
+    val canPack: Boolean = false,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> true
         NativeProjectOperation.REBUILD -> canRebuild
         NativeProjectOperation.CLEAN -> canClean
         NativeProjectOperation.PUBLISH -> canPublish
+        NativeProjectOperation.PACK -> canPack
     }
 }
 
@@ -447,7 +450,7 @@ class Engine(address: String) {
             hash.takeIf { wire.opt("can_build") == true },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
-            wire.opt("can_publish") == true)
+            wire.opt("can_publish") == true, wire.opt("can_pack") == true)
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,

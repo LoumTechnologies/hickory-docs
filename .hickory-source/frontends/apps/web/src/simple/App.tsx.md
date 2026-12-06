@@ -1347,6 +1347,7 @@ type ProjectReading = {
   can_rebuild?: boolean;
   can_clean?: boolean;
   can_publish?: boolean;
+  can_pack?: boolean;
   can_edit_members?: boolean;
   configurations?: {configuration: string; platform: string; framework?: string}[];
   can_edit?: boolean;
@@ -1529,13 +1530,14 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "restore" | "resolve" | "check-updates" | "update-report") {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "pack" | "restore" | "resolve" | "check-updates" | "update-report") {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
       || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)
       || (action === "clean" && !result.can_clean)
       || (action === "publish" && !result.can_publish)
+      || (action === "pack" && !result.can_pack)
       || (action === "resolve" && !result.can_resolve)
       || (action === "check-updates" && !result.can_check_updates)
       || (action === "update-report" && !result.can_read_updates)) return;
@@ -1556,7 +1558,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         }
         return;
       }
-      const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish";
+      const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish" || action === "pack";
       const route = projectCommand ? "/api/project-members/build" : `/api/project-packages/${action}`;
       const terminal = await request<{ id: string; title: string }>("POST", route, {
         manifest: file.path,
@@ -1745,6 +1747,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_publish && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before publishing"}
           onClick={() => void startManifestCommand(result, "publish")}>Publish</button>}
+        {result.can_pack && <button type="button" disabled={restoring || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? undefined : "Save the manifest before packing"}
+          onClick={() => void startManifestCommand(result, "pack")}>Pack</button>}
       </>}
       {restoreError && <p role="status">{restoreError}</p>}
     </>;

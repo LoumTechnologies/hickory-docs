@@ -42,7 +42,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |root, manifest, _, _| python_syntax_check(root, manifest),
                 rebuild: None,
                 clean: None,
-                publish: None,
+                artifact_commands: &[],
                 diagnostics: python_syntax_diagnostics,
                 source_extensions: &["py", "pyi"],
             }),

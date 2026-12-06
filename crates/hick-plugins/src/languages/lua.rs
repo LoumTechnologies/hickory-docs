@@ -22,7 +22,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |_, manifest, _, _| lua_syntax_check(manifest),
                 rebuild: None,
                 clean: None,
-                publish: None,
+                artifact_commands: &[],
                 diagnostics: lua_syntax_diagnostics,
                 source_extensions: &["lua"],
             }),

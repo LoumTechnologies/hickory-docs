@@ -1255,6 +1255,7 @@ pub enum ProjectBuildOperation {
     Rebuild,
     Clean,
     Publish,
+    Pack,
 }
 
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
@@ -1267,10 +1268,16 @@ pub struct ProjectMembershipBuild {
     pub command: BuildManifestCommand,
     pub rebuild: Option<BuildManifestCommand>,
     pub clean: Option<BuildManifestCommand>,
-    /// Run the provider's local deployment packaging command in the owned terminal.
-    pub publish: Option<BuildManifestCommand>,
+    /// Artifact commands offered by the provider through the owned terminal.
+    pub artifact_commands: &'static [(ProjectBuildOperation, BuildManifestCommand)],
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
+}
+
+impl ProjectMembershipBuild {
+    fn artifact_command(&self, operation: ProjectBuildOperation) -> Option<BuildManifestCommand> {
+        self.artifact_commands.iter().find_map(|&(kind, command)| (kind == operation).then_some(command))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1307,6 +1314,7 @@ pub struct ProjectMembership {
     pub can_rebuild: bool,
     pub can_clean: bool,
     pub can_publish: bool,
+    pub can_pack: bool,
     pub can_edit_members: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
@@ -1340,7 +1348,8 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_build: available_build.is_some(),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
-        can_publish: available_build.is_some_and(|build| build.publish.is_some()),
+        can_publish: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Publish).is_some()),
+        can_pack: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Pack).is_some()),
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
@@ -1487,8 +1496,8 @@ pub fn project_members_build_operation(
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
-        ProjectBuildOperation::Publish => build.publish
-            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Publish"))?,
+        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => build.artifact_command(operation)
+            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer {operation:?}"))?,
     };
     let path = root.join(relative);
     let command = plan(&root, &path, &source, configuration)?;

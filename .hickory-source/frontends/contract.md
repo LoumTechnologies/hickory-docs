@@ -447,7 +447,11 @@ SDK's publish command for the saved manifest and selected build configuration.
 It opens a terminal and reports compiler locations in Workspace Problems.
 The SDK and project settings determine the local output layout. Publishing
 uses the same guard against a changed manifest or overlapping output
-operations as Build, Rebuild, and Clean.
+operations as Build, Rebuild, and Clean. **Pack** uses the same saved
+configuration to produce local NuGet packages from packable projects. On a
+multi-targeted project, choosing a framework limits which target the SDK
+packs. Both artifact commands report compilation problems through the
+ordinary build diagnostics.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,
