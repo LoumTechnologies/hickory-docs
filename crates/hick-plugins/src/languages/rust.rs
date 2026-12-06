@@ -90,6 +90,11 @@ pub static PLUGIN: Plugin = Plugin {
                     `src/main.rs`",
             },
         },
+        Interface::ProjectCoverage {
+            language: |path, _| (path.file_name()?.to_str()? == "Cargo.toml").then_some("rust"),
+            scope: ProjectCoverageScope::Manifest,
+        },
+        Interface::TestCoverage(CoverageProvider::CargoLlvmCov),
         Interface::TestRunner {
             debug: Some(test_debug_command),
             plan: test_command,
@@ -441,6 +446,10 @@ fn cargo_test_and_analysis_bind_workspace_and_package_scopes() {
     for (manifest, flags) in [(workspace, &["--no-fail-fast", "--workspace"][..]), (member, &["--no-fail-fast"][..])] {
         let reading = project_membership(&root, manifest).unwrap();
         assert!(reading.can_test);
+        assert_eq!(reading.coverage, Some(ProjectCoverageTarget {
+            path: manifest.to_str().unwrap().into(),
+            language: "rust",
+        }));
         let command = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
         assert_eq!(command.cwd, root);
         assert_eq!(&command.argv[..2], ["cargo", "test"]);

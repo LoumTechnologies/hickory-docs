@@ -50,7 +50,7 @@ a source link. Closing the surface retires request authority.
 const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCoverage,navigate:()=>false};
 const coverageRunners = [...Object.keys(LANGUAGE_CAPABILITIES).filter(
   language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
-), "typescript", "rust"];
+), "typescript"];
 const casesPerPage = 100;
 const dotnetLanguages = ["csharp", "fsharp", "vb"];
 

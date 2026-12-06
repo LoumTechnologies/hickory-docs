@@ -687,6 +687,49 @@ final class ValueTest extends TestCase {
 }
 
 
+#[tokio::test]
+#[ignore = "requires cargo-llvm-cov and llvm-tools for the selected Cargo toolchain"]
+async fn cargo_coverage_preserves_explicit_workspace_and_member_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("Cargo.toml"),
+        "[workspace]\nresolver = '3'\nmembers = ['first', 'second']\ndefault-members = ['first']\n").unwrap();
+    for (package, expected) in [("first", 42), ("second", 41)] {
+        let dir = root.join(package);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"),
+            format!("[package]\nname = '{package}'\nversion = '0.0.0'\nedition = '2024'\n")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), format!(
+            "pub fn meaning() -> u32 {{ 42 }}\n#[test]\nfn test_{package}() {{ assert_eq!(meaning(), {expected}); }}\n")).unwrap();
+    }
+    let run = |action, path| dispatch(&root, req(json!({"action":action,"path":path,"language":"rust"})));
+    let workspace = run("discover", "Cargo.toml").await.unwrap();
+    assert_eq!(workspace["manifest"], "Cargo.toml");
+    assert_eq!(workspace["tests"].as_array().unwrap().len(), 2, "{workspace}");
+    let manifest = "second/Cargo.toml";
+    let single = run("discover", manifest).await.unwrap();
+    assert_eq!(single["tests"].as_array().unwrap().len(), 1, "{single}");
+    assert_eq!(single["tests"][0]["id"], "test_second");
+    let queued = run("run", "Cargo.toml").await.unwrap();
+    let all = finished(&root, queued["id"].as_str().unwrap()).await;
+    assert_eq!(all["status"], "failed", "{all}");
+    assert_eq!(all["tests"].as_array().unwrap().len(), 2, "{all}");
+    assert!(all["evidence"]["report"]["files"].get("first/src/lib.rs").is_some(), "{all}");
+    let queued = run("run", manifest).await.unwrap();
+    let selected = finished(&root, queued["id"].as_str().unwrap()).await;
+    assert_eq!(selected["status"], "failed", "{selected}");
+    assert_eq!(selected["identity"]["scope"], manifest);
+    assert_eq!(selected["tests"].as_array().unwrap().len(), 1, "{selected}");
+    let files = &selected["evidence"]["report"]["files"];
+    assert!(files.get("second/src/lib.rs").is_some() && files.get("first/src/lib.rs").is_none(), "{selected}");
+    let queued = dispatch(&root, req(json!({"action":"rerun-failed","id":selected["id"]}))).await.unwrap();
+    let rerun = finished(&root, queued["id"].as_str().unwrap()).await;
+    assert_eq!(rerun["status"], "failed", "{rerun}");
+    assert_eq!(rerun["manifest"], manifest);
+    assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
+    assert_eq!(rerun["tests"][0]["id"], "test_second");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires HICK_COVERAGE_PYTHON_ENV with pytest-cov"]

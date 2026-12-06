@@ -147,7 +147,7 @@ fn coverage_manifest(request: &Request) -> Option<&str> {
 
 fn validate_coverage_manifest(
     root: &Path, manifest: &str, sources: &BTreeMap<String, String>,
-) -> Result<(hick_plugins::ProjectMembership, Vec<String>)> {
+) -> Result<(hick_plugins::ProjectMembership, hick_plugins::ManifestCommand)> {
     let path = safe_path(root, manifest)?;
     ensure!(path == root.join(manifest) && path.is_file() && store::relative(root, &path) == manifest,
         "Choose an ordinary saved coverage manifest by its workspace-relative path");
@@ -155,7 +155,7 @@ fn validate_coverage_manifest(
     ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved coverage manifest changed or is outside the source snapshot");
     let plan = hick_plugins::project_members_build_operation(root, Path::new(manifest), &inventory.manifest_hash,
         None, hick_plugins::ProjectBuildOperation::Test)?;
-    Ok((inventory, plan.argv))
+    Ok((inventory, plan))
 }
 
 fn uses_mtp_runner(argv: &[String]) -> bool {
@@ -178,6 +178,15 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
         ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved coverage manifest");
         ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run"),
             "This action does not accept a coverage manifest");
+        if request.language == "rust" {
+            // Cargo loads configuration from the command directory. Match Projects Test
+            // even when the manifest belongs to a member below the workspace root.
+            let manifest = Path::new(&request.path);
+            let reading = hick_plugins::project_membership(root, manifest)?;
+            let native = hick_plugins::project_members_build_operation(root, manifest,
+                &reading.manifest_hash, None, hick_plugins::ProjectBuildOperation::Test)?;
+            return Ok(safe_path(root, &store::relative(root, &native.cwd))?);
+        }
         return Ok(p.parent().context("Missing coverage manifest directory")?.to_owned());
     }
     if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover" | "run") {
@@ -588,7 +597,7 @@ fn uses_bats_kcov(language: &str) -> bool {
 }
 
 fn coverage_languages() -> Vec<&'static str> {
-    ["typescript", "rust"].into_iter()
+    ["typescript"].into_iter()
         .chain(hick_plugins::registry().languages(hick_plugins::InterfaceKind::TestCoverage))
         .collect()
 }

@@ -308,7 +308,7 @@ pub(super) fn automated(
             ],
         ),
         "rust" => (
-            strings(&["cargo", "llvm-cov", "--ignore-run-fail", "--lcov", "--output-path", &report_arg]),
+            strings(&["cargo", "llvm-cov", "test", "--ignore-run-fail", "--lcov", "--output-path", &report_arg]),
             "lcov",
             "cargo-llvm-cov",
             strings(&["cargo", "llvm-cov", "--version"]),
@@ -404,23 +404,35 @@ pub(super) fn automated(
         let (_, native) = validate_coverage_manifest(root, manifest, &record.identity.source_hashes)?;
         if record.language == "python" {
             // Reuse the project's interpreter and explicit config before adding coverage flags.
-            version[0] = native[0].clone();
-            argv.splice(..3, native);
-        } else {
+            version[0] = native.argv[0].clone();
+            argv.splice(..3, native.argv);
+        } else if record.language == "rust" {
+            ensure!(native.cwd == project, "The saved Cargo workspace directory changed");
+            let path = root.join(manifest);
+            let path = path.to_str().context("Cargo manifest path must be UTF-8")?;
+            // --ignore-run-fail already keeps every test executable running.
+            let mut flags = strings(&["--manifest-path", path]);
+            if native.argv.iter().any(|arg| arg == "--workspace") {
+                flags.push("--workspace".into());
+            }
+            argv.splice(3..3, flags);
+        } else if uses_vstest_coverlet(&record.language) {
             let path = root.join(manifest);
             let path = path.to_str().context(".NET manifest path must be UTF-8")?;
-            if uses_mtp_runner(&native) {
+            if uses_mtp_runner(&native.argv) {
                 // Let the extensions name their files per module. A fixed name
                 // lets projects overwrite each other's results in a solution.
                 ensure!(selectors.is_empty(), "Microsoft Testing Platform coverage requires all tests in the selected manifest");
                 collector = "mtp-codecoverage";
-                argv = native;
+                argv = native.argv;
                 argv.extend(strings(&["--results-directory", &artifacts.to_string_lossy(),
                     "--coverage", "--coverage-output-format", "cobertura", "--report-trx"]));
             } else {
                 argv.insert(2, path.to_owned());
             }
             version.insert(2, path.to_owned());
+        } else {
+            bail!("This collector does not support exact manifest scope");
         }
     }
     record.argv = argv.clone();

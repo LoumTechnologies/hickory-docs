@@ -147,8 +147,8 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     let metadata = config(project)?;
     let before = snapshot(root)?;
     let native = manifest.map(|path| validate_coverage_manifest(root, path, &before)).transpose()?
-        .map(|(_, argv)| argv);
-    let mtp = uses_vstest_coverlet(language) && native.as_ref().is_some_and(|argv| uses_mtp_runner(argv));
+        .map(|(_, command)| command);
+    let mtp = uses_vstest_coverlet(language) && native.as_ref().is_some_and(|plan| uses_mtp_runner(&plan.argv));
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
     let (mut tests, output, kind) = if mtp {
@@ -156,7 +156,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
             (Vec::new(), String::new(), "runner")
         } else {
             let artifacts = commands::PrivateArtifacts::new()?;
-            let mut command = native.context("Missing Microsoft Testing Platform command")?;
+            let mut command = native.context("Missing Microsoft Testing Platform command")?.argv;
             command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
             if let Some(selectors) = selectors {
                 command.extend(["--filter".into(), commands::vstest_filter(selectors),
@@ -203,9 +203,16 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         if let Some(native) = native {
             if language == "python" {
                 // Keep the configured interpreter and -c selection from Projects Test.
-                command.splice(..3, native);
-            } else if let Some(manifest) = manifest {
-                command.insert(2, root.join(manifest).to_str().context(".NET manifest path must be UTF-8")?.into());
+                command.splice(..3, native.argv);
+            } else if language == "rust" {
+                ensure!(native.cwd == project, "The saved Cargo workspace directory changed");
+                command = native.argv;
+                command.extend(["--".into(), "--list".into()]);
+            } else if uses_vstest_coverlet(language) {
+                let path = root.join(manifest.context("Missing .NET manifest")?);
+                command.insert(2, path.to_str().context(".NET manifest path must be UTF-8")?.into());
+            } else {
+                bail!("This runner does not support exact manifest discovery");
             }
         }
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
