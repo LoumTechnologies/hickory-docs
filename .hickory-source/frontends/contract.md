@@ -63,6 +63,10 @@ loading the Busted configuration. Nested Busted projects and dependency
 directories are outside the check. Problems can open the reported line in
 Lua or follow a verified mapping to the authored Markdown.
 
+**Analyze** on `.luacheckrc` runs the installed Luacheck from that configuration's
+directory. It honors the saved configuration's file filters and shows
+findings with verified source selections in Problems.
+
 The coverage panel also offers Lua discovery and line coverage through Busted
 and LuaCov with its LCOV reporter. The real collector witness selects a
 qualified group, retains its failed test and reached and missed lines, and

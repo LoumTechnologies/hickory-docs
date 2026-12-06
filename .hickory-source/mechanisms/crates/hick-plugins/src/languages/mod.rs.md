@@ -292,6 +292,7 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &elixir::PLUGIN,
     &haskell::PLUGIN,
     &lua::PLUGIN,
+    &lua::LUACHECK_PLUGIN,
     &zig::PLUGIN,
     &nix::PLUGIN,
     &json::PLUGIN,

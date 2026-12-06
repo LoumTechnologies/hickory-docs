@@ -24,6 +24,12 @@ For source tests, Busted receives the selected file and a Lua pattern anchored
 at both ends. Escape punctuation so that the qualified test name has a literal
 match. Use the nearest project `.busted` directory when present.
 
+Analyze uses the selected saved `.luacheckrc` as its project entry. The
+Luacheck command runs in that directory and honors the configuration's
+file filters. Its plain formatter supplies inclusive character columns,
+so convert the last character to an exclusive end before Problems verifies
+both positions against the source.
+
 <storycode:copy id="f-562bb8942ce4-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -37,7 +43,7 @@ pub static PLUGIN: Plugin = Plugin {
             grammar: |_| Some(tree_sitter_lua::LANGUAGE.into()),
         },
         Interface::Project {
-            markers: &[".busted"],
+            markers: &[".busted", ".luacheckrc"],
         },
         Interface::ProjectMembers {
             extensions: &[],
@@ -72,6 +78,35 @@ pub static PLUGIN: Plugin = Plugin {
             candidates: lsp::C_LUA,
             project_dirs: &[],
             installer: None,
+        },
+    ],
+};
+
+pub static LUACHECK_PLUGIN: Plugin = Plugin {
+    id: "luacheck",
+    languages: &[],
+    interfaces: &[
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| name == ".luacheckrc",
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                build_available: None,
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, _, _| luacheck_analyze(manifest),
+                }],
+                diagnostics: luacheck_diagnostics,
+                source_extensions: &["lua"],
+            }),
+            edit: None,
         },
     ],
 };
@@ -119,6 +154,62 @@ fn lua_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
             severity: "error".to_owned(), code: "SyntaxError".to_owned(), message: message.to_owned(),
         })
     }).take(512).collect()
+}
+
+fn luacheck_analyze(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Luacheck project directory")?;
+    let config = manifest.to_str().context("The Luacheck config path must be UTF-8")?;
+    let argv = ["luacheck", "--config", config, "--formatter", "plain",
+        "--ranges", "--codes", "--no-color", "--no-cache", "."].map(str::to_owned).to_vec();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn luacheck_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.lua):(\d+):(\d+)-(\d+): \(([EW]\d{3})\) (.+)$")
+            .expect("valid Luacheck output")
+    });
+    output.lines().filter_map(|line| {
+        let row = ROW.captures(line)?;
+        let line = row[2].parse::<u32>().ok().filter(|line| *line > 0)?;
+        let column = row[3].parse::<u32>().ok().filter(|column| *column > 0)?;
+        let end = row[4].parse::<u32>().ok().filter(|last| *last >= column)
+            .and_then(|last| last.checked_add(1))
+            .map(|column| BuildDiagnosticEnd::Position { line, column });
+        let code = &row[5];
+        Some(BuildDiagnostic {
+            path: row[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end,
+            severity: if code.starts_with('E') { "error" } else { "warning" }.into(),
+            code: code.into(), message: row[6].into(),
+        })
+    }).take(512).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn luacheck_binds_saved_config_and_reports_inclusive_ranges() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = Path::new("package/.luacheckrc");
+    std::fs::create_dir(root.join("package")).unwrap();
+    std::fs::write(root.join(manifest), "include_files = {'src/**'}\n").unwrap();
+    let project = project_membership(&root, manifest).unwrap();
+    assert!(project.can_analyze && !project.can_build);
+    let plan = project_members_build_operation(&root, manifest, &project.manifest_hash, None,
+        ProjectBuildOperation::Analyze).unwrap();
+    assert_eq!(plan.cwd, root.join("package"));
+    assert_eq!(&plan.argv[..3], ["luacheck", "--config", root.join(manifest).to_str().unwrap()]);
+    let rows = project_build_diagnostics(manifest,
+        "src/with space.lua:1:33-39: (W113) accessing undefined variable 'missing'").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].line, rows[0].column, &*rows[0].code),
+        ("src/with space.lua", 1, 33, "W113"));
+    assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+    assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 1, column: 40 }));
+    std::fs::write(root.join(manifest), "-- changed").unwrap();
+    assert!(project_members_build_operation(&root, manifest, &project.manifest_hash, None,
+        ProjectBuildOperation::Analyze).is_err());
 }
 
 #[cfg(test)]
