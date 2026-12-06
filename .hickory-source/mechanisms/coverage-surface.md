@@ -140,6 +140,9 @@ it.each([false, true])("admits historical failures only from stable runs (change
 });
 it("shows test recovery and unobserved cases across saved revisions", async () => {
   const selected = record("a"), other = record("b");
+  selected.tests = [{id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]}];
+  selected.mappings = {"app.py":{1:{path:"Tests.md",line:7}}};
+  selected.identity.source_hashes["Tests.md"] = "b".repeat(64);
   const surface = client(async body => {
     if (body.action === "list") return {runs:[selected, other]};
     if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,changes:[
@@ -157,6 +160,14 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
   expect(screen.getByText(/Fixed test · Other: failed → Selected: passed/)).toBeTruthy();
   expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
   expect(surface.call).toHaveBeenCalledWith({action:"compare",id:selected.id,other:other.id,metric:"tests"});
+  expect(screen.queryByRole("button",{name:"Open selected source for Other test"})).toBeNull();
+  surface.navigate.mockResolvedValue(false);
+  fireEvent.click(screen.getByRole("button",{name:"Open selected source for Fixed test"}));
+  await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({path:"Tests.md",line:7,sourceHash:"b".repeat(64),runId:selected.id}),
+    expect.any(Function),
+  ));
+
 });
 it("pages large runs and searches across the whole case list", async () => {
   const run = record("a");

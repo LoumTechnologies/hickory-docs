@@ -1463,6 +1463,11 @@ try {
           const differences = dialog.locator("summary").filter({ hasText: "Test outcome differences" });
           await differences.waitFor();
           value = await differences.locator("..").innerText();
+          if (request.test) {
+            await dialog.getByRole("button", { name: `Open selected source for ${request.test}`, exact: true }).click();
+            await dialog.waitFor({ state: "detached" });
+            await editor(request.path).waitFor();
+          }
           break;
         }
         case "coverage-case-source": {

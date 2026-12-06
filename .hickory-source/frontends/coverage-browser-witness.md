@@ -26,6 +26,7 @@ Both parameter cases appear under their native IDs and open the same authored
 declaration without executing a test body or replacing the editor. Then save a
 fix and compare the failed-only rerun with the full original run. The fixed
 case changes from failed to passed and its sibling stays unobserved on replay.
+The linked difference returns to the fixed case in its Markdown author.
 
 Use `python3 scripts/test-coverage-browser.py --dotnet` with .NET SDK 10.0.401
 and access to the pinned test packages. The witness runs a real xUnit project
@@ -349,10 +350,14 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     replay = driver.act("coverage-rerun-failed", status="completed")
     assert f"passed · {cases[0]}" in replay and cases[1] not in replay, replay
-    comparison = driver.act("coverage-compare-tests", other=original_id)
+    comparison = driver.act("coverage-compare-tests", other=original_id, test=cases[0], path=path)
     assert f"{cases[0]} · Other: failed → Selected: passed" in comparison, comparison
     assert f"{cases[1]} · Other: passed → Selected: unobserved" in comparison, comparison
-    print("PASS: pytest discovery, authored navigation, and comparison after a saved fix")
+    # Pytest's retained declaration starts at the parametrization decorator.
+    decorator = fixed.index("    @pytest.mark.parametrize")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], decorator)
+    assert driver.act("editor-is-retained", path=path)
+    print("PASS: pytest discovery and comparison open the authored test declaration")
 
 
 def main():

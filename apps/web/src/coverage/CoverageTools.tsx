@@ -40,6 +40,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [casePage, setCasePage] = useState(0);
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | CoverageTestComparison | null>(null);
+  const [differenceLimit, setDifferenceLimit] = useState(casesPerPage);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
   const [verdict, setVerdict] = useState("partial"), [notes, setNotes] = useState("");
   const [limit, setLimit] = useState(100);
@@ -94,7 +95,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   };
   const comparisonBasis=useRef("");comparisonBasis.current=JSON.stringify([selected?.id,other,metric]);
   const compare=async()=>{
-    const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);
+    const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);setDifferenceLimit(casesPerPage);
     try {const value=await coverageCall<CoverageComparison | CoverageTestComparison>({action:"compare",id:selected?.id,other,metric});if(current(id)&&basis===comparisonBasis.current)setComparison(value);}
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
@@ -132,6 +133,8 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const visibleCasePage = Math.min(casePage, Math.max(0, casePageCount - 1));
   const firstCaseIndex = visibleCasePage * casesPerPage;
   const shownCases = matchedCases.slice(firstCaseIndex, firstCaseIndex + casesPerPage);
+  const comparedCases = comparison && "kind" in comparison
+    ? new Map(selected?.tests.map(test => [test.id, test])) : null;
   const navigate=async(file:string,line:number|null)=>{
     const id=++ticket.current;setPending(true);setError("");
     try {
@@ -188,7 +191,17 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
           <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
             {!comparison.same_source && " The runs used different saved sources."}</p>
           {comparison.changes.length > 0 && <details open><summary>Test outcome differences</summary>
-            <pre>{comparison.changes.map(change => `${change.name} · Other: ${change.other ?? "unobserved"} → Selected: ${change.selected ?? "unobserved"}`).join("\n")}</pre>
+            <ul>{comparison.changes.slice(0, differenceLimit).map(change => {
+              const test = comparedCases?.get(change.id);
+              return <li key={change.id}>
+                <span>{change.name} · Other: {change.other ?? "unobserved"} → Selected: {change.selected ?? "unobserved"}</span>
+                {test?.path && <button className="coverage-link" disabled={pending}
+                  aria-label={`Open selected source for ${change.name}`}
+                  onClick={() => { if (test.path) void navigate(test.path, test.line); }}>Open selected source</button>}
+              </li>;
+            })}</ul>
+            {comparison.changes.length > differenceLimit && <button className="btn"
+              onClick={() => setDifferenceLimit(limit => limit + casesPerPage)}>Show more test differences</button>}
           </details>}
         </div> : comparison && <div role="status"><p>{selected.source_state !== "current" || runs.find(r => r.id === other)?.source_state !== "current" ? "Historical comparison of compatible recorded sources. " : ""}{comparison.denominator} measured {metric} locations: {comparison.shared.length} shared, {comparison.left_only.length} only selected, {comparison.right_only.length} only other, {comparison.missed.length} missed by both.</p>{(["shared", "left_only", "right_only", "missed"] as const).map(key => <details key={key}><summary>{key.replaceAll("_", " ")} ({comparison[key].length})</summary><pre>{comparison[key].join("\n")}</pre></details>)}</div>}
         <label>Filter executable locations<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} placeholder="file, covered, uncovered" /></label>
