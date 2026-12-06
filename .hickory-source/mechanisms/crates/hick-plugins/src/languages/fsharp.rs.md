@@ -13,6 +13,10 @@ This page owns the output construction and the explained fragments below. Source
 
 The language registers its own `*.fsproj` project discovery and reuses the CoreCLR build and debugger declarations. The launch engine keeps the selected manifest and source path through the session.
 
+F# signature files use the same editor language and FsAutoComplete session as
+implementation files. This lets the server resolve public declarations alongside
+their implementations when the project compiles the signature first.
+
 When the document supplies no project, FsAutoComplete needs an ordered compile
 list for regular F# files. Use block order and escape literal paths for both XML
 and MSBuild. Script blocks keep their existing script analysis.
@@ -29,6 +33,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &[],
             extensions: &[
                 ("fs", "fsharp", crate::routing::Highlight::Editor),
+                ("fsi", "fsharp", crate::routing::Highlight::Editor),
                 ("fsx", "fsharp", crate::routing::Highlight::Editor),
             ],
         },

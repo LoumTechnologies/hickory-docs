@@ -212,6 +212,7 @@ export const EXTENSION_TO_LANGUAGE: Readonly<Record<string, RoutedLanguageId>> =
   "groovy": "groovy",
   "gradle": "groovy",
   "fs": "fsharp",
+  "fsi": "fsharp",
   "fsx": "fsharp",
   "vb": "vb",
   "cs": "csharp",

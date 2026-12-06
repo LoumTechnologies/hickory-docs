@@ -9,6 +9,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &[],
             extensions: &[
                 ("fs", "fsharp", crate::routing::Highlight::Editor),
+                ("fsi", "fsharp", crate::routing::Highlight::Editor),
                 ("fsx", "fsharp", crate::routing::Highlight::Editor),
             ],
         },

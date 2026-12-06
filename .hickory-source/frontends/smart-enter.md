@@ -560,6 +560,7 @@ resource shared by Apple and Android.
       "id": "fsharp",
       "names": [
         "fs",
+        "fsi",
         "fsx",
         "fsharp"
       ],

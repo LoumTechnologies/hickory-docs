@@ -149,6 +149,7 @@ mod tests {
         assert_eq!(language_id("build.gradle"), Some("groovy"));
         assert_eq!(language_id("analysis.r"), Some("r"));
         assert_eq!(language_id("Program.fs"), Some("fsharp"));
+        assert_eq!(language_id("Library.FSI"), Some("fsharp"));
         assert_eq!(language_id("Module.vb"), Some("vb"));
         assert_eq!(language_id("build.kts"), Some("kotlin"));
         assert_eq!(language_id("index.mjs"), Some("javascript"));

@@ -2374,14 +2374,20 @@ fn standalone_fsharp_compiles_in_document_order_and_leaves_scripts_out() {
     let scripts = [("Test.fsx", "")];
     assert!(plan_analysis_project(project, &scripts, false).fallback.is_none());
 
-    let sources = [("ZLibrary.fs", ""), ("A&(draft);$(Name).fs", ""), ("Test.fsx", "")];
+    let sources = [
+        ("ZLibrary.fsi", ""),
+        ("ZLibrary.fs", ""),
+        ("A&(draft);$(Name).fs", ""),
+        ("Test.fsx", ""),
+    ];
     let plan = plan_analysis_project(project, &sources, false);
     let manifest = &plan.fallback.as_ref().unwrap().1;
-    let first = manifest.find("ZLibrary.fs").unwrap();
+    let signature = manifest.find("ZLibrary.fsi").unwrap();
+    let first = manifest.find("ZLibrary.fs\"").unwrap();
     let second = manifest.find("A&amp;%28draft%29%3B%24%28Name%29.fs").unwrap();
-    assert!(first < second);
+    assert!(signature < first && first < second);
     assert!(!manifest.contains("Test.fsx"));
-    let reordered = plan_analysis_project(project, &[sources[1], sources[0], sources[2]], false);
+    let reordered = plan_analysis_project(project, &[sources[0], sources[2], sources[1], sources[3]], false);
     assert!(reordered != plan, "changing block order changes the compile order");
 }
 

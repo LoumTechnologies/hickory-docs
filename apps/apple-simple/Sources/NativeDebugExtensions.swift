@@ -20,6 +20,7 @@ let nativeDebugExtensions: [String: Bool] = [
     "kt": false,
     "kts": false,
     "fs": true,
+    "fsi": true,
     "fsx": true,
     "vb": true,
     "cs": true,
