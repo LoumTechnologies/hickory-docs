@@ -397,8 +397,9 @@ own literal version, then apply it to a source draft. Review removal of a
 standalone catalog entry in the same popover. A library used by a bundle or
 a version used by an alias shows which catalog entries to update first.
 To add an alias, enter a package ID such as `libraries.extra=example:extra`
-or `plugins.tool=example.tool` and supply a literal version. An equivalent
-existing alias must be updated by its name. Inspection and review run without Gradle.
+or `plugins.tool=example.tool`. Supply a literal version or enter
+`@versions.<alias>` in **Version** to reference an existing shared entry.
+An equivalent existing alias must be updated by its name. Inspection and review run without Gradle.
 
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
 Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs

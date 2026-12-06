@@ -2314,6 +2314,9 @@ A new library or plugin alias needs both its catalog name and its package
 identity. The optional coordinate on the package ID is accepted only for
 creation, so a version update can never retarget an existing alias. Insert
 one declaration at the start of its section, preserving the rest of the source.
+When the version field names an existing shared version, resolve its normalized
+alias and write the catalog's spelling into `version.ref`. This keeps aliases
+linked to future updates of the shared entry and refuses a missing target.
 
 <storycode:copy id="gradle-catalog-upserts">
 fn insert_gradle_catalog_entry(
@@ -2346,21 +2349,24 @@ fn insert_gradle_catalog_entry(
     })
 }
 
-fn gradle_new_alias_value(section: &str, identity: &str, version: &str) -> anyhow::Result<String> {
+fn gradle_new_alias_value(section: &str, identity: &str, version: &str, shared_alias: Option<&str>) -> anyhow::Result<String> {
     use anyhow::{Context, ensure};
     let valid_part = |part: &str| !part.is_empty()
         && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
-    let value = serde_json::to_string(version)?;
+    let version_field = match shared_alias {
+        Some(alias) => format!("version.ref = {}", serde_json::to_string(alias)?),
+        None => format!("version = {}", serde_json::to_string(version)?),
+    };
     if section == "libraries" {
         let (group, artifact) = identity.split_once(':').context("Enter a library identity as group:artifact")?;
         ensure!(valid_part(group) && valid_part(artifact), "Enter a library identity as group:artifact");
         let module = serde_json::to_string(identity)?;
-        Ok(format!("{{ module = {module}, version = {value} }}"))
+        Ok(format!("{{ module = {module}, {version_field} }}"))
     } else {
         ensure!(valid_part(identity) && identity.split('.').all(|part| !part.is_empty()),
             "Enter a Gradle plugin ID");
         let id = serde_json::to_string(identity)?;
-        Ok(format!("{{ id = {id}, version = {value} }}"))
+        Ok(format!("{{ id = {id}, {version_field} }}"))
     }
 }
 
@@ -2389,6 +2395,17 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     ensure!(section != "bundles", "A bundle does not declare a version");
     let table = document.get(section);
     let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
+    let shared_alias = if identity.is_some() && let Some(reference) = version.strip_prefix("@versions.") {
+        let normalized = gradle_catalog_alias(reference);
+        let versions = document.get("versions").and_then(toml_edit::Item::as_table_like)
+            .context("This catalog does not declare shared versions")?;
+        let alias = versions.iter().map(|(alias, _)| alias)
+            .find(|alias| gradle_catalog_alias(alias) == normalized)
+            .with_context(|| format!("This catalog does not declare versions.{reference}"))?;
+        Some(alias)
+    } else {
+        None
+    };
     let literal = |span: std::ops::Range<usize>, value: &str| -> anyhow::Result<_> {
         let replacement = if text[span.clone()].starts_with('\'') && !value.contains('\'') {
             format!("'{value}'")
@@ -2397,7 +2414,7 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     };
     let (range, replacement) = if let Some(identity) = identity {
         ensure!(matches!(section, "libraries" | "plugins"), "A package identity belongs to a library or plugin alias");
-        let value = gradle_new_alias_value(section, identity, version)?;
+        let value = gradle_new_alias_value(section, identity, version, shared_alias)?;
         insert_gradle_catalog_entry(text, table, section, alias, &value)?
     } else if section != "versions" {
         ensure!(entry.is_some(),
@@ -2415,8 +2432,11 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     revised.replace_range(range, &replacement);
     let rows = gradle_catalog_packages(&revised)?;
     let changed = rows.iter().find(|row| row.name == target);
-    ensure!(changed.and_then(|row| row.requirement.as_deref()) == Some(version),
-        "The catalog edit did not change the selected version");
+    let matches_version = changed.is_some_and(|row| match shared_alias {
+        Some(alias) => row.conditions.contains(&format!("Uses versions.{alias}")),
+        None => row.requirement.as_deref() == Some(version),
+    });
+    ensure!(matches_version, "The catalog edit did not apply the selected version");
     Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
 }
 
@@ -2503,6 +2523,30 @@ fn gradle_catalog_reviews_new_aliases_with_explicit_package_identities() {
     assert!(add("libraries.core_api=example:other").is_err());
     assert!(add("libraries.versions-extra=example:extra").is_err());
     assert!(add("libraries.extra=example:extra:classifier").is_err());
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_reviews_new_aliases_that_reference_saved_shared_versions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[versions]\ncore-api = '2.0'\nrich = { strictly = '[2,3[', prefer = '2.1' }\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let add = |name: &str, version: &str| project_package_edit(&root, manifest, &reading.manifest_hash,
+        &PackageEdit::Set { name: name.into(), version: version.into() });
+    let (_, library) = add("libraries.extra=example:extra", "@versions.core_api").unwrap();
+    assert_eq!(library, format!("{source}\n[libraries]\n\"extra\" = {{ module = \"example:extra\", version.ref = \"core-api\" }}\n"));
+    let (_, plugin) = add("plugins.tool=example.tool", "@versions.rich").unwrap();
+    let rows = gradle_catalog_packages(&plugin).unwrap();
+    let tool = rows.iter().find(|row| row.name == "plugins.tool").unwrap();
+    assert_eq!(tool.conditions, ["example.tool", "Uses versions.rich", "Strictly [2,3[", "Prefers 2.1"]);
+    assert!(add("libraries.extra=example:extra", "@versions.missing").unwrap_err()
+        .to_string().contains("versions.missing"));
+    assert!(edit_gradle_catalog_version(&root, manifest, &library,
+        &PackageEdit::Remove { name: "versions.core-api".into() }).is_err());
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
 </storycode:copy>
