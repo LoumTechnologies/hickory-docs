@@ -7,6 +7,17 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["composer.json"],
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["composer.json"],
+            read: composer_packages,
+            read_restore: |_| Some(composer_installed),
+            restore_command: composer_install,
+            check_updates: None,
+            update_report: None,
+            shared_versions: None,
+            edit: |_| None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("php", "php", crate::routing::Highlight::Editor)],
@@ -22,4 +33,170 @@ pub static PLUGIN: Plugin = Plugin {
 
 fn script_command(path: &std::path::Path) -> Vec<String> {
     vec!["php".into(), "-f".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
+
+#[derive(serde::Deserialize)]
+struct ComposerManifest {
+    #[serde(default)]
+    require: std::collections::BTreeMap<String, String>,
+    #[serde(default, rename = "require-dev")]
+    require_dev: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    config: ComposerConfig,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ComposerConfig {
+    #[serde(rename = "vendor-dir")]
+    vendor_dir: Option<String>,
+    #[serde(rename = "bin-dir")]
+    bin_dir: Option<String>,
+}
+
+fn composer_packages(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    Ok([(saved.require, "require"), (saved.require_dev, "require-dev")]
+        .into_iter().flat_map(|(items, group)| items.into_iter().map(move |(name, version)| ProjectPackage {
+            name,
+            requirement: Some(version),
+            conditions: vec![group.to_owned()],
+        })).collect())
+}
+
+#[derive(serde::Deserialize)]
+struct ComposerPackage {
+    name: String,
+    version: String,
+    #[serde(default)]
+    require: std::collections::BTreeMap<String, String>,
+}
+
+fn composer_installed(
+    _: &Path, manifest: &Path, source: &str,
+) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
+    use std::io::Read;
+    let cwd = manifest.parent().ok_or_else(|| anyhow::anyhow!("Missing Composer project directory"))?;
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    let relative = Path::new(saved.config.vendor_dir.as_deref().unwrap_or("vendor"));
+    let vendor = composer_local_path(cwd, relative)?;
+    let report = composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer/installed.json"))?;
+    match report.symlink_metadata() {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "Composer installed inventory must be a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(&report)?.take(8 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+    anyhow::ensure!(data.len() <= 8 * 1024 * 1024, "Composer installed inventory exceeds the read limit");
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Inventory {
+        Current { packages: Vec<ComposerPackage> },
+        Legacy(Vec<ComposerPackage>),
+    }
+    let packages = match serde_json::from_slice(&data)? {
+        Inventory::Current { packages } | Inventory::Legacy(packages) => packages,
+    };
+    let versions: std::collections::BTreeMap<_, _> = packages.iter()
+        .map(|package| (package.name.as_str(), package.version.as_str())).collect();
+    let resolved = packages.iter().map(|package| ResolvedPackage {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        target: None,
+        source: None,
+        dependencies: Some(package.require.iter().map(|(name, requirement)| ResolvedPackageDependency {
+            name: name.clone(),
+            requirement: Some(requirement.clone()),
+            version: versions.get(name.as_str()).map(|version| (*version).to_owned()),
+            source: None,
+        }).collect()),
+    }).collect();
+    Ok(Some((report, resolved)))
+}
+
+fn composer_local_path(cwd: &Path, relative: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let mut path = cwd.to_owned();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                anyhow::ensure!(!part.to_string_lossy().contains('$'), "Use a literal Composer output directory");
+                path.push(part);
+            }
+            _ => anyhow::bail!("Composer output must stay inside the project directory"),
+        }
+        match path.symlink_metadata() {
+            Ok(metadata) => anyhow::ensure!(!metadata.is_symlink(), "Composer cannot use a linked output path"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::ensure!(path != cwd, "Choose a Composer output path inside the project directory");
+    Ok(path)
+}
+
+fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    let cwd = manifest.parent().ok_or_else(|| anyhow::anyhow!("Missing Composer project directory"))?;
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    let vendor = composer_local_path(cwd, Path::new(saved.config.vendor_dir.as_deref().unwrap_or("vendor")))?;
+    let bin = match saved.config.bin_dir {
+        Some(directory) => composer_local_path(cwd, Path::new(&directory))?,
+        None => composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("bin"))?,
+    };
+    composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer"))?;
+    composer_local_path(cwd, Path::new("composer.lock"))?;
+    let env = [("COMPOSER", manifest), ("COMPOSER_VENDOR_DIR", vendor.as_path()), ("COMPOSER_BIN_DIR", bin.as_path())]
+        .into_iter().map(|(name, path)| {
+            let value = path.to_str().ok_or_else(|| anyhow::anyhow!("Composer paths must be UTF-8"))?;
+            Ok((name.to_owned(), value.to_owned()))
+        }).collect::<anyhow::Result<_>>()?;
+    Ok(Some(ManifestCommand {
+        cwd: cwd.to_owned(),
+        argv: ["composer", "install", "--no-interaction", "--no-scripts", "--no-plugins"]
+            .into_iter().map(str::to_owned).collect(),
+        env,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_manifest_uses_guarded_restore_and_reads_installed_packages() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let project = root.join("php project");
+        let vendor = project.join("deps");
+        std::fs::create_dir_all(vendor.join("composer")).unwrap();
+        let manifest = Path::new("php project/composer.json");
+        let source = r#"{"require":{"fixture/library":"^1"},"require-dev":{"fixture/test":"2.*"},"config":{"vendor-dir":"deps"}}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+
+        let initial = project_packages(&root, manifest).unwrap();
+        assert!(matches!(initial.restore, Some(PackageRestoreReading::Missing)));
+        assert_eq!(initial.packages[1].conditions, ["require-dev"]);
+        let command = project_package_restore(&root, manifest, &initial.manifest_hash).unwrap();
+        assert_eq!(command.cwd, project);
+        assert_eq!(command.argv, ["composer", "install", "--no-interaction", "--no-scripts", "--no-plugins"]);
+        assert_eq!(command.env[0].1, root.join(manifest).to_str().unwrap());
+        assert_eq!(command.env[1].1, vendor.to_str().unwrap());
+
+        let report = r#"{"packages":[{"name":"fixture/library","version":"1.2.3","require":{"php":"^8","fixture/leaf":"^3"}},{"name":"fixture/leaf","version":"3.4.5"}]}"#;
+        std::fs::write(vendor.join("composer/installed.json"), report).unwrap();
+        let inventory = project_packages(&root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { source, packages }) = inventory.restore else { panic!("missing Composer inventory") };
+        assert_eq!(source, "php project/deps/composer/installed.json");
+        assert_eq!(packages[0].version, "1.2.3");
+        let dependencies = packages[0].dependencies.as_ref().unwrap();
+        assert_eq!(dependencies[0].version.as_deref(), Some("3.4.5"));
+        assert_eq!(dependencies[1].version, None);
+
+        std::fs::write(root.join(manifest), r#"{"config":{"vendor-dir":"../outside"}}"#).unwrap();
+        assert!(project_package_restore(&root, manifest, &initial.manifest_hash).is_err());
+        let unsafe_path = project_packages(&root, manifest).unwrap();
+        assert!(!unsafe_path.can_restore);
+        assert!(matches!(unsafe_path.restore, Some(PackageRestoreReading::Unavailable { .. })));
+    }
 }

@@ -477,6 +477,13 @@ downgrades. Both inline and terminal previews pass `--locked` so Cargo
 cannot create a lockfile if the workspace has none or it disappears before
 the command starts. **Check in Terminal** shows Cargo's full output.
 
+A `composer.json` row opens the shared Packages popover for PHP. It reads
+production and development requirements and displays installed versions
+from Composer's saved inventory. **Restore packages** runs Composer on the
+inspected saved manifest without scripts or plugins. Chromium restored a
+local dependency with networking disabled, read its installed version from
+a custom vendor directory, and kept the saved manifest unchanged.
+
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
 workspace, the selected member uses its owning npm root. Hickory matches
