@@ -110,7 +110,9 @@ code runs. Runtime registrations and runner filtering are outside that listing.
 A saved `.bats` file offers Test and Tests and coverage in Projects. Opening
 coverage there lists and runs the selected file from its containing directory.
 The retained run and failed-only replay keep the exact file scope, including
-when a neighboring file uses the same case names.
+when a neighboring file uses the same case names. After a save, failed-only
+replay requires one current saved declaration for each former failure and
+checks that Bats' native filter still selects those cases.
 
 With Bats and Kcov installed on the engine host, the coverage panel can run
 saved Bats tests and retain outcomes alongside Bash line reachability. A

@@ -274,6 +274,8 @@ async fn prepare_go(
 
 // Bats applies one regular expression to every file. Prove that each
 // file admits exactly its own selections before using the combined filter.
+// A saved edit to the selected file also requires fresh source declarations:
+// native count alone cannot supply the current declaration links.
 async fn prepare_bats(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
     scope: &crate::serve::resource_inputs::RootIdentity,
@@ -307,6 +309,15 @@ async fn prepare_bats(
         let path = safe_path(root, file)?;
         ensure!(path == root.join(file) && path.starts_with(project) && path.is_file(),
             "Bats case is outside its original project");
+        if current.manifest.as_ref() == Some(file)
+            && previous.identity.source_hashes.get(file) != sources.get(file)
+        {
+            let cases = results::discover_bats(root, project, sources, &current.metadata, Some(file))?;
+            for name in wanted {
+                ensure!(cases.iter().filter(|case| case.runner_name.as_ref() == Some(name)).count() == 1,
+                    "Bats test {name} no longer has one saved declaration in {file}. Run the current file instead.");
+            }
+        }
         let path = path.to_str().context("Bats case path must be UTF-8")?;
         let mut filters = vec![(all.clone(), wanted.len())];
         if all.len() > 1 {

@@ -585,10 +585,28 @@ async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
     assert_eq!(scoped_replay["tests"].as_array().unwrap().len(), 2, "{scoped_replay}");
     assert!(!scoped_replay["output"].as_str().unwrap().contains("WRONG_BATS_FILE"));
 
+    let saved = std::fs::read_to_string(root.join(selected_file)).unwrap();
+    let fixed = format!("\n{}", saved.replace("= wrong", "= positive")
+        .replace("echo UNEXPECTED_BATS_SIBLING >&3\n  return 1", "return 0"));
+    std::fs::write(root.join(selected_file), fixed).unwrap();
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":scoped["id"]}))).await.unwrap();
+    let fixed_run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(fixed_run["status"], "completed", "{fixed_run}");
+    assert_eq!(fixed_run["manifest"], selected_file);
+    assert_eq!(fixed_run["tests"].as_array().unwrap().len(), 2, "{fixed_run}");
+    assert!(fixed_run["tests"].as_array().unwrap().iter().all(|case| case["path"] == selected_file && case["status"] == "passed"));
+    let case = fixed_run["tests"].as_array().unwrap().iter()
+        .find(|case| case["runner_name"] == "positive [branch]").unwrap();
+    assert_eq!(case["id"], failure["id"]);
+    assert_eq!(case["line"], 2);
+    assert!(fixed_run["evidence"]["report"]["files"]["app.bash"].is_object(), "{fixed_run}");
+
     // A fresh native count must refuse a declaration that has been renamed.
     let path = root.join("spec/choice.bats");
     let moved = std::fs::read_to_string(&path).unwrap().replace("positive [branch]", "new name");
     std::fs::write(&path, moved).unwrap();
+    let scoped_refusal = dispatch(&root, req(json!({"action":"rerun-failed","id":scoped["id"]}))).await.unwrap_err();
+    assert!(scoped_refusal.to_string().contains("no longer has one saved declaration"), "{scoped_refusal}");
     let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
     assert!(refused.to_string().contains("does not select exactly"), "{refused}");
 }

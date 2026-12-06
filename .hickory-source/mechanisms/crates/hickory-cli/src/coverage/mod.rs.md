@@ -570,9 +570,13 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 },
             )?;
             if let Some(manifest) = previous.manifest.as_deref() {
-                ensure!(record.manifest.as_deref() == Some(manifest)
-                    && previous.identity.source_hashes.get(manifest)
-                        .is_some_and(|hash| record.identity.source_hashes.get(manifest) == Some(hash)),
+                let original = previous.identity.source_hashes.get(manifest);
+                let current = record.identity.source_hashes.get(manifest);
+                ensure!(record.manifest.as_deref() == Some(manifest) && original.is_some() && current.is_some(),
+                    "The saved coverage manifest is unavailable. Run the current tests before replaying failures.");
+                // A Bats file is the selected test source itself. Its provider
+                // can revalidate the declarations and native filter after a save.
+                ensure!(original == current || uses_bats_kcov(&record.language),
                     "The saved coverage manifest changed. Run the current tests before replaying failures.");
             }
             let plan = exact::prepare(&root, &project, &mut record, &previous).await?;
