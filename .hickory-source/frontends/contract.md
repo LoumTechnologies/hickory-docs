@@ -508,8 +508,10 @@ runs the suite and reports its results in Hickory’s terminal.
 **Analyze** on a .NET solution or project runs a fresh compilation with
 compiler analyzers and build-time code-style analysis enabled. It uses the
 selected build configuration and existing restore state. It writes ordinary
-build outputs and reports positioned findings in Problems. The action does
-not apply source fixes.
+build outputs and reports positioned findings in Problems. MSBuild
+diagnostics link to the start of the reported range and resolve
+project-relative paths against the reporting project when the console names
+it by absolute path. The action does not apply source fixes.
 
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.

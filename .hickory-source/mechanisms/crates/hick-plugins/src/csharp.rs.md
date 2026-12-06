@@ -15,7 +15,10 @@ The C# plugin: declarations only. The host owns each protocol and process.
 
 Projects Analyze forces a fresh analyzer-enabled compilation of the
 selected .NET configuration. It uses the saved restore state and the same
-workspace checks as Build. Use the MSBuild console logger so Problems can
+workspace checks as Build. When the compiler reports an entire source span,
+the Problems jump uses its start. When it reports a project-relative path,
+the console row’s reporting project identifies which same-named file to open.
+Use the MSBuild console logger so Problems can
 recover positioned messages without interpreting terminal redraws.
 
 The Projects Test action uses the saved solution or project and the chosen
@@ -1202,6 +1205,10 @@ fn build_managed_project_command(
     build_dotnet_manifest(root, path, configuration, operation)
 }
 
+// With GenerateFullPaths disabled, MSBuild reports locations relative to
+// the project named after the diagnostic. A solution can contain two files
+// with the same name, so resolve a project-relative origin before returning
+// it to the common workspace/source verification step.
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     use std::sync::LazyLock;
     static ANSI: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
@@ -1209,7 +1216,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     });
     static RECORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
-            r"^(.+)\(([0-9]+),([0-9]+)\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
+            r"^(.+)\(([0-9]+)(?:,([0-9]+)(?:,[0-9]+,[0-9]+)?)?\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
         ).expect("valid MSBuild compiler line pattern")
     });
     let mut seen = std::collections::BTreeSet::new();
@@ -1217,10 +1224,25 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     for line in output.lines().filter(|line| line.len() <= 8192) {
         let line = ANSI.replace_all(line, "");
         let Some(record) = RECORD.captures(line.trim()) else { continue };
-        let (Ok(line), Ok(column)) = (record[2].parse::<u32>(), record[3].parse::<u32>()) else { continue };
+        let (Ok(line), Ok(column)) = (record[2].parse::<u32>(),
+            record.get(3).map_or(Ok(1), |column| column.as_str().parse::<u32>())) else { continue };
         if line == 0 || column == 0 { continue; }
-        let row = BuildDiagnostic { path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf16,
-            severity: record[4].into(), code: record[5].into(), message: record[6].into() };
+        let message = &record[6];
+        let origin = Path::new(&record[1]);
+        let reporting_dir = message.rsplit_once(" [")
+            .and_then(|(_, suffix)| suffix.strip_suffix(']'))
+            .map(|project| project.split_once("::TargetFramework=").map_or(project, |(path, _)| path))
+            .map(Path::new)
+            .filter(|project| project.is_absolute() && project.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.to_ascii_lowercase().ends_with("proj")))
+            .and_then(Path::parent);
+        let path = match reporting_dir.filter(|_| origin.is_relative()) {
+            Some(directory) => directory.join(origin),
+            None => origin.to_owned(),
+        };
+        let Some(path) = path.to_str() else { continue };
+        let row = BuildDiagnostic { path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16,
+            severity: record[4].into(), code: record[5].into(), message: message.into() };
         if seen.insert(row.clone()) {
             rows.push(row);
         }
@@ -2041,6 +2063,26 @@ EndGlobalSection
         assert_eq!((rows[0].line, rows[0].column), (8, 12));
         assert_eq!(rows[0].path, "/Work/With Spaces/Program.cs");
         assert_eq!(rows[1].code, "FS0020");
+    }
+
+    #[test]
+    fn solution_build_diagnostics_resolve_project_relative_ranges() {
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let app = root.join("sub project/App.csproj");
+        let library = root.join("library/Library.csproj");
+        let output = format!(
+            "Demo.cs(1,68,1,75): error CS0103: Unknown name [{}]\nDemo.cs(2): warning CS0219: Unused variable [{}::TargetFramework=net10.0]",
+            app.display(), library.display(),
+        );
+        let rows = super::solution_build_diagnostics(&output);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(Path::new(&rows[0].path), root.join("sub project/Demo.cs"));
+        assert_eq!(Path::new(&rows[1].path), root.join("library/Demo.cs"));
+        assert_eq!((rows[0].line, rows[0].column), (1, 68));
+        assert_eq!((rows[1].line, rows[1].column), (2, 1));
     }
 
     #[test]
