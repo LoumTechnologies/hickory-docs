@@ -4,6 +4,49 @@ import org.junit.Assert.*
 import kotlinx.coroutines.*
 import org.json.JSONObject
 class CoverageBindingTest {
+ @Test fun forwardsCoverageSourceDiscoveryThroughTheFixedEndpoint() = runBlocking {
+  val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+  val received = CompletableDeferred<Pair<String, JSONObject>>()
+  val response = """{"case_selection":"mtp-uid","can_run_cases":true,"fingerprint":"verified"}"""
+  listener.createContext("/api/tests/coverage") { exchange ->
+   exchange.use {
+    received.complete(it.requestMethod to JSONObject(it.requestBody.bufferedReader().readText()))
+    val bytes = response.toByteArray()
+    it.sendResponseHeaders(200, bytes.size.toLong())
+    it.responseBody.write(bytes)
+   }
+  }
+  listener.start()
+  val workspace = Workspace(this)
+  workspace.engine = Engine("http://127.0.0.1:${listener.address.port}")
+  workspace.showCoverage = true
+  val replies = kotlinx.coroutines.channels.Channel<Pair<Any, String?>>(2)
+  val bridge = NativeCoverageController(workspace, this, { true }, { _, value, error ->
+   check(replies.trySend(value to error).isSuccess)
+  }, {})
+  fun request(id: Int, action: String) = JSONObject().put("kind", "api").put("id", id)
+   .put("workspace", workspace.coverage.identity)
+   .put("body", JSONObject().put("action", action).put("language", "csharp").put("path", "Tests.csproj"))
+  try {
+   bridge.receive(request(1, "unsupported-discovery"))
+   val rejected = withTimeout(4000) { replies.receive() }
+   assertTrue(rejected.second.orEmpty().contains("Unsupported coverage request"))
+   assertFalse(received.isCompleted)
+   bridge.receive(request(2, "discover-source"))
+   val (method, body) = withTimeout(4000) { received.await() }
+   assertEquals("POST", method)
+   assertEquals("discover-source", body.getString("action"))
+   assertEquals("Tests.csproj", body.getString("path"))
+   val (reply, error) = withTimeout(4000) { replies.receive() }
+   assertNull(error)
+   assertEquals("mtp-uid", (reply as JSONObject).getString("case_selection"))
+   assertTrue(workspace.showCoverage)
+  } finally {
+   workspace.coverage.stop()
+   listener.stop(0)
+  }
+ }
+
  @Test fun liveOwnedCollectorBridgeResultsRerunAndSourceGuards()=runBlocking {
   val origin=System.getenv("HICKORY_COLLECTOR_ORIGIN");org.junit.Assume.assumeNotNull(origin);val root=java.io.File(System.getenv("HICKORY_COLLECTOR_WORKSPACE") ?: error("Owned collector workspace required"));check(java.io.File(root,".hickory-collector-fixture").readText()=="owned-collector-v1\n")
   val dispatcher=java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher();val scope=CoroutineScope(SupervisorJob()+dispatcher);val w=Workspace(scope);val engine=Engine(origin!!);w.engine=engine;val (_,tree)=engine.files();w.rootFiles=tree

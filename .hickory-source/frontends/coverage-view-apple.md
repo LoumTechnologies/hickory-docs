@@ -9,6 +9,11 @@ Selected records are read back by identity through the engine. A latest-selectio
 
 A renderer and every selected report stay bound to their original engine session. Source navigation also retains the reader lifetime, the originating editor interaction, and the exact destination editor and edit intent across loading and hashing. A newer tab choice retires the opening while the destination bytes can still enter the cache. Closing the reader, swapping the engine or returning edited text to equal bytes cannot authorize a delayed position. A report closes after its current position is revealed or its explicitly unbound file opens.
 
+The embedded panel can request source-only discovery after the initial case
+list is visible. The bridge forwards that operation to the same fixed
+coverage endpoint, so the native panel can receive source links and exact
+case selection without holding up the initial list.
+
 A Projects launch passes the provider’s coverage path and runner to the
 embedded panel. The previous run remains available in history and cannot
 redirect that launch. Dismissal clears the target so the ordinary workspace
@@ -124,7 +129,7 @@ extension DocumentBuffer {
         let navigation = kind == "navigate" ? state.beginNavigation() : nil
         Task {[weak self] in guard let self else{return};defer{active.remove(id)}
             do {guard current else{return}
-                if kind=="api",let body=event["body"] as? [String:Any],let action=body["action"] as? String,["list","get","locations","inspect","discover","run","run-discovered","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"].contains(action),let engine {
+                if kind=="api",let body=event["body"] as? [String:Any],let action=body["action"] as? String,["list","get","locations","inspect","discover","discover-source","run","run-discovered","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"].contains(action),let engine {
                     let result:NativeTableJSON=try await engine.request("POST","/api/tests/coverage",body:body);reply(id,result.object,nil)
                 }else if kind=="navigate",let location=event["location"] as? [String:Any] {
                     let revealed=try await workspace.navigateCoverage(location,state:state,isCurrent:{[weak self] in self?.current==true},navigation:navigation)
