@@ -1,12 +1,32 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
+import { selectedPerformance } from "./selection";
 import { request } from "../api/client";
 vi.mock("../api/client", () => ({ request: vi.fn() }));
 vi.mock("../lib/revealLine", () => ({ openLocation: vi.fn() }));
 afterEach(cleanup);
 const run = { id: "1".repeat(32), mode: "manual-browser", status: "completed", source_state: "historical", source_changed: false, started_ms: 1, labels: [], sources: {}, mappings: {}, identity: { collector: "V8", version: "1", scope: ".", source_hashes: {} }, report: { limitations: ["sampling"], raw: "{}", format: "chrome-cpu", threads: [{ name: "main", unit: "seconds", measured_weight: 0.2, interval_start: 0, interval_end: 0.2, aggregation: "sampled", rows: [{ frame: { name: "hot", file: null, line: null }, self_weight: 0.1, inclusive_weight: 0.2, samples: 12, total_calls: null, primitive_calls: null }] }] }, output: "" };
 // Guarantee: docs/guarantees/execution/profiles-keep-their-measured-scope.md
+it("keeps a newer profile selected when an older history read finishes late", async () => {
+  const first = { ...run, identity: { ...run.identity, collector:"older collector" } };
+  const second = { ...run, id:"2".repeat(32), identity: { ...run.identity, collector:"newer collector" } };
+  let complete!: (value: typeof first) => void;
+  const held = new Promise<typeof first>(resolve => { complete = resolve; });
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const {action,id} = body as {action:string;id?:string};
+    if (action === "inspect") return {profiles:{}} as never;
+    if (action === "list") return {runs:[first,second]} as never;
+    return (id === first.id ? await held : second) as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(first.id)}));
+  fireEvent.click(screen.getByRole("button",{name:new RegExp(second.id)}));
+  await screen.findByText("newer collector · completed · historical source");
+  await act(async () => { complete(first); await held; });
+  expect(screen.queryByText("older collector · completed · historical source")).toBeNull();
+  expect(selectedPerformance()?.run.id).toBe(second.id);
+});
 it("keeps sampled calls unavailable and unresolved native frames visible", async () => {
   vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [run] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);
   render(<PerformancePanel close={() => {}} />);
@@ -46,9 +66,11 @@ it("discovers a saved project profile and loads its finished report", async () =
     action: "run", path: "src/Program.cs", profile, configuration: "Release", arguments: ["--scenario", "heavy {run}"],
   }));
 
+  fireEvent.click(screen.getByRole("button",{name:"Clear inline profiles"}));
   current = finished;
   expect(await screen.findByText("dotnet-trace · completed · historical source", {}, { timeout: 4000 })).toBeTruthy();
   expect(screen.getByRole("button", { name: /hot · native\/unresolved/ })).toBeTruthy();
+  expect(selectedPerformance()).toBeNull();
   fireEvent.change(screen.getByLabelText("Project or saved file"), { target: { value: "other/Program.cs" } });
   expect(document.querySelector("datalist option")).toBeNull();
   expect((screen.getByRole("button", { name: "Run profiler profile" }) as HTMLButtonElement).disabled).toBe(true);

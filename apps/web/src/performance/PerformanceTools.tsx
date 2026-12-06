@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { request } from "../api/client";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { openLocation } from "../lib/revealLine";
@@ -30,6 +30,16 @@ interface ProfileComparison {
 }
 
 export function PerformancePanel({ initialPath = ".", close }: { initialPath?: string; close: () => void }) {
+  const live = useRef(true);
+  const operation = useRef(0);
+  const historyRequest = useRef(0);
+  const inlineEnabled = useRef(true);
+  const wanted = useRef<string | null>(null);
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; operation.current++; historyRequest.current++; };
+  }, []);
+  const closePanel = () => { operation.current++; wanted.current = null; close(); };
   const [path, setPath] = useState(initialPath), [labels, setLabels] = useState(""), [runs, setRuns] = useState<PerformanceRun[]>([]), [selected, setSelected] = useState<PerformanceRun | null>(null), [thread, setThread] = useState(0);
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState(""), [profile, setProfile] = useState(""), [program, setProgram] = useState("");
   const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [raw, setRaw] = useState(""), [identity, setIdentity] = useState("");
@@ -56,28 +66,79 @@ export function PerformancePanel({ initialPath = ".", close }: { initialPath?: s
   const profileOptions = activeInspection?.profiles[profile];
   const acceptsArguments = profileOptions?.accepts_arguments === true;
   const configurations = profileOptions?.configurations ?? [];
-  const refresh = useCallback(async () => { const data = await profileCall<{ runs: PerformanceRun[] }>({ action: "list" }); setRuns(data.runs); }, []);
-  useEffect(() => { void refresh().catch(e => setError(String(e))); }, [refresh]);
-  useEffect(() => { if (!runs.some(r => r.status === "running")) return; const timer = setInterval(() => { void refresh().catch(e => setError(String(e))); }, 2000); return () => clearInterval(timer); }, [runs, refresh]);
-  const choose = async (id: string) => { const run = await profileCall<PerformanceRun>({ action: "get", id }); setSelected(run); setThread(0); setOther(""); setOtherThread(""); selectPerformance(run); setComparison(null); };
-  const act = async (action: string, extra: Record<string, unknown> = {}) => { setPending(true); setError(""); try {
-    const result = await profileCall<PerformanceRun>({ action, path, ...(selected ? { id: selected.id } : {}), labels: labels.split(",").map(s => s.trim()).filter(Boolean), ...extra });
-    if (result.id && result.status !== "stopping") await choose(result.id); await refresh();
-  } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setPending(false); } };
+  const refresh = useCallback(async () => {
+    const revision = ++historyRequest.current;
+    try {
+      const data = await profileCall<{ runs: PerformanceRun[] }>({ action: "list" });
+      if (live.current && revision === historyRequest.current) setRuns(data.runs);
+    } catch (error) {
+      if (live.current && revision === historyRequest.current) setError(String(error));
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!runs.some(run => run.status === "running")) return;
+    const timer = setInterval(() => { void refresh(); }, 2000);
+    return () => clearInterval(timer);
+  }, [runs, refresh]);
+  const perform = async (work: (current: () => boolean) => Promise<void>) => {
+    const revision = ++operation.current;
+    const current = () => live.current && revision === operation.current;
+    setPending(true);setError("");
+    try { await work(current); }
+    catch (error) {
+      if (current()) {
+        wanted.current = selected?.id ?? null;
+        setError(String(error));
+      }
+    }
+    finally { if (current()) setPending(false); }
+  };
+  const load = async (id: string, current: () => boolean) => {
+    const run = await profileCall<PerformanceRun>({ action:"get", id });
+    if (!current()) return;
+    setSelected(run);setThread(0);setOther("");setOtherThread("");setComparison(null);
+    wanted.current = run.id;
+    if (inlineEnabled.current) selectPerformance(run);
+  };
+  const choose = (id: string) => {
+    wanted.current = id;
+    inlineEnabled.current = true;
+    return perform(current => load(id, current));
+  };
+  const act = (action: string, extra: Record<string, unknown> = {}) => perform(async current => {
+    if (action !== "stop") {
+      wanted.current = null;
+      inlineEnabled.current = true;
+    }
+    try {
+      const result = await profileCall<PerformanceRun>({ action, path, ...(selected ? { id: selected.id } : {}),
+        labels: labels.split(",").map(label => label.trim()).filter(Boolean), ...extra });
+      if (current() && result.id && result.status !== "stopping") await load(result.id, current);
+      if (live.current) await refresh();
+    } finally {
+      if (current() && wanted.current === null) wanted.current = selected?.id ?? null;
+    }
+  });
+  const compare = (id: string) => perform(async current => {
+    const result = await profileCall<ProfileComparison>({action:"compare", id, other, thread, right_thread:Number(otherThread)});
+    if (current()) setComparison(result);
+  });
   const scope = selected?.report?.threads[thread], active = selected && (runs.find(r => r.id === selected.id)?.status ?? selected.status) === "running";
   const completedRun = active === false && selected?.status === "running" ? selected.id : null;
   useEffect(() => {
-    if (!completedRun) return;
-    let current = true;
+    if (pending || !completedRun || wanted.current !== completedRun) return;
+    let enrolled = true;
+    const current = () => enrolled && live.current && wanted.current === completedRun;
     void profileCall<PerformanceRun>({ action: "get", id: completedRun }).then(run => {
-      if (!current) return;
+      if (!current()) return;
       setSelected(run);
-      selectPerformance(run);
-    }).catch(e => { if (current) setError(String(e)); });
-    return () => { current = false; };
-  }, [completedRun]);
+      if (inlineEnabled.current) selectPerformance(run);
+    }).catch(e => { if (current()) setError(String(e)); });
+    return () => { enrolled = false; };
+  }, [completedRun, pending]);
   const rows = scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [];
-  return <div className="coverage-backdrop"><section className="coverage-panel" role="dialog" aria-modal="true" aria-label="Performance profiles"><header><h2>Performance profiles</h2><button className="btn" onClick={close}>Close</button></header>
+  return <div className="coverage-backdrop"><section className="coverage-panel" role="dialog" aria-modal="true" aria-label="Performance profiles"><header><h2>Performance profiles</h2><button className="btn" onClick={closePanel}>Close</button></header>
     <p>Measure a workload, select a scope, then inspect function hotspots inline in its literate source. Function anchors are not per-line timings. Sampling observations are not calls; inclusive costs overlap.</p>
     <div className="coverage-controls"><label>Project or saved file<input value={path} onChange={e => { setPath(e.target.value); setProfile(""); setArgumentsText(""); setConfiguration(""); setInspection(null); }} /></label><label>Labels<input value={labels} onChange={e => setLabels(e.target.value)} placeholder="happy-path, manual" /></label>
       <button className="btn" onClick={() => { setInspection(null); refreshInspection(revision => revision + 1); }}>Refresh project profiles</button>
@@ -91,16 +152,16 @@ export function PerformancePanel({ initialPath = ".", close }: { initialPath?: s
     </label>}{acceptsArguments && <label>Application arguments (one per line)<textarea value={argumentsText} onChange={e => setArgumentsText(e.target.value)} /></label>}<button className="btn" disabled={pending || !profile} title={pending ? "An operation is already in progress." : !profile ? "Choose a profiler profile." : undefined} onClick={() => { void act("run", { profile, configuration: configurations.includes(configuration) ? configuration : undefined, arguments: acceptsArguments && argumentsText ? argumentsText.split(/\r?\n/) : [] }); }}>Run profiler profile</button><button className="btn" disabled={pending || !active || selected?.mode !== "native-profile"} onClick={() => { void act("stop"); }}>Stop native collection</button></div><p>Discovered .NET profiles build and sample the selected app using dotnet-trace on PATH. You can also define a collector in .hick-profile.json. Collectors run with local permissions. Use Stop to end collection early.</p>{activeInspection?.error && <p className="error" role="status">{activeInspection.error}</p>}</details>
     <details><summary>Import a profile</summary><div className="coverage-controls"><label>Format<select value={format} onChange={e => setFormat(e.target.value)}>{["chrome-cpu", "speedscope", "cprofile-json", "firefox"].map(f => <option key={f}>{f}</option>)}</select></label><label>Profile file<input type="file" accept=".json,.cpuprofile" onChange={e => { const file = e.target.files?.[0]; if (file) void file.text().then(setRaw); }} /></label><label>Original identity JSON (optional)<textarea value={identity} onChange={e => setIdentity(e.target.value)} /></label><button className="btn" disabled={pending || !raw} title={pending ? "An operation is already in progress." : !raw ? "Enter a profile to import." : undefined} onClick={() => { try { void act("import", { format, raw, ...(identity ? { identity: JSON.parse(identity) as unknown } : {}) }); } catch (e) { setError(String(e)); } }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>
     {error && <p className="error" role="alert">{error}</p>}
-    <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id).catch(e => setError(String(e))); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
+    <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh(); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}
-        <button className="btn" onClick={() => { void choose(selected.id).catch(e => setError(String(e))); }}>Reload selected profile</button><button className="btn" onClick={() => selectPerformance(null)}>Clear inline profiles</button>
-        {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setComparison(null); selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
+        <button className="btn" onClick={() => { void choose(selected.id); }}>Reload selected profile</button><button className="btn" onClick={() => { inlineEnabled.current = false; selectPerformance(null); }}>Clear inline profiles</button>
+        {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
           {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
-          <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((r, index) => { const file = r.frame.file, line = r.frame.line, mapping = file && line ? selected.mappings[file]?.[line] : null; const mapped = !!file && !!line && !!selected.sources[mapping?.path ?? file]; return <tr key={index}><td><button className="coverage-link" disabled={!mapped} title={!mapped ? "This frame has no resolved source location." : undefined} onClick={() => { if (file && line) { close(); openLocation(mapping?.path ?? file, mapping?.line ?? line); } }}>{r.frame.name} · {file ?? "native/unresolved"}:{line ?? "unknown"}{mapping ? " → document" : mapped ? "" : " · unresolved source"}</button></td><td>{r.self_weight.toPrecision(5)}</td><td>{r.inclusive_weight.toPrecision(5)}</td><td>{r.samples ?? "unavailable"}</td><td>{r.total_calls ?? "unavailable"} / {r.primitive_calls ?? "unavailable"}</td></tr>; })}</tbody></table>{rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more functions ({rows.length - limit})</button>}
+          <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((r, index) => { const file = r.frame.file, line = r.frame.line, mapping = file && line ? selected.mappings[file]?.[line] : null; const mapped = !!file && !!line && !!selected.sources[mapping?.path ?? file]; return <tr key={index}><td><button className="coverage-link" disabled={!mapped} title={!mapped ? "This frame has no resolved source location." : undefined} onClick={() => { if (file && line) { closePanel(); openLocation(mapping?.path ?? file, mapping?.line ?? line); } }}>{r.frame.name} · {file ?? "native/unresolved"}:{line ?? "unknown"}{mapping ? " → document" : mapped ? "" : " · unresolved source"}</button></td><td>{r.self_weight.toPrecision(5)}</td><td>{r.inclusive_weight.toPrecision(5)}</td><td>{r.samples ?? "unavailable"}</td><td>{r.total_calls ?? "unavailable"} / {r.primitive_calls ?? "unavailable"}</td></tr>; })}</tbody></table>{rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more functions ({rows.length - limit})</button>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
-        <div className="coverage-controls"><label>Compare recorded workload<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { setPending(true); void profileCall<ProfileComparison>({ action: "compare", id: selected.id, other, thread, right_thread: Number(otherThread) }).then(setComparison).catch(e => setError(String(e))).finally(() => setPending(false)); }}>Compare profile costs</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
+        <div className="coverage-controls"><label>Compare recorded workload<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>Compare profile costs</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
           <details open>
             <summary>Profile comparison</summary>
             <p>{comparison.left_scope} ({comparison.left_source_state}) → {comparison.right_scope} ({comparison.right_source_state}). {comparison.same_sources ? "Same source revision." : "Different source revisions."}</p>
