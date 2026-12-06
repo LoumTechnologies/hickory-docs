@@ -119,7 +119,13 @@ existing confined Python provider's permissions.
 | C# | `dotnet-trace collect --format Speedscope` through a native profile | Frames without file/line metadata remain unresolved |
 | Rust | Symbolicated processed Firefox/samply export, or a Speedscope export with source locations | Debug symbols and supplied file/line metadata are required for inline anchors |
 | Python | Confined cProfile or a project exporter producing `cprofile-json` | Exact saved source and collector locations |
-| TypeScript/JavaScript | Browser V8 CPU profile or Node `.cpuprofile` | Matching JavaScript or verified source maps |
+| TypeScript/JavaScript | Browser V8 CPU profile or a discovered Node.js CPU sampling profile | Matching JavaScript or verified source maps |
+
+For an existing Node package, open Performance profiles from its
+`package.json` row and select **Node.js CPU sampling**. Hickory uses the saved
+JavaScript file declared in `main` and passes application arguments one per
+line. The entry must resolve inside the package. It can be an existing built
+JavaScript output. Run any required build before starting the capture.
 
 For a built .NET application, a collector profile can launch:
 

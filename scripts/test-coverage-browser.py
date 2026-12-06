@@ -530,6 +530,48 @@ def check_dotnet_profile(driver, root, path, source, size):
     print("PASS: C# project profiling preserves argument boundaries, Release selection, and editor state")
 
 
+def prepare_node_profile(root):
+    path = "Workload.md"
+    entry = "src/app {run}.js"
+    code = """function hot() {
+  let total = 0;
+  for (let i = 0; i < 10000; i++) total += Math.sqrt(i);
+  return total;
+}
+if (process.argv.length !== 3 || process.argv[2] !== "heavy {run}") process.exit(42);
+const end = Date.now() + 700;
+while (Date.now() < end) hot();
+"""
+    source = f'# Node workload\n<hick:file path="{entry}">\n{code}</hick:file>\n'
+    (root/path).write_text(source)
+    (root/"package.json").write_text(json.dumps({"private": True, "main": f"./{entry}"}))
+    (root/"src").mkdir()
+    (root/entry).write_text(code)
+    recipes = {"traversal": f"../{entry}", "linked": "entry.js"}
+    for folder, candidate in recipes.items():
+        package = root/folder
+        package.mkdir()
+        (package/"package.json").write_text(json.dumps({"main": candidate}))
+    (root/"linked"/"entry.js").symlink_to(root/entry)
+    return path, source
+
+
+def check_node_profile(driver, fixture, root, path, source, size):
+    for folder in ("traversal", "linked"):
+        assert driver.act("performance-inspect-project", path=f"{folder}/package.json") == {}
+    driver.act("performance-open", project="package.json")
+    report = driver.act("performance-capture-node")
+    argv = report["environment"]["launch"]["argv"]
+    assert argv[-2].endswith("/src/app {run}.js"), argv
+    assert argv[-1] == "heavy {run}", argv
+    driver.act("performance-hotspot", path=path, hotspot="hot · src/app {run}.js:1 → document")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("function hot"))
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    print("PASS: discovered Node.js sampling preserves literal entry and arguments and opens authored source")
+
+
 def prepare_profile_source(root, live):
     path = "Workload.md"
     code = "def hot():\n    return 1\nfor _ in range(3):\n    hot()\n"
@@ -593,10 +635,13 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
+        node_profile = "--profile-node" in sys.argv
         dotnet_profile = "--profile-dotnet" in sys.argv
         live_profile = "--profile-python" in sys.argv
         profile_source = live_profile or "--profile-source" in sys.argv
-        if dotnet_profile:
+        if node_profile:
+            path, source = prepare_node_profile(root)
+        elif dotnet_profile:
             path, source = prepare_dotnet_profile(root)
         elif profile_source:
             path, source = prepare_profile_source(root, live_profile)
@@ -629,6 +674,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if node_profile:
+                check_node_profile(driver, fixture, root, path, source, size)
+                return
             if dotnet_profile:
                 check_dotnet_profile(driver, root, path, source, size)
                 return

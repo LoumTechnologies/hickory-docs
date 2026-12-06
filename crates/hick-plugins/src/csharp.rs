@@ -133,7 +133,7 @@ pub static PLUGIN: Plugin = Plugin {
 /// Sample managed thread stacks from the application process launched by EventPipe.
 pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
     Interface::ProjectProfiling(ProjectProfiler {
-        extension,
+        manifest: ProfilerManifest::Extension(extension),
         label: ".NET sampling",
         collector: "dotnet-trace",
         argv: &["dotnet-trace", "collect", "--format", "Speedscope", "--output",
@@ -142,9 +142,11 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
         format: "speedscope",
         report_name: "trace.speedscope.json",
         interrupt_collector_first: true,
-        frameworks: declared_launch_frameworks,
         configurations: &["Debug", "Release"],
-        artifact_argument: managed_profile_artifact,
+        program: ProfilerProgram::Build {
+            frameworks: declared_launch_frameworks,
+            artifact_argument: managed_profile_artifact,
+        },
     })
 }
 

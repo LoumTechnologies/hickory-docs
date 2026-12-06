@@ -835,7 +835,10 @@ pub fn project_profiler(path: &Path) -> Option<(&'static str, &'static ProjectPr
     let extension = manifest_extension(path);
     registry().plugins().find_map(|plugin| {
         plugin.interfaces.iter().find_map(|entry| match entry {
-            Interface::ProjectProfiling(recipe) if recipe.extension == extension => {
+            Interface::ProjectProfiling(recipe) if match recipe.manifest {
+                ProfilerManifest::Extension(value) => extension == value,
+                ProfilerManifest::FileName(value) => path.file_name().is_some_and(|name| name == value),
+            } => {
                 Some((plugin.id, recipe))
             }
             _ => None,
@@ -843,11 +846,26 @@ pub fn project_profiler(path: &Path) -> Option<(&'static str, &'static ProjectPr
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ProfilerManifest {
+    Extension(&'static str),
+    FileName(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProfilerProgram {
+    Build {
+        frameworks: fn(&str) -> Vec<String>,
+        artifact_argument: fn(&Path) -> anyhow::Result<String>,
+    },
+    SavedEntry(fn(&str) -> Option<String>),
+}
+
 /// Describes a saved-project sampling run. The host owns process lifetime and
 /// report storage while the language provider supplies its launch conventions.
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectProfiler {
-    pub extension: &'static str,
+    pub manifest: ProfilerManifest,
     pub label: &'static str,
     pub collector: &'static str,
     pub argv: &'static [&'static str],
@@ -855,9 +873,8 @@ pub struct ProjectProfiler {
     pub format: &'static str,
     pub report_name: &'static str,
     pub interrupt_collector_first: bool,
-    pub frameworks: fn(&str) -> Vec<String>,
+    pub program: ProfilerProgram,
     pub configurations: &'static [&'static str],
-    pub artifact_argument: fn(&Path) -> anyhow::Result<String>,
 }
 
 fn project_member_readers(path: &Path) -> impl Iterator<Item = &'static Interface> + '_ {

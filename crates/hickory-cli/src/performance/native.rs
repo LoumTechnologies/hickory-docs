@@ -18,16 +18,24 @@ pub(super) struct Profile {
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub configurations: Vec<&'static str>,
     #[serde(skip)]
-    build: Option<ProjectBuild>,
+    launch: Option<ProjectLaunch>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct ProjectBuild {
+#[derive(Debug, Clone)]
+struct ProjectLaunch {
     language: &'static str,
     manifest: PathBuf,
-    framework: Option<String>,
-    #[serde(skip)]
-    recipe: &'static hick_plugins::ProjectProfiler,
+    program: ProjectProgram,
+    interrupt_collector_first: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ProjectProgram {
+    Build {
+        framework: Option<String>,
+        artifact_argument: fn(&Path) -> Result<String>,
+    },
+    SavedEntry(String),
 }
 pub(super) struct Plan {
     profile: Profile,
@@ -83,18 +91,30 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                 continue;
             }
             let relative_manifest = relative(root, &path);
-            let frameworks = std::fs::read_to_string(&path)
-                .map(|source| (recipe.frameworks)(&source))
-                .unwrap_or_default();
-            let frameworks = if frameworks.is_empty() {
-                vec![None]
-            } else {
-                frameworks.into_iter().map(Some).collect()
+            let source = std::fs::read_to_string(&path).unwrap_or_default();
+            let programs = match recipe.program {
+                hick_plugins::ProfilerProgram::Build { frameworks, artifact_argument } => {
+                    let frameworks = frameworks(&source);
+                    if frameworks.is_empty() {
+                        vec![ProjectProgram::Build { framework: None, artifact_argument }]
+                    } else {
+                        frameworks.into_iter().map(|framework| ProjectProgram::Build {
+                            framework: Some(framework), artifact_argument
+                        }).collect()
+                    }
+                }
+                hick_plugins::ProfilerProgram::SavedEntry(read) => {
+                    let Some(entry) = read(&source) else { continue };
+                    let package = path.parent().context("Profiling package has no directory")?;
+                    if resolve_saved_entry(root, package, &entry).is_err() { continue; }
+                    vec![ProjectProgram::SavedEntry(entry)]
+                }
             };
-            for framework in frameworks {
-                let label = match &framework {
-                    Some(framework) => format!("{}: {relative_manifest} ({framework})", recipe.label),
-                    None => format!("{}: {relative_manifest}", recipe.label),
+            for program in programs {
+                let label = match &program {
+                    ProjectProgram::Build { framework: Some(framework), .. } =>
+                        format!("{}: {relative_manifest} ({framework})", recipe.label),
+                    _ => format!("{}: {relative_manifest}", recipe.label),
                 };
                 discovered.insert(label, Profile {
                     argv: recipe.argv.iter().map(|arg| (*arg).into()).collect(),
@@ -106,11 +126,11 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                     finish: vec![],
                     accepts_arguments: true,
                     configurations: recipe.configurations.to_vec(),
-                    build: Some(ProjectBuild {
+                    launch: Some(ProjectLaunch {
                         language,
                         manifest: path.clone(),
-                        framework,
-                        recipe,
+                        program,
+                        interrupt_collector_first: recipe.interrupt_collector_first,
                     }),
                 });
             }
@@ -124,6 +144,12 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
     }
     Ok(profiles)
 }
+fn resolve_saved_entry(root: &Path, package: &Path, entry: &str) -> Result<PathBuf> {
+    let path = safe_path(root, &relative(root, &package.join(entry)))?;
+    ensure!(path.starts_with(package) && path.is_file(), "Profiling entry must be a saved file in its package");
+    Ok(path)
+}
+
 pub(super) fn plan(
     root: &Path,
     project: &Path,
@@ -140,7 +166,7 @@ pub(super) fn plan(
         )
         .context("Unknown profiling profile")?;
     ensure!(
-        request.arguments.is_empty() || original.build.is_some(),
+        request.arguments.is_empty() || original.launch.is_some(),
         "Application arguments require a discovered project profile"
     );
     ensure!(
@@ -164,19 +190,29 @@ pub(super) fn plan(
         &original.version
     }
     .into();
-    run.identity.configuration = if let Some(build) = &original.build {
-        run.identity.scope = relative(root, build.manifest.parent().context("Profiling project has no directory")?);
+    run.identity.configuration = if let Some(launch) = &original.launch {
+        run.identity.scope = relative(root, launch.manifest.parent().context("Profiling project has no directory")?);
         let mut profile = original.clone();
         profile.configurations.clear();
-        let mut identity = json!({
-            "manifest": relative(root, &build.manifest),
-            "language": build.language,
-            "framework": build.framework,
-            "profile": profile,
-            "arguments": request.arguments,
-        });
+        let manifest = relative(root, &launch.manifest);
+        let mut identity = match &launch.program {
+            ProjectProgram::Build { framework, .. } => json!({
+                "manifest": manifest,
+                "language": launch.language,
+                "framework": framework,
+                "profile": profile,
+                "arguments": request.arguments,
+            }),
+            ProjectProgram::SavedEntry(entry) => json!({
+                "manifest": manifest,
+                "language": launch.language,
+                "entry": entry,
+                "profile": profile,
+                "arguments": request.arguments,
+            }),
+        };
         if let Some(configuration) = request.configuration.as_deref()
-            && build.recipe.configurations.first() != Some(&configuration)
+            && original.configurations.first() != Some(&configuration)
         {
             identity["configuration"] = json!(configuration);
         }
@@ -264,30 +300,37 @@ async fn collect(
         run.identity.version = output.text.trim().into();
     }
     let mut cwd = project;
-    if let Some(build) = &plan.profile.build {
-        let mut on_output = |_| {};
-        let artifact = tokio::select! {
-            _ = &mut stop => anyhow::bail!("Profiling stopped during build"),
-            artifact = hick_plugins::build::build_selected_project_with_configuration(
-                build.language,
-                &build.manifest,
-                root,
-                None,
-                build.framework.as_deref(),
-                plan.configuration.as_deref(),
-                &mut on_output,
-            ) => artifact,
-        }?;
-        plan.profile.argv.push((build.recipe.artifact_argument)(&artifact)?);
+    if let Some(launch) = &plan.profile.launch {
+        cwd = launch.manifest.parent().context("Profiling project has no directory")?;
+        let argument = match &launch.program {
+            ProjectProgram::Build { framework, artifact_argument } => {
+                let mut on_output = |_| {};
+                let artifact = tokio::select! {
+                    _ = &mut stop => anyhow::bail!("Profiling stopped during build"),
+                    artifact = hick_plugins::build::build_selected_project_with_configuration(
+                        launch.language,
+                        &launch.manifest,
+                        root,
+                        None,
+                        framework.as_deref(),
+                        plan.configuration.as_deref(),
+                        &mut on_output,
+                    ) => artifact,
+                }?;
+                artifact_argument(&artifact)?
+            }
+            ProjectProgram::SavedEntry(entry) => resolve_saved_entry(root, cwd, entry)?
+                .to_str().context("Profiling entry must be UTF-8")?.to_owned(),
+        };
+        plan.profile.argv.push(argument);
         plan.profile.argv.extend(plan.arguments);
-        cwd = build.manifest.parent().context("Profiling project has no directory")?;
         run.environment["launch"] = json!({
             "argv": plan.profile.argv,
             "cwd": cwd,
         });
     }
-    let collector_first = plan.profile.build.as_ref()
-        .is_some_and(|build| build.recipe.interrupt_collector_first);
+    let collector_first = plan.profile.launch.as_ref()
+        .is_some_and(|launch| launch.interrupt_collector_first);
     let output = if collector_first {
         crate::coverage::execute_collector_first(&plan.profile.argv, cwd, stop).await?
     } else {

@@ -1522,6 +1522,42 @@ try {
           await panel.getByRole("heading", {name:"recorded-fixture · completed · current source",exact:true}).waitFor();
           break;
         }
+        case "performance-inspect-project": {
+          value = await page.evaluate(async path => {
+            const response = await fetch("/api/performance", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "inspect", path }),
+            });
+            if (!response.ok) throw Error(await response.text());
+            return (await response.json()).profiles;
+          }, request.path);
+          break;
+        }
+        case "performance-capture-node": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
+          await expect(panel.getByLabel("Native collector profile", { exact: true }))
+            .toHaveValue("Node.js CPU sampling: package.json");
+          await panel.getByLabel("Application arguments (one per line)", { exact: true }).fill("heavy {run}");
+          await panel.getByRole("button", { name: "Run profiler profile", exact: true }).click();
+          const terminal = panel.getByRole("heading", { name: /node-v8 · (completed|partial|unavailable|interrupted) ·/ })
+            .or(panel.getByRole("alert")).first();
+          await terminal.waitFor({ timeout: 30000 });
+          await expect(terminal).toHaveText("node-v8 · completed · current source");
+          await panel.getByLabel("Filter functions or source", { exact: true }).fill("hot");
+          const result = panel.getByRole("row").filter({
+            has: page.getByRole("button", { name: "hot · src/app {run}.js:1 → document", exact: true }),
+          });
+          await expect(result.getByRole("cell", { name: "unavailable / unavailable", exact: true })).toBeVisible();
+          expect(Number(await result.getByRole("cell").nth(3).innerText())).toBeGreaterThan(0);
+          const evidence = panel.locator("details").filter({
+            has: page.getByText("Environment, source identity and original evidence", { exact: true }),
+          });
+          await evidence.locator("summary").click();
+          value = JSON.parse(await evidence.locator("pre").first().innerText());
+          break;
+        }
         case "performance-capture-dotnet": {
           const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
           await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();

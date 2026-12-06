@@ -13,6 +13,10 @@ Related contracts: [Use the adapter’s transport and the current measured langu
 <a id="f-1d2ae9a2e366-PLUGIN"></a>
 ### `PLUGIN`
 
+Profile an explicitly declared JavaScript `main` with Node's CPU sampler.
+The manifest reader accepts saved JavaScript paths within the package.
+Node receives the entry and the user's arguments as separate argv values.
+
 Offer all three Projects actions on TypeScript and JavaScript config files.
 The actions share the saved-config and project-reference checks and use the
 same installed compiler. Rebuild forces compilation even for up-to-date
@@ -21,6 +25,17 @@ projects. Clean asks TypeScript to remove the selected graph's outputs.
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
 use crate::*;
+fn node_profile_entry(source: &str) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_str(source).ok()?;
+    let main = manifest.get("main")?.as_str()?;
+    let entry = main.strip_prefix("./").unwrap_or(main);
+    let path = std::path::Path::new(entry);
+    (matches!(path.extension()?.to_str()?, "js" | "cjs" | "mjs")
+        && !entry.contains(['\\', '\0'])
+        && path.components().all(|part| matches!(part, std::path::Component::Normal(_))))
+        .then(|| entry.to_owned())
+}
+
 pub static PLUGIN: Plugin = Plugin {
     id: "typescript",
     languages: &["typescript", "javascript"],
@@ -48,6 +63,19 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["package.json", "tsconfig.json"],
         },
+        Interface::ProjectProfiling(ProjectProfiler {
+            manifest: ProfilerManifest::FileName("package.json"),
+            label: "Node.js CPU sampling",
+            collector: "node-v8",
+            argv: &["node", "--cpu-prof", "--cpu-prof-dir={root}/.hick-cache/profiles/{run}",
+                "--cpu-prof-name=run.cpuprofile", "--"],
+            version_argv: &["node", "--version"],
+            format: "chrome-cpu",
+            report_name: "run.cpuprofile",
+            interrupt_collector_first: false,
+            program: ProfilerProgram::SavedEntry(node_profile_entry),
+            configurations: &[],
+        }),
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
                 supports: |_, _| true,
