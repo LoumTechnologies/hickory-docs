@@ -33,6 +33,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState("");
   const [profile, setProfile] = useState(""), [error, setError] = useState(""), [pending, setPending] = useState(false);
   const [discovered, setDiscovered] = useState<CoverageRun["tests"]>([]), [config, setConfig] = useState<CoverageRun["metadata"] | null>(null);
+  const [caseFilter, setCaseFilter] = useState("");
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | null>(null);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
@@ -111,6 +112,12 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const filtered = rows.filter(row => !filter || `${row.file}:${row.line} ${row.count ? "covered" : "uncovered"}`.includes(filter));
   const visibleRuns = runs.filter(r => !label || label.split(",").some(l => [...r.labels, ...(r.evidence?.labels ?? [])].includes(l.trim())));
   const results = selected?.tests ?? discovered;
+  const caseTerms = caseFilter.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const shownCases = results.flatMap((test, index) => {
+    const fields = [test.runner_name, test.id, test.path, test.status, ...test.labels];
+    const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
+    return matches ? [{test, key: `${test.id}:${index}`}] : [];
+  });
   const navigate=async(file:string,line:number|null)=>{
     const id=++ticket.current;setPending(true);setError("");
     try {
@@ -173,7 +180,12 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       </>}
       <details open><summary>Test discovery and results ({results.length})</summary>
         {!selected&&discovered.length>0&&<p>{discovery?`${discovery.discovery==="source"?"Saved declarations":"Runner listing"} from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
-        {results.length===0&&<p>No individual test results available.</p>}{results.map((test,index)=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={`${test.id}:${index}`}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+        {results.length > 0 && <label>Filter test cases<input type="search" value={caseFilter}
+          onChange={event => setCaseFilter(event.target.value)} placeholder="Name, path, status, or label" /></label>}
+        {results.length === 0 && <p>No individual test results available.</p>}
+        {caseTerms.length > 0 && results.length > 0 &&
+          <p role="status">{shownCases.length === 0 ? "No test cases match." : `Showing ${shownCases.length} of ${results.length} cases.`}</p>}
+        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

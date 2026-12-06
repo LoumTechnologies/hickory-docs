@@ -64,6 +64,29 @@ it.each([false, true])("admits historical failures only from stable runs (change
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
 });
+it("filters cases locally while failed-only replay uses the whole selected run", async () => {
+  const run = record("a");
+  run.status = "failed";
+  run.tests = [
+    {id:"first",runner_name:"Reject input",status:"failed",output:"",path:"payments.py",line:1,labels:["smoke"]},
+    {id:"other",runner_name:"Reject empty",status:"failed",output:"",path:"accounts.py",line:1,labels:[]},
+  ];
+  const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  await screen.findByText(/Reject empty/);
+  const filter = screen.getByRole("searchbox",{name:"Filter test cases"});
+  fireEvent.change(filter,{target:{value:"PAYMENTS smoke failed"}});
+  expect(screen.getByText(/Reject input/)).toBeTruthy();
+  expect(screen.queryByText(/Reject empty/)).toBeNull();
+  expect(screen.getByText("Showing 1 of 2 cases.")).toBeTruthy();
+  fireEvent.change(filter,{target:{value:"unmatched"}});
+  expect(screen.getByText("No test cases match.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"Rerun failed tests from selected run"}));
+  await waitFor(() => expect(surface.call).toHaveBeenCalledWith({
+    action:"rerun-failed", id:run.id, path:".", language:"python", labels:[],
+  }));
+});
 it("new discovery replaces old result rows and routes navigation through the host guard",async()=>{
   const run=record("a");run.tests=[{id:"old_case",status:"failed",output:"old failure",path:"app.py",line:1,labels:[]}];
   const discovery:CoverageDiscovery={version:1,tests:[{id:"new_case",status:"discovered",output:"",path:"app.py",line:2,labels:[]}],output:"new_case",metadata:run.metadata,project:".",language:"python",discovery:"runner",source_hashes:{"app.py":"a".repeat(64)},source_state:"current",source_changed_during_discovery:false,source_frozen:false,workspace_id:"root",fingerprint:"listing"};
