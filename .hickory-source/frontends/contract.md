@@ -539,6 +539,11 @@ The **Whitespace** and **Code style** Analyze choices for C# and Visual Basic
 projects and solutions containing them run the SDK's EditorConfig checks
 with the existing restore state. Code style includes informational suggestions.
 Both report proposed changes in Problems without writing them.
+**Package vulnerabilities** uses the .NET 10 SDK and configured NuGet audit
+sources to report known advisories for direct and transitive dependencies in
+the saved project's or solution's existing restore graph. The report appears
+in Terminal. The check leaves dependencies untouched and requires a previous
+restore.
 
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.

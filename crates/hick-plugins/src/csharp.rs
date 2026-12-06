@@ -914,6 +914,8 @@ fn is_solution_extension(extension: &str) -> bool {
     matches!(extension, "sln" | "slnx")
 }
 
+const DOTNET_AUDIT_PLATFORM: &str = "NuGet (SDK)";
+const DOTNET_AUDIT_LABEL: &str = "Package vulnerabilities";
 const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
 const DOTNET_FORMAT_MODES: [(&str, &str); 2] = [("Whitespace", "whitespace"), ("Code style", "style")];
 
@@ -938,6 +940,9 @@ fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Resul
             configuration: label.into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
         }));
     }
+    choices.push(ProjectBuildConfiguration {
+        configuration: DOTNET_AUDIT_LABEL.into(), platform: DOTNET_AUDIT_PLATFORM.into(), framework: None,
+    });
     Ok(choices)
 }
 
@@ -1185,6 +1190,14 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
             .map(str::to_owned).to_vec();
         if subcommand == "style" { argv.extend(["--severity".into(), "info".into()]); }
         return Ok((cwd, argv).into());
+    }
+    if operation == ProjectBuildOperation::Analyze && configuration.is_some_and(|choice|
+        choice.platform == DOTNET_AUDIT_PLATFORM && choice.configuration == DOTNET_AUDIT_LABEL)
+    {
+        // Query the restored dependency graph and configured audit sources
+        // without triggering an implicit restore or changing dependencies.
+        return restore_with_manifest(path, &["dotnet", "package", "list", "--vulnerable",
+            "--include-transitive", "--no-restore", "--project"]);
     }
     let mtp = operation == ProjectBuildOperation::Test && uses_microsoft_testing_platform(root, &cwd)?;
     let args: &[&str] = match operation {
@@ -1873,6 +1886,28 @@ mod source_scope_tests {
         assert_eq!(Path::new(&reports[0].path), file);
         assert!(reports[0].end.is_none());
         assert_eq!((reports[1].column, &*reports[1].code, &*reports[1].severity), (58, "IDE0007", "info"));
+    }
+
+    #[test]
+    fn nuget_audit_is_an_analyze_choice_for_saved_project_and_solution() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for (name, source) in [
+            ("Library.fsproj", "<Project />"),
+            ("Libraries.slnx", r#"<Solution><Project Path="Library.fsproj" /></Solution>"#),
+        ] {
+            let manifest = std::path::Path::new(name);
+            std::fs::write(root.join(manifest), source).unwrap();
+            let reading = crate::project_membership(&root, manifest).unwrap();
+            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                .find(|choice| choice.configuration == "Package vulnerabilities").unwrap();
+            assert!(!reading.configurations.contains(choice));
+            let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(choice), crate::ProjectBuildOperation::Analyze).unwrap();
+            assert_eq!(plan.cwd, root);
+            assert_eq!(plan.argv, ["dotnet", "package", "list", "--vulnerable", "--include-transitive",
+                "--no-restore", "--project", root.join(manifest).to_str().unwrap()]);
+        }
     }
 
     #[test]
