@@ -1,6 +1,7 @@
 """Real engine discovery and report import through the compact browser menu."""
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -192,12 +193,14 @@ def prepare_vstest_coverage(root):
     path = "Tests.md"
     tests = """using Xunit;
 public class App {
-    [Fact] public void Positive() => Assert.Equal(1, Product.Classify(1));
+    static void Record(string name) => System.IO.File.AppendAllText(__EVENTS__, name + System.Environment.NewLine);
+    [Fact] public void Positive() { Record("positive"); Assert.Equal(1, Product.Classify(1)); }
     [Fact] public void Negative() {
+        Record("negative");
         Assert.Equal(1, Product.Classify(-1));
     }
 }
-"""
+""".replace("__EVENTS__", json.dumps(str(root/"case-events.log")))
     source = (
         '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Tests\n'
         f'<h:file path="App.cs">\n{tests}</h:file>\n</h:doc>\n'
@@ -236,7 +239,18 @@ def check_vstest_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     listing = driver.act("coverage-discover", language="csharp", test="App.Negative")
     assert "discovered · App.Positive" in listing, listing
+    declaration = source.index("    [Fact] public void Positive()")
+    line = source[:declaration].count("\n") + 1
+    driver.act("coverage-case-source", path=path, line=line, test="discovered · App.Positive")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], declaration)
+    assert driver.act("editor-is-retained", path=path)
+    events = root/"case-events.log"
+    assert not events.exists(), "VSTest discovery ran test bodies"
+
+    driver.act("coverage-open")
+    driver.act("coverage-project-groups", language="csharp", group="All project tests")
     result = driver.act("coverage-run-group", group="")
+    assert sorted(events.read_text().splitlines()) == ["negative", "positive"]
     assert "failed · App.Negative" in result and "passed · App.Positive" in result, result
     original_id = result.split("Run ", 1)[1].split()[0]
     replay = driver.act("coverage-rerun-failed")
