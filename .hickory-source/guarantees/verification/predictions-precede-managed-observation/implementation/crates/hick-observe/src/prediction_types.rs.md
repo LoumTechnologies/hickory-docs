@@ -112,7 +112,7 @@ impl Predicate {
         ]})
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.validate_depth(0)?;
         ensure!(
             serde_json::to_vec(self)?.len() <= 65536,

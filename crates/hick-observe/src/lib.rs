@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 pub mod prediction;
 pub mod reading;
+pub mod verification;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 #[cfg(not(target_arch = "wasm32"))]

@@ -34,6 +34,16 @@ pub mod prediction;
 <storycode:copy id="f-022e74f036b0-reading">
 pub mod reading;
 </storycode:copy>
+<a id="cv-observation-module"></a>
+### Share verification records with native and browser readers
+
+The [verification contract](../../../../guarantees/verification/continuous-verification/contract.md)
+uses captured identities and the existing expectation comparison so accounts
+and runners can supply evidence without choosing a new Markdown syntax.
+
+<storycode:copy id="cv-observation-module">
+pub mod verification;
+</storycode:copy>
 <a id="f-022e74f036b0-store"></a>
 ### `store`
 
@@ -493,6 +503,6 @@ mod tests;
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-observe/src/lib.rs"><storycode:paste select="#f-022e74f036b0-prediction"/><storycode:paste select="#f-022e74f036b0-reading"/><storycode:paste select="#f-022e74f036b0-store"/><storycode:paste select="#f-022e74f036b0-use_declaration"/><storycode:paste select="#f-022e74f036b0-Source"/><storycode:paste select="#f-022e74f036b0-impl-Source"/><storycode:paste select="#f-022e74f036b0-Precision"/><storycode:paste select="#f-022e74f036b0-Location"/><storycode:paste select="#f-022e74f036b0-Clock"/><storycode:paste select="#f-022e74f036b0-Interval"/><storycode:paste select="#f-022e74f036b0-Handling"/><storycode:paste select="#f-022e74f036b0-FunctionAggregate"/><storycode:paste select="#f-022e74f036b0-Observation"/><storycode:paste select="#f-022e74f036b0-Event"/><storycode:paste select="#f-022e74f036b0-ObservationProvider"/><storycode:paste select="#f-022e74f036b0-Status"/><storycode:paste select="#f-022e74f036b0-Run"/><storycode:paste select="#f-022e74f036b0-impl-Run"/><storycode:paste select="#f-022e74f036b0-Contributor"/><storycode:paste select="#f-022e74f036b0-OutputLine"/><storycode:paste select="#f-022e74f036b0-output_lines"/><storycode:paste select="#f-022e74f036b0-tests"/></storycode:file>
+<storycode:file path="crates/hick-observe/src/lib.rs"><storycode:paste select="#f-022e74f036b0-prediction"/><storycode:paste select="#f-022e74f036b0-reading"/><storycode:paste select="#cv-observation-module"/><storycode:paste select="#f-022e74f036b0-store"/><storycode:paste select="#f-022e74f036b0-use_declaration"/><storycode:paste select="#f-022e74f036b0-Source"/><storycode:paste select="#f-022e74f036b0-impl-Source"/><storycode:paste select="#f-022e74f036b0-Precision"/><storycode:paste select="#f-022e74f036b0-Location"/><storycode:paste select="#f-022e74f036b0-Clock"/><storycode:paste select="#f-022e74f036b0-Interval"/><storycode:paste select="#f-022e74f036b0-Handling"/><storycode:paste select="#f-022e74f036b0-FunctionAggregate"/><storycode:paste select="#f-022e74f036b0-Observation"/><storycode:paste select="#f-022e74f036b0-Event"/><storycode:paste select="#f-022e74f036b0-ObservationProvider"/><storycode:paste select="#f-022e74f036b0-Status"/><storycode:paste select="#f-022e74f036b0-Run"/><storycode:paste select="#f-022e74f036b0-impl-Run"/><storycode:paste select="#f-022e74f036b0-Contributor"/><storycode:paste select="#f-022e74f036b0-OutputLine"/><storycode:paste select="#f-022e74f036b0-output_lines"/><storycode:paste select="#f-022e74f036b0-tests"/></storycode:file>
 
 </storycode:doc>

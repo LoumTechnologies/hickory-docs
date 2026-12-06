@@ -41196,6 +41196,7 @@
       "fragments": [
         "f-022e74f036b0-prediction",
         "f-022e74f036b0-reading",
+        "cv-observation-module",
         "f-022e74f036b0-store",
         "f-022e74f036b0-use_declaration",
         "f-022e74f036b0-Source",
@@ -41450,6 +41451,25 @@
       ],
       "anchor": "output-fb97160c5f0d",
       "narrative_owner": "execution/revision-bound-runtime-observations.md"
+    },
+    "crates/hick-observe/src/verification.rs": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "570967d11d159a1d611a564d1e75ae616165db8290e810088ab2a342bbc3a465",
+      "construction": "fragments",
+      "fragments": [
+        "cv-evidence-binding",
+        "cv-evidence-records",
+        "cv-gate-types",
+        "cv-policy-decision",
+        "cv-stage-assessment",
+        "cv-analysis-record",
+        "cv-export-tests",
+        "cv-study-tests"
+      ],
+      "narrative_owner": "continuous-verification"
     },
     "crates/hick-plugins/Cargo.toml": {
       "source": ".hickory-source/support/files/crates/hick-plugins/Cargo.toml.md",

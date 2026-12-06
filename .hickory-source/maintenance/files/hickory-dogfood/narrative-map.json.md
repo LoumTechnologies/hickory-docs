@@ -14,6 +14,69 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "cv-observation-module",
+      "output": "crates/hick-observe/src/lib.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-observe/src/lib.rs.md",
+      "symbol": "verification",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-evidence-binding",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-evidence-binding",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-evidence-records",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-evidence-records",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-gate-types",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-gate-types",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-policy-decision",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-policy-decision",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-stage-assessment",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-stage-assessment",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-analysis-record",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-analysis-record",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-export-tests",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-export-tests",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-study-tests",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "cv-study-tests",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "vstest-sdk-client-project",
       "output": "crates/hickory-cli/src/test_debug_vstest/Hickory.TestDebug.VSTest.csproj",
       "page": ".hickory-source/mechanisms/test-debug-session.md",
