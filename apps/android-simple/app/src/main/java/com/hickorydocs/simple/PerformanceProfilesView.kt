@@ -214,6 +214,106 @@ private fun NativeProfileCapture(
     if (notice.isNotEmpty()) Text(notice)
 }
 
+internal data class ServiceProfilerOption(
+    val language: String,
+    val provider: String,
+    val profile: String,
+    val label: String,
+    val timed: Boolean,
+) {
+    fun request(address: String, seconds: Int?): JSONObject {
+        require(address.isNotBlank())
+        require(if (timed) seconds != null && seconds in 1..30 else seconds == null)
+        return JSONObject().put("action", "endpoint-start")
+            .put("language", language).put("profile", profile).put("url", address.trim())
+            .apply { if (seconds != null) put("seconds", seconds) }
+    }
+}
+
+internal suspend fun Engine.serviceProfilerOptions(): List<ServiceProfilerOption> =
+    request("POST", "/api/performance", JSONObject().put("action", "endpoint-providers"))
+        .optJSONArray("providers").objects().flatMap { provider ->
+            provider.optJSONArray("profiles").objects().map { profile ->
+                ServiceProfilerOption(
+                    provider.getString("language"), provider.getString("label"),
+                    profile.getString("id"), profile.getString("label"), profile.getBoolean("timed"),
+                )
+            }
+        }
+
+internal fun preferredProfileScope(run: JSONObject): Int {
+    val preferred = run.optJSONObject("environment")?.optInt("preferred_scope", 0) ?: 0
+    val count = run.optJSONObject("report")?.optJSONArray("threads")?.length() ?: 0
+    return if (preferred in 0 until count) preferred else 0
+}
+
+@Composable
+private fun ServiceProfileCapture(engine: Engine, current: () -> Boolean, opened: (String) -> Unit) {
+    val jobs = rememberCoroutineScope()
+    var options by remember(engine) { mutableStateOf(emptyList<ServiceProfilerOption>()) }
+    var selected by remember(engine) { mutableStateOf<ServiceProfilerOption?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf("") }
+    var duration by remember { mutableStateOf("5") }
+    var busy by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf("Reading service profiles…") }
+    LaunchedEffect(engine) {
+        try {
+            val found = engine.serviceProfilerOptions()
+            if (current()) {
+                options = found
+                selected = found.firstOrNull()
+                notice = if (found.isEmpty()) "Service profiles are unavailable on this host." else ""
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (current()) notice = failure.message ?: "Could not read service profiles."
+        }
+    }
+    OutlinedTextField(address, { address = it }, label = { Text("Local profiling address") },
+        placeholder = { Text("http://127.0.0.1:6060") }, singleLine = true, enabled = !busy)
+    if (options.isNotEmpty()) {
+        Box {
+            TextButton(onClick = { menu = true }, enabled = !busy) {
+                Text(selected?.let { "${it.provider} · ${it.label}" } ?: "Choose a service profile")
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                options.forEach { option ->
+                    DropdownMenuItem(text = { Text("${option.provider} · ${option.label}") },
+                        onClick = { selected = option; menu = false })
+                }
+            }
+        }
+    }
+    selected?.let { option ->
+        val seconds = duration.toIntOrNull().takeIf { option.timed }
+        if (option.timed) OutlinedTextField(duration, { duration = it }, label = { Text("Sampling seconds (1–30)") },
+            singleLine = true, enabled = !busy)
+        TextButton(enabled = !busy && address.isNotBlank() && (!option.timed || seconds?.let { it in 1..30 } == true),
+            onClick = {
+                if (!busy && current()) {
+                    busy = true
+                    notice = ""
+                    jobs.launch {
+                        try {
+                            val id = engine.startPerformanceCapture(option.request(address, seconds))
+                            if (current()) opened(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            if (current()) notice = failure.message ?: "Could not start the service profile."
+                        } finally {
+                            if (current()) busy = false
+                        }
+                    }
+                }
+            }) { Text("Capture service profile") }
+    }
+    if (busy) Text("Starting service capture…")
+    if (notice.isNotEmpty()) Text(notice)
+}
+
 private const val PROFILE_COMPARISON_PAGE_SIZE = 100
 
 internal data class ProfileScopeChoice(val run: String, val index: Int, val name: String)
@@ -481,6 +581,7 @@ private fun ProfileCallTreeView(
 internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, request: PerformancePanelRequest, close: () -> Unit) {
     val jobs = rememberCoroutineScope()
     var capturing by remember(request) { mutableStateOf(request.project != null) }
+    var serviceCapture by remember(request) { mutableStateOf(false) }
     var treeScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -519,6 +620,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                 val result = engine.request("POST", "/api/performance", request)
                 if (!current() || selection != id) break
                 check(result.optString("id") == id) { "The engine returned a different profile." }
+                if (first || report?.optJSONObject("report") == null) scopeIndex = preferredProfileScope(result)
                 report = result
                 if (result.optString("status") != "running") {
                     reportNotice = ""
@@ -541,15 +643,17 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     val scope = scopes.getOrNull(scopeIndex)
     if (capturing) {
         val back = { capturing = false }
-        AlertDialog(onDismissRequest = back, title = { Text("New profile") }, text = {
+        AlertDialog(onDismissRequest = back, title = { Text(if (serviceCapture) "Running service" else "New profile") }, text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
-                NativeProfileCapture(workspace, engine, request.project, { current() && capturing }) { id ->
+                val opened: (String) -> Unit = { id ->
                     navigation++
                     reportNotice = "Reading selected profile…"
                     selection = id
                     refresh++
                     capturing = false
                 }
+                if (serviceCapture) ServiceProfileCapture(engine, { current() && capturing && serviceCapture }, opened)
+                else NativeProfileCapture(workspace, engine, request.project, { current() && capturing && !serviceCapture }, opened)
             }
         }, confirmButton = { TextButton(onClick = back) { Text("Back to profiles") } })
         return
@@ -571,7 +675,8 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     AlertDialog(onDismissRequest = close, title = { Text("Performance profiles") }, text = {
         key(selection) { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
             if (selection == null) {
-                item { TextButton(onClick = { capturing = true }) { Text("New profile") } }
+                item { TextButton(onClick = { serviceCapture = false; capturing = true }) { Text("New profile") } }
+                item { TextButton(onClick = { serviceCapture = true; capturing = true }) { Text("Profile running service") } }
                 if (historyNotice.isNotEmpty()) item { Text(historyNotice) }
                 items(history) { run ->
                     TextButton(onClick = {
@@ -590,13 +695,15 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                         report = null
                         reportNotice = ""
                         selection = null
+                        refresh++
                     }) { Text("Back to profiles") }
                     if (selected != null) {
                         Text("${selected.optString("status")} · ${selected.optString("source_state")} source")
                         if (selected.optJSONObject("environment")?.optBoolean("stop_requested") == true)
                             Text("Collection stopped early.")
                         selected.optString("error").takeUnless { it.isBlank() || it == "null" }?.let { Text(it) }
-                        if (selected.optString("mode") == "native-profile" && selected.optString("status") == "running") {
+                        val mode = selected.optString("mode")
+                        if ((mode == "native-profile" || mode == "endpoint-profile") && selected.optString("status") == "running") {
                             val id = selected.getString("id")
                             TextButton(enabled = !stopping, onClick = {
                                 if (!stopping && current() && selection == id) {
@@ -614,7 +721,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                                         }
                                     }
                                 }
-                            }) { Text(if (stopping) "Stopping…" else "Stop collection") }
+                            }) { Text(if (stopping) "Stopping…" else if (mode == "endpoint-profile") "Stop service capture" else "Stop collection") }
                         }
                     }
                 }

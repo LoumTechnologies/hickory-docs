@@ -31,7 +31,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     }
     struct Report: Decodable { let threads: [Scope] }
     struct Mapping: Decodable { let path: String; let line: Int }
-    struct Environment: Decodable { let stop_requested: Bool? }
+    struct Environment: Decodable { let stop_requested: Bool?; let preferred_scope: Int? }
 
     let id: String
     let status: String
@@ -45,6 +45,11 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let sources: [String: String]
     let mappings: [String: [String: Mapping]]
     let error: String?
+
+    var preferredScope: Int {
+        guard let index = environment?.preferred_scope, report?.threads.indices.contains(index) == true else { return 0 }
+        return index
+    }
 
     func target(for frame: Frame) -> PerformanceSource? {
         guard let file = frame.file, let line = frame.line, line > 0 else { return nil }
@@ -88,6 +93,31 @@ struct NativePerformanceOption: Decodable {
             body["arguments"] = arguments.replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
         }
+        return body
+    }
+}
+
+struct ServicePerformanceProvider: Decodable {
+    struct Profile: Decodable { let id: String; let label: String; let timed: Bool }
+    let language: String
+    let label: String
+    let profiles: [Profile]
+}
+
+struct ServicePerformanceOption: Identifiable {
+    let language: String
+    let provider: String
+    let profile: ServicePerformanceProvider.Profile
+    var id: String { "\(language):\(profile.id)" }
+
+    func launchBody(address: String, seconds: Int?) throws -> [String: Any] {
+        let url = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { throw EngineError(message: "Enter a local profiling address.") }
+        guard profile.timed ? (seconds.map { (1...30).contains($0) } == true) : seconds == nil else {
+            throw EngineError(message: "Choose a sampling duration from 1 to 30 seconds.")
+        }
+        var body: [String: Any] = ["action": "endpoint-start", "language": language, "profile": profile.id, "url": url]
+        if let seconds { body["seconds"] = seconds }
         return body
     }
 }
@@ -197,6 +227,14 @@ extension Engine {
         struct Options: Decodable { let profiles: [String: NativePerformanceOption] }
         let options: Options = try await request("POST", "/api/performance", body: ["action": "inspect", "path": path])
         return options.profiles
+    }
+
+    func serviceProfilerOptions() async throws -> [ServicePerformanceOption] {
+        struct Options: Decodable { let providers: [ServicePerformanceProvider] }
+        let options: Options = try await request("POST", "/api/performance", body: ["action": "endpoint-providers"])
+        return options.providers.flatMap { provider in
+            provider.profiles.map { ServicePerformanceOption(language: provider.language, provider: provider.label, profile: $0) }
+        }
     }
 
     func startPerformanceCapture(_ body: [String: Any]) async throws -> String {
@@ -389,6 +427,64 @@ struct ProfileMemberSearch: Identifiable {
             defer { if current() { busy = false } }
             do { try await work() } catch {
                 if current() { notice = error.localizedDescription }
+            }
+        }
+    }
+}
+
+@MainActor private struct ServicePerformanceCaptureForm: View {
+    let engine: Engine
+    let current: () -> Bool
+    let opened: (String) -> Void
+    @State private var options: [ServicePerformanceOption] = []
+    @State private var selected = ""
+    @State private var address = ""
+    @State private var duration = "5"
+    @State private var busy = false
+    @State private var notice = "Reading service profiles…"
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            TextField("Local profiling address", text: $address, prompt: Text("http://127.0.0.1:6060"))
+                .autocorrectionDisabled()
+            if !options.isEmpty {
+                Picker("Service profile", selection: $selected) {
+                    ForEach(options) { option in Text("\(option.provider) · \(option.profile.label)").tag(option.id) }
+                }
+            }
+            if let option = options.first(where: { $0.id == selected }) {
+                let seconds = option.profile.timed ? Int(duration) : nil
+                if option.profile.timed { TextField("Sampling seconds (1–30)", text: $duration) }
+                Button("Capture service profile") {
+                    guard current(), !busy else { return }
+                    busy = true
+                    notice = ""
+                    Task {
+                        defer { if current() { busy = false } }
+                        do {
+                            let body = try option.launchBody(address: address, seconds: seconds)
+                            let id = try await engine.startPerformanceCapture(body)
+                            if current() { opened(id) }
+                        } catch {
+                            if current() { notice = error.localizedDescription }
+                        }
+                    }
+                }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    (option.profile.timed && seconds.map { (1...30).contains($0) } != true))
+            }
+            if busy { ProgressView("Starting service capture…") }
+            if !notice.isEmpty { Text(notice) }
+        }
+        .disabled(busy)
+        .task {
+            do {
+                let found = try await engine.serviceProfilerOptions()
+                guard current(), !Task.isCancelled else { return }
+                options = found
+                selected = found.first?.id ?? ""
+                notice = found.isEmpty ? "Service profiles are unavailable on this host." : ""
+            } catch {
+                if current(), !Task.isCancelled { notice = error.localizedDescription }
             }
         }
     }
@@ -602,6 +698,7 @@ struct ProfileMemberSearch: Identifiable {
     let engine: Engine
     let request: PerformancePanelRequest
     @State private var captureForm: UUID?
+    @State private var serviceCapture = false
     @State private var comparison: PerformanceScopeChoice?
     @State private var callTreeScope: PerformanceScopeChoice?
     @State private var stopping = false
@@ -637,6 +734,12 @@ struct ProfileMemberSearch: Identifiable {
         comparison = nil
         callTreeScope = nil
         if workspace.performanceRequest?.id == request.id { workspace.closePerformanceProfiles() }
+    }
+
+    private func showStartedCapture(_ id: String) {
+        captureForm = nil
+        select(id)
+        revision = UUID()
     }
 
     private func select(_ id: String?) {
@@ -679,18 +782,20 @@ struct ProfileMemberSearch: Identifiable {
                             .id(first.id)
                     } else if let form = captureForm {
                         Button("Back to profiles") { captureForm = nil }
-                        PerformanceCaptureForm(workspace: workspace, engine: engine,
-                            path: request.project ?? workspace.currentBuffer?.file.path ?? ".",
-                            discoverOnOpen: request.project != nil,
-                            current: { current && captureForm == form },
-                            opened: { id in
-                                captureForm = nil
-                                select(id)
-                                revision = UUID()
-                            }
-                        ).id(form)
+                        if serviceCapture {
+                            ServicePerformanceCaptureForm(engine: engine,
+                                current: { current && captureForm == form },
+                                opened: showStartedCapture).id(form)
+                        } else {
+                            PerformanceCaptureForm(workspace: workspace, engine: engine,
+                                path: request.project ?? workspace.currentBuffer?.file.path ?? ".",
+                                discoverOnOpen: request.project != nil,
+                                current: { current && captureForm == form },
+                                opened: showStartedCapture).id(form)
+                        }
                     } else if selection == nil {
-                        Button("New profile") { captureForm = UUID() }
+                        Button("New profile") { serviceCapture = false; captureForm = UUID() }
+                        Button("Profile running service") { serviceCapture = true; captureForm = UUID() }
                         if !historyNotice.isEmpty { Text(historyNotice) }
                         ForEach(history) { run in
                             Button("\(run.identity.collector) · \(run.status) · \(run.source_state) · \(run.id.prefix(8))") {
@@ -698,7 +803,7 @@ struct ProfileMemberSearch: Identifiable {
                             }
                         }
                     } else {
-                        Button("Back to profiles") { select(nil) }
+                        Button("Back to profiles") { select(nil); revision = UUID() }
                         if !reportNotice.isEmpty { Text(reportNotice) }
                         if let report, report.id == selection {
                             reportContent(report)
@@ -733,6 +838,7 @@ struct ProfileMemberSearch: Identifiable {
                 while current, !Task.isCancelled, revision == requestRevision, selection == id {
                     let result = try await engine.performanceReport(id: id)
                     guard current, !Task.isCancelled, revision == requestRevision, selection == id else { return }
+                    if first || report?.report == nil { scopeIndex = result.preferredScope }
                     report = result
                     if first || result.status != "running" { reportNotice = "" }
                     if result.status != "running" {
@@ -752,8 +858,10 @@ struct ProfileMemberSearch: Identifiable {
         Text("\(run.status) · \(run.source_state) source").font(.subheadline)
         if run.environment?.stop_requested == true { Text("Collection stopped early.") }
         if let error = run.error { Text(error) }
-        if run.mode == "native-profile", run.status == "running" {
-            Button(stopping ? "Stopping…" : "Stop collection") { stop(run.id) }.disabled(stopping)
+        if run.mode == "native-profile" || run.mode == "endpoint-profile", run.status == "running" {
+            Button(stopping ? "Stopping…" : (run.mode == "endpoint-profile" ? "Stop service capture" : "Stop collection")) {
+                stop(run.id)
+            }.disabled(stopping)
         }
         if let scopes = run.report?.threads, scopes.indices.contains(scopeIndex) {
             let scope = scopes[scopeIndex]

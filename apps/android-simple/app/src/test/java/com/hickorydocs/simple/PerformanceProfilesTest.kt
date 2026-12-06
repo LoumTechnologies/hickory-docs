@@ -7,6 +7,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PerformanceProfilesTest {
+    @Test fun serviceCaptureUsesProviderRecipeAndStopsTheReturnedRun() = runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = java.util.concurrent.ConcurrentLinkedQueue<JSONObject>()
+        val id = "8".repeat(32)
+        server.createContext("/api/performance") { exchange ->
+            val body = JSONObject(exchange.requestBody.bufferedReader().use { it.readText() })
+            requests.add(body)
+            val response = when (body.getString("action")) {
+                "endpoint-providers" -> """{"providers":[{"language":"go","label":"Go pprof","profiles":[
+                    {"id":"mutex","label":"Mutex contention","timed":true},
+                    {"id":"heap","label":"Heap snapshot","timed":false}]}]}"""
+                "endpoint-start" -> """{"id":"$id","status":"running"}"""
+                "stop" -> """{"id":"$id","status":"stopping"}"""
+                else -> error("Unexpected profiling request $body")
+            }.toByteArray()
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
+        server.start()
+        try {
+            val engine = Engine("http://127.0.0.1:${server.address.port}")
+            val (timed, snapshot) = engine.serviceProfilerOptions()
+            assertEquals("Mutex contention", timed.label)
+            val address = "http://127.0.0.1:6060"
+            assertFalse(snapshot.request(address, null).has("seconds"))
+            assertTrue(runCatching { timed.request(address, 31) }.isFailure)
+            assertEquals(id, engine.startPerformanceCapture(timed.request(address, 7)))
+            engine.stopPerformanceCapture(id)
+            val (_, capture, stop) = requests.toList()
+            assertEquals("go", capture.getString("language"))
+            assertEquals("mutex", capture.getString("profile"))
+            assertEquals(address, capture.getString("url"))
+            assertEquals(7, capture.getInt("seconds"))
+            assertEquals(id, stop.getString("id"))
+            val sample = JSONObject("""{"environment":{"preferred_scope":1},"report":{"threads":[{},{}]}}""")
+            assertEquals(1, preferredProfileScope(sample))
+            assertEquals(0, preferredProfileScope(JSONObject()))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun runsDiscoveredCSharpProfileThroughRealEngine() = runBlocking {
         val origin = System.getenv("HICKORY_ANDROID_PROFILE_ORIGIN")
         org.junit.Assume.assumeNotNull(origin)

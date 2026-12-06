@@ -41,8 +41,10 @@ identity and sampled stacks. Source identity stays unknown for an external app.
 
 ## Profile a running Go service
 
-Open **Running services** in the performance panel. Enter the origin of your
-service's existing loopback pprof listener, such as `http://127.0.0.1:6060`.
+In the browser, open **Running services** in the performance panel. On Apple
+platforms and Android, choose **Profile running service** in profile history.
+Enter the origin of the service's existing loopback pprof listener on the
+Hickory engine host, such as `http://127.0.0.1:6060`.
 Choose a profile for the measurement you want.
 
 - **CPU samples** measures CPU use over 1 to 30 seconds.

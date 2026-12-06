@@ -2,6 +2,25 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testServiceProfileUsesProviderModeAndDuration() throws {
+        let source = """
+        {"language":"go","label":"Go pprof","profiles":[{"id":"mutex","label":"Mutex contention","timed":true},{"id":"heap","label":"Heap snapshot","timed":false}]}
+        """
+        let provider = try JSONDecoder().decode(ServicePerformanceProvider.self, from: Data(source.utf8))
+        let address = "http://127.0.0.1:6060"
+        let timed = ServicePerformanceOption(language: provider.language, provider: provider.label, profile: provider.profiles[0])
+        let body = try timed.launchBody(address: address, seconds: 7)
+        XCTAssertEqual(body["action"] as? String, "endpoint-start")
+        XCTAssertEqual(body["language"] as? String, "go")
+        XCTAssertEqual(body["profile"] as? String, "mutex")
+        XCTAssertEqual(body["url"] as? String, address)
+        XCTAssertEqual(body["seconds"] as? Int, 7)
+        XCTAssertThrowsError(try timed.launchBody(address: address, seconds: 31))
+
+        let snapshot = ServicePerformanceOption(language: provider.language, provider: provider.label, profile: provider.profiles[1])
+        XCTAssertNil(try snapshot.launchBody(address: address, seconds: nil)["seconds"])
+    }
+
     func testProfilerRequestPreservesProviderOptionsAndArgumentBoundaries() throws {
         let option = NativePerformanceOption(configurations: ["Debug", "Release"], accepts_arguments: true)
         let body = try option.launchBody(path: "App.csproj", label: ".NET sampling: App.csproj",
