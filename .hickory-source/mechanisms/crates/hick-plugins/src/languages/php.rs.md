@@ -110,6 +110,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::ProjectCoverage {
             language: phpunit_project_coverage_language,
             scope: ProjectCoverageScope::Directory,
+            requires_test: true,
         },
         Interface::TestRunner {
             plan: phpunit_command,

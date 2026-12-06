@@ -74,7 +74,7 @@ pub mod java_debug;
 
 <storycode:copy id="f-ff0c576452e2-languages">
 mod languages;
-pub use languages::{relative_ecmascript_imports, strip_jsonc};
+pub use languages::{node_test_runner, relative_ecmascript_imports, strip_jsonc};
 </storycode:copy>
 <a id="f-ff0c576452e2-lsp_discovery"></a>
 ### `lsp_discovery`
@@ -391,6 +391,7 @@ pub enum Interface {
     ProjectCoverage {
         language: fn(&Path, Option<&str>) -> Option<&'static str>,
         scope: ProjectCoverageScope,
+        requires_test: bool,
     },
     ProjectPackages {
         extensions: &'static [&'static str],
@@ -1371,8 +1372,15 @@ pub struct ProjectCoverageTarget {
 /// Resolve a coverage route with the saved manifest text when available.
 /// A route that needs to inspect its configuration can decline path-only lookup.
 pub fn project_coverage_target(manifest: &Path, source: Option<&str>) -> Option<ProjectCoverageTarget> {
+    project_coverage_route(manifest, source, true)
+}
+
+// Projects permits a native collector to advertise coverage independently of
+// the package-manager Test action. Other providers still require Test eligibility.
+fn project_coverage_route(manifest: &Path, source: Option<&str>, can_test: bool) -> Option<ProjectCoverageTarget> {
     let mut providers = project_readers(|entry| match entry {
-        Interface::ProjectCoverage { language, scope } => Some((language(manifest, source)?, *scope)),
+        Interface::ProjectCoverage { language, scope, requires_test } if can_test || !requires_test =>
+            Some((language(manifest, source)?, *scope)),
         _ => None,
     });
     let (language, scope) = providers.next()?;
@@ -1439,7 +1447,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_publish: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Publish, source).is_some()),
         can_pack: pack.is_some(),
         can_test: test.is_some(),
-        coverage: test.and_then(|_| project_coverage_target(relative, Some(source))),
+        coverage: project_coverage_route(relative, Some(source), test.is_some()),
         can_analyze: analyze.is_some(),
         analyze_configurations: analyze.and_then(|entry| entry.configurations)
             .map(|read| read(root, &path, source)).transpose()?,
@@ -1724,6 +1732,7 @@ pub fn process_profiling(language: &str) -> Option<(&'static str, ProcessDiscove
 pub enum CoverageProvider {
     PytestCov,
     CargoLlvmCov,
+    NodeTestRunner,
     VstestCoverlet,
     BustedLuaCov,
     PhpunitCobertura,

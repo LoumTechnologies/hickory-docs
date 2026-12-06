@@ -748,8 +748,7 @@ fn uses_bats_kcov(language: &str) -> bool {
 }
 
 fn coverage_languages() -> Vec<&'static str> {
-    ["typescript"].into_iter()
-        .chain(hick_plugins::registry().languages(hick_plugins::InterfaceKind::TestCoverage))
+    hick_plugins::registry().languages(hick_plugins::InterfaceKind::TestCoverage)
         .collect()
 }
 

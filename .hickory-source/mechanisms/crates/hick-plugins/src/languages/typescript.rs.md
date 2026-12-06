@@ -27,6 +27,12 @@ Run the script through the package manager so it sees the package's local
 tools and runner configuration. An npm workspace member needs an explicit
 path selector. A root or standalone package uses its own script.
 
+The default Vitest or Jest suite can offer Projects coverage independently.
+Check the saved dependency and accept a package without a Test script or
+with a plain matching runner command. Custom arguments, chained commands,
+and lifecycle hooks can change suite scope or setup, so their Test action
+keeps responsibility for execution.
+
 Analyze runs the installed ESLint from the selected package directory.
 It can find a hoisted installation in an ancestor within the workspace.
 ESLint owns the config and file selection. The temporary formatter emits
@@ -73,6 +79,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::ProjectEnvironment {
             provider: || Box::new(hick_project_env::providers::node::Node),
         },
+        Interface::TestCoverage(CoverageProvider::NodeTestRunner),
         Interface::Project {
             markers: &["package.json", "tsconfig.json"],
         },
@@ -478,6 +485,11 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
     id: "npm-artifacts",
     languages: &[],
     interfaces: &[
+        Interface::ProjectCoverage {
+            language: node_project_coverage_language,
+            scope: ProjectCoverageScope::Directory,
+            requires_test: false,
+        },
         Interface::ProjectMembers {
             edit: None,
             extensions: &[],
@@ -569,6 +581,35 @@ fn npm_pack(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Manife
         directory.to_owned()
     };
     Ok((cwd, argv).into())
+}
+
+pub fn node_test_runner(saved: &serde_json::Value) -> Option<&'static str> {
+    let mut runners = ["vitest", "jest"].into_iter().filter(|runner| {
+        ["dependencies", "devDependencies"].iter().any(|section| {
+            saved[*section].get(*runner).and_then(serde_json::Value::as_str)
+                .is_some_and(|version| !version.trim().is_empty())
+        })
+    });
+    let runner = runners.next()?;
+    runners.next().is_none().then_some(runner)
+}
+
+fn node_project_coverage_language(path: &Path, source: Option<&str>) -> Option<&'static str> {
+    if path.file_name()?.to_str()? != "package.json" {
+        return None;
+    }
+    let saved: serde_json::Value = serde_json::from_str(source?.trim_start_matches('\u{feff}')).ok()?;
+    let runner = node_test_runner(&saved)?;
+    if saved.pointer("/scripts/pretest").is_some() || saved.pointer("/scripts/posttest").is_some() {
+        return None;
+    }
+    match saved.pointer("/scripts/test") {
+        None => Some("typescript"),
+        Some(script) => match (runner, script.as_str()?.trim()) {
+            (_, "") | ("vitest", "vitest" | "vitest run") | ("jest", "jest") => Some("typescript"),
+            _ => None,
+        },
+    }
 }
 
 fn has_node_test_script(saved: &serde_json::Value) -> bool {
@@ -1112,6 +1153,32 @@ mod npm_package_tests {
         std::fs::write(root.join(manifest), source.replace("node --test", " ")).unwrap();
         assert!(!project_membership(&root, manifest).unwrap().can_test);
         assert!(test(&reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn package_coverage_requires_one_runner_and_preserves_custom_test_scripts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("nested/package.json");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        let cases = [
+            (r#"{"devDependencies":{"vitest":"3"}}"#, false, true),
+            (r#"{"dependencies":{"jest":"29"},"scripts":{"test":"jest"}}"#, true, true),
+            (r#"{"devDependencies":{"vitest":"3"},"scripts":{"test":"vitest run"}}"#, true, true),
+            (r#"{"devDependencies":{"vitest":"3","jest":"29"}}"#, false, false),
+            (r#"{"devDependencies":{"jest":"29"},"scripts":{"test":"jest --config custom.js"}}"#, true, false),
+            (r#"{"devDependencies":{"vitest":"3"},"scripts":{"pretest":"node setup","test":"vitest"}}"#, true, false),
+            (r#"{"scripts":{"test":"node --test"}}"#, true, false),
+        ];
+        for (source, test, coverage) in cases {
+            std::fs::write(root.join(manifest), source).unwrap();
+            let reading = project_membership(&root, manifest).unwrap();
+            assert_eq!(reading.can_test, test, "{source}");
+            assert_eq!(reading.coverage, coverage.then_some(ProjectCoverageTarget {
+                path: "nested".into(),
+                language: "typescript",
+            }), "{source}");
+        }
     }
 
     #[test]

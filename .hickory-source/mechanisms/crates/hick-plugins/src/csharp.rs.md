@@ -151,6 +151,7 @@ pub static PLUGIN: Plugin = Plugin {
                 _ => None,
             },
             scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
         },
         Interface::ProjectPackages {
             extensions: &["csproj", "fsproj", "vbproj"],

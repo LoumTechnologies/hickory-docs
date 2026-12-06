@@ -80,10 +80,10 @@ pub(super) fn native_vitest_discovery(project:&Path)->Result<Vec<String>>{
 
 <storycode:copy id="f-024ef726fd84-js_runner">
 pub(super) fn js_runner(project: &Path) -> Result<&'static str> {
-    let v: Value = serde_json::from_slice(&std::fs::read(project.join("package.json"))?)?;
-    let providers=["vitest","jest"].into_iter().filter(|name|v["dependencies"].get(*name).is_some()||v["devDependencies"].get(*name).is_some()).collect::<Vec<_>>();
-    ensure!(providers.len()==1,"Declare one unambiguous Vitest or Jest package runner; no collector was started");
-    Ok(providers[0])
+    let source = std::fs::read_to_string(project.join("package.json"))?;
+    let saved: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    hick_plugins::node_test_runner(&saved)
+        .context("Declare one unambiguous Vitest or Jest package runner; no collector was started")
 }
 </storycode:copy>
 <a id="f-024ef726fd84-python"></a>

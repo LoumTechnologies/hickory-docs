@@ -144,6 +144,7 @@ pub static PLUGIN: Plugin = Plugin {
             language: |path, _| (path.file_name().and_then(|name| name.to_str()) == Some("pyproject.toml"))
                 .then_some("python"),
             scope: ProjectCoverageScope::Directory,
+            requires_test: true,
         },
         Interface::TestCoverage(CoverageProvider::PytestCov),
         Interface::TestRunner {
@@ -197,6 +198,7 @@ pub static PYTEST_PROJECTS: Plugin = Plugin {
         Interface::ProjectCoverage {
             language: |path, _| pytest_config_name(path.file_name()?.to_str()?).then_some("python"),
             scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
         },
         Interface::ProjectMembers {
             extensions: &[],

@@ -218,7 +218,7 @@ mod toml;
 <storycode:copy id="f-0786fc45b7c7-typescript">
 mod typescript;
 pub(crate) use json::{edit_json_string_array, JsonStringArrayEdit};
-pub use typescript::{relative_ecmascript_imports, strip_jsonc};
+pub use typescript::{node_test_runner, relative_ecmascript_imports, strip_jsonc};
 </storycode:copy>
 <a id="f-0786fc45b7c7-vb"></a>
 ### `vb`

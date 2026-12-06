@@ -124,6 +124,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::ProjectCoverage {
             language: |path, _| (path.file_name()?.to_str()? == "Cargo.toml").then_some("rust"),
             scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
         },
         Interface::TestCoverage(CoverageProvider::CargoLlvmCov),
         Interface::TestRunner {

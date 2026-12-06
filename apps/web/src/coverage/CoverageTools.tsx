@@ -17,9 +17,9 @@ export function CoverageTools({ path, navigate }: { path?: string | null; naviga
   return <><PerformanceTools path={path} /><button className="btn" onClick={() => { void invoke(id); }}>Tests &amp; coverage</button>{open && createPortal(<CoveragePanel initialPath={path ?? "."} client={client} close={() => setOpen(false)} />, document.body)}</>;
 }
 const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCoverage,navigate:()=>false};
-const coverageRunners = [...Object.keys(LANGUAGE_CAPABILITIES).filter(
-  language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
-), "typescript"];
+const coverageRunners = [...new Set(Object.keys(LANGUAGE_CAPABILITIES)
+  .filter(language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"))
+  .map(coverageLanguage))];
 const casesPerPage = 100;
 const dotnetLanguages = ["csharp", "fsharp", "vb"];
 
