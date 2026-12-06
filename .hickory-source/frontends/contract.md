@@ -173,7 +173,9 @@ as in Projects Test. It uses Go’s package inventory to resolve report paths
 and keeps same-name cases in different packages distinct. Go `go.work`
 coverage runs the saved workspace member patterns with that workfile.
 Members can sit beside the workfile directory within the open folder.
-Failed-only Go replay is available from package runs.
+Failed-only Go replay compiles each affected package and proves its filter
+selects only that package’s failed top-level tests. It combines the individual
+coverage profiles under the original package, module, or workspace selection.
 Opening from a .NET manifest keeps the requested test scope even in a folder
 with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same

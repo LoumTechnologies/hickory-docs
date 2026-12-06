@@ -272,28 +272,40 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     std::fs::create_dir(root.join("work")).unwrap();
-    std::fs::write(root.join("work/go.work"), "go 1.22\nuse (\n ../first\n \"../second space\"\n)\n").unwrap();
-    for (directory, package) in [("first", "first"), ("second space", "second"), ("outside", "outside")] {
+    std::fs::write(root.join("work/go.work"), "go 1.22\nuse (\n ../first\n \"../second space\"\n ../passing\n)\n").unwrap();
+    for (directory, package) in [("first", "first"), ("second space", "second"), ("passing", "passing"), ("outside", "outside")] {
         let dir = root.join(directory);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("go.mod"), format!("module example.org/{package}\n\ngo 1.22\n")).unwrap();
         std::fs::write(dir.join("app.go"), "package app\nfunc value() int { return 42 }\n").unwrap();
-        std::fs::write(dir.join("app_test.go"),
-            "package app\nimport \"testing\"\nfunc TestValue(t *testing.T) { if value() != 42 { t.Fail() } }\n").unwrap();
+        let want = if matches!(package, "first" | "second") { 41 } else { 42 };
+        std::fs::write(dir.join("app_test.go"), format!(
+            "package app\nimport (\"os\"; \"testing\")\nfunc TestValue(t *testing.T) {{ if _, err := os.Stat(\"app.go\"); err != nil {{ t.Fatal(err) }}; if value() != {want} {{ t.Fail() }} }}\n")).unwrap();
     }
     let invoke = |action| dispatch(&root, req(json!({"action":action,"path":"work/go.work","language":"go"})));
     let listing = invoke("discover").await.unwrap();
     let cases = listing["tests"].as_array().unwrap();
-    assert_eq!(cases.len(), 2, "{listing}");
+    assert_eq!(cases.len(), 3, "{listing}");
     assert!(cases.iter().any(|case| case["path"] == "first/app_test.go"), "{listing}");
     assert!(cases.iter().any(|case| case["path"] == "second space/app_test.go"), "{listing}");
     let started = invoke("run").await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
-    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["status"], "failed", "{run}");
     assert_eq!(run["identity"]["scope"], "work/go.work");
     assert_eq!(run["identity"]["configuration"], "go-coverprofile:workspace:set:block-starts");
-    assert_eq!(run["tests"].as_array().unwrap().len(), 2, "{run}");
+    assert_eq!(run["tests"].as_array().unwrap().len(), 3, "{run}");
     let files = run["evidence"]["report"]["files"].as_object().unwrap();
+    assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "passing/app.go", "second space/app.go"]);
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "failed", "{replay}");
+    assert_eq!(replay["manifest"], "work/go.work");
+    let tests = replay["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2, "{replay}");
+    assert!(tests.iter().all(|test| test["status"] == "failed" && !test["output"].as_str().unwrap().contains("no such file")), "{replay}");
+    let paths = tests.iter().filter_map(|test| test["path"].as_str()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(paths, ["first/app_test.go", "second space/app_test.go"].into_iter().collect());
+    let files = replay["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "second space/app.go"]);
 }
 
@@ -1061,7 +1073,7 @@ fn provider_report_cleanup_keeps_held_private_parent_and_refuses_aliased_childre
 #[cfg(unix)]
 #[tokio::test]
 async fn collector_source_change_during_version_preflight_refuses_before_bodies(){
- let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,expected_case_ids:None,format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
+ let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{go_replay:vec![],argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,expected_case_ids:None,format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
 }
 
 #[tokio::test]

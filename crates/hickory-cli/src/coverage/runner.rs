@@ -85,11 +85,13 @@ pub(crate) async fn execute(
 pub(crate) async fn execute_collector_first(
     argv: &[String], cwd: &Path, stop: oneshot::Receiver<()>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, Some(stop), None, None, true, false, None).await
+    let mut stop = stop;
+    execute_process(argv, cwd, Some(&mut stop), None, None, true, false, None).await
 }
 
 pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::Receiver<()>>,held:Option<&std::fs::File>,artifacts:Option<&Path>)->Result<Output>{
-    execute_process(argv, cwd, stop, held, artifacts, false, false, None).await
+    let mut stop = stop;
+    execute_process(argv, cwd, stop.as_mut(), held, artifacts, false, false, None).await
 }
 
 pub(crate) async fn execute_report_export(argv: &[String], cwd: &Path) -> Result<Output> {
@@ -100,11 +102,12 @@ pub(super) async fn execute_held_with_go_scope(
     argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
     held: &std::fs::File, artifacts: Option<&Path>, scope: Option<&commands::GoCoverageScope<'_>>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, stop, Some(held), artifacts, false, false, scope.map(|scope| scope.workfile)).await
+    let mut stop = stop;
+    execute_process(argv, cwd, stop.as_mut(), Some(held), artifacts, false, false, scope.map(|scope| scope.workfile)).await
 }
 
 async fn execute_process(
-    argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
+    argv: &[String], cwd: &Path, stop: Option<&mut oneshot::Receiver<()>>,
     held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool, report_stdout: bool,
     go_workfile: Option<&str>,
 ) -> Result<Output> {
@@ -275,7 +278,37 @@ async fn collect(
     scope.check(root).map_err(anyhow::Error::msg)?;
     if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
     if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
-    let output = execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_scope.as_ref()).await?;
+    let output = if plan.go_replay.is_empty() {
+        execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_scope.as_ref()).await?
+    } else {
+        // Each test binary runs from the original package so relative fixtures and
+        // package-local setup behave as in the first run.
+        let mut combined = Output { code: Some(0), stop_requested: false, text: String::new(), report_stdout: None };
+        let mut stop = stop;
+        for step in &plan.go_replay {
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            ensure!(snapshot(root)? == record.identity.source_hashes, "Saved source changed between Go package replays");
+            ensure!(same_file::Handle::from_file(step.held.try_clone()?)? == same_file::Handle::from_path(&step.cwd)?,
+                "Go replay package directory changed");
+            if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
+            if stop.try_recv().is_ok() {
+                combined.stop_requested = true;
+                combined.code = None;
+                break;
+            }
+            let next = execute_process(&step.argv, &step.cwd, Some(&mut stop), Some(&step.held), artifact_path,
+                false, false, go_scope.as_ref().map(|scope| scope.workfile)).await?;
+            ensure!(combined.text.len().saturating_add(next.text.len()) <= 4 * 1024 * 1024,
+                "Go package replay output exceeded its limit");
+            combined.text.push_str(&next.text);
+            if next.code != Some(0) { combined.code = next.code; }
+            if next.stop_requested {
+                combined.stop_requested = true;
+                break;
+            }
+        }
+        combined
+    };
     record.output = output.text;
     record.exit_code = output.code;
     if !plan.finish.is_empty() {
@@ -363,6 +396,21 @@ async fn collect(
         let reports = read_vstest_measurements(artifacts, &trx_results, mtp)?;
         let measured = reports.iter().map(|raw| bind_report(raw)).collect::<Result<Vec<_>>>()?;
         merge_vstest_evidence(measured)?
+    } else if !plan.go_replay.is_empty() {
+        let artifacts = plan.artifacts.as_ref().context("Go replay requires private profiles")?;
+        let mut raw = String::from("mode: set\n");
+        for step in &plan.go_replay {
+            let package = artifacts.read(&step.report, 16 * 1024 * 1024)?;
+            let mut rows = package.lines();
+            ensure!(rows.next() == Some("mode: set"), "Go replay coverage requires set-mode profiles");
+            for row in rows {
+                ensure!(raw.len().saturating_add(row.len() + 1) <= 16 * 1024 * 1024,
+                    "Combined Go replay coverage exceeds 16 MiB");
+                raw.push_str(row);
+                raw.push('\n');
+            }
+        }
+        bind_report(&raw)?
     } else {
         let report = if uses_bats_kcov(&record.language) && record.mode == "automated" {
             // Kcov also exposes a convenience symlink for its report. Read the

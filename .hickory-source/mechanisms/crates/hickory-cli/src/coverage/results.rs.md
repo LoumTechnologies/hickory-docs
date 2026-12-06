@@ -512,6 +512,8 @@ pub(super) struct GoPackageFiles {
 }
 
 impl GoPackageFiles {
+    pub(super) fn directory(&self) -> &Path { &self.dir }
+
     // go list emits consecutive JSON objects for a package pattern.
     pub(super) fn selected(metadata: &str, module_dirs: &[PathBuf]) -> Result<BTreeMap<String, Self>> {
         let mut packages = BTreeMap::new();
@@ -539,8 +541,8 @@ impl GoPackageFiles {
         Ok(package)
     }
 
-    pub(super) fn declarations(self, root: &Path, hashes: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<(String, u32)>>> {
-        let files = self.test_go_files.into_iter().chain(self.x_test_go_files).collect::<std::collections::BTreeSet<_>>();
+    pub(super) fn declarations(&self, root: &Path, hashes: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<(String, u32)>>> {
+        let files = self.test_go_files.iter().chain(&self.x_test_go_files).collect::<std::collections::BTreeSet<_>>();
         ensure!(files.len() <= 512, "Go source links exceed the package file limit");
         let mut declarations = BTreeMap::<String, Vec<(String, u32)>>::new();
         for file in files {

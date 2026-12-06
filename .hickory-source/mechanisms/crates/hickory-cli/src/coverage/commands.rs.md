@@ -20,20 +20,20 @@ use super::*;
 /// Private output is independent of the workspace path. Cleanup refuses a
 /// replacement directory, so finishing a run never deletes foreign artifacts.
 #[derive(Debug)]
-pub(super) struct PrivateArtifacts { directory:Option<tempfile::TempDir>, identity:same_file::Handle, children:Vec<(PathBuf,same_file::Handle)>, executable:Option<(PathBuf,same_file::Handle)> }
+pub(super) struct PrivateArtifacts { directory:Option<tempfile::TempDir>, identity:same_file::Handle, children:Vec<(PathBuf,same_file::Handle)>, executables:Vec<(PathBuf,same_file::Handle)> }
 impl PrivateArtifacts {
- pub(super) fn new()->Result<Self>{let directory=tempfile::Builder::new().prefix("hickory-collector-").tempdir()?;let identity=same_file::Handle::from_path(directory.path())?;Ok(Self{directory:Some(directory),identity,children:vec![],executable:None})}
+ pub(super) fn new()->Result<Self>{let directory=tempfile::Builder::new().prefix("hickory-collector-").tempdir()?;let identity=same_file::Handle::from_path(directory.path())?;Ok(Self{directory:Some(directory),identity,children:vec![],executables:vec![]})}
  pub fn path(&self)->&Path{self.directory.as_ref().unwrap().path()}
  pub fn child(&mut self,name:&str)->Result<PathBuf>{ensure!(Path::new(name).components().count()==1&&matches!(Path::new(name).components().next(),Some(std::path::Component::Normal(_))),"Invalid private collector directory");let path=self.path().join(name);std::fs::create_dir(&path)?;self.children.push((path.clone(),same_file::Handle::from_path(&path)?));Ok(path)}
  pub fn hold_executable(&mut self, path: PathBuf) -> Result<()> {
     self.check()?;
     ensure!(path.parent() == Some(self.path()) && std::fs::symlink_metadata(&path)?.is_file(),
         "Expected a physical test binary in the private collector directory");
-    self.executable = Some((path.clone(), same_file::Handle::from_path(&path)?));
+    self.executables.push((path.clone(), same_file::Handle::from_path(&path)?));
     self.check()
  }
  pub fn check(&self)->Result<()>{for(path,expected)in std::iter::once((self.path(),&self.identity)).chain(self.children.iter().map(|(path,identity)|(path.as_path(),identity))){let metadata=std::fs::symlink_metadata(path)?;ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink()&&same_file::Handle::from_path(path)?==*expected,"Private collector artifact directory changed; report authority is unavailable");}
-    if let Some((path, expected)) = &self.executable {
+    for (path, expected) in &self.executables {
         ensure!(std::fs::symlink_metadata(path)?.is_file() && same_file::Handle::from_path(path)? == *expected,
             "Prepared coverage test binary changed");
     }
@@ -48,7 +48,16 @@ impl PrivateArtifacts {
 }
 impl Drop for PrivateArtifacts {fn drop(&mut self){if self.check().is_err(){if let Some(directory)=self.directory.take(){let _=directory.keep();}}}}
 #[derive(Debug)]
+pub(super) struct GoReplayStep {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub held: std::fs::File,
+    pub report: PathBuf,
+}
+
+#[derive(Debug)]
 pub(super) struct Plan {
+    pub go_replay: Vec<GoReplayStep>,
     pub argv: Vec<String>,
     pub exact_results: bool,
     pub expected_case_ids: Option<std::collections::BTreeSet<String>>,
@@ -239,6 +248,7 @@ pub(super) fn plan(
         record.identity.configuration = serde_json::to_string(original)?;
         record.argv = profile.argv.clone();
         Ok(Plan {
+            go_replay: Vec::new(),
             exact_results:false,
             expected_case_ids: None,
             argv: profile.argv.clone(),
@@ -486,6 +496,7 @@ pub(super) fn automated(
         _ => report,
     };
     Ok(Plan {
+        go_replay: Vec::new(),
         exact_results:false,
             expected_case_ids: None,
         argv,
@@ -553,6 +564,7 @@ fn phpunit_coverage(project: &Path, record: &mut Record, selectors: &[String], p
     record.identity.collector = "phpunit-cobertura".into();
     record.identity.configuration = "phpunit:project-configuration:line".into();
     Ok(Plan {
+        go_replay: Vec::new(),
         argv,
         exact_results: false,
         expected_case_ids: None,
@@ -791,6 +803,7 @@ fn busted_luacov(
     record.identity.collector = "busted-luacov".into();
     record.identity.configuration = "busted-luacov:workspace-snapshot:line".into();
     Ok(Plan {
+        go_replay: Vec::new(),
         argv,
         exact_results: selection.is_some(),
         expected_case_ids: None,
@@ -960,7 +973,7 @@ fn minitest_coverage(
     record.argv = argv.clone();
     record.identity.collector = "minitest-ruby-coverage".into();
     record.identity.configuration = "minitest-ruby-coverage:workspace-snapshot:line".into();
-    Ok(Plan { argv, exact_results: false, expected_case_ids, artifacts: Some(private),
+    Ok(Plan { go_replay: Vec::new(), argv, exact_results: false, expected_case_ids, artifacts: Some(private),
         format: "lcov".into(), report, result, finish: vec![], version })
 }
 
@@ -1019,6 +1032,7 @@ fn bats_kcov(
     record.identity.collector = "bats-kcov".into();
     record.identity.configuration = "bats-kcov:workspace-bash-line-reachability".into();
     Ok(Plan {
+        go_replay: Vec::new(),
         argv,
         exact_results: false,
         expected_case_ids: None,

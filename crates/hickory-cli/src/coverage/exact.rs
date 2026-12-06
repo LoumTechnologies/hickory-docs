@@ -146,97 +146,129 @@ async fn prepare_mtp(
     current.notes = format!("Failed-only MSTest rerun of {}. Original evidence is retained independently.", previous.id);
     Ok(plan)
 }
-// Retained Go failures can replay after a save when the current package
-// still binds each name to the same declaration file.
+// Compile and list one package at a time. One global Go filter could
+// otherwise run a passing test in another package with the same name.
 async fn prepare_go(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
     scope: &crate::serve::resource_inputs::RootIdentity,
 ) -> Result<commands::Plan> {
     ensure!(previous.identity.collector == "go-coverprofile",
         "Failed run did not use the Go coverage collector");
-    ensure!(previous.manifest.is_none(), "Failed-only Go replay currently requires a package run");
-    let package = results::go_package(&previous.output)?;
     let sources_changed = previous.identity.source_hashes != current.identity.source_hashes;
-    let mut names = BTreeMap::new();
+    let mut plan = commands::automated(root, project, current, &[])?;
+    let native = current.manifest.as_deref()
+        .map(|manifest| validate_coverage_manifest(root, manifest, &current.identity.source_hashes)).transpose()?;
+    let go_scope = native.as_ref().map(|(inventory, plan)| {
+        commands::GoCoverageScope::checked(root, project, inventory, plan, &current.identity.source_hashes)
+    }).transpose()?;
+    let artifacts = plan.artifacts.as_mut().context("Go reruns require a private collector directory")?;
+    let scratch = artifacts.path().to_owned();
+    let held = std::fs::File::open(project)?;
+    ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(project)?,
+        "Go project directory changed before selection");
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    let listing = runner::execute_held_with_go_scope(
+        &commands::go_test_files(go_scope.as_ref()), project, None, &held, Some(&scratch), go_scope.as_ref(),
+    ).await?;
+    ensure!(listing.code == Some(0), "Go failed-case package listing failed: {}", listing.text);
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    let packages = if let Some(go_scope) = &go_scope {
+        results::GoPackageFiles::selected(&listing.text, &go_scope.module_dirs)?
+    } else {
+        let package = results::go_package(&previous.output)?;
+        BTreeMap::from([(package.clone(), results::GoPackageFiles::checked(&listing.text, project, &package)?)])
+    };
+    let mut groups = BTreeMap::<&str, BTreeMap<String, Option<&str>>>::new();
+    let mut expected = std::collections::BTreeSet::new();
     for case in previous.tests.iter().filter(|case| case.status == "failed") {
         let name = case.runner_name.as_ref().context("Go failure lacks a native name")?;
+        let (package, _) = case.id.split_once("::").context("Go failure lacks a package identity")?;
+        let prefix = format!("{package}::");
+        ensure!(case.id == results::go_case_id(package, name, 1) && expected.insert(case.id.clone())
+            && previous.tests.iter().filter(|other| other.id.starts_with(&prefix)
+                && other.runner_name.as_ref() == Some(name)).count() == 1,
+            "The failed Go test name is ambiguous within its package");
         ensure!(name.len() <= 256 && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-            && !previous.tests.iter().any(|other| other.runner_name.as_deref().is_some_and(|child| {
-                child.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))
-            })), "Exact Go failed-only replay requires top-level cases without recorded subtests");
-        ensure!(previous.tests.iter().filter(|other| other.runner_name.as_deref() == Some(name)).count() == 1,
-            "The failed Go test name is ambiguous");
+            && !previous.tests.iter().filter(|other| other.id.starts_with(&prefix))
+                .any(|other| other.runner_name.as_deref().is_some_and(|child| {
+                    child.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))
+                })), "Exact Go failed-only replay requires top-level cases without recorded subtests");
         let path = case.path.as_deref().filter(|path| case.line.is_some_and(|line| line > 0)
             && previous.identity.source_hashes.contains_key(*path));
         ensure!(!sources_changed || path.is_some(),
             "Go replay after a save requires a retained declaration link for every failed case");
-        names.insert(name.clone(), path);
+        groups.entry(package).or_default().insert(name.clone(), path);
     }
-    ensure!(!names.is_empty() && names.len() <= 128, "Exact Go reruns require one to 128 failed test names");
-    let name_pattern = names.keys().map(|name| regex::escape(name)).collect::<Vec<_>>().join("|");
-    let filter = format!("^({name_pattern})$");
-    let mut plan = commands::automated(root, project, current, &[])?;
-    let artifacts = plan.artifacts.as_mut().context("Go reruns require a private collector directory")?;
-    let scratch = artifacts.path().to_owned();
-    let coverage = artifacts.child("go-coverage-data")?;
-    let binary = scratch.join(format!("go-tests{}", std::env::consts::EXE_SUFFIX));
-    let held = std::fs::File::open(project)?;
-    ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(project)?,
-        "Go package directory changed before selection");
-    let execute = |argv: Vec<String>| {
-        let held = &held;
-        let scratch = &scratch;
-        async move {
-            scope.check(root).map_err(anyhow::Error::msg)?;
-            let observed = runner::execute_held(&argv, project, None, Some(held), Some(scratch)).await?;
-            ensure!(observed.code == Some(0), "Go failed-case preparation failed: {}", observed.text);
-            scope.check(root).map_err(anyhow::Error::msg)?;
-            Ok::<_, anyhow::Error>(observed.text)
+    ensure!(!expected.is_empty() && expected.len() <= 128, "Exact Go reruns require one to 128 failed test names");
+    let mut steps = Vec::new();
+    for (index, (package, names)) in groups.into_iter().enumerate() {
+        let files = packages.get(package).context("A failed Go package is outside the current selection")?;
+        let cwd = files.directory();
+        let held = std::fs::File::open(cwd)?;
+        ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(cwd)?,
+            "Go package directory changed before selection");
+        let execute = |argv: Vec<String>| {
+            let held = &held;
+            let scratch = &scratch;
+            let go_scope = go_scope.as_ref();
+            async move {
+                scope.check(root).map_err(anyhow::Error::msg)?;
+                let observed = runner::execute_held_with_go_scope(&argv, cwd, None, held, Some(scratch), go_scope).await?;
+                ensure!(observed.code == Some(0), "Go failed-case preparation failed: {}", observed.text);
+                scope.check(root).map_err(anyhow::Error::msg)?;
+                Ok::<_, anyhow::Error>(observed.text)
+            }
+        };
+        let name_pattern = names.keys().map(|name| regex::escape(name)).collect::<Vec<_>>().join("|");
+        let filter = format!("^({name_pattern})$");
+        if sources_changed {
+            let declarations = files.declarations(root, &current.identity.source_hashes)?;
+            for (name, previous_file) in &names {
+                let found = declarations.get(name).map(Vec::as_slice);
+                ensure!(matches!(found, Some([(path, _)]) if Some(path.as_str()) == *previous_file),
+                    "Go test {name} no longer has one declaration in its original file. Run the current package instead.");
+            }
         }
-    };
-    let listing = execute(commands::go_test_files(None)).await?;
-    let current_package = results::GoPackageFiles::checked(&listing, project, &package)?;
-    if sources_changed {
-        let declarations = current_package.declarations(root, &current.identity.source_hashes)?;
-        for (name, previous_file) in &names {
-            let found = declarations.get(name).map(Vec::as_slice);
-            ensure!(matches!(found, Some([(path, _)]) if Some(path.as_str()) == *previous_file),
-                "Go test {name} no longer has one declaration in its original file. Run the current package instead.");
+        let coverage = artifacts.child(&format!("go-data-{index}"))?;
+        let report = scratch.join(format!("go-profile-{index}"));
+        let binary = scratch.join(format!("go-tests-{index}{}", std::env::consts::EXE_SUFFIX));
+        let executable = binary.to_str().context("Go test binary path must be UTF-8")?;
+        execute(["go", "test", "-c", "-overlay=", "-trimpath=false", "-cover", "-covermode=set", "-o", executable, "."]
+            .into_iter().map(str::to_owned).collect()).await?;
+        artifacts.hold_executable(binary.clone())?;
+        if sources_changed {
+            let escaped_package = regex::escape(&package);
+            let symbols = format!(r"^(?:{escaped_package}|{escaped_package}_test)\.({name_pattern})$");
+            let listing = execute(vec!["go".into(), "tool".into(), "objdump".into(), "-s".into(), symbols, executable.into()]).await?;
+            let locations = crate::test_debug_sessions::go_test_symbol_locations(&listing).collect::<Vec<_>>();
+            for (name, original) in &names {
+                let file = root.join(original.context("Missing retained Go declaration")?);
+                let mut matching = locations.iter().filter(|(symbol, _)| *symbol == name);
+                ensure!(matching.next().is_some_and(|(_, path)| *path == file) && matching.next().is_none(),
+                    "Compiled Go test {name} does not uniquely resolve to its original declaration file");
+            }
         }
+        let coverdir = format!("-test.gocoverdir={}", coverage.display());
+        let listing = execute(vec![executable.into(), format!("-test.list={filter}")]).await?;
+        artifacts.check()?;
+        // Listing runs without coverage counters so the run starts fresh. An
+        // instrumented binary can report this warning during listing.
+        let listed = listing.lines().map(str::trim)
+            .filter(|line| !line.is_empty() && *line != "warning: GOCOVERDIR not set, no coverage data emitted")
+            .collect::<Vec<_>>();
+        ensure!(listed.len() == names.len() && listed.iter().copied().collect::<std::collections::BTreeSet<_>>() == names.keys().map(String::as_str).collect(),
+            "The compiled Go test filter did not list exactly the failed cases");
+        let argv = vec!["go".into(), "tool".into(), "test2json".into(), "-p".into(), package.into(),
+            executable.into(), "-test.v=test2json".into(), "-test.count=1".into(), format!("-test.run={filter}"),
+            coverdir, format!("-test.coverprofile={}", report.display())];
+        steps.push(commands::GoReplayStep { argv, cwd: cwd.to_owned(), held, report });
     }
-    let executable = binary.to_str().context("Go test binary path must be UTF-8")?;
-    execute(["go", "test", "-c", "-overlay=", "-trimpath=false", "-cover", "-covermode=set", "-o", executable, "."]
-        .into_iter().map(str::to_owned).collect()).await?;
-    artifacts.hold_executable(binary.clone())?;
-    if sources_changed {
-        let escaped_package = regex::escape(&package);
-        let symbols = format!(r"^(?:{escaped_package}|{escaped_package}_test)\.({name_pattern})$");
-        let listing = execute(vec!["go".into(), "tool".into(), "objdump".into(), "-s".into(), symbols, executable.into()]).await?;
-        let locations = crate::test_debug_sessions::go_test_symbol_locations(&listing).collect::<Vec<_>>();
-        for (name, original) in &names {
-            let file = root.join(original.context("Missing retained Go declaration")?);
-            let mut matching = locations.iter().filter(|(symbol, _)| *symbol == name);
-            ensure!(matching.next().is_some_and(|(_, path)| *path == file) && matching.next().is_none(),
-                "Compiled Go test {name} does not uniquely resolve to its original declaration file");
-        }
-    }
-    let coverdir = format!("-test.gocoverdir={}", coverage.display());
-    let listing = execute(vec![executable.into(), format!("-test.list={filter}")]).await?;
-    artifacts.check()?;
-    // Listing runs without coverage counters so the run starts fresh. An
-    // instrumented binary can report this warning during listing.
-    let listed = listing.lines().map(str::trim)
-        .filter(|line| !line.is_empty() && *line != "warning: GOCOVERDIR not set, no coverage data emitted")
-        .collect::<Vec<_>>();
-    ensure!(listed.len() == names.len() && listed.iter().copied().collect::<std::collections::BTreeSet<_>>() == names.keys().map(String::as_str).collect(),
-        "The compiled Go test filter did not list exactly the failed cases");
     ensure!(snapshot(root)? == current.identity.source_hashes, "Saved source changed after Go selection; refresh and retry");
-    plan.argv = vec!["go".into(), "tool".into(), "test2json".into(), "-p".into(), package.clone(),
-        executable.into(), "-test.v=test2json".into(), "-test.count=1".into(), format!("-test.run={filter}"),
-        coverdir, format!("-test.coverprofile={}", plan.report.display())];
-    plan.expected_case_ids = Some(names.keys().map(|name| results::go_case_id(&package, name, 1)).collect());
+    plan.argv = steps[0].argv.clone();
+    plan.expected_case_ids = Some(expected);
     current.argv = plan.argv.clone();
-    current.notes = format!("Failed-only rerun of {} using one compiled Go package", previous.id);
+    current.notes = format!("Failed-only rerun of {} across {} compiled Go packages", previous.id, steps.len());
+    plan.go_replay = steps;
     Ok(plan)
 }
 
