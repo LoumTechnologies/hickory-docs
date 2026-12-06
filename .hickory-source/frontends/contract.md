@@ -389,6 +389,12 @@ execution runs the goal with its execution-specific rules across the selected
 reactor and presents positioned findings in Problems. Columns on lines containing tabs remain unverified.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
+The Packages popover on **libs.versions.toml** shows Gradle's saved versions,
+library and plugin aliases, bundle membership, and rich constraints. Shared
+version entries list the aliases that use them. Review a literal version
+change using the exact versions entry and apply it to a source draft.
+Inspection and review run without Gradle.
+
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
 Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs
 the test task across the selected build and shows Gradle’s results in the terminal.

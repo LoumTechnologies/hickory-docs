@@ -241,6 +241,18 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                 source_extensions: &["java", "kt", "kts"],
             }),
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["libs.versions.toml"],
+            read: |_, source| gradle_catalog_packages(source),
+            read_restore: |_| None,
+            restore_command: |_, _, _| Ok(None),
+            resolve_command: None,
+            check_updates: None,
+            update_report: None,
+            shared_versions: None,
+            edit: |_| Some(edit_gradle_catalog_version),
+        },
     ],
 };
 
@@ -1978,4 +1990,184 @@ fn maven_package_review_keeps_literal_xml_and_refuses_shared_versions() {
     assert!(added.contains("<m:artifactId>added</m:artifactId>"));
     assert_eq!(review(&added, &PackageEdit::Remove { name: "example:added".into() }).unwrap(), pom);
     assert!(review(pom, &PackageEdit::Remove { name: "example:app".into() }).unwrap().contains(""));
+}
+fn gradle_catalog_entries<'a>(
+    catalog: &'a toml::Value, section: &str,
+) -> impl Iterator<Item = (&'a String, &'a toml::Value)> + use<'a> {
+    catalog.get(section).and_then(toml::Value::as_table).into_iter().flatten()
+}
+
+fn gradle_catalog_alias(name: &str) -> String {
+    name.replace(['_', '-'], ".")
+}
+
+fn gradle_catalog_references(catalog: &toml::Value) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut references = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for section in ["libraries", "plugins"] {
+        for (name, declaration) in gradle_catalog_entries(catalog, section) {
+            if let Some(reference) = declaration.get("version").and_then(|entry| entry.get("ref"))
+                .and_then(toml::Value::as_str)
+            {
+                references.entry(gradle_catalog_alias(reference)).or_default().push(format!("{section}.{name}"));
+            }
+        }
+    }
+    references
+}
+
+fn gradle_catalog_constraint(value: &toml::Value, conditions: &mut Vec<String>) -> Option<String> {
+    if let Some(version) = value.as_str() { return Some(version.into()); }
+    for (key, label) in [("strictly", "Strictly"), ("require", "Requires"), ("prefer", "Prefers")] {
+        if let Some(version) = value.get(key).and_then(toml::Value::as_str) {
+            conditions.push(format!("{label} {version}"));
+        }
+    }
+    if let Some(rejected) = value.get("reject").and_then(toml::Value::as_array) {
+        conditions.extend(rejected.iter().filter_map(toml::Value::as_str).map(|version| format!("Rejects {version}")));
+    }
+    if value.get("rejectAll").and_then(toml::Value::as_bool) == Some(true) {
+        conditions.push("Rejects all versions".into());
+    }
+    None
+}
+
+fn gradle_catalog_packages(source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    let catalog: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
+    let references = gradle_catalog_references(&catalog);
+    let mut versions = std::collections::BTreeMap::new();
+    let mut packages = Vec::new();
+    for (name, version) in gradle_catalog_entries(&catalog, "versions") {
+        let normalized = gradle_catalog_alias(name);
+        anyhow::ensure!(versions.insert(normalized.clone(), version).is_none(), "Ambiguous Gradle version catalog alias");
+        let mut conditions = references.get(&normalized).into_iter().flatten()
+            .map(|consumer| format!("Used by {consumer}")).collect();
+        let requirement = gradle_catalog_constraint(version, &mut conditions);
+        packages.push(ProjectPackage { name: format!("versions.{name}"), requirement, conditions });
+    }
+    for section in ["libraries", "plugins"] {
+        for (name, entry) in gradle_catalog_entries(&catalog, section) {
+            let mut conditions = Vec::new();
+            let requirement = if let Some(coordinate) = entry.as_str() {
+                let mut parts = coordinate.splitn(3, ':');
+                if let (Some(group), Some(artifact), Some(version)) = (parts.next(), parts.next(), parts.next()) {
+                    conditions.push(format!("{group}:{artifact}"));
+                    Some(version.into())
+                } else {
+                    conditions.push(coordinate.into());
+                    None
+                }
+            } else {
+                let field = |key| entry.get(key).and_then(toml::Value::as_str);
+                if let Some(module) = field("module").or_else(|| field("id")) {
+                    conditions.push(module.to_owned());
+                } else if let (Some(group), Some(artifact)) = (field("group"), field("name")) {
+                    conditions.push(format!("{group}:{artifact}"));
+                }
+                entry.get("version").and_then(|version| {
+                    if let Some(reference) = version.get("ref").and_then(toml::Value::as_str) {
+                        conditions.push(format!("Uses versions.{reference}"));
+                        versions.get(&gradle_catalog_alias(reference))
+                            .and_then(|version| gradle_catalog_constraint(version, &mut conditions))
+                    } else {
+                        gradle_catalog_constraint(version, &mut conditions)
+                    }
+                })
+            };
+            packages.push(ProjectPackage { name: format!("{section}.{name}"), requirement, conditions });
+        }
+    }
+    for (name, members) in gradle_catalog_entries(&catalog, "bundles") {
+        let conditions = members.as_array().into_iter().flatten().filter_map(toml::Value::as_str)
+            .map(|member| format!("libraries.{member}")).collect();
+        packages.push(ProjectPackage { name: format!("bundles.{name}"), requirement: None, conditions });
+    }
+    Ok(packages)
+}
+
+fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let (name, version) = match change {
+        PackageEdit::Set { name, version } => (name, Some(version.as_str())),
+        PackageEdit::Remove { name } => (name, None),
+    };
+    let alias = name.strip_prefix("versions.").context("Choose a shared catalog version as versions.<alias>")?;
+    ensure!(!alias.is_empty() && alias.len() <= 255 && alias.bytes().all(|byte|
+        byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)), "Enter a literal Gradle version alias");
+    ensure!(version.is_none_or(|value| !value.trim().is_empty() && value.len() <= 512
+        && !value.chars().any(char::is_control)), "Enter a literal Gradle version");
+    let text = source.trim_start_matches('\u{feff}');
+    let document = toml_edit::Document::parse(text)?;
+    let table = document.get("versions");
+    let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let (range, replacement) = match (version, entry) {
+        (Some(version), Some((_, item))) => {
+            ensure!(item.as_str().is_some(), "Edit this rich version constraint in the catalog");
+            let span = item.span().context("The Gradle version has no source position")?;
+            let replacement = if text[span.clone()].starts_with('\'') && !version.contains('\'') {
+                format!("'{version}'")
+            } else { serde_json::to_string(version)? };
+            (span, replacement)
+        }
+        (Some(version), None) => {
+            let key = serde_json::to_string(alias)?;
+            let value = serde_json::to_string(version)?;
+            let line = format!("{key} = {value}{newline}");
+            if let Some(table) = table {
+                let start = table.as_table().and_then(toml_edit::Table::span)
+                    .context("Add this version directly to its catalog table")?.start;
+                ensure!(text[start..].starts_with("[versions]"), "Add this version directly to its catalog table");
+                match text[start..].find('\n') {
+                    Some(offset) => (start + offset + 1..start + offset + 1, line),
+                    None => (text.len()..text.len(), format!("{newline}{line}")),
+                }
+            } else {
+                let gap = if text.ends_with('\n') { "" } else { newline };
+                (text.len()..text.len(), format!("{gap}{newline}[versions]{newline}{line}"))
+            }
+        }
+        (None, Some((key, item))) => {
+            let saved: toml::Value = toml::from_str(text)?;
+            ensure!(!gradle_catalog_references(&saved).contains_key(&gradle_catalog_alias(alias)),
+                "Remove the library and plugin references before removing this shared version");
+            ensure!(item.as_str().is_some() && table.and_then(toml_edit::Item::as_table).is_some(),
+                "Remove this version directly from its catalog table");
+            let start = key.span().context("The Gradle version key has no source position")?.start;
+            let end = item.span().context("The Gradle version has no source position")?.end;
+            (whole_source_line(text, start..end), String::new())
+        }
+        (None, None) => anyhow::bail!("This catalog does not declare that version alias"),
+    };
+    let mut revised = text.to_owned();
+    revised.replace_range(range, &replacement);
+    let rows = gradle_catalog_packages(&revised)?;
+    let changed = rows.iter().find(|row| row.name == *name);
+    ensure!(changed.map(|row| row.requirement.as_deref()) == version.map(Some),
+        "The catalog edit did not change the selected version");
+    Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
+}
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_reads_refs_and_guards_shared_version_edits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[versions]\r\ncore-version = '1.0' # keep\r\nrich = { strictly = '[2,3[', prefer = '2.1' }\r\n[libraries]\r\ncore = { module = 'example:core', version.ref = 'core_version' }\r\n[plugins]\r\ntool = { id = 'example.tool', version.ref = 'core-version' }\r\n[bundles]\r\nmain = ['core']\r\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let row = |name| reading.packages.iter().find(|package| package.name == name).unwrap();
+    assert_eq!(row("libraries.core").requirement.as_deref(), Some("1.0"));
+    assert_eq!(row("versions.core-version").conditions, ["Used by libraries.core", "Used by plugins.tool"]);
+    assert_eq!(row("versions.rich").conditions, ["Strictly [2,3[", "Prefers 2.1"]);
+    assert_eq!(row("bundles.main").conditions, ["libraries.core"]);
+    let edit = |change: &PackageEdit| project_package_edit(&root, manifest, &reading.manifest_hash, change);
+    let (_, updated) = edit(&PackageEdit::Set { name: "versions.core-version".into(), version: "2.0".into() }).unwrap();
+    assert_eq!(updated, source.replace("'1.0'", "'2.0'"));
+    assert!(edit(&PackageEdit::Remove { name: "versions.core-version".into() }).is_err());
+    assert!(edit(&PackageEdit::Set { name: "versions.rich".into(), version: "3.0".into() }).is_err());
+    let (_, added) = edit(&PackageEdit::Set { name: "versions.new".into(), version: "3.0".into() }).unwrap();
+    let removed = edit_gradle_catalog_version(&root, manifest, &added, &PackageEdit::Remove { name: "versions.new".into() }).unwrap();
+    assert_eq!(removed, source);
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
