@@ -200,7 +200,48 @@ async fn real_collectors_retain_automated_results_and_coverage() {
 <a id="f-19d841a0c554-real_manual_browser_collects_only_paths_exercised_after_start"></a>
 ### `real_manual_browser_collects_only_paths_exercised_after_start`
 
+The Busted discovery witness checks a top-level declaration alongside a nested
+case. It prints a fake case line during setup to prove discovery reads the
+private event artifact. A body marker confirms the runner's list mode stubs
+execution, and replay checks the resulting identity against the native result.
+
 <storycode:copy id="f-19d841a0c554-real_manual_browser_collects_only_paths_exercised_after_start">
+#[tokio::test]
+#[ignore = "requires Busted, LuaCov and its LCOV reporter on PATH"]
+async fn real_busted_top_level_cases_discover_and_replay_with_source_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("spec")).unwrap();
+    std::fs::write(root.join("app.lua"), "return function() return 42 end").unwrap();
+    let source = r#"local app = require("app")
+print("spec/app_spec.lua:1: fake listing")
+it("top-level case", function() print("BODY RAN"); assert.equals(41, app()) end)
+describe("scope", function()
+  it("nested case", function() assert.equals(42, app()) end)
+end)
+"#;
+    std::fs::write(root.join("spec/app_spec.lua"), source).unwrap();
+    let invoke = |action| dispatch(&root, req(json!({"action":action,"path":".","language":"lua"})));
+    let listing = invoke("discover").await.unwrap();
+    let cases = listing["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "{listing}");
+    assert!(!listing["output"].as_str().unwrap().contains("BODY RAN"));
+    let top = cases.iter().find(|case| case["runner_name"] == "top-level case").unwrap();
+    assert_eq!(top["path"], "spec/app_spec.lua");
+    assert_eq!(top["line"], 3);
+    let started = invoke("run").await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    let failed = run["tests"].as_array().unwrap().iter().find(|case| case["status"] == "failed").unwrap();
+    assert_eq!(failed["id"], top["id"]);
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "failed", "{replay}");
+    assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
+    assert_eq!(replay["tests"][0]["id"], top["id"]);
+    assert!(!replay["evidence"].is_null());
+}
+
 #[tokio::test]
 #[ignore = "requires Busted, LuaCov and its LCOV reporter on PATH"]
 async fn real_lua_busted_preserves_failed_run_coverage_and_source_mapping() {

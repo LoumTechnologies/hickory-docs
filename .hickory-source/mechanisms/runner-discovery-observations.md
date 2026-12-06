@@ -229,6 +229,14 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         }
         #[cfg(not(unix))]
         bail!("Structured VSTest discovery is unavailable on this engine host");
+    } else if uses_busted_luacov(language) {
+        let artifacts = commands::PrivateArtifacts::new()?;
+        let report = artifacts.path().join("busted-cases.json");
+        let argv = commands::busted_discovery(&artifacts, &report)?;
+        let output = runner::execute_held(&argv, project, None, Some(&held), Some(artifacts.path())).await?;
+        ensure!(output.code == Some(0), "Busted discovery failed: {}", output.text);
+        let raw = artifacts.read(&report, 8 * 1024 * 1024)?;
+        (results::structured_cases(&raw, &metadata, true)?, output.text, "runner")
     } else if uses_phpunit(language) {
         let artifacts = commands::PrivateArtifacts::new()?;
         let report = artifacts.path().join("phpunit-tests.xml");

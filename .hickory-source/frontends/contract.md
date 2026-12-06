@@ -84,7 +84,10 @@ blocked the stale jump while retaining the editor, caret and saved source.
 
 Busted result links use the runner's original declaration path and line. The
 coverage collector and runner discovery assign the same identity from the file
-and qualified name, preserving names that coincide in different files.
+and qualified name, preserving names that coincide in different files. Discovery
+observes Busted’s list events, including top-level declarations, while Busted
+stubs test bodies and hooks. The engine uses the private case report for source
+locations.
 
 Failed-only reruns use fresh saved runner discovery and admit the selected
 file, name and declaration-line tuples during Busted registration. A real

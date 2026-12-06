@@ -213,13 +213,6 @@ pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<Tes
             })
             .collect();
     }
-    if uses_busted_luacov(language) {
-        return text.lines().filter_map(|row| {
-            let (location, name) = row.split_once(": ")?;
-            let (path, line) = location.rsplit_once(':')?;
-            Some(test(name.into(), "discovered", String::new(), Some(path.into()), Some(line.parse().ok()?), metadata))
-        }).collect();
-    }
     if uses_vstest_coverlet(language) {
         return text
             .split("The following Tests are available:")
@@ -654,6 +647,28 @@ pub(super) fn parse(
     parse_native(language, raw, output, metadata, project, false)
 }
 
+/// Busted listings carry declarations while execution reports must carry outcomes.
+pub(super) fn structured_cases(raw: &str, metadata: &Config, discovery: bool) -> Result<Vec<TestResult>> {
+    let value: Value = serde_json::from_str(raw)?;
+    ensure!(value["version"] == 1, "Unsupported test result artifact");
+    let cases = value["cases"].as_array().context("Missing structured case results")?;
+    return cases.iter().map(|row| {
+        let name = row["name"].as_str().context("Missing structured case name")?;
+        let status = if discovery {
+            "discovered"
+        } else {
+            row["status"].as_str().filter(|status| matches!(*status, "passed" | "failed" | "skipped"))
+                .context("Unknown structured case outcome")?
+        };
+        let path = row["path"].as_str().map(str::to_owned);
+        let line = row["line"].as_u64().and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0);
+        let output = row["message"].as_str().unwrap_or_default().into();
+        let mut result = test(name.into(), status, output, path, line, metadata);
+        result.duration_ms = row["duration_ms"].as_f64().and_then(milliseconds);
+        Ok(result)
+    }).collect()
+}
+
 pub(super) fn parse_mtp(raw: &str, output: &str, metadata: &Config, project: &Path) -> Result<Vec<TestResult>> {
     parse_native("csharp", raw, output, metadata, project, true)
 }
@@ -689,20 +704,7 @@ fn parse_native(
             .collect());
     }
     if uses_busted_luacov(language) || uses_minitest_coverage(language) {
-        let value: Value = serde_json::from_str(raw)?;
-        ensure!(value["version"] == 1, "Unsupported test result artifact");
-        let cases = value["cases"].as_array().context("Missing structured case results")?;
-        return cases.iter().map(|row| {
-            let name = row["name"].as_str().context("Missing structured case name")?;
-            let status = row["status"].as_str().filter(|status| matches!(*status, "passed" | "failed" | "skipped"))
-                .context("Unknown structured case outcome")?;
-            let path = row["path"].as_str().map(str::to_owned);
-            let line = row["line"].as_u64().and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0);
-            let output = row["message"].as_str().unwrap_or_default().into();
-            let mut result = test(name.into(), status, output, path, line, metadata);
-            result.duration_ms = row["duration_ms"].as_f64().and_then(milliseconds);
-            Ok(result)
-        }).collect();
+        return structured_cases(raw, metadata, false);
     }
     if language == "go" {
         return go_test_results(output, metadata);

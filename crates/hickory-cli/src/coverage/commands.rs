@@ -88,7 +88,6 @@ pub(super) fn discovery(root: &Path, project: &Path, language: &str) -> Result<V
         // message can otherwise interrupt another project’s case list.
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests", "-m:1"]),
         language if uses_phpunit(language) => hick_plugins::phpunit_project_command(project)?,
-        language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
             let runner = js_runner(project)?;
             if runner == "vitest" {
@@ -457,6 +456,51 @@ fn lua_string(value: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+// Keep --list's stubbed test bodies and hooks. Install the observer when the
+// runner registers its first file, after it has installed the list filter.
+const BUSTED_LIST_REPORTER: &str = r#"
+local busted = require 'busted'
+local path = require 'pl.path'
+local json = require 'dkjson'
+return function(options)
+  local name = require 'busted.outputHandlers.base'().getFullName
+  local cases, installed = {}, false
+  return { subscribe = function()
+    busted.subscribe({'register', 'file'}, function()
+      if not installed then
+        installed = true
+        busted.subscribe({'test', 'end'}, function(element, _, status)
+          if not (options.suppressPending and status == 'pending') then
+            local trace = element.trace or {}
+            local source = trace.source
+            cases[#cases + 1] = {
+              name = name(element), line = trace.currentline,
+              path = source and source:sub(1, 1) == '@' and path.abspath(source:sub(2)) or nil,
+            }
+          end
+          return nil, true
+        end, {priority = 1})
+      end
+      return nil, true
+    end, {priority = 1})
+    busted.subscribe({'exit'}, function()
+      local file = assert(io.open(result_path, 'wb'))
+      assert(file:write(json.encode({version = 1, cases = cases})))
+      assert(file:close())
+      return nil, true
+    end)
+  end }
+end
+"#;
+
+pub(super) fn busted_discovery(artifacts: &PrivateArtifacts, report: &Path) -> Result<Vec<String>> {
+    let handler = artifacts.path().join("busted-list.lua");
+    let result_path = lua_string(report.to_str().context("Busted case list path must be UTF-8")?);
+    std::fs::write(&handler, format!("local result_path = {result_path}\n{BUSTED_LIST_REPORTER}"))?;
+    Ok(strings(&["busted", "--ignore-lua", "--list", "--repeat", "1", "--output",
+        handler.to_str().context("Busted list handler path must be UTF-8")?]))
 }
 
 // Use Busted's native event handler. Assertion traces can point into a
