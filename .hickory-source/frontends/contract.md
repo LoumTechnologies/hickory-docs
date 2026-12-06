@@ -487,6 +487,10 @@ Composer requirement changes go through the shared draft preview. Additions
 default to `require`; updates and removals use the existing declaration group.
 Chromium applied a constraint change to the draft, checked that the manifest
 and lockfile stayed untouched, then saved and restored the offline dependency.
+**Check for package updates** reads Composer's direct-dependency report after
+installation. Chromium showed a newer release from a local Composer repository
+and reviewed its exact version against the saved requirement. Saving the source
+draft changed the constraint while the lockfile stayed at the installed version.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a

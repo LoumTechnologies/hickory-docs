@@ -13,8 +13,16 @@ pub static PLUGIN: Plugin = Plugin {
             read: composer_packages,
             read_restore: |_| Some(composer_installed),
             restore_command: composer_install,
-            check_updates: None,
-            update_report: None,
+            check_updates: Some(composer_check_updates),
+            update_report: Some(PackageUpdateReportProvider {
+                command: composer_update_report,
+                parse: read_composer_updates,
+                updates_exit_code: None,
+                report_on_stderr: false,
+                fold_name: None,
+                can_review: Some(composer_update_can_review),
+                can_review_shared: None,
+            }),
             shared_versions: None,
             edit: |_| Some(edit_composer_requirement),
         },
@@ -77,9 +85,8 @@ fn composer_installed(
     use std::io::Read;
     let cwd = manifest.parent().ok_or_else(|| anyhow::anyhow!("Missing Composer project directory"))?;
     let saved: ComposerManifest = serde_json::from_str(source)?;
-    let relative = Path::new(saved.config.vendor_dir.as_deref().unwrap_or("vendor"));
-    let vendor = composer_local_path(cwd, relative)?;
-    let report = composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer/installed.json"))?;
+    let vendor = composer_vendor_directory(cwd, &saved.config)?;
+    let report = composer_inventory_path(cwd, &vendor)?;
     match report.symlink_metadata() {
         Ok(metadata) => anyhow::ensure!(metadata.is_file(), "Composer installed inventory must be a regular file"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -136,10 +143,23 @@ fn composer_local_path(cwd: &Path, relative: &Path) -> anyhow::Result<std::path:
     Ok(path)
 }
 
-fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+fn composer_vendor_directory(cwd: &Path, config: &ComposerConfig) -> anyhow::Result<std::path::PathBuf> {
+    composer_local_path(cwd, Path::new(config.vendor_dir.as_deref().unwrap_or("vendor")))
+}
+
+fn composer_inventory_path(cwd: &Path, vendor: &Path) -> anyhow::Result<std::path::PathBuf> {
+    composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer/installed.json"))
+}
+
+fn composer_command(
+    manifest: &Path, source: &str, args: &[&str], needs_inventory: bool,
+) -> anyhow::Result<Option<ManifestCommand>> {
     let cwd = manifest.parent().ok_or_else(|| anyhow::anyhow!("Missing Composer project directory"))?;
     let saved: ComposerManifest = serde_json::from_str(source)?;
-    let vendor = composer_local_path(cwd, Path::new(saved.config.vendor_dir.as_deref().unwrap_or("vendor")))?;
+    let vendor = composer_vendor_directory(cwd, &saved.config)?;
+    if needs_inventory && !composer_inventory_path(cwd, &vendor)?.is_file() {
+        return Ok(None);
+    }
     let bin = match saved.config.bin_dir {
         Some(directory) => composer_local_path(cwd, Path::new(&directory))?,
         None => composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("bin"))?,
@@ -153,10 +173,80 @@ fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<O
         }).collect::<anyhow::Result<_>>()?;
     Ok(Some(ManifestCommand {
         cwd: cwd.to_owned(),
-        argv: ["composer", "install", "--no-interaction", "--no-scripts", "--no-plugins"]
-            .into_iter().map(str::to_owned).collect(),
+        argv: std::iter::once("composer").chain(args.iter().copied())
+            .chain(["--no-interaction", "--no-scripts", "--no-plugins"])
+            .map(str::to_owned).collect(),
         env,
     }))
+}
+
+fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    composer_command(manifest, source, &["install"], false)
+}
+
+fn composer_check_updates(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    composer_command(manifest, source, &["outdated", "--direct"], true)
+}
+
+fn composer_update_report(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    composer_command(manifest, source, &["outdated", "--direct", "--format=json"], true)
+}
+
+fn read_composer_updates(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    use anyhow::Context;
+    #[derive(serde::Deserialize)]
+    struct Report {
+        installed: Vec<Row>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Row {
+        name: String,
+        version: String,
+        latest: String,
+        latest_status: String,
+        direct_dependency: bool,
+    }
+    let report: Report = serde_json::from_slice(bytes)
+        .context("Composer did not return a package update report. Check in Terminal for details")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut updates = Vec::new();
+    for row in report.installed {
+        if !row.direct_dependency || row.latest == row.version
+            || !matches!(row.latest_status.as_str(), "update-possible" | "semver-safe-update")
+        {
+            continue;
+        }
+        let name = row.name.to_ascii_lowercase();
+        anyhow::ensure!(name.len() <= 255 && composer_package_name(&name)
+            && [&row.version, &row.latest].iter().all(|version| {
+                !version.trim().is_empty() && version.len() <= 1024 && !version.chars().any(char::is_control)
+            }), "Composer reported invalid package update metadata");
+        anyhow::ensure!(seen.insert(name), "Composer reported the same dependency more than once");
+        updates.push(PackageUpdate {
+            name: row.name,
+            resolved: row.version,
+            latest: row.latest,
+            target: "Direct dependency".to_owned(),
+            case_sensitive_name: false,
+            transitive: false,
+            review_name: None,
+            review_manifest: None,
+        });
+    }
+    Ok(updates)
+}
+
+fn composer_update_can_review(update: &PackageUpdate, declaration: &ProjectPackage) -> bool {
+    matches!(declaration.conditions.first().map(String::as_str), Some("require" | "require-dev"))
+        && semver::Version::parse(update.latest.trim_start_matches('v')).is_ok()
+}
+
+fn composer_package_name(name: &str) -> bool {
+    static PATTERN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$").unwrap()
+    });
+    PATTERN.is_match(name)
 }
 
 fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
@@ -164,9 +254,6 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
         PackageEdit::Set { name, version } => (name, Some(version.as_str())),
         PackageEdit::Remove { name } => (name, None),
     };
-    static PACKAGE_NAME: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$").unwrap()
-    });
     static PLATFORM_NAME: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(php(-64bit|-debug|-ipv6|-zts)?|hhvm|composer(-plugin-api|-runtime-api)?|(ext|lib)-[a-z0-9][a-z0-9_.-]*)$").unwrap()
     });
@@ -175,7 +262,7 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
     let legacy_exact = declarations.iter().any(|item| item.name == *name);
     anyhow::ensure!(name.len() <= 255
         && (canonical == *name || legacy_exact)
-        && (PACKAGE_NAME.is_match(&canonical) || PLATFORM_NAME.is_match(&canonical)),
+        && (composer_package_name(&canonical) || PLATFORM_NAME.is_match(&canonical)),
         "Enter a Composer package or platform requirement name");
     anyhow::ensure!(!declarations.iter().any(|item| item.name.eq_ignore_ascii_case(name) && item.name != *name),
         "Use the exact spelling of the saved Composer requirement");
@@ -227,6 +314,7 @@ mod tests {
 
         let initial = project_packages(&root, manifest).unwrap();
         assert!(matches!(initial.restore, Some(PackageRestoreReading::Missing)));
+        assert!(!initial.can_read_updates && !initial.can_check_updates);
         assert_eq!(initial.packages[1].conditions, ["require-dev"]);
         let command = project_package_restore(&root, manifest, &initial.manifest_hash).unwrap();
         assert_eq!(command.cwd, project);
@@ -237,6 +325,20 @@ mod tests {
         let report = r#"{"packages":[{"name":"fixture/library","version":"1.2.3","require":{"php":"^8","fixture/leaf":"^3"}},{"name":"fixture/leaf","version":"3.4.5"}]}"#;
         std::fs::write(vendor.join("composer/installed.json"), report).unwrap();
         let inventory = project_packages(&root, manifest).unwrap();
+        let (check, provider) = project_package_update_report(&root, manifest, &inventory.manifest_hash).unwrap();
+        assert_eq!(check.argv, ["composer", "outdated", "--direct", "--format=json", "--no-interaction", "--no-scripts", "--no-plugins"]);
+        let wire = br#"{"installed":[
+            {"name":"fixture/TEST","version":"2.1.0","latest":"3.0.0","latest-status":"update-possible","direct-dependency":true},
+            {"name":"fixture/library","version":"1.2.3","latest":"1.3.0","latest-status":"cooldown","direct-dependency":true},
+            {"name":"fixture/leaf","version":"3.4.5","latest":"3.4.6","latest-status":"semver-safe-update","direct-dependency":false}
+        ]}"#;
+        let mut updates = (provider.parse)(&root.join(manifest), &project, wire).unwrap();
+        resolve_package_update_reviews(&root, manifest, &inventory.manifest_hash, provider, &mut updates).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].review_name.as_deref(), Some("fixture/test"));
+        updates[0].latest = "dev-main".to_owned();
+        resolve_package_update_reviews(&root, manifest, &inventory.manifest_hash, provider, &mut updates).unwrap();
+        assert!(updates[0].review_name.is_none());
         let Some(PackageRestoreReading::Available { source, packages }) = inventory.restore else { panic!("missing Composer inventory") };
         assert_eq!(source, "php project/deps/composer/installed.json");
         assert_eq!(packages[0].version, "1.2.3");
