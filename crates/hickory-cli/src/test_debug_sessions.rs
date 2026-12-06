@@ -265,7 +265,7 @@ impl JvmTestRunner {
     ) -> Result<(std::num::NonZeroU16, Self)> {
         use hick_plugins::testing::JvmTestDriver;
         use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::io::BufReader;
         let handoff = tempfile::tempdir()?;
         let helper = handoff.path().join("jdwp-ready");
         let helper_path = helper.to_str().context("The JVM handoff path is not UTF-8")?;
@@ -313,26 +313,9 @@ mv "$0.tmp" "$0.record"
         let transcript = crate::debug_sessions::RunnerOutput::default();
         let captured = transcript.clone();
         let output = tokio::spawn(async move {
-            async fn forward(
-                stream: &mut (impl AsyncBufReadExt + Unpin),
-                captured: &crate::debug_sessions::RunnerOutput,
-                row: fn(String) -> BuildOutput,
-            ) {
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    match (&mut *stream).take(65536).read_until(b'\n', &mut line).await {
-                        Ok(0) | Err(_) => break,
-                        _ => {
-                            let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
-                            captured.push(row(text));
-                        }
-                    }
-                }
-            }
             tokio::join!(
-                forward(&mut stdout, &captured, BuildOutput::Out),
-                forward(&mut stderr, &captured, BuildOutput::Err),
+                forward_runner_output(&mut stdout, &captured, BuildOutput::Out),
+                forward_runner_output(&mut stderr, &captured, BuildOutput::Err),
             );
             loop {
                 let status = observed.lock().unwrap().child.try_wait();
@@ -382,6 +365,26 @@ mv "$0.tmp" "$0.record"
         anyhow::ensure!(host > 0 && host != group && unsafe { libc::getpgid(host) } == group,
             "The test JVM is not a live member of the owned test process group");
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+async fn forward_runner_output(
+    stream: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    captured: &crate::debug_sessions::RunnerOutput,
+    row: fn(String) -> BuildOutput,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut *stream).take(65536).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            _ => {
+                let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
+                captured.push(row(text));
+            }
+        }
     }
 }
 
@@ -628,13 +631,35 @@ async fn prepare_dotnet_argv(
 struct PendingRunner {
     host: std::num::NonZeroU32,
     acknowledgement: tokio::process::ChildStdin,
-    lifetime: RunnerLifetime,
+    child: TestProcess,
+    protocol: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr: tokio::task::JoinSet<()>,
+    transcript: crate::debug_sessions::RunnerOutput,
 }
 
 #[cfg(unix)]
 struct RunnerLifetime {
-    child: TestProcess,
-    _protocol: tokio::io::BufReader<tokio::process::ChildStdout>,
+    _tasks: tokio::task::JoinSet<()>,
+    transcript: crate::debug_sessions::RunnerOutput,
+}
+
+#[cfg(unix)]
+impl Drop for RunnerLifetime {
+    fn drop(&mut self) {
+        self.transcript.finish(None);
+    }
+}
+
+#[cfg(unix)]
+fn vstest_output(line: String) -> BuildOutput {
+    if let Ok(row) = serde_json::from_str::<serde_json::Value>(&line)
+        && row["kind"] == "finished"
+        && row["executed"] == 1
+        && let Some(failed) = row["failed"].as_u64()
+    {
+        return BuildOutput::Out(format!("VSTest · {failed} failed · 1 executed"));
+    }
+    BuildOutput::Out(line)
 }
 
 #[cfg(unix)]
@@ -644,7 +669,7 @@ impl PendingRunner {
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
         let mut child = command.spawn().context("Could not start the test runner helper")?;
@@ -653,7 +678,16 @@ impl PendingRunner {
         let mut protocol = tokio::io::BufReader::new(
             child.stdout.take().context("Test runner output unavailable")?,
         );
+        let mut errors = tokio::io::BufReader::new(
+            child.stderr.take().context("Test runner error output unavailable")?,
+        );
         let mut child = TestProcess { child, pid };
+        let transcript = crate::debug_sessions::RunnerOutput::default();
+        let captured = transcript.clone();
+        let mut stderr = tokio::task::JoinSet::new();
+        stderr.spawn(async move {
+            forward_runner_output(&mut errors, &captured, BuildOutput::Err).await;
+        });
         let mut record = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(40),
@@ -685,7 +719,7 @@ impl PendingRunner {
         Ok(Self {
             host: process_id,
             acknowledgement,
-            lifetime: RunnerLifetime { child, _protocol: protocol },
+            child, protocol, stderr, transcript,
         })
     }
 
@@ -698,14 +732,25 @@ impl PendingRunner {
         scratch: Option<tempfile::TempDir>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         use tokio::io::AsyncWriteExt;
-        let Self { host, mut acknowledgement, mut lifetime } = self;
+        let Self { host, mut acknowledgement, mut child, mut protocol, mut stderr, transcript } = self;
         anyhow::ensure!(
-            lifetime.child.child.try_wait()?.is_none()
+            child.child.try_wait()?.is_none()
                 && unsafe { libc::getpgid(i32::try_from(host.get())?) }
-                    == i32::try_from(lifetime.child.pid)?,
+                    == i32::try_from(child.pid)?,
             "The test host left its runner before debugger configuration"
         );
-        let result = registry.attach_runner(launch, host, lifetime, mapping, sources, scratch).await?;
+        let captured = transcript.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let (_, status) = tokio::join!(
+                forward_runner_output(&mut protocol, &captured, vstest_output),
+                child.child.wait(),
+            );
+            let _ = stderr.join_next().await;
+            captured.finish(status.ok().and_then(|status| status.code()).map(i64::from));
+        });
+        let lifetime = RunnerLifetime { _tasks: tasks, transcript: transcript.clone() };
+        let result = registry.attach_runner(launch, host, lifetime, Some(transcript), mapping, sources, scratch).await?;
         if let Err(error) = acknowledgement.write_all(b"attached\n").await {
             registry.reap(&result.0).await;
             return Err(error).context("The runner ended before debugger acknowledgement");
@@ -809,17 +854,8 @@ mod owned_runner_witness {
         let frames = live.session.stack(stop.thread_id).await.unwrap();
         assert_eq!(frames[0].line, Some(line), "{frames:?}");
         assert!(frames[0].in_document, "{frames:?}");
-        use crate::serve::debug_bridge::{handle, Request as DebugRequest, Response};
-        *live.thread_id.lock().await = Some(stop.thread_id);
-        *live.stopped.lock().await = Some(stop.clone());
-        let generation = *live.stop_generation.lock().await;
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), handle(
-            &registry, workspace, DebugRequest::Step {
-                session: id.clone(), how: hick_dap::Step::Continue, frame: None,
-                stop: Some(generation), thread: Some(stop.thread_id),
-                request_id: Some("continue-test".into()),
-            },
-        )).await.unwrap();
+        use crate::serve::debug_bridge::Response;
+        let result = continue_selected_test(&registry, workspace, &id, &live, stop).await;
         assert!(matches!(result.as_slice(), [
             Response::RunOutput { session, events },
             Response::Finished { session: finished, exit_code: Some(code) },
@@ -832,6 +868,22 @@ mod owned_runner_witness {
         )), "{}", serde_json::to_string(&result).unwrap());
         assert!(live.take_runner_output().is_empty(), "runner rows are delivered once");
         assert!(registry.is_empty().await);
+    }
+
+    async fn continue_selected_test(
+        registry: &Arc<Registry>, workspace: &Path, id: &str, live: &Live, stop: hick_dap::Stopped,
+    ) -> Vec<crate::serve::debug_bridge::Response> {
+        use crate::serve::debug_bridge::{handle, Request as DebugRequest};
+        *live.thread_id.lock().await = Some(stop.thread_id);
+        *live.stopped.lock().await = Some(stop.clone());
+        let generation = *live.stop_generation.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle(
+            registry, workspace, DebugRequest::Step {
+                session: id.to_owned(), how: hick_dap::Step::Continue, frame: None,
+                stop: Some(generation), thread: Some(stop.thread_id),
+                request_id: Some("continue-test".into()),
+            },
+        )).await.unwrap()
     }
 
 
@@ -892,7 +944,7 @@ mod owned_runner_witness {
                 line: 7, condition: None, hit_condition: None, log_message: None,
             }],
         }];
-        let registry = Registry::new();
+        let registry = Arc::new(Registry::new());
         let (id, live, _) = start_test_with_sources(
             &registry, admitted.launch, &sources, &mut |_| {},
         ).await.unwrap();
@@ -900,7 +952,17 @@ mod owned_runner_witness {
         let frames = live.session.stack(stop.thread_id).await.unwrap();
         assert_eq!(frames[0].line, Some(7));
         assert!(frames[0].in_document);
-        registry.stop(&id).await.unwrap();
+        use crate::serve::debug_bridge::Response;
+        let result = continue_selected_test(&registry, &workspace, &id, &live, stop).await;
+        assert!(matches!(result.as_slice(), [
+            Response::RunOutput { session, events },
+            Response::Finished { session: finished, exit_code: Some(1) },
+        ] if session == &id && finished == &id
+            && events.iter().any(|row| row["category"] == "stderr"
+                && row["text"].as_str().is_some_and(|line| line.contains("Assert.Equal")))
+            && events.iter().any(|row| row["text"] == "VSTest · 1 failed · 1 executed\n")
+            && events.iter().all(|row| row["text"].as_str().is_none_or(|line| !line.contains("selection widened")))
+        ), "{}", serde_json::to_string(&result).unwrap());
         assert!(registry.is_empty().await);
     }
     #[tokio::test]

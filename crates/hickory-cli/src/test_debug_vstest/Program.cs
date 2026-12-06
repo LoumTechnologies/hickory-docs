@@ -42,7 +42,7 @@ try
     if (selected.Length != 1)
         throw new InvalidOperationException("Expected one VSTest case at the selected source declaration.");
 
-    var run = new Run(runOnly);
+    var run = new Run();
     if (runOnly)
     {
         wrapper.RunTests(selected, settings, run);
@@ -57,7 +57,7 @@ try
         throw new InvalidOperationException("VSTest did not complete exactly one test.");
     Console.WriteLine(JsonSerializer.Serialize(new { kind = "finished", executed = 1,
         failed = statistics[TestOutcome.Failed] }));
-    return runOnly && statistics[TestOutcome.Failed] != 0 ? 1 : 0;
+    return statistics[TestOutcome.Failed] != 0 ? 1 : 0;
 }
 catch (Exception error)
 {
@@ -180,14 +180,14 @@ sealed class Host : ITestHostLauncher2, IDisposable
     }
 }
 
-sealed class Run(bool reportFailures) : ITestRunEventsHandler
+sealed class Run : ITestRunEventsHandler
 {
     private bool reportedFailure;
     public TestRunCompleteEventArgs? Complete { get; private set; }
     public int LaunchProcessWithDebuggerAttached(TestProcessStartInfo info) => throw new NotSupportedException();
     public void HandleTestRunStatsChange(TestRunChangedEventArgs? change)
     {
-        if (!reportFailures || reportedFailure || change?.NewTestResults is null)
+        if (reportedFailure || change?.NewTestResults is null)
             return;
         foreach (var result in change.NewTestResults)
         {

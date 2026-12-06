@@ -1860,6 +1860,9 @@ typed VSTest preparation plan for a saved named declaration in a single-target
 project on Unix. It uses the shared engine and debugger session through the
 existing test Debug action. Windows and multi-target projects need separate
 admission and verification.
+On Continue, the debugger transcript includes the selected VSTest case
+summary and assertion diagnostics, and its process receipt uses the
+observed VSTest helper exit.
 
 The .NET 10 structured runner probe exercised VSTest's source locations and
 custom test host launcher with xUnit. Passing a single matching native case

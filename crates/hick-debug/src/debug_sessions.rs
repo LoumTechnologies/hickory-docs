@@ -635,6 +635,7 @@ impl Registry {
         launch: Launch,
         process_id: std::num::NonZeroU32,
         runner: impl Send + 'static,
+        output: Option<RunnerOutput>,
         mapping: Arc<Mapping>,
         sources: &[hick_dap::SourceBreakpoints],
         scratch: Option<tempfile::TempDir>,
@@ -643,7 +644,7 @@ impl Registry {
         let (session, statuses) = Session::attach_to_owned_process(
             launch, process_id, mapping, &[], sources, self.terminals.clone(),
         ).await?;
-        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), None, None).await
+        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), output, None).await
     }
 
     pub async fn attach_java_runner(
@@ -935,7 +936,7 @@ mod tests {
         let ownership = Arc::new(());
         let live_runner = Arc::downgrade(&ownership);
         let result = registry.attach_runner(
-            launch, std::num::NonZeroU32::new(1).unwrap(), ownership, mapping, &[], None,
+            launch, std::num::NonZeroU32::new(1).unwrap(), ownership, None, mapping, &[], None,
         ).await;
         assert!(result.is_err());
         assert!(live_runner.upgrade().is_none());
