@@ -52,5 +52,34 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.bundle()
 
 
+    def test_github_bundle_binds_clean_revision_and_only_selected_png(self):
+        self.report["tested_revision"] = "a" * 40
+        self.report["before"] = self.report["after"] = dict(head="a" * 40, dirty=False)
+        event = self.run / "event.json"
+        event.write_text(json.dumps({"pull_request": {
+            "number": 41, "head": {"sha": "b" * 40},
+            "base": {"sha": "c" * 40, "repo": {"full_name": "customer/repo"}},
+        }}))
+        arguments = ["customer/repo", "228", "2", "a" * 40, event]
+        image = export.base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVQYV2NgAAAAAgABP4y1aAAAAABJRU5ErkJggg==")
+        (self.run / "failure.png").write_bytes(image)
+        self.report["checks"][0]["screenshot"] = "failure.png"
+        self.report["checks"][0]["inputs"] = {"fixture.txt": "d" * 64}
+        (self.run / "report.json").write_text(json.dumps(self.report))
+
+        self.assertNotIn("screenshot", export.bundle(self.run, self.selection, arguments)["checks"][0])
+        self.selection["include_screenshot"] = True
+        value = export.bundle(self.run, self.selection, arguments)
+        self.assertEqual(value["tested_revision"], "a" * 40)
+        self.assertEqual(value["github"], dict(repository="customer/repo", pr="41", run="228",
+            attempt="2", head_revision="b" * 40, base_revision="c" * 40))
+        self.assertEqual(value["checks"][0]["inputs"], {"fixture.txt": "d" * 64})
+        self.assertEqual(value["checks"][0]["screenshot"]["sha256"], export.hashlib.sha256(image).hexdigest())
+        (self.run / "failure.png").write_text("<svg>not an image/png</svg>")
+        with self.assertRaisesRegex(ValueError, "not a PNG"):
+            export.bundle(self.run, self.selection, arguments)
+        with self.assertRaisesRegex(ValueError, "clean tested"):
+            export.bundle(self.run, self.selection, [*arguments[:3], "e" * 40, event])
+
 if __name__ == "__main__":
     unittest.main()

@@ -59213,6 +59213,56 @@ The entry below owns this output. Its metadata is separate from semantic verific
     "ci/checks/publication.json": {
       "source": ".hickory-source/guarantees/embedding/publication-is-bound-to-reviewed-inputs/contract.md"
     },
+    "ci/checks/pr-preview.json": {
+      "source": ".hickory-source/ci.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-pr-preview-check"
+      ]
+    },
+    "ci/pr-policy.json": {
+      "source": ".hickory-source/ci.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-pr-preview-policy"
+      ]
+    },
+    "ci/pr-preview.json": {
+      "source": ".hickory-source/ci.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-pr-preview-selection"
+      ]
+    },
+    "scripts/ci-pr-preview.py": {
+      "source": ".hickory-source/ci.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-pr-preview-verifier"
+      ]
+    },
+    "ci/pr-export-rows.txt": {
+      "source": ".hickory-source/ci.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-pr-preview-rows"
+      ]
+    },
     "ci/policy.json": {
       "source": ".hickory-source/ci.md"
     },

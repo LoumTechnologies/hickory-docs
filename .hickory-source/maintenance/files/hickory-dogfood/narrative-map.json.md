@@ -14,6 +14,41 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "ci-pr-preview-check",
+      "output": "ci/checks/pr-preview.json",
+      "page": ".hickory-source/ci.md",
+      "symbol": "ci-pr-preview-check",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "ci-pr-preview-policy",
+      "output": "ci/pr-policy.json",
+      "page": ".hickory-source/ci.md",
+      "symbol": "ci-pr-preview-policy",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "ci-pr-preview-selection",
+      "output": "ci/pr-preview.json",
+      "page": ".hickory-source/ci.md",
+      "symbol": "ci-pr-preview-selection",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "ci-pr-preview-verifier",
+      "output": "scripts/ci-pr-preview.py",
+      "page": ".hickory-source/ci.md",
+      "symbol": "ci-pr-preview-verifier",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "ci-pr-preview-rows",
+      "output": "ci/pr-export-rows.txt",
+      "page": ".hickory-source/ci.md",
+      "symbol": "ci-pr-preview-rows",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "coverage-recorded-stage-witness",
       "output": "crates/hickory-cli/tests/serve_blame.rs",
       "page": ".hickory-source/mechanisms/crates/hickory-cli/tests/serve_blame.rs.md",

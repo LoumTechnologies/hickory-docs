@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "definitions": ["ci/checks/pr-preview.json"],
+  "required": ["pr-export-preview"]
+}

@@ -13,6 +13,18 @@ it("rejects tampered source and duplicate check identities", async () => {
   await expect(decodeCiPublication({ ...publication, checks: [{ ...publication.checks[0], source: "changed" }] })).rejects.toThrow("hash");
   await expect(decodeCiPublication({ ...publication, checks: [publication.checks[0], publication.checks[0]] })).rejects.toThrow("Invalid");
 });
+it("refuses old or unmatched evidence for an exact GitHub check link", async () => {
+  const revision = "c".repeat(40);
+  const target = { repository: "customer/repo", pr: "12", revision, run: "81", attempt: "1" };
+  const github = { repository: target.repository, pr: target.pr, run: target.run, attempt: target.attempt,
+    head_revision: "d".repeat(40), base_revision: "e".repeat(40) };
+  const evidence = { ...publication, github, base_revision: revision, tested_revision: revision };
+  await expect(decodeCiPublication(evidence, target)).resolves.toBe(evidence);
+  await expect(decodeCiPublication(publication, target)).rejects.toThrow("requested PR");
+  await expect(decodeCiPublication(evidence, { ...target, revision: "f".repeat(40) })).rejects.toThrow("requested PR");
+  await expect(decodeCiPublication(evidence, { ...target, attempt: "2" })).rejects.toThrow("requested PR");
+});
+
 it("keeps historical results separate from a disposable draft", () => {
   render(<CiPublicationView publication={publication} />);
   const document = screen.getByLabelText("Document") as HTMLTextAreaElement;

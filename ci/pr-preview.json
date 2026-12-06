@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "checks": ["pr-export-preview"],
+  "include_logs": true,
+  "include_screenshot": true
+}

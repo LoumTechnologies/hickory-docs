@@ -49,6 +49,15 @@ def load_plan(root, policy_path):
             if not owner.is_file() or not inside(root, check["cwd"]).is_dir():
                 raise ValueError("Owner or working directory is unavailable")
             hashes[check["owner"]] = sha(owner.read_bytes())
+            inputs = check.get("inputs", [])
+            if not isinstance(inputs, list) or any(not isinstance(item, str) for item in inputs):
+                raise ValueError("Check inputs must be an explicit file list")
+            for item in inputs:
+                hashes[item] = sha(inside(root, item).read_bytes())
+            capture = check.get("failure_screenshot")
+            if capture is not None and (not isinstance(capture, str) or not re.fullmatch(r"[a-z][a-z0-9-]*\.png", capture)):
+                raise ValueError("Expected a simple PNG filename for the failure capture")
+            check["definition"] = filename
             argv = check["argv"]
             if not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a or "\0" in a for a in argv):
                 raise ValueError("Check needs a nonempty argv")
@@ -106,6 +115,9 @@ def git_state(root):
 def execute(root, plan, hashes, destination):
     destination.mkdir(parents=True, exist_ok=False)
     before = git_state(root)
+    for path, expected in hashes.items():
+        if sha(inside(root, path).read_bytes()) != expected:
+            raise ValueError("Declared input changed after planning")
     documents = {}
     for check in plan:
         source = inside(root, check["owner"]).read_bytes()
@@ -132,15 +144,22 @@ def execute(root, plan, hashes, destination):
     try:
         for check in plan:
             identity = check["id"]
-            argv = [sys.executable if a == "{python}" else a for a in check["argv"]]
-            result = dict(id=identity, owner=check["owner"], argv=argv, cwd=check["cwd"],
+            artifacts = destination / (identity + ".artifacts")
+            argv = [sys.executable if a == "{python}" else str(artifacts) if a == "{artifacts}" else a
+                    for a in check["argv"]]
+            result = dict(id=identity, owner=check["owner"], argv=argv,
+                          declared_argv=check["argv"], cwd=check["cwd"],
                           assertion=check["assertion"], needs=check["needs"],
-                          timeout_seconds=check["timeout_seconds"], started_at=timestamp())
+                          timeout_seconds=check["timeout_seconds"], started_at=timestamp(),
+                          inputs={item: hashes[item] for item in check.get("inputs", [])},
+                          definition_sha256=hashes[check["definition"]])
             started = time.monotonic()
             if any(outcomes[n] != "passed" for n in check["needs"]):
                 result["status"] = "blocked"
             else:
                 result.update(stdout=identity + ".stdout.log", stderr=identity + ".stderr.log")
+                if "{artifacts}" in check["argv"]:
+                    artifacts.mkdir()
                 with (destination / result["stdout"]).open("wb") as out, (destination / result["stderr"]).open("wb") as err:
                     try:
                         process = subprocess.Popen(argv, cwd=inside(root, check["cwd"]),
@@ -164,6 +183,9 @@ def execute(root, plan, hashes, destination):
                             raise
                     except OSError as error:
                         result.update(status="unavailable", error=str(error))
+            screenshot = check.get("failure_screenshot")
+            if result["status"] == "failed" and screenshot and (artifacts / screenshot).is_file():
+                result["screenshot"] = (artifacts / screenshot).relative_to(destination).as_posix()
             result.update(finished_at=timestamp(), elapsed_seconds=round(time.monotonic() - started, 3))
             outcomes[identity] = result["status"]
             report["checks"].append(result)
@@ -186,15 +208,16 @@ def main():
     parser.add_argument("--policy", default="ci/policy.json")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--site-output", type=Path, help="Export this run as a standalone static site")
+    parser.add_argument("--receipt-output", type=Path, help="New directory for this run's retained evidence")
     args = parser.parse_args()
-    if args.site_output and not args.execute:
-        raise ValueError("--site-output requires --execute")
+    if (args.site_output or args.receipt_output) and not args.execute:
+        raise ValueError("Output options require --execute")
     root = Path(__file__).resolve().parents[1]
     plan, hashes = load_plan(root, args.policy)
     if not args.execute:
         print(json.dumps({"checks": plan, "definition_hashes": hashes}, indent=2))
         return 0
-    destination = root / "target/literate-ci" / uuid.uuid4().hex
+    destination = args.receipt_output.resolve() if args.receipt_output else root / "target/literate-ci" / uuid.uuid4().hex
     print("Results: " + str(destination), flush=True)
     report = execute(root, plan, hashes, destination)
     if args.site_output:

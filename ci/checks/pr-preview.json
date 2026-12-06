@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "pr-export-preview",
+      "owner": ".hickory-source/ci.md",
+      "cwd": ".",
+      "argv": ["{python}", "scripts/ci-pr-preview.py", "ci/pr-export-rows.txt", "{artifacts}"],
+      "inputs": ["scripts/ci-pr-preview.py", "ci/pr-export-rows.txt"],
+      "failure_screenshot": "failure.png",
+      "needs": [],
+      "assertion": "exit-zero",
+      "timeout_seconds": 30
+    }
+  ]
+}

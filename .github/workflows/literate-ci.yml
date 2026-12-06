@@ -1,10 +1,21 @@
 name: Literate CI pilot
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/literate-ci.yml
+      - ci/pr-export-rows.txt
+      - ci/checks/pr-preview.json
+      - ci/pr-policy.json
+      - ci/pr-preview.json
+      - scripts/ci-pr-preview.py
+      - scripts/literate-ci.py
+      - scripts/export-ci-site.py
 permissions:
   contents: read
 jobs:
   selected-checks:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,3 +31,44 @@ jobs:
           name: literate-ci-${{ github.sha }}-${{ github.run_attempt }}
           path: target/literate-ci/
           if-no-files-found: error
+  pr-preview:
+    name: Literate PR evidence
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Execute the named PR verifier
+        id: verifier
+        run: |
+          python3 scripts/literate-ci.py --execute --policy ci/pr-policy.json --receipt-output "$RUNNER_TEMP/hickory-pr-run"
+      - name: Select the revision-bound preview
+        if: always()
+        run: |
+          python3 scripts/export-ci-site.py --run "$RUNNER_TEMP/hickory-pr-run" \
+            --selection ci/pr-preview.json --bundle-output "$RUNNER_TEMP/hickory-pr-evidence.json" \
+            --github-pr "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$GITHUB_EVENT_PATH"
+      - uses: actions/upload-artifact@v4
+        id: artifact
+        if: always()
+        with:
+          name: literate-pr-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hickory-pr-evidence.json
+          if-no-files-found: error
+      - name: Link the check to its evidence
+        if: always() && steps.artifact.outcome == 'success'
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            printf '## Literate PR evidence\n\n'
+            printf 'Tested merge candidate: `%s`\n\n' "$GITHUB_SHA"
+            printf '1. [Download selected evidence](%s) and extract the JSON.\n' "$ARTIFACT_URL"
+            printf '2. [Open the Hickory reader](https://hickorydocs.com/ci.html?repository=%s&pr=%s&revision=%s&run=%s&attempt=%s) and select the JSON.\n' "$GITHUB_REPOSITORY" "$PR_NUMBER" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_STEP_SUMMARY"
