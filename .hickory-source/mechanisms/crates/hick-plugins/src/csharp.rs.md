@@ -13,6 +13,12 @@ This page owns the output construction and the explained fragments below. Source
 
 The C# plugin: declarations only. The host owns each protocol and process.
 
+The Packages reader looks up the nearest workspace `Directory.Build.props`
+because MSBuild reads it before defaulting its restore output directory.
+Literal relative paths can refer to a sibling artifact directory. The path
+must stay inside the workspace and the saved graph must still name the
+selected project as its owner.
+
 Projects Analyze forces a fresh analyzer-enabled compilation of the
 selected .NET configuration. It uses the saved restore state and the same
 workspace checks as Build. When the compiler reports an entire source span,
@@ -936,20 +942,76 @@ fn edit_package_reference(
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
 }
 
+fn nuget_assets_path(root: &Path, directory: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::{Context, ensure};
+    use std::io::Read;
+    // MSBuild automatically imports the nearest Directory.Build.props.
+    // Inspect only its literal path settings inside this workspace.
+    let mut configured = None;
+    for ancestor in directory.ancestors().take_while(|path| path.starts_with(root)) {
+        let props = ancestor.join("Directory.Build.props");
+        let metadata = match std::fs::symlink_metadata(&props) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_file() && !metadata.file_type().is_symlink() && props.canonicalize()? == props,
+            "NuGet restore path settings must be an ordinary workspace file");
+        const LIMIT: u64 = 1024 * 1024;
+        let mut source = String::new();
+        std::fs::File::open(&props)?.take(LIMIT + 1).read_to_string(&mut source)?;
+        ensure!(source.len() as u64 <= LIMIT, "NuGet restore path settings exceed the inspection limit");
+        let document = managed_project_root(&source)?;
+        let properties = document.root_element().children().filter(|node| node.has_tag_name("PropertyGroup"))
+            .flat_map(|group| group.children()).filter(roxmltree::Node::is_element);
+        for name in ["MSBuildProjectExtensionsPath", "BaseIntermediateOutputPath"] {
+            let mut matching = properties.clone().filter(|node| node.tag_name().name().eq_ignore_ascii_case(name));
+            if let Some(property) = matching.next_back() {
+                ensure!(property.attribute("Condition").is_none()
+                    && property.parent().is_some_and(|group| group.attribute("Condition").is_none()),
+                    "NuGet restore path depends on an MSBuild condition");
+                configured = Some(property.text().context("NuGet restore path is empty")?.trim().to_owned());
+                break;
+            }
+        }
+        break;
+    }
+    let configured = configured.as_deref().unwrap_or("obj");
+    ensure!(!configured.is_empty() && !configured.starts_with(['/', '\\'])
+        && !configured.chars().any(|ch| ch.is_control() || ":$%@*?;<>|\"".contains(ch)),
+        "NuGet restore path must be a literal workspace-relative directory");
+    let mut assets = directory.to_owned();
+    let mut descended = false;
+    for segment in configured.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                ensure!(!descended && assets != root && assets.pop(),
+                    "NuGet restore path must stay within the workspace");
+            }
+            segment => {
+                descended = true;
+                assets.push(segment);
+            }
+        }
+    }
+    Ok(assets.join("project.assets.json"))
+}
+
 fn restored_packages(
-    _: &std::path::Path, project: &std::path::Path, _: &str,
+    root: &std::path::Path, project: &std::path::Path, _: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
     use std::io::Read;
     use anyhow::Context;
-    let assets = project.parent().context("The project directory is unavailable")?
-        .join("obj/project.assets.json");
+    let directory = project.parent().context("The project directory is unavailable")?;
+    let assets = nuget_assets_path(root, directory)?;
     let metadata = match std::fs::symlink_metadata(&assets) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink() && assets.canonicalize()? == assets,
-        "Restore output must be an ordinary file in the project directory");
+        "Restore output must be an ordinary workspace file");
     const LIMIT: u64 = 32 * 1024 * 1024;
     let mut contents = Vec::new();
     std::fs::File::open(&assets)?.take(LIMIT + 1).read_to_end(&mut contents)?;
@@ -2054,6 +2116,48 @@ mod source_scope_tests {
         let result = crate::project_packages(&root, manifest).unwrap();
         assert_eq!(result.packages[0].name, "Declared");
         assert!(matches!(result.restore, Some(PackageRestoreReading::Unavailable { .. })));
+    }
+
+    #[test]
+    fn nuget_reads_literal_workspace_restore_paths_without_evaluating_msbuild() {
+        use crate::PackageRestoreReading;
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("lib/Lib.csproj");
+        let project = root.join(manifest);
+        std::fs::create_dir_all(project.parent().unwrap().join("obj")).unwrap();
+        std::fs::write(&project, "<Project />").unwrap();
+        let props = root.join("Directory.Build.props");
+        std::fs::write(&props, "<Project><PropertyGroup><BaseIntermediateOutputPath>../artifacts/</BaseIntermediateOutputPath></PropertyGroup></Project>").unwrap();
+        let assets = root.join("artifacts/project.assets.json");
+        std::fs::create_dir(assets.parent().unwrap()).unwrap();
+        let report = serde_json::json!({
+            "project": { "restore": { "projectPath": project } },
+            "targets": { "net10.0": { "Custom.Package/1.0.0": { "type": "package" } } }
+        });
+        std::fs::write(&assets, report.to_string()).unwrap();
+        std::fs::write(project.parent().unwrap().join("obj/project.assets.json"), "old").unwrap();
+        let read = || crate::project_packages(&root, manifest).unwrap().restore;
+        let Some(PackageRestoreReading::Available { packages, .. }) = read() else { panic!("Missing custom restore graph"); };
+        assert_eq!(packages[0].name, "Custom.Package");
+        let local_props = project.parent().unwrap().join("Directory.Build.props");
+        std::fs::write(&local_props, "<Project><PropertyGroup><BaseIntermediateOutputPath>missing</BaseIntermediateOutputPath><MSBuildProjectExtensionsPath>../artifacts</MSBuildProjectExtensionsPath></PropertyGroup></Project>").unwrap();
+        assert!(matches!(read(), Some(PackageRestoreReading::Available { .. })));
+        std::fs::write(&local_props, "<Project />").unwrap();
+        assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
+        std::fs::remove_file(local_props).unwrap();
+
+        for value in ["../../outside/", "$(Configuration)/"] {
+            std::fs::write(&props, format!("<Project><PropertyGroup><MSBuildProjectExtensionsPath>{value}</MSBuildProjectExtensionsPath></PropertyGroup></Project>")).unwrap();
+            assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(assets.parent().unwrap(), root.join("linked")).unwrap();
+            std::fs::write(&props, "<Project><PropertyGroup><MSBuildProjectExtensionsPath>../linked/</MSBuildProjectExtensionsPath></PropertyGroup></Project>").unwrap();
+            assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
+        }
     }
 
     #[test]

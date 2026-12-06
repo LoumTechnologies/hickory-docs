@@ -603,8 +603,9 @@ reading. A rendered browser check opened a C# package list containing a
 conditional version range and a reference with an omitted version. The
 editor retained its geometry, and the workspace had no restore artifacts
 after inspection.
-When matching project assets exist at the default NuGet path,
-the package list also offers a collapsed reading of saved resolved versions,
+When matching project assets exist at the default NuGet path or a literal
+workspace path set by the nearest workspace `Directory.Build.props`, the
+package list offers a collapsed reading of saved resolved versions,
 including transitives and the target framework or runtime. Missing or invalid
 restore output leaves the authored declarations readable. Expand a restored
 package’s dependencies to see what it requires and which packages require it.
