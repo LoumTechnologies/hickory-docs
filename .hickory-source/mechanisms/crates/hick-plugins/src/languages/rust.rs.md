@@ -41,7 +41,12 @@ pub static PLUGIN: Plugin = Plugin {
                 command: cargo_manifest_build,
                 rebuild: None,
                 clean: Some(cargo_manifest_clean),
-                artifact_commands: &[],
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: |source| toml::from_str::<toml::Value>(source)
+                        .is_ok_and(|manifest| cargo_literal_package(&manifest).is_some()),
+                    command: cargo_manifest_pack,
+                }],
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
             }),
@@ -375,6 +380,52 @@ fn cargo_manifest_build(root: &Path, path: &Path, source: &str, _: Option<&Proje
     let argv = ["cargo", "build", "--manifest-path", path, "--message-format=short", "--color=never"]
         .map(str::to_owned).to_vec();
     Ok((cwd, argv).into())
+}
+
+// Pack takes its identity from the selected saved package. An explicit
+// literal selector keeps the workspace's default-members out of the request.
+// Cargo performs its normal archive verification in the package staging area.
+fn cargo_manifest_pack(
+    root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = cargo_workspace_directory(root, path, source)?;
+    let manifest: toml::Value = toml::from_str(source)?;
+    let package = cargo_literal_package(&manifest).context("The saved Cargo manifest does not name a literal package")?;
+    let path = path.to_str().context("The Cargo manifest path is not UTF-8")?;
+    let mut argv = ["cargo", "package", "--manifest-path", path, "--allow-dirty", "--color=never"]
+        .map(str::to_owned).to_vec();
+    argv.push(format!("--package={package}"));
+    Ok((cwd, argv).into())
+}
+
+fn cargo_literal_package(manifest: &toml::Value) -> Option<&str> {
+    manifest.get("package").and_then(|table| table.get("name")).and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty() && !name.starts_with('-')
+            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_pack_targets_only_the_saved_workspace_package() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = Path::new("Cargo.toml");
+    let member = Path::new("member/Cargo.toml");
+    let source = "[package]\nname = 'example-kit'\nversion = '1.2.3'\n";
+    std::fs::create_dir(root.join("member")).unwrap();
+    std::fs::write(root.join(workspace), "[workspace]\nmembers = ['member']\n").unwrap();
+    std::fs::write(root.join(member), source).unwrap();
+    assert!(!project_membership(&root, workspace).unwrap().can_pack);
+    let reading = project_membership(&root, member).unwrap();
+    assert!(reading.can_pack);
+    let command = project_members_build_operation(&root, member, &reading.manifest_hash, None, ProjectBuildOperation::Pack).unwrap();
+    assert_eq!(command.cwd, root);
+    assert_eq!(command.argv, ["cargo", "package", "--manifest-path", root.join(member).to_str().unwrap(),
+        "--allow-dirty", "--color=never", "--package=example-kit"]);
+    std::fs::write(root.join(member), source.replace("example-kit", "example*")).unwrap();
+    assert!(!project_membership(&root, member).unwrap().can_pack);
+    assert!(project_members_build_operation(&root, member, &reading.manifest_hash, None, ProjectBuildOperation::Pack).is_err());
 }
 
 fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -1018,17 +1069,13 @@ and serializes cleanup against other project builds in the open folder.
 fn cargo_manifest_clean(
     root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
 ) -> anyhow::Result<ManifestCommand> {
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     let cwd = cargo_workspace_directory(root, path, source)?;
     let doc: toml::Value = toml::from_str(source)?;
     let scope = if doc.get("workspace").is_some() {
         "--workspace".to_owned()
     } else {
-        let package = doc.get("package").and_then(|table| table.get("name"))
-            .and_then(toml::Value::as_str).context("The saved Cargo manifest does not name a package")?;
-        ensure!(!package.is_empty() && !package.starts_with('-')
-            && package.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
-            "The Cargo package name cannot be used as a literal selector");
+        let package = cargo_literal_package(&doc).context("The saved Cargo manifest does not name a literal package")?;
         format!("--package={package}")
     };
     let path = path.to_str().context("The Cargo manifest path is not UTF-8")?;

@@ -302,6 +302,12 @@ and exclusion. The editor reviews the TOML draft before the ordinary Save.
 Build uses Cargo's default package selection, and short rustc errors and
 warnings appear in Problems. A precise jump converts the compiler's column
 against the saved bytes that established the build location.
+
+**Pack** on a package's `Cargo.toml` creates and verifies the selected crate
+with `cargo package`, even when the workspace has a different default member.
+Cargo reports the package and verification result in the terminal and writes
+the archive to its package output directory. Pack can use saved changes
+that have yet to be committed.
 Go offers Build and Rebuild in Projects on `go.work` and `go.mod`. A workfile
 build compiles the declared modules. Projects can add and remove saved modules
 through draft review on go.work. Add raises the workspace's Go version when a
@@ -600,7 +606,7 @@ characters. An error in generated Python can also open its authored Markdown.
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to
 `dist`. The project terminal shows build progress and backend errors.
-Existing artifacts and ignore rules are left in place.
+Unrelated output files and existing ignore rules stay in place.
 
 For a uv-managed Python project, **Check for package updates** shows newer
 index versions from the saved dependency graph in the Packages popover.
