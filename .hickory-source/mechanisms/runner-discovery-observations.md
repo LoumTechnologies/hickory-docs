@@ -58,19 +58,78 @@ cases we keep the full native ID and use its method name for the link. A
 single declaration can supply a location to many distinct cases. Apply the
 shared source mapper to every provider's stable locations. A mapping error
 leaves the provider's case listing and generated-file locations readable.
+For a directory with one .NET project, discovery can enrich the existing
+native listing with source locations from the built VSTest assembly. Every
+preparation command uses the held project directory and private output.
+An unsupported project, ambiguous case or unavailable adapter location
+leaves the standard listing usable. Discovery used to authorize
+execution keeps its original selection proof.
+
 Go pairs the names reported by the built test package with its active test
 files, so declarations excluded by build constraints cannot claim a link.
 
 Plan through the existing provider, then observe the real runner between two saved snapshots. The fingerprint binds workspace, project, language, captured bytes and reported names/locations. The listing does not become execution authority or a test result. Capture the physical root before planning and hold the project directory through execution. If that root disappears or is replaced, retain the observed names and output as historical, clear location claims, and avoid reading replacement source to bless an equal-byte listing.
 
 <ui:copy id="runner-discovery-observation-1">
+#[cfg(unix)]
+async fn attach_vstest_source(
+    project: &Path, files: &BTreeMap<String, String>, root: &Path,
+    scope: &crate::serve::resource_inputs::RootIdentity, held: &std::fs::File,
+    artifacts: &commands::PrivateArtifacts, tests: &mut [TestResult],
+) -> Result<()> {
+    let names = files.keys().filter_map(|path| {
+        let path = root.join(path);
+        (path.parent() == Some(project)).then_some(path)
+    }).collect::<Vec<_>>();
+    if names.iter().any(|path| matches!(path.extension().and_then(|ext| ext.to_str()), Some("sln" | "slnx"))) {
+        return Ok(());
+    }
+    let mut manifests = names.iter().filter(|path| matches!(path.extension().and_then(|ext| ext.to_str()),
+        Some("csproj" | "fsproj" | "vbproj")));
+    let Some(manifest) = manifests.next().filter(|_| manifests.next().is_none()) else { return Ok(()) };
+    let manifest = Path::new(manifest.file_name().context("Missing .NET project filename")?);
+    let execute = |argv: Vec<String>| async move {
+        scope.check(root).map_err(anyhow::Error::msg)?;
+        artifacts.check()?;
+        let output = runner::execute_held(&argv, project, None, Some(held), Some(artifacts.path())).await?;
+        ensure!(output.code == Some(0), "Structured VSTest discovery command failed");
+        scope.check(root).map_err(anyhow::Error::msg)?;
+        artifacts.check()?;
+        Ok::<_, anyhow::Error>(output.text)
+    };
+    let mut argv = crate::test_debug_sessions::prepare_vstest_assembly(manifest, artifacts.path(), execute).await?;
+    argv.push("--list".into());
+    let output = execute(argv).await?;
+    let mut frames = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["kind"] == "discovered" && row["version"] == 1);
+    let frame = frames.next().context("Structured VSTest result unavailable")?;
+    ensure!(frames.next().is_none(), "Multiple structured VSTest results");
+    let mut locations = BTreeMap::new();
+    for case in frame["cases"].as_array().context("Missing VSTest cases")? {
+        let Some(id) = case["id"].as_str() else { continue };
+        let location = case["path"].as_str().zip(case["line"].as_u64().and_then(|line| u32::try_from(line).ok()));
+        locations.entry(id).and_modify(|value| *value = None).or_insert(location);
+    }
+    let mut counts = BTreeMap::new();
+    for test in tests.iter() { *counts.entry(test.id.clone()).or_insert(0) += 1; }
+    for test in tests {
+        if counts.get(&test.id) == Some(&1)
+            && let Some(Some((path, line))) = locations.get(test.id.as_str())
+        {
+            test.path = Some((*path).into());
+            test.line = Some(*line);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn inspect(root: &Path, project: &Path, language: &str) -> Result<Value> {
     let scope=crate::serve::resource_inputs::RootIdentity::bind(root);
-    inspect_scoped(root,project,language,&scope).await
+    observe(root, project, language, &scope, None, true).await
 }
-pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None).await}
-pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors)).await}
-async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>)->Result<Value>{
+pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,false).await}
+pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),false).await}
+async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,_include_vstest_locations:bool)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
     let held=std::fs::File::open(project)?;
@@ -96,7 +155,14 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         let output = runner::execute_held(&command, project, None,Some(&held),Some(artifacts.path())).await?;
         ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
         artifacts.check()?;
-        (results::discover(language, &output.text, &metadata), output.text, "runner")
+        let mut tests = results::discover(language, &output.text, &metadata);
+        #[cfg(unix)]
+        if _include_vstest_locations && uses_vstest_coverlet(language) && !tests.is_empty()
+            && let Err(error) = attach_vstest_source(project, &before, root, scope, &held, &artifacts, &mut tests).await
+        {
+            tracing::debug!(%error, "Structured VSTest source locations unavailable");
+        }
+        (tests, output.text, "runner")
     };
     let original=scope.check(root).is_ok();
     let after = if original{snapshot(root)?}else{BTreeMap::new()};

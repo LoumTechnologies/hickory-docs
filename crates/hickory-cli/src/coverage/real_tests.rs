@@ -699,6 +699,13 @@ async fn real_csharp_discovery_failed_coverage_and_failed_only_rerun(){
  std::fs::write(root.join("Tests.md"),author).unwrap();
  let before=snapshot(&root).unwrap();
  let listing=dispatch(&root,req(json!({"action":"discover","path":".","language":"csharp"}))).await.unwrap();assert_eq!(listing["tests"].as_array().unwrap().iter().map(|test|test["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>(),std::collections::BTreeSet::from(["App.Positive","App.Negative"]));assert!(!events.exists(),"Discovery executed a test body");
+ #[cfg(unix)]
+ {
+     let listed = listing["tests"].as_array().unwrap().iter().find(|test| test["id"] == "App.Negative").unwrap();
+     assert_eq!(listed["path"], "App.cs", "{listing}");
+     assert_eq!(listed["line"], 1, "{listing}");
+     assert_eq!(listing["mappings"]["App.cs"]["1"], json!({"path":"Tests.md","line":4}), "{listing}");
+ }
  let started=dispatch(&root,req(json!({"action":"run","path":".","language":"csharp"}))).await.unwrap();let failed=finished(&root,started["id"].as_str().unwrap()).await;assert_eq!(failed["status"],"failed","{failed}");assert_eq!(failed["tests"].as_array().unwrap().len(),2);assert_eq!(failed["tests"].as_array().unwrap().iter().filter(|test|test["status"]=="failed").count(),1);assert!(failed["evidence"]["report"]["files"].as_object().unwrap().contains_key("Product/Code.cs"));
  let failed_case=failed["tests"].as_array().unwrap().iter().find(|test|test["status"]=="failed").unwrap();
  assert_eq!(failed_case["path"],"App.cs","{failed_case}");

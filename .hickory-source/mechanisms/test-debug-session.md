@@ -846,6 +846,62 @@ async fn prepare_dotnet_runner(
 }
 
 #[cfg(unix)]
+pub(crate) async fn prepare_vstest_assembly<F>(
+    project: &Path,
+    scratch: &Path,
+    execute: impl Fn(Vec<String>) -> F,
+) -> Result<Vec<String>>
+where
+    F: std::future::Future<Output = Result<String>>,
+{
+    let project = project.to_str().context(".NET project path must be UTF-8")?;
+    let artifacts = scratch.join("vstest-project");
+    let helper_dir = scratch.join("vstest-helper");
+    let helper_output = scratch.join("vstest-helper-output");
+    std::fs::create_dir(&helper_dir)?;
+    let helper_project = helper_dir.join("Hickory.TestDebug.VSTest.csproj");
+    std::fs::write(&helper_project, include_str!("test_debug_vstest/Hickory.TestDebug.VSTest.csproj"))?;
+    std::fs::write(helper_dir.join("Program.cs"), include_str!("test_debug_vstest/Program.cs"))?;
+
+    let properties = execute(vec!["dotnet".into(), "msbuild".into(), project.into(), "-nologo".into(),
+        format!("-p:ArtifactsPath={}", artifacts.display()),
+        "-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath".into(),
+    ]).await?;
+    let properties: serde_json::Value = serde_json::from_str(&properties)
+        .context("Could not read the selected .NET project's MSBuild properties")?;
+    let property = |name: &str| -> Result<&str> {
+        properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
+    };
+    anyhow::ensure!(
+        property("IsTestProject")? == "true" && !property("TargetFramework")?.is_empty()
+            && property("TargetFrameworks")?.is_empty(),
+        "Choose a single-target VSTest project"
+    );
+    let assembly = PathBuf::from(property("TargetPath")?);
+    anyhow::ensure!(assembly.starts_with(&artifacts), "MSBuild selected an assembly outside its scratch output");
+    let console = PathBuf::from(property("MSBuildToolsPath")?).join("vstest.console.dll");
+    anyhow::ensure!(console.is_file(), "The selected .NET SDK does not supply VSTest");
+
+    execute(vec!["dotnet".into(), "build".into(), project.into(), "--artifacts-path".into(),
+        artifacts.to_str().context("Artifact path must be UTF-8")?.into(),
+        "--nologo".into(), "--disable-build-servers".into()]).await?;
+    let assembly = assembly.canonicalize().context(".NET test assembly was not produced")?;
+    anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
+        "The built .NET test assembly escaped its scratch output");
+
+    execute(vec!["dotnet".into(), "build".into(),
+        helper_project.to_str().context("VSTest helper path must be UTF-8")?.into(),
+        "--output".into(), helper_output.to_str().context("VSTest helper output must be UTF-8")?.into(),
+        "--nologo".into(), "--disable-build-servers".into()]).await?;
+    let helper = helper_output.join("Hickory.TestDebug.VSTest.dll");
+    let mut argv = vec!["dotnet".into(), "exec".into()];
+    for path in [&helper, &console, &assembly] {
+        argv.push(path.to_str().context("VSTest input path must be UTF-8")?.into());
+    }
+    Ok(argv)
+}
+
+#[cfg(unix)]
 async fn prepare_dotnet_argv(
     project: &Path,
     source: &Path,
@@ -855,53 +911,13 @@ async fn prepare_dotnet_argv(
     scratch: &Path,
 ) -> Result<Vec<String>> {
     let cwd = project.parent().context(".NET project directory unavailable")?;
-    let artifacts = scratch.join("vstest-project");
-    let helper_dir = scratch.join("vstest-helper");
-    let helper_output = scratch.join("vstest-helper-output");
-    std::fs::create_dir_all(&helper_dir)?;
-    let helper_project = helper_dir.join("Hickory.TestDebug.VSTest.csproj");
-    std::fs::write(&helper_project, include_str!("test_debug_vstest/Hickory.TestDebug.VSTest.csproj"))?;
-    std::fs::write(helper_dir.join("Program.cs"), include_str!("test_debug_vstest/Program.cs"))?;
-
-    let dotnet = |verb: &str| {
-        let mut command = tokio::process::Command::new("dotnet");
-        command.current_dir(cwd).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-            .env("DOTNET_NOLOGO", "1").arg(verb);
-        command
-    };
-    let mut properties = dotnet("msbuild");
-    properties.arg(project).arg("-nologo")
-        .arg(format!("-p:ArtifactsPath={}", artifacts.display()))
-        .arg("-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath");
-    let (properties, _) = test_preparation_output(properties).await?;
-    let properties: serde_json::Value = serde_json::from_slice(&properties)
-        .context("Could not read the selected .NET project's MSBuild properties")?;
-    let property = |name: &str| -> Result<&str> {
-        properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
-    };
-    anyhow::ensure!(
-        property("IsTestProject")? == "true" && !property("TargetFramework")?.is_empty()
-            && property("TargetFrameworks")?.is_empty(),
-        "Choose a single-target VSTest project to debug"
-    );
-    let assembly = PathBuf::from(property("TargetPath")?);
-    anyhow::ensure!(assembly.starts_with(&artifacts), "MSBuild selected an assembly outside its scratch output");
-    let console = PathBuf::from(property("MSBuildToolsPath")?).join("vstest.console.dll");
-    anyhow::ensure!(console.is_file(), "The selected .NET SDK does not supply VSTest");
-
-    let mut build = dotnet("build");
-    build.arg(project).arg("--artifacts-path").arg(&artifacts)
-        .args(["--nologo", "--disable-build-servers"]);
-    test_preparation_output(build).await?;
-    let assembly = assembly.canonicalize().context(".NET test assembly was not produced")?;
-    anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
-        "The built .NET test assembly escaped its scratch output");
-
-    let mut helper_build = dotnet("build");
-    helper_build.arg(helper_project).arg("--output").arg(&helper_output)
-        .args(["--nologo", "--disable-build-servers"]);
-    test_preparation_output(helper_build).await?;
-
+    let mut argv = prepare_vstest_assembly(project, scratch, |argv| async move {
+        let mut command = tokio::process::Command::new(&argv[0]);
+        command.args(&argv[1..]).current_dir(cwd)
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
+        let (stdout, _) = test_preparation_output(command).await?;
+        Ok(String::from_utf8(stdout)?)
+    }).await?;
     let source_bytes = std::fs::read(source)?;
     anyhow::ensure!(
         crate::serve::source_tests::digest(&source_bytes) == expected_hash,
@@ -918,11 +934,7 @@ async fn prepare_dotnet_argv(
     });
     let last = line.checked_add(u32::from(next_line_is_in_method))
         .context("Invalid .NET test source range")?;
-    let helper = helper_output.join("Hickory.TestDebug.VSTest.dll");
-    let mut argv = vec!["dotnet".into(), "exec".into()];
-    for path in [&helper, &console, &assembly, source] {
-        argv.push(path.to_str().context("VSTest input path must be UTF-8")?.into());
-    }
+    argv.push(source.to_str().context("VSTest input path must be UTF-8")?.into());
     argv.extend([line.to_string(), last.to_string(), method.into()]);
     Ok(argv)
 }
