@@ -33,6 +33,12 @@ cache. To select a test, put an argument such as `-test.run=^TestCheckout$` in
 **Application arguments**. After the run, choose an allocation or in-use metric
 to inspect its functions and caller paths. [Go test flags](https://pkg.go.dev/cmd/go/internal/test)
 
+For synchronization problems, select **Go test blocking** to inspect callers
+that waited on channels, locks, or other synchronization primitives. Select
+**Go test mutex contention** to find the lock holders that made other
+goroutines wait. Both profiles offer contention counts and a **delay** scope.
+Recorded delay is cumulative across goroutines. [Go runtime profiles](https://pkg.go.dev/runtime/pprof#Profile)
+
 ## Inspect Go CPU or heap profiles
 
 Collect a pprof profile using Go's [`runtime/pprof`](https://pkg.go.dev/runtime/pprof)

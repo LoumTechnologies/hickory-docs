@@ -9,24 +9,42 @@ fn has_go_tests(directory: &std::path::Path) -> bool {
     })
 }
 
+const GO_TEST_HEAP: ProjectProfiler = ProjectProfiler {
+    manifest: ProfilerManifest::FileName("go.mod"),
+    label: "Go test heap",
+    collector: "go test heap pprof",
+    argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
+    version_argv: &["go", "version"],
+    format: "pprof",
+    report_name: "heap.pprof",
+    export: None,
+    interrupt_collector_first: false,
+    program: ProfilerProgram::SelectedDirectory(has_go_tests),
+    configurations: &[],
+};
+
 pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
-        Interface::ProjectProfiling(&[ProjectProfiler {
-            manifest: ProfilerManifest::FileName("go.mod"),
-            label: "Go test heap",
-            collector: "go test heap pprof",
-            argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
-            version_argv: &["go", "version"],
-            format: "pprof",
-            report_name: "heap.pprof",
-            export: None,
-            interrupt_collector_first: false,
-            program: ProfilerProgram::SelectedDirectory(has_go_tests),
-            configurations: &[],
-        }]),
+        Interface::ProjectProfiling(&[
+            GO_TEST_HEAP,
+            ProjectProfiler {
+                label: "Go test blocking",
+                collector: "go test blocking pprof",
+                argv: &["go", "test", "-count=1", "-blockprofile={report}", "-blockprofilerate=1", "-o", "{report}.test", ".", "-args"],
+                report_name: "block.pprof",
+                ..GO_TEST_HEAP
+            },
+            ProjectProfiler {
+                label: "Go test mutex contention",
+                collector: "go test mutex contention pprof",
+                argv: &["go", "test", "-count=1", "-mutexprofile={report}", "-mutexprofilefraction=1", "-o", "{report}.test", ".", "-args"],
+                report_name: "mutex.pprof",
+                ..GO_TEST_HEAP
+            },
+        ]),
         Interface::Structure {
             languages: &["go"],
             language: |_| "go",

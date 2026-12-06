@@ -190,8 +190,10 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                     let label = match &program {
                         ProjectProgram::Build { framework: Some(framework), .. } =>
                             format!("{}: {relative_manifest} ({framework})", recipe.label),
-                        ProjectProgram::SelectedDirectory =>
-                            format!("{}: {}", recipe.label, relative(root, project)),
+                        ProjectProgram::SelectedDirectory => {
+                            let directory = relative(root, project);
+                            format!("{}: {}", recipe.label, if directory.is_empty() { "." } else { &directory })
+                        }
                         _ => format!("{}: {relative_manifest}", recipe.label),
                     };
                     discovered.insert(label, Profile {

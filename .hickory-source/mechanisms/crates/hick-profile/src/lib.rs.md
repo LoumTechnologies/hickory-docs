@@ -121,7 +121,9 @@ pub struct Report {
 For pprof, decode the compressed protobuf under a byte limit. Use the declared
 metric names and units so a heap profile can show allocation and live-heap
 weights independently. Reverse location and inline-frame order to recover
-root-to-leaf paths. Retain the encoded original so a caller can recover labels
+root-to-leaf paths. Keep a report with declared metrics and no stack records
+so a quiet run can be distinguished from a failed capture. Retain the encoded
+original so a caller can recover labels
 and other metadata beyond the aggregate view.
 
 The call tree is computed on demand from the original stack records, including
@@ -262,15 +264,15 @@ pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
 pub fn parse(format: &str, raw: &str) -> Result<Report> {
     ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
     if format == "pprof" {
-        return Ok(Report {
-            format: format.into(),
-            threads: pprof::parse(raw, None)?,
-            raw: raw.into(),
-            limitations: vec![
-                "Each scope is one recorded metric across all stacks. Label and thread subdivisions remain in the original pprof file".into(),
-                "Weights retain the profile's aggregate measurements and sampling estimates. Call counts are unavailable".into(),
-            ],
-        });
+        let threads = pprof::parse(raw, None)?;
+        let mut limitations = vec![
+            "Each scope is one recorded metric across all stacks. Label and thread subdivisions remain in the original pprof file".into(),
+            "Weights retain the profile's aggregate measurements and sampling estimates. Call counts are unavailable".into(),
+        ];
+        if threads.iter().all(|scope| scope.rows.is_empty()) {
+            limitations.push("This recording contains no nonzero stack measurements".into());
+        }
+        return Ok(Report { format: format.into(), threads, raw: raw.into(), limitations });
     }
     let value: Value = serde_json::from_str(raw)?;
     let (threads,limitations)=match format {
@@ -441,8 +443,8 @@ mod pprof {
         ensure!(proto.len() as u64 <= MAX_PROTO_BYTES, "Expanded pprof exceeds 32 MiB");
         let profile = Profile::decode(proto.as_slice()).context("Invalid pprof protobuf")?;
         ensure!(profile.strings.first().is_some_and(String::is_empty), "Missing pprof string table");
-        ensure!(!profile.samples.is_empty() && (1..=16).contains(&profile.metrics.len()),
-            "pprof requires samples and between 1 and 16 measured metrics");
+        ensure!((1..=16).contains(&profile.metrics.len()),
+            "pprof requires between 1 and 16 measured metrics");
         if let Some((scope, _)) = &tree {
             ensure!(*scope < profile.metrics.len(), "Profile scope index unavailable");
         }
@@ -513,6 +515,25 @@ mod pprof {
         }
         Ok(scopes)
     }
+    #[test]
+    fn pprof_retains_a_valid_recording_without_stacks() {
+        use std::io::Write;
+        let profile = Profile {
+            metrics: vec![Metric { name: 1, unit: 2 }],
+            strings: vec![String::new(), "delay".into(), "nanoseconds".into()],
+            ..Profile::default()
+        };
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&profile.encode_to_vec()).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.encode(gzip.finish().unwrap());
+        let report = super::parse("pprof", &raw).unwrap();
+        assert_eq!(report.threads[0].name, "delay");
+        assert_eq!(report.threads[0].unit, "seconds");
+        assert!(report.threads[0].rows.is_empty());
+        assert!(report.limitations.iter().any(|note| note.contains("no nonzero stack measurements")));
+        assert!(call_tree("pprof", &raw, 0).unwrap().nodes.is_empty());
+    }
+
 }
 
 fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {

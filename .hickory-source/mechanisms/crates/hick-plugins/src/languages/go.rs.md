@@ -11,10 +11,10 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-9b16480d1289-PLUGIN"></a>
 ### `PLUGIN`
 
-Go test heap profiling runs the tests in the selected package. The provider
-finds an owning module through `go.mod` and checks for saved test files without
-invoking Go. The test binary and the heap profile go to the run's cache
-directory, leaving the package directory free of profiling outputs.
+Go profiling uses the selected package's tests. Find its module through
+`go.mod` and check for saved test files without invoking Go. The heap, blocking
+and mutex recipes use different runtime measurements and collector identities.
+Each stores its pprof report and test binary in the run's cache directory.
 
 <storycode:copy id="f-9b16480d1289-PLUGIN">
 use super::{dap, dap_install, lsp};
@@ -28,24 +28,42 @@ fn has_go_tests(directory: &std::path::Path) -> bool {
     })
 }
 
+const GO_TEST_HEAP: ProjectProfiler = ProjectProfiler {
+    manifest: ProfilerManifest::FileName("go.mod"),
+    label: "Go test heap",
+    collector: "go test heap pprof",
+    argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
+    version_argv: &["go", "version"],
+    format: "pprof",
+    report_name: "heap.pprof",
+    export: None,
+    interrupt_collector_first: false,
+    program: ProfilerProgram::SelectedDirectory(has_go_tests),
+    configurations: &[],
+};
+
 pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
-        Interface::ProjectProfiling(&[ProjectProfiler {
-            manifest: ProfilerManifest::FileName("go.mod"),
-            label: "Go test heap",
-            collector: "go test heap pprof",
-            argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
-            version_argv: &["go", "version"],
-            format: "pprof",
-            report_name: "heap.pprof",
-            export: None,
-            interrupt_collector_first: false,
-            program: ProfilerProgram::SelectedDirectory(has_go_tests),
-            configurations: &[],
-        }]),
+        Interface::ProjectProfiling(&[
+            GO_TEST_HEAP,
+            ProjectProfiler {
+                label: "Go test blocking",
+                collector: "go test blocking pprof",
+                argv: &["go", "test", "-count=1", "-blockprofile={report}", "-blockprofilerate=1", "-o", "{report}.test", ".", "-args"],
+                report_name: "block.pprof",
+                ..GO_TEST_HEAP
+            },
+            ProjectProfiler {
+                label: "Go test mutex contention",
+                collector: "go test mutex contention pprof",
+                argv: &["go", "test", "-count=1", "-mutexprofile={report}", "-mutexprofilefraction=1", "-o", "{report}.test", ".", "-args"],
+                report_name: "mutex.pprof",
+                ..GO_TEST_HEAP
+            },
+        ]),
         Interface::Structure {
             languages: &["go"],
             language: |_| "go",

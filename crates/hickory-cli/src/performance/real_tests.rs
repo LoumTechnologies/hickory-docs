@@ -16,6 +16,77 @@ async fn finished(root: &Path, id: &str) -> Value {
 }
 #[tokio::test]
 #[ignore = "requires Go 1.24 on PATH"]
+async fn go_contention_profiles_distinguish_waiters_from_lock_holders() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("go.mod"), "module example.org/locks\n\ngo 1.24\n").unwrap();
+    let source = r#"package locks
+import ("sync"; "testing"; "time")
+
+//go:noinline
+func releaseContended(mu *sync.Mutex) {
+    time.Sleep(50 * time.Millisecond)
+    mu.Unlock()
+}
+
+//go:noinline
+func waitForSignal(signal <-chan struct{}) { <-signal }
+
+func TestContention(t *testing.T) {
+    var mu sync.Mutex
+    started, acquired := make(chan struct{}), make(chan struct{})
+    mu.Lock()
+    go func() {
+        close(started)
+        mu.Lock()
+        mu.Unlock()
+        close(acquired)
+    }()
+    <-started
+    releaseContended(&mu)
+    <-acquired
+
+    signal := make(chan struct{})
+    go func() {
+        time.Sleep(50 * time.Millisecond)
+        close(signal)
+    }()
+    waitForSignal(signal)
+}
+"#;
+    let file = "contention_test.go";
+    std::fs::write(root.join(file), source).unwrap();
+    std::fs::write(root.join("Contention.md"),
+        format!("# Contention workload\n<hick:file path=\"{file}\">\n{source}</hick:file>\n")).unwrap();
+    let discovery = dispatch(&root, req(json!({"action":"inspect","path":file}))).await.unwrap();
+    assert_eq!(discovery["profiles"].as_object().unwrap().len(), 3);
+
+    for (profile, symbol) in [
+        ("Go test blocking: .", "example.org/locks.waitForSignal"),
+        ("Go test mutex contention: .", "example.org/locks.releaseContended"),
+    ] {
+        assert_eq!(discovery["profiles"][profile]["accepts_arguments"], true);
+        let running = dispatch(&root, req(json!({
+            "action":"run", "path":file, "profile":profile,
+            "arguments":["-test.run=^TestContention$"], "include_raw":false
+        }))).await.unwrap();
+        let id = running["id"].as_str().unwrap();
+        let run = finished(&root, id).await;
+        assert_eq!(run["status"], "completed", "{}", run["error"]);
+        assert_eq!(run["source_state"], "current");
+        let scopes = run["report"]["threads"].as_array().unwrap();
+        assert!(scopes.iter().any(|scope| scope["name"] == "contentions" && scope["unit"] == "count"));
+        let (thread, delay) = scopes.iter().enumerate().find(|(_, scope)| scope["name"] == "delay").unwrap();
+        assert_eq!(delay["unit"], "seconds");
+        let paths = dispatch(&root, req(json!({"action":"call-tree","id":id,"thread":thread}))).await.unwrap();
+        let node = paths["tree"]["nodes"].as_array().unwrap().iter()
+            .find(|node| node["name"] == symbol && node["inclusive_weight"].as_f64().unwrap() > 0.).unwrap();
+        assert_eq!(node["source"]["path"], "Contention.md");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Go 1.24 on PATH"]
 async fn go_package_heap_capture_maps_callers_to_literate_source() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
