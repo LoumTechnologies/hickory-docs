@@ -138178,6 +138178,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "basis": "explained-behavior"
     },
     {
+      "id": "apple-performance-reader",
+      "output": "apps/apple-simple/Sources/PerformanceProfilesView.swift",
+      "page": ".hickory-source/frontends/performance-apple.md",
+      "symbol": "apple-performance-reader",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "apple-performance-reader-witness",
+      "output": "apps/apple-simple/Tests/PerformanceProfilesTests.swift",
+      "page": ".hickory-source/frontends/performance-apple.md",
+      "symbol": "apple-performance-reader-witness",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "simple-coverage-apple",
       "output": "apps/apple-simple/Sources/CoverageView.swift",
       "page": ".hickory-source/frontends/coverage-view-apple.md",

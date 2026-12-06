@@ -64095,6 +64095,28 @@
         "simple-coverage-browser"
       ]
     },
+    "apps/apple-simple/Sources/PerformanceProfilesView.swift": {
+      "source": ".hickory-source/frontends/performance-apple.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "590452ded20084b9f2a3fa534110b1b8793906641992e8ce1b98be209736660e",
+      "construction": "fragments",
+      "fragments": [
+        "apple-performance-reader"
+      ]
+    },
+    "apps/apple-simple/Tests/PerformanceProfilesTests.swift": {
+      "source": ".hickory-source/frontends/performance-apple.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "test",
+      "sha256": "88ae98cea17d0a214cd5e05e50f043814d60e8eeacc3044fe65ba4cf05b81750",
+      "construction": "fragments",
+      "fragments": [
+        "apple-performance-reader-witness"
+      ]
+    },
     "apps/apple-simple/Sources/CoverageView.swift": {
       "source": ".hickory-source/frontends/coverage-view-apple.md",
       "owner": "simple-frontends",

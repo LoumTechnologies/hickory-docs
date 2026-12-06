@@ -1380,6 +1380,12 @@ struct WorkspaceView: View {
                 DevBuildStatus(ui: stamp, engine: workspace.engine).id(workspace.engine?.origin)
             }
         }
+        .popover(isPresented: $workspace.showPerformance) {
+            if let engine = workspace.engine {
+                PerformanceProfilesView(workspace: workspace, engine: engine, epoch: workspace.sourceNavigationEpoch)
+                    .id(workspace.sourceNavigationEpoch)
+            }
+        }
         .popover(isPresented:$workspace.showCoverage) {SimpleCoverageView(workspace:workspace).onKeyPress(.escape){workspace.showCoverage=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showRecovery) {SourceRecoveryView(workspace:workspace).onKeyPress(.escape){workspace.showRecovery=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showConstruction) {ConstructionReadingView(workspace:workspace).onKeyPress(.escape){workspace.showConstruction=false;workspace.currentBuffer?.focusSource?();return .handled}}

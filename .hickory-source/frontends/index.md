@@ -188,6 +188,7 @@ Each client reads text before requesting optional capabilities. A save uses the 
 <ui:include file="coverage-view-browser.md" />
 
 <ui:include file="coverage-view-apple.md" />
+<ui:include file="performance-apple.md" />
 
 <ui:include file="coverage-view-android.md" />
 <ui:include file="performance-android.md" />
