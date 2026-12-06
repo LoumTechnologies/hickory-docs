@@ -489,7 +489,9 @@ build or test steps before packaging. **Test** has its own picker for saved
 workflows that end in a test step. It can configure, build and run CTest in
 one action. The terminal shows the CTest output. A manifest can offer Test
 or Pack independently of Build. Compiler messages with absolute paths appear in Problems, with
-precise locations on verified printable ASCII lines.
+precise locations on verified printable ASCII lines. When a configured Clang
+build emits explicit diagnostic ranges, the engine verifies the byte columns
+against saved source. Problems selects the unique range containing the caret.
 A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing
 an emoji remained readable with its precise jump unavailable.

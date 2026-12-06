@@ -200,28 +200,66 @@ fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         regex_lite::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap()
     });
     static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (fatal error|error|warning): (.+)$").unwrap()
+        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+):(?:((?:\{\d+:\d+-\d+:\d+\})+):)? (fatal error|error|warning): *(.*)$").unwrap()
     });
     let mut rows = std::collections::BTreeSet::new();
-    for line in output.lines() {
-        let line = ANSI.replace_all(line, "");
+    let cleaned = ANSI.replace_all(output, "");
+    let mut lines = cleaned.lines().peekable();
+    while let Some(line) = lines.next() {
         let Some(record) = ROW.captures(line.trim()) else { continue };
         // Build tools can run from a different directory within the build tree.
         // Resolve only compiler paths with an explicit absolute address.
         if !Path::new(&record[1]).is_absolute() { continue; }
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
-        let (message, code) = record[5].rsplit_once(" [")
+        let mut description = record[6].trim().to_owned();
+        // At terminal width Clang can put the message and rule on subsequent
+        // indented lines. The source excerpt and its caret use a pipe gutter.
+        while let Some(next) = lines.peek().and_then(|line| line.strip_prefix("      ")) {
+            let text = next.trim();
+            let excerpt = text.split_once('|').is_some_and(|(gutter, _)|
+                gutter.trim().bytes().all(|byte| byte.is_ascii_digit()));
+            if text.is_empty() || excerpt || ROW.is_match(text) { break; }
+            if !description.is_empty() { description.push(' '); }
+            description.push_str(text);
+            lines.next();
+        }
+        if description.is_empty() { continue; }
+        let (message, code) = description.rsplit_once(" [")
             .and_then(|(message, suffix)| suffix.strip_suffix(']').map(|code| (message, code)))
             .filter(|(_, code)| code.contains('-') && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
-            .unwrap_or((&record[5], ""));
+            .unwrap_or((description.as_str(), ""));
+        if line == 0 || column == 0 { continue; }
+        let (line, column, column_unit, end) = if let Some(ranges) = record.get(4) {
+            let (start, end) = clang_primary_range(ranges.as_str(), (line, column));
+            (start.0, start.1, BuildColumnUnit::Utf8Byte, end)
+        } else {
+            (line, column, BuildColumnUnit::AsciiLine, None)
+        };
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::AsciiLine, end: None,
-            severity: if &record[4] == "warning" { "warning" } else { "error" }.into(),
+            path: record[1].into(), line, column, column_unit, end,
+            severity: if &record[5] == "warning" { "warning" } else { "error" }.into(),
             code: code.into(), message: message.into(),
         });
         if rows.len() == 512 { break; }
     }
     rows.into_iter().collect()
+}
+
+fn clang_primary_range(ranges: &str, caret: (u32, u32)) -> ((u32, u32), Option<BuildDiagnosticEnd>) {
+    static RANGE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\{(\d+):(\d+)-(\d+):(\d+)\}").expect("valid Clang range")
+    });
+    let mut covering = RANGE.captures_iter(ranges).filter_map(|item| {
+        let start = (item[1].parse::<u32>().ok()?, item[2].parse::<u32>().ok()?);
+        let end = (item[3].parse::<u32>().ok()?, item[4].parse::<u32>().ok()?);
+        (start.0 > 0 && start.1 > 0 && end.0 > 0 && end.1 > 0
+            && start <= caret && caret < end).then_some((start, end))
+    });
+    if let Some((start, (line, column))) = covering.next().filter(|_| covering.next().is_none()) {
+        (start, Some(BuildDiagnosticEnd::Position { line, column }))
+    } else {
+        (caret, None)
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +382,23 @@ mod tests {
         std::fs::write(root.join(manifest), source.replace("clang-tidy", "")).unwrap();
         assert!(!project_membership(&root, manifest).unwrap().can_analyze);
         assert!(analyze(choices.first()).is_err());
+    }
+
+    #[test]
+    fn cmake_build_selects_the_unique_clang_range_at_the_caret() {
+        let absolute = std::env::current_dir().unwrap().join("with spaces/main.cpp");
+        let output = format!(
+            "{}:2:53:{{2:53-2:59}}{{2:42-2:52}}: warning: \n      string converted\n      to bool\n      [-Wstring-conversion]\n      | ^~~~~~\n{}:3:15:{{3:8-3:14}}{{3:17-3:24}}: error: invalid operands",
+            absolute.display(), absolute.display(),
+        );
+        let rows = project_build_diagnostics(Path::new("CMakePresets.json"), &output).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].column, &*rows[0].code), (53, "-Wstring-conversion"));
+        assert_eq!(rows[0].message, "string converted to bool");
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf8Byte);
+        assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 2, column: 59 }));
+        assert_eq!(rows[1].column, 15);
+        assert!(rows[1].end.is_none());
     }
 
     #[test]
