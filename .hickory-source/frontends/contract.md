@@ -393,7 +393,9 @@ The Packages popover on **libs.versions.toml** shows Gradle's saved versions,
 library and plugin aliases, bundle membership, and rich constraints. Shared
 version entries list the aliases that use them. Review a literal version
 change using the exact versions entry or a library or plugin alias with its
-own literal version, then apply it to a source draft.
+own literal version, then apply it to a source draft. Review removal of a
+standalone catalog entry in the same popover. A library used by a bundle or
+a version used by an alias shows which catalog entries to update first.
 Inspection and review run without Gradle.
 
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,

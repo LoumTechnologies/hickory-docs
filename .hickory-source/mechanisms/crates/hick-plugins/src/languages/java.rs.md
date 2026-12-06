@@ -2263,6 +2263,51 @@ fn gradle_catalog_alias_version_edit(
     Ok((span, replacement))
 }
 
+</storycode:copy>
+
+A removed library can leave a bundle pointing at a missing alias, just as a
+removed shared version can leave its consumers without a version. Compare
+aliases using Gradle's normal form before proposing a removal. Parse the
+result and compare it with the original catalog minus the selected row to
+check that the span edit did not change another declaration.
+
+<storycode:copy id="gradle-catalog-removal">
+fn remove_gradle_catalog_entry(
+    text: &str, document: &toml_edit::Document<&str>, section: &str, alias: &str,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let mut expected: toml::Value = toml::from_str(text)?;
+    let normalized = gradle_catalog_alias(alias);
+    if section == "versions" {
+        if let Some(consumers) = gradle_catalog_references(&expected).get(&normalized) {
+            anyhow::bail!("Remove these shared version references first: {}", consumers.join(", "));
+        }
+    }
+    if section == "libraries" {
+        let consumers: Vec<_> = gradle_catalog_entries(&expected, "bundles")
+            .filter(|(_, members)| members.as_array().into_iter().flatten()
+                .filter_map(toml::Value::as_str)
+                .any(|member| gradle_catalog_alias(member) == normalized))
+            .map(|(bundle, _)| format!("bundles.{bundle}"))
+            .collect();
+        ensure!(consumers.is_empty(), "Remove this library from {} first", consumers.join(", "));
+    }
+    let (key, item) = document.get(section).and_then(toml_edit::Item::as_table)
+        .and_then(|table| table.get_key_value(alias))
+        .context("Choose an entry declared directly in its catalog table")?;
+    ensure!(item.as_value().is_some(), "Remove this declaration directly in the catalog");
+    let start = key.span().context("The Gradle catalog key has no source position")?.start;
+    let end = item.span().context("The Gradle catalog entry has no source position")?.end;
+    let mut revised = text.to_owned();
+    revised.replace_range(whole_source_line(text, start..end), "");
+    expected.get_mut(section).and_then(toml::Value::as_table_mut)
+        .and_then(|table| table.remove(alias))
+        .context("The catalog no longer declares that alias")?;
+    ensure!(toml::from_str::<toml::Value>(&revised)? == expected,
+        "Removing this entry would change other catalog declarations");
+    Ok(revised)
+}
+
 fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
     use anyhow::{Context, ensure};
     let (name, version) = match change {
@@ -2270,14 +2315,20 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
         PackageEdit::Remove { name } => (name, None),
     };
     let (section, alias) = name.split_once('.')
-        .filter(|(section, _)| matches!(*section, "versions" | "libraries" | "plugins"))
-        .context("Choose a catalog row using versions.<alias>, libraries.<alias>, or plugins.<alias>")?;
+        .filter(|(section, _)| matches!(*section, "versions" | "libraries" | "plugins" | "bundles"))
+        .context("Choose a catalog row using its section and alias")?;
     ensure!(!alias.is_empty() && alias.len() <= 255 && alias.bytes().all(|byte|
         byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)), "Enter a literal Gradle version alias");
     ensure!(version.is_none_or(|value| !value.trim().is_empty() && value.len() <= 512 && !value.contains("!!")
         && !value.chars().any(char::is_control)), "Enter a literal Gradle version");
     let text = source.trim_start_matches('\u{feff}');
     let document = toml_edit::Document::parse(text)?;
+    let prefix = &source[..source.len() - text.len()];
+    let Some(version) = version else {
+        let revised = remove_gradle_catalog_entry(text, &document, section, alias)?;
+        return Ok(format!("{prefix}{revised}"));
+    };
+    ensure!(section != "bundles", "A bundle does not declare a version");
     let table = document.get("versions");
     let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -2288,17 +2339,16 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
         Ok((span, replacement))
     };
     let (range, replacement) = if section != "versions" {
-        let version = version.context("Remove this alias directly in the catalog")?;
         let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version)?;
         literal(span, &replacement)?
     } else {
-        match (version, entry) {
-            (Some(version), Some((_, item))) => {
+        match entry {
+            Some((_, item)) => {
                 ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
                 let span = item.span().context("The Gradle version has no source position")?;
                 literal(span, version)?
             }
-            (Some(version), None) => {
+            None => {
                 let key = serde_json::to_string(alias)?;
                 let value = serde_json::to_string(version)?;
                 let line = format!("{key} = {value}{newline}");
@@ -2315,24 +2365,13 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
                     (text.len()..text.len(), format!("{gap}{newline}[versions]{newline}{line}"))
                 }
             }
-            (None, Some((key, item))) => {
-                let saved: toml::Value = toml::from_str(text)?;
-                ensure!(!gradle_catalog_references(&saved).contains_key(&gradle_catalog_alias(alias)),
-                    "Remove the library and plugin references before removing this shared version");
-                ensure!(item.as_str().is_some() && table.and_then(toml_edit::Item::as_table).is_some(),
-                    "Remove this version directly from its catalog table");
-                let start = key.span().context("The Gradle version key has no source position")?.start;
-                let end = item.span().context("The Gradle version has no source position")?.end;
-                (whole_source_line(text, start..end), String::new())
-            }
-            (None, None) => anyhow::bail!("This catalog does not declare that version alias"),
         }
     };
     let mut revised = text.to_owned();
     revised.replace_range(range, &replacement);
     let rows = gradle_catalog_packages(&revised)?;
     let changed = rows.iter().find(|row| row.name == *name);
-    ensure!(changed.map(|row| row.requirement.as_deref()) == version.map(Some),
+    ensure!(changed.and_then(|row| row.requirement.as_deref()) == Some(version),
         "The catalog edit did not change the selected version");
     Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
 }
@@ -2379,8 +2418,30 @@ fn gradle_catalog_reviews_a_local_version_without_replacing_the_alias() {
     assert!(edit("plugins.rich").is_err());
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_removal_protects_bundle_members_and_preserves_other_rows() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[libraries]\r\ncore-api = 'example:core:1.0'\r\nextra = 'example:extra:2.0' # keep adjacent\r\n[plugins]\r\ntool = { id = 'example.tool', version = '3.0' }\r\n[bundles]\r\nmain = ['core_api']\r\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let remove = |name: &str| project_package_edit(&root, manifest, &reading.manifest_hash,
+        &PackageEdit::Remove { name: name.into() });
+    assert!(remove("libraries.core-api").unwrap_err().to_string().contains("bundles.main"));
+    assert_eq!(remove("plugins.tool").unwrap().1,
+        source.replace("tool = { id = 'example.tool', version = '3.0' }\r\n", ""));
+    let (_, without_bundle) = remove("bundles.main").unwrap();
+    let without_library = edit_gradle_catalog_version(&root, manifest, &without_bundle,
+        &PackageEdit::Remove { name: "libraries.core-api".into() }).unwrap();
+    assert_eq!(without_library, source.replace("main = ['core_api']\r\n", "")
+        .replace("core-api = 'example:core:1.0'\r\n", ""));
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
 </storycode:copy>
 
-<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/><storycode:paste select="#maven-package-reading"/><storycode:paste select="#maven-package-update-report"/><storycode:paste select="#maven-package-draft-review"/><storycode:paste select="#gradle-catalog-packages"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/><storycode:paste select="#maven-package-reading"/><storycode:paste select="#maven-package-update-report"/><storycode:paste select="#maven-package-draft-review"/><storycode:paste select="#gradle-catalog-packages"/><storycode:paste select="#gradle-catalog-removal"/></storycode:file>
 
 </storycode:doc>
