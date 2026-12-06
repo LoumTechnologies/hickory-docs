@@ -33,6 +33,7 @@ mod swift;
 mod terraform;
 mod toml;
 mod typescript;
+pub(crate) use json::{edit_json_string_array, JsonStringArrayEdit};
 pub use typescript::{relative_ecmascript_imports, strip_jsonc};
 pub(crate) mod vb;
 mod xml;

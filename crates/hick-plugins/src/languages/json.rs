@@ -124,3 +124,77 @@ fn json_member_insertion(
         .map_or(": ", |(key, value)| &source[key.end_byte()..value.start_byte()]);
     (last..last, format!(",{gap}{key}{style}{value}"))
 }
+pub(crate) enum JsonStringArrayEdit<'a> {
+    Append(&'a str),
+    Remove(usize),
+}
+
+pub(crate) fn edit_json_string_array(
+    source: &str, properties: &[&str], edit: JsonStringArrayEdit<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let json = source.trim_start_matches('\u{feff}');
+    let mut wrapped = format!("({json}\n)");
+    let tree = json_object_tree(&wrapped)?;
+    let mut node = json_object_node(&tree)?;
+    for property in properties {
+        node = json_object_members(node, &wrapped)?.into_iter()
+            .find(|(name, _)| name == property)
+            .and_then(|(_, pair)| pair.child_by_field_name("value"))
+            .with_context(|| format!("Cannot locate JSON field {property}"))?;
+    }
+    ensure!(node.kind() == "array", "Expected a JSON membership array");
+    let mut cursor = node.walk();
+    let items: Vec<_> = node.named_children(&mut cursor).collect();
+    ensure!(items.iter().all(|entry| entry.kind() == "string"), "Expected JSON string memberships");
+    match edit {
+        JsonStringArrayEdit::Append(value) => append_jsonc_entry(&mut wrapped, node, &items, &serde_json::to_string(value)?),
+        JsonStringArrayEdit::Remove(index) => {
+            let item = *items.get(index).context("Cannot locate the selected membership")?;
+            remove_jsonc_entry(&mut wrapped, node, item);
+        }
+    }
+    let result = format!("{}{}", &source[..source.len() - json.len()], &wrapped[1..wrapped.len() - 2]);
+    let _: serde_json::Value = serde_json::from_str(result.trim_start_matches('\u{feff}'))?;
+    Ok(result)
+}
+
+pub(super) fn append_jsonc_entry(
+    text: &mut String, container: tree_sitter::Node<'_>, items: &[tree_sitter::Node<'_>], entry: &str,
+) {
+    let close = container.end_byte() - 1;
+    let suffix = &text[container.start_byte()..close];
+    let last_end = items.last().map(|item| item.end_byte());
+    let mut cursor = container.walk();
+    let trailing_comma = last_end.is_some_and(|end| {
+        container.children(&mut cursor).any(|token| token.kind() == "," && token.start_byte() >= end)
+    });
+    let delimiter = if trailing_comma { "," } else { "" };
+    let close_line = text[..close].rfind('\n').map_or(0, |offset| offset + 1);
+    if suffix.contains('\n') && text[close_line..close].trim().is_empty() {
+        let indent = items.first().and_then(|item| {
+            let start = text[..item.start_byte()].rfind('\n')? + 1;
+            let indent = &text[start..item.start_byte()];
+            indent.trim().is_empty().then(|| indent.to_owned())
+        }).unwrap_or_else(|| format!("{}  ", &text[close_line..close]));
+        let newline = if suffix.contains("\r\n") { "\r\n" } else { "\n" };
+        text.insert_str(close_line, &format!("{indent}{entry}{delimiter}{newline}"));
+    } else {
+        let gap = if items.is_empty() { "" } else { " " };
+        text.insert_str(close, &format!("{gap}{entry}{delimiter}"));
+    }
+    if let Some(end) = last_end.filter(|_| !trailing_comma) {
+        text.insert(end, ',');
+    }
+}
+
+pub(super) fn remove_jsonc_entry(text: &mut String, container: tree_sitter::Node<'_>, item: tree_sitter::Node<'_>) {
+    let mut cursor = container.walk();
+    let commas: Vec<_> = container.children(&mut cursor).filter(|node| node.kind() == ",").collect();
+    let comma = commas.iter().find(|node| node.start_byte() >= item.end_byte())
+        .or_else(|| commas.iter().rfind(|node| node.end_byte() <= item.start_byte()));
+    let mut ranges = vec![item.byte_range()];
+    if let Some(comma) = comma { ranges.push(comma.byte_range()); }
+    ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.start));
+    for range in ranges { text.replace_range(range, ""); }
+}

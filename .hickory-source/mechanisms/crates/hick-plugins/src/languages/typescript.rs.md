@@ -36,7 +36,7 @@ provides source locations for Problems.
 
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
-use super::json::{edit_json_package_requirement, json_object_members, json_object_node, json_object_tree};
+use super::json::{append_jsonc_entry, edit_json_package_requirement, json_object_members, json_object_node, json_object_tree, remove_jsonc_entry};
 use crate::*;
 fn node_profile_entry(source: &str) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_str(source).ok()?;
@@ -403,48 +403,10 @@ fn edit_typescript_references(
             let (_, item) = paths.iter().zip(&items).find(|(path, _)| {
                 project_member_path(parent, path).is_ok_and(|path| path == member)
             }).context("The saved configuration does not list this reference")?;
-            // Delete the selected object and a delimiter separately. The
-            // intervening trivia can contain comments owned by other entries.
-            let mut cursor = array.walk();
-            let commas = array.children(&mut cursor).filter(|node| node.kind() == ",").collect::<Vec<_>>();
-            let comma = commas.iter().find(|node| node.start_byte() >= item.end_byte())
-                .or_else(|| commas.iter().rfind(|node| node.end_byte() <= item.start_byte()));
-            let mut ranges = vec![item.byte_range()];
-            if let Some(comma) = comma { ranges.push(comma.byte_range()); }
-            ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.start));
-            for range in ranges { wrapped.replace_range(range, ""); }
+            remove_jsonc_entry(&mut wrapped, array, *item);
         }
     }
     Ok(format!("{}{}", &source[..source.len() - json.len()], &wrapped[1..wrapped.len() - 2]))
-}
-
-fn append_jsonc_entry(
-    text: &mut String, container: tree_sitter::Node<'_>, items: &[tree_sitter::Node<'_>], entry: &str,
-) {
-    let close = container.end_byte() - 1;
-    let suffix = &text[container.start_byte()..close];
-    let last_end = items.last().map(|item| item.end_byte());
-    let mut cursor = container.walk();
-    let trailing_comma = last_end.is_some_and(|end| {
-        container.children(&mut cursor).any(|token| token.kind() == "," && token.start_byte() >= end)
-    });
-    let delimiter = if trailing_comma { "," } else { "" };
-    let close_line = text[..close].rfind('\n').map_or(0, |offset| offset + 1);
-    if suffix.contains('\n') && text[close_line..close].trim().is_empty() {
-        let indent = items.first().and_then(|item| {
-            let start = text[..item.start_byte()].rfind('\n')? + 1;
-            let indent = &text[start..item.start_byte()];
-            indent.trim().is_empty().then(|| indent.to_owned())
-        }).unwrap_or_else(|| format!("{}  ", &text[close_line..close]));
-        let newline = if suffix.contains("\r\n") { "\r\n" } else { "\n" };
-        text.insert_str(close_line, &format!("{indent}{entry}{delimiter}{newline}"));
-    } else {
-        let gap = if items.is_empty() { "" } else { " " };
-        text.insert_str(close, &format!("{gap}{entry}{delimiter}"));
-    }
-    if let Some(end) = last_end.filter(|_| !trailing_comma) {
-        text.insert(end, ',');
-    }
 }
 
 fn typescript_project_command(

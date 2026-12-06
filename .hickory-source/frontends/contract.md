@@ -589,7 +589,9 @@ A .NET solution filter (`.slnf`) opens in the Projects popover with its
 selected projects. Build, Rebuild, and Clean pass the filter to the SDK
 and use its default configuration. Project paths are resolved relative to
 the referenced solution, which must be a saved workspace file. The SDK
-can also build dependencies of the selected projects.
+can also build dependencies of the selected projects. Review additions to
+or removals from the filter in the same popover. A project must already
+belong to the referenced solution to be selectable.
 
 The **Publish** action in the .NET project and solution popover runs the
 SDK's publish command for the saved manifest and selected build configuration.

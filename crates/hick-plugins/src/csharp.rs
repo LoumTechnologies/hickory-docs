@@ -13,10 +13,11 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
-                supports: |path, _| manifest_extension(path) != "slnf",
+                supports: |_, _| true,
                 plan: |root, path, source, change| match manifest_extension(path) {
                     "sln" => edit_sln_membership(path, source, change),
                     "slnx" => edit_slnx_membership(path, source, change),
+                    "slnf" => edit_solution_filter(root, &root.join(path), source, change),
                     _ => edit_managed_project_references(root, path, source, change),
                 },
             }),
@@ -1446,7 +1447,12 @@ fn supports_full_dotnet_project_commands(source: &str) -> bool {
     !source.trim_start_matches('\u{feff}').trim_start().starts_with('{')
 }
 
-fn solution_filter_members(root: &Path, filter: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+struct SolutionFilterSelection {
+    projects: Vec<String>,
+    declared: std::collections::BTreeMap<String, String>,
+}
+
+fn read_solution_filter(root: &Path, filter: &Path, source: &str) -> anyhow::Result<SolutionFilterSelection> {
     use anyhow::{Context, ensure};
     #[derive(serde::Deserialize)]
     struct Filter { solution: FilteredSolution }
@@ -1463,15 +1469,41 @@ fn solution_filter_members(root: &Path, filter: &Path, source: &str) -> anyhow::
     ensure!(is_solution_extension(extension), "A solution filter must name a .sln or .slnx file");
     let (_, solution_source) = read_project_manifest(root, solution)?;
     let solution_directory = solution.parent().context("Missing filtered solution directory")?;
-    let declared = solution_members(extension, &solution_source)?.into_iter()
-        .map(|member| project_member_path(solution_directory, &member))
-        .collect::<anyhow::Result<std::collections::HashSet<_>>>()?;
-    reading.solution.projects.into_iter().map(|member| {
+    let mut declared = std::collections::BTreeMap::new();
+    for member in solution_members(extension, &solution_source)? {
+        let project = project_member_path(solution_directory, &member)?;
+        ensure!(declared.insert(project, member).is_none(), "The referenced solution declares a project twice");
+    }
+    let projects = reading.solution.projects.into_iter().map(|member| {
         ensure!(!member.trim().is_empty(), "A solution filter has an empty project path");
         let project = project_member_path(solution_directory, &member)?;
-        ensure!(declared.contains(&project), "The filtered project {project} is not in its solution");
-        Ok(manifest_relative_member(filter_directory, &project))
-    }).collect()
+        ensure!(declared.contains_key(&project), "The filtered project {project} is not in its solution");
+        Ok(project)
+    }).collect::<anyhow::Result<_>>()?;
+    Ok(SolutionFilterSelection { projects, declared })
+}
+
+fn solution_filter_members(root: &Path, filter: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let directory = filter.parent().context("Missing solution filter directory")?.strip_prefix(root)?;
+    let selection = read_solution_filter(root, filter, source)?;
+    Ok(selection.projects.iter().map(|member| manifest_relative_member(directory, member)).collect())
+}
+
+fn edit_solution_filter(root: &Path, filter: &Path, source: &str, change: ProjectMembershipChange<'_>)
+    -> anyhow::Result<String>
+{
+    use anyhow::Context;
+    use crate::languages::{edit_json_string_array, JsonStringArrayEdit};
+    let selection = read_solution_filter(root, filter, source)?;
+    let edit = match change {
+        ProjectMembershipChange::Add { member, .. } => JsonStringArrayEdit::Append(
+            selection.declared.get(member).context("The underlying solution does not list this project")?),
+        ProjectMembershipChange::Remove { member } => JsonStringArrayEdit::Remove(
+            selection.projects.iter().position(|project| project == member)
+                .context("The solution filter does not select this project")?),
+    };
+    edit_json_string_array(source, &["solution", "projects"], edit)
 }
 
 fn build_solution_filter(root: &Path, path: &Path, source: &str, operation: ProjectBuildOperation)
@@ -2159,7 +2191,7 @@ mod source_scope_tests {
         std::fs::write(root.join(manifest), source).unwrap();
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.members, ["src/App.csproj"]);
-        assert!(!reading.can_edit_members);
+        assert!(reading.can_edit_members);
         assert!(!reading.can_test && !reading.can_pack && !reading.can_analyze && !reading.can_publish);
         for (operation, command) in [(ProjectBuildOperation::Build, "build"),
             (ProjectBuildOperation::Rebuild, "build"), (ProjectBuildOperation::Clean, "clean")] {
@@ -2177,6 +2209,32 @@ mod source_scope_tests {
             std::fs::write(root.join(manifest), revised).unwrap();
             assert!(crate::project_membership(&root, manifest).is_err());
         }
+    }
+
+    #[test]
+    fn solution_filter_edit_preserves_the_underlying_solution_and_json_trivia() {
+        use crate::ProjectMemberOperation;
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("filters/Focus.slnf");
+        for directory in ["filters", "src"] { std::fs::create_dir(root.join(directory)).unwrap(); }
+        for project in ["App", "Other", "Absent"] {
+            std::fs::write(root.join(format!("src/{project}.csproj")), "<Project />").unwrap();
+        }
+        let solution = r#"<Solution><Project Path="src/App.csproj"/><Project Path="src/Other.csproj"/></Solution>"#;
+        std::fs::write(root.join("App.slnx"), solution).unwrap();
+        let source = "\u{feff}{\r\n  \"solution\": {\r\n    \"path\": \"../App.slnx\",\r\n    \"projects\": [\r\n      \"src/App.csproj\"\r\n    ]\r\n  },\r\n  \"keep\": true\r\n}\r\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        let edit = |member, operation| crate::project_membership_edit(&root, manifest, &reading.manifest_hash, member, operation);
+        let (_, added) = edit("src/Other.csproj", ProjectMemberOperation::Add).unwrap();
+        assert_eq!(added, source.replace("\"src/App.csproj\"\r\n", "\"src/App.csproj\",\r\n      \"src/Other.csproj\"\r\n"));
+        let (_, removed) = edit("src/App.csproj", ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, source.replace("\"src/App.csproj\"", ""));
+        assert!(edit("src/Absent.csproj", ProjectMemberOperation::Add).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(root.join("App.slnx")).unwrap(), solution);
     }
 
     #[test]
