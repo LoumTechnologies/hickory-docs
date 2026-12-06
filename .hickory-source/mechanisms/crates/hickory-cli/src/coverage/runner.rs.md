@@ -302,6 +302,11 @@ async fn collect(
             }
             Err(e) => record.error = Some(format!("Test result import incomplete: {e:#}")),
         }
+        if let Some(expected) = &plan.expected_case_ids {
+            let actual = record.tests.iter().map(|case| case.id.clone()).collect::<std::collections::BTreeSet<_>>();
+            ensure!(actual.len() == record.tests.len() && actual == *expected,
+                "Exact collector results differ from the selected cases; partial observed results are retained");
+        }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}
         if uses_vstest_coverlet(&record.language){trx_result=Some(raw); }
     }

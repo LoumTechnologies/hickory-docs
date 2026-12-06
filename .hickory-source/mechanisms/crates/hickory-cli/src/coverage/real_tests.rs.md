@@ -290,6 +290,20 @@ async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
     assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), authored);
     assert_eq!(std::fs::read_to_string(root.join("app.bash")).unwrap(), app);
     assert_eq!(snapshot(&root).unwrap().len(), 5, "Collector artifacts must stay private");
+
+    let rerun = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let rerun = finished(&root, rerun["id"].as_str().unwrap()).await;
+    assert!(rerun["error"].is_null(), "{rerun}");
+    assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
+    assert_eq!(rerun["tests"][0]["id"], failure["id"]);
+    assert!(!rerun["output"].as_str().unwrap().contains("UNEXPECTED_BATS_SIBLING"));
+
+    // A fresh native count must refuse a declaration that has been renamed.
+    let path = root.join("spec/choice.bats");
+    let moved = std::fs::read_to_string(&path).unwrap().replace("positive [branch]", "new name");
+    std::fs::write(&path, moved).unwrap();
+    let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
+    assert!(refused.to_string().contains("does not select exactly"), "{refused}");
 }
 
 #[tokio::test]
@@ -595,7 +609,7 @@ fn provider_report_cleanup_keeps_held_private_parent_and_refuses_aliased_childre
 #[cfg(unix)]
 #[tokio::test]
 async fn collector_source_change_during_version_preflight_refuses_before_bodies(){
- let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
+ let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"before\n").unwrap();let record=store::new_record(&root,&root,&req(json!({"action":"run","language":"python","path":"."}))).unwrap();let id=record.id.clone();let artifacts=commands::PrivateArtifacts::new().unwrap();let plan=commands::Plan{argv:vec!["sh".into(),"-c".into(),"touch body-ran".into()],exact_results:false,expected_case_ids:None,format:"lcov".into(),report:artifacts.path().join("coverage"),result:artifacts.path().join("results"),finish:vec![],version:vec!["sh".into(),"-c".into(),"printf changed > app.py; printf version-1".into()],artifacts:Some(artifacts)};store::save(&root,&record).unwrap();runner::start(root.clone(),root.clone(),record,plan).unwrap();let result=finished(&root,&id).await;assert_eq!(result["status"],"unavailable","{result}");assert!(result["error"].as_str().unwrap().contains("Saved source changed before collector execution"));assert_eq!(result["source_changed_during_run"],true);assert!(!root.join("body-ran").exists());assert_eq!(result["source_state"],"historical");
 }
 
 #[tokio::test]

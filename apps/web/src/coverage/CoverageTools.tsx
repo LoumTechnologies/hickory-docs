@@ -96,7 +96,8 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const supported=coverageRunners.includes(language);
   const canDiscover = supported && language !== "bats";
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
-  const canRerun = failed.length > 0 && selected?.language !== "bats" && (selected?.language !== "lua" ||
+  const canRerun = failed.length > 0 && (selected?.language !== "bats" ||
+    failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
     failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});

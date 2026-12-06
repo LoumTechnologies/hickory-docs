@@ -83,6 +83,9 @@ def check_bats_coverage(driver, fixture, root, path, source, size):
     assert "bats-kcov" in result and "executable lines covered" in result, result
     assert "failed · positive [branch] · spec/choice.bats" in result, result
     assert "UNEXPECTED_BATS_SIBLING" not in result, result
+    rerun = driver.act("coverage-rerun-failed")
+    assert "failed · positive [branch] · spec/choice.bats" in rerun, rerun
+    assert "UNEXPECTED_BATS_SIBLING" not in rerun, rerun
     driver.act("coverage-case-source", path="spec/choice.bats", line=1, test="failed · positive [branch]")
     fixture.eventually(lambda: driver.act("editor-position", path="spec/choice.bats")["head"], 0)
     driver.act("file-command", command="Open File", path=path)

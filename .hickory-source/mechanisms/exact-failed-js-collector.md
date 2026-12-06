@@ -169,6 +169,9 @@ pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
+ if uses_bats_kcov(&current.language) {
+     return prepare_bats(root, project, current, previous, &scope).await;
+ }
  let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
  let result={
   let mut captured=None;
@@ -196,6 +199,62 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  };
  scope.check(root).map_err(anyhow::Error::msg)?;ensure!(snapshot(root)?==current.identity.source_hashes,"Saved source changed after failed-case selection; refresh and retry");Ok(result)
 }
+// Bats applies one regular expression to every file. Prove that each
+// file admits exactly its own selections before using the combined filter.
+async fn prepare_bats(
+    root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    scope: &crate::serve::resource_inputs::RootIdentity,
+) -> Result<commands::Plan> {
+    ensure!(previous.identity.collector == "bats-kcov", "Failed run did not use Bats/Kcov");
+    let mut files = BTreeMap::<String, Vec<String>>::new();
+    let mut expected = std::collections::BTreeSet::new();
+    for case in previous.tests.iter().filter(|case| case.status == "failed") {
+        let file = case.path.as_ref().context("Bats failure has no individual test source")?;
+        let name = case.runner_name.as_ref().context("Bats failure has no native test name")?;
+        let mut proof = [case.clone()];
+        qualify("bats-kcov", &mut proof);
+        ensure!(proof[0].id == case.id && expected.insert(case.id.clone()),
+            "Bats failure lacks a unique native case identity");
+        files.entry(file.clone()).or_default().push(name.clone());
+    }
+    ensure!(!files.is_empty() && files.len() <= 128 && expected.len() <= 128,
+        "Exact Bats reruns require one to 128 failed test cases");
+    let names = files.values().flatten().cloned().collect::<std::collections::BTreeSet<_>>()
+        .into_iter().collect::<Vec<_>>();
+    let all = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let sources = &current.identity.source_hashes;
+    let held = std::fs::File::open(project)?;
+    ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(project)?,
+        "Bats project changed before selection");
+    let artifacts = commands::PrivateArtifacts::new()?;
+    for (file, wanted) in &files {
+        ensure!(sources.contains_key(file) && file.ends_with(".bats"), "Bats source no longer exists in the saved project");
+        let path = safe_path(root, file)?;
+        ensure!(path == root.join(file) && path.starts_with(project) && path.is_file(),
+            "Bats case is outside its original project");
+        let path = path.to_str().context("Bats case path must be UTF-8")?;
+        let mut filters = vec![(all.clone(), wanted.len())];
+        if all.len() > 1 {
+            filters.extend(wanted.iter().map(|name| (vec![name.as_str()], 1)));
+        }
+        for (filter, count) in filters {
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            let argv = vec!["bats".into(), "--count".into(), "--filter".into(),
+                hick_plugins::testing::bats_name_pattern(&filter), path.into()];
+            let observed = runner::execute_held(&argv, project, None, Some(&held), Some(artifacts.path())).await?;
+            artifacts.check()?;
+            ensure!(observed.code == Some(0) && observed.text.trim().parse::<usize>() == Ok(count),
+                "Bats filter does not select exactly the failed cases in {file}. Run the current suite instead.");
+        }
+    }
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    ensure!(snapshot(root)? == *sources, "Saved source changed after Bats selection; refresh and retry");
+    current.notes = format!("Failed-only rerun of {}. Native Bats counts verified file and name membership.", previous.id);
+    let mut plan = commands::bats_files_exact(root, project, current, &names, &files.into_keys().collect::<Vec<_>>())?;
+    plan.expected_case_ids = Some(expected);
+    Ok(plan)
+}
+
 fn build(root:&Path,project:&Path,record:&mut Record,selection:&FailedSelection)->Result<commands::Plan>{
  if selection.provider == "busted-luacov" {
      let mut roster = commands::BustedSelection::new();

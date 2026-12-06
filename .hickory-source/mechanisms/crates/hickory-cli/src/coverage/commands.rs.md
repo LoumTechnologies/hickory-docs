@@ -38,6 +38,7 @@ impl Drop for PrivateArtifacts {fn drop(&mut self){if self.check().is_err(){if l
 pub(super) struct Plan {
     pub argv: Vec<String>,
     pub exact_results: bool,
+    pub expected_case_ids: Option<std::collections::BTreeSet<String>>,
     pub artifacts: Option<PrivateArtifacts>,
     pub format: String,
     pub report: PathBuf,
@@ -184,6 +185,7 @@ pub(super) fn plan(
         record.argv = profile.argv.clone();
         Ok(Plan {
             exact_results:false,
+            expected_case_ids: None,
             argv: profile.argv.clone(),
             artifacts: None,
             format: profile.format.clone(),
@@ -224,7 +226,7 @@ pub(super) fn automated(
         return busted_luacov(root, project, record, selectors, private, None);
     }
     if uses_bats_kcov(&record.language) {
-        return bats_kcov(root, project, record, selectors, private);
+        return bats_kcov(root, project, record, selectors, private, None);
     }
     let artifacts = private.path().to_path_buf();
     // Providers may clean their report directory; the held private parent is never theirs to replace.
@@ -356,6 +358,7 @@ pub(super) fn automated(
     };
     Ok(Plan {
         exact_results:false,
+            expected_case_ids: None,
         argv,
         artifacts: Some(private),
         format: format.into(),
@@ -572,6 +575,7 @@ fn busted_luacov(
     Ok(Plan {
         argv,
         exact_results: selection.is_some(),
+        expected_case_ids: None,
         artifacts: Some(private),
         format: "lcov".into(),
         report,
@@ -581,12 +585,17 @@ fn busted_luacov(
     })
 }
 
+pub(super) fn bats_files_exact(root: &Path, project: &Path, record: &mut Record, names: &[String], files: &[String]) -> Result<Plan> {
+    bats_kcov(root, project, record, names, PrivateArtifacts::new()?, Some(files))
+}
+
 fn bats_kcov(
     root: &Path,
     project: &Path,
     record: &mut Record,
     selectors: &[String],
     mut private: PrivateArtifacts,
+    exact_files: Option<&[String]>,
 ) -> Result<Plan> {
     let report = private.child("kcov")?;
     let results = private.child("bats")?;
@@ -605,7 +614,7 @@ fn bats_kcov(
     ensure!(!root_arg.contains(','), "Kcov cannot scope coverage to a path containing commas");
     let mut files = Vec::new();
     for file in record.identity.source_hashes.keys() {
-        if !file.ends_with(".bats") { continue; }
+        if !file.ends_with(".bats") || exact_files.is_some_and(|scope| !scope.contains(file)) { continue; }
         let absolute = root.join(file);
         let Ok(relative) = absolute.strip_prefix(project) else { continue; };
         let current = safe_path(root, file)?;
@@ -633,6 +642,7 @@ fn bats_kcov(
     Ok(Plan {
         argv,
         exact_results: false,
+        expected_case_ids: None,
         artifacts: Some(private),
         format: "cobertura".into(),
         report,

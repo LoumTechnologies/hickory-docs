@@ -68,7 +68,9 @@ saved Bats tests and retain outcomes alongside Bash line reachability. A
 failed result links to a unique declaration in the saved test file when the
 file still matches the run snapshot. Chromium followed a failure to its Bats
 declaration and a reached line into its Markdown authoring document,
-preserving the editor geometry and saved text.
+preserving the editor geometry and saved text. The failed-only action uses
+native Bats counts to verify the file and name selection before running. It
+refuses a combined filter that would select additional cases.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
