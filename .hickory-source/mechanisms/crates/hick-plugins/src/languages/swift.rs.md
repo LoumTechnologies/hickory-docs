@@ -60,6 +60,18 @@ pub static PLUGIN: Plugin = Plugin {
             }),
             edit: None,
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["Package.resolved"],
+            read: |_, _| Ok(Vec::new()),
+            read_restore: |_| Some(swift_resolved_pins),
+            restore_command: |_, _, _| Ok(None),
+            resolve_command: None,
+            check_updates: None,
+            update_report: None,
+            shared_versions: None,
+            edit: |_| None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("swift", "swift", crate::routing::Highlight::Editor)],
@@ -227,6 +239,120 @@ fn swift_project_diagnostics_keep_only_positioned_compiler_reports() {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/swift.rs"><storycode:paste select="#f-ccb95d8bd665-PLUGIN"/></storycode:file>
+### Read the dependency pins saved by SwiftPM
+
+Package.resolved can be read directly from a SwiftPM package or Xcode
+workspace. Support the original nested pins and the newer identity-based
+formats. Keep the resolved revision alongside the version or branch.
+The artifact contains pins without dependency edges, so the Packages
+reading leaves dependency roles and relationships empty. Strip URL user
+information and query strings before showing repository locations.
+
+<storycode:copy id="swift-resolved-pins">
+fn swift_resolved_pins(
+    _: &Path, manifest: &Path, source: &str,
+) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
+    use anyhow::{Context, ensure};
+    use serde_json::Value;
+
+    let report: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    let (pins, identity_key, location_key) = match report["version"].as_u64() {
+        Some(1) => (&report["object"]["pins"], "package", "repositoryURL"),
+        Some(2 | 3) => (&report["pins"], "identity", "location"),
+        _ => anyhow::bail!("Unsupported SwiftPM Package.resolved version"),
+    };
+    let pins = pins.as_array().context("Missing SwiftPM package pins")?;
+    ensure!(pins.len() <= 20_000, "Too many SwiftPM package pins");
+    let mut names = std::collections::HashSet::new();
+    let mut packages = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let location = pin[location_key].as_str().context("Missing SwiftPM pin location")?;
+        let origin = swift_pin_location(location, pin["kind"].as_str())?;
+        let legacy_identity = || {
+            let path = location.split(['?', '#']).next()?;
+            let base = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?;
+            Some(base.strip_suffix(".git").unwrap_or(base))
+        };
+        let identity = pin[identity_key].as_str().or_else(|| {
+            (identity_key == "package").then(legacy_identity).flatten()
+        }).context("Missing SwiftPM package identity")?;
+        ensure!(swift_pin_text(identity, 256), "Invalid SwiftPM package identity");
+        ensure!(names.insert(identity.to_ascii_lowercase()), "Duplicate SwiftPM package identity");
+
+        let state = &pin["state"];
+        let version = state["version"].as_str();
+        let branch = state["branch"].as_str();
+        let revision = state["revision"].as_str();
+        ensure!(revision.is_none_or(|revision| swift_pin_text(revision, 256)), "Invalid SwiftPM revision");
+        let resolved = match (version, branch, revision) {
+            (Some(version), None, _) if semver::Version::parse(version).is_ok() && version.len() <= 256 => version.to_owned(),
+            (None, Some(branch), Some(_)) if swift_pin_text(branch, 256) => format!("Branch {branch}"),
+            (None, None, Some(revision)) => revision.to_owned(),
+            _ => anyhow::bail!("Invalid SwiftPM pin state"),
+        };
+        let source = origin.into_iter().chain(revision.filter(|revision| *revision != resolved)
+            .map(|revision| format!("Revision {revision}"))).collect::<Vec<_>>().join(" · ");
+        packages.push(ResolvedPackage {
+            direct: None, name: identity.into(), version: resolved, target: None,
+            source: (!source.is_empty()).then_some(source), dependencies: None,
+        });
+    }
+    Ok(Some((manifest.to_owned(), packages)))
+}
+
+fn swift_pin_text(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+}
+
+fn swift_pin_location(location: &str, kind: Option<&str>) -> anyhow::Result<Option<String>> {
+    use anyhow::ensure;
+    if kind == Some("registry") && location.is_empty() {
+        return Ok(Some("Swift package registry".into()));
+    }
+    ensure!(swift_pin_text(location, 4096), "Invalid SwiftPM pin location");
+    if let Some(mut url) = url::Url::parse(location).ok().filter(|url| url.host_str().is_some()) {
+        if (!url.username().is_empty() && url.set_username("").is_err())
+            || (url.password().is_some() && url.set_password(None).is_err())
+        {
+            return Ok(None);
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        return Ok(Some(url.to_string()));
+    }
+    Ok((kind == Some("localSourceControl")).then(|| location.to_owned()))
+}
+
+#[cfg(test)]
+#[test]
+fn swift_packages_read_pins_without_inventing_relationships() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let path = Path::new("Package.resolved");
+    for (wire, name, version) in [
+        (r#"{"version":1,"object":{"pins":[{"repositoryURL":"https://example.test/legacy.git?token=secret","state":{"revision":"123abc"}}]}}"#,
+            "legacy", "123abc"),
+        (r#"{"version":2,"pins":[{"identity":"registry.tool","kind":"registry","location":"","state":{"version":"2.0.0"}}]}"#,
+            "registry.tool", "2.0.0"),
+        (r#"{"version":3,"originHash":"test","pins":[{"identity":"tool","kind":"remoteSourceControl","location":"https://person:secret@example.test/tool.git?token=secret","state":{"branch":"main","revision":"123abc"}}]}"#,
+            "tool", "Branch main"),
+    ] {
+        std::fs::write(root.join(path), wire).unwrap();
+        let reading = project_packages(&root, path).unwrap();
+        assert!(!reading.can_restore && !reading.can_edit);
+        let Some(PackageRestoreReading::Available { packages, .. }) = reading.restore else { panic!("Expected saved pins") };
+        let [pin] = packages.as_slice() else { panic!("Expected one pin") };
+        assert_eq!((&*pin.name, &*pin.version), (name, version));
+        assert!(pin.direct.is_none() && pin.dependencies.is_none());
+        assert!(!pin.source.as_deref().unwrap_or_default().contains("secret"));
+        if name == "tool" {
+            assert_eq!(pin.source.as_deref(), Some("https://example.test/tool.git · Revision 123abc"));
+        }
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), wire);
+    }
+}
+</storycode:copy>
+
+<storycode:file path="crates/hick-plugins/src/languages/swift.rs"><storycode:paste select="#f-ccb95d8bd665-PLUGIN"/><storycode:paste select="#swift-resolved-pins"/></storycode:file>
 
 </storycode:doc>

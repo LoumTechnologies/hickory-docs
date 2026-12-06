@@ -788,6 +788,11 @@ gems. Follow dependencies in either direction to see what brought a gem
 into the bundle. Platform variants retain their locked identities, and
 ambiguous edges keep their requirements without a package link.
 
+The Packages popover on **Package.resolved** reads SwiftPM pins from
+packages and Xcode workspaces. It shows saved versions, branches and
+revisions without running SwiftPM or fetching dependencies. The lockfile
+records pins, so this reading leaves dependency relationships empty.
+
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
 build products. Positioned Swift compiler messages appear in Problems.
