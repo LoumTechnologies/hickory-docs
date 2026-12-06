@@ -21,7 +21,12 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|_, manifest, source, _| php_syntax_check(manifest, source)),
                 rebuild: None,
                 clean: None,
-                additional_commands: &[],
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: php_has_test_suite,
+                    command: |_, manifest, source, _| php_test_suite(manifest, source),
+                }],
                 diagnostics: php_syntax_diagnostics,
                 source_extensions: &["php"],
             }),
@@ -118,14 +123,15 @@ fn php_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
 }
 
 pub fn phpunit_project_command(cwd: &Path) -> anyhow::Result<Vec<String>> {
-    use anyhow::Context;
     let (_, source) = crate::read_project_manifest(cwd, Path::new("composer.json"))?;
     let saved: ComposerManifest = serde_json::from_str(&source)?;
-    let vendor = composer_vendor_directory(&cwd, &saved.config)?;
-    let bin = match saved.config.bin_dir {
-        Some(directory) => composer_local_path(&cwd, Path::new(&directory))?,
-        None => composer_local_path(&cwd, &vendor.strip_prefix(&cwd)?.join("bin"))?,
-    };
+    phpunit_local_runner(cwd, &saved.config)
+}
+
+fn phpunit_local_runner(cwd: &Path, config: &ComposerConfig) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let vendor = composer_vendor_directory(cwd, config)?;
+    let bin = composer_bin_directory(cwd, &vendor, config)?;
     let runner = bin.join("phpunit").canonicalize().context("Restore the project's local PHPUnit dependency first")?;
     anyhow::ensure!(runner.starts_with(&cwd) && runner.is_file(), "Use an ordinary PHPUnit runner inside the project");
     Ok(vec!["php".into(), runner.to_str().context("PHPUnit path must be UTF-8")?.into(),
@@ -162,6 +168,8 @@ struct ComposerManifest {
     #[serde(default, rename = "require-dev")]
     require_dev: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    scripts: serde_json::Value,
+    #[serde(default)]
     config: ComposerConfig,
 }
 
@@ -171,6 +179,33 @@ struct ComposerConfig {
     vendor_dir: Option<String>,
     #[serde(rename = "bin-dir")]
     bin_dir: Option<String>,
+}
+
+fn composer_declares_test_script(saved: &ComposerManifest) -> bool {
+    let nonempty = |script: &serde_json::Value| script.as_str().is_some_and(|text| !text.trim().is_empty());
+    let test = &saved.scripts["test"];
+    nonempty(test) || test.as_array()
+        .is_some_and(|scripts| !scripts.is_empty() && scripts.iter().all(nonempty))
+}
+
+fn php_has_test_suite(source: &str) -> bool {
+    serde_json::from_str::<ComposerManifest>(source).is_ok_and(|saved| composer_declares_test_script(&saved)
+        || saved.require_dev.contains_key("phpunit/phpunit") || saved.require.contains_key("phpunit/phpunit"))
+}
+
+fn php_test_suite(manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Composer test project directory")?;
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    if !composer_declares_test_script(&saved) {
+        return Ok((cwd.to_owned(), phpunit_local_runner(cwd, &saved.config)?).into());
+    }
+
+    let vendor = composer_vendor_directory(cwd, &saved.config)?;
+    let env = composer_execution_environment(manifest, cwd, &vendor, &saved.config)?;
+    let argv = ["composer", "run-script", "--no-interaction", "--no-plugins", "test"]
+        .map(str::to_owned).to_vec();
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env })
 }
 
 fn composer_packages(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
@@ -263,6 +298,26 @@ fn composer_inventory_path(cwd: &Path, vendor: &Path) -> anyhow::Result<std::pat
     composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer/installed.json"))
 }
 
+fn composer_bin_directory(cwd: &Path, vendor: &Path, config: &ComposerConfig) -> anyhow::Result<std::path::PathBuf> {
+    match config.bin_dir.as_deref() {
+        Some(directory) => composer_local_path(cwd, Path::new(directory)),
+        None => composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("bin")),
+    }
+}
+
+fn composer_execution_environment(
+    manifest: &Path, cwd: &Path, vendor: &Path, config: &ComposerConfig,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let bin = composer_bin_directory(cwd, vendor, config)?;
+    composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer"))?;
+    composer_local_path(cwd, Path::new("composer.lock"))?;
+    [("COMPOSER", manifest), ("COMPOSER_VENDOR_DIR", vendor), ("COMPOSER_BIN_DIR", bin.as_path())]
+        .into_iter().map(|(name, path)| {
+            let value = path.to_str().ok_or_else(|| anyhow::anyhow!("Composer paths must be UTF-8"))?;
+            Ok((name.to_owned(), value.to_owned()))
+        }).collect()
+}
+
 fn composer_command(
     manifest: &Path, source: &str, args: &[&str], needs_inventory: bool,
 ) -> anyhow::Result<Option<ManifestCommand>> {
@@ -272,17 +327,7 @@ fn composer_command(
     if needs_inventory && !composer_inventory_path(cwd, &vendor)?.is_file() {
         return Ok(None);
     }
-    let bin = match saved.config.bin_dir {
-        Some(directory) => composer_local_path(cwd, Path::new(&directory))?,
-        None => composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("bin"))?,
-    };
-    composer_local_path(cwd, &vendor.strip_prefix(cwd)?.join("composer"))?;
-    composer_local_path(cwd, Path::new("composer.lock"))?;
-    let env = [("COMPOSER", manifest), ("COMPOSER_VENDOR_DIR", vendor.as_path()), ("COMPOSER_BIN_DIR", bin.as_path())]
-        .into_iter().map(|(name, path)| {
-            let value = path.to_str().ok_or_else(|| anyhow::anyhow!("Composer paths must be UTF-8"))?;
-            Ok((name.to_owned(), value.to_owned()))
-        }).collect::<anyhow::Result<_>>()?;
+    let env = composer_execution_environment(manifest, cwd, &vendor, &saved.config)?;
     Ok(Some(ManifestCommand {
         cwd: cwd.to_owned(),
         argv: std::iter::once("composer").chain(args.iter().copied())
@@ -394,6 +439,39 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn php_project_test_prefers_scripts_and_binds_the_saved_local_runner() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("project with spaces/composer.json");
+        let cwd = root.join(manifest.parent().unwrap());
+        let runner = cwd.join("local bin/phpunit");
+        std::fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        let options = r#"{"require-dev":{"phpunit/phpunit":"^12"},"config":{"vendor-dir":"deps","bin-dir":"local bin"}}"#;
+        let file = root.join(manifest);
+        std::fs::write(&file, options).unwrap();
+        let launch = |hash: &str| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Test);
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test && launch(&reading.manifest_hash).is_err());
+        std::fs::write(&runner, "<?php").unwrap();
+        let phpunit = launch(&reading.manifest_hash).unwrap();
+        assert_eq!(phpunit.cwd, cwd);
+        assert_eq!(phpunit.argv, ["php", runner.to_str().unwrap(), "--do-not-cache-result", "--fail-on-empty-test-suite"]);
+
+        let mut scripts: serde_json::Value = serde_json::from_str(options).unwrap();
+        scripts["scripts"] = serde_json::json!({"test": ["@phpunit"]});
+        std::fs::write(&file, scripts.to_string()).unwrap();
+        assert!(launch(&reading.manifest_hash).is_err());
+        let reading = project_membership(&root, manifest).unwrap();
+        let composer = launch(&reading.manifest_hash).unwrap();
+        assert_eq!(composer.cwd, cwd);
+        assert_eq!(composer.argv, ["composer", "run-script", "--no-interaction", "--no-plugins", "test"]);
+        assert!(composer.env.contains(&("COMPOSER".into(), file.to_str().unwrap().into())));
+        assert!(composer.env.contains(&("COMPOSER_BIN_DIR".into(), runner.parent().unwrap().to_str().unwrap().into())));
+        std::fs::write(file, r#"{"scripts":{"test":[]}}"#).unwrap();
+        assert!(!project_membership(&root, manifest).unwrap().can_test);
+    }
 
     #[test]
     fn php_syntax_check_plans_only_the_selected_composer_project() {

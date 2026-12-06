@@ -595,6 +595,11 @@ Chromium opened two parse errors in Workspace Problems and followed one to
 its saved line. The fixture confirmed dependency output and a nested
 Composer project were excluded from the check.
 
+**Test** on `composer.json` runs the selected project's declared Composer
+test script, including a script array. A project that declares PHPUnit can
+also run its installed local PHPUnit suite when it has no test script.
+Both paths use the project terminal for results.
+
 Build diagnostics for generated files can open the authored Markdown line
 when the saved generated file and its unique source match the build snapshot.
 The report retains the compiler's generated location. If the authored mapping
