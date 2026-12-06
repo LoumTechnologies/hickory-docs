@@ -246,6 +246,12 @@ was captured by the run. External or uncaptured frames remain in the
 diagnostic output. The same mapping pass handles test and coverage locations.
 
 <storycode:copy id="f-6da46651825b-collect">
+pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>) -> Option<String> {
+    let argv = commands::go_test_files();
+    tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifacts))
+        .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -273,9 +279,7 @@ async fn collect(
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
     let go_files = if record.mode == "automated" && record.language == "go" {
-        let argv = commands::go_test_files();
-        tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifact_path))
-            .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
+        go_test_metadata(project, held, artifact_path).await
     } else {
         None
     };
@@ -322,7 +326,7 @@ async fn collect(
                 }
                 if let Some(metadata) = &go_files
                     && scope.check(root).is_ok()
-                    && let Err(error) = results::bind_go_declarations(root, project, record, metadata, &mut tests)
+                    && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, &mut tests)
                 {
                     tracing::debug!(%error, "Go test declaration links unavailable");
                 }

@@ -153,6 +153,11 @@ def check_go_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     listing = driver.act("coverage-discover", language="go", test="TestChosen")
     assert "discovered · TestSibling" in listing, listing
+    declaration = source.index("func TestChosen")
+    line = source[:declaration].count("\n") + 1
+    driver.act("coverage-case-source", path=path, line=line, test="discovered · TestChosen")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], declaration)
+    driver.act("coverage-open")
     driver.act("coverage-project-groups", language="go", group="selected")
     first = driver.act("coverage-run-group", group="selected")
     assert "failed · TestChosen" in first and "unexpected sibling" not in first, first

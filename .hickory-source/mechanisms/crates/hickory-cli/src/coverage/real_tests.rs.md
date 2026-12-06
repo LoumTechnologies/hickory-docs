@@ -296,6 +296,9 @@ func TestSibling(t *testing.T) {}
     let listing = dispatch(&root, req(json!({"action":"discover","path":".","language":"go"}))).await.unwrap();
     assert_eq!(listing["tests"].as_array().unwrap().iter().map(|case| case["id"].as_str().unwrap()).collect::<Vec<_>>(),
         ["TestChosen", "TestSibling"]);
+    assert_eq!(listing["tests"][0]["path"], "app_test.go", "{listing}");
+    assert_eq!(listing["tests"][0]["line"], 3, "{listing}");
+    assert_eq!(listing["mappings"]["app_test.go"]["3"]["path"], "Product.md", "{listing}");
     assert!(!root.join(".hick-cache/ran").exists(), "Native listing ran a test body");
 
     let started = dispatch(&root, req(json!({"action":"run","path":".","language":"go"}))).await.unwrap();

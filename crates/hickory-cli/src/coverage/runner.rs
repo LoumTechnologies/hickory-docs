@@ -181,6 +181,12 @@ pub(super) fn start(
  use super::*;
  #[test]fn visible_terminal_outcome_remains_selectable_before_durable_save_finishes(){let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"assert False\n").unwrap();let running=store::new_record(&root,&root,&Request{language:"python".into(),action:"run".into(),..Default::default()}).unwrap();store::save(&root,&running).unwrap();let scope=std::sync::Arc::new(crate::serve::resource_inputs::RootIdentity::bind(&root));reserve(&root,&running,scope).unwrap();let mut terminal=running.clone();terminal.status="failed".into();terminal.tests=serde_json::from_value(json!([{"id":"app.py::failed","status":"failed","output":"assertion failed","path":"app.py","line":1,"labels":[]}])).unwrap();retain(&root,&terminal);assert_eq!(store::load(&root,&running.id).unwrap().status,"running");assert_eq!(store::view(&root,&running.id).unwrap()["status"],"failed");let selected=store::selected(&root,&running.id).unwrap();assert_eq!(selected.status,"failed");assert_eq!(selected.tests.len(),1);assert_eq!(selected.tests[0].id,"app.py::failed");assert_eq!(selected.workspace_id,running.workspace_id);}
 }
+pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>) -> Option<String> {
+    let argv = commands::go_test_files();
+    tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifacts))
+        .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -208,9 +214,7 @@ async fn collect(
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
     let go_files = if record.mode == "automated" && record.language == "go" {
-        let argv = commands::go_test_files();
-        tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifact_path))
-            .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
+        go_test_metadata(project, held, artifact_path).await
     } else {
         None
     };
@@ -257,7 +261,7 @@ async fn collect(
                 }
                 if let Some(metadata) = &go_files
                     && scope.check(root).is_ok()
-                    && let Err(error) = results::bind_go_declarations(root, project, record, metadata, &mut tests)
+                    && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, &mut tests)
                 {
                     tracing::debug!(%error, "Go test declaration links unavailable");
                 }

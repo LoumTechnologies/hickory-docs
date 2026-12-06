@@ -105,7 +105,9 @@ pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<Tes
                 let name = event["Output"].as_str()?.trim_end();
                 if !["Test", "Example", "Fuzz"].iter().any(|prefix| name.starts_with(prefix))
                     || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') { return None; }
-                Some(test(name.into(), "discovered", String::new(), None, None, metadata))
+                let mut case = test(name.into(), "discovered", String::new(), None, None, metadata);
+                case.runner_name = Some(name.into());
+                Some(case)
             }).take(4096).collect();
     }
     if language == "rust" {
@@ -392,9 +394,12 @@ impl GoPackageFiles {
 
 /// Link a native Go name only when it has one observed outcome and one
 /// declaration among the ordinary files selected for that package build.
-pub(super) fn bind_go_declarations(root: &Path, project: &Path, record: &Record, metadata: &str, tests: &mut [TestResult]) -> Result<()> {
-    let package = GoPackageFiles::checked(metadata, project, &go_package(&record.output)?)?;
-    let declarations = package.declarations(root, &record.identity.source_hashes)?;
+pub(super) fn bind_go_declarations(
+    root: &Path, project: &Path, hashes: &BTreeMap<String, String>,
+    output: &str, metadata: &str, tests: &mut [TestResult],
+) -> Result<()> {
+    let package = GoPackageFiles::checked(metadata, project, &go_package(output)?)?;
+    let declarations = package.declarations(root, hashes)?;
     let mut counts = BTreeMap::<String, usize>::new();
     for name in tests.iter().filter_map(|case| case.runner_name.as_ref()) {
         *counts.entry(name.clone()).or_default() += 1;

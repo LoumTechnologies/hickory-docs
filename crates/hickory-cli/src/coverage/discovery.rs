@@ -51,6 +51,7 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let metadata = config(project)?;
     let before = snapshot(root)?;
     scope.check(root).map_err(anyhow::Error::msg)?;
+    let mut go_files = None;
     let (mut tests, output, kind) = if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
@@ -60,6 +61,11 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
         let artifacts=commands::PrivateArtifacts::new()?;
         if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
+        if language == "go" {
+            go_files = runner::go_test_metadata(project, &held, Some(artifacts.path())).await;
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            artifacts.check()?;
+        }
         let output = runner::execute_held(&command, project, None,Some(&held),Some(artifacts.path())).await?;
         ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
         artifacts.check()?;
@@ -81,6 +87,11 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     if state == "current" {
         if language == "python" {
             results::bind_pytest_declarations(root, &before, &mut tests);
+        }
+        if let Some(metadata) = &go_files
+            && let Err(error) = results::bind_go_declarations(root, project, &before, &output, metadata, &mut tests)
+        {
+            tracing::debug!(%error, "Go discovery declaration links unavailable");
         }
         let mut locations = BTreeMap::new();
         mapping::extend_test_locations(&mut locations, &tests);

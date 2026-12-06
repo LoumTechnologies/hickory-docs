@@ -16,8 +16,8 @@ the engine host. This variant reads the configured group, runs it through the
 coverage panel and follows the generated Bash line to the Markdown editor.
 
 Use `python3 scripts/test-coverage-browser.py --go` with Go on the engine host.
-The browser saves an edit that moves a failing test inside its original file
-block. The fixture updates the generated Go output before replay. The rerun
+The browser opens the discovered Go test in its authored file block, then
+saves an edit that moves the failing declaration within that block. The fixture updates the generated Go output before replay. The rerun
 links to the new authored line in the same open editor.
 
 Use `python3 scripts/test-coverage-browser.py --pytest` with
@@ -192,6 +192,11 @@ def check_go_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
     listing = driver.act("coverage-discover", language="go", test="TestChosen")
     assert "discovered · TestSibling" in listing, listing
+    declaration = source.index("func TestChosen")
+    line = source[:declaration].count("\n") + 1
+    driver.act("coverage-case-source", path=path, line=line, test="discovered · TestChosen")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], declaration)
+    driver.act("coverage-open")
     driver.act("coverage-project-groups", language="go", group="selected")
     first = driver.act("coverage-run-group", group="selected")
     assert "failed · TestChosen" in first and "unexpected sibling" not in first, first

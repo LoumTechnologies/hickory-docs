@@ -83,7 +83,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
             "-q".into(),
         ],
         "rust" => strings(&["cargo", "test", "--", "--list"]),
-        "go" => strings(&["go", "test", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
+        "go" => strings(&["go", "test", "-overlay=", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
         language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {

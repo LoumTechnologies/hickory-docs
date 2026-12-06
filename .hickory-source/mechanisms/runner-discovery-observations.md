@@ -58,6 +58,8 @@ cases we keep the full native ID and use its method name for the link. A
 single declaration can supply a location to many distinct cases. Apply the
 shared source mapper to every provider's stable locations. A mapping error
 leaves the provider's case listing and generated-file locations readable.
+Go pairs the names reported by the built test package with its active test
+files, so declarations excluded by build constraints cannot claim a link.
 
 Plan through the existing provider, then observe the real runner between two saved snapshots. The fingerprint binds workspace, project, language, captured bytes and reported names/locations. The listing does not become execution authority or a test result. Capture the physical root before planning and hold the project directory through execution. If that root disappears or is replaced, retain the observed names and output as historical, clear location claims, and avoid reading replacement source to bless an equal-byte listing.
 
@@ -76,6 +78,7 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let metadata = config(project)?;
     let before = snapshot(root)?;
     scope.check(root).map_err(anyhow::Error::msg)?;
+    let mut go_files = None;
     let (mut tests, output, kind) = if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
@@ -85,6 +88,11 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
         let artifacts=commands::PrivateArtifacts::new()?;
         if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
+        if language == "go" {
+            go_files = runner::go_test_metadata(project, &held, Some(artifacts.path())).await;
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            artifacts.check()?;
+        }
         let output = runner::execute_held(&command, project, None,Some(&held),Some(artifacts.path())).await?;
         ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
         artifacts.check()?;
@@ -106,6 +114,11 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     if state == "current" {
         if language == "python" {
             results::bind_pytest_declarations(root, &before, &mut tests);
+        }
+        if let Some(metadata) = &go_files
+            && let Err(error) = results::bind_go_declarations(root, project, &before, &output, metadata, &mut tests)
+        {
+            tracing::debug!(%error, "Go discovery declaration links unavailable");
         }
         let mut locations = BTreeMap::new();
         mapping::extend_test_locations(&mut locations, &tests);
