@@ -42,7 +42,7 @@ Related contracts: [Profiles keep their measured scope](contract.md).
 
 <storycode:copy id="f-9f4934c1bafd-expression_statement">
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
 import { selectedPerformance } from "./selection";
 import { openLocation } from "../lib/revealLine";
@@ -251,7 +251,7 @@ it("shows managed heap rows as object types and switches between bytes and count
   const after = { ...heap, id: "b".repeat(32) };
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
-    const { action } = body as { action: string };
+    const { action, offset, comparison_filter } = body as { action: string; offset?: number; comparison_filter?: string };
     if (action === "inspect") return { profiles: {} } as never;
     if (action === "attach-providers") return { providers: [] } as never;
     if (action === "list") return { runs: [heap, after] } as never;
@@ -264,7 +264,11 @@ it("shows managed heap rows as object types and switches between bytes and count
     if (action === "compare-heap") return {
       left: heap.id, right: after.id, left_scope: "Objects by type", right_scope: "Objects by type",
       left_source_state: "unknown", right_source_state: "unknown", same_sources: null,
-      total: 1, rows: [{ frame: typeRow.frame, left: { self_weight: 16 }, right: { self_weight: 24 }, self_delta: 8 }],
+      total: comparison_filter ? 1 : 2,
+      next: comparison_filter || offset ? null : 1,
+      rows: [comparison_filter || offset
+        ? { frame: smallRow.frame, left: null, right: { self_weight: 64 }, self_delta: null }
+        : { frame: typeRow.frame, left: { self_weight: 16 }, right: { self_weight: 24 }, self_delta: 8 }],
       unit: "objects", scope: "Managed heap snapshots",
     } as never;
     return heap as never;
@@ -297,6 +301,19 @@ it("shows managed heap rows as object types and switches between bytes and count
   expect(screen.getByRole("cell", { name: /^8(?:\.0+)?$/ })).toBeTruthy();
   expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
     action: "compare-heap", id: heap.id, other: after.id, thread: 1, right_thread: 1,
+  }));
+  const search = screen.getByLabelText("Find compared types");
+  fireEvent.change(search, { target: { value: " Alpha " } });
+  fireEvent.click(screen.getByRole("button", { name: "Show more comparison rows" }));
+  await waitFor(() => expect(within(screen.getByRole("table", { name: "Compared object types" })).getAllByRole("row")).toHaveLength(3));
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare-heap", offset: 1,
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Search comparison" }));
+  await screen.findByText("Matches for “Alpha”");
+  expect(within(screen.getByRole("table", { name: "Compared object types" })).getAllByRole("row")).toHaveLength(2);
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare-heap", comparison_filter: "Alpha",
   }));
 });
 it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
@@ -1216,6 +1233,20 @@ async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
     assert_eq!(heap["rows"][0]["frame"]["name"], "Common");
     assert_eq!(heap["rows"][0]["self_delta"], 20.);
     assert!(heap["rows"].as_array().unwrap()[1..].iter().all(|row| row["self_delta"].is_null()));
+    let mut search = request("compare-heap", 0, 0);
+    search.comparison_filter = Some(" e ".into());
+    search.limit = Some(1);
+    let first = dispatch(&root, search).await.unwrap();
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["next"], 1);
+    assert_eq!(first["rows"][0]["frame"]["name"], "After");
+    let mut search = request("compare-heap", 0, 0);
+    search.comparison_filter = Some(" E ".into());
+    search.offset = Some(1);
+    search.limit = Some(1);
+    let last = dispatch(&root, search).await.unwrap();
+    assert_eq!(last["rows"][0]["frame"]["name"], "Before");
+    assert!(last["next"].is_null());
     assert!(dispatch(&root, request("compare", 0, 0)).await.is_err());
     assert!(dispatch(&root, request("compare-heap", 0, 1)).await.is_err());
     for (mode, status, instance) in [

@@ -239,6 +239,20 @@ async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
     assert_eq!(heap["rows"][0]["frame"]["name"], "Common");
     assert_eq!(heap["rows"][0]["self_delta"], 20.);
     assert!(heap["rows"].as_array().unwrap()[1..].iter().all(|row| row["self_delta"].is_null()));
+    let mut search = request("compare-heap", 0, 0);
+    search.comparison_filter = Some(" e ".into());
+    search.limit = Some(1);
+    let first = dispatch(&root, search).await.unwrap();
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["next"], 1);
+    assert_eq!(first["rows"][0]["frame"]["name"], "After");
+    let mut search = request("compare-heap", 0, 0);
+    search.comparison_filter = Some(" E ".into());
+    search.offset = Some(1);
+    search.limit = Some(1);
+    let last = dispatch(&root, search).await.unwrap();
+    assert_eq!(last["rows"][0]["frame"]["name"], "Before");
+    assert!(last["next"].is_null());
     assert!(dispatch(&root, request("compare", 0, 0)).await.is_err());
     assert!(dispatch(&root, request("compare-heap", 0, 1)).await.is_err());
     for (mode, status, instance) in [

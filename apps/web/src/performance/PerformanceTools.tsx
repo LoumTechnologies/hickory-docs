@@ -106,6 +106,8 @@ interface ProfileComparison {
   scope: string;
   rows: { frame: ProfileFrame; left: ProfileRow | null; right: ProfileRow | null; self_delta: number | null }[];
   total: number;
+  next?: number | null;
+  filter: string;
 }
 
 function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
@@ -435,6 +437,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState(""), [profile, setProfile] = useState(""), [program, setProgram] = useState("");
   const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [importFile, setImportFile] = useState<File | null>(null), [identity, setIdentity] = useState("");
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
+  const [comparisonQuery, setComparisonQuery] = useState("");
   const [otherThread, setOtherThread] = useState("");
   const [callTree, setCallTree] = useState<ProfileCallTree | null>(null);
   const [heapSort, setHeapSort] = useState<{ key: "type" | "weight"; descending: boolean }>();
@@ -550,9 +553,20 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     const result = await profileCall<NonNullable<typeof heapRetained>>({ action: "heap-retained-size", id, object_type: objectType });
     if (current() && result.run === id && result.type === objectType) setHeapRetained(result);
   });
-  const compare = (id: string) => perform(async current => {
-    const result = await profileCall<ProfileComparison>({action: selected?.report?.format === "dotnet-heapstat" ? "compare-heap" : "compare", id, other, thread, right_thread:Number(otherThread)});
-    if (current()) setComparison(result);
+  const compare = (id: string, filter = "", previous?: ProfileComparison) => perform(async current => {
+    const result = await profileCall<Omit<ProfileComparison, "filter">>({
+      action: selected?.report?.format === "dotnet-heapstat" ? "compare-heap" : "compare",
+      id, other, thread, right_thread: Number(otherThread),
+      ...(filter && { comparison_filter: filter }),
+      ...(previous?.next != null && { offset: previous.next }),
+    });
+    if (!current() || result.left !== id || result.right !== other) return;
+    if (previous && (previous.total !== result.total || previous.unit !== result.unit ||
+        previous.left_scope !== result.left_scope || previous.right_scope !== result.right_scope)) {
+      setError("The comparison changed. Run it again to refresh the results.");
+      return;
+    }
+    setComparison({ ...result, filter, rows: previous ? [...previous.rows, ...result.rows] : result.rows });
   });
   const scope = selected?.report?.threads[thread], active = selected && (runs.find(r => r.id === selected.id)?.status ?? selected.status) === "running";
   const completedRun = active === false && selected?.status === "running" ? selected.id : null;
@@ -691,10 +705,20 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
           </section>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
-        <div className="coverage-controls"><label>{heapTable ? "Compare heap snapshots" : "Compare recorded workload"}<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length && (!heapTable || r.report.format === "dotnet-heapstat")).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>{heapTable ? "Compare snapshots" : "Compare profile costs"}</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
+        <div className="coverage-controls"><label>{heapTable ? "Compare heap snapshots" : "Compare recorded workload"}<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length && (!heapTable || r.report.format === "dotnet-heapstat")).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { setComparisonQuery(""); void compare(selected.id); }}>{heapTable ? "Compare snapshots" : "Compare profile costs"}</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
           <details open>
             <summary>Profile comparison</summary>
             <p>{comparison.left_scope} ({comparison.left_source_state}) → {comparison.right_scope} ({comparison.right_source_state}). {heapTable ? "Same process instance." : comparison.same_sources ? "Same source revision." : "Different source revisions."}</p>
+            <form onSubmit={event => {
+              event.preventDefault();
+              if (!pending) void compare(selected.id, comparisonQuery.trim());
+            }}>
+              <label>{heapTable ? "Find compared types" : "Find compared functions"}
+                <input value={comparisonQuery} onChange={event => setComparisonQuery(event.target.value)} />
+              </label>
+              <button className="btn" disabled={pending}>Search comparison</button>
+            </form>
+            {comparison.filter && <p>{comparison.total ? "Matches" : "No matches"} for “{comparison.filter}”</p>}
             <table aria-label={heapTable ? "Compared object types" : "Compared function costs"}>
               <thead><tr><th>{heapTable ? "Object type" : "Function"}</th><th>{heapTable ? "First" : "First self"} ({comparison.unit})</th><th>{heapTable ? "Second" : "Second self"} ({comparison.unit})</th><th>Change ({comparison.unit})</th></tr></thead>
               <tbody>{comparison.rows.map(({ frame, left, right, self_delta }, index) => (
@@ -702,6 +726,8 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
               ))}</tbody>
             </table>
             {comparison.total > comparison.rows.length && <p>Showing {comparison.rows.length} of {comparison.total} {heapTable ? "types" : "functions"}.</p>}
+            {comparison.next != null && <button type="button" className="btn" disabled={pending}
+              onClick={() => { void compare(selected.id, comparison.filter, comparison); }}>Show more comparison rows</button>}
             <p>{comparison.scope}</p>
           </details>
         )}

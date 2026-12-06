@@ -71,7 +71,9 @@ the browser or **Compare with another run** in the native panel, then select
 the second snapshot and the same metric. The engine checks the observed
 process instance and collector version. Types missing from either snapshot
 have unavailable changes. Capture a new baseline if an earlier snapshot
-lacks the process identity needed for comparison.
+lacks the process identity needed for comparison. In the browser, use
+**Find compared types** to search both snapshots by type name, or choose
+**Show more comparison rows** to continue through the results.
 
 ## Profile a running Go service
 
