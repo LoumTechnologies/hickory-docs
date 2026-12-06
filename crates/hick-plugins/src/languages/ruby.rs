@@ -185,7 +185,26 @@ fn bundled_ruby_command(manifest: &Path, argv: Vec<String>) -> anyhow::Result<Ma
 }
 
 const RUBOCOP_ANALYZE: &str = r#"
-options = { formatters: [['emacs']], display_cop_names: true, color: false, cache: false }
+require 'json'
+
+class HickoryRuboCopFormatter < RuboCop::Formatter::BaseFormatter
+  def file_finished(file, offenses)
+    offenses.each do |offense|
+      output.puts 'RuboCop: ' + JSON.generate({
+        path: File.expand_path(file),
+        line: offense.line,
+        column: offense.real_column,
+        end_line: offense.last_line,
+        end_column: offense.last_column + 1,
+        severity: offense.severity.name,
+        code: offense.cop_name,
+        message: offense.message.delete_prefix(offense.cop_name + ': ')
+      })
+    end
+  end
+end
+
+options = { formatters: [[HickoryRuboCopFormatter]], color: false, cache: false }
 runner = RuboCop::Runner.new(options, RuboCop::ConfigStore.new)
 passed = runner.run([])
 runner.warnings.each { |message| warn message }
@@ -199,19 +218,33 @@ fn ruby_analyze(manifest: &Path) -> anyhow::Result<ManifestCommand> {
 }
 
 fn ruby_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
-    static RUBOCOP: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^(.+?):([0-9]+):([0-9]+): ([EFWICR]): (?:\[Correctable\] )?(?:([A-Za-z0-9_/]+): )?(.+)$").unwrap()
-    });
+    #[derive(serde::Deserialize)]
+    struct Offense {
+        path: String,
+        line: u32,
+        column: u32,
+        end_line: u32,
+        end_column: u32,
+        severity: String,
+        code: String,
+        message: String,
+    }
+
     let lint = output.lines().filter_map(|line| {
-        let record = RUBOCOP.captures(line)?;
-        let path = &record[1];
-        let (line, column) = (record[2].parse().ok()?, record[3].parse().ok()?);
-        if !Path::new(path).is_absolute() || line == 0 || column == 0 { return None; }
+        let offense: Offense = serde_json::from_str(line.strip_prefix("RuboCop: ")?).ok()?;
+        if !Path::new(&offense.path).is_absolute() || offense.line == 0 || offense.column == 0 {
+            return None;
+        }
+        let severity = match offense.severity.as_str() {
+            "fatal" | "error" => "error",
+            "info" => "info",
+            _ => "warning",
+        };
         Some(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
-            severity: match &record[4] { "E" | "F" => "error", "I" => "info", _ => "warning" }.into(),
-            code: record.get(5).map_or("", |code| code.as_str()).into(),
-            message: record[6].into(),
+            path: offense.path, line: offense.line, column: offense.column,
+            column_unit: BuildColumnUnit::UnicodeScalar,
+            end: Some(BuildDiagnosticEnd::Position { line: offense.end_line, column: offense.end_column }),
+            severity: severity.into(), code: offense.code, message: offense.message,
         })
     });
     ruby_syntax_diagnostics(output).into_iter().chain(lint).take(512).collect()
@@ -335,11 +368,16 @@ mod tests {
         assert_eq!(run.env, [("BUNDLE_GEMFILE".into(), gemfile.to_str().unwrap().into())]);
 
         let source = root.join("with spaces.rb");
-        let output = format!("{}:1:12: C: [Correctable] Style/Semicolon: Do not use semicolons.\n", source.display());
+        let finding = serde_json::json!({
+            "path": source, "line": 1, "column": 12, "end_line": 1, "end_column": 13,
+            "severity": "convention", "code": "Style/Semicolon", "message": "Do not use semicolons."
+        });
+        let output = format!("RuboCop: truncated record\nRuboCop: {finding}\n");
         let rows = project_build_diagnostics(manifest, &output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (source.to_str().unwrap(), 12, "Style/Semicolon"));
         assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+        assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 1, column: 13 }));
     }
 
     #[test]

@@ -713,7 +713,8 @@ Both languages report suite results in the project terminal.
 
 **Analyze** on `Gemfile` runs the project's bundled RuboCop with the
 project configuration and autocorrection disabled. Positioned findings
-appear in Problems.
+appear in Problems. Problems selects RuboCop's full diagnostic span when
+both endpoints match the saved source.
 
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
