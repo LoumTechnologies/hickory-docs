@@ -669,7 +669,8 @@ its members. The terminal shows the package manager’s output.
 **Analyze** on `package.json` runs the installed ESLint in the selected
 package with its saved configuration. It can use an ESLint installation
 hoisted to a workspace ancestor. Analyze disables fixes and links
-positioned findings to the saved source in Problems.
+positioned findings to the saved source in Problems. When ESLint reports both endpoints and the saved source
+matches, Problems selects the full span.
 
 **Pack** in the `package.json` Projects popover writes a local npm tarball for
 the saved package name and version. For an npm workspace member, the terminal

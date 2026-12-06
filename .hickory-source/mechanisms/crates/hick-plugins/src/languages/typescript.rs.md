@@ -29,7 +29,9 @@ path selector. A root or standalone package uses its own script.
 
 Analyze runs the installed ESLint from the selected package directory.
 It can find a hoisted installation in an ancestor within the workspace.
-ESLint owns the config and file selection, and its positioned output
+ESLint owns the config and file selection. The temporary formatter emits
+one independent record for each finding. A terminal replay that starts
+mid-report can still read complete subsequent rows. The positioned output
 provides source locations for Problems.
 
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
@@ -637,6 +639,20 @@ fn node_test_suite(root: &Path, manifest: &Path, source: &str) -> anyhow::Result
     Ok((cwd, argv).into())
 }
 
+const ESLINT_FORMATTER: &str = r#"module.exports = function format(results) {
+    const rows = [];
+    for (const file of results) {
+        for (const finding of file.messages) {
+            const {ruleId, severity, message, line, column, endLine, endColumn} = finding;
+            rows.push("ESLint: " + JSON.stringify({
+                path: file.filePath, ruleId, severity, message, line, column, endLine, endColumn
+            }));
+        }
+    }
+    return rows.join("\n");
+};
+"#;
+
 fn eslint_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let directory = manifest.parent().context("Missing JavaScript package directory")?;
@@ -648,43 +664,50 @@ fn eslint_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestComman
     anyhow::ensure!(executable.starts_with(root) && executable.is_file(),
         "Analyze needs an ESLint installation inside the workspace");
     let executable = executable.to_str().context("The ESLint executable path must be UTF-8")?;
-    let argv = ["node", executable, "--format", "stylish", "--no-fix", "--no-cache", "."]
+    let argv = ["node", executable, "--no-fix", "--no-cache", "."]
         .map(str::to_owned).to_vec();
     Ok(ManifestCommand {
         cwd: directory.to_owned(),
         argv,
         env: vec![("FORCE_COLOR".into(), "0".into())],
-        input: None,
+        input: Some(ManifestCommandInput {
+            flag: "--format", filename: "hickory-eslint.cjs", contents: ESLINT_FORMATTER,
+        }),
     })
 }
 
 fn eslint_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
-    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^ +([0-9]+):([0-9]+) +(error|warning) +(.+?)(?: {2,}([@a-zA-Z0-9_./-]+))?$").unwrap()
-    });
-    let mut rows = Vec::new();
-    let mut file = None;
-    for line in output.lines() {
-        if Path::new(line).is_absolute() {
-            file = Some(line);
-            continue;
-        }
-        let Some(record) = ROW.captures(line.trim_end()) else {
-            file = None;
-            continue;
-        };
-        let Some(path) = file else { continue };
-        let (Ok(line), Ok(column)) = (record[1].parse::<u32>(), record[2].parse::<u32>()) else { continue };
-        if line == 0 || column == 0 { continue; }
-        rows.push(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
-            severity: record[3].into(),
-            code: record.get(5).map_or("", |code| code.as_str()).into(),
-            message: record[4].into(),
-        });
-        if rows.len() == 512 { break; }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Finding {
+        path: String,
+        rule_id: Option<String>,
+        severity: u8,
+        message: String,
+        line: u32,
+        column: u32,
+        end_line: Option<u32>,
+        end_column: Option<u32>,
     }
-    rows
+
+    output.lines().filter_map(|line| {
+        let finding: Finding = serde_json::from_str(line.strip_prefix("ESLint: ")?).ok()?;
+        if !Path::new(&finding.path).is_absolute() || finding.line == 0 || finding.column == 0 {
+            return None;
+        }
+        let severity = match finding.severity {
+            1 => "warning",
+            2 => "error",
+            _ => return None,
+        };
+        let end = finding.end_line.zip(finding.end_column)
+            .map(|(line, column)| BuildDiagnosticEnd::Position { line, column });
+        Some(BuildDiagnostic {
+            path: finding.path, line: finding.line, column: finding.column,
+            column_unit: BuildColumnUnit::Utf16, end, severity: severity.into(),
+            code: finding.rule_id.unwrap_or_default(), message: finding.message,
+        })
+    }).take(512).collect()
 }
 
 fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
@@ -1009,23 +1032,34 @@ mod npm_package_tests {
         std::fs::write(&executable, "").unwrap();
         let plan = analyze().unwrap();
         assert_eq!(plan.cwd, directory);
-        assert_eq!(plan.argv, ["node", executable.to_str().unwrap(), "--format", "stylish", "--no-fix", "--no-cache", "."]);
+        assert_eq!(plan.argv, ["node", executable.to_str().unwrap(), "--no-fix", "--no-cache", "."]);
+        let input = plan.input.unwrap();
+        assert_eq!((input.flag, input.filename), ("--format", "hickory-eslint.cjs"));
         std::fs::write(root.join(manifest), "{ }").unwrap();
         assert!(analyze().is_err());
     }
 
     #[test]
-    fn eslint_analysis_reads_stylish_rows_for_their_file() {
+    fn eslint_analysis_reads_ranges_and_positioned_parser_errors() {
         let base = std::env::current_dir().unwrap();
         let first = base.join("first file.ts");
         let second = base.join("another.js");
-        let output = format!("{}\n  1:22  error  Undefined name  @typescript-eslint/example\n\n{}\n  5:3  error  Parsing error: Unexpected token\n\n  3:1  warning  Detached row\n",
-            first.display(), second.display());
+        let rows = [
+            serde_json::json!({"path":first,"line":1,"column":22,"endLine":1,"endColumn":29,
+                "severity":2,"message":"Undefined name","ruleId":"@typescript-eslint/example"}),
+            serde_json::json!({"path":second,"line":5,"column":3,"severity":2,
+                "message":"Parsing error: Unexpected token","ruleId":null}),
+            serde_json::json!({"path":"relative.ts","line":5,"column":3,"severity":1,"message":"Unbound source"}),
+        ];
+        let output = format!("Unrelated configuration output\nESLint: {}\nESLint: {}\nESLint: {}",
+            rows[0], rows[1], rows[2]);
         let rows = project_build_diagnostics(Path::new("package.json"), &output).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (first.to_str().unwrap(), 22, "@typescript-eslint/example"));
         assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf16);
+        assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 1, column: 29 }));
         assert_eq!((&*rows[1].path, &*rows[1].code), (second.to_str().unwrap(), ""));
+        assert!(rows[1].end.is_none());
     }
 
     #[test]
