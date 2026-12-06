@@ -510,7 +510,7 @@ def check_profile_source(driver, fixture, root, path, source, size):
     driver.act("append", path=path, text="\n# unsaved edit\n")
     draft = driver.act("construction-source", path=path)
     position = driver.act("editor-position", path=path, anchor=0, head=0)
-    driver.act("performance-open")
+    driver.act("performance-open", via="search")
     driver.act("performance-hotspot", path=path, retained=True, stale=True)
     assert driver.act("editor-position", path=path)["head"] == position["head"]
     assert driver.act("construction-source", path=path) == draft

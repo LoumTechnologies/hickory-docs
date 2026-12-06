@@ -5,7 +5,8 @@ import {authoredSource,editorOffset} from './SourceText';
 import { SourceTestGutterProvider, SOURCE_TEST_INSPECTION, type SourceTestInspection } from "./SourceTestGutters";
 import {SourceCoverageProvider,SOURCE_COVERAGE_INSPECTION} from "./SourceCoverage";
 import {SimpleCoverageView} from "./SimpleCoverageView";
-import { PerformanceTools } from "../performance/PerformanceTools";
+import { createPortal } from "react-dom";
+import { PerformancePanel, PerformanceTools, usePerformanceToggle } from "../performance/PerformanceTools";
 import type {CoverageSourceNavigation} from "../coverage/CoverageSurface";
 import { TestSourcesView } from "./TestSourcesView";
 import { SourceTemplatesView } from "./SourceTemplatesView";
@@ -276,6 +277,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [analysis] = useState(() => new WorkspaceAnalysisModel());
   const [showCoverage,setShowCoverage]=useState(false);
   const [showTests,setShowTests]=useState(false);
+  const [performanceScope, setPerformanceScope] = useState<string | null>(null);
   const [newProjectScope, setNewProjectScope] = useState<string | null>(null);
   const [scaffoldSessions, setScaffoldSessions] = useState<{id: string; scope: string}[]>([]);
   const [showTemplates,setShowTemplates]=useState(false);
@@ -310,7 +312,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     [workspaceCoverage, coverageMount, coverageMeasure]);
   const overlayWorkspace = () => JSON.stringify([buffers.workspace || workspaceIdentity.current, buffers.workspaceId]);
   const overlayScope = overlayWorkspace();
-  useEffect(() => { setDirectoryPicker(null); }, [connected, overlayScope]);
+  useEffect(() => { setDirectoryPicker(null); setPerformanceScope(null); }, [connected, overlayScope]);
   // Learning initial workspace authority attaches capabilities to the existing
   // composers. Only a confirmed workspace change replaces their sessions.
   const agentOwner = useRef<{root: string; id: string; session: AgentSession} | null>(null);
@@ -325,6 +327,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const owner = agentOwner.current, agent = owner.session;
   const agentCurrent = () => connectedNow.current && agentOwner.current === owner;
   const overlayCurrent = () => connectedNow.current && overlayWorkspace() === overlayScope;
+  const performanceOpen = performanceScope === overlayScope && overlayCurrent();
+  const togglePerformance = usePerformanceToggle(
+    performanceOpen, open => setPerformanceScope(open ? overlayScope : null),
+    null, !overlayCurrent(), overlayScope,
+  );
   useEffect(() => {
     const pending = scaffoldSessions.filter(session => session.scope === overlayScope);
     if (!pending.length) return;
@@ -965,6 +972,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
     "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
     "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setShowCoverage(true),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
+    "view.performance": () => {
+      if (!overlayCurrent()) setNotice("Reconnect to the workspace to open performance profiles.");
+      else if (!performanceOpen) void togglePerformance();
+    },
     "view.files":()=>openTab("files"),"view.toggleFiles":toggleFilesPane,"view.agent":()=>openConversation(),"view.agentHistory":()=>openTab("agent-history"),"view.terminal":()=>{void openTerminal();},"view.splitRight":()=>divide("horizontal"),"view.splitBelow":()=>divide("vertical"),"view.move":nextGroup,
   };
   for(const query of semanticQueries)handlers[`semantic.${query.kind}`]=()=>{if(buffer){const text=query.kind==="symbols"?window.prompt("Search workspace symbols",""):"";if(text!==null)openSemanticQuery(buffer,query.kind,text);}};
@@ -1007,7 +1018,6 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       <EditorSettings />
     </div></details><details><summary>View</summary><div className="menu">
       {commandMenu("View")}
-      <PerformanceTools key={overlayScope} disabled={!overlayCurrent()} />
       <div className="workspace-menu-status" role="status" aria-label="Workspace status">
         {buffer ? <EditorStatus buffer={buffer} notice={notice} /> : [notice, status].filter(Boolean).join(" · ")}
       </div>
@@ -1021,6 +1031,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         if (next !== layout) { retireTabMove(tab, target); setLayout(next); setFocused(id); }
       }}
       resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} /></div>
+    {performanceOpen && createPortal(
+      <PerformancePanel key={overlayScope} close={() => setPerformanceScope(null)} />, document.body)}
     <SimpleCoverageView key={`coverage:${overlayScope}`} visible={showCoverage} workspace={overlayScope} path={buffer?.file.path??null} language={buffer?.file.language??"unsupported"} close={navigated=>{setShowCoverage(false);if(!navigated&&buffer)editorForBuffer(buffer)?.view.focus();}} navigate={async(location:CoverageSourceNavigation,current)=>{
       const originCurrent = () => overlayCurrent() && current();
       if (!originCurrent()) return false;

@@ -27,14 +27,43 @@ export const profileCall = <T,>(body: Record<string, unknown>) => request<T>("PO
 <a id="f-1b2de125f849-PerformanceTools"></a>
 ### `PerformanceTools`
 
+Register the open and close action for both project rows and the workspace
+command. Include the workspace scope in the revision so a recorded action
+cannot open the panel after switching workspaces.
+
 <storycode:copy id="f-1b2de125f849-PerformanceTools">
+export function usePerformanceToggle(
+  open: boolean,
+  setOpen: (open: boolean) => void,
+  path: string | null,
+  disabled: boolean,
+  scope?: string,
+) {
+  const id = `performance:${useId()}`;
+  const revision = useUiRevision(() => [open, path, disabled, scope]);
+  const invoke = useUiCommands([{ key: id, command: {
+    subject: id,
+    parent: id,
+    label: open ? "Close performance profiles" : "Open performance profiles",
+    parameters: {},
+    prerequisites: [],
+    read: () => ({ revision: revision(), enabled: !disabled, value: { open, path } }),
+    execute: async () => {
+      if (disabled) return { status: "unavailable", reason: "Performance profiles are unavailable." };
+      setOpen(!open);
+      return { status: "completed", value: { panel_open: !open } };
+    },
+  } }]);
+  return () => invoke(id);
+}
+
 export function PerformanceTools({ path, contextual = false, disabled = false }: { path?: string | null; contextual?: boolean; disabled?: boolean }) {
-  const [open, setOpen] = useState(false), id = `performance:${useId()}`, revision = useUiRevision(() => [open, path, disabled]);
-  const invoke = useUiCommands([{ key: id, command: { subject: id, parent: id, label: open ? "Close performance profiles" : "Open performance profiles", parameters: {}, prerequisites: [], read: () => ({ revision: revision(), enabled: !disabled, value: { open, path: path ?? null } }), execute: async () => { setOpen(value => !value); return { status: "completed", value: { panel_open: !open } }; } } }]);
+  const [open, setOpen] = useState(false);
+  const toggle = usePerformanceToggle(open, setOpen, path ?? null, disabled);
   return <><button type="button" className={contextual ? undefined : "btn"} disabled={disabled} aria-haspopup="dialog"
     aria-label={contextual ? `Profile ${path}` : undefined}
     title={contextual ? (disabled ? "Save the project before profiling" : "Performance profiles") : undefined}
-    onClick={() => { void invoke(id); }}>{contextual ? "◷" : "Performance profiles"}</button>{open && createPortal(<PerformancePanel initialPath={path ?? "."} close={() => setOpen(false)} />, document.body)}</>;
+    onClick={() => { void toggle(); }}>{contextual ? "◷" : "Performance profiles"}</button>{open && createPortal(<PerformancePanel initialPath={path ?? "."} close={() => setOpen(false)} />, document.body)}</>;
 }
 </storycode:copy>
 <a id="f-1b2de125f849-PerformancePanel"></a>

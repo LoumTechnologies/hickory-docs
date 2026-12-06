@@ -379,6 +379,12 @@ command still brings Files into view.
     "requires": "always"
   },
   {
+    "id": "view.performance",
+    "label": "Performance profiles",
+    "group": "View",
+    "requires": "always"
+  },
+  {
     "id": "view.terminal",
     "label": "Terminal",
     "group": "View",

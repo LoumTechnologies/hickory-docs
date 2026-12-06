@@ -1539,7 +1539,17 @@ try {
           break;
         }
         case "performance-open": {
-          await menu("View", "Performance profiles");
+          if (request.via === "search") {
+            await menu("Edit", "Search Everywhere");
+            const search = page.getByRole("dialog", { name: "Search Everywhere", exact: true });
+            await search.getByRole("combobox", { name: "Search scope", exact: true }).selectOption("action");
+            await search.getByRole("combobox", { name: "Search files, types, members and actions", exact: true })
+              .fill("Performance profiles");
+            await search.getByRole("option").filter({ hasText: "Performance profiles" }).click();
+            await search.waitFor({ state: "detached" });
+          } else {
+            await menu("View", "Performance profiles");
+          }
           await page.getByRole("dialog", { name: "Performance profiles", exact: true }).waitFor();
           break;
         }
