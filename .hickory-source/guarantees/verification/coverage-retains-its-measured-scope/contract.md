@@ -1339,8 +1339,19 @@ fn csharp_trx_and_rust_results_keep_runner_test_identities() {
 <storycode:copy id="f-41d8c4218d5b-javascript_results_and_discovery_preserve_full_names">
 #[test]
 fn javascript_results_and_discovery_preserve_full_names() {
-    let raw=json!({"testResults":[{"name":"app.test.ts","assertionResults":[{"fullName":"validation rejects invalid","status":"failed","failureMessages":["expected error"],"location":{"line":12}}]}]}).to_string();
-    let tests = results::parse("typescript", &raw, "", &Config::default(), Path::new(".")).unwrap();
+    let (_temp, root) = project();
+    let helper = root.join("helper (saved).ts");
+    let external = tempfile::Builder::new().suffix(".js").tempfile().unwrap();
+    std::fs::write(&helper, "throw new Error('expected error');\n").unwrap();
+    let url = reqwest::Url::from_file_path(&helper).unwrap();
+    let trace = format!("Error: expected error\n    at framework ({}:3:7)\n    at {url}:1:7", external.path().display());
+    let raw=json!({"testResults":[{"name":"app.test.ts","assertionResults":[{"fullName":"validation rejects invalid","status":"failed","failureMessages":[trace],"location":{"line":12}}]}]}).to_string();
+    let mut tests = results::parse("typescript", &raw, "", &Config::default(), &root).unwrap();
+    let saved = store::snapshot(&root).unwrap();
+    results::bind_js_failure_locations(&root, &root, &saved, &mut tests);
+    assert_eq!(json!(tests[0].failure_location), json!({"path":"helper (saved).ts","line":1}));
+    results::bind_js_failure_locations(&root, &root, &BTreeMap::new(), &mut tests);
+    assert!(tests[0].failure_location.is_none());
     assert_eq!(tests[0].id, "validation rejects invalid");
     assert_eq!(tests[0].line, Some(12));
     let tests = results::discover(

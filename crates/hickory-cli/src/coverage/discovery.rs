@@ -16,23 +16,20 @@ fn source_state(
         "current"
     }
 }
+pub(super) fn source_path(root: &Path, project: &Path, path: &Path) -> Option<String> {
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { project.join(path) };
+    absolute.canonicalize().ok().filter(|path| path.starts_with(root) && path.is_file())
+        .map(|path| store::relative(root, &path))
+}
+
 pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]) {
-    let resolve = |path: &str| {
-        let absolute = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
-        } else {
-            project.join(path)
-        };
-        absolute.canonicalize().ok().filter(|path| path.starts_with(root) && path.is_file())
-            .map(|path| store::relative(root, &path))
-    };
     for test in tests {
-        test.path = test.path.as_deref().and_then(&resolve);
+        test.path = test.path.as_deref().and_then(|path| source_path(root, project, Path::new(path)));
         if test.path.is_none() || test.line == Some(0) {
             test.line = None;
         }
         test.failure_location = test.failure_location.take().and_then(|mut location| {
-            location.path = resolve(&location.path)?;
+            location.path = source_path(root, project, Path::new(&location.path))?;
             Some(location)
         });
     }

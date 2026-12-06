@@ -498,6 +498,9 @@ async fn collect(
         }
         let mut tests = cases;
         discovery::source_paths(root, project, &mut tests);
+        if matches!(record.identity.collector.as_str(), "jest" | "vitest") {
+            results::bind_js_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
+        }
         for test in &mut tests {
             test.failure_location = test.failure_location.take()
                 .filter(|location| record.identity.source_hashes.contains_key(&location.path));

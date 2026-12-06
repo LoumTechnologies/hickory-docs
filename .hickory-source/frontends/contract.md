@@ -165,6 +165,8 @@ Pytest coverage results carry the runner's declaration file and line, with
 a link into the saved author when the test is generated from Markdown. A
 pytest traceback can also link to its failure line when that file belongs to
 the saved run, including a line in the corresponding Markdown author.
+Jest and Vitest failure links use the first reported stack frame that resolves
+to a saved workspace file.
 A failed-only replay captures a new location against the current saved files. A completed
 coverage result also offers **Run this test with coverage** on a retained
 case. Select cases in that results list to run them together with coverage.

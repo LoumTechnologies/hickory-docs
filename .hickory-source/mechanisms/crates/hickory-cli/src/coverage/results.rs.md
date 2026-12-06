@@ -660,6 +660,39 @@ fn discover_saved_declarations(
     Ok(tests)
 }
 
+// Jest and Vitest report V8 frames as either a bare location or a function
+// followed by a location in parentheses. Ignore runtime frames and retain the
+// first location that resolves to a source in the saved run.
+pub(super) fn bind_js_failure_locations(
+    root: &Path, project: &Path, saved: &BTreeMap<String, String>, tests: &mut [TestResult],
+) {
+    for test in tests.iter_mut().filter(|test| test.status == "failed") {
+        test.failure_location = test.output.lines().find_map(|line| {
+            let frame = line.trim().strip_prefix("at ")?;
+            let frame = frame.strip_prefix("async ").unwrap_or(frame);
+            let location = if Path::new(frame).is_absolute() || frame.starts_with("file:") {
+                frame
+            } else {
+                frame.split_once(" (")?.1.strip_suffix(')')?
+            };
+            let (position, column) = location.rsplit_once(':')?;
+            column.parse::<u32>().ok().filter(|column| *column > 0)?;
+            let (file, line) = position.rsplit_once(':')?;
+            let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+            let path = if file.starts_with("file:") {
+                reqwest::Url::parse(file).ok()?.to_file_path().ok()?
+            } else {
+                PathBuf::from(file)
+            };
+            if !path.is_absolute() {
+                return None;
+            }
+            let path = discovery::source_path(root, project, &path)?;
+            saved.contains_key(&path).then_some(TestFailureLocation { path, line })
+        });
+    }
+}
+
 // Pytest's native short traceback ends in a file, one-based line, and
 // exception type. Keep this location alongside the JUnit declaration, whose
 // line is zero-based. Other traceback styles can still open the declaration.
