@@ -26,6 +26,8 @@ pub struct Row {
     pub samples: Option<u64>,
     pub total_calls: Option<u64>,
     pub primitive_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_query: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
@@ -63,6 +65,8 @@ struct CallNode {
     inclusive_weight: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<CallSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_query: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ impl CallTree {
                     self_weight: 0.,
                     inclusive_weight: 0.,
                     source: None,
+                    member_query: member_query(&frame.name).map(str::to_owned),
                 });
                 index
             };
@@ -116,6 +121,18 @@ impl CallTree {
         }
         Ok(())
     }
+}
+
+/// Suggest a workspace query from a qualified symbol. This carries no location proof.
+pub fn member_query(symbol: &str) -> Option<&str> {
+    let name = symbol.split('(').next()?.trim();
+    let member = name.rsplit(['.', ':']).next()?;
+    let qualifier = name.strip_suffix(member)?;
+    if !qualifier.ends_with('.') && !qualifier.ends_with("::") { return None; }
+    let mut chars = member.chars();
+    let first = chars.next()?;
+    ((first == '_' || first.is_alphabetic()) && chars.all(|c| c == '_' || c.is_alphanumeric()))
+        .then_some(member)
 }
 
 pub fn supports_call_tree(format: &str) -> bool {
@@ -167,12 +184,21 @@ mod call_tree_tests {
     use super::*;
 
     #[test]
+    fn qualified_symbol_suggests_only_a_member_query() {
+        assert_eq!(member_query("App.Hot(System.Int32)"), Some("Hot"));
+        assert_eq!(member_query("worker::module::run"), Some("run"));
+        assert_eq!(member_query("hot"), None);
+        assert_eq!(member_query("file:12"), None);
+        assert_eq!(member_query("App.<generated>"), None);
+    }
+
+    #[test]
     fn v8_call_tree_keeps_caller_and_leaf_weights() {
         let report = serde_json::json!({
             "startTime": 0, "endTime": 4000000,
             "nodes": [
                 {"id": 1, "callFrame": {"functionName": "caller"}, "children": [2]},
-                {"id": 2, "callFrame": {"functionName": "leaf"}}
+                {"id": 2, "callFrame": {"functionName": "App.Leaf()"}}
             ],
             "samples": [2, 1], "timeDeltas": [3000000, 1000000]
         }).to_string();
@@ -180,6 +206,8 @@ mod call_tree_tests {
         let [caller, leaf] = tree.nodes.as_slice() else { panic!("Expected two call paths"); };
         assert_eq!((caller.parent, caller.self_weight, caller.inclusive_weight), (None, 1., 4.));
         assert_eq!((leaf.parent, leaf.self_weight, leaf.inclusive_weight), (Some(0), 3., 3.));
+        assert_eq!(leaf.member_query.as_deref(), Some("Leaf"));
+        assert!(leaf.source.is_none());
         assert!(!tree.truncated);
         assert!(call_tree("chrome-cpu", &report, 1).is_err());
         assert!(call_tree("cprofile-json", "{}", 0).is_err());
@@ -219,6 +247,7 @@ pub(crate) fn add(rows: &mut BTreeMap<Frame, Row>, stack: &[Frame], weight: f64,
             samples: sampled.then_some(0),
             total_calls: None,
             primitive_calls: None,
+            member_query: None,
         });
         row.inclusive_weight += weight;
         if Some(frame) == leaf {
@@ -267,6 +296,7 @@ fn cprofile(value: &Value) -> Result<Vec<Thread>> {
             samples: None,
             total_calls: Some(total),
             primitive_calls: Some(primitive),
+            member_query: None,
         });
     }
     Ok(vec![Thread {

@@ -26,6 +26,14 @@ import kotlinx.coroutines.launch
     val scope=rememberCoroutineScope();val focus=remember {FocusRequester()}
     val targets=everywhereTargets(workspace.rootFiles+workspace.buffers.values.map {it.file},workspace.analysis.knowledge.values.toList(),{workspace.buffers[it]?.text},commands)
     val (items,total)=searchEverywhere(targets,query,kind);val index=selected.coerceIn(0,maxOf(0,items.size-1))
+    val seed = workspace.profileMemberSearch
+    LaunchedEffect(seed) {
+        if (seed != null && seed.epoch == workspace.sourceNavigationEpoch) {
+            input = androidx.compose.ui.text.input.TextFieldValue(seed.name)
+            kind = "member"
+            workspace.profileMemberSearch = null
+        }
+    }
     LaunchedEffect(Unit) {focus.requestFocus()}
     Column(Modifier.widthIn(min=260.dp,max=420.dp).heightIn(max=480.dp).padding(8.dp)) {
         Row {Text("Search Everywhere",fontSize=16.sp);Spacer(Modifier.weight(1f));TextButton(onClick={workspace.showEverywhere=false;workspace.currentBuffer?.focusSource?.invoke()}) {Text("Close")}}

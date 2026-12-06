@@ -17,6 +17,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
         let samples: UInt64?
         let total_calls: UInt64?
         let primitive_calls: UInt64?
+        let member_query: String?
     }
     struct Scope: Decodable {
         let name: String
@@ -137,6 +138,7 @@ struct RetainedProfileCallTree: Decodable {
         let self_weight: Double
         let inclusive_weight: Double
         let source: PerformanceSourceAnchor?
+        let member_query: String?
     }
 
     let nodes: [Node]
@@ -219,7 +221,20 @@ struct PerformancePanelRequest: Identifiable {
     let epoch: UUID
 }
 
+struct ProfileMemberSearch: Identifiable {
+    let id = UUID()
+    let name: String
+    let epoch: UUID
+}
+
 @MainActor extension Workspace {
+    func searchPerformanceMember(owner: PerformancePanelRequest, name: String) {
+        guard performanceRequest?.id == owner.id, owner.epoch == sourceNavigationEpoch, !name.isEmpty else { return }
+        profileMemberSearch = ProfileMemberSearch(name: name, epoch: sourceNavigationEpoch)
+        performanceRequest = nil
+        showEverywhere = true
+    }
+
     func performancePathSaved(_ path: String) -> Bool {
         guard let buffer = buffers[path] else { return true }
         return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
@@ -518,6 +533,7 @@ struct PerformancePanelRequest: Identifiable {
     let reveal: (PerformanceSource) -> Void
     let retireReveal: () -> Void
     let revealNotice: String
+    let searchMember: (String) -> Void
     @State private var tree: RetainedProfileCallTree?
     @State private var unit = ""
     @State private var path: [Int] = []
@@ -553,6 +569,8 @@ struct PerformancePanelRequest: Identifiable {
                         Text("Self \(node.self_weight) · inclusive \(node.inclusive_weight) \(unit)").font(.caption)
                         if let anchor = node.source, let destination = target(anchor) {
                             Button("Open source · \(destination.path):\(destination.line)") { reveal(destination) }
+                        } else if let name = node.member_query {
+                            Button("Search workspace for \(name)") { if current() { searchMember(name) } }
                         }
                     }
                 }
@@ -652,7 +670,8 @@ struct PerformancePanelRequest: Identifiable {
                                 guard report?.id == viewed.id else { return nil }
                                 return report?.target(for: anchor)
                             },
-                            reveal: open, retireReveal: { reveal = UUID(); reportNotice = "" }, revealNotice: reportNotice)
+                            reveal: open, retireReveal: { reveal = UUID(); reportNotice = "" }, revealNotice: reportNotice,
+                            searchMember: searchMember)
                             .id(viewed)
                     } else if let first = comparison {
                         PerformanceComparisonView(engine: engine, first: first, runs: history,
@@ -765,8 +784,11 @@ struct PerformancePanelRequest: Identifiable {
                     Text("Samples \(count(row.samples)) · calls \(count(row.total_calls)) / \(count(row.primitive_calls))").font(.caption)
                     if let target = run.target(for: row.frame) {
                         Button("\(target.path):\(target.line)") { open(target) }
-                    } else if let file = row.frame.file {
-                        Text(file).font(.caption)
+                    } else {
+                        if let file = row.frame.file { Text(file).font(.caption) }
+                        if let name = row.member_query {
+                            Button("Search workspace for \(name)") { searchMember(name) }
+                        }
                     }
                 }
             }
@@ -790,6 +812,12 @@ struct PerformancePanelRequest: Identifiable {
                 }
             }
         }
+    }
+
+    private func searchMember(_ name: String) {
+        guard current else { return }
+        reveal = UUID()
+        workspace.searchPerformanceMember(owner: request, name: name)
     }
 
     private func open(_ target: PerformanceSource) {

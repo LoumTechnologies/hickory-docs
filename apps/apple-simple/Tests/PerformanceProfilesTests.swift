@@ -92,6 +92,20 @@ import XCTest
         XCTAssertEqual(tree.nodes[4].self_weight, 7)
     }
 
+    func testMemberSuggestionEntersSearchAndRetiresProfile() throws {
+        let workspace = Workspace()
+        workspace.engine = try Engine(address: "http://127.0.0.1:1")
+        XCTAssertTrue(workspace.openPerformanceProfiles())
+        let request = try XCTUnwrap(workspace.performanceRequest)
+        workspace.searchPerformanceMember(owner: request, name: "Hot")
+        XCTAssertTrue(workspace.showEverywhere)
+        XCTAssertNil(workspace.performanceRequest)
+        XCTAssertEqual(workspace.profileMemberSearch?.name, "Hot")
+        XCTAssertEqual(workspace.profileMemberSearch?.epoch, workspace.sourceNavigationEpoch)
+        workspace.searchPerformanceMember(owner: request, name: "Old response")
+        XCTAssertEqual(workspace.profileMemberSearch?.name, "Hot")
+    }
+
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"
         let hash = nativeSourceHash(text)

@@ -27,6 +27,13 @@ struct SearchEverywhereView:View {
                 }.frame(maxWidth:.infinity,alignment:.leading).id(target.id)
             }}}.onChange(of:selected){_,_ in if result.items.indices.contains(index) {proxy.scrollTo(result.items[index].id,anchor:.center)}}}
         }.onChange(of:query){_,_ in selected=0}.onChange(of:kind){_,_ in selected=0}.padding().frame(minWidth:280,idealWidth:480,maxWidth:560,minHeight:280,idealHeight:440,maxHeight:520).onAppear{typing=true}
+        .task(id: workspace.profileMemberSearch?.id) {
+            guard let seed = workspace.profileMemberSearch, seed.epoch == workspace.sourceNavigationEpoch else { return }
+            query = seed.name
+            kind = "member"
+            selected = 0
+            workspace.profileMemberSearch = nil
+        }
         .onKeyPress(.escape) {workspace.showEverywhere=false;workspace.currentBuffer?.focusSource?();return .handled}
     }
 }

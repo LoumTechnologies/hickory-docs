@@ -488,6 +488,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     var showAttribution by mutableStateOf(false)
     var gitAttribution by mutableStateOf(GitAttributionModel(""))
     var gitHistory by mutableStateOf(GitHistoryModel())
+    internal var profileMemberSearch by mutableStateOf<ProfileMemberSearch?>(null)
     var showEverywhere by mutableStateOf(false)
     fun runCommand(action:suspend ()->Unit) {workspaceScope.launch {action()}}
     var showAnalysis by mutableStateOf(false)
@@ -1075,7 +1076,7 @@ cache after that selection is retired.
             agent.debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
             debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
             debugger?.onLocation = { path, line -> workspaceScope.launch { revealDebug(path, line) } }
-            buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();performanceRequest=null;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
+            buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;profileMemberSearch=null;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();performanceRequest=null;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
             if (preview == null) { layout = PaneLayout.workspaceDefault(); focused = "document-group" }
             else buffers[preview.source.path] = preview.editor
             if (requestedTabIsCurrent) { requestedGeneration = generation; requestedNavigation = foregroundNavigation }

@@ -20,7 +20,7 @@ export interface ProfileFrame { name: string; file: string | null; line: number 
 ### `ProfileRow`
 
 <storycode:copy id="f-5f10c6622ff0-ProfileRow">
-export interface ProfileRow { frame: ProfileFrame; self_weight: number; inclusive_weight: number; samples: number | null; total_calls: number | null; primitive_calls: number | null }
+export interface ProfileRow { frame: ProfileFrame; member_query?: string; self_weight: number; inclusive_weight: number; samples: number | null; total_calls: number | null; primitive_calls: number | null }
 </storycode:copy>
 <a id="f-5f10c6622ff0-ProfileScope"></a>
 ### `ProfileScope`

@@ -32,12 +32,26 @@ class PerformanceProfilesTest {
         assertEquals("heavy {run}", argv.getString(argv.length() - 1))
         assertTrue(argv.getString(argv.length() - 3).endsWith("/bin/Release/net10.0/App.dll"))
         val scopes = result.getJSONObject("report").getJSONArray("threads")
-        assertTrue((0 until scopes.length()).any { index ->
+        val hot = (0 until scopes.length()).asSequence().flatMap { index ->
             val rows = scopes.getJSONObject(index).getJSONArray("rows")
-            (0 until rows.length()).any { row ->
-                rows.getJSONObject(row).getJSONObject("frame").getString("name").contains("App.Hot")
-            }
-        })
+            (0 until rows.length()).asSequence().map(rows::getJSONObject)
+        }.first { it.getJSONObject("frame").getString("name").contains("App.Hot") }
+        val query = hot.getString("member_query")
+        assertEquals("Hot", query)
+        assertNull(profileSource(result, hot.getJSONObject("frame")))
+        val workspace = Workspace(this)
+        workspace.engine = engine
+        val file = FileNode("Workload.md", "Workload.md", false, emptyList(), null, null)
+        val buffer = DocumentBuffer(file, FileText("# Workload\n", "saved"))
+        workspace.buffers[file.path] = buffer
+        workspace.show(sourceTab(file.path))
+        assertTrue(workspace.openPerformanceProfiles())
+        val owner = requireNotNull(workspace.performanceRequest)
+        workspace.searchPerformanceMember(owner, query)
+        assertEquals("Hot", workspace.profileMemberSearch?.name)
+        assertTrue(workspace.showEverywhere)
+        assertNull(workspace.performanceRequest)
+        assertSame(buffer, workspace.currentBuffer)
         val history = engine.request("POST", "/api/performance", JSONObject().put("action", "list"))
             .getJSONArray("runs")
         assertTrue((0 until history.length()).any { history.getJSONObject(it).getString("id") == id })

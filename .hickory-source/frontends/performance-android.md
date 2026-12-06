@@ -20,7 +20,8 @@ branch at a time and use the recorded weights for that path. Closing the
 tree retires its request while keeping the report and source editor in place.
 A node can open an engine-verified anchor using the same retained author text
 as a function row. Returning to a parent or closing the tree retires its
-pending jump, and an edited draft keeps its selection.
+pending jump, and an edited draft keeps its selection. A qualified symbol can
+seed a member search when the recording has no usable source location.
 
 The engine binds captured frame coordinates to source. Prefer its authoring
 mapping when present. Check the captured text and the editor revision before
@@ -45,6 +46,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal class PerformancePanelRequest(val project: String?)
+internal class ProfileMemberSearch(val name: String, val epoch: java.util.UUID)
+
+internal fun Workspace.searchPerformanceMember(owner: PerformancePanelRequest, name: String) {
+    if (performanceRequest !== owner || name.isBlank()) return
+    profileMemberSearch = ProfileMemberSearch(name, sourceNavigationEpoch)
+    performanceRequest = null
+    showEverywhere = true
+}
 
 internal fun Workspace.performancePathSaved(path: String): Boolean =
     buffers[path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
@@ -380,6 +389,7 @@ private fun ProfileComparisonView(
 internal data class ProfileCallNode(
     val index: Int, val parent: Int?, val name: String, val selfWeight: Double, val inclusiveWeight: Double,
     val source: ProfileSourceAnchor?,
+    val memberQuery: String?,
 )
 
 internal class RetainedProfileCallTree(val unit: String, val truncated: Boolean, nodes: List<ProfileCallNode>) {
@@ -407,7 +417,8 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
             if (path != null && line != null) ProfileSourceAnchor(path, line) else null
         }
         ProfileCallNode(index, parent, node.getString("name"),
-            node.getDouble("self_weight"), node.getDouble("inclusive_weight"), source)
+            node.getDouble("self_weight"), node.getDouble("inclusive_weight"), source,
+            node.opt("member_query") as? String)
     }
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
@@ -415,7 +426,7 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
 @Composable
 private fun ProfileCallTreeView(
     workspace: Workspace, engine: Engine, scope: ProfileScopeChoice, run: JSONObject,
-    current: () -> Boolean, back: () -> Unit, close: () -> Unit,
+    current: () -> Boolean, back: () -> Unit, close: () -> Unit, searchMember: (String) -> Unit,
 ) {
     val jobs = rememberCoroutineScope()
     var navigation by remember(scope) { mutableIntStateOf(0) }
@@ -480,6 +491,11 @@ private fun ProfileCallTreeView(
                                     }
                                 }
                             }) { Text("Open source · ${target.path}:${target.line}") }
+                            else node.memberQuery?.let { member ->
+                                TextButton(onClick = { if (current()) searchMember(member) }) {
+                                    Text("Search workspace for $member")
+                                }
+                            }
                         }
                     }
                     if (children.size > limit) item {
@@ -572,7 +588,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     if (viewedTree != null && selected != null) {
         ProfileCallTreeView(workspace, engine, viewedTree, selected,
             current = { current() && treeScope == viewedTree && selection == viewedTree.run },
-            back = { treeScope = null }, close = close)
+            back = { treeScope = null }, close = close, searchMember = { workspace.searchPerformanceMember(request, it) })
         return
     }
     val comparing = compareScope
@@ -677,6 +693,11 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                                 }
                             }
                         }) { Text("${target.path}:${target.line}") }
+                        else (row.opt("member_query") as? String)?.let { member ->
+                            TextButton(onClick = { if (current()) workspace.searchPerformanceMember(request, member) }) {
+                                Text("Search workspace for $member")
+                            }
+                        }
                     }
                 }
             }
@@ -736,12 +757,26 @@ class PerformanceProfilesTest {
         assertEquals("heavy {run}", argv.getString(argv.length() - 1))
         assertTrue(argv.getString(argv.length() - 3).endsWith("/bin/Release/net10.0/App.dll"))
         val scopes = result.getJSONObject("report").getJSONArray("threads")
-        assertTrue((0 until scopes.length()).any { index ->
+        val hot = (0 until scopes.length()).asSequence().flatMap { index ->
             val rows = scopes.getJSONObject(index).getJSONArray("rows")
-            (0 until rows.length()).any { row ->
-                rows.getJSONObject(row).getJSONObject("frame").getString("name").contains("App.Hot")
-            }
-        })
+            (0 until rows.length()).asSequence().map(rows::getJSONObject)
+        }.first { it.getJSONObject("frame").getString("name").contains("App.Hot") }
+        val query = hot.getString("member_query")
+        assertEquals("Hot", query)
+        assertNull(profileSource(result, hot.getJSONObject("frame")))
+        val workspace = Workspace(this)
+        workspace.engine = engine
+        val file = FileNode("Workload.md", "Workload.md", false, emptyList(), null, null)
+        val buffer = DocumentBuffer(file, FileText("# Workload\n", "saved"))
+        workspace.buffers[file.path] = buffer
+        workspace.show(sourceTab(file.path))
+        assertTrue(workspace.openPerformanceProfiles())
+        val owner = requireNotNull(workspace.performanceRequest)
+        workspace.searchPerformanceMember(owner, query)
+        assertEquals("Hot", workspace.profileMemberSearch?.name)
+        assertTrue(workspace.showEverywhere)
+        assertNull(workspace.performanceRequest)
+        assertSame(buffer, workspace.currentBuffer)
         val history = engine.request("POST", "/api/performance", JSONObject().put("action", "list"))
             .getJSONArray("runs")
         assertTrue((0 until history.length()).any { history.getJSONObject(it).getString("id") == id })

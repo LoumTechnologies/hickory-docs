@@ -75,6 +75,11 @@ pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
             }
         }
     }
+    if full && let Some(report) = &mut record.report {
+        for row in report.threads.iter_mut().flat_map(|thread| &mut thread.rows) {
+            row.member_query = hick_profile::member_query(&row.frame.name).map(str::to_owned);
+        }
+    }
     record.frame_sources.clear();
     let mut value = json!(record);
     value["source_state"] = json!(state);

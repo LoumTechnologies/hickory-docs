@@ -633,6 +633,7 @@ struct StartupSourceObservation {
     var showAttribution=false
     var gitAttribution=GitAttributionModel(path:"")
     var gitHistory=GitHistoryModel()
+    var profileMemberSearch: ProfileMemberSearch?
     var showEverywhere = false
     var showAnalysis = false
     var showDevelopmentBuild = false
@@ -1231,7 +1232,7 @@ preserve the native editor and its view state.
             debugger?.close()
             for buffer in buffers.values { buffer.language?.close() }
             languageConnection?.close();languageConnection=nil
-            sourceHistory.close();sourceRootAddress=nil;sourceWorkspaceID=nil;sourceTemplates.close();showProviderProject=false;analysis.stop(); analysis=WorkspaceAnalysis(); showAnalysis=false; showEverywhere=false;showTests=false;showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel(path:"");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();gitResolution.reset();performanceRequest=nil;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=nil
+            sourceHistory.close();sourceRootAddress=nil;sourceWorkspaceID=nil;sourceTemplates.close();showProviderProject=false;analysis.stop(); analysis=WorkspaceAnalysis(); showAnalysis=false; profileMemberSearch=nil; showEverywhere=false;showTests=false;showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel(path:"");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();gitResolution.reset();performanceRequest=nil;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=nil
             generation = UUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; debugger = NativeDebugger(engine: next)
             debugger?.onTerminal = { [weak self] id in
                 guard let self, self.engine?.session === next.session else { return }

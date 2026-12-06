@@ -94,13 +94,14 @@ interface ProfileCallTree {
   run: string;
   thread: number;
   unit: string;
-  tree: { nodes: { parent: number | null; name: string; self_weight: number; inclusive_weight: number; source?: CallSource }[]; truncated: boolean };
+  tree: { nodes: { parent: number | null; name: string; self_weight: number; inclusive_weight: number; source?: CallSource; member_query?: string }[]; truncated: boolean };
 }
 
-function CallTreeReading({ value, close, openSource }: {
+function CallTreeReading({ value, close, openSource, searchMember }: {
   value: ProfileCallTree;
   close: () => void;
   openSource: (source: CallSource) => void;
+  searchMember?: (name: string) => void;
 }) {
   const [path, setPath] = useState<number[]>([]);
   const [limit, setLimit] = useState(100);
@@ -123,11 +124,14 @@ function CallTreeReading({ value, close, openSource }: {
       <thead><tr><th>Function</th><th>Self ({value.unit})</th><th>Inclusive ({value.unit})</th></tr></thead>
       <tbody>{branches.slice(0, limit).map(({ node, index }) => {
         const source = node.source;
+        const member = !source ? node.member_query : undefined;
         return <tr key={index}>
           <td>{parents.has(index) ? <button type="button" className="coverage-link"
             onClick={() => follow([...path, index])}>{node.name}</button> : node.name}
             {source && <button type="button" className="coverage-link"
               aria-label={`Open source for ${node.name}`} onClick={() => openSource(source)}>Open source</button>}
+            {member && searchMember && <button type="button" className="coverage-link"
+              onClick={() => searchMember(member)}>Search workspace for {member}</button>}
           </td>
           <td>{node.self_weight.toPrecision(5)}</td><td>{node.inclusive_weight.toPrecision(5)}</td>
         </tr>;
@@ -165,9 +169,6 @@ function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
 
 // Extract the final identifier of recognizable qualified function names.
 // Search results are workspace declarations, never coordinates from the trace.
-function memberQuery(name: string) {
-  return name.split("(", 1)[0].trim().match(/(?:\.|::)([\p{L}_][\p{L}\p{N}_]*)$/u)?.[1];
-}
 
 export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   initialPath?: string;
@@ -322,13 +323,14 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
                   if (!selected.source_changed && typeof source === "string" && selected.identity.source_hashes[location.path]) {
                     revealCaptured(location, source);
                   }
-                }} />
+                }}
+                searchMember={searchMember && (name => { closePanel(); searchMember(name); })} />
               : <button type="button" className="btn" disabled={pending}
                 onClick={() => { void showCallTree(selected.id, thread); }}>Show call tree</button>)}
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
           <table><thead><tr><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
             const target = profileTarget(selected, row.frame);
-            const query = !target && searchMember ? memberQuery(row.frame.name) : undefined;
+            const query = !target && searchMember ? row.member_query : undefined;
             return <tr key={index}>
               <td><button className="coverage-link" disabled={!target}
                 title={!target ? "This frame has no captured source location." : undefined}

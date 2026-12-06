@@ -16,6 +16,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal class PerformancePanelRequest(val project: String?)
+internal class ProfileMemberSearch(val name: String, val epoch: java.util.UUID)
+
+internal fun Workspace.searchPerformanceMember(owner: PerformancePanelRequest, name: String) {
+    if (performanceRequest !== owner || name.isBlank()) return
+    profileMemberSearch = ProfileMemberSearch(name, sourceNavigationEpoch)
+    performanceRequest = null
+    showEverywhere = true
+}
 
 internal fun Workspace.performancePathSaved(path: String): Boolean =
     buffers[path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
@@ -351,6 +359,7 @@ private fun ProfileComparisonView(
 internal data class ProfileCallNode(
     val index: Int, val parent: Int?, val name: String, val selfWeight: Double, val inclusiveWeight: Double,
     val source: ProfileSourceAnchor?,
+    val memberQuery: String?,
 )
 
 internal class RetainedProfileCallTree(val unit: String, val truncated: Boolean, nodes: List<ProfileCallNode>) {
@@ -378,7 +387,8 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
             if (path != null && line != null) ProfileSourceAnchor(path, line) else null
         }
         ProfileCallNode(index, parent, node.getString("name"),
-            node.getDouble("self_weight"), node.getDouble("inclusive_weight"), source)
+            node.getDouble("self_weight"), node.getDouble("inclusive_weight"), source,
+            node.opt("member_query") as? String)
     }
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
@@ -386,7 +396,7 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
 @Composable
 private fun ProfileCallTreeView(
     workspace: Workspace, engine: Engine, scope: ProfileScopeChoice, run: JSONObject,
-    current: () -> Boolean, back: () -> Unit, close: () -> Unit,
+    current: () -> Boolean, back: () -> Unit, close: () -> Unit, searchMember: (String) -> Unit,
 ) {
     val jobs = rememberCoroutineScope()
     var navigation by remember(scope) { mutableIntStateOf(0) }
@@ -451,6 +461,11 @@ private fun ProfileCallTreeView(
                                     }
                                 }
                             }) { Text("Open source · ${target.path}:${target.line}") }
+                            else node.memberQuery?.let { member ->
+                                TextButton(onClick = { if (current()) searchMember(member) }) {
+                                    Text("Search workspace for $member")
+                                }
+                            }
                         }
                     }
                     if (children.size > limit) item {
@@ -543,7 +558,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     if (viewedTree != null && selected != null) {
         ProfileCallTreeView(workspace, engine, viewedTree, selected,
             current = { current() && treeScope == viewedTree && selection == viewedTree.run },
-            back = { treeScope = null }, close = close)
+            back = { treeScope = null }, close = close, searchMember = { workspace.searchPerformanceMember(request, it) })
         return
     }
     val comparing = compareScope
@@ -648,6 +663,11 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                                 }
                             }
                         }) { Text("${target.path}:${target.line}") }
+                        else (row.opt("member_query") as? String)?.let { member ->
+                            TextButton(onClick = { if (current()) workspace.searchPerformanceMember(request, member) }) {
+                                Text("Search workspace for $member")
+                            }
+                        }
                     }
                 }
             }
