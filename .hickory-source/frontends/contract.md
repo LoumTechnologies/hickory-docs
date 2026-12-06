@@ -2183,7 +2183,7 @@ See `target/parity-rendered-android.sgYIt7/continuation-receipts/final-android-9
 does not return symbols. A Chromium smoke test reached the C# method name in
 both a plain file and a Markdown-authored block, immediately after multibyte
 text, while retaining the editor frame and saved bytes. The local outline
-uses the shared grammar registry and authored position maps.
+uses the shared grammar registry and authored position maps. In a document with several code blocks, each provider response takes precedence for its own projection. A missing response leaves that projection’s local declarations available alongside the other blocks. Chromium exercised that combination with a controlled Python language server returning a flat symbol response and a C# block using the local grammar.
 
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the

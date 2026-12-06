@@ -10,6 +10,7 @@ name = "emit-languages"
 path = "src/emit_languages.rs"
 
 [dependencies]
+futures-util = "0.3"
 hick-plugins = { path = "../hick-plugins" }
 hick-structure = { path = "../hick-structure" }
 hick-lang = { path = "../hick-lang" }

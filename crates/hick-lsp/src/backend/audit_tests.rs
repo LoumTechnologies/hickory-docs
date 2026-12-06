@@ -27,6 +27,21 @@ async fn local_csharp_outline_maps_exact_utf16_names_to_plain_and_authored_sourc
 
 
 #[test]
+fn provider_outline_normalizes_flat_and_nested_symbols_and_refuses_foreign_entries() {
+    let uri = Url::parse("file:///workspace/derived.py").unwrap();
+    let map = PositionMap::identity(2);
+    let range = serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":8}});
+    let response = serde_json::json!([
+        {"name":"nested","kind":12,"range":range,"selectionRange":range},
+        {"name":"flat","kind":12,"location":{"uri":uri,"range":range}},
+        {"name":"foreign","kind":12,"location":{"uri":"file:///other.py","range":range}},
+    ]);
+    let symbols = mapped_provider_outline(response, &uri, &map);
+    assert_eq!(symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["nested", "flat"]);
+    assert!(symbols.iter().all(|symbol| symbol.selection_range.start == Position::new(1, 4)));
+}
+
+#[test]
 fn frontmatter_yaml_maps_features_and_whole_body_formatting() {
     let source = "\u{feff}---\r\ntitle: [broken\r\n# metadata comment\r\n...\r\n# Prose\n";
     let vf = HickBackend::frontmatter_file(source, &[]).unwrap();

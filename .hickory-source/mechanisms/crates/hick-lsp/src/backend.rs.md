@@ -1205,23 +1205,28 @@ impl HickBackend {
     }
 
     /// Read installed projection bytes without asking a language server.
-    async fn local_outline(&self, uri: &Url, revision: crate::source_identity::SourceRevision, hash: &str) -> Vec<DocumentSymbol> {
+    async fn local_outline(&self, uri: &Url, revision: crate::source_identity::SourceRevision, hash: &str) -> HashMap<Url, Vec<DocumentSymbol>> {
+        let inspection_current = self.documents.read().await.get(uri)
+            .is_some_and(|entry| entry.source_revision == revision && !entry.preparing);
         let index = self.vfile_index.read().await;
         let mut sources = index.iter()
             .filter(|(_, mapping)| &mapping.hick_uri == uri && mapping.primary_source_hash == hash
-                && !mapping.position_map.is_inspection() && hick_structure::supports_outline(&mapping.language_id)
+                && (inspection_current || !mapping.position_map.is_inspection())
+                && hick_structure::supports_outline(&mapping.language_id)
                 && mapping.provider_source.len() <= 512 * 1024)
             .collect::<Vec<_>>();
         sources.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
         let mut budget: usize = 2 * 1024 * 1024;
-        let sources = sources.into_iter().take(32).filter_map(|(_, mapping)| {
+        let sources = sources.into_iter().take(32).filter_map(|(virtual_uri, mapping)| {
             budget = budget.checked_sub(mapping.provider_source.len())?;
-            Some((mapping.language_id.clone(), mapping.provider_source.clone(), mapping.position_map.clone()))
+            Some((virtual_uri.clone(), mapping.language_id.clone(), mapping.provider_source.clone(), mapping.position_map.clone()))
         }).collect::<Vec<_>>();
         drop(index);
         let symbols = tokio::task::spawn_blocking(move || {
-            let mut symbols = Vec::new();
-            for (language, source, map) in sources {
+            let mut by_file = HashMap::new();
+            let mut count = 0;
+            for (virtual_uri, language, source, map) in sources {
+                let mut symbols = Vec::new();
                 let Some(outline) = hick_structure::outline(&language, &source) else { continue; };
                 for item in outline {
                     let Some((line, column)) = map.to_source(item.start.0, item.start.1) else { continue; };
@@ -1245,15 +1250,20 @@ impl HickBackend {
                         name: item.name, detail: Some("Local syntax".into()), kind, tags: None,
                         deprecated: None, range: selection, selection_range: selection, children: None,
                     });
-                    if symbols.len() == 4096 { return symbols; }
+                    count += 1;
+                    if count == 4096 { break; }
                 }
+                if !symbols.is_empty() {
+                    by_file.insert(virtual_uri, symbols);
+                }
+                if count == 4096 { break; }
             }
-            symbols
+            by_file
         }).await.unwrap_or_default();
         if self.documents.read().await.get(uri).is_some_and(|entry| entry.source_revision == revision) {
             symbols
         } else {
-            Vec::new()
+            HashMap::new()
         }
     }
 
@@ -1264,12 +1274,11 @@ impl HickBackend {
         method: &str,
         hick_uri: &Url,
         extra: Option<serde_json::Value>,
-        deadline: Option<tokio::time::Instant>,
     ) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         for (vf_uri, language, map) in self.virtual_read_files_of(hick_uri).await {
             let Some(result) = self
-                .child_document_request_with_deadline(method, &vf_uri, &language, extra.clone(), deadline)
+                .child_document_request(method, &vf_uri, &language, extra.clone())
                 .await
             else {
                 continue;
@@ -2230,6 +2239,45 @@ pub(crate) fn translate_edit_uris(
 ### `translate_bare_ranges`
 
 <storycode:copy id="f-c936496a03c1-translate_bare_ranges">
+/// Normalize both provider symbol shapes into a single authored-document
+/// outline, keeping valid children even if their parent's selection is foreign.
+fn mapped_provider_outline(value: serde_json::Value, virtual_uri: &Url, map: &PositionMap) -> Vec<DocumentSymbol> {
+    fn map_range(map: &PositionMap, range: Range) -> Option<Range> {
+        let (sl, sc) = map.to_source(range.start.line, range.start.character)?;
+        let (el, ec) = map.to_source(range.end.line, range.end.character)?;
+        let range = Range::new(Position::new(sl, sc), Position::new(el, ec));
+        (range.start <= range.end).then_some(range)
+    }
+    fn map_symbol(mut symbol: DocumentSymbol, map: &PositionMap) -> Vec<DocumentSymbol> {
+        let children = symbol.children.take().unwrap_or_default().into_iter()
+            .flat_map(|child| map_symbol(child, map)).collect::<Vec<_>>();
+        let Some(selection) = map_range(map, symbol.selection_range) else { return children; };
+        symbol.selection_range = selection;
+        symbol.range = map_range(map, symbol.range)
+            .filter(|range| range.start <= selection.start && range.end >= selection.end)
+            .unwrap_or(selection);
+        symbol.children = (!children.is_empty()).then_some(children);
+        vec![symbol]
+    }
+    let serde_json::Value::Array(entries) = value else { return Vec::new(); };
+    let expected = uri_key(virtual_uri.as_str());
+    entries.into_iter().flat_map(|entry| {
+        if entry.get("location").is_some() {
+            let Ok(symbol) = serde_json::from_value::<SymbolInformation>(entry) else { return Vec::new(); };
+            if uri_key(symbol.location.uri.as_str()) != expected { return Vec::new(); }
+            #[allow(deprecated)]
+            let symbol = DocumentSymbol {
+                name: symbol.name, detail: symbol.container_name, kind: symbol.kind,
+                tags: symbol.tags, deprecated: symbol.deprecated, range: symbol.location.range,
+                selection_range: symbol.location.range, children: None,
+            };
+            map_symbol(symbol, map)
+        } else {
+            serde_json::from_value::<DocumentSymbol>(entry).map(|symbol| map_symbol(symbol, map)).unwrap_or_default()
+        }
+    }).collect()
+}
+
 pub(crate) fn translate_bare_ranges(
     value: serde_json::Value,
     map: &PositionMap,
@@ -3836,16 +3884,36 @@ impl LanguageServer for HickBackend {
         let state = self.documents.read().await.get(uri)
             .and_then(|entry| Some((entry.source_revision, entry.source_hash.clone()?)));
         let Some((revision, hash)) = state else { return Ok(None); };
-        let local = self.local_outline(uri, revision, &hash).await;
-        // Let a responsive provider supply semantic detail. A child that
-        // is starting or missing cannot hold the local outline open.
+        let mut local = self.local_outline(uri, revision, &hash).await;
         let deadline = (!local.is_empty()).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250));
-        let items = self.fan_out_array("textDocument/documentSymbol", uri, None, deadline).await;
+        let files = self.virtual_read_files_of(uri).await;
+        let results = futures_util::future::join_all(files.into_iter().map(|(virtual_uri, language, map)| async move {
+            let result = self.child_document_request_with_deadline(
+                "textDocument/documentSymbol", &virtual_uri, &language, None, deadline,
+            ).await;
+            let symbols = result.map(|response| mapped_provider_outline(response, &virtual_uri, &map)).unwrap_or_default();
+            (virtual_uri, symbols)
+        })).await;
         if !self.documents.read().await.get(uri).is_some_and(|entry| entry.source_revision == revision) {
             return Ok(None);
         }
-        let native = (!items.is_empty()).then(|| serde_json::from_value(serde_json::Value::Array(items)).ok()).flatten();
-        Ok(native.or_else(|| (!local.is_empty()).then_some(DocumentSymbolResponse::Nested(local))))
+        // A semantic result supersedes local names only for its own projection.
+        let mut symbols = Vec::new();
+        for (virtual_uri, provider) in results {
+            let fallback = local.remove(&virtual_uri);
+            if provider.is_empty() {
+                symbols.extend(fallback.unwrap_or_default());
+            } else {
+                symbols.extend(provider);
+            }
+        }
+        symbols.extend(local.into_values().flatten());
+        symbols.sort_by(|left, right| {
+            (left.selection_range.start, left.selection_range.end, &left.name, left.detail.as_deref())
+                .cmp(&(right.selection_range.start, right.selection_range.end, &right.name, right.detail.as_deref()))
+        });
+        symbols.dedup_by(|left, right| left.selection_range == right.selection_range && left.name == right.name);
+        Ok((!symbols.is_empty()).then_some(DocumentSymbolResponse::Nested(symbols)))
     }
 
     async fn semantic_tokens_full(
@@ -4191,7 +4259,7 @@ impl LanguageServer for HickBackend {
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         let items = self
-            .fan_out_array("textDocument/codeLens", &params.text_document.uri, None, None)
+            .fan_out_array("textDocument/codeLens", &params.text_document.uri, None)
             .await;
         if items.is_empty() {
             return Ok(None);

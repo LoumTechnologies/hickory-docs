@@ -3391,6 +3391,7 @@ name = "hick-lsp"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "hick-blocks",
  "hick-lang",
  "hick-plugins",
