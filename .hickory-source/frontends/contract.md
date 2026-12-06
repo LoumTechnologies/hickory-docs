@@ -573,8 +573,9 @@ review target and the guarded edit planner. **Check in Terminal**
 retains npm's table, including the wanted version.
 
 **Build** on `pyproject.toml` checks the selected Python project's saved
-`.py` and `.pyi` files with the engine host's Python 3 interpreter. It skips
-virtual environments and nested projects. The check compiles source in memory
+`.py` and `.pyi` files. It uses the Python interpreter from the configured
+uv environment when available and otherwise uses the engine host's Python 3.
+It skips virtual environment directories and nested projects. The check compiles source in memory
 and leaves the project tree alone. Problems shows syntax errors with verified
 editor columns, including when a line contains supplementary Unicode
 characters. An error in generated Python can also open its authored Markdown.

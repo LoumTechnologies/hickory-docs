@@ -39,7 +39,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |_, manifest, _, _| python_syntax_check(manifest),
+                command: |root, manifest, _, _| python_syntax_check(root, manifest),
                 rebuild: None,
                 clean: None,
                 diagnostics: python_syntax_diagnostics,
@@ -117,6 +117,9 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+// Use the same configured interpreter as source Run and editor services so
+// the syntax check recognizes the project's Python grammar. Its site and
+// startup hooks remain outside the check even in a virtual environment.
 // Compile saved bytes to honor Python's encoding declaration. Isolated,
 // site-free startup keeps workspace modules and site hooks out of the check.
 // Write one structured header per error so terminal styling, paths with
@@ -140,16 +143,23 @@ for path in sys.argv[1:]:
 sys.exit(1 if failed else 0)
 "#;
 
-fn python_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+fn python_syntax_check(root: &Path, manifest: &Path) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let cwd = manifest.parent().context("Missing Python project directory")?;
     let files = super::saved_syntax_paths(cwd, "Python", python_syntax_path,
         |path| matches!(path.file_name().and_then(|name| name.to_str()),
             Some(".venv" | "venv" | ".tox" | ".nox" | "__pycache__" | ".pytest_cache" | "build" | "dist"))
+            || path.join("pyvenv.cfg").is_file()
             || path.join("pyproject.toml").symlink_metadata().is_ok(),
     )?;
-    let argv = ["python3", "-I", "-S", "-c", PYTHON_SYNTAX_DRIVER]
-        .into_iter().map(str::to_owned).chain(files).collect();
+    let executable = match hick_project_env::python_interpreter(cwd, root) {
+        Some(path) => path.into_os_string().into_string()
+            .map_err(|_| anyhow::anyhow!("The project Python interpreter path must be UTF-8"))?,
+        None => "python3".into(),
+    };
+    let argv = std::iter::once(executable)
+        .chain(["-I", "-S", "-c", PYTHON_SYNTAX_DRIVER].into_iter().map(str::to_owned))
+        .chain(files).collect();
     Ok((cwd.to_owned(), argv).into())
 }
 
@@ -178,20 +188,56 @@ fn python_syntax_build_selects_the_project_and_retains_scalar_columns() {
     let root = temp.path().canonicalize().unwrap();
     let manifest = Path::new("pyproject.toml");
     std::fs::write(root.join(manifest), "[project]\nname = \"fixture\"\n").unwrap();
-    for folder in ["src", "nested", ".venv"] {
+    for folder in ["src", "nested", ".venv", "custom-env"] {
         std::fs::create_dir(root.join(folder)).unwrap();
         std::fs::write(root.join(folder).join("with spaces.py"), "broken (").unwrap();
     }
     std::fs::write(root.join("nested/pyproject.toml"), "").unwrap();
+    std::fs::write(root.join("custom-env/pyvenv.cfg"), "").unwrap();
     std::fs::write(root.join("-stub.pyi"), "value: str").unwrap();
     let report = project_membership(&root, manifest).unwrap();
     assert!(report.can_build);
     let plan = project_members_build(&root, manifest, &report.manifest_hash, None).unwrap();
+    assert_eq!(&plan.argv[..4], ["python3", "-I", "-S", "-c"]);
     assert_eq!(&plan.argv[5..], ["./-stub.pyi", "./src/with spaces.py"]);
     let rows = python_syntax_diagnostics(r#"Python syntax: ["./src/with spaces.py", 8, 12, "SyntaxError", "invalid syntax"]"#);
     assert_eq!(rows.len(), 1);
     assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), ("src/with spaces.py", 8, 12));
     assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+}
+
+#[cfg(test)]
+#[test]
+fn python_syntax_build_uses_the_declared_uv_workspace_interpreter() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let member = root.join("package");
+    std::fs::create_dir(&member).unwrap();
+    std::fs::write(member.join("pyproject.toml"), "[project]\nname = \"member\"\n").unwrap();
+    std::fs::write(member.join("module.py"), "value = 1").unwrap();
+    let owner = root.join("pyproject.toml");
+    std::fs::write(&owner, "[tool.uv.workspace]\nmembers = [\"package\"]\n").unwrap();
+    let python = hick_project_env::providers::uv::environment(&root).join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    assert!(python.strip_prefix(&root).is_ok_and(|relative| relative.components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))));
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::write(&python, "").unwrap();
+
+    let manifest = Path::new("package/pyproject.toml");
+    let reading = project_membership(&root, manifest).unwrap();
+    let plan = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+    assert_eq!(plan.cwd, member);
+    assert_eq!(plan.argv[0], python.to_str().unwrap());
+    assert_eq!(&plan.argv[1..4], ["-I", "-S", "-c"]);
+    assert_eq!(&plan.argv[5..], ["./module.py"]);
+
+    std::fs::write(&owner, "[tool.uv.workspace]\nmembers = [\"other\"]\n").unwrap();
+    let plan = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+    assert_eq!(plan.argv[0], "python3");
 }
 
 fn test_command(
