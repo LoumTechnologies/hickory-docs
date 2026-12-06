@@ -93,7 +93,7 @@ try {
           // The context outlives its first page so a popup can remain open after that page closes.
           page = await (await browser.newContext({ viewport: { width: 1100, height: 750 } })).newPage();
           page.on("pageerror", error => { pageErrors.push(String(error)); if (pageErrors.length > 8) pageErrors.shift(); });
-          page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
+          page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,line:value.line,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
           page.on("request",request=>{if(new URL(request.url()).pathname==="/api/agent-proposals/report"&&request.method()==="POST"){try{proposalReports.push(request.postDataJSON());if(proposalReports.length>8)proposalReports.shift();}catch{}}if(new URL(request.url()).pathname!=="/api/behavior/verify"||request.method()!=="POST")return;const body=request.postData();if(body&&body.length<=1048576){try{behaviorRequests.push(JSON.parse(body));if(behaviorRequests.length>16)behaviorRequests.shift();}catch{}}});
           if (request.url) await page.goto(request.url);
           break;
@@ -1463,7 +1463,7 @@ try {
           if(request.filter!==undefined)await panel.getByLabel("Filter source tests",{exact:true}).fill(request.filter);
           const before=Number(/Retained test debug sessions \((\d+)\)/.exec(await panel.innerText())?.[1]??0);
           await panel.getByRole("button",{name:"Debug name filter",exact:true}).first().click();
-          await page.waitForFunction(before=>Number(/Retained test debug sessions \((\d+)\)/.exec(document.querySelector('.simple-source-tests')?.textContent??'')?.[1]??0)>before,before);
+          await page.waitForFunction(before=>Number(/Retained test debug sessions \((\d+)\)/.exec(document.querySelector('[role="dialog"][aria-label="Source tests"]')?.textContent??'')?.[1]??0)>before,before);
           value=await panel.innerText();break;
         }
         case "source-tests-debug-link":await page.getByRole("dialog",{name:"Source tests",exact:true}).getByRole("button",{name:"Open this debugger/source",exact:true}).first().click();await page.getByRole("dialog",{name:"Source tests",exact:true}).waitFor({state:"detached"});break;
@@ -2343,10 +2343,8 @@ try {
           const summary = surface.getByLabel("Debug options", {exact:true}).last();
           const open = async () => {
             if (await summary.evaluate(node => node.parentElement.open)) return;
-            if (request.path && !await summary.isVisible()) {
-              await surface.locator(".cm-debug-rail").getByRole("button", {name:/^Show [0-9]+ more gutter icons$/}).click();
-            }
-            await summary.click();
+            if (await summary.isVisible()) await summary.click();
+            else await selectGutterAction(summary);
           };
           await open();
           page.once('dialog', dialog => dialog.accept(request.expression));
@@ -2460,12 +2458,20 @@ try {
         }
         case "debug-start":
           await page.getByRole("button", { name: `Debug ${request.path}`, exact: true }).click(); break;
-        case "debug-continue":await page.getByRole("button",{name:"Continue",exact:true}).click();break;
+        case "debug-continue": {
+          const action=page.getByRole("button",{name:"Continue",exact:true,includeHidden:true});
+          if(await action.isVisible())await action.click();else await selectGutterAction(action);
+          break;
+        }
         case "debug-step":
           await page.getByRole("button", { name: "Step over", exact: true }).click(); break;
         case "debug-stop":
-          {const options=page.getByLabel("Debug options",{exact:true}).last();if(await options.count()&&await options.evaluate(node=>node.parentElement.open))await options.click();}
-          await page.getByRole("button", { name: "Stop", exact: true }).click(); break;
+          {const options=page.getByLabel("Debug options",{exact:true}).last();
+          if(await options.count()&&await options.evaluate(node=>node.parentElement.open)){
+            if(await options.isVisible())await options.click();else await selectGutterAction(options);
+          }}
+          {const action=page.getByRole("button",{name:"Stop",exact:true,includeHidden:true});
+          if(await action.isVisible())await action.click();else await selectGutterAction(action);} break;
         case "debug-state": value = await page.locator(".debug-strip__status").allTextContents(); break;
         case "debug-locals":{const locals=page.getByRole("region",{name:/^Selected-frame (locals|values)$/});value=await locals.count()?await locals.textContent():"";break;}
         case "debug-wire":value=debugWire;break;

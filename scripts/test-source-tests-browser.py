@@ -1,5 +1,6 @@
 """Focused real-engine source-test menu and retained-editor acceptance."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import socket
@@ -8,13 +9,48 @@ import tempfile
 import time
 ROOT=Path(__file__).resolve().parents[1]
 
+def prepare_gradle_debug(root, gradle):
+    sentinel=json.dumps(str(root/"sibling-ran.txt"))
+    java=f"""package witness;
+import org.junit.Test;
+import static org.junit.Assert.assertEquals;
+import java.nio.file.Files;
+import java.nio.file.Path;
+public class Checks {{
+  @Test public void chosen() {{
+    int selected_value = 41;
+    assertEquals(41, selected_value); // source-test-breakpoint
+  }}
+  @Test public void sibling() throws Exception {{
+    Files.writeString(Path.of({sentinel}), "unexpected sibling execution");
+  }}
+}}
+"""
+    properties=(gradle/"gradle/wrapper/gradle-wrapper.properties").read_text()
+    source=(
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Debug a Gradle test in its author\n'
+        '<h:file path="settings.gradle">\nrootProject.name = "witness"\ninclude ":app"\n</h:file>\n'
+        '<h:file path="gradlew" executable="true">\n#!/bin/sh\nexec gradle "$@"\n</h:file>\n'
+        f'<h:file path="gradle/wrapper/gradle-wrapper.properties">\n{properties}</h:file>\n'
+        '<h:file path="app/build.gradle">\nplugins { id "java" }\nrepositories { mavenCentral() }\n'
+        'dependencies { testImplementation "junit:junit:4.13.2" }\n</h:file>\n'
+        f'<h:file path="app/src/test/java/witness/Checks.java">\n{java}</h:file>\n</h:doc>\n'
+    )
+    path="guides/Tests.md"
+    (root/path).parent.mkdir()
+    (root/path).write_text(source)
+    return path,source
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
-    with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-") as temporary:
+    gradle=Path(os.environ["HICK_GRADLE_DEBUG_WITNESS"]).resolve() if "--gradle" in sys.argv else None
+    with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=gradle.parent if gradle else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
-        debug="--debug" in sys.argv;captured="--captured" in sys.argv
-        if debug:
+        debug=gradle is not None or "--debug" in sys.argv;captured="--captured" in sys.argv
+        if gradle:
+            path,source=prepare_gradle_debug(root,gradle)
+        elif debug:
             native_spec=importlib.util.spec_from_file_location("native_debug_fixture",ROOT/"scripts/test-native-debug.py")
             native=importlib.util.module_from_spec(native_spec);native_spec.loader.exec_module(native)
             native.prepare_source_tests(root)
@@ -35,7 +71,12 @@ def main():
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html")
             if debug:
-                try:debug_flow(driver,root,path,source,fixture)
+                try:
+                    debug_flow(driver,root,path,source,fixture,
+                               test_name="witness.Checks.chosen" if gradle else "test_selected")
+                    if gradle:
+                        assert set((root/"guides").iterdir())=={root/path}
+                        assert not (root/"guides/app").exists()
                 except Exception:
                     print("DEBUG WIRE",driver.act("debug-wire"),flush=True)
                     print("DEBUG UI",driver.act("debug-diagnostics"),flush=True)
@@ -82,7 +123,7 @@ def main():
             if driver:driver.close()
             for process in reversed(processes):fixture.stop(process)
 
-def debug_flow(driver,root,path,source,fixture):
+def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected"):
     def wait_state(fragment):
         deadline=time.monotonic()+30
         while time.monotonic()<deadline:
@@ -91,26 +132,28 @@ def debug_flow(driver,root,path,source,fixture):
             time.sleep(.1)
         raise AssertionError({"state":state,"diagnostic":driver.act("debug-diagnostics")})
     marker=next(index for index,line in enumerate(source.splitlines(),1) if "source-test-breakpoint" in line)
-    driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+    driver.act("file-command",command="Open File",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
     fixture.eventually(lambda:driver.act("editor-write-state",path=path),{"readOnly":False,"editable":True})
     driver.act("debug-breakpoint",line=marker)
-    gutter=driver.act("source-tests-gutter",name="test_selected")
+    gutter=driver.act("source-tests-gutter",name=test_name)
     assert gutter["before"]==gutter["after"],gutter
-    record=driver.act("source-tests-debug",filter="test_selected")
+    record=driver.act("source-tests-debug",filter=test_name)
     assert "Process state and exit code are not collected test verdicts" in record,record
     driver.act("source-tests-debug-link");wait_state("paused")
+    stops=[event for event in driver.act("debug-wire") if event.get("event")=="stopped"]
+    assert any(event.get("line")==marker-1 for event in stops),(marker,stops)
     assert "41" in driver.act("debug-watch",expression="selected_value")
     assert "selected_value" in driver.act("debug-locals")
     assert driver.act("editor-is-retained",path=path)
     assert driver.act("editor-size",path=path)==size
     position=driver.act("editor-position",path=path)
     driver.act("source-tests-open");record=driver.act("source-tests-debug-records")
-    assert "test_selected" in record and "name_filter" in record,record
+    assert test_name in record and "name_filter" in record,record
     driver.act("source-tests-debug-link");assert driver.act("editor-position",path=path)==position
     driver.act("debug-stop");fixture.eventually(lambda:any(event.get("event")=="ended" for event in driver.act("debug-wire")),True)
     # Prepare a second explicit choice; never use ordinary Debug again.
     driver.act("source-tests-open");driver.act("source-tests-read")
-    driver.act("source-tests-debug",filter="test_selected");driver.act("source-tests-debug-link");wait_state("paused")
+    driver.act("source-tests-debug",filter=test_name);driver.act("source-tests-debug-link");wait_state("paused")
     driver.act("debug-continue");wait_state("finished")
     driver.act("source-tests-open");records=driver.act("source-tests-debug-records")
     assert "Retained test debug sessions (2)" in records and "process exit 0" in records,records

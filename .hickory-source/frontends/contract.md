@@ -195,6 +195,12 @@ A selected Java or Kotlin test from a Maven or Gradle construction also
 supports Debug. Hickory binds the build inputs to the pinned construction,
 materializes the package privately, and maps debugger positions back to the
 authoring document.
+A focused [Chromium witness](test-source-browser-witness.md) opens a nested
+Gradle authoring document and uses the source-test gutter to start a selected
+JUnit method. It checks the exact paused line, a local and its watch value,
+gutter overflow, Stop, Continue with a recorded exit code, and exclusion of
+a sibling test. It also checks the retained editor, geometry and saved
+Markdown throughout the flow.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
