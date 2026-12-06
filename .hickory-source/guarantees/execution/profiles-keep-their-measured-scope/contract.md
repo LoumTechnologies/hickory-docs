@@ -602,6 +602,11 @@ fn processed_firefox_preserves_symbolicated_rust_locations_and_sample_units() {
     assert_eq!(t.rows[0].frame.file.as_deref(), Some("src/main.rs"));
     assert_eq!(t.rows[0].frame.line, Some(12));
     assert_eq!(t.rows[0].total_calls, None);
+    let tree = hick_profile::call_tree("firefox", &raw, 0).unwrap();
+    let evidence = serde_json::to_value(tree).unwrap();
+    assert_eq!(evidence["nodes"][0]["self_weight"], 3.);
+    assert_eq!(evidence["nodes"][0]["inclusive_weight"], 3.);
+    assert!(hick_profile::call_tree("firefox", &raw, 1).is_err());
 }
 </storycode:copy>
 <a id="f-0c82852f57d0-unconverted_firefox_profiles_are_unavailable_instead_of_zero"></a>
@@ -610,7 +615,9 @@ fn processed_firefox_preserves_symbolicated_rust_locations_and_sample_units() {
 <storycode:copy id="f-0c82852f57d0-unconverted_firefox_profiles_are_unavailable_instead_of_zero">
 #[test]
 fn unconverted_firefox_profiles_are_unavailable_instead_of_zero() {
-    assert!(parse("firefox", r#"{"threads":[{"samples":{}}]}"#).is_err());
+    let raw = r#"{"threads":[{"samples":{}}]}"#;
+    assert!(parse("firefox", raw).is_err());
+    assert!(hick_profile::call_tree("firefox", raw, 0).is_err());
 }
 </storycode:copy>
 

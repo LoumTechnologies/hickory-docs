@@ -56,7 +56,10 @@ declaration. Reopen the same panel through Search Everywhere and confirm that
 the retained function row preserves the caret after a draft edit.
 Use `--profile-call-tree` to import an owned Speedscope recording with a
 sampled scope and an evented scope. It exercises two callers of the same
-function, a recursive call, and independent self and inclusive weights. Use
+function, a recursive call, and independent self and inclusive weights.
+Use `--profile-firefox-tree` to inspect separate native sample and allocation
+threads from a processed Firefox recording. A missing stack must contribute
+nothing to the displayed caller paths. Use
 `--profile-python` on a host with confined Python execution to collect through
 the real engine instead. It checks three calls, an exact authoring line, the
 retained result, and that no generated program is written into the workspace. Use
@@ -710,7 +713,7 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
         print("PASS: only the measured dist entry and map participate in source freshness")
 
 
-def check_call_tree(driver, root, path, size):
+def check_call_tree(driver, root, path, size, firefox):
     identity = {
         "collector": "recorded-fixture", "version": "1", "configuration": "scope tree",
         "scope": ".", "source_hashes": {
@@ -730,12 +733,26 @@ def check_call_tree(driver, root, path, size):
              ]},
         ],
     }
+    if firefox:
+        def thread(name, tid, weight_type, weights):
+            return {
+                "name": name, "tid": tid, "stringArray": ["first", "other", "hot"],
+                "funcTable": {"name": [0, 1, 2]}, "frameTable": {"func": [0, 1, 2]},
+                "stackTable": {"frame": [0, 2, 1, 2], "prefix": [None, 0, None, 2]},
+                "samples": {"stack": [1, 0, 3, None], "weightType": weight_type, "weight": weights},
+            }
+        report = {"threads": [thread("native", 7, "samples", [3, 1, 2, 100]),
+                              thread("allocations", 8, "bytes", [2048, 1024, 512, 100])]}
     driver.act("performance-open")
-    driver.act("performance-import", report=json.dumps(report), identity=identity, format="speedscope")
-    driver.act("performance-call-tree")
+    driver.act("performance-import", report=json.dumps(report), identity=identity,
+               format="firefox" if firefox else "speedscope")
+    driver.act("performance-call-tree", firefox=firefox)
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("editor-size", path=path) == size
-    print("PASS: profile call trees retain separate callers, recursive self cost, and measured scopes")
+    if firefox:
+        print("PASS: processed Firefox call trees retain caller weights and separate sample and byte threads")
+    else:
+        print("PASS: profile call trees retain separate callers, recursive self cost, and measured scopes")
 
 
 def prepare_profile_source(root, live):
@@ -805,7 +822,8 @@ def main():
                          if f"--profile-node-{mode}" in sys.argv), None)
         node_profile = node_map is not None or "--profile-node" in sys.argv
         dotnet_profile = "--profile-dotnet" in sys.argv
-        profile_tree = "--profile-call-tree" in sys.argv
+        firefox_tree = "--profile-firefox-tree" in sys.argv
+        profile_tree = firefox_tree or "--profile-call-tree" in sys.argv
         live_profile = "--profile-python" in sys.argv
         profile_source = live_profile or profile_tree or "--profile-source" in sys.argv
         if node_profile:
@@ -850,7 +868,7 @@ def main():
                 check_dotnet_profile(driver, root, path, source, size)
                 return
             if profile_tree:
-                check_call_tree(driver, root, path, size)
+                check_call_tree(driver, root, path, size, firefox_tree)
                 return
             if profile_source:
                 check_profile_source(driver, fixture, root, path, source, size, live_profile)

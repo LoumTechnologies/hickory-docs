@@ -578,7 +578,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                 item {
                     Text(scope.optString("name"), style = MaterialTheme.typography.titleSmall)
                     Text("Scope ${scopeIndex + 1} of ${scopes.size} · ${scope.optString("unit")} · ${scope.optString("aggregation")}")
-                    if (selected.optJSONObject("report")?.optString("format") in setOf("chrome-cpu", "speedscope")) {
+                    if (selected.optBoolean("call_tree_available")) {
                         TextButton(onClick = {
                             navigation++
                             treeScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))

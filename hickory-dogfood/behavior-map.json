@@ -64100,7 +64100,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "d0b8549aea2dc2e011879267060135766a967cea9071b1e8672bf3d0984a83dd",
+      "sha256": "4354f6631bb657cd4875b42ead0468413fbb82a630a7b9daf97cc80bd28a4a8b",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader"
@@ -64133,7 +64133,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "9308208c11dfc8488a8c46aaa37313e8540d28978dc0c28e3cb1cdd4e607e0f2",
+      "sha256": "626f7ffae9e5aa865024b037d28bd2838a97f88b69378354c912cd72716bda0e",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader"
@@ -64144,7 +64144,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "bb85fe5bca5a5110a12637b55e7f6623578235d18236792728562e19f4d4d7c7",
+      "sha256": "a1987432be026228ee5f75c4fb1ea4fee5fb5fd038c38ef43402b5ea8effffb0",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader-witness"

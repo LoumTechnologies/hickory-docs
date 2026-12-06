@@ -15,7 +15,7 @@ explicitly, since thread names can change between captures. The engine checks
 measurements for compatibility and reports the source identities. Page through
 its cost differences and leave missing values unavailable.
 
-Read caller paths on demand for V8 and Speedscope scopes. Drill into one
+Read caller paths on demand when the engine advertises them for the report. Drill into one
 branch at a time and use the recorded weights for that path. Closing the
 tree retires its request while keeping the report and source editor in place.
 
@@ -604,7 +604,7 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                 item {
                     Text(scope.optString("name"), style = MaterialTheme.typography.titleSmall)
                     Text("Scope ${scopeIndex + 1} of ${scopes.size} · ${scope.optString("unit")} · ${scope.optString("aggregation")}")
-                    if (selected.optJSONObject("report")?.optString("format") in setOf("chrome-cpu", "speedscope")) {
+                    if (selected.optBoolean("call_tree_available")) {
                         TextButton(onClick = {
                             navigation++
                             treeScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))
@@ -849,6 +849,7 @@ class PerformanceProfilesTest {
         }"""
         val imported = engine.request("POST", "/api/performance", JSONObject()
             .put("action", "import").put("format", "speedscope").put("raw", raw))
+        assertTrue(imported.getBoolean("call_tree_available"))
         val id = imported.getString("id")
         val tree = engine.readProfileCallTree(ProfileScopeChoice(id, 0, "sampled"))
         val callers = tree.children(null)
@@ -863,6 +864,18 @@ class PerformanceProfilesTest {
         assertEquals(3.0, first.selfWeight, 0.0)
         assertEquals(5.0, first.inclusiveWeight, 0.0)
         assertEquals(2.0, tree.children(first.index).single().selfWeight, 0.0)
+        val firefox = """{"threads":[{"name":"allocations","tid":8,"stringArray":["caller","hot"],
+            "funcTable":{"name":[0,1]},"frameTable":{"func":[0,1]},
+            "stackTable":{"frame":[0,1],"prefix":[null,0]},
+            "samples":{"stack":[0,1,null],"weightType":"bytes","weight":[1024,2048,512]}}]}"""
+        val processed = engine.request("POST", "/api/performance", JSONObject()
+            .put("action", "import").put("format", "firefox").put("raw", firefox))
+        assertTrue(processed.getBoolean("call_tree_available"))
+        val allocations = engine.readProfileCallTree(ProfileScopeChoice(processed.getString("id"), 0, "allocations"))
+        assertEquals("bytes", allocations.unit)
+        val caller = allocations.children(null).single()
+        assertEquals(3072.0, caller.inclusiveWeight, 0.0)
+        assertEquals(2048.0, allocations.children(caller.index).single().selfWeight, 0.0)
     }
 
     @Test fun mappedProfileRevealsOnlyMatchingAuthorText() = runBlocking {

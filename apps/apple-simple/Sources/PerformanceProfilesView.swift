@@ -28,7 +28,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
         let interval_unit: String
         let rows: [Row]
     }
-    struct Report: Decodable { let format: String; let threads: [Scope] }
+    struct Report: Decodable { let threads: [Scope] }
     struct Mapping: Decodable { let path: String; let line: Int }
     struct Environment: Decodable { let stop_requested: Bool? }
 
@@ -37,6 +37,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let mode: String
     let source_state: String
     let source_changed: Bool
+    let call_tree_available: Bool?
     let identity: Identity
     let environment: Environment?
     let report: Report?
@@ -721,7 +722,7 @@ struct PerformancePanelRequest: Identifiable {
             } else {
                 Text(scope.name)
             }
-            if let format = run.report?.format, ["chrome-cpu", "speedscope"].contains(format) {
+            if run.call_tree_available == true {
                 Button("Show call tree") {
                     reveal = UUID()
                     callTreeScope = .init(id: run.id, index: scopeIndex, name: scope.name)

@@ -1,12 +1,15 @@
 //! Symbolicated processed Firefox profiles (including exports of samply captures).
 //! Without explicit time weights, retain sample weights rather than estimating CPU time.
 use super::*;
-pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
+pub(super) fn parse(v: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
     let mut scopes = Vec::new();
-    for thread in v["threads"]
+    for (scope, thread) in v["threads"]
         .as_array()
         .context("Missing processed Firefox threads")?
+        .iter()
+        .enumerate()
     {
+        let mut call_tree = tree.as_mut().filter(|(index, _)| *index == scope).map(|(_, tree)| &mut **tree);
         let strings = thread["stringArray"].as_array().context(
             "Expected processed Firefox stringArray; raw Gecko profiles require conversion",
         )?;
@@ -88,6 +91,9 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
             }
             measured += weight;
             add(&mut rows, &stack, weight, true);
+            if let Some(tree) = call_tree.as_deref_mut() {
+                tree.add(&stack, weight)?;
+            }
         }
         let times = thread["samples"]["time"].as_array();
         let start = times

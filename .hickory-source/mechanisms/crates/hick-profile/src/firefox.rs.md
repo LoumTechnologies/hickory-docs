@@ -11,6 +11,11 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-7f94e9cee5ae-parse"></a>
 ### `parse`
 
+Use the same prefix chains and weight conversion for the function table and
+the optional per-thread call tree. A sample without a stack contributes no
+call path, and native stack counts stay in samples unless weights specify a
+different unit.
+
 Symbolicated processed Firefox profiles (including exports of samply captures).
 Without explicit time weights, retain sample weights rather than estimating CPU time.
 
@@ -18,12 +23,15 @@ Without explicit time weights, retain sample weights rather than estimating CPU 
 //! Symbolicated processed Firefox profiles (including exports of samply captures).
 //! Without explicit time weights, retain sample weights rather than estimating CPU time.
 use super::*;
-pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
+pub(super) fn parse(v: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
     let mut scopes = Vec::new();
-    for thread in v["threads"]
+    for (scope, thread) in v["threads"]
         .as_array()
         .context("Missing processed Firefox threads")?
+        .iter()
+        .enumerate()
     {
+        let mut call_tree = tree.as_mut().filter(|(index, _)| *index == scope).map(|(_, tree)| &mut **tree);
         let strings = thread["stringArray"].as_array().context(
             "Expected processed Firefox stringArray; raw Gecko profiles require conversion",
         )?;
@@ -105,6 +113,9 @@ pub(super) fn parse(v: &Value) -> Result<Vec<Thread>> {
             }
             measured += weight;
             add(&mut rows, &stack, weight, true);
+            if let Some(tree) = call_tree.as_deref_mut() {
+                tree.add(&stack, weight)?;
+            }
         }
         let times = thread["samples"]["time"].as_array();
         let start = times

@@ -246,7 +246,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
         <button className="btn" onClick={() => { void choose(selected.id); }}>Reload selected profile</button><button className="btn" onClick={() => { inlineEnabled.current = false; selectPerformance(null); }}>Clear inline profiles</button>
         {selected.report ? <><label>Measured thread / profile scope<select disabled={pending} value={thread} onChange={e => { const index = +e.target.value; setThread(index); setCallTree(null); setComparison(null); inlineEnabled.current = true; selectPerformance(selected, index); setLimit(100); }}>{selected.report.threads.map((t, i) => <option value={i} key={i}>{t.name} · {t.unit}</option>)}</select></label>
           {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
-          {scope && ["chrome-cpu", "speedscope"].includes(selected.report.format) &&
+          {scope && selected.call_tree_available &&
             (callTree?.run === selected.id && callTree.thread === thread
               ? <CallTreeReading key={`${selected.id}:${thread}`} value={callTree} close={() => setCallTree(null)} />
               : <button type="button" className="btn" disabled={pending}

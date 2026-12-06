@@ -103,6 +103,10 @@ impl CallTree {
     }
 }
 
+pub fn supports_call_tree(format: &str) -> bool {
+    matches!(format, "chrome-cpu" | "speedscope" | "firefox")
+}
+
 pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
     ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
     let input: Value = serde_json::from_str(raw)?;
@@ -116,6 +120,10 @@ pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
             let threads = speedscope::parse(&input, Some((scope, &mut tree)))?;
             ensure!(scope < threads.len(), "Profile scope index unavailable");
         }
+        "firefox" => {
+            let threads = firefox::parse(&input, Some((scope, &mut tree)))?;
+            ensure!(scope < threads.len(), "Profile scope index unavailable");
+        }
         _ => bail!("This report does not provide call paths"),
     }
     Ok(tree)
@@ -127,7 +135,7 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
     let (threads,limitations)=match format {
         "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value), None)?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
         "speedscope" => (speedscope::parse(&value, None)?,vec!["Per-thread/profile weights; inclusive costs overlap; call counts unavailable".into()]),
-        "firefox" => (firefox::parse(&value)?,vec!["Processed/symbolicated Firefox profiles; native addresses without source metadata stay unresolved".into()]),
+        "firefox" => (firefox::parse(&value, None)?,vec!["Processed/symbolicated Firefox profiles; native addresses without source metadata stay unresolved".into()]),
         "cprofile-json" => (cprofile(&value)?,vec!["Deterministic function aggregates include instrumentation overhead; cumulative costs overlap".into()]),
         _ => bail!("Unsupported profile format: {format}"),
     };

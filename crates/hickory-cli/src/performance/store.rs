@@ -77,6 +77,8 @@ pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
     }
     let mut value = json!(record);
     value["source_state"] = json!(state);
+    value["call_tree_available"] = json!(record.report.as_ref()
+        .is_some_and(|report| hick_profile::supports_call_tree(&report.format)));
     if record.status == "running" && !browser::active(root, id) && !native::active(root, id) {
         value["status"] = json!("interrupted");
     }
