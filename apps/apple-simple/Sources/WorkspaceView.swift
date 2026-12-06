@@ -2150,6 +2150,7 @@ private struct FileProjectReading: View {
     @State private var reading: NativeProjectMembership?
     @State private var failure: String?
     @State private var selection: NativeProjectMembership.Configuration?
+    @State private var packSelection: NativeProjectMembership.Configuration?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -2199,8 +2200,17 @@ private struct FileProjectReading: View {
                         }
                         .disabled(building)
                     }
+                    if let choices = reading.pack_configurations, !choices.isEmpty {
+                        Picker("Pack configuration", selection: $packSelection) {
+                            Text("Default").tag(nil as NativeProjectMembership.Configuration?)
+                            ForEach(choices, id: \.self) { choice in Text(choice.label).tag(Optional(choice)) }
+                        }
+                        .disabled(building)
+                    }
                     ForEach(NativeProjectOperation.allCases.filter { reading.supports($0) }, id: \.self) { operation in
-                        Button(operation.rawValue.capitalized) { build(reading, selection, operation) }
+                        Button(operation.rawValue.capitalized) {
+                            build(reading, operation == .pack && reading.pack_configurations != nil ? packSelection : selection, operation)
+                        }
                             .disabled(building || attempted || !saved || pendingEdit != nil)
                     }
                     if building { ProgressView("Starting…") }
@@ -2222,6 +2232,7 @@ private struct FileProjectReading: View {
             reading = nil
             failure = nil
             selection = nil
+            packSelection = nil
             guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
             let epoch = workspace.sourceNavigationEpoch
             func current() -> Bool {

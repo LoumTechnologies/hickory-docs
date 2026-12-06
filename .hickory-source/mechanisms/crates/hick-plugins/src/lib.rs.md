@@ -1262,6 +1262,7 @@ type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfigura
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectArtifactCommand {
+    pub configurations: Option<fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>>,
     pub operation: ProjectBuildOperation,
     pub available: fn(&str) -> bool,
     pub command: BuildManifestCommand,
@@ -1269,6 +1270,7 @@ pub struct ProjectArtifactCommand {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
+    pub build_available: Option<fn(&str) -> bool>,
     /// A manifest that builds itself can have zero declared dependencies.
     pub requires_members: fn(&Path) -> bool,
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
@@ -1283,9 +1285,8 @@ pub struct ProjectMembershipBuild {
 }
 
 impl ProjectMembershipBuild {
-    fn artifact_command(&self, operation: ProjectBuildOperation, source: &str) -> Option<BuildManifestCommand> {
-        self.artifact_commands.iter().find(|entry| entry.operation == operation && (entry.available)(source))
-            .map(|entry| entry.command)
+    fn artifact_command(&self, operation: ProjectBuildOperation, source: &str) -> Option<ProjectArtifactCommand> {
+        self.artifact_commands.iter().copied().find(|entry| entry.operation == operation && (entry.available)(source))
     }
 }
 
@@ -1324,6 +1325,7 @@ pub struct ProjectMembership {
     pub can_clean: bool,
     pub can_publish: bool,
     pub can_pack: bool,
+    pub pack_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub can_edit_members: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
@@ -1351,14 +1353,18 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
     }
     let available_build = build.filter(|build| !normalized.is_empty() || !(build.requires_members)(relative));
+    let pack = available_build.and_then(|build| build.artifact_command(ProjectBuildOperation::Pack, source));
     Ok(ProjectMembership {
         members: normalized.into_iter().collect(),
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
-        can_build: available_build.is_some_and(|build| build.command.is_some()),
+        can_build: available_build.is_some_and(|build| build.command.is_some()
+            && build.build_available.is_none_or(|available| available(source))),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
         can_publish: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Publish, source).is_some()),
-        can_pack: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Pack, source).is_some()),
+        can_pack: pack.is_some(),
+        pack_configurations: pack.and_then(|entry| entry.configurations)
+            .map(|read| read(extension, source)).transpose()?,
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
@@ -1492,7 +1498,12 @@ pub fn project_members_build_operation(
     let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer project commands"))?;
     anyhow::ensure!(!inventory.members.is_empty() || !(build.requires_members)(&relative),
         "The manifest has no projects to build");
-    anyhow::ensure!(configuration.is_none_or(|choice| inventory.configurations.contains(choice)),
+    let configurations = if operation == ProjectBuildOperation::Pack {
+        inventory.pack_configurations.as_ref().unwrap_or(&inventory.configurations)
+    } else {
+        &inventory.configurations
+    };
+    anyhow::ensure!(configuration.is_none_or(|choice| configurations.contains(choice)),
         "The manifest does not offer the selected build configuration");
     for member in inventory.members {
         let path = root.join(&member);
@@ -1500,13 +1511,14 @@ pub fn project_members_build_operation(
             "The project member {member} must be an ordinary saved file in the workspace");
     }
     let plan = match operation {
-        ProjectBuildOperation::Build => build.command
+        ProjectBuildOperation::Build => build.command.filter(|_| inventory.can_build)
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?,
         ProjectBuildOperation::Rebuild => build.rebuild
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
         ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => build.artifact_command(operation, &source)
+            .map(|entry| entry.command)
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer {operation:?}"))?,
     };
     let path = root.join(relative);

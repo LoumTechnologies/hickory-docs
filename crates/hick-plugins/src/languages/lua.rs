@@ -17,6 +17,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == ".busted",
             read: |_, _, _| Ok(Vec::new()),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|_, manifest, _, _| lua_syntax_check(manifest)),

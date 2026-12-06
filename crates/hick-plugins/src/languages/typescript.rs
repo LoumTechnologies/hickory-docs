@@ -91,6 +91,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: is_typescript_config,
             read: |_, _, source| typescript_references(source),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build)),
@@ -497,6 +498,7 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                 Ok(Vec::new())
             },
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: None,
@@ -504,6 +506,7 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                 clean: None,
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: npm_can_pack,
                     command: |root, manifest, source, _| npm_pack(root, manifest, source),
                 }],
@@ -943,7 +946,7 @@ mod npm_package_tests {
             std::fs::write(path, text).unwrap();
         }
         assert!(has_project_members(Path::new("jsconfig.json")));
-        assert!(!has_project_members(Path::new("package.json")));
+        assert!(!has_project_members(Path::new("README.md")));
         let reading = project_membership(&root, selected).unwrap();
         assert_eq!(reading.members, ["lib/tsconfig.json", "tools/compile.json"]);
         let compiler = root.join("node_modules/typescript/bin/tsc");

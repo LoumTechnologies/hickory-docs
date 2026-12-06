@@ -36,12 +36,19 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| matches!(name, "CMakePresets.json" | "CMakeUserPresets.json"),
             read: |_, _, _| Ok(vec!["CMakeLists.txt".into()]),
             build: Some(ProjectMembershipBuild {
+                build_available: Some(|source| cmake_build_configurations("json", source)
+                    .is_ok_and(|choices| !choices.is_empty())),
                 requires_members: |_| true,
                 configurations: cmake_build_configurations,
                 command: Some(cmake_project_build),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[],
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    configurations: Some(cmake_pack_configurations),
+                    available: |source| cmake_pack_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
+                    command: cmake_project_pack,
+                }],
                 diagnostics: cmake_build_diagnostics,
                 source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
             }),
@@ -95,31 +102,56 @@ struct CMakeWorkflowStep {
 }
 
 fn cmake_build_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    cmake_workflow_configurations(source, false)
+}
+
+fn cmake_pack_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    cmake_workflow_configurations(source, true)
+}
+
+// Expose separate choices for Build and Pack. CMake owns execution of the
+// complete declared workflow, including any test step before its package step.
+fn cmake_workflow_configurations(source: &str, pack: bool) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     let presets: CMakePresets = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
     let mut choices = Vec::new();
     anyhow::ensure!(presets.workflows.len() <= 512, "Too many CMake workflow presets");
     let mut names = std::collections::BTreeSet::new();
     for workflow in presets.workflows {
         anyhow::ensure!(names.insert(workflow.name.clone()), "Duplicate CMake workflow preset");
-        if presets.version < 6 || !workflow.steps.first().is_some_and(|step| step.kind == "configure")
-            || workflow.steps.len() < 2 || !workflow.steps[1..].iter().all(|step| step.kind == "build")
-        {
-            continue;
-        }
+        let [configure, steps @ ..] = workflow.steps.as_slice() else { continue };
+        if presets.version < 6 || configure.kind != "configure" || steps.is_empty() { continue; }
+        let admitted = if pack {
+            steps.last().is_some_and(|step| step.kind == "package")
+                && steps[..steps.len() - 1].iter().all(|step| matches!(step.kind.as_str(), "build" | "test"))
+        } else {
+            steps.iter().all(|step| step.kind == "build")
+        };
+        if !admitted { continue; }
         anyhow::ensure!(!workflow.name.is_empty() && !workflow.name.starts_with('-')
             && !workflow.name.chars().any(char::is_control), "Invalid CMake workflow name");
         choices.push(ProjectBuildConfiguration { configuration: workflow.name, platform: "Workflow".into(), framework: None });
     }
-    anyhow::ensure!(!choices.is_empty(), "Declare a CMake workflow with configure and build steps to use Build.");
     Ok(choices)
 }
 
 fn cmake_project_build(
     _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
 ) -> anyhow::Result<ManifestCommand> {
-    use anyhow::Context;
     let configurations = cmake_build_configurations("json", source)?;
-    let choice = selection.unwrap_or(&configurations[0]);
+    cmake_workflow_command(manifest, selection, &configurations)
+}
+
+fn cmake_project_pack(
+    _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    let configurations = cmake_pack_configurations("json", source)?;
+    cmake_workflow_command(manifest, selection, &configurations)
+}
+
+fn cmake_workflow_command(manifest: &Path, selection: Option<&ProjectBuildConfiguration>,
+    choices: &[ProjectBuildConfiguration]) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let choice = selection.or_else(|| choices.first()).context("Declare a saved CMake workflow for this action")?;
     let cwd = manifest.parent().context("Missing CMake project directory")?.to_owned();
     Ok((cwd, ["cmake", "--workflow", "--preset", &choice.configuration].map(str::to_owned).to_vec()).into())
 }
@@ -165,7 +197,7 @@ mod tests {
         let root = fixture.path().canonicalize().unwrap();
         let manifest = Path::new("CMakePresets.json");
         std::fs::write(root.join(manifest), PRESETS).unwrap();
-        assert!(!has_project_members(Path::new("package.json")));
+        assert!(!has_project_members(Path::new("CMakeLists.txt")));
         assert!(has_project_members(Path::new("CMakeUserPresets.json")));
         let reading = project_membership(&root, manifest).unwrap();
         assert_eq!(reading.members, ["CMakeLists.txt"]);
@@ -182,6 +214,37 @@ mod tests {
         let release = project_members_build(&root, manifest, &reading.manifest_hash, reading.configurations.get(1)).unwrap();
         assert_eq!(release.argv, ["cmake", "--workflow", "--preset", "release"]);
         std::fs::write(root.join(manifest), format!("{PRESETS}\n")).unwrap();
+        assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn cmake_pack_keeps_its_choices_separate_from_build() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("CMakePresets.json");
+        let source = r#"{"version":6,"workflowPresets":[
+            {"name":"compile","steps":[{"type":"configure","name":"c"},{"type":"build","name":"b"}]},
+            {"name":"bundle","steps":[{"type":"configure","name":"c"},{"type":"build","name":"b"},{"type":"package","name":"p"}]},
+            {"name":"wrong order","steps":[{"type":"configure","name":"c"},{"type":"package","name":"p"},{"type":"build","name":"b"}]}
+        ]}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("CMakeLists.txt"), "").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_build && reading.can_pack);
+        let choices = reading.pack_configurations.as_ref().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].configuration, "bundle");
+        let pack = |choice| project_members_build_operation(&root, manifest, &reading.manifest_hash, choice, ProjectBuildOperation::Pack);
+        assert_eq!(pack(Some(&choices[0])).unwrap().argv, ["cmake", "--workflow", "--preset", "bundle"]);
+        assert!(pack(reading.configurations.first()).is_err());
+        assert!(project_members_build(&root, manifest, &reading.manifest_hash, choices.first()).is_err());
+        assert!(pack(None).is_ok());
+
+        let mut only_pack: serde_json::Value = serde_json::from_str(source).unwrap();
+        only_pack["workflowPresets"].as_array_mut().unwrap().remove(0);
+        std::fs::write(root.join(manifest), only_pack.to_string()).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_pack && !reading.can_build);
         assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
     }
 

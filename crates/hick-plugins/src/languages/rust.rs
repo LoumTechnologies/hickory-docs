@@ -22,6 +22,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == "Cargo.toml",
             read: |_, path, source| cargo_members(path, source),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(cargo_manifest_build),
@@ -29,6 +30,7 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(cargo_manifest_clean),
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: |source| toml::from_str::<toml::Value>(source)
                         .is_ok_and(|manifest| cargo_literal_package(&manifest).is_some()),
                     command: cargo_manifest_pack,

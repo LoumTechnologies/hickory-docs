@@ -204,6 +204,7 @@ data class NativeProjectMembership(
     val canPublish: Boolean = false,
     val canPack: Boolean = false,
     val canBuild: Boolean = true,
+    val packConfigurations: List<NativeBuildConfiguration>? = null,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> canBuild
@@ -444,14 +445,15 @@ class Engine(address: String) {
         val members = wire.getJSONArray("members")
         val hash = wire.optional("manifest_hash")
             ?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
-        val configurations = wire.optJSONArray("configurations")?.objects().orEmpty().map {
+        fun readConfigurations(key: String) = wire.optJSONArray(key)?.objects()?.map {
             NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
+        val configurations = readConfigurations("configurations").orEmpty()
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
             hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack").any { wire.opt(it) == true } },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
-            wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true)
+            wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"))
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,
@@ -469,7 +471,8 @@ class Engine(address: String) {
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
                                     configuration: NativeBuildConfiguration?, operation: NativeProjectOperation = NativeProjectOperation.BUILD): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
-        check(configuration == null || configuration in reading.configurations) { "Choose a saved solution configuration." }
+        val choices = if (operation == NativeProjectOperation.PACK) reading.packConfigurations ?: reading.configurations else reading.configurations
+        check(configuration == null || configuration in choices) { "Choose a saved project configuration." }
         val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
         check(reading.supports(operation)) { "${operation.label} is unavailable for this saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)

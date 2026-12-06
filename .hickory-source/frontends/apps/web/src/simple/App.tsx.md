@@ -1348,6 +1348,7 @@ type ProjectReading = {
   can_clean?: boolean;
   can_publish?: boolean;
   can_pack?: boolean;
+  pack_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   can_edit_members?: boolean;
   configurations?: {configuration: string; platform: string; framework?: string}[];
   can_edit?: boolean;
@@ -1495,6 +1496,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   const [packageVersion, setPackageVersion] = useState("");
   const [planning, setPlanning] = useState(false);
   const [buildChoice, setBuildChoice] = useState("");
+  const [packChoice, setPackChoice] = useState("");
   useEffect(() => { panel.current?.setAttribute("popover", "auto"); }, []);
 
   async function inspect(anchor: HTMLButtonElement) {
@@ -1516,6 +1518,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     setPackageName("");
     setPackageVersion("");
     setBuildChoice("");
+    setPackChoice("");
     popover.showPopover();
     const choice = ++sequence.current;
     const current = () => panel.current === popover && popover.matches(":popover-open")
@@ -1560,12 +1563,15 @@ function ProjectFileReading({ file, kind, actions, open }: {
         return;
       }
       const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish" || action === "pack";
+      const separatePackChoice = action === "pack" && result.pack_configurations != null;
+      const selected = separatePackChoice ? packChoice : buildChoice;
+      const configurations = separatePackChoice ? result.pack_configurations : result.configurations;
       const route = projectCommand ? "/api/project-members/build" : `/api/project-packages/${action}`;
       const terminal = await request<{ id: string; title: string }>("POST", route, {
         manifest: file.path,
         workspace_id: actions.workspace,
         manifest_hash: result.manifest_hash,
-        ...(projectCommand && buildChoice !== "" ? {configuration: result.configurations?.[Number(buildChoice)]} : {}),
+        ...(projectCommand && selected !== "" ? {configuration: configurations?.[Number(selected)]} : {}),
         ...(projectCommand && action !== "build" ? {operation: action} : {}),
       });
       if (current()) {
@@ -1748,6 +1754,13 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_publish && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before publishing"}
           onClick={() => void startManifestCommand(result, "publish")}>Publish</button>}
+        {result.can_pack && !!result.pack_configurations?.length && <label>Pack configuration <select aria-label="Pack configuration" value={packChoice} disabled={restoring}
+          onChange={event => setPackChoice(event.target.value)}>
+          <option value="">Default</option>
+          {result.pack_configurations.map((choice, index) => <option key={index} value={index}>
+            {[choice.configuration, choice.platform, choice.framework].filter(Boolean).join(" · ")}
+          </option>)}
+        </select></label>}
         {result.can_pack && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before packing"}
           onClick={() => void startManifestCommand(result, "pack")}>Pack</button>}

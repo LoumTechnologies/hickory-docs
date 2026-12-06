@@ -321,6 +321,13 @@ class ParityTest {
             val pack = posts.remove()
             assertEquals("pack", pack.getString("operation"))
             assertEquals("net10.0", pack.getJSONObject("configuration").getString("framework"))
+            val archive = NativeBuildConfiguration("archive", "Workflow")
+            val distinct = reading.copy(packConfigurations = listOf(archive))
+            assertTrue(runCatching {
+                engine.buildProjectMembers(manifest, workspace, distinct, selected, NativeProjectOperation.PACK)
+            }.isFailure)
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, distinct, archive, NativeProjectOperation.PACK))
+            assertEquals("archive", posts.remove().getJSONObject("configuration").getString("configuration"))
             assertTrue(runCatching {
                 engine.buildProjectMembers(manifest, workspace, reading.copy(canPublish = false), selected,
                     operation = NativeProjectOperation.PUBLISH)

@@ -239,6 +239,7 @@ struct NativeProjectMembership: Decodable {
     let can_clean: Bool?
     let can_publish: Bool?
     let can_pack: Bool?
+    let pack_configurations: [Configuration]?
 
     func supports(_ operation: NativeProjectOperation) -> Bool {
         guard buildHash != nil else { return false }
@@ -272,7 +273,8 @@ struct NativeProjectMembership: Decodable {
         }
         if operation != .build { body["operation"] = operation.rawValue }
         if let selection {
-            guard configurations?.contains(selection) == true else {
+            let choices = operation == .pack ? pack_configurations ?? configurations : configurations
+            guard choices?.contains(selection) == true else {
                 throw EngineError(message: "Choose a saved solution configuration.")
             }
             var choice = ["configuration": selection.configuration, "platform": selection.platform]

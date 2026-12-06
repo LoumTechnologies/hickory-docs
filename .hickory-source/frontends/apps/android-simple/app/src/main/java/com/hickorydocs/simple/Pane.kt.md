@@ -2938,6 +2938,8 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     var attempted by remember(engine, identity, epoch, node.path, visible) { mutableStateOf(false) }
     var selection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
     var chooseConfiguration by remember(reading) { mutableStateOf(false) }
+    var packSelection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
+    var choosePackConfiguration by remember(reading) { mutableStateOf(false) }
     var memberLimit by remember(reading) { mutableStateOf(50) }
     var memberPath by remember(reading) { mutableStateOf("") }
     var pendingEdit by remember(reading) { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -3046,13 +3048,24 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                                 }
                             }
                         }
+                        result.packConfigurations?.takeIf { it.isNotEmpty() }?.let { choices ->
+                            TextButton(enabled = !building, onClick = { choosePackConfiguration = !choosePackConfiguration }) {
+                                Text("Pack configuration · ${packSelection?.label ?: "Default"}")
+                            }
+                            if (choosePackConfiguration) {
+                                TextButton(onClick = { packSelection = null; choosePackConfiguration = false }) { Text("Default") }
+                                choices.forEach { choice ->
+                                    TextButton(onClick = { packSelection = choice; choosePackConfiguration = false }) { Text(choice.label) }
+                                }
+                            }
+                        }
                         NativeProjectOperation.entries.filter(result::supports).forEach { operation ->
                             TextButton(enabled = !building && !attempted && pendingEdit == null && saved(), onClick = {
                                 if (building || attempted || pendingEdit != null || !saved()) return@TextButton
                                 building = true
                                 attempted = true
                                 failure = null
-                                val configuration = selection
+                                val configuration = if (operation == NativeProjectOperation.PACK && result.packConfigurations != null) packSelection else selection
                                 scope.launch {
                                     try {
                                         if (!current() || !saved()) return@launch

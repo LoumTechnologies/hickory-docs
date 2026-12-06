@@ -44,6 +44,7 @@ pub static PLUGIN: Plugin = Plugin {
                 else { managed_project_references(source) }
             },
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |path| is_solution_extension(manifest_extension(path)),
                 configurations: |extension, source| {
                     if is_solution_extension(extension) { solution_configurations(extension, source) }
@@ -61,6 +62,7 @@ pub static PLUGIN: Plugin = Plugin {
                 artifact_commands: &[
                     ProjectArtifactCommand {
                         operation: ProjectBuildOperation::Publish,
+                        configurations: None,
                         available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
@@ -68,6 +70,7 @@ pub static PLUGIN: Plugin = Plugin {
                     },
                     ProjectArtifactCommand {
                         operation: ProjectBuildOperation::Pack,
+                        configurations: None,
                         available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)

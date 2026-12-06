@@ -137,6 +137,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| matches!(name, "go.mod" | "go.work"),
             read: |_, path, source| go_project_members(path, source),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|root, path, source, _| go_project_build(root, path, source, false)),

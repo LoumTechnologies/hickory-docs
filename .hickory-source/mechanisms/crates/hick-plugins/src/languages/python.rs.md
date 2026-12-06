@@ -59,6 +59,7 @@ pub static PLUGIN: Plugin = Plugin {
                 Ok(Vec::new())
             },
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|root, manifest, _, _| python_syntax_check(root, manifest)),
@@ -66,6 +67,7 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: None,
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: python_has_build_backend,
                     command: |_, manifest, _, _| python_pack(manifest),
                 }],

@@ -449,7 +449,9 @@ Markdown line or the verified compiler location.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
-workflow. Compiler messages with absolute paths appear in Problems, with
+workflow. **Pack** lists the saved workflows that end in a package step
+in its own picker. It runs the chosen CMake workflow, including any declared
+build or test steps before packaging. A manifest can offer Pack on its own. Compiler messages with absolute paths appear in Problems, with
 precise locations on verified printable ASCII lines.
 A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing

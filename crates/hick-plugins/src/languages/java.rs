@@ -97,6 +97,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == "pom.xml",
             read: maven_modules,
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build)),
@@ -104,6 +105,7 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: |_| true,
                     command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Pack),
                 }],
@@ -178,12 +180,14 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
             matches_name: is_gradle_settings,
             read: gradle_project_members,
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build)),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: |_| true,
                     command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Pack),
                 }],

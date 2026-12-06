@@ -47,6 +47,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == "Gemfile",
             read: |_, _, _| Ok(Vec::new()),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|_, manifest, _, _| ruby_syntax_check(manifest)),
@@ -104,6 +105,7 @@ pub static RUBYGEMS_ARTIFACTS: Plugin = Plugin {
             matches_name: |_| false,
             read: |_, _, _| Ok(Vec::new()),
             build: Some(ProjectMembershipBuild {
+                build_available: None,
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: None,
@@ -111,6 +113,7 @@ pub static RUBYGEMS_ARTIFACTS: Plugin = Plugin {
                 clean: None,
                 artifact_commands: &[ProjectArtifactCommand {
                     operation: ProjectBuildOperation::Pack,
+                    configurations: None,
                     available: |_| true,
                     command: |_, path, _, _| gemspec_pack(path),
                 }],
