@@ -31,7 +31,7 @@ Captured SHA-256: `11f1506b0d701d3eba846c07ddb9cd18d2d8e9b7f2feb28355a69ce9d777c
       ],
       "reviewed_inputs": {
         "examples/ai-engineer-deadline.md": "636ddbd13794d41faa0907e64e96bcf6d213a466f2dfd44423ae2b17a767099a",
-        "Cargo.lock": "027ad5d772a31593fcfa728a04edd5a82180cc85ef209715370e109758a3bc16",
+        "Cargo.lock": "656598c08642d5a603f6d452c3136575473b552daf9a2beffad9f257779ad2a4",
         "rust-toolchain.toml": "4d0674575b116a100c7d0ad754308dc6dea178b4808c760afc43136db967c7a6"
       }
     },

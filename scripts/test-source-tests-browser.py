@@ -153,6 +153,27 @@ def ruby_program_flow(driver, root, path, source, fixture):
         assert not (root/".hick-launch.json").exists()
     print("PASS standalone Ruby Debug: source pause, profile inputs, Watch, process exit, unchanged editor and saved source")
 
+def prepare_busted(root):
+    target = "spec/a space_spec.lua"
+    script = """describe("Outer", function()
+  describe("Nested", function()
+    it("chosen [1]+", function()
+      print("CHOSEN_BUSTED_RAN")
+      assert.are.equal(42, 40 + 2)
+    end)
+  end)
+  it("chosen [1]+", function()
+    error("BUSTED_SIBLING_RAN")
+  end)
+end)
+"""
+    source = f'<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n<h:file path="{target}">\n{script}</h:file>\n</h:doc>\n'
+    path = "Busted.md"
+    (root/path).write_text(source)
+    (root/target).parent.mkdir()
+    (root/target).write_text(script)
+    return path, source, target, script
+
 def prepare_run_only_scripts(root, *, fsharp):
     # Use the same retained editor and launch-profile assertions across providers.
     if fsharp:
@@ -185,6 +206,7 @@ def prepare_run_only_scripts(root, *, fsharp):
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    busted="--busted" in sys.argv
     fsharp_script="--fsharp-script" in sys.argv
     run_only=fsharp_script or "--lua-shell-scripts" in sys.argv
     ruby_plain="--ruby-program-plain" in sys.argv
@@ -201,7 +223,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if run_only:
+        if busted:
+            path,source,test_path,test_source=prepare_busted(root)
+        elif run_only:
             path,source,script_runs=prepare_run_only_scripts(root,fsharp=fsharp_script)
         elif ruby_program:
             path,source=prepare_ruby_program(root,plain=ruby_plain)
@@ -252,29 +276,36 @@ def main():
                     print("DEBUG UI",driver.act("debug-diagnostics"),flush=True)
                     raise
                 return
-            if minitest and not minitest_debug:
+            if busted or minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)
-                name="Example::Chosen#test_shared"
+                name="Outer Nested chosen [1]+" if busted else "Example::Chosen#test_shared"
                 gutter=driver.act("source-tests-gutter",name=name)
                 assert gutter["before"]==gutter["after"],gutter
                 driver.act("source-tests-run")
                 deadline=time.monotonic()+30
                 while time.monotonic()<deadline:
                     result=driver.act("source-tests-refresh-run")["text"]
-                    if "CHOSEN_MINITEST_RAN" in result and "1 runs, 1 assertions, 0 failures" in result:
+                    expected_output = ("CHOSEN_BUSTED_RAN", "1 success / 0 failures / 0 errors") if busted else (
+                        "CHOSEN_MINITEST_RAN", "1 runs, 1 assertions, 0 failures")
+                    if all(fragment in result for fragment in expected_output):
                         break
                     time.sleep(.2)
                 else:
                     raise AssertionError(result)
-                assert not (root/"ruby-sibling-ran.txt").exists()
-                expected = source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0]
-                assert (root/"test/witness_test.rb").read_text()==expected
+                if busted:
+                    assert "BUSTED_SIBLING_RAN" not in result
+                    assert (root/test_path).read_text()==test_source
+                else:
+                    assert not (root/"ruby-sibling-ran.txt").exists()
+                    expected = source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0]
+                    assert (root/"test/witness_test.rb").read_text()==expected
                 driver.act("source-tests-close")
                 assert driver.act("editor-is-retained",path=path)
                 assert driver.act("editor-size",path=path)==size
                 assert (root/path).read_text()==source
-                print("PASS authored Ruby Minitest: exact class filter, retained editor and saved source")
+                print("PASS authored Lua Busted: exact nested filter, retained editor and saved source" if busted else
+                    "PASS authored Ruby Minitest: exact class filter, retained editor and saved source")
                 return
             if debug:
                 try:

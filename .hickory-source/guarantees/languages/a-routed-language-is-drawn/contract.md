@@ -355,7 +355,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "json": ["Syntax", "Lsp"],
   "kotlin": ["Project", "TestRunner", "Syntax", "Lsp"],
   "less": ["Syntax", "Lsp"],
-  "lua": ["Syntax", "ScriptRunner", "Lsp"],
+  "lua": ["Syntax", "ScriptRunner", "TestRunner", "Lsp"],
   "markdown": ["Syntax", "Lsp"],
   "nix": ["Project", "Syntax", "Lsp"],
   "php": ["Project", "Syntax", "Lsp"],

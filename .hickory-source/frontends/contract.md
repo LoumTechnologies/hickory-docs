@@ -27,6 +27,12 @@ runs all three from one Markdown authoring document, verifies a flag-looking
 argument and an argument containing spaces for each, and checks that the
 source and profiles remain private.
 
+The source-test gutter recognizes statically named Lua Busted tests in plain
+and Markdown-authored source. Selecting a named test uses the verified saved
+test file and its qualified Busted filter. A Chromium replay ran one nested
+test containing pattern punctuation and excluded a sibling with the same
+short name. The editor, its geometry and both saved files stayed unchanged.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

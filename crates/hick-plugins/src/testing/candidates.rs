@@ -138,6 +138,45 @@ fn named(node: Node<'_>, source: &str) -> Option<Found> {
         confidence: Confidence::Syntax,
     })
 }
+/// Match statically named tests and describe groups whose callbacks directly
+/// contain their declarations. Dynamic contexts have no proven runner name.
+fn busted_call<'a>(node: Node<'_>, source: &'a str, callee: &str) -> Option<&'a str> {
+    if node.kind() != "function_call" || text(node.child_by_field_name("name")?, source)? != callee {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut args = args.named_children(&mut cursor).filter(|child| child.kind() != "comment");
+    let label = args.next().filter(|child| child.kind() == "string")?;
+    args.next().filter(|child| child.kind() == "function_definition")?;
+    if args.next().is_some() {
+        return None;
+    }
+    let value = text(label.child_by_field_name("content")?, source)?;
+    (!value.is_empty() && !value.contains('\\') && !value.chars().any(char::is_control)).then_some(value)
+}
+
+pub fn lua(_language: &str, source: &str) -> Result<CandidateScan, String> {
+    scan_grammar(source, &tree_sitter_lua::LANGUAGE.into(), |node, source| {
+        let label = busted_call(node, source, "it")?;
+        let mut names = vec![label];
+        let mut owner = node.parent()?;
+        while owner.kind() == "block" {
+            let callback = owner.parent().filter(|node| node.kind() == "function_definition")?;
+            let args = callback.parent().filter(|node| node.kind() == "arguments")?;
+            let group = args.parent()?;
+            names.push(busted_call(group, source, "describe")?);
+            owner = group.parent()?;
+        }
+        if owner.kind() != "chunk" {
+            return None;
+        }
+        names.reverse();
+        let qualified = names.join(" ");
+        Some(Found { byte: node.start_byte(), name: qualified.clone(), filter: Some(qualified), confidence: Confidence::Syntax })
+    })
+}
+
 pub fn ruby(_language: &str, source: &str) -> Result<CandidateScan, String> {
     scan_grammar(source, &tree_sitter_ruby::LANGUAGE.into(), |node, source| {
         if node.kind() != "method" {
@@ -608,6 +647,26 @@ mod tests {
     }
 
     #[test]
+    fn lua_busted_names_follow_static_describe_contexts() {
+        let source = r#"
+-- it("not code", function() end)
+describe("Outer", function()
+    describe("Nested", function()
+        it("chosen [1]+", function() end)
+    end)
+    it("chosen [1]+", function() end)
+end)
+describe(dynamic_name, function()
+    it("unknown runner name", function() end)
+end)
+"#;
+        let facts = detect("lua", source).unwrap();
+        assert!(facts.syntax_complete);
+        let names = facts.candidates.iter().map(|test| test.name_filter.as_deref().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names, ["Outer Nested chosen [1]+", "Outer chosen [1]+"]);
+    }
+
+    #[test]
     fn python_method_filters_preserve_their_class_family() {
         let source = "class TestFirst:\n    def test_same(self): pass\nclass TestSecond:\n    def test_same(self): pass\ndef test_plain(): pass\n";
         let found = detect("python", source).unwrap();
@@ -724,7 +783,7 @@ mod tests {
         );
         assert!(!go.syntax_complete);
         assert!(
-            detect("lua", "")
+            detect("unregistered", "")
                 .unwrap_err()
                 .contains("supported language")
         );
