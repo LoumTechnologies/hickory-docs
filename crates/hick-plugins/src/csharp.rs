@@ -791,12 +791,11 @@ fn edit_package_reference(
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
 }
 
-fn nuget_assets_path(root: &Path, directory: &Path) -> anyhow::Result<std::path::PathBuf> {
+fn nuget_assets_path(root: &Path, project: &Path) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::{Context, ensure};
     use std::io::Read;
+    let directory = project.parent().context("The project directory is unavailable")?;
     // MSBuild automatically imports the nearest Directory.Build.props.
-    // Inspect only its literal path settings inside this workspace.
-    let mut configured = None;
     for ancestor in directory.ancestors().take_while(|path| path.starts_with(root)) {
         let props = ancestor.join("Directory.Build.props");
         let metadata = match std::fs::symlink_metadata(&props) {
@@ -819,19 +818,42 @@ fn nuget_assets_path(root: &Path, directory: &Path) -> anyhow::Result<std::path:
                 ensure!(property.attribute("Condition").is_none()
                     && property.parent().is_some_and(|group| group.attribute("Condition").is_none()),
                     "NuGet restore path depends on an MSBuild condition");
-                configured = Some(property.text().context("NuGet restore path is empty")?.trim().to_owned());
-                break;
+                let configured = property.text().context("NuGet restore path is empty")?.trim();
+                return resolve_nuget_assets_path(root, project, directory, ancestor, configured);
             }
         }
         break;
     }
-    let configured = configured.as_deref().unwrap_or("obj");
-    ensure!(!configured.is_empty() && !configured.starts_with(['/', '\\'])
-        && !configured.chars().any(|ch| ch.is_control() || ":$%@*?;<>|\"".contains(ch)),
-        "NuGet restore path must be a literal workspace-relative directory");
-    let mut assets = directory.to_owned();
+    Ok(directory.join("obj/project.assets.json"))
+}
+
+fn resolve_nuget_assets_path(
+    root: &Path, project: &Path, directory: &Path, props_directory: &Path, configured: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::{Context, ensure};
+    use std::sync::LazyLock;
+    static PROJECT_NAME: LazyLock<regex_lite::Regex> = LazyLock::new(||
+        regex_lite::Regex::new(r"(?i)\$\(MSBuildProjectName\)").expect("valid reserved property pattern"));
+    ensure!(!configured.is_empty() && configured.len() <= 4096, "Invalid NuGet restore path");
+    let strip_anchor = |prefix: &str| configured.get(..prefix.len())
+        .filter(|part| part.eq_ignore_ascii_case(prefix)).map(|_| &configured[prefix.len()..]);
+    let (base, suffix) = if let Some(suffix) = strip_anchor("$(MSBuildThisFileDirectory)") {
+        (props_directory, suffix.trim_start_matches(['/', '\\']))
+    } else if let Some(suffix) = strip_anchor("$(MSBuildProjectDirectory)") {
+        ensure!(suffix.is_empty() || suffix.starts_with(['/', '\\']),
+            "Use the project directory property as a full path component");
+        (directory, suffix.trim_start_matches(['/', '\\']))
+    } else {
+        (directory, configured)
+    };
+    let stem = project.file_stem().and_then(|name| name.to_str()).context("Invalid project name")?;
+    let path = PROJECT_NAME.replace_all(suffix, regex_lite::NoExpand(stem));
+    ensure!(!path.starts_with(['/', '\\']) && path.len() <= 4096
+        && !path.chars().any(|ch| ch.is_control() || ":$%@*?;<>|\"".contains(ch)),
+        "NuGet restore path must resolve within the workspace without evaluating MSBuild");
+    let mut assets = base.to_owned();
     let mut descended = false;
-    for segment in configured.split(['/', '\\']) {
+    for segment in path.split(['/', '\\']) {
         match segment {
             "" | "." => {}
             ".." => {
@@ -852,8 +874,7 @@ fn restored_packages(
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
     use std::io::Read;
     use anyhow::Context;
-    let directory = project.parent().context("The project directory is unavailable")?;
-    let assets = nuget_assets_path(root, directory)?;
+    let assets = nuget_assets_path(root, project)?;
     let metadata = match std::fs::symlink_metadata(&assets) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1986,7 +2007,18 @@ mod source_scope_tests {
         assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
         std::fs::remove_file(local_props).unwrap();
 
-        for value in ["../../outside/", "$(Configuration)/"] {
+        let named_assets = root.join("artifacts/Lib/project.assets.json");
+        std::fs::create_dir(named_assets.parent().unwrap()).unwrap();
+        std::fs::write(&named_assets, report.to_string()).unwrap();
+        for value in [
+            "$(MSBuildThisFileDirectory)artifacts/$(msbuildprojectname)/",
+            "$(MSBuildProjectDirectory)/../artifacts/$(MSBuildProjectName)/",
+        ] {
+            std::fs::write(&props, format!("<Project><PropertyGroup><BaseIntermediateOutputPath>{value}</BaseIntermediateOutputPath></PropertyGroup></Project>")).unwrap();
+            let Some(PackageRestoreReading::Available { source, .. }) = read() else { panic!("Missing named restore graph"); };
+            assert_eq!(source, "artifacts/Lib/project.assets.json");
+        }
+        for value in ["../../outside/", "$(Configuration)/", "$(MSBuildThisFileDirectory)../outside/"] {
             std::fs::write(&props, format!("<Project><PropertyGroup><MSBuildProjectExtensionsPath>{value}</MSBuildProjectExtensionsPath></PropertyGroup></Project>")).unwrap();
             assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
         }

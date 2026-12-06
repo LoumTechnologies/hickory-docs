@@ -603,10 +603,13 @@ reading. A rendered browser check opened a C# package list containing a
 conditional version range and a reference with an omitted version. The
 editor retained its geometry, and the workspace had no restore artifacts
 after inspection.
-When matching project assets exist at the default NuGet path or a literal
-workspace path set by the nearest workspace `Directory.Build.props`, the
-package list offers a collapsed reading of saved resolved versions,
-including transitives and the target framework or runtime. Missing or invalid
+When matching project assets exist at the default NuGet path or a supported
+workspace path set by the nearest `Directory.Build.props`, the package list
+offers a collapsed reading of saved resolved versions. A custom path can
+use literal components and the reserved properties `MSBuildProjectName`,
+`MSBuildProjectDirectory`, and `MSBuildThisFileDirectory`. The last two
+are supported as directory prefixes. The reading includes
+transitives and the target framework or runtime. Missing or invalid
 restore output leaves the authored declarations readable. Expand a restored
 package’s dependencies to see what it requires and which packages require it.
 NuGet labels each resolved package as Top-level or Transitive using the
