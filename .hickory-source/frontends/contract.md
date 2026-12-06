@@ -718,7 +718,9 @@ build products. Positioned Swift compiler messages appear in Problems.
 **Test** on `pubspec.yaml` runs the selected package’s Dart or Flutter tests according
 to the pubspec’s SDK declarations and Flutter configuration. **Analyze**
 runs the Dart analyzer against the selected package and reports positioned
-diagnostics in Problems. Flutter analysis uses the existing package
+diagnostics in Problems. Findings select the analyzer's span when the
+source matches the build observation and both endpoints fit the editor.
+Flutter analysis uses the existing package
 resolution and prefers the Dart executable bundled with its SDK.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`

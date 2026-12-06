@@ -1114,7 +1114,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         };
         let Some(path) = path.to_str() else { continue };
         let end = record.get(4).zip(record.get(5)).and_then(|(end_line, end_column)| {
-            Some(crate::BuildDiagnosticEnd {
+            Some(crate::BuildDiagnosticEnd::Position {
                 line: end_line.as_str().parse().ok()?,
                 column: end_column.as_str().parse().ok()?,
             })
@@ -1949,7 +1949,7 @@ EndGlobalSection
         assert_eq!(Path::new(&rows[0].path), root.join("sub project/Demo.cs"));
         assert_eq!(Path::new(&rows[1].path), root.join("library/Demo.cs"));
         assert_eq!((rows[0].line, rows[0].column), (1, 68));
-        assert_eq!(rows[0].end.map(|end| (end.line, end.column)), Some((1, 75)));
+        assert_eq!(rows[0].end, Some(crate::BuildDiagnosticEnd::Position { line: 1, column: 75 }));
         assert!(rows[1].end.is_none());
         assert_eq!((rows[1].line, rows[1].column), (2, 1));
     }

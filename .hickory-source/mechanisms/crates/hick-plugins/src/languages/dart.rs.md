@@ -153,7 +153,7 @@ fn dart_analysis_row(row: &str) -> Option<BuildDiagnostic> {
         return None;
     }
     let fields = dart_machine_fields(row);
-    let [severity, _, code, path, line, column, _, message] = fields.as_slice() else { return None };
+    let [severity, _, code, path, line, column, length, message] = fields.as_slice() else { return None };
     let severity = match severity.as_str() {
         "ERROR" | "error" => "error",
         "WARNING" | "warning" => "warning",
@@ -162,8 +162,11 @@ fn dart_analysis_row(row: &str) -> Option<BuildDiagnostic> {
     };
     let (line, column) = (line.parse().ok()?, column.parse().ok()?);
     if !path.ends_with(".dart") || line == 0 || column == 0 { return None; }
+    // Machine output supplies a UTF-16 length, which can extend past this line.
+    let end = length.parse::<u32>().ok().filter(|length| *length > 0)
+        .map(crate::BuildDiagnosticEnd::Utf16Length);
     Some(BuildDiagnostic {
-        path: path.clone(), line, column, column_unit: BuildColumnUnit::Utf16, end: None,
+        path: path.clone(), line, column, column_unit: BuildColumnUnit::Utf16, end,
         severity: severity.into(), code: code.to_ascii_lowercase(), message: message.clone(),
     })
 }
@@ -210,6 +213,9 @@ fn dart_analysis_reads_escaped_machine_positions() {
     assert_eq!(rows.len(), 2);
     assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].message), ("/work/lib/with|pipe.dart", 34, "Unknown | symbol."));
     assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf16);
+    assert_eq!(rows[0].end, Some(crate::BuildDiagnosticEnd::Utf16Length(7)));
+    assert!(dart_analysis_row("ERROR|COMPILE_TIME_ERROR|CODE|lib/app.dart|1|1|0|Point only")
+        .unwrap().end.is_none());
     assert_eq!((&*rows[1].path, rows[1].line, &*rows[1].message), ("lib/with spaces.dart", 2, "Unused variable"));
 }
 </storycode:copy>

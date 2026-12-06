@@ -917,6 +917,22 @@ fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins:
     u32::try_from(line.get(..offset)?.encode_utf16().count()).ok()?.checked_add(1)
 }
 
+// Count the tool's length over the saved text, including both units of
+// CRLF. The final coordinate still has to fit the editor's logical line.
+fn build_end_for_utf16_length(source: &[u8], line: u32, column: u32, length: u32) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(source).ok()?;
+    let start = line.checked_sub(1)? as usize;
+    let mut offset = column.checked_sub(1)?.checked_add(length)? as usize;
+    for (index, row) in text.split('\n').enumerate().skip(start) {
+        let width = row.encode_utf16().count();
+        if offset <= width {
+            return Some((u32::try_from(index + 1).ok()?, u32::try_from(offset + 1).ok()?));
+        }
+        offset -= width + 1;
+    }
+    None
+}
+
 fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap<String, BuildSourceStamp> {
     let mut captured = HashMap::new();
     let mut budget = 32 * 1024 * 1024;
@@ -1073,9 +1089,17 @@ fn build_diagnostic_rows(
             let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
             if &observed != expected { return None; }
             row.column = build_utf16_column(&bytes, row.line, row.column, row.column_unit)?;
-            row.end = end.and_then(|mut end| {
-                end.column = build_utf16_column(&bytes, end.line, end.column, row.column_unit)?;
-                ((end.line, end.column) > (row.line, row.column)).then_some(end)
+            row.end = end.and_then(|end| {
+                use hick_plugins::{BuildColumnUnit, BuildDiagnosticEnd};
+                let (line, column, unit) = match end {
+                    BuildDiagnosticEnd::Position { line, column } => (line, column, row.column_unit),
+                    BuildDiagnosticEnd::Utf16Length(length) => {
+                        let (line, column) = build_end_for_utf16_length(&bytes, row.line, row.column, length)?;
+                        (line, column, BuildColumnUnit::Utf16)
+                    }
+                };
+                let column = build_utf16_column(&bytes, line, column, unit)?;
+                ((line, column) > (row.line, row.column)).then_some(BuildDiagnosticEnd::Position { line, column })
             });
             Some(expected.hash.as_str())
         });

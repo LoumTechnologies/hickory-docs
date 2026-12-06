@@ -1252,7 +1252,7 @@ pub struct BuildDiagnostic {
     pub column: u32,
     #[serde(skip)]
     pub column_unit: BuildColumnUnit,
-    /// Exclusive end in the same one-based coordinates as the start.
+    /// Exclusive end in provider coordinates, resolved against saved source by the engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<BuildDiagnosticEnd>,
     pub severity: String,
@@ -1261,9 +1261,10 @@ pub struct BuildDiagnostic {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-pub struct BuildDiagnosticEnd {
-    pub line: u32,
-    pub column: u32,
+#[serde(untagged)]
+pub enum BuildDiagnosticEnd {
+    Position { line: u32, column: u32 },
+    Utf16Length(u32),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]

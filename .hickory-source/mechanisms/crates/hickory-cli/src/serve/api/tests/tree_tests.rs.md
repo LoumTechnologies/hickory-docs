@@ -38,6 +38,10 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
     assert_eq!(build_utf16_column(source, 2, 3, Utf16), Some(3));
     assert_eq!(build_utf16_column(source, 2, 4, Utf16), Some(4));
     assert_eq!(build_utf16_column(source, 2, 5, Utf16), None);
+    let source_with_length = "a😀\r\nb\n".as_bytes();
+    assert_eq!(build_end_for_utf16_length(source_with_length, 1, 2, 4), Some((2, 1)));
+    assert_eq!(build_end_for_utf16_length(source_with_length, 1, 2, 5), Some((2, 2)));
+    assert_eq!(build_end_for_utf16_length(source_with_length, 1, 2, 8), None);
     assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalar), Some(3));
     assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalarWithoutTabs), Some(3));
     assert_eq!(build_utf16_column(b"indent\ttarget", 1, 9, UnicodeScalarWithoutTabs), None);
@@ -74,7 +78,7 @@ fn build_diagnostics_follow_current_authored_lines_and_keep_generated_proof() {
     let snapshot = build_source_snapshot(&root, &["php"]);
     let diagnostic = hick_plugins::BuildDiagnostic {
         path: "app.php".into(), line: 2, column: 4, column_unit: hick_plugins::BuildColumnUnit::Utf8Byte,
-        end: Some(hick_plugins::BuildDiagnosticEnd { line: 2, column: 6 }),
+        end: Some(hick_plugins::BuildDiagnosticEnd::Position { line: 2, column: 6 }),
         severity: "error".into(), code: "Parse error".into(), message: "Invalid PHP".into(),
     };
     let report = || build_diagnostic_rows(&root, Some(&snapshot), vec![diagnostic.clone()]);
@@ -95,10 +99,15 @@ fn build_diagnostics_follow_current_authored_lines_and_keep_generated_proof() {
     assert!(direct[0].get("generated_location").is_none());
     assert_eq!(direct[0]["end"], json!({"line": 2, "column": 6}));
     let invalid = hick_plugins::BuildDiagnostic {
-        end: Some(hick_plugins::BuildDiagnosticEnd { line: 2, column: 60 }), ..diagnostic.clone()
+        end: Some(hick_plugins::BuildDiagnosticEnd::Position { line: 2, column: 60 }), ..diagnostic.clone()
     };
     let invalid = build_diagnostic_rows(&root, Some(&snapshot), vec![invalid]);
     assert!(invalid[0].get("end").is_none());
+    let with_length = hick_plugins::BuildDiagnostic {
+        end: Some(hick_plugins::BuildDiagnosticEnd::Utf16Length(4)), ..diagnostic.clone()
+    };
+    let with_length = build_diagnostic_rows(&root, Some(&snapshot), vec![with_length]);
+    assert_eq!(with_length[0]["end"], json!({"line": 3, "column": 1}));
 
     std::fs::write(root.join("app.php"), "<?php\necho 1;\n").unwrap();
     let stale = report();
