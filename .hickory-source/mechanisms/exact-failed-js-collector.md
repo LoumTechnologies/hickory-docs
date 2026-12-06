@@ -168,7 +168,7 @@ pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
- let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
+ let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
  let result={
   let mut captured=None;
   for _ in 0..3{
@@ -196,6 +196,22 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  scope.check(root).map_err(anyhow::Error::msg)?;ensure!(snapshot(root)?==current.identity.source_hashes,"Saved source changed after failed-case selection; refresh and retry");Ok(result)
 }
 fn build(root:&Path,project:&Path,record:&mut Record,selection:&FailedSelection)->Result<commands::Plan>{
+ if selection.provider == "busted-luacov" {
+     let mut roster = commands::BustedSelection::new();
+     for case in selection.cases.iter().filter(|case| selection.wanted.contains(&case.id)) {
+         ensure!(case.id.starts_with("busted-v1:"), "Busted case lacks an exact saved source identity");
+         let file = case.path.as_deref().context("Busted case has no saved source path")?;
+         let name = case.runner_name.as_deref().context("Busted case has no native name")?;
+         let line = case.line.filter(|line| *line > 0).context("Busted case has no saved declaration line")?;
+         let path = safe_path(root, file)?;
+         ensure!(path.is_file() && path.starts_with(project), "Busted case source is outside its original project");
+         ensure!(record.identity.source_hashes.contains_key(file), "Busted case source has no captured preimage");
+         let path = path.to_str().context("Busted source path must be UTF-8")?.to_string();
+         ensure!(roster.entry(path).or_default().insert(name.into(), line).is_none(), "Duplicate Busted case selection");
+     }
+     ensure!(!roster.is_empty() && roster.len() <= 128 && selection.wanted.len() <= 1024, "Busted rerun requires up to 1024 cases in at most 128 files");
+     return commands::busted_exact(root, project, record, &roster);
+ }
  if !["jest","vitest"].contains(&selection.provider.as_str()){return commands::automated(root,project,record,&selection.wanted.iter().cloned().collect::<Vec<_>>());}
  let mut groups:BTreeMap<String,Vec<String>>=BTreeMap::new();
  for test in selection.cases.iter().filter(|case|selection.wanted.contains(&case.id)){

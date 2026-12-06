@@ -47,6 +47,10 @@ def check_lua(driver, fixture, root, path, source, size):
     assert "busted-luacov" in result and "executable lines covered" in result, result
     assert "failed ·" in result and "Suite selected [1]+" in result, result
     assert "BUSTED_UNSELECTED_TEST" not in result and "Suite sibling" not in result, result
+    rerun = driver.act("coverage-rerun-failed")
+    assert "busted-luacov" in rerun and "executable lines covered" in rerun, rerun
+    assert "failed ·" in rerun and "Suite selected [1]+" in rerun, rerun
+    assert "BUSTED_UNSELECTED_TEST" not in rerun and "Suite sibling" not in rerun, rerun
     spec_path = "spec/choice_spec.lua"
     spec_source = (root/spec_path).read_text()
     declaration = '  it("selected [1]+",'
@@ -75,7 +79,7 @@ def check_lua(driver, fixture, root, path, source, size):
     assert (root/path).read_text() == source
     for name in ["luacov.stats.out", "luacov.report.out", "results.xml", "coverage.lcov"]:
         assert not (root/name).exists()
-    print("PASS: rendered Busted case links, mapped Markdown coverage and stale draft refusal")
+    print("PASS: rendered Busted failed-only rerun, case links, mapped coverage and stale draft refusal")
 
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")

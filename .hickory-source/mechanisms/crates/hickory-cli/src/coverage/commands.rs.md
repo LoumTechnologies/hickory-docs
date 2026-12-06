@@ -221,7 +221,7 @@ pub(super) fn automated(
     );
     let mut private = PrivateArtifacts::new()?;
     if uses_busted_luacov(&record.language) {
-        return busted_luacov(root, project, record, selectors, private);
+        return busted_luacov(root, project, record, selectors, private, None);
     }
     let artifacts = private.path().to_path_buf();
     // Providers may clean their report directory; the held private parent is never theirs to replace.
@@ -375,6 +375,11 @@ Lua source snapshot so dependencies outside the workspace do not enter the
 coverage report. The collector imports line counts through the same bounded
 LCOV reader and source mapping used by other runners.
 
+For failed-only reruns, load only the selected source files. Match each
+registration against its own file, fully qualified name and freshly discovered
+line. The private result confirms every selected case appeared once. This
+keeps same-named passing cases in other files out of the rerun.
+
 <storycode:copy id="f-024ef726fd84-manual_profile">
 /// Encode Lua string literals without relying on JSON-specific escape syntax.
 fn lua_string(value: &str) -> String {
@@ -397,6 +402,41 @@ local busted = require 'busted'
 local json = require 'dkjson'
 return function()
   local handler = require 'busted.outputHandlers.base'()
+  local path = require 'pl.path'
+  local function source_path(trace)
+    local source = trace and trace.source
+    return source and source:sub(1, 1) == '@' and path.abspath(source:sub(2)) or nil
+  end
+  local admitted, invalid = {}, false
+  if selection then
+    local group
+    busted.subscribe({'file', 'start'}, function(file) group = file; return nil, true end)
+    busted.subscribe({'describe', 'start'}, function(element) group = element; return nil, true end)
+    busted.subscribe({'describe', 'end'}, function(_, parent) group = parent; return nil, true end)
+    busted.subscribe({'file', 'end'}, function() group = nil; return nil, true end)
+    busted.subscribe({'register', 'pending'}, function() return nil, false end, {priority = 1})
+    busted.subscribe({'register', 'it'}, function(name, _, trace)
+      local file = source_path(trace)
+      local wanted = file and selection[file]
+      if not wanted or type(name) ~= 'string' then return nil, false end
+      local names, parent = {name}, group
+      while parent and parent.descriptor ~= 'file' do
+        table.insert(names, 1, parent.name or parent.descriptor)
+        parent = busted.parent(parent)
+      end
+      if not parent then return nil, false end
+      local qualified = table.concat(names, ' ')
+      local line = wanted[qualified]
+      if not line then return nil, false end
+      admitted[file] = admitted[file] or {}
+      if admitted[file][qualified] or trace.currentline ~= line then
+        invalid = true
+        return nil, false
+      end
+      admitted[file][qualified] = true
+      return nil, true
+    end, {priority = 1})
+  end
   busted.subscribe({'suite', 'end'}, function()
     local cases = {}
     local function record(rows, status)
@@ -404,10 +444,9 @@ return function()
         local element = row.element
         if element.descriptor == 'it' or element.descriptor == 'pending' then
           local trace = element.trace or {}
-          local source = trace.source
           cases[#cases + 1] = {
             name = row.name, status = status, message = row.message,
-            path = source and source:match('^@(.+)$'), line = trace.currentline,
+            path = source_path(trace), line = trace.currentline,
           }
         end
       end
@@ -416,8 +455,27 @@ return function()
     record(handler.pendings, 'skipped')
     record(handler.failures, 'failed')
     record(handler.errors, 'failed')
+    local complete = false
+    if selection then
+      local expected, observed = 0, {}
+      for _, names in pairs(selection) do
+        for _ in pairs(names) do expected = expected + 1 end
+      end
+      complete = not invalid and #cases == expected
+      for _, case in ipairs(cases) do
+        local file = case.path
+        local names = file and selection[file]
+        if not names or names[case.name] ~= case.line then
+          complete = false
+        else
+          observed[file] = observed[file] or {}
+          if observed[file][case.name] then complete = false end
+          observed[file][case.name] = true
+        end
+      end
+    end
     local file = assert(io.open(result_path, 'wb'))
-    assert(file:write(json.encode({version = 1, cases = cases})))
+    assert(file:write(json.encode({version = 1, cases = cases, hickory_exact_complete = complete})))
     assert(file:close())
     return nil, true
   end)
@@ -425,12 +483,24 @@ return function()
 end
 "#;
 
+pub(super) type BustedSelection = BTreeMap<String, BTreeMap<String, u32>>;
+
+pub(super) fn busted_exact(
+    root: &Path,
+    project: &Path,
+    record: &mut Record,
+    selection: &BustedSelection,
+) -> Result<Plan> {
+    busted_luacov(root, project, record, &[], PrivateArtifacts::new()?, Some(selection))
+}
+
 fn busted_luacov(
     root: &Path,
     project: &Path,
     record: &mut Record,
     selectors: &[String],
     private: PrivateArtifacts,
+    selection: Option<&BustedSelection>,
 ) -> Result<Plan> {
     let report = private.path().join("coverage.lcov");
     let result = private.path().join("results.json");
@@ -438,7 +508,23 @@ fn busted_luacov(
     let config = private.path().join("luacov.lua");
     let reporter = private.path().join("busted-reporter.lua");
     let result_arg = result.to_str().context("Busted result path must be UTF-8")?;
-    std::fs::write(&reporter, format!("local result_path = {}\n{BUSTED_REPORTER}", lua_string(result_arg)))?;
+    let mut contents = format!("local result_path = {}\nlocal selection = ", lua_string(result_arg));
+    if let Some(selection) = selection {
+        use std::fmt::Write;
+        contents.push_str("{\n");
+        for (file, cases) in selection {
+            writeln!(contents, "  [{}] = {{", lua_string(file))?;
+            for (name, line) in cases {
+                writeln!(contents, "    [{}] = {line},", lua_string(name))?;
+            }
+            contents.push_str("  },\n");
+        }
+        contents.push('}');
+    } else {
+        contents.push_str("nil");
+    }
+    contents.push_str(BUSTED_REPORTER);
+    std::fs::write(&reporter, contents)?;
     let mut includes = std::collections::BTreeSet::new();
     for source in record.identity.source_hashes.keys().filter(|name| name.ends_with(".lua")) {
         let absolute = root.join(source);
@@ -469,12 +555,15 @@ fn busted_luacov(
     for name in selectors {
         argv.extend(["--filter".into(), hick_plugins::testing::lua_literal_pattern(name)]);
     }
+    if let Some(selection) = selection {
+        argv.extend(selection.keys().cloned());
+    }
     record.argv = argv.clone();
     record.identity.collector = "busted-luacov".into();
     record.identity.configuration = "busted-luacov:workspace-snapshot:line".into();
     Ok(Plan {
         argv,
-        exact_results: false,
+        exact_results: selection.is_some(),
         artifacts: Some(private),
         format: "lcov".into(),
         report,

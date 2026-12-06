@@ -1483,7 +1483,15 @@ try {
           await dialog.getByLabel("Group", { exact: true }).selectOption(request.group);
           await dialog.getByRole("button", { name: "Run saved project with coverage", exact: true }).click();
           await dialog.getByRole("heading", { name: "automated · failed · current source", exact: true }).waitFor({ timeout: 45000 });
-          expect(await dialog.getByRole("button", { name: "Rerun failed tests from selected run", exact: true }).isDisabled()).toBe(true);
+          value = await dialog.locator("main").innerText(); break;
+        }
+        case "coverage-rerun-failed": {
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          const id = dialog.locator("main>p").filter({ hasText: "Run " }).locator("code");
+          const prior = await id.innerText();
+          await dialog.getByRole("button", { name: "Rerun failed tests from selected run", exact: true }).click();
+          await expect(id).not.toHaveText(prior);
+          await dialog.getByRole("heading", { name: "automated · failed · current source", exact: true }).waitFor({ timeout: 45000 });
           value = await dialog.locator("main").innerText(); break;
         }
         case "coverage-case-source": {

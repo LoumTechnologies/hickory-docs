@@ -177,28 +177,53 @@ async fn real_lua_busted_preserves_failed_run_coverage_and_source_mapping() {
 local sign = require("app")
 describe("Suite", function()
   it("selected [1]+", function() assert.equals(2, sign(4)) end)
+  it("other", function() print("PASSING_FIRST"); assert.equals(1, sign(4)) end)
   it("sibling", function() error("unselected body") end)
 end)
 "#).unwrap();
-    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["Suite selected [1]+"]}}}"#).unwrap();
+    std::fs::write(root.join("spec/second_spec.lua"), r#"
+local sign = require("app")
+describe("Suite", function()
+  it("selected [1]+", function() print("PASSING_SECOND"); assert.equals(1, sign(4)) end)
+  it("other", function() assert.equals(2, sign(4)) end)
+end)
+"#).unwrap();
+    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["Suite selected [1]+","Suite other"]}}}"#).unwrap();
     let discovered = dispatch(&root, req(json!({"action":"discover","path":".","language":"lua"}))).await.unwrap();
     let selected = discovered["tests"].as_array().unwrap().iter()
-        .find(|case| case["runner_name"] == "Suite selected [1]+").unwrap();
+        .find(|case| case["runner_name"] == "Suite selected [1]+" && case["path"] == "spec/choice_spec.lua").unwrap();
     assert_eq!(selected["path"], "spec/choice_spec.lua");
     assert!(selected["id"].as_str().unwrap().starts_with("busted-v1:"));
     let run = dispatch(&root, req(json!({"action":"run","path":".","language":"lua","group":"selected"}))).await.unwrap();
     let end = finished(&root, run["id"].as_str().unwrap()).await;
     assert_eq!(end["status"], "failed", "{end}");
-    assert_eq!(end["tests"].as_array().unwrap().len(), 1, "{end}");
-    assert_eq!(end["tests"][0]["status"], "failed");
-    assert_eq!(end["tests"][0]["id"], selected["id"], "{end}");
-    assert_eq!(end["tests"][0]["runner_name"], "Suite selected [1]+");
-    assert_eq!(end["tests"][0]["path"], "spec/choice_spec.lua");
-    assert_eq!(end["tests"][0]["line"], selected["line"]);
+    let tests = end["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 4, "{end}");
+    let original_failures = tests.iter().filter(|case| case["status"] == "failed")
+        .map(|case| case["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(original_failures.len(), 2, "{end}");
+    let failed = tests.iter().find(|case| case["id"] == selected["id"]).unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["runner_name"], "Suite selected [1]+");
+    assert_eq!(failed["path"], "spec/choice_spec.lua");
+    assert_eq!(failed["line"], selected["line"]);
+    let output = end["output"].as_str().unwrap();
+    assert!(output.contains("PASSING_FIRST") && output.contains("PASSING_SECOND"), "{end}");
+
+    let rerun = dispatch(&root, req(json!({"action":"rerun-failed","id":end["id"]}))).await.unwrap();
+    let rerun = finished(&root, rerun["id"].as_str().unwrap()).await;
+    assert_eq!(rerun["status"], "failed", "{rerun}");
+    assert!(rerun["error"].is_null(), "{rerun}");
+    assert!(!rerun["evidence"].is_null(), "{rerun}");
+    let cases = rerun["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "{rerun}");
+    assert_eq!(cases.iter().map(|case| case["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>(), original_failures);
+    assert!(cases.iter().all(|case| case["status"] == "failed"));
+    assert!(!rerun["output"].as_str().unwrap().contains("PASSING_"), "{rerun}");
     let files = end["evidence"]["report"]["files"].as_object().unwrap();
     assert!(files["app.lua"]["lines"]["3"].as_u64().unwrap() > 0, "{end}");
     assert_eq!(files["app.lua"]["lines"]["5"], 0, "{end}");
-    assert!(files.keys().all(|path| path == "app.lua" || path == "spec/choice_spec.lua"), "{end}");
+    assert!(files.keys().all(|path| ["app.lua", "spec/choice_spec.lua", "spec/second_spec.lua"].contains(&path.as_str())), "{end}");
     assert!(!end["mappings"]["app.lua"]["3"].is_null(), "{end}");
     for leftover in ["luacov.stats.out", "luacov.report.out", "results.xml", "coverage.lcov"] {
         assert!(!root.join(leftover).exists(), "{leftover}");

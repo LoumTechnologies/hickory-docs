@@ -94,7 +94,9 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
   const supported=coverageRunners.includes(language);
-  const canRerun = selected?.language !== "lua" && selected?.tests.some(t => t.status === "failed");
+  const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
+  const canRerun = failed.length > 0 && (selected?.language !== "lua" ||
+    failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -120,7 +122,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void discover(); }}>Discover runner cases</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.language === "lua" ? "Failed-only reruns are unavailable for Busted." : !canRerun ? "Select a retained run with failed tests." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
+      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
     <details><summary>Human or AI manual testing</summary>
       <p>Start an instrumented app, exercise it yourself or with an AI, then collect checkpoints. Browser counters use the start-time baseline; reloads or counter resets require a new session.</p>

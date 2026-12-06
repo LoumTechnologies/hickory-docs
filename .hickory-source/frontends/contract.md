@@ -47,6 +47,11 @@ Busted result links use the runner's original declaration path and line. The
 coverage collector and runner discovery assign the same identity from the file
 and qualified name, preserving names that coincide in different files.
 
+Failed-only reruns use fresh saved runner discovery and admit the selected
+file, name and declaration-line tuples during Busted registration. A real
+collector test used two files with crossed passing and failing cases and
+retained exactly the two failures with fresh LuaCov evidence.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing
