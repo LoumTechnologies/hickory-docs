@@ -101,6 +101,7 @@ Deduplicate history reads so a slow list cannot accumulate interval requests. Su
   useEffect(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},[refresh]);
   // Watch only the product's own collector records; never CI or post-commit checks.
   useEffect(()=>{if(!runs.some(run=>run.status==="running"))return;const timer=setInterval(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},2000);return()=>clearInterval(timer);},[runs,refresh]);
+  const [stoppingId,setStoppingId] = useState<string|null>(null);
   const inputRevision = useRef(0);
   const inputs=useRef("");inputs.current=JSON.stringify([path,language,inputRevision.current]);
   const install=(run:CoverageRun)=>{setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
@@ -113,7 +114,10 @@ Each explicit operation receives a ticket. A newer selection or command retires 
     retireNavigation?.();
     const id=++ticket.current;setPending(true);setError("");setComparison(null);
     try {
-      const value=await coverageCall<CoverageRun>({action,path,language,...(group?{group}:{}),labels:label.split(",").map(value=>value.trim()).filter(Boolean),...(selected?{id:["stop","checkpoint","browser-checkpoint"].includes(action)?selected.parent??selected.id:selected.id}:{}),...extra});
+      const controlRun = selected?.mode === "manual" && ["stop","checkpoint","browser-checkpoint"].includes(action)
+        ? selected.parent ?? selected.id : selected?.id;
+      const value=await coverageCall<CoverageRun>({action,path,language,...(group?{group}:{}),labels:label.split(",").map(value=>value.trim()).filter(Boolean),...(controlRun ? {id:controlRun} : {}),...extra});
+      if (action === "stop" && value.status === "stopping" && current(id)) setStoppingId(value.id);
       if(value.id&&value.status!=="stopping") {const run=await coverageCall<CoverageRun>({action:"get",id:value.id});if(current(id))install(run);}
       if(live.current)await refresh();
     }catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
@@ -249,7 +253,12 @@ Measurement rows, source ownership and reported results remain separate. Use the
     });
   };
   useEffect(() => setCaseSelection({ids: []}), [selectionScope]);
-  const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
+  const activeId = selected?.mode === "manual" ? selected.parent ?? selected.id : selected?.id;
+  const activeStatus = runs.find(run => run.id === activeId)?.status ?? selected?.status;
+  const active = activeStatus === "running" || activeStatus === "collecting";
+  const automatedActive = active && selected?.mode === "automated";
+  const manualActive = active && selected?.mode === "manual";
+  const stopping = active && stoppingId === activeId;
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
   const filtered = rows.filter(row => !filter || `${row.file}:${row.line} ${row.count ? "covered" : "uncovered"}`.includes(filter));
@@ -328,6 +337,9 @@ scope and points Kotlin developers to their Gradle results.
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats discovery reads saved test declarations without running them." : !canDiscover ? "Select a saved project with test discovery." : undefined} onClick={() => { void discover(); }}>{language === "ruby" ? "Discover saved tests" : "Discover runner cases"}</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
+      {automatedActive && <button className="btn" disabled={pending || stopping} onClick={() => { void act("stop"); }}>
+        {stopping ? "Stopping test run…" : "Stop test run"}
+      </button>}
       <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.source_changed_during_run ? "Saved source changed during the original run. Run the current tests before replaying failures." : !canRerunMtp ? "Replay requires unchanged saved source and verified Microsoft Testing Platform case identities." : !canRerunGo ? "Go reruns require unique failed cases within their packages and no subtests. Replaying after edits also needs the retained declaration links." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
 </storycode:copy>
@@ -341,11 +353,11 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
         <label>Chrome CDP URL<input value={url} onChange={e => setUrl(e.target.value)} /></label>
         <label>Page URL contains<input value={page} onChange={e => setPage(e.target.value)} placeholder="localhost:3000" /></label>
         <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("manual-start", { url, selector: page || undefined }); }}>Start browser coverage</button>
-        <button className="btn" disabled={pending || !active || selected?.argv.length !== 0} title={pending ? "An operation is already in progress." : !active ? "Start coverage collection first." : selected?.argv.length !== 0 ? "Select an active browser coverage run." : undefined} onClick={() => { void act("browser-checkpoint", { url, selector: page || undefined }); }}>Capture browser checkpoint</button>
+        <button className="btn" disabled={pending || !manualActive || selected?.argv.length !== 0} title={pending ? "An operation is already in progress." : !manualActive ? "Start coverage collection first." : selected?.argv.length !== 0 ? "Select an active browser coverage run." : undefined} onClick={() => { void act("browser-checkpoint", { url, selector: page || undefined }); }}>Capture browser checkpoint</button>
         <label>Native app profile<input value={profile} list="coverage-profiles" onChange={e => setProfile(e.target.value)} placeholder=".hick-tests.json profile" /><datalist id="coverage-profiles">{Object.keys(config?.manual ?? {}).map(p => <option key={p} value={p} />)}</datalist></label>
         <button className="btn" disabled={pending || !profile} title={pending ? "An operation is already in progress." : !profile ? "Choose an instrumented app profile." : undefined} onClick={() => { void act("manual-start", { profile }); }}>Start instrumented app</button>
-        <button className="btn" disabled={pending || !active || !selected?.argv.length} title={pending ? "An operation is already in progress." : !active ? "Start coverage collection first." : !selected?.argv.length ? "Select an active instrumented app run." : undefined} onClick={() => { void act("checkpoint"); }}>Capture app checkpoint</button>
-        <button className="btn" disabled={pending || !active} title={pending ? "An operation is already in progress." : !active ? "Start coverage collection first." : undefined} onClick={() => { void act("stop"); }}>Stop collection</button>
+        <button className="btn" disabled={pending || !manualActive || !selected?.argv.length} title={pending ? "An operation is already in progress." : !manualActive ? "Start coverage collection first." : !selected?.argv.length ? "Select an active instrumented app run." : undefined} onClick={() => { void act("checkpoint"); }}>Capture app checkpoint</button>
+        <button className="btn" disabled={pending || !manualActive || stopping} title={pending ? "An operation is already in progress." : !manualActive ? "Start coverage collection first." : undefined} onClick={() => { void act("stop"); }}>{stopping && manualActive ? "Stopping collection…" : "Stop collection"}</button>
       </div>
       <p>Native profiles supply collector launch, checkpoint and finish commands. Missing collector output is reported as unavailable. AI agents can use the <code>code_coverage</code> tool for the same operations.</p>
     </details>

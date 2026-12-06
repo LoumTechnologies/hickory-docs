@@ -714,6 +714,53 @@ async fn real_manual_browser_collects_only_paths_exercised_after_start() {
     );
 }
 
+// Exercise cancellation in both the collector preflight and its test body
+// without relying on a particular language toolchain or creating a report.
+#[cfg(unix)]
+#[tokio::test]
+async fn automated_coverage_stop_retains_output_without_a_failed_verdict() {
+    for during_version in [true, false] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.py"), "value = 1\n").unwrap();
+        std::fs::create_dir(root.join(".hick-cache")).unwrap();
+        let record = store::new_record(&root, &root, &req(json!({"action":"run","language":"python","path":"."}))).unwrap();
+        let id = record.id.clone();
+        let wait = ["sh", "-c", "trap 'echo interrupted; exit 0' INT; touch .hick-cache/ready; while :; do sleep 1; done"]
+            .map(str::to_owned).to_vec();
+        let artifacts = commands::PrivateArtifacts::new().unwrap();
+        let plan = commands::Plan {
+            go_replay: Vec::new(),
+            argv: if during_version { ["sh", "-c", "touch .hick-cache/body"].map(str::to_owned).to_vec() } else { wait.clone() },
+            exact_results: false,
+            expected_case_ids: None,
+            selected_declarations: BTreeMap::new(),
+            report: artifacts.path().join("coverage"),
+            result: artifacts.path().join("results"),
+            artifacts: Some(artifacts),
+            format: "lcov".into(),
+            finish: Vec::new(),
+            version: if during_version { wait } else { Vec::new() },
+        };
+        store::save(&root, &record).unwrap();
+        runner::start(root.clone(), root.clone(), record, plan).unwrap();
+        let ready = root.join(".hick-cache/ready");
+        for _ in 0..200 {
+            if ready.exists() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists());
+        let reply = dispatch(&root, req(json!({"action":"stop","id":id}))).await.unwrap();
+        assert_eq!(reply["status"], "stopping");
+        let record = finished(&root, &id).await;
+        assert_eq!(record["status"], "stopped", "{record}");
+        assert!(record["error"].is_null() && record["evidence"].is_null(), "{record}");
+        assert!(record["tests"].as_array().unwrap().is_empty());
+        assert!(record["output"].as_str().unwrap().contains("interrupted"), "{record}");
+        assert!(!root.join(".hick-cache/body").exists());
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires pytest-cov; launches and stops a tiny instrumented app"]
 async fn real_manual_python_process_flushes_coverage_on_stop() {

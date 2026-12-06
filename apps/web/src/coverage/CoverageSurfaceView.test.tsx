@@ -114,6 +114,26 @@ it("enables exact MTP selection without closing an open case", async () => {
     action:"run-discovered",case_id:id,source_locations:true,discovery_fingerprint:"guids",
   })));
 });
+it.each([false,true])("stops the active run or manual checkpoint owner (manual=%s)", async manual => {
+  const parent = {...record("a"), mode:manual?"manual":"automated", status:manual?"collecting":"completed"};
+  const selected = {...record("b"), mode:parent.mode, parent:parent.id, status:manual?"completed":"running"};
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[parent,selected]};
+    if (body.action === "stop") return {id:body.id,status:"stopping"};
+    return body.id === selected.id ? selected : parent;
+  });
+  render(<CoveragePanel close={() => {}} client={surface}/>);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
+  if (manual) fireEvent.click(screen.getByText("Human or AI manual testing"));
+  const button = await screen.findByRole("button",{name:manual?"Stop collection":"Stop test run"});
+  await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(button);
+  await waitFor(() => expect(surface.call).toHaveBeenCalledWith(expect.objectContaining({
+    action:"stop",id:manual?parent.id:selected.id,
+  })));
+  const stopping = await screen.findByRole("button",{name:manual?"Stopping collection…":"Stopping test run…"});
+  expect((stopping as HTMLButtonElement).disabled).toBe(true);
+});
 it("a newer selected run retires an older response and editor-selection effect",async()=>{
   const first=record("a"),second=record("b"),held=deferred<CoverageRun>();
   const surface=client(async body=>body.action==="list"?{runs:[first,second]}:body.id===first.id?held.promise:second);

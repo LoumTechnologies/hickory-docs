@@ -233,6 +233,12 @@ attributes. An unresolved declaration can use runner discovery or the
 containing project action.
 Unsupported layouts retain the native case listing.
 
+An automated coverage run offers Stop test run in the coverage panel.
+Stopping during collector preparation or execution retains available process
+output and records a stopped run. A stopped automated run supplies no
+completed test results or coverage. Manual Stop still allows the configured
+instrumentation to export its final report.
+
 A failed .NET coverage result can open the test's own stack frame when VSTest
 reports an absolute source location captured by the run. If that source was
 generated and has a matching saved author, the link opens the authored line.

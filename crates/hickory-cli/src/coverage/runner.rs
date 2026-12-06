@@ -163,8 +163,9 @@ async fn execute_process(
                 child.kill().await?; child.wait().await?
             }};
             #[cfg(unix)]
-            if interrupt_collector_first && let Some(pid) = pid {
-                // The collector has finished exporting before its remaining descendants are reaped.
+            if requested && let Some(pid) = pid {
+                // The collector has exited. Reap remaining descendants before
+                // reading its output pipes or admitting a replacement run.
                 unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
             }
             (status, requested)
@@ -301,7 +302,7 @@ async fn collect(
     project: &Path,
     record: &mut Record,
     plan: commands::Plan,
-    stop: oneshot::Receiver<()>,
+    mut stop: oneshot::Receiver<()>,
     scope:&crate::serve::resource_inputs::RootIdentity,
     held:&std::fs::File,
 ) -> Result<()> {
@@ -309,7 +310,13 @@ async fn collect(
     let artifact_path=plan.artifacts.as_ref().map(|dir|dir.path());
     if !plan.version.is_empty() {
         scope.check(root).map_err(anyhow::Error::msg)?;
-        let version = execute_held(&plan.version, project, None,Some(held),artifact_path).await?;
+        let version = execute_process(&plan.version, project,
+            (record.mode == "automated").then_some(&mut stop), Some(held), artifact_path, false, false, None).await?;
+        if version.stop_requested {
+            record.output = version.text;
+            record.status = "stopped".into();
+            return Ok(());
+        }
         ensure!(
             version.code == Some(0),
             "Collector version unavailable: {}",
@@ -333,7 +340,14 @@ async fn collect(
         None
     };
     scope.check(root).map_err(anyhow::Error::msg)?;
-    if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
+    if record.mode == "automated" {
+        if stop.try_recv().is_ok() {
+            record.status = "stopped".into();
+            return Ok(());
+        }
+        ensure!(snapshot(root)? == record.identity.source_hashes,
+            "Saved source changed before collector execution; refresh and retry");
+    }
     if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
     let output = if plan.go_replay.is_empty() {
         execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_scope.as_ref()).await?
@@ -368,6 +382,12 @@ async fn collect(
     };
     record.output = output.text;
     record.exit_code = output.code;
+    if record.mode == "automated" && output.stop_requested {
+        // An interrupted collector may leave partial artifacts behind. Preserve
+        // its terminal output without interpreting the artifacts as a complete run.
+        record.status = "stopped".into();
+        return Ok(());
+    }
     if !plan.finish.is_empty() {
         scope.check(root).map_err(anyhow::Error::msg)?;
         let output = execute_held(&plan.finish, project, None,Some(held),artifact_path).await?;
@@ -440,7 +460,7 @@ async fn collect(
                 }
             }
         }
-        if mtp && plan.expected_case_ids.is_none() && !output.stop_requested && record.error.is_none() {
+        if mtp && plan.expected_case_ids.is_none() && record.error.is_none() {
             match resolve_mtp_suite_cases(root, project, scope, record, &trx_results, &record.tests).await {
                 Ok(Some(native)) => record.tests = native,
                 Ok(None) => {}
