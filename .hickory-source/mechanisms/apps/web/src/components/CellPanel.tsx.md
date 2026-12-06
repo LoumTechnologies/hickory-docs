@@ -118,6 +118,11 @@ animated transcript on demand, and the bar shows "✓ Expected output matches".
 as a compact line diff against the expect body; transcript behind Replay.
 - no expect: the transcript IS the output — visible as before.
 
+An adjacent `output-for` fence supplies readable saved output as soon as the editor
+parses the document. The cell can render those bytes while its background model is
+pending or unavailable. Run status, expectation matching and replay still depend
+on the model and its receipt.
+
 <storycode:copy id="f-c3c409b02e61-CellPanel">
 /**
  * The strip below an exec cell in the Document view: what the cell IS and
@@ -171,16 +176,21 @@ export function CellPanel({
 
   useUiReading("cell rendering", { id: block?.id ?? null, command: command ?? null, status: block?.runError ? "run_failed_cell_outcome_unavailable" : block?.status ?? "save_required", recorded_status: block?.status ?? null, run_error: block?.runError ?? null, running: !!running, container: block?.container ?? null, image: block?.image ?? null, saved_output: block && savedOnly ? rich.text : null, expected_output_matches: verified, diff, replay_available: collapsible, transcript: block && showTranscript ? displayTranscript : null, transcript_hidden: !!block && !showTranscript && transcript.length > 0, rich_outputs: block && !running ? rich.outputs : [], svg: block && !running ? svgFigure : null, ingested: block?.ingested ?? null, scope: "Current cell view; recorded output/expectation match does not verify prose or certify current source/run freshness" }, block);
 
-  // A cell the server has not rendered yet still shows its commands and can
-  // still be read; only the run is unavailable, and it says why.
+  const staticOutput = <>
+    {savedOnly && !!rich.text.trim() && !svgFigure && <InlineTerminal text={rich.text} />}
+    {!running && rich.outputs.length > 0 && <NotebookOutputs outputs={rich.outputs} />}
+    {!running && svgFigure && <figure className="cell-figure"><img alt="Cell SVG output" src={`data:image/svg+xml,${encodeURIComponent(svgFigure)}`} /></figure>}
+  </>;
+
   if (!block) {
     return (
       <div className="cell-panel" data-testid="cell-panel-pending">
         {command !== undefined && <CommandLines command={command} />}
         {showExpected && expectedOutput !== undefined && <InlineTerminal text={expectedOutput} label="Expected output terminal" />}
         <div className="cell-panel-bar">
-          <span className="muted">Save this document before running the cell.</span>
+          <span className="muted">{savedOnly ? "Saved output" : "Save this document before running the cell."}</span>
         </div>
+        {staticOutput}
       </div>
     );
   }
@@ -229,11 +239,7 @@ export function CellPanel({
           <InlineTerminal events={displayTranscript} live={running} />
         </div>
       )}
-      {savedOnly && !!rich.text.trim() && !svgFigure && <InlineTerminal text={rich.text} />}
-      {!running && rich.outputs.length > 0 && <NotebookOutputs outputs={rich.outputs} />}
-      {svgFigure && !running && (
-        <figure className="cell-figure"><img alt="Cell SVG output" src={`data:image/svg+xml,${encodeURIComponent(svgFigure)}`} /></figure>
-      )}
+      {staticOutput}
     </div>
   );
 }

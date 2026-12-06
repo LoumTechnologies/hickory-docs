@@ -15,6 +15,10 @@ The indentation witness checks four spaces, two spaces, literal tabs, whitespace
 
 The shared native diagram witness checks authored top-level graphs and wrapped scenes. The authored graph must draw both nodes and the edge using its saved layout, and a malformed collection must produce a visible status. Wrapped scenes still use text-only labels and route links through the native bridge.
 
+The saved-result witness supplies the text from an adjacent output fence to the
+shared cell view while the server cell model is absent. It reads the result in
+the existing terminal and checks that the panel reports no run status.
+
 <ui:copy id="simple-c6aff51ad5-0">
 // Contract: .hickory-source/frontends/contract.md
 import { createElement, Fragment } from "react";
@@ -495,6 +499,18 @@ describe("simple inline rich editing", () => {
       expect(ui.container.textContent).not.toContain("Expected output matches");
       expect(ui.container.textContent).not.toContain("[stdout]");
     } finally { ui.unmount(); }
+  });
+  it("renders an adjacent saved result without a server cell model", async () => {
+    const { execView } = await import("../elements/exec/view");
+    const slot = { span: [0, 20], index: 0, at: 0, text: "echo sample", recordedOutput: "Estimate: 0.666667\n", outputOnly: true } as import("../editor/rendered").RenderedSlot;
+    const context = { execBlocks: [], runningCells: new Set<string>(), replaying: [] } as unknown as import("../elements/types").SlotContext;
+    const screen = render(execView.render(slot, context));
+    try {
+      const panel = screen.getByTestId("cell-panel-pending");
+      await waitFor(() => expect([...panel.querySelectorAll(".xterm-rows > div")].map(row => row.textContent).join("\n")).toContain("Estimate: 0.666667"));
+      expect(screen.getByText("Saved output")).toBeTruthy();
+      expect(panel.querySelector(".cell-command, .chip")).toBeNull();
+    } finally { screen.unmount(); }
   });
   it("shows cached stdout when timed transcript events are absent", async () => {
     const { execView } = await import("../elements/exec/view");

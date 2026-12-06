@@ -478,6 +478,18 @@ describe("simple inline rich editing", () => {
       expect(ui.container.textContent).not.toContain("[stdout]");
     } finally { ui.unmount(); }
   });
+  it("renders an adjacent saved result without a server cell model", async () => {
+    const { execView } = await import("../elements/exec/view");
+    const slot = { span: [0, 20], index: 0, at: 0, text: "echo sample", recordedOutput: "Estimate: 0.666667\n", outputOnly: true } as import("../editor/rendered").RenderedSlot;
+    const context = { execBlocks: [], runningCells: new Set<string>(), replaying: [] } as unknown as import("../elements/types").SlotContext;
+    const screen = render(execView.render(slot, context));
+    try {
+      const panel = screen.getByTestId("cell-panel-pending");
+      await waitFor(() => expect([...panel.querySelectorAll(".xterm-rows > div")].map(row => row.textContent).join("\n")).toContain("Estimate: 0.666667"));
+      expect(screen.getByText("Saved output")).toBeTruthy();
+      expect(panel.querySelector(".cell-command, .chip")).toBeNull();
+    } finally { screen.unmount(); }
+  });
   it("shows cached stdout when timed transcript events are absent", async () => {
     const { execView } = await import("../elements/exec/view");
     const slot = { span: [0, 20], index: 0, at: 0, text: "python3 orders.py", outputOnly: true } as import("../editor/rendered").RenderedSlot;
