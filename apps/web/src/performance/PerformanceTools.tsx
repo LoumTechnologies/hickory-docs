@@ -168,7 +168,7 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   </>;
 }
 
-interface ProcessProfile { id: string; label: string }
+interface ProcessProfile { id: string; label: string; missing_tools?: string[] }
 interface ProcessProvider { language: string; label: string; profiles: ProcessProfile[] }
 
 interface ProfilingProcess {
@@ -188,25 +188,33 @@ function ProcessSampling({ busy, active, attach, stop }: {
   const provider = providers.find(item => item.language === language);
   const runtime = provider?.label;
   const [profileChoice, setProfileChoice] = useState("");
-  const profile = profileChoice || provider?.profiles[0]?.id;
+  const profile = provider?.profiles.find(mode => mode.id === profileChoice) ?? provider?.profiles[0];
+  const missingTools = profile?.missing_tools ?? [];
   const [processes, setProcesses] = useState<ProfilingProcess[]>();
   const [selected, setSelected] = useState("");
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState("");
   const revision = useRef(0);
+  const [toolsRevision, refreshTools] = useState(0);
+  const [checkingTools, setCheckingTools] = useState(true);
+  const [toolsNotice, setToolsNotice] = useState("");
   useEffect(() => () => { revision.current++; }, []);
 
   useEffect(() => {
     let current = true;
+    setCheckingTools(true);
+    setToolsNotice("");
     void profileCall<{ providers: ProcessProvider[] }>({ action: "attach-providers" }).then(data => {
       if (!current) return;
       const available = data.providers ?? [];
       setProviders(available);
-      setLanguage(available[0]?.language ?? "");
-      if (!available.length) setNotice("Process profiling is unavailable on this host.");
-    }).catch(error => { if (current) setNotice(String(error)); });
+      setLanguage(previous => available.some(item => item.language === previous)
+        ? previous : (available[0]?.language ?? ""));
+      if (!available.length) setToolsNotice("Process profiling is unavailable on this host.");
+    }).catch(error => { if (current) setToolsNotice(String(error)); })
+      .finally(() => { if (current) setCheckingTools(false); });
     return () => { current = false; };
-  }, []);
+  }, [toolsRevision]);
 
   const read = async () => {
     const request = ++revision.current;
@@ -253,15 +261,20 @@ function ProcessSampling({ busy, active, attach, stop }: {
           </select></label>
         : <p role="status">No running {runtime} processes were found for this user.</p>)}
       {provider && provider.profiles.length > 1 && <label>Sampling mode
-        <select value={profile} disabled={busy || active} onChange={event => setProfileChoice(event.target.value)}>
+        <select value={profile?.id} disabled={busy || active} onChange={event => setProfileChoice(event.target.value)}>
           {provider.profiles.map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}
         </select>
       </label>}
-      <button type="button" className="btn" disabled={busy || active || !process || !profile}
-        onClick={() => { if (process && profile) attach(language, process, profile); }}>Start process recording</button>
+      <button type="button" className="btn" disabled={busy || active || !process || !profile || checkingTools || !!toolsNotice || !!missingTools.length}
+        onClick={() => { if (process && profile) attach(language, process, profile.id); }}>Start process recording</button>
       <button type="button" className="btn" disabled={busy || !active} onClick={stop}>Stop process recording</button>
     </div>
     {notice && <p role="status">{notice}</p>}
+    {(missingTools.length > 0 || toolsNotice) && <div>
+      <p role="status">{toolsNotice || `Add these profiling tools to the Hickory host PATH: ${missingTools.join(", ")}`}</p>
+      <button type="button" className="btn" disabled={checkingTools || active}
+        onClick={() => refreshTools(value => value + 1)}>Check profiling tools again</button>
+    </div>}
   </details>;
 }
 

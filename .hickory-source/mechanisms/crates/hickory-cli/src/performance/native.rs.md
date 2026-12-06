@@ -269,6 +269,9 @@ Only discovered recipes have a child application argument boundary. Keep its
 arguments separate from collector templates and append them after the artifact.
 Compare runs using the template and workload inputs. The run-specific artifact
 destination belongs in launch evidence because it changes on every capture.
+Running-process providers list missing tools from their version, start, stop and
+export commands without invoking them. Attach resolves those commands again
+before writing run state, then passes the resolved paths to the runner.
 When a provider exports a native recording, reserve its sibling artifact path
 and pass the provider's exporter argv directly to the shared runner. Check the
 workspace recording path before the exporter consumes it and parse its stdout
@@ -524,7 +527,52 @@ pub(super) fn plan(
 ### `start`
 
 <storycode:copy id="f-7c2a7d2033c5-start">
+// Inventory only the commands in the selected recipe. Discovery is read-only and
+// never probes a tool or talks to a target process.
+fn process_tool_paths<'a>(
+    recipe: &'a hick_plugins::ProcessProfiler,
+    host: &hick_project_env::host::Host,
+) -> std::collections::BTreeMap<&'a str, Option<String>> {
+    let mut commands = vec![recipe.argv, recipe.version_argv];
+    if let Some(recording) = recipe.recording {
+        commands.extend([recording.stop_argv, recording.export.argv]);
+    }
+    commands.into_iter().filter_map(|argv| argv.first().copied())
+        .map(|name| (name, host.executable(name).and_then(|path| path.into_os_string().into_string().ok())))
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process_tool_inventory_checks_exporter_and_executable_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = tempfile::tempdir().unwrap();
+    let host = hick_project_env::host::Host {
+        path: tools.path().as_os_str().to_owned(),
+        ..Default::default()
+    };
+    let (_, _, profiles) = hick_plugins::process_profiling("java").unwrap();
+    for (tool, permissions) in [("jcmd", 0o755), ("java", 0o644)] {
+        let path = tools.path().join(tool);
+        std::fs::write(&path, b"probe must not run this file").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions)).unwrap();
+    }
+    let paths = process_tool_paths(&profiles[0], &host);
+    assert_eq!(paths.keys().copied().collect::<Vec<_>>(), ["java", "jcmd", "jfr"]);
+    assert!(paths["jcmd"].as_ref().is_some_and(|path| Path::new(path) == tools.path().join("jcmd")));
+    assert!(paths["java"].is_none());
+    assert!(paths["jfr"].is_none());
+}
+
+fn process_tool_host() -> hick_project_env::host::Host {
+    hick_project_env::host::Host {
+        path: std::env::var_os("PATH").unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn process_providers() -> Value {
+    let host = process_tool_host();
     let mut providers = std::collections::BTreeMap::new();
     let mut languages: Vec<_> = hick_plugins::registry()
         .languages(hick_plugins::InterfaceKind::ProcessProfiling).collect();
@@ -536,7 +584,9 @@ pub(super) fn process_providers() -> Value {
     }
     json!({"providers": providers.into_iter().map(|(label, (language, profiles))| {
         let profiles: Vec<_> = profiles.iter().map(|recipe| {
-            json!({"id":recipe.id, "label":recipe.label})
+            let missing_tools: Vec<_> = process_tool_paths(recipe, &host).into_iter()
+                .filter_map(|(name, path)| path.is_none().then_some(name)).collect();
+            json!({"id":recipe.id, "label":recipe.label, "missing_tools":missing_tools})
         }).collect();
         json!({"language":language, "label":label, "profiles":profiles})
     }).collect::<Vec<_>>()})
@@ -567,18 +617,23 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
             .with_context(|| format!("Unknown process profile {id}"))?,
         None => &profiles[0],
     };
+    let paths = process_tool_paths(recipe, &process_tool_host());
+    let missing: Vec<_> = paths.iter().filter_map(|(name, path)| path.is_none().then_some(*name)).collect();
+    ensure!(missing.is_empty(), "Add these profiling tools to the Hickory host PATH: {}", missing.join(", "));
     let directory = store::dir(root)?.join(&run.id);
     std::fs::create_dir(&directory)?;
     let report = directory.join(recipe.report_name);
     let trace = directory.join(recipe.recording_name);
     let pid = process.pid.to_string();
     let render = |args: &[&str], recording: &str, seconds: u64| {
-        args.iter().map(|argument| {
+        let mut args = args.iter();
+        let executable = args.next().and_then(|name| paths.get(name)?.clone());
+        executable.into_iter().chain(args.map(|argument| {
             argument.replace("{pid}", &pid)
                 .replace("{run}", &run.id)
                 .replace("{seconds}", &seconds.to_string())
                 .replace("{recording}", recording)
-        }).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()
     };
     let raw_path = trace.to_string_lossy();
     let (argv, recording, export_argv, recording_session) = if let Some(session) = recipe.recording {
@@ -615,7 +670,7 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
             report: report_path,
             collector: recipe.collector.into(),
             version: String::new(),
-            version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
+            version_argv: render(recipe.version_argv, &raw_path, 0),
             finish: Vec::new(),
             accepts_arguments: false,
             test_selector: None,

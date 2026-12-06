@@ -132,6 +132,7 @@ it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
   "attaches to the observed %s process identity and stops by run ID", async (runtime, language, profile) => {
   const running = { ...run, status: "running", mode: "process-profile" };
   let attached = false;
+  let exporterMissing = profile === "allocation";
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action } = body as { action: string };
@@ -141,7 +142,7 @@ it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
         { language: "csharp", label: ".NET", profiles: [{ id: "cpu", label: "CPU samples" }] },
         { language: "java", label: "Java", profiles: [
           { id: "cpu", label: "CPU samples" },
-          { id: "allocation", label: "Allocation samples" },
+          { id: "allocation", label: "Allocation samples", missing_tools: exporterMissing ? ["jfr"] : [] },
         ] },
       ],
     } as never;
@@ -163,10 +164,19 @@ it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
     expect.objectContaining({ action: "attach-targets", language })));
   const process = await screen.findByLabelText(`Running ${runtime} process`);
   fireEvent.change(process, { target: { value: "42" } });
+  const start = screen.getByRole("button", { name: "Start process recording" }) as HTMLButtonElement;
   if (profile === "allocation") {
     fireEvent.change(screen.getByLabelText("Sampling mode"), { target: { value: profile } });
+    expect(screen.getByText("Add these profiling tools to the Hickory host PATH: jfr")).toBeTruthy();
+    expect(start.disabled).toBe(true);
+    fireEvent.click(start);
+    expect(request).not.toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({ action: "attach" }));
+    exporterMissing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Check profiling tools again" }));
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect((process as HTMLSelectElement).value).toBe("42");
   }
-  fireEvent.click(screen.getByRole("button", { name: "Start process recording" }));
+  fireEvent.click(start);
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
     expect.objectContaining({ action: "attach", profile, process: { pid: 42, language, start_time: "recorded-start" } })));
   const stop = screen.getByRole("button", { name: "Stop process recording" }) as HTMLButtonElement;

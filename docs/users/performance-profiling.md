@@ -20,7 +20,9 @@ or **Java** under **Runtime**, find the processes, then select the app and start
 recording. .NET uses `dotnet-trace` on PATH. Java uses the JDK's `java`, `jcmd`
 and `jfr` tools on PATH, with a 60-second Flight Recorder session. Before
 starting a Java recording, select **CPU samples** or **Allocation samples**.
-Allocation hotspots are weighted in sampled bytes.
+Allocation hotspots are weighted in sampled bytes. If the picker lists missing
+tools, make them available on the Hickory host's PATH and choose
+**Check profiling tools again**.
 
 Use **Stop process recording** after exercising the app. The app keeps running,
 and other JVM recordings continue independently. The profile carries the process

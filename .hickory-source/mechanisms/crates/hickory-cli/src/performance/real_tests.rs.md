@@ -696,8 +696,8 @@ class External {
     let java = providers["providers"].as_array().unwrap().iter()
         .find(|provider| provider["language"] == "java").unwrap();
     assert_eq!(java["profiles"], json!([
-        {"id":"cpu","label":"CPU samples"},
-        {"id":"allocation","label":"Allocation samples"},
+        {"id":"cpu","label":"CPU samples","missing_tools":[]},
+        {"id":"allocation","label":"Allocation samples","missing_tools":[]},
     ]));
     let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"java"}))).await.unwrap();
     let target = targets["processes"].as_array().unwrap().iter().find(|process| process["pid"] == pid).unwrap();
