@@ -138185,6 +138185,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "basis": "explained-behavior"
     },
     {
+      "id": "android-performance-reader",
+      "output": "apps/android-simple/app/src/main/java/com/hickorydocs/simple/PerformanceProfilesView.kt",
+      "page": ".hickory-source/frontends/performance-android.md",
+      "symbol": "Retained Android profiler and guarded source reveal",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "android-performance-reader-witness",
+      "output": "apps/android-simple/app/src/test/java/com/hickorydocs/simple/PerformanceProfilesTest.kt",
+      "page": ".hickory-source/frontends/performance-android.md",
+      "symbol": "Retained profiler source guard witness",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "simple-coverage-android",
       "output": "apps/android-simple/app/src/main/java/com/hickorydocs/simple/CoverageView.kt",
       "page": ".hickory-source/frontends/coverage-view-android.md",

@@ -64106,6 +64106,28 @@
         "simple-coverage-apple"
       ]
     },
+    "apps/android-simple/app/src/main/java/com/hickorydocs/simple/PerformanceProfilesView.kt": {
+      "source": ".hickory-source/frontends/performance-android.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b90190ffbcc0a422723ac46c76a17cc5cb7fc17d3258238ca7bf5ab521091b05",
+      "construction": "fragments",
+      "fragments": [
+        "android-performance-reader"
+      ]
+    },
+    "apps/android-simple/app/src/test/java/com/hickorydocs/simple/PerformanceProfilesTest.kt": {
+      "source": ".hickory-source/frontends/performance-android.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "test",
+      "sha256": "5b35b55b2bbb18fa43360d327b078e64df9000a07e57bd6e271180db2ef745a9",
+      "construction": "fragments",
+      "fragments": [
+        "android-performance-reader-witness"
+      ]
+    },
     "apps/android-simple/app/src/main/java/com/hickorydocs/simple/CoverageView.kt": {
       "source": ".hickory-source/frontends/coverage-view-android.md",
       "owner": "simple-frontends",
