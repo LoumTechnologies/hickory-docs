@@ -45,6 +45,18 @@ pub static PLUGIN: Plugin = Plugin {
             }),
             edit: None,
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["Gemfile.lock"],
+            read: |_, source| ruby_locked_requirements(source),
+            read_restore: |_| Some(ruby_locked_packages),
+            restore_command: |_, _, _| Ok(None),
+            resolve_command: None,
+            check_updates: None,
+            update_report: None,
+            shared_versions: None,
+            edit: |_| None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("rb", "ruby", crate::routing::Highlight::Editor)],
@@ -285,6 +297,108 @@ fn ruby_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     }).take(512).collect()
 }
 
+fn ruby_locked_requirement(line: &str) -> anyhow::Result<(&str, Option<&str>)> {
+    use anyhow::{Context, ensure};
+    let text = line.trim().trim_end_matches('!');
+    let (name, constraint) = match text.split_once(" (") {
+        Some((name, value)) => (name, Some(value.strip_suffix(')').filter(|value| !value.is_empty())
+            .context("Invalid Bundler lockfile requirement")?)),
+        None => (text, None),
+    };
+    ensure!(!name.is_empty() && name.len() <= 256 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "Invalid Bundler lockfile gem name");
+    Ok((name, constraint))
+}
+
+fn ruby_locked_requirements(source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    use anyhow::Context;
+    let mut lines = source.lines().skip_while(|line| *line != "DEPENDENCIES");
+    lines.next().context("The Bundler lockfile has no DEPENDENCIES section")?;
+    lines.take_while(|line| line.is_empty() || line.starts_with(' '))
+        .filter(|line| !line.is_empty()).map(|line| {
+            let (name, requirement) = ruby_locked_requirement(line)?;
+            Ok(ProjectPackage {
+                name: name.into(), requirement: requirement.map(str::to_owned),
+                conditions: vec!["Saved lockfile".into()],
+            })
+        }).collect()
+}
+
+fn ruby_locked_packages(
+    _: &Path, manifest: &Path, source: &str,
+) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
+    use anyhow::{Context, ensure};
+
+    let roots = ruby_locked_requirements(source)?;
+    let mut packages = Vec::<ResolvedPackage>::new();
+    let mut keys = std::collections::HashSet::new();
+    let (mut origin, mut in_specs) = (None, false);
+    let (mut section_start, mut edge_count) = (0, 0);
+    for line in source.lines().filter(|line| !line.is_empty()) {
+        if !line.starts_with(' ') {
+            origin = match line {
+                "GEM" => Some("RubyGems"),
+                "GIT" => Some("Git"),
+                "PATH" => Some("Local path"),
+                _ => None,
+            };
+            in_specs = false;
+            section_start = packages.len();
+        } else if let Some(origin) = origin {
+            if line == "  specs:" {
+                in_specs = true;
+            } else if in_specs {
+                let (name, requirement) = ruby_locked_requirement(line)?;
+                if line.starts_with("      ") {
+                    ensure!(packages.len() > section_start, "Bundler dependency has no locked parent");
+                    edge_count += 1;
+                    ensure!(edge_count <= 40_000, "Too many Bundler lockfile dependencies");
+                    let parent = packages.last_mut().and_then(|package| package.dependencies.as_mut())
+                        .context("Bundler dependency has no locked parent")?;
+                    parent.push(ResolvedPackageDependency {
+                        name: name.into(), requirement: requirement.map(str::to_owned),
+                        version: None, source: None,
+                    });
+                } else if line.starts_with("    ") {
+                    let version = requirement.filter(|version| version.len() <= 256)
+                        .context("Missing or oversized Bundler lockfile version")?;
+                    ensure!(packages.len() < 20_000, "Too many locked Bundler gems");
+                    ensure!(keys.insert((name, version, origin)), "Duplicate Bundler lockfile gem identity");
+                    packages.push(ResolvedPackage {
+                        direct: None, name: name.into(), version: version.into(), target: None,
+                        source: Some(origin.into()), dependencies: Some(Vec::new()),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut by_name = std::collections::HashMap::new();
+    for (index, package) in packages.iter().enumerate() {
+        by_name.entry(package.name.clone()).and_modify(|index| *index = None).or_insert(Some(index));
+    }
+    let resolve = |name: &str| by_name.get(name).copied().flatten();
+    let mut pending = roots.iter().filter_map(|root| resolve(&root.name)).collect::<Vec<_>>();
+    for &index in &pending {
+        packages[index].direct = Some(true);
+    }
+    let mut visited = std::collections::HashSet::new();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) { continue; }
+        let package = &mut packages[index];
+        package.direct.get_or_insert(false);
+        pending.extend(package.dependencies.iter().flatten().filter_map(|edge| resolve(&edge.name)));
+    }
+
+    let identities = packages.iter().map(|package| (package.version.clone(), package.source.clone())).collect::<Vec<_>>();
+    for edge in packages.iter_mut().flat_map(|package| package.dependencies.iter_mut().flatten()) {
+        if let Some(index) = resolve(&edge.name) {
+            edge.version = Some(identities[index].0.clone());
+            edge.source = identities[index].1.clone();
+        }
+    }
+    Ok(Some((manifest.to_owned(), packages)))
+}
 fn minitest_command(
     root: &std::path::Path,
     file: &std::path::Path,
@@ -370,6 +484,29 @@ mod tests {
         let rows = gemspec_pack_diagnostics("Invalid gemspec in [./-with spaces.gemspec]: ./-with spaces.gemspec:2: syntax errors found");
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line), ("-with spaces.gemspec", 2));
+    }
+
+    #[test]
+    fn bundler_lock_graph_keeps_platform_variants_and_links_unique_dependencies() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let lock = Path::new("Gemfile.lock");
+        let source = "PATH\n  remote: local\n  specs:\n    app (1.0)\n      helper (~> 2)\n      native\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    helper (2.1)\n    native (3.0-x86_64-linux)\n    native (3.0-arm64-darwin)\n\nDEPENDENCIES\n  app!\n\nBUNDLED WITH\n  4.1.1\n";
+        std::fs::write(root.join(lock), source).unwrap();
+        let reading = crate::project_packages(&root, lock).unwrap();
+        assert_eq!(reading.packages[0].name, "app");
+        assert!(!reading.can_restore && !reading.can_edit);
+        let Some(crate::PackageRestoreReading::Available { source: path, packages }) = reading.restore else {
+            panic!("Expected the saved Bundler graph");
+        };
+        assert_eq!(path, "Gemfile.lock");
+        assert_eq!(packages[0].direct, Some(true));
+        assert_eq!(packages[1].direct, Some(false));
+        assert!(packages[2..].iter().all(|package| package.direct.is_none()));
+        let edges = packages[0].dependencies.as_ref().unwrap();
+        assert_eq!(edges[0].version.as_deref(), Some("2.1"));
+        assert_eq!(edges[1].version, None);
+        assert_eq!(std::fs::read_to_string(root.join(lock)).unwrap(), source);
     }
 
     #[test]

@@ -783,6 +783,10 @@ both endpoints match the saved source.
 the RubySec advisory database and check the existing Gemfile.lock beside
 the selected Gemfile. The report appears in Terminal. The check installs
 no gems and leaves the lockfile untouched.
+The Packages popover on Gemfile.lock shows saved requirements and resolved
+gems. Follow dependencies in either direction to see what brought a gem
+into the bundle. Platform variants retain their locked identities, and
+ambiguous edges keep their requirements without a package link.
 
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
