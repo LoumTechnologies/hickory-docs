@@ -11,6 +11,12 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-ce848aea8da3-PLUGIN"></a>
 ### `PLUGIN`
 
+Java contributes a process sampler independently of its debugger. On Linux the
+sampler discovers local JVMs through their mapped runtime library. It starts a
+60-second Flight Recorder session and names it with Hickory's run ID, giving
+the stop command one recording to address. The provider reuses the execution
+sample export used by saved Java programs.
+
 The Maven Projects reading lists authored top-level reactor modules without
 running Maven. An aggregator with pom packaging can add a saved POM through
 the draft review. The planner shares the build's bounded traversal of the
@@ -98,10 +104,41 @@ const JAVA_SOURCE_PROFILER: ProjectProfiler = ProjectProfiler {
     program: ProfilerProgram::SelectedFile,
     configurations: &[],
 };
+#[cfg(target_os = "linux")]
+fn java_processes(selected: Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>> {
+    linux_processes_with_runtime(selected, "libjvm.so")
+}
+
 pub static PLUGIN: Plugin = Plugin {
     id: "java",
     languages: &["java"],
     interfaces: &[
+        #[cfg(target_os = "linux")]
+        Interface::ProcessProfiling {
+            discover: Some(java_processes),
+            recipe: ProcessProfiler {
+                label: "Java",
+                argv: &["jcmd", "{pid}", "JFR.start", "name=hickory-{run}", "settings=profile",
+                    "duration={seconds}s", "maxsize=16m", "dumponexit=true", "filename={recording}"],
+                version_argv: &["java", "--version"],
+                collector: "JDK Flight Recorder",
+                format: "jfr-json",
+                report_name: "jfr.json",
+                recording_name: "trace.jfr",
+                recording: Some(ProcessRecording {
+                    stop_argv: &["jcmd", "{pid}", "JFR.stop", "name=hickory-{run}", "filename={recording}"],
+                    seconds: 60,
+                    export: ProfilerExport {
+                        recording_argument: |path| {
+                            anyhow::ensure!(!path.to_string_lossy().contains(['\r', '\n', '\\']),
+                                "JFR process recording path contains a diagnostic command delimiter");
+                            (JFR_EXECUTION_EXPORT.recording_argument)(path)
+                        },
+                        ..JFR_EXECUTION_EXPORT
+                    },
+                }),
+            },
+        },
         Interface::Structure {
             languages: &["java"],
             language: |_| "java",

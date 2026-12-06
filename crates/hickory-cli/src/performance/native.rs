@@ -51,6 +51,13 @@ pub(super) struct Plan {
     configuration: Option<String>,
     source_test: Option<ProfiledSourceTest>,
     attachment: Option<ProcessTarget>,
+    recording_session: Option<RecordingSession>,
+}
+
+#[derive(Debug)]
+struct RecordingSession {
+    stop_argv: Vec<String>,
+    seconds: u64,
 }
 struct ProfiledSourceTest {
     workspace_id: String,
@@ -413,8 +420,24 @@ pub(super) fn plan(
         configuration: request.configuration.clone(),
         source_test,
         attachment: None,
+        recording_session: None,
     })
 }
+pub(super) fn process_providers() -> Value {
+    let mut providers = std::collections::BTreeMap::new();
+    let mut languages: Vec<_> = hick_plugins::registry()
+        .languages(hick_plugins::InterfaceKind::ProcessProfiling).collect();
+    languages.sort_unstable();
+    for language in languages {
+        if let Some((_, recipe)) = hick_plugins::process_profiler(language) {
+            providers.entry(recipe.label).or_insert(language);
+        }
+    }
+    json!({"providers": providers.into_iter().map(|(label, language)| {
+        json!({"language":language, "label":label})
+    }).collect::<Vec<_>>()})
+}
+
 pub(super) fn process_targets(language: &str) -> Result<Value> {
     let Some((discover, _)) = hick_plugins::process_profiler(language) else {
         return Ok(json!({"available":false, "processes":[]}));
@@ -440,9 +463,29 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
     let report = directory.join(recipe.report_name);
     let trace = directory.join(recipe.recording_name);
     let pid = process.pid.to_string();
-    let argv = recipe.argv.iter().map(|argument| {
-        argument.replace("{pid}", &pid).replace("{recording}", &trace.to_string_lossy())
-    }).collect();
+    let render = |args: &[&str], recording: &str, seconds: u64| {
+        args.iter().map(|argument| {
+            argument.replace("{pid}", &pid)
+                .replace("{run}", &run.id)
+                .replace("{seconds}", &seconds.to_string())
+                .replace("{recording}", recording)
+        }).collect::<Vec<_>>()
+    };
+    let raw_path = trace.to_string_lossy();
+    let (argv, recording, export_argv, recording_session) = if let Some(session) = recipe.recording {
+        let argument = (session.export.recording_argument)(&trace)?;
+        (
+            render(recipe.argv, &argument, session.seconds),
+            Some(trace.clone()),
+            render(session.export.argv, &raw_path, session.seconds),
+            Some(RecordingSession {
+                stop_argv: render(session.stop_argv, &argument, session.seconds),
+                seconds: session.seconds,
+            }),
+        )
+    } else {
+        (render(recipe.argv, &raw_path, 0), None, Vec::new(), None)
+    };
     run.identity.collector = recipe.collector.into();
     run.identity.configuration = "external process sampling".into();
     run.identity.scope = format!("process:{}:{}:{}", target.language, pid, process.start_time);
@@ -463,12 +506,13 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
             configurations: Vec::new(),
             launch: None,
         },
-        recording: None,
-        export_argv: Vec::new(),
+        recording,
+        export_argv,
         arguments: Vec::new(),
         configuration: None,
         source_test: None,
         attachment: Some(target.clone()),
+        recording_session,
     })
 }
 
@@ -615,6 +659,52 @@ async fn finish_profile_process(
     process.await
 }
 
+// Runtime commands operate on a uniquely named, bounded recording. The stop action checks
+// the selected process again, because a PID can be reused while the recording is running.
+async fn collect_recording_session(
+    plan: &Plan,
+    session: &RecordingSession,
+    cwd: &Path,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<crate::coverage::Output> {
+    use std::time::Duration;
+    let target = plan.attachment.as_ref().context("Recording process is missing")?;
+    let recording = plan.recording.as_ref().context("Recording destination is missing")?;
+    let command = |argv| async move {
+        tokio::time::timeout(Duration::from_secs(15), crate::coverage::execute(argv, cwd, None))
+            .await.context("Runtime recording command timed out")?
+    };
+    check_process(target)?;
+    let mut output = command(&plan.profile.argv).await?;
+    ensure!(output.code == Some(0) && recording.is_file(), "Could not start runtime recording: {}", output.text.trim());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(session.seconds + 2);
+    let mut poll = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            request = &mut stop => {
+                if request.is_ok() {
+                    output.stop_requested = true;
+                    if check_process(target).is_ok() {
+                        let result = command(&session.stop_argv).await?;
+                        output.text.push_str(&result.text);
+                        output.code = result.code;
+                    }
+                }
+                break;
+            }
+            _ = poll.tick() => {
+                if check_process(target).is_err() || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
+    ensure!(std::fs::metadata(recording).is_ok_and(|metadata| metadata.len() > 0),
+        "Runtime recording produced no data: {}", output.text.trim());
+    Ok(output)
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -683,7 +773,9 @@ async fn collect(
     let collector_first = plan.attachment.is_some() || plan.profile.launch.as_ref()
         .is_some_and(|launch| launch.interrupt_collector_first);
     let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }));
-    let output = if let Some(launch) = test_host {
+    let output = if let Some(session) = &plan.recording_session {
+        collect_recording_session(&plan, session, cwd, stop).await?
+    } else if let Some(launch) = test_host {
         #[cfg(unix)]
         { collect_vstest(root, run, launch, cwd, &plan, &mut stop).await? }
         #[cfg(not(unix))]

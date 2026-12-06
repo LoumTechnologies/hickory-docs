@@ -532,6 +532,12 @@ fails the test if MSBuild produced another target or configuration. A second tes
 host ID to the recorded process. A complete trace contains the test's hot
 method. A collector warning about damaged stacks must produce a partial report.
 
+The Java attach witness starts a JVM that already records a baseline. It selects
+the JVM through the provider and process APIs, checks that the stopped profile
+contains samples of the busy method, and confirms that both the JVM and its
+baseline recording survive. The workspace path has a space and a comma to
+exercise the diagnostic command's filename handling.
+
 <storycode:copy id="f-d7fceee591f2-dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols">
 #[cfg(unix)]
 #[tokio::test]
@@ -648,6 +654,74 @@ public class Work {
     assert!(refused.to_string().contains("changed"), "{refused}");
     assert_eq!(store::list(&root).unwrap()["total"], 1);
 
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires JDK java, jcmd and jfr; samples a running JVM"]
+async fn java_attached_profile_preserves_existing_recording() {
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+
+    let workspace = tempfile::Builder::new().prefix("scope with space,").tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let source = external.path().join("External.java");
+    std::fs::write(&source, r#"
+class External {
+    static volatile long sink;
+    static void hot() { for (;;) sink++; }
+    public static void main(String[] args) {
+        System.out.println("ready");
+        hot();
+    }
+}
+"#).unwrap();
+    let mut app = tokio::process::Command::new("java")
+        .arg("-XX:StartFlightRecording=name=baseline,settings=default")
+        .arg(&source).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let pid = app.id().unwrap();
+    let mut stdout = tokio::io::BufReader::new(app.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while stdout.next_line().await.unwrap().expect("JVM exited before ready") != "ready" {}
+    }).await.unwrap();
+
+    let providers = dispatch(&root, req(json!({"action":"attach-providers"}))).await.unwrap();
+    assert!(providers["providers"].as_array().unwrap().contains(&json!({"language":"java","label":"Java"})));
+    let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"java"}))).await.unwrap();
+    let target = targets["processes"].as_array().unwrap().iter().find(|process| process["pid"] == pid).unwrap();
+    let running = dispatch(&root, req(json!({"action":"attach", "process":{
+        "language":"java", "pid":pid, "start_time":target["start_time"]
+    }}))).await.unwrap();
+    let id = running["id"].as_str().unwrap();
+    let check = || async {
+        let output = tokio::process::Command::new("jcmd")
+            .args([pid.to_string(), "JFR.check".into()]).output().await.unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let name = format!("name=hickory-{id}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !check().await.contains(&name) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.expect("the JVM never started Hickory's recording");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    dispatch(&root, req(json!({"action":"stop","id":id}))).await.unwrap();
+    let run = finished(&root, id).await;
+    assert_eq!(run["status"], "partial", "error={} output={}", run["error"], run["output"]);
+    assert_eq!(run["source_state"], "unknown");
+    assert!(run["mappings"].as_object().unwrap().is_empty());
+    let sampled = run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
+        thread["rows"].as_array().unwrap().iter().any(|row| {
+            row["frame"]["name"].as_str().is_some_and(|name| name.contains("External") && name.contains("hot"))
+                && row["inclusive_weight"].as_f64().unwrap() > 0.
+        })
+    });
+    assert!(sampled, "the recording missed the app workload");
+    assert!(app.try_wait().unwrap().is_none());
+    let active = check().await;
+    assert!(active.contains("name=baseline") && !active.contains(&name), "{active}");
 }
 
 #[cfg(target_os = "linux")]

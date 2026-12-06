@@ -32,10 +32,41 @@ const JAVA_SOURCE_PROFILER: ProjectProfiler = ProjectProfiler {
     program: ProfilerProgram::SelectedFile,
     configurations: &[],
 };
+#[cfg(target_os = "linux")]
+fn java_processes(selected: Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>> {
+    linux_processes_with_runtime(selected, "libjvm.so")
+}
+
 pub static PLUGIN: Plugin = Plugin {
     id: "java",
     languages: &["java"],
     interfaces: &[
+        #[cfg(target_os = "linux")]
+        Interface::ProcessProfiling {
+            discover: Some(java_processes),
+            recipe: ProcessProfiler {
+                label: "Java",
+                argv: &["jcmd", "{pid}", "JFR.start", "name=hickory-{run}", "settings=profile",
+                    "duration={seconds}s", "maxsize=16m", "dumponexit=true", "filename={recording}"],
+                version_argv: &["java", "--version"],
+                collector: "JDK Flight Recorder",
+                format: "jfr-json",
+                report_name: "jfr.json",
+                recording_name: "trace.jfr",
+                recording: Some(ProcessRecording {
+                    stop_argv: &["jcmd", "{pid}", "JFR.stop", "name=hickory-{run}", "filename={recording}"],
+                    seconds: 60,
+                    export: ProfilerExport {
+                        recording_argument: |path| {
+                            anyhow::ensure!(!path.to_string_lossy().contains(['\r', '\n', '\\']),
+                                "JFR process recording path contains a diagnostic command delimiter");
+                            (JFR_EXECUTION_EXPORT.recording_argument)(path)
+                        },
+                        ..JFR_EXECUTION_EXPORT
+                    },
+                }),
+            },
+        },
         Interface::Structure {
             languages: &["java"],
             language: |_| "java",

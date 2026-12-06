@@ -166,6 +166,7 @@ pub enum InterfaceKind {
     Lsp,
     Dap,
     ProcessAttach,
+    ProcessProfiling,
     Build,
     TestRunner,
     CodeModel,
@@ -411,7 +412,10 @@ pub enum Interface {
         adapter: &'static str,
         pid_argument: &'static str,
         discover: Option<ProcessDiscovery>,
-        profiler: Option<ProcessProfiler>,
+    },
+    ProcessProfiling {
+        discover: Option<ProcessDiscovery>,
+        recipe: ProcessProfiler,
     },
     Dap {
         candidates: &'static [DebugCandidate],
@@ -490,6 +494,7 @@ impl Interface {
             Self::Lsp { .. } => InterfaceKind::Lsp,
             Self::Dap { .. } => InterfaceKind::Dap,
             Self::ProcessAttach { .. } => InterfaceKind::ProcessAttach,
+            Self::ProcessProfiling { .. } => InterfaceKind::ProcessProfiling,
             Self::Build { .. } => InterfaceKind::Build,
             Self::TestRunner { .. } => InterfaceKind::TestRunner,
             Self::CodeModel { .. } => InterfaceKind::CodeModel,
@@ -1474,17 +1479,64 @@ pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessProfiler {
+    pub label: &'static str,
     pub argv: &'static [&'static str],
     pub version_argv: &'static [&'static str],
     pub collector: &'static str,
     pub format: &'static str,
     pub report_name: &'static str,
     pub recording_name: &'static str,
+    pub recording: Option<ProcessRecording>,
+}
+
+/// A runtime-owned recording outlives the start command. A unique name scopes the stop command,
+/// and the deadline bounds collection even if the Hickory session ends unexpectedly.
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessRecording {
+    pub stop_argv: &'static [&'static str],
+    pub seconds: u64,
+    pub export: ProfilerExport,
+}
+
+/// Inspect the local runtime mappings, without reading process arguments or environment.
+#[cfg(target_os = "linux")]
+fn linux_processes_with_runtime(selected: Option<std::num::NonZeroU32>, library: &str) -> std::io::Result<Vec<RunningProcess>> {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    let procfs = Path::new("/proc");
+    let uid = std::fs::metadata(procfs.join("self"))?.uid();
+    let read_process = |pid: std::num::NonZeroU32| -> Option<RunningProcess> {
+        let directory = procfs.join(pid.to_string());
+        if std::fs::metadata(&directory).ok()?.uid() != uid {
+            return None;
+        }
+        let identity = || -> Option<String> {
+            let stat = std::fs::read_to_string(directory.join("stat")).ok()?;
+            let (_, fields) = stat.rsplit_once(')')?;
+            fields.split_whitespace().nth(19).map(str::to_owned)
+        };
+        let start_time = identity()?;
+        let maps = std::io::BufReader::new(std::fs::File::open(directory.join("maps")).ok()?);
+        let managed = maps.lines().take(32_768).map_while(Result::ok).any(|line| {
+            line.split_ascii_whitespace().last()
+                .is_some_and(|path| path.rsplit('/').next() == Some(library))
+        });
+        let name = std::fs::read_to_string(directory.join("comm")).ok()?.trim_end().to_owned();
+        (managed && identity()? == start_time).then_some(RunningProcess { pid, name, start_time })
+    };
+    if let Some(pid) = selected {
+        return Ok(read_process(pid).into_iter().collect());
+    }
+    let mut processes: Vec<_> = std::fs::read_dir(procfs)?.filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter_map(read_process).take(100).collect();
+    processes.sort_by_key(|process| process.pid);
+    Ok(processes)
 }
 
 pub fn process_profiler(language: &str) -> Option<(ProcessDiscovery, &'static ProcessProfiler)> {
-    match registry().interface(language, InterfaceKind::ProcessAttach)? {
-        Interface::ProcessAttach { discover: Some(discover), profiler: Some(recipe), .. } =>
+    match registry().interface(language, InterfaceKind::ProcessProfiling)? {
+        Interface::ProcessProfiling { discover: Some(discover), recipe } =>
             Some((*discover, recipe)),
         _ => None,
     }

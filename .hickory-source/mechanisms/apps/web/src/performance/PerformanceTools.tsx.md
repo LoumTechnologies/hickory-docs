@@ -223,6 +223,8 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   </>;
 }
 
+interface ProcessProvider { language: string; label: string }
+
 interface ProfilingProcess {
   pid: number;
   name: string;
@@ -232,15 +234,30 @@ interface ProfilingProcess {
 function ProcessSampling({ busy, active, attach, stop }: {
   busy: boolean;
   active: boolean;
-  attach: (process: ProfilingProcess) => void;
+  attach: (language: string, process: ProfilingProcess) => void;
   stop: () => void;
 }) {
+  const [providers, setProviders] = useState<ProcessProvider[]>([]);
+  const [language, setLanguage] = useState("");
+  const runtime = providers.find(provider => provider.language === language)?.label;
   const [processes, setProcesses] = useState<ProfilingProcess[]>();
   const [selected, setSelected] = useState("");
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState("");
   const revision = useRef(0);
   useEffect(() => () => { revision.current++; }, []);
+
+  useEffect(() => {
+    let current = true;
+    void profileCall<{ providers: ProcessProvider[] }>({ action: "attach-providers" }).then(data => {
+      if (!current) return;
+      const available = data.providers ?? [];
+      setProviders(available);
+      setLanguage(available[0]?.language ?? "");
+      if (!available.length) setNotice("Process profiling is unavailable on this host.");
+    }).catch(error => { if (current) setNotice(String(error)); });
+    return () => { current = false; };
+  }, []);
 
   const read = async () => {
     const request = ++revision.current;
@@ -250,11 +267,11 @@ function ProcessSampling({ busy, active, attach, stop }: {
     setNotice("");
     try {
       const data = await profileCall<{ available: boolean; processes: ProfilingProcess[] }>({
-        action: "attach-targets", language: "csharp",
+        action: "attach-targets", language,
       });
       if (request !== revision.current) return;
       if (data.available) setProcesses(data.processes);
-      else setNotice("Running .NET process discovery is unavailable on this host.");
+      else setNotice(`Running ${runtime} process discovery is unavailable on this host.`);
     } catch (error) {
       if (request === revision.current) setNotice(String(error));
     } finally {
@@ -263,19 +280,30 @@ function ProcessSampling({ busy, active, attach, stop }: {
   };
   const process = processes?.find(item => String(item.pid) === selected);
   return <details>
-    <summary>Running .NET processes</summary>
+    <summary>Running processes</summary>
     <div className="coverage-controls">
-      <button type="button" className="btn" disabled={loading || active} onClick={() => void read()}>
-        {loading ? "Reading .NET processes…" : "Find running .NET processes"}
+      <label>Runtime<select value={language} disabled={busy || active || !providers.length} onChange={event => {
+        revision.current++;
+        setLanguage(event.target.value);
+        setProcesses(undefined);
+        setSelected("");
+        setLoading(false);
+        setNotice("");
+      }}>
+        {!providers.length && <option value="">Choose runtime</option>}
+        {providers.map(provider => <option key={provider.language} value={provider.language}>{provider.label}</option>)}
+      </select></label>
+      <button type="button" className="btn" disabled={loading || active || !runtime} onClick={() => void read()}>
+        {loading ? `Reading ${runtime} processes…` : (runtime ? `Find running ${runtime} processes` : "Find running processes")}
       </button>
       {processes && (processes.length > 0
-        ? <label>Running .NET process<select value={selected} disabled={active} onChange={event => setSelected(event.target.value)}>
+        ? <label>Running {runtime} process<select value={selected} disabled={active} onChange={event => setSelected(event.target.value)}>
             <option value="">Choose process</option>
             {processes.map(item => <option key={item.pid} value={item.pid}>{item.name} · PID {item.pid}</option>)}
           </select></label>
-        : <p role="status">No running .NET processes were found for this user.</p>)}
+        : <p role="status">No running {runtime} processes were found for this user.</p>)}
       <button type="button" className="btn" disabled={busy || active || !process}
-        onClick={() => { if (process) attach(process); }}>Start process recording</button>
+        onClick={() => { if (process) attach(language, process); }}>Start process recording</button>
       <button type="button" className="btn" disabled={busy || !active} onClick={stop}>Stop process recording</button>
     </div>
     {notice && <p role="status">{notice}</p>}
@@ -440,8 +468,8 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     {!sourceTest && <details open><summary>Human or AI browser profiling</summary><div className="coverage-controls"><label>Chrome CDP URL<input value={url} onChange={e => setUrl(e.target.value)} /></label><label>Page URL contains<input value={page} onChange={e => setPage(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("browser-start", { url, selector: page || undefined }); }}>Start browser CPU profile</button><button className="btn" disabled={pending || !active} title={pending ? "An operation is already in progress." : !active ? "Start a profiling session first." : undefined} onClick={() => { void act("stop"); }}>Stop and collect profile</button></div><p>Exercise the selected browser tab yourself or with an AI. No application instrumentation is required for sampling. Inline TypeScript anchors require source maps with matching original contents; unresolved frames remain in the table.</p></details>}
     {!sourceTest && <ProcessSampling busy={pending}
       active={!!active && selected?.mode === "process-profile"}
-      attach={process => { void act("attach", {
-        process: { language: "csharp", pid: process.pid, start_time: process.start_time },
+      attach={(language, process) => { void act("attach", {
+        process: { language, pid: process.pid, start_time: process.start_time },
       }); }}
       stop={() => { void act("stop"); }} />}
     <details open={sourceTest ? true : undefined}><summary>{sourceTest ? "Test sampling" : "Saved Python and native apps or test workloads"}</summary><div className="coverage-controls">{!sourceTest && <><label>Generated Python entry (optional)<input value={program} onChange={e => setProgram(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("capture-python", { program: program || undefined, seconds: 10 }); }}>Profile saved Python confined</button></>}<label>Native collector profile<input value={profile} onChange={e => { setProfile(e.target.value); setArgumentsText(""); setConfiguration(""); }} list="performance-profiles" /><datalist id="performance-profiles">{Object.keys(activeInspection?.profiles ?? {}).map(p => <option value={p} key={p} />)}</datalist></label>{configurations.length > 0 && <label>Profiling build configuration

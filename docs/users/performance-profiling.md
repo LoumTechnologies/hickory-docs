@@ -13,13 +13,16 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
-## Profile a running .NET app
+## Profile a running .NET or Java app
 
-On Linux, open **Running .NET processes** in the performance panel and choose
-**Find running .NET processes**. Select the app and start recording with
-`dotnet-trace` on PATH. Use **Stop process recording** after exercising the app.
-The app keeps running. The recording carries the process selection and sampled
-stacks. Source identity stays unknown for an external app.
+On Linux, open **Running processes** in the performance panel. Choose **.NET**
+or **Java** under **Runtime**, find the processes, then select the app and start
+recording. .NET uses `dotnet-trace` on PATH. Java uses the JDK's `java`, `jcmd`
+and `jfr` tools on PATH, with a 60-second Flight Recorder session.
+
+Use **Stop process recording** after exercising the app. The app keeps running,
+and other JVM recordings continue independently. The profile carries the process
+identity and sampled stacks. Source identity stays unknown for an external app.
 
 ## Profile a .NET test project
 

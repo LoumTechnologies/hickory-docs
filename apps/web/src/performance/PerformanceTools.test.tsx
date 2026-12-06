@@ -128,13 +128,17 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
-it("attaches to the observed process identity and stops the recording by run ID", async () => {
+it.each([[".NET", "csharp"], ["Java", "java"]])(
+  "attaches to the observed %s process identity and stops by run ID", async (runtime, language) => {
   const running = { ...run, status: "running", mode: "process-profile" };
   let attached = false;
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action } = body as { action: string };
     if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-providers") return {
+      providers: [{ language: "csharp", label: ".NET" }, { language: "java", label: "Java" }],
+    } as never;
     if (action === "attach-targets") return {
       available: true, processes: [{ pid: 42, name: "dotnet", start_time: "recorded-start" }],
     } as never;
@@ -144,13 +148,18 @@ it("attaches to the observed process identity and stops the recording by run ID"
     return running as never;
   });
   render(<PerformancePanel close={() => {}} />);
-  fireEvent.click(screen.getByText("Running .NET processes"));
-  fireEvent.click(screen.getByRole("button", { name: "Find running .NET processes" }));
-  const process = await screen.findByLabelText("Running .NET process");
+  fireEvent.click(screen.getByText("Running processes"));
+  const selector = screen.getByLabelText("Runtime");
+  await screen.findByRole("option", { name: runtime });
+  fireEvent.change(selector, { target: { value: language } });
+  fireEvent.click(screen.getByRole("button", { name: `Find running ${runtime} processes` }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "attach-targets", language })));
+  const process = await screen.findByLabelText(`Running ${runtime} process`);
   fireEvent.change(process, { target: { value: "42" } });
   fireEvent.click(screen.getByRole("button", { name: "Start process recording" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
-    expect.objectContaining({ action: "attach", process: { pid: 42, language: "csharp", start_time: "recorded-start" } })));
+    expect.objectContaining({ action: "attach", process: { pid: 42, language, start_time: "recorded-start" } })));
   const stop = screen.getByRole("button", { name: "Stop process recording" }) as HTMLButtonElement;
   await waitFor(() => expect(stop.disabled).toBe(false));
   fireEvent.click(stop);

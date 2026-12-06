@@ -36,6 +36,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         crate::csharp::MANAGED_DEBUGGER,
         crate::csharp::MANAGED_PROCESS_ATTACH,
+        crate::csharp::MANAGED_PROCESS_PROFILING,
         crate::csharp::MANAGED_COVERAGE,
         crate::csharp::MANAGED_TEST_RUNNER,
         Interface::ProjectProfiling(&[

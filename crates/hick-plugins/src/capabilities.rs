@@ -42,6 +42,7 @@ impl Interface {
             | Self::TestRunner { .. }
             | Self::Dap { .. }
             | Self::ProcessAttach { .. }
+            | Self::ProcessProfiling { .. }
             | Self::Formula(_)
             | Self::Indexer { .. }
             | Self::RuntimeObservation { .. }
