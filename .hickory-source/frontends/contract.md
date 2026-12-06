@@ -67,6 +67,11 @@ Lua or follow a verified mapping to the authored Markdown.
 directory. It honors the saved configuration's file filters and shows
 findings with verified source selections in Problems.
 
+**Analyze** on `.shellcheckrc` or `shellcheckrc` runs the installed ShellCheck on
+saved `.sh`, `.bash`, `.dash` and `.ksh` scripts below the selected directory.
+It uses the selected saved configuration and stops at nested configurations.
+Problems selects findings whose endpoints match the saved source.
+
 The coverage panel also offers Lua discovery and line coverage through Busted
 and LuaCov with its LCOV reporter. The real collector witness selects a
 qualified group, retains its failed test and reached and missed lines, and

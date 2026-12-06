@@ -8,6 +8,28 @@ pub static PLUGIN: Plugin = Plugin {
             aliases: &["sh", "bash", "shell", "posix-sh", "shellscript"],
             extract: crate::session_writes::extract_shell_writes,
         },
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| SHELLCHECK_CONFIGS.contains(&name),
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                build_available: None,
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, _, _| shellcheck_analyze(manifest),
+                }],
+                diagnostics: shellcheck_diagnostics,
+                source_extensions: SHELLCHECK_EXTENSIONS,
+            }),
+            edit: None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[
@@ -42,6 +64,97 @@ pub static BATS_PLUGIN: Plugin = Plugin {
         Interface::TestCoverage(CoverageProvider::BatsKcov),
     ],
 };
+
+const SHELLCHECK_CONFIGS: &[&str] = &[".shellcheckrc", "shellcheckrc"];
+const SHELLCHECK_EXTENSIONS: &[&str] = &["sh", "bash", "dash", "ksh"];
+
+fn shellcheck_analyze(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing ShellCheck project directory")?;
+    let config = manifest.to_str().context("The ShellCheck config path must be UTF-8")?;
+    let files = super::saved_syntax_paths(cwd, "shell",
+        |path| path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| SHELLCHECK_EXTENSIONS.contains(&ext)),
+        |directory| SHELLCHECK_CONFIGS.iter().any(|name| directory.join(name).symlink_metadata().is_ok()),
+    )?;
+    let argv = ["shellcheck", "--rcfile", config, "--format=json1", "--"]
+        .into_iter().map(str::to_owned).chain(files).collect();
+    let mut plan = ManifestCommand::from((cwd.to_owned(), argv));
+    // The explicit read-only invocation controls the format and selected RC.
+    plan.env.push(("SHELLCHECK_OPTS".into(), String::new()));
+    Ok(plan)
+}
+
+fn shellcheck_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        comments: Vec<Finding>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Finding {
+        file: String,
+        line: u32,
+        column: u32,
+        end_line: u32,
+        end_column: u32,
+        code: u32,
+        level: String,
+        message: String,
+    }
+
+    output.lines()
+        .filter_map(|line| serde_json::from_str::<Report>(line).ok())
+        .flat_map(|report| report.comments)
+        .filter_map(|row| {
+            if row.line == 0 || row.column == 0 { return None; }
+            let severity = match row.level.as_str() {
+                "error" => "error",
+                "warning" => "warning",
+                "info" | "style" => "info",
+                _ => return None,
+            };
+            Some(BuildDiagnostic {
+                path: row.file, line: row.line, column: row.column, column_unit: BuildColumnUnit::UnicodeScalar,
+                end: Some(BuildDiagnosticEnd::Position { line: row.end_line, column: row.end_column }),
+                severity: severity.into(), code: format!("SC{}", row.code), message: row.message,
+            })
+        }).take(512).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn shellcheck_uses_selected_config_and_saved_script_scope() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new(".shellcheckrc");
+    std::fs::write(root.join(manifest), "disable=SC2034\n").unwrap();
+    std::fs::write(root.join("with space.sh"), "").unwrap();
+    std::fs::write(root.join("unsupported.zsh"), "").unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/shellcheckrc"), "").unwrap();
+    std::fs::write(root.join("nested/other.sh"), "").unwrap();
+    let reading = project_membership(&root, manifest).unwrap();
+    assert!(reading.can_analyze && !reading.can_build);
+    let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash, None,
+        ProjectBuildOperation::Analyze).unwrap();
+    assert_eq!(plan.cwd, root);
+    assert_eq!(plan.argv, ["shellcheck", "--rcfile", root.join(manifest).to_str().unwrap(),
+        "--format=json1", "--", "./with space.sh"]);
+    assert_eq!(plan.env, [("SHELLCHECK_OPTS".into(), String::new())]);
+
+    let rows = project_build_diagnostics(manifest, concat!(
+        "Unrelated output\n",
+        r#"{"comments":[{"file":"./with space.sh","line":3,"endLine":3,"column":26,"endColumn":28,"level":"info","code":2086,"message":"Double quote to prevent globbing and word splitting.","fix":null}]}"#,
+    )).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), ("./with space.sh", 26, "SC2086"));
+    assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+    assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 3, column: 28 }));
+    std::fs::write(root.join(manifest), "disable=SC2086\n").unwrap();
+    assert!(project_members_build_operation(&root, manifest, &reading.manifest_hash, None,
+        ProjectBuildOperation::Analyze).is_err());
+}
 
 fn bats_command(
     root: &std::path::Path,
