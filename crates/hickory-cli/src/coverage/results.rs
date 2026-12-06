@@ -144,26 +144,38 @@ fn parse_bats(raw: &str, metadata: &Config) -> Result<Vec<TestResult>> {
     let mut tests: Vec<TestResult> = Vec::new();
     let mut suite = None;
     let mut active = None;
+    let mut last_case = 0;
+    let mut missing_cases = false;
+    let mut setup_failed = false;
     for row in rows {
         if let Some(path) = row.strip_prefix("suite ") {
             ensure!(active.is_none(), "Bats suite changed before its case completed");
             suite = Some(path);
         } else if let Some(begin) = row.strip_prefix("begin ") {
             let (index, name) = numbered(begin).context("Malformed Bats case start")?;
-            ensure!(index == tests.len() + 1 && active.is_none_or(|current| current == name),
+            ensure!(index > last_case && index <= count && active.is_none_or(|current| current == (index, name)),
                 "Bats case order changed within the formatter stream");
-            active = Some(name);
+            active = Some((index, name));
         } else if let Some((ok, result)) = row.strip_prefix("ok ").map(|row| (true, row))
             .or_else(|| row.strip_prefix("not ok ").map(|row| (false, row)))
         {
             let (index, output_name) = numbered(result).context("Malformed Bats case result")?;
-            ensure!(index == tests.len() + 1, "Unexpected Bats result order");
-            let declared = active.take();
-            let name = declared.unwrap_or(output_name);
+            let Some((started, name)) = active.take() else {
+                let setup = matches!(output_name, "setup_file failed" | "setup_suite");
+                let teardown = matches!(output_name, "teardown_file failed" | "teardown_suite");
+                ensure!(!ok && (setup || teardown) && index > last_case && index <= count.saturating_add(1),
+                    "Unexpected Bats fixture result");
+                setup_failed |= setup;
+                tests.push(test(output_name.into(), "failed", String::new(), None, None, metadata));
+                continue;
+            };
+            ensure!(index == started, "Unexpected Bats result order");
+            missing_cases |= index != last_case + 1;
+            last_case = index;
             let suffix = output_name.strip_prefix(name).context("Mismatched Bats case result")?;
             ensure!(suffix.is_empty() || suffix.starts_with(" # "), "Mismatched Bats case description");
             let status = if !ok { "failed" } else if suffix.starts_with(" # skip") { "skipped" } else { "passed" };
-            let file = declared.and(suite).map(str::to_owned);
+            let file = suite.map(str::to_owned);
             tests.push(test(name.into(), status, String::new(), file, None, metadata));
         } else if let Some(comment) = row.strip_prefix("# ")
             && active.is_none()
@@ -173,8 +185,26 @@ fn parse_bats(raw: &str, metadata: &Config) -> Result<Vec<TestResult>> {
             last.output.push_str(comment);
         }
     }
-    ensure!(active.is_none() && tests.len() == count, "Incomplete Bats formatter results");
+    ensure!(active.is_none() && (setup_failed || (!missing_cases && last_case == count)),
+        "Incomplete Bats formatter results");
     Ok(tests)
+}
+
+#[cfg(test)]
+#[test]
+fn bats_fixture_failures_preserve_observed_cases_without_inventing_results() {
+    let metadata = Config::default();
+    let setup = "1..3\nsuite x.bats\nnot ok 1 setup_file failed\n# failed setup\nsuite y.bats\nbegin 3 c\nok 3 c\n";
+    let tests = parse_bats(setup, &metadata).unwrap();
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0].output, "failed setup");
+    assert_eq!(tests[0].path, None);
+    assert_eq!(tests[1].path.as_deref(), Some("y.bats"));
+    let teardown = "1..2\nsuite x.bats\nbegin 1 a\nok 1 a\nnot ok 2 teardown_file failed\nsuite y.bats\nbegin 2 b\nok 2 b\nnot ok 3 teardown_suite\n";
+    let tests = parse_bats(teardown, &metadata).unwrap();
+    assert_eq!(tests.iter().map(|case| case.status.as_str()).collect::<Vec<_>>(),
+        ["passed", "failed", "passed", "failed"]);
+    assert!(parse_bats("1..2\nsuite x.bats\nbegin 2 b\nok 2 b\n", &metadata).is_err());
 }
 
 pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
