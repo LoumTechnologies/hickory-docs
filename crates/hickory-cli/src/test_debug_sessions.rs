@@ -136,7 +136,7 @@ pub(crate) async fn start_test_with_sources(
         }
         plan.program = prepare_go_test_binary(
             &plan.cwd, &program, manifest, name, &launch.target_hash,
-            scratch.as_ref().unwrap().path(), on_build,
+            scratch.as_ref().unwrap().path(), true, on_build,
         ).await?;
     }
     let prepared_artifact =
@@ -225,13 +225,14 @@ pub(crate) async fn start_test_with_sources(
     registry.register(session, scratch, statuses).await
 }
 
-async fn prepare_go_test_binary(
+pub(crate) async fn prepare_go_test_binary(
     cwd: &Path,
     source: &Path,
     manifest: &Path,
     name: &str,
     expected_hash: &str,
     scratch: &Path,
+    debug: bool,
     on_build: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
     let source_current = || -> Result<()> {
@@ -257,8 +258,11 @@ async fn prepare_go_test_binary(
     let binary = scratch.join(if cfg!(windows) { "hick-go-test.exe" } else { "hick-go-test" });
     on_build(BuildOutput::Note("Compiling the selected Go test package".into()));
     let mut build = tokio::process::Command::new("go");
-    build.current_dir(cwd).args(["test", "-c", "-overlay=", "-trimpath=false", "-gcflags=all=-N -l", "-o"])
-        .arg(&binary).arg(".");
+    build.current_dir(cwd).args(["test", "-c", "-overlay=", "-trimpath=false"]);
+    if debug {
+        build.arg("-gcflags=all=-N -l");
+    }
+    build.arg("-o").arg(&binary).arg(".");
     let (_, stderr) = test_preparation_output(build).await.context("Compiling the selected Go test package")?;
     for line in String::from_utf8_lossy(&stderr).lines() {
         on_build(BuildOutput::Err(line.to_owned()));

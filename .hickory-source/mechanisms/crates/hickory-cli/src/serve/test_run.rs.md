@@ -45,8 +45,9 @@ launch profile and uses the same terminal runner as optional manual profiles.
 //!
 //! A terminal, not a summary, for the reason the build is watched rather
 //! than reported: a failing test says why in its own words, and "1 failed"
-//! throws all of that away. Nothing here is recorded, verified or woven —
-//! the transcript is the record; the terminal is the run happening.
+//! throws all of that away. The transcript records the process outcome.
+//! Selected Go runs bind the compiled case to its saved declaration before
+//! opening the terminal.
 //!
 //! The command comes from the manifest the walk finds. It is normalized as a
 //! launch profile and uses the same terminal runner as optional manual profiles.
@@ -151,8 +152,13 @@ pub async fn run(
         }
     }
     let checked_sources = super::source_tests::check_saved_sources(&root, &body.expected_sources)?;
-    let command =
-        test_command(&root, &file, &body.name, &body.language).map_err(ApiError::unprocessable)?;
+    let language = hick_plugins::routing::language_id(&body.language).unwrap_or(&body.language);
+    let (command, scratch) = if language == "go" && !body.name.trim().is_empty() {
+        let (command, scratch) = prepare_go_gutter_run(&root, &real_file, body.name.trim(), &source_hash).await?;
+        (command, Some(scratch))
+    } else {
+        (test_command(&root, &file, &body.name, &body.language).map_err(ApiError::unprocessable)?, None)
+    };
     let cwd = command
         .cwd
         .strip_prefix(&root)
@@ -175,7 +181,7 @@ pub async fn run(
         &profile,
         &root,
         &root,
-        None,
+        scratch,
         Some(profile.definition.name.clone()),
     )
     .map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
@@ -186,6 +192,38 @@ pub async fn run(
     reply["checked_sources"] = json!(checked_sources);
     Ok(Json(reply))
 }
+
+/// A Go package can expose a test of the same name from its internal and
+/// external test packages. Compile first and verify the one runnable symbol
+/// against the selected saved file before opening the terminal.
+async fn prepare_go_gutter_run(
+    root: &Path, source: &Path, name: &str, hash: &str,
+) -> ApiResult<(TestCommand, tempfile::TempDir)> {
+    use hick_plugins::testing::TestDebugPreparation;
+    let plan = hick_plugins::testing::test_debug_command(root, source, name, "go")
+        .map_err(ApiError::unprocessable)?;
+    let Some(TestDebugPreparation::GoPackage { manifest, name }) = plan.preparation else {
+        return Err(ApiError::unprocessable("No Go package preparation for this test"));
+    };
+    let drafts = Default::default();
+    let before = super::test_debug::saved_test_manifest(root, &manifest, &drafts)?;
+    let scratch = tempfile::tempdir().map_err(|error| ApiError::internal(error.to_string()))?;
+    let program = crate::test_debug_sessions::prepare_go_test_binary(
+        &plan.cwd, source, &manifest, &name, hash, scratch.path(), false, &mut |_| {},
+    ).await.map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    if super::test_debug::saved_test_manifest(root, &manifest, &drafts)? != before {
+        return Err(ApiError::conflict("Go test manifest changed during preparation. Refresh and retry."));
+    }
+    let executable = program.to_str().ok_or_else(|| ApiError::unprocessable("Go test binary path must be UTF-8"))?;
+    let command = TestCommand {
+        title: format!("test: {name}"),
+        cwd: plan.cwd,
+        argv: vec![executable.into(), "-test.v".into(), "-test.count=1".into(),
+            "-test.run".into(), format!("^{}$", regex::escape(&name))],
+    };
+    Ok((command, scratch))
+}
+
 </storycode:copy>
 <a id="f-c99ee9641f1f-tests"></a>
 ### `tests`
@@ -194,6 +232,29 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Go on PATH"]
+    async fn live_go_gutter_run_refuses_same_named_internal_and_external_tests() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("go.mod"), "module example.org/selected\n\ngo 1.22\n").unwrap();
+        let path = root.join("selected_test.go");
+        let source = "package selected\nimport \"testing\"\nfunc TestSelected(t *testing.T) { t.Fatal(\"CHOSEN_BODY\") }\n";
+        std::fs::write(&path, source).unwrap();
+        let other = root.join("other_test.go");
+        std::fs::write(&other, "package selected_test\nimport \"testing\"\nfunc TestSelected(t *testing.T) { t.Fatal(\"OTHER_BODY\") }\n").unwrap();
+        let hash = super::super::source_tests::digest(source.as_bytes());
+        let refused = prepare_go_gutter_run(&root, &path, "TestSelected", &hash).await.unwrap_err();
+        assert!(refused.detail().contains("unambiguous test"), "{}", refused.detail());
+
+        std::fs::remove_file(other).unwrap();
+        let (command, _scratch) = prepare_go_gutter_run(&root, &path, "TestSelected", &hash).await.unwrap();
+        let result = tokio::process::Command::new(&command.argv[0]).args(&command.argv[1..])
+            .current_dir(command.cwd).output().await.unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("CHOSEN_BODY"), "{result:?}");
+    }
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

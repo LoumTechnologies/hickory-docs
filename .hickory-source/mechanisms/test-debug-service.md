@@ -155,7 +155,7 @@ pub(crate) fn captured_test_input_hash(
     Ok(source_tests::digest(&bytes))
 }
 
-fn saved_test_manifest(
+pub(super) fn saved_test_manifest(
     root: &Path,
     path: &Path,
     drafts: &BTreeMap<String, String>,
@@ -170,7 +170,7 @@ fn saved_test_manifest(
     }
     let bytes = std::fs::read(path).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     if bytes.len() > 1_048_576 || drafts.get(&relative).is_some_and(|draft| draft.as_bytes() != bytes) {
-        return Err(ApiError::unprocessable("Save the bounded test project manifest before Debug test"));
+        return Err(ApiError::unprocessable("Save the bounded test project manifest before running the test"));
     }
     Ok((relative, source_tests::digest(&bytes)))
 }
