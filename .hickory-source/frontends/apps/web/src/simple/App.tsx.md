@@ -945,6 +945,11 @@ the tree and let only the latest request settle the status. A document strip
 subscribes to that document’s buffer so focus in another pane cannot replace
 its cursor position or save state.
 
+Open Performance profiles from View so workspaces without a recognized
+project manifest can import recordings and inspect retained runs. Mount the
+existing panel for the current workspace so a workspace switch closes it.
+Project rows still open the same panel with their project path selected.
+
 Opening a solution's members uses the Files row as its anchor. The browser
 keeps the floating popover outside the workspace layout. Only a reply for
 the current open popover and workspace can publish its list. Opening a member
@@ -1116,6 +1121,7 @@ reuses the current Files entry and the ordinary editor path.
       <EditorSettings />
     </div></details><details><summary>View</summary><div className="menu">
       {commandMenu("View")}
+      <PerformanceTools key={overlayScope} disabled={!overlayCurrent()} />
       <div className="workspace-menu-status" role="status" aria-label="Workspace status">
         {buffer ? <EditorStatus buffer={buffer} notice={notice} /> : [notice, status].filter(Boolean).join(" · ")}
       </div>

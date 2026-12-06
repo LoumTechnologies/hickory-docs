@@ -50,8 +50,9 @@ Visual Basic. Select each language in turn and follow its reported sequence
 point into the same Markdown editor before running the suite.
 
 Use `python3 scripts/test-coverage-browser.py --profile-source` to import a
-fixed profile with saved source identity. The same function row first opens
-the authored declaration, then refuses to move the caret after a draft edit.
+fixed profile with saved source identity from View in a workspace containing
+only Python and its authoring document. The same function row first opens the
+authored declaration, then refuses to move the caret after a draft edit.
 
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
@@ -549,10 +550,6 @@ def prepare_profile_source(root):
     source = f'# Workload\n<hick:file path="app.py">\n{code}</hick:file>\n'
     (root/path).write_text(source)
     (root/"app.py").write_text(code)
-    (root/"App.csproj").write_text(
-        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
-        '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'
-    )
     return path, source
 
 
@@ -561,14 +558,14 @@ def check_profile_source(driver, fixture, root, path, source, size):
         "collector": "recorded-fixture", "version": "1", "configuration": "function-profile",
         "scope": ".", "source_hashes": {
             file: hashlib.sha256((root/file).read_bytes()).hexdigest()
-            for file in ("app.py", path, "App.csproj")
+            for file in ("app.py", path)
         },
     }
     report = json.dumps({"elapsed_seconds":1,"functions":[{
         "name":"hot","file":"app.py","line":1,"total_calls":3,"primitive_calls":3,
         "self_seconds":0.1,"cumulative_seconds":0.2,
     }]})
-    driver.act("performance-open", project="App.csproj")
+    driver.act("performance-open")
     driver.act("performance-import", report=report, identity=identity)
     driver.act("performance-hotspot", path=path)
     fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("def hot"))
@@ -576,7 +573,7 @@ def check_profile_source(driver, fixture, root, path, source, size):
     driver.act("append", path=path, text="\n# unsaved edit\n")
     draft = driver.act("construction-source", path=path)
     position = driver.act("editor-position", path=path, anchor=0, head=0)
-    driver.act("performance-open", project="App.csproj")
+    driver.act("performance-open")
     driver.act("performance-hotspot", path=path, retained=True, stale=True)
     assert driver.act("editor-position", path=path)["head"] == position["head"]
     assert driver.act("construction-source", path=path) == draft

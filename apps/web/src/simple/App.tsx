@@ -1007,6 +1007,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       <EditorSettings />
     </div></details><details><summary>View</summary><div className="menu">
       {commandMenu("View")}
+      <PerformanceTools key={overlayScope} disabled={!overlayCurrent()} />
       <div className="workspace-menu-status" role="status" aria-label="Workspace status">
         {buffer ? <EditorStatus buffer={buffer} notice={notice} /> : [notice, status].filter(Boolean).join(" · ")}
       </div>

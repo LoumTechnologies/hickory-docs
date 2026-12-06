@@ -1492,7 +1492,7 @@ try {
           break;
         }
         case "performance-open": {
-          await page.getByRole("button", { name: `Profile ${request.project}`, exact: true }).click();
+          await menu("View", "Performance profiles");
           await page.getByRole("dialog", { name: "Performance profiles", exact: true }).waitFor();
           break;
         }
