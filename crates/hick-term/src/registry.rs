@@ -76,6 +76,13 @@ impl Terminals {
 
     /// Launch an explicit argv with provider-owned child-only overrides.
     pub fn open_with_env(&self, spec: SessionSpec, env: &[(String, String)]) -> Result<Arc<Session>> {
+        self.open_with_command_input(spec, env, None)
+    }
+
+    /// Keep temporary command input alive with the process's PTY reader.
+    pub fn open_with_command_input(
+        &self, spec: SessionSpec, env: &[(String, String)], input: Option<tempfile::TempDir>,
+    ) -> Result<Arc<Session>> {
         if !spec.cwd.is_dir() {
             bail!(
                 "cannot open a terminal in {}: no such directory. Open a folder that \
@@ -83,7 +90,7 @@ impl Terminals {
                 spec.cwd.display()
             );
         }
-        let session = Session::spawn_with_env(Self::allocate_id()?, spec, &self.config, env)?;
+        let session = Session::spawn_with_env(Self::allocate_id()?, spec, &self.config, env, input)?;
         self.retain(session.clone());
         Ok(session)
     }

@@ -356,6 +356,10 @@ build providers.
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
 Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs
 the test task across the selected build and shows Gradle’s results in the terminal.
+Analyze runs enabled Checkstyle tasks in the selected Gradle build, including
+subproject tasks. A build without enabled Checkstyle tasks reports that in
+the terminal. Checkstyle uses the project's rules and can run its normal
+compilation prerequisites. Findings appear in Problems.
 The popover links to existing build scripts for literal top-level includes
 with default locations. The settings popover can add or
 remove these subprojects through a guarded draft, keeping other include

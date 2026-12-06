@@ -141,11 +141,11 @@ fn now_ms() -> u64 {
 impl Session {
     /// Start a session: open a PTY, spawn the command, and begin reading.
     pub fn spawn(id: String, spec: SessionSpec, config: &TermConfig) -> Result<Arc<Session>> {
-        Self::spawn_with_env(id, spec, config, &[])
+        Self::spawn_with_env(id, spec, config, &[], None)
     }
 
     pub(crate) fn spawn_with_env(id: String, spec: SessionSpec, config: &TermConfig,
-                                 env: &[(String, String)]) -> Result<Arc<Session>> {
+                                 env: &[(String, String)], input: Option<tempfile::TempDir>) -> Result<Arc<Session>> {
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -232,12 +232,12 @@ impl Session {
         })?;
         let master = pair.master;
         drop(pair.slave);
-        Self::from_pty(id, spec, config, master, Some(child), None, integration)
+        Self::from_pty(id, spec, config, master, Some(child), None, integration, input)
     }
 
     pub(crate) fn reserve_debug(id: String, spec: SessionSpec, config: &TermConfig) -> Result<Arc<Self>> {
         let PtyPair { master, slave } = native_pty_system().openpty(PtySize::default())?;
-        Self::from_pty(id, spec, config, master, None, Some(slave), None)
+        Self::from_pty(id, spec, config, master, None, Some(slave), None, None)
     }
 
     fn from_pty(
@@ -248,6 +248,7 @@ impl Session {
         child: Option<Box<dyn Child + Send + Sync>>,
         debug_slave: Option<Box<dyn SlavePty + Send>>,
         integration: Option<crate::shell_integration::Integration>,
+        input: Option<tempfile::TempDir>,
     ) -> Result<Arc<Self>> {
         let child_pid = child.as_ref().and_then(|child| child.process_id());
         let reader = master
@@ -282,7 +283,7 @@ impl Session {
             spec,
         });
 
-        session.clone().read_forever(reader);
+        session.clone().read_forever(reader, input);
         Ok(session)
     }
 
@@ -355,7 +356,8 @@ impl Session {
     /// A blocking read on its own thread, not a tokio task: this is a real
     /// file descriptor whose read cannot be cancelled, and parking a runtime
     /// worker on it would starve the server under a handful of sessions.
-    fn read_forever(self: Arc<Self>, mut reader: Box<dyn Read + Send>) {
+    /// Keep generated command input until the reader drains and closes.
+    fn read_forever(self: Arc<Self>, mut reader: Box<dyn Read + Send>, input: Option<tempfile::TempDir>) {
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
@@ -382,6 +384,7 @@ impl Session {
                     }
                 }
             }
+            drop(input);
             self.output_done.store(true, std::sync::atomic::Ordering::Release);
         });
     }

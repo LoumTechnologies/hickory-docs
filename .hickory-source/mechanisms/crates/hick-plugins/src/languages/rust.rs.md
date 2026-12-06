@@ -400,7 +400,7 @@ fn cargo_manifest_command(root: &Path, path: &Path, source: &str, arguments: &[&
     let argv = std::iter::once("cargo").chain(arguments.iter().copied())
         .chain(["--manifest-path", path, "--message-format=short", "--color=never"])
         .map(str::to_owned).collect();
-    Ok(ManifestCommand { cwd, argv, env: Vec::new() })
+    Ok(ManifestCommand { cwd, argv, env: Vec::new(), input: None })
 }
 
 fn cargo_workspace_command(

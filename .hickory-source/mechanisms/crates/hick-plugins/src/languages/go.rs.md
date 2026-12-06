@@ -787,7 +787,7 @@ fn go_check_updates(root: &Path, manifest: &Path, source: &str)
         "off"
     };
     argv.push("all".into());
-    Ok(Some(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())] }))
+    Ok(Some(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())], input: None }))
 }
 
 fn go_update_report_command(root: &Path, manifest: &Path, source: &str)
@@ -875,7 +875,7 @@ fn go_project_command(root: &Path, path: &Path, source: &str, arguments: &[&str]
         argv.push("./...".into());
         "off"
     };
-    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())] })
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())], input: None })
 }
 
 fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -1029,6 +1029,7 @@ fn go_workspace_download(root: &Path, manifest: &Path, source: &str)
         cwd: cwd.to_owned(),
         argv: ["go", "mod", "download"].into_iter().map(str::to_owned).collect(),
         env: vec![("GOWORK".into(), workfile.into())],
+        input: None,
     }))
 }
 </storycode:copy>

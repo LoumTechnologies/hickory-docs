@@ -654,6 +654,7 @@ fn eslint_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestComman
         cwd: directory.to_owned(),
         argv,
         env: vec![("FORCE_COLOR".into(), "0".into())],
+        input: None,
     })
 }
 

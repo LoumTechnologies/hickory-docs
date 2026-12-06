@@ -303,7 +303,7 @@ fn php_test_suite(manifest: &Path, source: &str) -> anyhow::Result<ManifestComma
     let env = composer_execution_environment(manifest, cwd, &vendor, &saved.config)?;
     let argv = ["composer", "run-script", "--no-interaction", "--no-plugins", "test"]
         .map(str::to_owned).to_vec();
-    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env })
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env, input: None })
 }
 
 fn composer_packages(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
@@ -446,6 +446,7 @@ fn composer_command(
             .chain(["--no-interaction", "--no-scripts", "--no-plugins"])
             .map(str::to_owned).collect(),
         env,
+        input: None,
     }))
 }
 </storycode:copy>

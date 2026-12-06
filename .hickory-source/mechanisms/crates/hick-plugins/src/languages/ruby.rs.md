@@ -232,6 +232,7 @@ fn bundled_ruby_command(manifest: &Path, argv: Vec<String>) -> anyhow::Result<Ma
         cwd: directory.to_owned(),
         argv,
         env: vec![("BUNDLE_GEMFILE".into(), gemfile.into())],
+        input: None,
     })
 }
 

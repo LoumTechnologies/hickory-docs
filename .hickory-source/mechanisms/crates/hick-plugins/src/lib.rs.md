@@ -301,11 +301,20 @@ pub struct ManifestCommand {
     pub cwd: std::path::PathBuf,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub input: Option<ManifestCommandInput>,
+}
+
+/// A provider-owned input materialized outside the workspace for one terminal command.
+#[derive(PartialEq, Eq)]
+pub struct ManifestCommandInput {
+    pub flag: &'static str,
+    pub filename: &'static str,
+    pub contents: &'static str,
 }
 
 impl From<(std::path::PathBuf, Vec<String>)> for ManifestCommand {
     fn from((cwd, argv): (std::path::PathBuf, Vec<String>)) -> Self {
-        Self { cwd, argv, env: Vec::new() }
+        Self { cwd, argv, env: Vec::new(), input: None }
     }
 }
 

@@ -1290,7 +1290,7 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
     } else {
         Vec::new()
     };
-    Ok(ManifestCommand { cwd, argv, env })
+    Ok(ManifestCommand { cwd, argv, env, input: None })
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {

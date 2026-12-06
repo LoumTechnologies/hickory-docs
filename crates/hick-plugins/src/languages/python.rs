@@ -215,7 +215,7 @@ fn python_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestComman
         .unwrap_or_else(|| "ruff".into());
     let mut argv = vec![executable];
     argv.extend(["check", "--no-fix", "--no-cache", "--output-format=concise", "."].map(str::to_owned));
-    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("NO_COLOR".into(), "1".into())] })
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("NO_COLOR".into(), "1".into())], input: None })
 }
 
 const PYTEST_SUITE: AdditionalProjectCommand = AdditionalProjectCommand {

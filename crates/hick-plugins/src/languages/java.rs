@@ -205,6 +205,11 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Test),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Analyze),
                 }],
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
                 diagnostics: gradle_build_diagnostics,
@@ -953,6 +958,29 @@ fn gradle_command_prefix(directory: &Path) -> anyhow::Result<Vec<String>> {
     Ok(vec![runner, "--project-dir".into(), path.into(), "--console=plain".into()])
 }
 
+const GRADLE_CHECKSTYLE_INIT: &str = r#"import org.gradle.api.plugins.quality.Checkstyle
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.register('hickoryAnalyzeCheckstyle') {
+        def checks = root.allprojects.collectMany { project ->
+            project.tasks.withType(Checkstyle).findAll { it.enabled }
+        }
+        checks.each { check ->
+            check.showViolations = true
+            check.outputs.upToDateWhen { false }
+            check.outputs.doNotCacheIf('Hickory needs fresh console findings') { true }
+        }
+        dependsOn(checks)
+        doLast {
+            if (checks.empty) {
+                throw new GradleException('This Gradle build has no enabled Checkstyle tasks.')
+            }
+        }
+    }
+}
+"#;
+
 fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
     let directory = ensure_gradle_settings_selected(config)?;
     let mut argv = gradle_command_prefix(directory)?;
@@ -962,7 +990,14 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         ProjectBuildOperation::Pack => argv.push("assemble".into()),
         ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
         ProjectBuildOperation::Test => argv.push("test".into()),
-        ProjectBuildOperation::Analyze => anyhow::bail!("This Gradle manifest does not expose Analyze"),
+        ProjectBuildOperation::Analyze => {
+            argv.extend(["--no-configuration-cache", "--continue", ":hickoryAnalyzeCheckstyle"].map(str::to_owned));
+            let mut plan = ManifestCommand::from((directory.to_owned(), argv));
+            plan.input = Some(crate::ManifestCommandInput {
+                flag: "--init-script", filename: "hickory-checkstyle.gradle", contents: GRADLE_CHECKSTYLE_INIT,
+            });
+            return Ok(plan);
+        }
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())
@@ -1262,6 +1297,24 @@ mod tests {
         let (_, removed) = project_membership_edit(root, groovy, &saved.manifest_hash,
             "workspace/app/build.gradle", ProjectMemberOperation::Remove).unwrap();
         assert_eq!(removed, "include  ':tools' // keep\r\n");
+    }
+
+    #[test]
+    fn gradle_analyze_plans_a_provider_owned_init_script() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let settings = Path::new("settings.gradle.kts");
+        std::fs::write(root.join(settings), "rootProject.name = \"fixture\"\n").unwrap();
+        let reading = project_membership(&root, settings).unwrap();
+        assert!(reading.can_analyze);
+        let plan = project_members_build_operation(&root, settings, &reading.manifest_hash,
+            None, ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(&plan.argv[4..], ["--no-configuration-cache", "--continue", ":hickoryAnalyzeCheckstyle"]);
+        assert_eq!(plan.input.unwrap().flag, "--init-script");
+        let build = project_members_build_operation(&root, settings, &reading.manifest_hash,
+            None, ProjectBuildOperation::Build).unwrap();
+        assert!(build.input.is_none());
     }
 
     #[test]

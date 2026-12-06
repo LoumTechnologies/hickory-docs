@@ -775,6 +775,7 @@ async fn run_package_update_report(
         anyhow::ensure!(bytes.len() as u64 <= limit, "Package update report exceeded the output limit");
         Ok(bytes)
     }
+    anyhow::ensure!(plan.input.is_none(), "Package update reports cannot stage a terminal command input");
     let (program, arguments) = plan.argv.split_first().context("Missing package update command")?;
     let mut child = tokio::process::Command::new(program).args(arguments).current_dir(&plan.cwd).envs(plan.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
@@ -1119,13 +1120,26 @@ fn start_manifest_command(
         return Err(ApiError::conflict("The workspace changed. Reopen the manifest action."));
     }
     hick_lang::validate_project_path(&request.manifest).map_err(ApiError::bad_request)?;
-    let hick_plugins::ManifestCommand { cwd, argv, env } = plan(&root, std::path::Path::new(&request.manifest), &request.manifest_hash)
+    let hick_plugins::ManifestCommand { cwd, mut argv, env, input } = plan(&root, std::path::Path::new(&request.manifest), &request.manifest_hash)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
         return Err(ApiError::conflict("The workspace changed before starting the command."));
     }
+    // The provider's input is part of the guarded plan. Stage it in a private
+    // directory and hand its lifetime to the terminal before starting the tool.
+    let input = input.map(|input| -> anyhow::Result<_> {
+        use anyhow::Context;
+        let filename = std::path::Path::new(input.filename);
+        anyhow::ensure!(matches!(filename.components().next(), Some(std::path::Component::Normal(_)))
+            && filename.components().count() == 1, "Invalid command input filename");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(filename);
+        std::fs::write(&path, input.contents)?;
+        argv.extend([input.flag.to_owned(), path.to_str().context("Command input path is not UTF-8")?.to_owned()]);
+        Ok(directory)
+    }).transpose().map_err(|error| ApiError::internal(format!("Could not prepare the command input: {error:#}")))?;
     let title = format!("{action} · {}", request.manifest);
-    let session = state.terminals.open_with_env(hick_term::SessionSpec { title, cwd, argv, monitor: false }, &env)
+    let session = state.terminals.open_with_command_input(hick_term::SessionSpec { title, cwd, argv, monitor: false }, &env, input)
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     Ok(Json(json!(session.summary())))
 }
