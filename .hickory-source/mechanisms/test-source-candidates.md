@@ -3,7 +3,7 @@
 
 For language-provider maintainers adding source test discovery without executing project code.
 
-Source-adjacent controls need facts from the source currently being edited. Runner discovery is an explicit operation because collecting tests can execute project code. Language capabilities therefore provide a separate source detector beside their command planner. Tree-sitter recognizes declarations/calls for Python, Rust and JavaScript/TypeScript without matching examples inside strings or comments. C# and Go retain explicitly heuristic recognition. Dynamic or escaped JavaScript names require runner discovery instead of inventing a concrete test filter. Every candidate has a UTF-16 source position and a confidence; none is execution evidence. Bound input and candidate counts, and retain incomplete-syntax/heuristic notices.
+Source-adjacent controls need facts from the source currently being edited. Runner discovery is an explicit operation because collecting tests can execute project code. Language capabilities therefore provide a separate source detector beside their command planner. Tree-sitter recognizes declarations/calls for Python, Rust and JavaScript/TypeScript without matching examples inside strings or comments. C# and Go use registered syntax grammars for source candidates. Dynamic or escaped JavaScript names require runner discovery instead of inventing a concrete test filter. Every candidate has a UTF-16 source position and a confidence; none is execution evidence. Bound input and candidate counts, and retain incomplete-syntax/heuristic notices.
 
 ## Name what source can establish
 
@@ -604,13 +604,13 @@ A static modifier call can provide a filter. Parameterized/escaped names require
     fn empty_script_names_need_runner_discovery_but_whitespace_filters_stay_literal(){let scan=javascript("javascript","test('',()=>{});test('   ',()=>{});").unwrap();assert_eq!(scan.candidates.len(),2);assert!(scan.candidates[0].name_filter.is_none());assert_eq!(scan.candidates[1].name_filter.as_deref(),Some("   "));}
 </ui:copy>
 
-## Read C# method attributes and keep Go text recognition explicit
+## Read C# attributes and Go test signatures
 
 Use the C# grammar to attach attributes to their method. An example inside a
 comment or string has no method node. The attribute's final identifier allows
 qualified names and the conventional `Attribute` suffix. Syntax can identify a
-declaration while the runner still verifies its actual test identity. Go's
-text recognition provides heuristic candidates and reports incomplete syntax.
+declaration while the runner still verifies its actual test identity. Go validates the function signature and resolves the literal testing import
+before giving a candidate a runner name.
 
 <ui:copy id="test-source-text-candidates">
 fn csharp_test(node: Node<'_>, source: &str) -> Option<Found> {
@@ -648,53 +648,75 @@ fn csharp_test(node: Node<'_>, source: &str) -> Option<Found> {
     Some(result)
 }
 
-fn go_candidates(source: &str) -> Result<CandidateScan, String> {
-    if source.len() > 2 * 1024 * 1024 {
-        return Err("Source test analysis supports up to 2 MiB. Use runner discovery.".into());
-    }
-    let mut found = vec![];
-    let mut offset = 0;
-    let mut block_comment = false;
-    let mut raw_string = false;
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let blocked = block_comment || raw_string || trimmed.starts_with("//");
-        if trimmed.contains("/*") {
-            block_comment = true;
-        }
-        if trimmed.contains("*/") {
-            block_comment = false;
-        }
-        if line.bytes().filter(|byte| *byte == b'`').count() % 2 == 1 {
-            raw_string = !raw_string;
-        }
-        if !blocked {
-            let name = trimmed
-                .strip_prefix("func")
-                .filter(|tail| tail.starts_with(char::is_whitespace))
-                .and_then(|tail| tail.trim_start().split_once('('))
-                .filter(|(_, args)| {
-                    args.split(')').next().is_some_and(|args| {
-                        args.split_whitespace().collect::<String>().contains("*testing.T")
-                    })
-                })
-                .map(|(name, _)| name.trim())
-                .filter(|name| {
-                    name.starts_with("Test") && name.len() > 4
-                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                });
-            if let Some(name) = name {
-                found.push(Found {
-                    byte: offset + line.find(name).unwrap_or(0),
-                    name: name.into(),
-                    filter: Some(name.into()),
-                    confidence: Confidence::Heuristic,
-                });
+pub(crate) fn go_test_name(name: &str) -> bool {
+    name.strip_prefix("Test").is_some_and(|suffix| {
+        suffix.chars().next().is_none_or(|first| !first.is_lowercase())
+            && suffix.chars().all(|character| character == '_' || character.is_alphanumeric())
+    })
+}
+
+fn go_testing_imports<'a>(root: Node<'_>, source: &'a str) -> std::collections::HashSet<&'a str> {
+    let mut cursor = root.walk();
+    let mut pending = root.named_children(&mut cursor).filter(|node| node.kind() == "import_declaration").collect::<Vec<_>>();
+    let mut names = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "import_declaration" | "import_spec_list" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
             }
+            "import_spec" if node.child_by_field_name("path").and_then(|path| text(path, source))
+                .is_some_and(|path| matches!(path, "\"testing\"" | "`testing`")) =>
+            {
+                let name = node.child_by_field_name("name").and_then(|name| text(name, source)).unwrap_or("testing");
+                if name != "_" { names.insert(name); }
+            }
+            _ => {}
         }
-        offset += line.len();
     }
-    finish(source, found, false, vec!["Text-recognized candidates only. Use explicit runner discovery to confirm test identities.".into()])
+    names
+}
+
+fn go_test(node: Node<'_>, source: &str, imports: &std::collections::HashSet<&str>) -> Option<Found> {
+    if node.kind() != "function_declaration" || node.child_by_field_name("type_parameters").is_some() {
+        return None;
+    }
+    if let Some(result) = node.child_by_field_name("result") {
+        let mut cursor = result.walk();
+        if result.kind() != "parameter_list" || result.named_children(&mut cursor).any(|child| !child.is_extra()) {
+            return None;
+        }
+    }
+    let candidate = named(node, source)?;
+    if !go_test_name(&candidate.name) {
+        return None;
+    }
+    let parameters = node.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let mut declarations = parameters.named_children(&mut cursor).filter(|child| !child.is_extra());
+    let parameter = declarations.next()?;
+    if parameter.kind() != "parameter_declaration" || declarations.next().is_some() {
+        return None;
+    }
+    let mut cursor = parameter.walk();
+    if parameter.children_by_field_name("name", &mut cursor).nth(1).is_some() {
+        return None;
+    }
+    let pointer = parameter.child_by_field_name("type")?;
+    if pointer.kind() != "pointer_type" {
+        return None;
+    }
+    let mut cursor = pointer.walk();
+    let target = pointer.named_children(&mut cursor).find(|child| !child.is_extra())?;
+    let valid = match target.kind() {
+        "qualified_type" => {
+            let package = text(target.child_by_field_name("package")?, source)?;
+            imports.contains(package) && text(target.child_by_field_name("name")?, source)? == "T"
+        }
+        "type_identifier" => imports.contains(".") && text(target, source)? == "T",
+        _ => false,
+    };
+    valid.then_some(candidate)
 }
 pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
     if language == "csharp" {
@@ -769,14 +791,23 @@ pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
     }
     finish(source, found, false, vec!["Text-recognized .NET test declarations; use runner discovery to confirm identities.".into()])
 }
-pub fn go(_language: &str, source: &str) -> Result<CandidateScan, String> {
-    go_candidates(source)
+pub fn go(language: &str, source: &str) -> Result<CandidateScan, String> {
+    let tree = parse_candidate_tree(source, &source_grammar(language)?)?;
+    let root = tree.root_node();
+    let imports = go_testing_imports(root, source);
+    let mut cursor = root.walk();
+    let candidates = root.named_children(&mut cursor)
+        .filter_map(|node| go_test(node, source, &imports)).take(10001).collect();
+    let complete = !root.has_error();
+    finish(source, candidates, complete, if complete { vec![] } else {
+        vec!["Source has syntax errors; Go test declarations may be incomplete.".into()]
+    })
 }
 </ui:copy>
 
 ### Keep fallback confidence and refusal visible
 
-Text-only recognition must never claim a complete syntax-backed catalog. C# marks come from method attributes and exclude quoted and commented examples. Go signatures carry heuristic confidence. Unsupported languages and oversized inputs return next steps.
+Text-only recognition must never claim a complete syntax-backed catalog. C# marks come from method attributes and exclude quoted and commented examples. Go test signatures can span lines and use a literal aliased or dot import. Unsupported languages and oversized inputs return next steps.
 
 <ui:copy id="test-source-heuristic-witness">
     #[test]
@@ -803,16 +834,38 @@ Text-only recognition must never claim a complete syntax-backed catalog. C# mark
     }
 
     #[test]
-    fn fallback_candidates_remain_heuristic_and_admission_is_bounded() {
-        let go=detect("go","var sample = `\nfunc TestFake(t *testing.T) {}\n`\nfunc\tTestReal(t *testing.T) {}\nfunc TestMain(m *testing.M) {}\n").unwrap();
-        assert_eq!(
-            go.candidates
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            ["TestReal"]
-        );
-        assert!(!go.syntax_complete);
+    fn go_candidates_bind_multiline_signatures_to_the_testing_import() {
+        let source = r#"package fixture
+import (
+    checks "testing"
+    other "example.org/other"
+)
+var sample = `
+func TestQuoted(t *checks.T) {}
+`
+func Test() {}
+func TestMultiline(
+    t *checks.T,
+) {}
+func TestÉquipe(*checks.T) {}
+func TestWrongPackage(t *other.T) {}
+func TestWrongArity(t, u *checks.T) {}
+func TestWrongReturn(t *checks.T) error { return nil }
+func Testlowercase(t *checks.T) {}
+func TestMain(m *checks.M) {}
+type Receiver int
+func (Receiver) TestMethod(t *checks.T) {}
+"#;
+        let scan = detect("go", source).unwrap();
+        assert!(scan.syntax_complete, "{scan:?}");
+        assert_eq!(scan.candidates.iter().map(|case| (case.name.as_str(), case.line, case.confidence)).collect::<Vec<_>>(),
+            [("TestMultiline", 10, Confidence::Syntax), ("TestÉquipe", 13, Confidence::Syntax)]);
+        let dot = detect("go", "package fixture\nimport . \"testing\"\nfunc Test(*T) {}\n").unwrap();
+        assert_eq!(dot.candidates[0].name_filter.as_deref(), Some("Test"));
+    }
+
+    #[test]
+    fn candidate_admission_is_bounded() {
         assert!(
             detect("unregistered", "")
                 .unwrap_err()

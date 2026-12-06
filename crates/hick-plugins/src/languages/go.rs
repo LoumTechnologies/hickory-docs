@@ -121,10 +121,8 @@ fn test_debug_command(
     use crate::testing::{TestDebugCommand, TestDebugPreparation, nearest};
     let cwd = file.parent().filter(|directory| directory.starts_with(root))
         .ok_or("Choose a Go test source inside the workspace")?;
-    let suffix = name.strip_prefix("Test").ok_or("Choose a named Go test declaration")?;
     if !file.file_name().and_then(|file| file.to_str()).is_some_and(|file| file.ends_with("_test.go"))
-        || !suffix.bytes().next().is_some_and(|first| !first.is_ascii_lowercase())
-        || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || !crate::testing::candidates::go_test_name(name)
     {
         return Err("Choose a nameable Go test in a _test.go file".into());
     }
