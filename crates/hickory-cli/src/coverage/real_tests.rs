@@ -17,7 +17,7 @@ async fn unstable_failed_run_is_readable_but_cannot_authorize_replay() {
     previous.source_changed_during_run = true;
     previous.tests.push(TestResult {
         id: format!("{path}::test_case"),
-        runner_name: None,
+        runner_name: None, failure_location: None,
         duration_ms: None,
         status: "failed".into(),
         output: "original failure".into(),
@@ -1108,6 +1108,8 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
         .find(|test| test["status"] == "failed").unwrap();
     assert_eq!(failed_case["path"], "test_app.py", "{failed_case}");
     assert_eq!(failed_case["line"], 4, "{failed_case}");
+    assert_eq!(failed_case["failure_location"], json!({"path":"test_app.py","line":5}), "{failed_case}");
+    assert_eq!(failed["mappings"]["test_app.py"]["5"], json!({"path":"Tests.md","line":8}));
     assert_eq!(failed["mappings"]["test_app.py"]["4"], json!({"path":"Tests.md","line":7}));
     write_tests(&tests.replace("def test_rejection", "\ndef test_rejection")
         .replace("'WRONG'", "'negative'"));
@@ -1128,9 +1130,8 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
     let changes = comparison["changes"].as_array().unwrap();
     assert!(changes.iter().any(|row| row["id"] == "test_app.py::test_rejection"
         && row["selected"] == "passed" && row["other"] == "failed"), "{comparison}");
-    assert!(changes.iter().any(|row| row["id"] == "test_app.py::test_positive"
-        && row["selected"].is_null() && row["other"] == "passed"
-        && row["other_has_source"] == true), "{comparison}");
+    assert_eq!(comparison["outside_selection"], 1, "{comparison}");
+    assert_eq!(changes.len(), 1, "{comparison}");
     assert_eq!(rerun["tests"][0]["line"], 5, "{rerun}");
     assert_eq!(rerun["mappings"]["test_app.py"]["5"], json!({"path":"Tests.md","line":8}));
     assert_eq!(

@@ -47,6 +47,9 @@ pub(super) fn extend_test_locations(
         if let (Some(path), Some(line)) = (&test.path, test.line.filter(|line| *line > 0)) {
             locations.entry(path.clone()).or_default().push(line);
         }
+        if let Some(location) = &test.failure_location {
+            locations.entry(location.path.clone()).or_default().push(location.line);
+        }
     }
 }
 </storycode:copy>

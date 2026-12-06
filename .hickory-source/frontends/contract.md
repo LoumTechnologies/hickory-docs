@@ -163,7 +163,9 @@ Pytest discovery links collected cases to unique declarations in saved source.
 Parameters keep their native case identities and can share a declaration.
 Pytest coverage results carry the runner's declaration file and line, with
 a link into the saved author when the test is generated from Markdown. A
-failed-only replay captures a new location against the current saved files. A completed
+pytest traceback can also link to its failure line when that file belongs to
+the saved run, including a line in the corresponding Markdown author.
+A failed-only replay captures a new location against the current saved files. A completed
 coverage result also offers **Run this test with coverage** on a retained
 case. Select cases in that results list to run them together with coverage.
 The selection follows the retained run and survives filtering and paging

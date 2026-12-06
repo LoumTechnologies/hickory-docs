@@ -56,10 +56,17 @@ pub struct Config {
     pub manual: BTreeMap<String, ManualProfile>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestFailureLocation {
+    pub path: String,
+    pub line: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestResult {
     pub id: String,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub runner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_location: Option<TestFailureLocation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub status: String,

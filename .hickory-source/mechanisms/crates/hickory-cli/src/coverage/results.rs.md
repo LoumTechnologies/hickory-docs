@@ -26,6 +26,7 @@ fn test(
     TestResult {
         id,
         runner_name: None,
+        failure_location: None,
         duration_ms: None,
         status: status.into(),
         output,
@@ -659,6 +660,22 @@ fn discover_saved_declarations(
     Ok(tests)
 }
 
+// Pytest's native short traceback ends in a file, one-based line, and
+// exception type. Keep this location alongside the JUnit declaration, whose
+// line is zero-based. Other traceback styles can still open the declaration.
+fn pytest_failure_location(trace: &str) -> Option<TestFailureLocation> {
+    let frame = trace.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    frame.match_indices(": ").find_map(|(index, _)| {
+        let (path, line) = frame[..index].rsplit_once(':')?;
+        let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+        let exception = frame[index + 2..].split([':', ' ']).next()?;
+        let python = Path::new(path).extension().and_then(|extension| extension.to_str());
+        (matches!(python, Some("py" | "pyw")) && !exception.is_empty()
+            && exception.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.'))
+            .then(|| TestFailureLocation { path: path.into(), line })
+    })
+}
+
 fn vstest_failure_location(result: roxmltree::Node<'_, '_>, method: &str) -> Option<(String, u32)> {
     let trace = result.descendants().find(|node| node.has_tag_name("StackTrace")
         && node.parent().is_some_and(|parent| parent.has_tag_name("ErrorInfo")))?.text()?;
@@ -977,6 +994,8 @@ fn parse_native(
                     metadata,
                 );
                 case.duration_ms = n.attribute("time").and_then(|time| time.parse().ok()).and_then(seconds_to_milliseconds);
+                case.failure_location = n.children().find(|node| node.has_tag_name("failure") || node.has_tag_name("error"))
+                    .and_then(|node| node.text()).and_then(pytest_failure_location);
                 case
             })
             .collect());

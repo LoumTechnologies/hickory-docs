@@ -481,12 +481,18 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
             onClick={() => setCasePage(visibleCasePage + 1)}>Next test cases</button>
         </div> : (caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
-        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{canRunOne(test) && <input type="checkbox"
+        {shownCases.map(({test,key})=>{
+          const location = test.path ? coverageSourceNavigation(selected,test.path,test.line,discovery) : null;
+          const failure = test.failure_location;
+          const failurePosition = failure ? coverageSourceNavigation(selected,failure.path,failure.line) : null;
+          return <details key={key}><summary>{canRunOne(test) && <input type="checkbox"
           aria-label={`Select ${test.runner_name || test.id}${test.path ? ` · ${test.path}` : ""}`}
           checked={selectedCaseIds.includes(test.id)}
           disabled={pending || selectedCaseIds.length >= maxSelectedCases && !selectedCaseIds.includes(test.id)}
           onClick={event => event.stopPropagation()}
-          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}{failure && <button className="coverage-link" type="button" onClick={() => { void navigate(failure.path,failure.line); }}>
+          {failurePosition?.line ? `Open failure line ${failurePosition.line}` : "Open failure file"}
+        </button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

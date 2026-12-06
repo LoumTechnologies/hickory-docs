@@ -17,24 +17,24 @@ fn source_state(
     }
 }
 pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]) {
-    for test in tests {
-        let Some(path) = test.path.take() else {
-            test.line = None;
-            continue;
-        };
-        let absolute = if Path::new(&path).is_absolute() {
-            PathBuf::from(&path)
+    let resolve = |path: &str| {
+        let absolute = if Path::new(path).is_absolute() {
+            PathBuf::from(path)
         } else {
-            project.join(&path)
+            project.join(path)
         };
-        test.path = absolute
-            .canonicalize()
-            .ok()
-            .filter(|path| path.starts_with(root) && path.is_file())
-            .map(|path| store::relative(root, &path));
+        absolute.canonicalize().ok().filter(|path| path.starts_with(root) && path.is_file())
+            .map(|path| store::relative(root, &path))
+    };
+    for test in tests {
+        test.path = test.path.as_deref().and_then(&resolve);
         if test.path.is_none() || test.line == Some(0) {
             test.line = None;
         }
+        test.failure_location = test.failure_location.take().and_then(|mut location| {
+            location.path = resolve(&location.path)?;
+            Some(location)
+        });
     }
 }
 #[cfg(unix)]
@@ -173,6 +173,7 @@ async fn bind_mtp_locations(
             let mut test = TestResult {
                 id: case["uid"].as_str().and_then(results::mtp_case_id).unwrap_or_default(),
                 runner_name: Some(name.to_owned()),
+                failure_location: None,
                 duration_ms: None,
                 status: "discovered".into(),
                 output: String::new(),
@@ -367,7 +368,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
             let mut artifacts = commands::PrivateArtifacts::new()?;
             let locations = vstest_source_locations(project, manifest, &before, root, scope, &mut artifacts).await?;
             let tests = locations.into_iter().map(|(id, (path, line))| TestResult {
-                id, runner_name:None, duration_ms:None, status:"discovered".into(),
+                id, runner_name:None, failure_location:None, duration_ms:None, status:"discovered".into(),
                 output:String::new(), path:Some(path), line:Some(line), labels:vec![],
             }).collect();
             (tests, String::new(), "runner")
@@ -559,7 +560,7 @@ mod tests {
         std::fs::write(project.join("test.py"), "def test_a(): pass").unwrap();
         let row = |path: &str, line| TestResult {
             id: "case".into(),
-            runner_name: None,
+            runner_name: None, failure_location: None,
             duration_ms: None,
             status: "discovered".into(),
             output: "".into(),
@@ -580,7 +581,9 @@ mod tests {
         assert!(tests[2].line.is_none());
         let outside = tempfile::NamedTempFile::new().unwrap();
         let mut escaped = vec![row(&outside.path().to_string_lossy(), Some(1))];
+        escaped[0].failure_location = Some(TestFailureLocation { path: outside.path().to_string_lossy().into_owned(), line: 1 });
         source_paths(&root, &project, &mut escaped);
+        assert!(escaped[0].failure_location.is_none());
         assert!(escaped[0].path.is_none());
         assert!(escaped[0].line.is_none());
     }
