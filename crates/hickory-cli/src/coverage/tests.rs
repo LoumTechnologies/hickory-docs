@@ -222,6 +222,26 @@ fn csharp_trx_and_rust_results_keep_runner_test_identities() {
     assert_eq!(tests.len(), 3);
     assert_eq!(tests[2].status, "skipped");
 }
+
+#[test]
+fn rust_failure_locations_follow_the_executable_and_require_unique_saved_paths() {
+    let (_temp, root) = project();
+    let member = root.join("member");
+    std::fs::create_dir(&member).unwrap();
+    std::fs::write(root.join("workspace.rs"), "saved workspace source\n").unwrap();
+    std::fs::write(member.join("member.rs"), "saved member source\n").unwrap();
+    std::fs::write(root.join("ambiguous.rs"), "first\n").unwrap();
+    std::fs::write(member.join("ambiguous.rs"), "second\n").unwrap();
+    let output = "\nrunning 1 test\ntest duplicate ... FAILED\n\nfailures:\n\n---- duplicate stdout ----\n\nthread 'duplicate' (1) panicked at workspace.rs:1:2:\nfirst panic\n\nfailures:\n    duplicate\n\ntest result: FAILED.\n\nrunning 2 tests\ntest duplicate ... FAILED\ntest ambiguous ... FAILED\n\nfailures:\n\n---- duplicate stdout ----\n\nthread 'duplicate' (2) panicked at member.rs:1:4:\nsecond panic\n\n---- ambiguous stdout ----\nthread 'ambiguous' panicked at ambiguous.rs:1:4:\nambiguous panic\n\nfailures:\n\ntest result: FAILED.\n";
+    let mut tests = results::parse("rust", "", output, &Config::default(), &member).unwrap();
+    let saved = store::snapshot(&root).unwrap();
+    results::bind_rust_failure_locations(&root, &member, &saved, &mut tests);
+    assert_eq!(tests.len(), 3);
+    assert_eq!(json!(tests[0].failure_location), json!({"path":"workspace.rs","line":1}));
+    assert_eq!(json!(tests[1].failure_location), json!({"path":"member/member.rs","line":1}));
+    assert!(!tests[0].output.contains("second panic") && !tests[1].output.contains("first panic"));
+    assert!(tests[2].failure_location.is_none());
+}
 #[test]
 fn javascript_results_and_discovery_preserve_full_names() {
     let (_temp, root) = project();

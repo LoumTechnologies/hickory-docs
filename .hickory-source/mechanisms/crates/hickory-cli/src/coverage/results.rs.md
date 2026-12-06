@@ -887,36 +887,80 @@ pub(super) fn parse_mtp(
     parse_native("csharp", raw, output, metadata, project, true, uid_selection)
 }
 
+// Libtest repeats its failure sections for each test executable. Scope
+// captured output to that executable before pairing it by test name.
+fn rust_results(output: &str, metadata: &Config) -> Vec<TestResult> {
+    let lines = output.lines().collect::<Vec<_>>();
+    let mut results = Vec::new();
+    for suite in lines.split(|line| line.starts_with("test result: ")) {
+        let capture_start = suite.iter().position(|line| *line == "failures:").unwrap_or(suite.len());
+        let mut captures = BTreeMap::<&str, Vec<&str>>::new();
+        let mut active = None;
+        for &row in suite.get(capture_start + 1..).unwrap_or_default() {
+            if row == "failures:" {
+                break;
+            }
+            if let Some(name) = row.strip_prefix("---- ").and_then(|head| head.strip_suffix(" stdout ----")) {
+                active = Some(name);
+                continue;
+            }
+            if let Some(name) = active {
+                captures.entry(name).or_default().push(row);
+            }
+        }
+        results.extend(suite[..capture_start].iter().filter_map(|row| {
+            let (id, status) = row.strip_prefix("test ")?.rsplit_once(" ... ")?;
+            let status = match status {
+                "ok" => "passed",
+                "FAILED" => "failed",
+                ignored if ignored.starts_with("ignored") => "skipped",
+                _ => return None,
+            };
+            let output = if status == "failed" {
+                captures.remove(id).map(|rows| rows.join("\n")).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Some(test(id.into(), status, output, None, None, metadata))
+        }));
+    }
+    results
+}
+
+pub(super) fn bind_rust_failure_locations(
+    root: &Path, project: &Path, saved: &BTreeMap<String, String>, tests: &mut [TestResult],
+) {
+    for test in tests.iter_mut().filter(|test| test.status == "failed") {
+        test.failure_location = test.output.lines().find_map(|row| {
+            let (_, position) = row.trim().strip_prefix("thread '")?.split_once(" panicked at ")?;
+            let (position, column) = position.strip_suffix(':')?.rsplit_once(':')?;
+            column.parse::<u32>().ok().filter(|column| *column > 0)?;
+            let (file, line) = position.rsplit_once(':')?;
+            let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+            let file = Path::new(file);
+            if file.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                return None;
+            }
+            // Cargo can report either a member-relative path or a workspace-
+            // relative path. A lookup with two saved meanings stays unlinked.
+            let paths = [root, project].into_iter()
+                .filter_map(|directory| discovery::source_path(root, directory, file))
+                .filter(|path| saved.contains_key(path))
+                .collect::<std::collections::BTreeSet<_>>();
+            if paths.len() != 1 {
+                return None;
+            }
+            Some(TestFailureLocation { path: paths.into_iter().next()?, line })
+        });
+    }
+}
+
 fn parse_native(
     language: &str, raw: &str, output: &str, metadata: &Config, project: &Path, mtp: bool,
     uid_selection: bool,
 ) -> Result<Vec<TestResult>> {
     if language == "rust" {
-        return Ok(output
-            .lines()
-            .filter_map(|row| {
-                let row = row.strip_prefix("test ")?;
-                let (id, status) = row.rsplit_once(" ... ")?;
-                let status = match status {
-                    "ok" => "passed",
-                    "FAILED" => "failed",
-                    s if s.starts_with("ignored") => "skipped",
-                    _ => return None,
-                };
-                Some(test(
-                    id.into(),
-                    status,
-                    if status == "failed" {
-                        output.into()
-                    } else {
-                        String::new()
-                    },
-                    None,
-                    None,
-                    metadata,
-                ))
-            })
-            .collect());
+        return Ok(rust_results(output, metadata));
     }
     if uses_busted_luacov(language) || uses_minitest_coverage(language) {
         return structured_cases(raw, metadata, false);

@@ -458,6 +458,8 @@ async fn collect(
             results::bind_go_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
         } else if vstest {
             results::bind_dotnet_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
+        } else if record.language == "rust" {
+            results::bind_rust_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
         }
         for test in &mut tests {
             test.failure_location = test.failure_location.take()

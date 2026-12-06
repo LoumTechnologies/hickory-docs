@@ -167,6 +167,9 @@ pytest traceback can also link to its failure line when that file belongs to
 the saved run, including a line in the corresponding Markdown author.
 Jest and Vitest failure links use the first reported stack frame that resolves
 to a saved workspace file.
+Rust coverage keeps the failure output for each test executable and name,
+and links its reported panic to a saved source file when the path resolves
+uniquely in the package or workspace.
 A failed-only replay captures a new location against the current saved files. A completed
 coverage result also offers **Run this test with coverage** on a retained
 case. Select cases in that results list to run them together with coverage.

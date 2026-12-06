@@ -1063,8 +1063,13 @@ async fn cargo_coverage_preserves_explicit_workspace_and_member_scope() {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.toml"),
             format!("[package]\nname = '{package}'\nversion = '0.0.0'\nedition = '2024'\n")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), format!(
-            "pub fn meaning() -> u32 {{ 42 }}\n#[test]\nfn test_{package}() {{ assert_eq!(meaning(), {expected}); }}\n")).unwrap();
+        let source = format!(
+            "pub fn meaning() -> u32 {{ 42 }}\n#[test]\nfn test_{package}() {{\n    assert_eq!(meaning(), {expected});\n}}\n");
+        std::fs::write(dir.join("src/lib.rs"), &source).unwrap();
+        if package == "second" {
+            let author = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Tests\n<h:file path=\"src/lib.rs\">\n{source}</h:file>\n</h:doc>\n");
+            std::fs::write(dir.join("Tests.md"), author).unwrap();
+        }
     }
     let run = |action, path| dispatch(&root, req(json!({"action":action,"path":path,"language":"rust"})));
     let workspace = run("discover", "Cargo.toml").await.unwrap();
@@ -1079,6 +1084,9 @@ async fn cargo_coverage_preserves_explicit_workspace_and_member_scope() {
     assert_eq!(all["status"], "failed", "{all}");
     assert_eq!(all["tests"].as_array().unwrap().len(), 2, "{all}");
     assert!(all["evidence"]["report"]["files"].get("first/src/lib.rs").is_some(), "{all}");
+    let failure = all["tests"].as_array().unwrap().iter().find(|test| test["id"] == "test_second").unwrap();
+    assert_eq!(failure["failure_location"], json!({"path":"second/src/lib.rs","line":4}), "{failure}");
+    assert_eq!(all["mappings"]["second/src/lib.rs"]["4"], json!({"path":"second/Tests.md","line":7}));
     let queued = run("run", manifest).await.unwrap();
     let selected = finished(&root, queued["id"].as_str().unwrap()).await;
     assert_eq!(selected["status"], "failed", "{selected}");
@@ -1092,6 +1100,8 @@ async fn cargo_coverage_preserves_explicit_workspace_and_member_scope() {
     assert_eq!(rerun["manifest"], manifest);
     assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
     assert_eq!(rerun["tests"][0]["id"], "test_second");
+    assert_eq!(rerun["tests"][0]["failure_location"], failure["failure_location"], "{rerun}");
+    assert_eq!(rerun["mappings"]["second/src/lib.rs"]["4"], json!({"path":"second/Tests.md","line":7}));
 }
 
 #[cfg(unix)]
