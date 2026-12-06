@@ -74,7 +74,8 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
   let delayed: Promise<CoverageRun> | undefined;
   const surface = client(async body => {
     if (body.action === "list") return {runs:[selected, other]};
-    if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,changes:[
+    if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,
+      timings:{measured:1,changes:[{id:"timed",name:"Timed test",selected_ms:145,other_ms:25}]},changes:[
       {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
       {id:"absent",name:"Other test",selected:null,other:"passed",other_has_source:true},
     ]};
@@ -87,6 +88,8 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
   fireEvent.click(screen.getByRole("button",{name:"Compare test outcomes"}));
   expect(await screen.findByText(/The runs used different saved sources/)).toBeTruthy();
   expect(screen.getByText(/Fixed test · Other: failed → Selected: passed/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Timing differences (1 of 1 measured passing cases)"));
+  expect(screen.getByText("Timed test · 120 ms slower (25 → 145 ms)")).toBeTruthy();
   expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
   expect(surface.call).toHaveBeenCalledWith({action:"compare",id:selected.id,other:other.id,metric:"tests"});
   expect(screen.queryByRole("button",{name:"Open selected source for Other test"})).toBeNull();

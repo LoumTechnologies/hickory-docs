@@ -92,7 +92,9 @@ Test outcome comparison pairs unique native case identities from the same
 saved project and runner version. It can compare different saved revisions
 and reports a case missing on one side as unobserved. A changed case can
 open its captured source from either run when that run has a location. Each
-link uses the corresponding run's saved source hash.
+link uses the corresponding run's saved source hash. Timing comparison
+shows the largest elapsed differences first for cases that passed with
+reported timings in both runs.
 
 A stable discovery listing can link any provider's reported test location to
 its unique saved Markdown author. Competing authors leave the link on the

@@ -1206,6 +1206,35 @@ fn python_junit_retains_failure_identity_and_source() {
     assert!(tests[0].output.contains("expected rejection"));
     assert_eq!(tests[1].status, "skipped");
 }
+
+#[test]
+fn test_comparison_pairs_only_measured_passing_durations() {
+    let (_temp, root) = project();
+    let mut selected = store::new_record(&root, &root, &req(json!({"action":"run","language":"python"}))).unwrap();
+    selected.status = "completed".into();
+    selected.identity.collector = "pytest-cov".into();
+    let mut other = selected.clone();
+    let cases = |slow, fast, failed, missing: &str| {
+        let xml = format!(r#"<testsuite>
+            <testcase name="slow" time="{slow}"/>
+            <testcase name="fast" time="{fast}"/>
+            <testcase name="failed" time="{failed}"><failure/></testcase>
+            <testcase name="missing" {missing}/>
+            <testcase name="unchanged" time="0"/>
+        </testsuite>"#);
+        results::parse("python", &xml, "", &Config::default(), &root).unwrap()
+    };
+    selected.tests = cases("0.401", "0.012", "5", "");
+    other.tests = cases("0.100", "0.020", "1", "time=\"0.075\"");
+    let comparison = results::compare_tests(&root, &selected, &other).unwrap();
+    assert_eq!(comparison["timings"]["measured"], 3);
+    let rows = comparison["timings"]["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["selected_ms"], 401);
+    assert_eq!(rows[0]["other_ms"], 100);
+    assert_eq!(rows[1]["selected_ms"], 12);
+    assert_eq!(rows[1]["other_ms"], 20);
+}
 </storycode:copy>
 <a id="f-41d8c4218d5b-csharp_trx_and_rust_results_keep_runner_test_identities"></a>
 ### `csharp_trx_and_rust_results_keep_runner_test_identities`

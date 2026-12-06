@@ -461,6 +461,8 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
     let ids = left.keys().chain(right.keys()).copied().collect::<std::collections::BTreeSet<_>>();
     let mut unchanged = 0;
     let mut changes = Vec::new();
+    let mut timings = Vec::new();
+    let mut measured = 0;
     for id in ids {
         let selected_case = left.get(id).copied();
         let other_case = right.get(id).copied();
@@ -468,13 +470,28 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
         let other_status = other_case.map(|test| &test.status);
         if selected_status == other_status {
             unchanged += 1;
+            if let (Some(left), Some(right)) = (selected_case, other_case)
+                && left.status == "passed"
+                && let (Some(selected_ms), Some(other_ms)) = (left.duration_ms, right.duration_ms)
+            {
+                measured += 1;
+                if selected_ms != other_ms {
+                    let name = left.runner_name.as_deref().unwrap_or(id);
+                    timings.push((selected_ms.abs_diff(other_ms), id, json!({
+                        "id":id,"name":name,"selected_ms":selected_ms,"other_ms":other_ms
+                    })));
+                }
+            }
             continue;
         }
         let name = selected_case.or(other_case).and_then(|test| test.runner_name.as_deref()).unwrap_or(id);
         changes.push(json!({"id":id,"name":name,"selected":selected_status,"other":other_status,
             "other_has_source":other_case.is_some_and(|test| test.path.is_some())}));
     }
+    timings.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(right.1)));
+    let timings = timings.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>();
     Ok(json!({"kind":"tests","unchanged":unchanged,"changes":changes,
+        "timings":{"measured":measured,"changes":timings},
         "same_source":selected.identity.source_hashes == other.identity.source_hashes}))
 }
 
