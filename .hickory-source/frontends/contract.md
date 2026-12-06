@@ -753,6 +753,10 @@ characters. An error in generated Python can also open its authored Markdown.
 using the project environment’s executable when available. It disables
 automatic fixes and reports findings with verified source selections in
 Problems when Ruff supplies a valid range.
+**Workspace package vulnerabilities** uses an installed uv with audit
+support to check the current lockfile for the whole uv workspace, including
+when launched from a member. It reports findings in Terminal without
+updating the lockfile or installing dependencies.
 
 **Test** on `pyproject.toml`, `pytest.ini`, or `.pytest.ini` runs pytest
 from the selected project directory. It uses the configured uv interpreter

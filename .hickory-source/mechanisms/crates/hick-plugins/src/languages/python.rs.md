@@ -84,9 +84,18 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, _, _| python_pack(manifest),
                 }, PYTEST_SUITE, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, source| {
+                        let choices = uv_manages_project(source)?.then(|| ProjectBuildConfiguration {
+                            configuration: "Workspace package vulnerabilities".into(),
+                            platform: "uv".into(), framework: None,
+                        });
+                        Ok(choices.into_iter().collect())
+                    }),
                     available: |_| true,
-                    command: |root, manifest, _, _| python_analyze(root, manifest),
+                    command: |root, manifest, source, choice| match choice {
+                        Some(_) => uv_audit(root, manifest, source),
+                        None => python_analyze(root, manifest),
+                    },
                 }],
                 diagnostics: python_project_diagnostics,
                 source_extensions: &["py", "pyi"],
@@ -867,6 +876,11 @@ existing lock to stay unchanged and uses installed Python. Its terminal output
 pairs the locked version with the latest version available from the configured
 index.
 
+The uv audit and update checks share the project discovery and linked-path
+checks. Audit targets the whole locked workspace even when launched from a
+member. The Analyze label names that scope, and uv refuses a lockfile that
+would need to change before an audit.
+
 <storycode:copy id="python-uv-package-restore">
 fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
     -> anyhow::Result<Option<ManifestCommand>>
@@ -894,6 +908,44 @@ fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
 fn uv_check_updates(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<ManifestCommand>>
 {
+    let Some((owner, member)) = uv_checked_project(root, manifest, source)? else { return Ok(None) };
+    let project = owner.to_str().ok_or_else(|| anyhow::anyhow!("The uv project path is not UTF-8"))?;
+    let mut argv = ["uv", "tree", "--locked", "--outdated", "--no-build", "--no-python-downloads",
+        "--project", project].map(str::to_owned).to_vec();
+    if let Some(member) = member {
+        argv.extend(["--package".into(), member]);
+    }
+    Ok(Some((owner, argv).into()))
+}
+
+fn uv_audit(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+
+    let (owner, _) = uv_checked_project(root, manifest, source)?
+        .context("Choose a uv-managed project with a lockfile inside this workspace")?;
+    anyhow::ensure!(owner.join("uv.lock").is_file(), "Create uv.lock before running the workspace audit");
+    let project = owner.to_str().context("The uv project path is not UTF-8")?;
+    // uv audit operates on the workspace's universal lock, even when invoked
+    // from a member. Bind it explicitly to the same owner used for updates.
+    let argv = ["uv", "audit", "--locked", "--no-build", "--no-python-downloads",
+        "--preview-features", "audit-command", "--project", project]
+        .map(str::to_owned).to_vec();
+    Ok((owner, argv).into())
+}
+
+fn uv_manages_project(source: &str) -> anyhow::Result<bool> {
+    let saved: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
+    Ok(uv_project_is_managed(&saved))
+}
+
+fn uv_project_is_managed(saved: &toml::Value) -> bool {
+    saved.get("tool").and_then(|tool| tool.get("uv")).and_then(|uv| uv.get("managed"))
+        .and_then(toml::Value::as_bool) != Some(false)
+}
+
+fn uv_checked_project(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Option<String>)>>
+{
     use anyhow::Context;
     use hick_project_env::providers::uv;
     let folder = manifest.parent().context("Missing Python project directory")?;
@@ -902,9 +954,7 @@ fn uv_check_updates(root: &Path, manifest: &Path, source: &str)
         return Ok(None);
     };
     let saved: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
-    if saved.get("tool").and_then(|tool| tool.get("uv")).and_then(|uv| uv.get("managed"))
-        .and_then(toml::Value::as_bool) == Some(false)
-    {
+    if !uv_project_is_managed(&saved) {
         return Ok(None);
     }
     let member = if folder == owner {
@@ -921,15 +971,9 @@ fn uv_check_updates(root: &Path, manifest: &Path, source: &str)
     };
     for entry in ["uv.lock", "uv.toml"] {
         anyhow::ensure!(!owner.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
-            "uv update checks cannot use a linked {entry}");
+            "uv package checks cannot use a linked {entry}");
     }
-    let project = owner.to_str().context("The uv project path is not UTF-8")?;
-    let mut argv = ["uv", "tree", "--locked", "--outdated", "--no-build", "--no-python-downloads",
-        "--project", project].map(str::to_owned).to_vec();
-    if let Some(member) = member {
-        argv.extend(["--package".into(), member]);
-    }
-    Ok(Some((owner, argv).into()))
+    Ok(Some((owner, member)))
 }
 </storycode:copy>
 
@@ -1321,6 +1365,30 @@ package = false
         assert!(project_package_check_updates(&root, manifest, hash).is_err());
         std::fs::write(root.join(manifest), format!("{source}\n[tool.uv]\nmanaged = false\n")).unwrap();
         assert!(!project_packages(&root, manifest).unwrap().can_restore);
+    }
+
+    #[test]
+    fn uv_audit_uses_the_owner_lock_for_a_workspace_member() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("members/worker/pyproject.toml");
+        std::fs::create_dir_all(root.join(manifest.parent().unwrap())).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[tool.uv.workspace]\nmembers = ['members/*']\n").unwrap();
+        std::fs::write(root.join(manifest), "[project]\nname = 'worker'\nversion = '1.0.0'\n").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+            .find(|choice| choice.configuration == "Workspace package vulnerabilities").unwrap();
+        let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(choice), ProjectBuildOperation::Analyze);
+        assert!(plan().is_err());
+        let lock = root.join("uv.lock");
+        std::fs::write(&lock, "version = 1\n").unwrap();
+        let command = plan().unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(command.argv, ["uv", "audit", "--locked", "--no-build", "--no-python-downloads",
+            "--preview-features", "audit-command", "--project", root.to_str().unwrap()]);
+        assert!(!root.join(".venv").exists());
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "version = 1\n");
     }
 
     #[test]
