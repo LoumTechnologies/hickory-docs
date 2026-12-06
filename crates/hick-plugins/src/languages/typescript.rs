@@ -483,7 +483,7 @@ fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage
     Ok(packages)
 }
 
-// npm package manifests register artifact actions independently of the
+// Node package manifests register test and artifact actions independently of the
 // TypeScript compiler project interface.
 pub static NPM_ARTIFACTS: Plugin = Plugin {
     id: "npm-artifacts",
@@ -509,6 +509,11 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                     configurations: None,
                     available: npm_can_pack,
                     command: |root, manifest, source, _| npm_pack(root, manifest, source),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: node_can_run_suite,
+                    command: |root, manifest, source, _| node_test_suite(root, manifest, source),
                 }],
                 diagnostics: |_| Vec::new(),
                 source_extensions: &[],
@@ -564,6 +569,52 @@ fn npm_pack(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Manife
         argv.extend(["--workspaces=false", "--", "."].map(str::to_owned));
         directory.to_owned()
     };
+    Ok((cwd, argv).into())
+}
+
+fn has_node_test_script(saved: &serde_json::Value) -> bool {
+    saved.pointer("/scripts/test").and_then(serde_json::Value::as_str)
+        .is_some_and(|script| !script.trim().is_empty())
+}
+
+fn node_can_run_suite(source: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(source.trim_start_matches('\u{feff}'))
+        .is_ok_and(|saved| has_node_test_script(&saved)
+            && matches!(hick_project_env::providers::node::resolve(&saved, |_| false),
+                Ok(None | Some("npm" | "pnpm" | "yarn" | "bun"))))
+}
+
+fn node_test_suite(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    use hick_project_env::{Provider, providers::node};
+
+    let directory = manifest.parent().context("Missing JavaScript package directory")?;
+    let saved: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    anyhow::ensure!(has_node_test_script(&saved), "Test needs a saved package.json test script");
+    let selected = node::resolve(&saved, |lock| directory.join(lock).symlink_metadata().is_ok())
+        .map_err(|_| anyhow::anyhow!("The package has conflicting package manager declarations"))?;
+    let owner = node::Node.detects(directory).and_then(|project| node::member_owner(&project, root));
+    if let Some(owner) = &owner {
+        read_project_manifest(root, owner.root.join("package.json").strip_prefix(root)?)?;
+    }
+    let manager = selected.or_else(|| owner.as_ref().map(|owner| owner.manager.as_str())).unwrap_or("npm");
+    let mut argv = vec![manager.to_owned()];
+    let cwd = match manager {
+        "npm" => {
+            argv.push("--global=false".into());
+            if let Some(owner) = owner {
+                let target = directory.to_str().context("The npm package directory is not UTF-8")?;
+                argv.extend(["--workspace", target, "--include-workspace-root=false"].map(str::to_owned));
+                owner.root
+            } else {
+                argv.push("--workspaces=false".into());
+                directory.to_owned()
+            }
+        }
+        "pnpm" | "yarn" | "bun" => directory.to_owned(),
+        _ => anyhow::bail!("The package's manager does not offer a supported Test command"),
+    };
+    argv.extend(["run".into(), "test".into()]);
     Ok((cwd, argv).into())
 }
 
@@ -847,6 +898,49 @@ fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn node_test_uses_the_saved_script_and_workspace_package() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("packages/with spaces/package.json");
+        let directory = root.join(manifest.parent().unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(root.join("package.json"),
+            r#"{"name":"root","packageManager":"npm@11.0.0","workspaces":["packages/*"]}"#).unwrap();
+        let source = r#"{"name":"fixture","scripts":{"test":"node --test"}}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test && !reading.can_build && !reading.can_pack);
+        let test = |hash| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Test);
+        let plan = test(&reading.manifest_hash).unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(plan.argv, ["npm", "--global=false", "--workspace", directory.to_str().unwrap(),
+            "--include-workspace-root=false", "run", "test"]);
+        assert!(!project_membership(&root, Path::new("package.json")).unwrap().can_test);
+        std::fs::write(root.join(manifest), source.replace("node --test", " ")).unwrap();
+        assert!(!project_membership(&root, manifest).unwrap().can_test);
+        assert!(test(&reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn node_test_honors_package_manager_and_rejects_conflicting_locks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("package.json");
+        for manager in ["pnpm", "yarn", "bun"] {
+            let source = format!(r#"{{"packageManager":"{manager}@1.0.0","scripts":{{"test":"node --test"}}}}"#);
+            std::fs::write(root.join(manifest), source).unwrap();
+            let reading = project_membership(&root, manifest).unwrap();
+            let test = || project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test);
+            let plan = test().unwrap();
+            assert_eq!(plan.cwd, root);
+            assert_eq!(plan.argv, [manager, "run", "test"]);
+            std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+            assert!(test().is_err());
+            std::fs::remove_file(root.join("package-lock.json")).unwrap();
+        }
+    }
 
     #[test]
     fn npm_pack_offers_artifact_only_commands_for_one_saved_workspace_member() {

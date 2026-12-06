@@ -610,6 +610,11 @@ Chromium verified the markers on both sides of the PHP mapping. The
 **Generated at** action in Problems opens the compiler's exact location
 after checking the generated file, independently of the authored jump.
 
+**Test** in the `package.json` Projects popover runs the saved package’s
+declared test script through npm, pnpm, Yarn or Bun. A declared workspace
+member uses its own script, and a root can define a script that delegates to
+its members. The terminal shows the package manager’s output.
+
 **Pack** in the `package.json` Projects popover writes a local npm tarball for
 the saved package name and version. For an npm workspace member, the terminal
 uses the owning workspace and selects that member by path. The archive is
