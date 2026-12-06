@@ -28,9 +28,14 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, source, _| php_test_suite(manifest, source),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, _| Ok(COMPOSER_ANALYZE_MODES.map(|(label, _)| ProjectBuildConfiguration {
+                        configuration: label.into(), platform: "Composer".into(), framework: None,
+                    }).into())),
                     available: |_| true,
-                    command: |_, manifest, source, _| phpstan_analyze(manifest, source),
+                    command: |_, manifest, source, choice| match choice {
+                        Some(choice) => composer_analyze(manifest, source, choice),
+                        None => phpstan_analyze(manifest, source),
+                    },
                 }],
                 diagnostics: php_project_diagnostics,
                 source_extensions: &["php"],
@@ -376,6 +381,23 @@ fn composer_command(
     }))
 }
 
+const COMPOSER_ANALYZE_MODES: [(&str, &[&str]); 2] = [
+    ("Package vulnerabilities", &["audit", "--locked"]),
+    ("PHP platform requirements", &["check-platform-reqs", "--lock"]),
+];
+
+fn composer_analyze(manifest: &Path, source: &str, choice: &ProjectBuildConfiguration) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Composer project directory")?;
+    let lock = composer_local_path(directory, Path::new("composer.lock"))?;
+    anyhow::ensure!(lock.is_file(), "Create the project's composer.lock before running this check");
+    let args = COMPOSER_ANALYZE_MODES.iter()
+        .find_map(|(label, args)| (*label == choice.configuration).then_some(*args))
+        .context("Choose a supported Composer analysis")?;
+    // Reading locked packages avoids requiring or changing the vendor tree.
+    composer_command(manifest, source, args, false)?.context("The Composer check is unavailable")
+}
+
 fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
     composer_command(manifest, source, &["install"], false)
 }
@@ -501,6 +523,34 @@ mod tests {
         let rows = project_build_diagnostics(manifest, &output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), (source.to_str().unwrap(), 7, 1));
+    }
+
+    #[test]
+    fn composer_checks_bind_the_saved_lockfile_without_a_vendor_tree() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("composer.json");
+        std::fs::write(root.join(manifest), r#"{"config":{"vendor-dir":"local deps"}}"#).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        for (label, subcommand, flag) in [
+            ("Package vulnerabilities", "audit", "--locked"),
+            ("PHP platform requirements", "check-platform-reqs", "--lock"),
+        ] {
+            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                .find(|choice| choice.configuration == label).unwrap();
+            let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(choice), ProjectBuildOperation::Analyze);
+            assert!(plan().is_err());
+            let lock = root.join("composer.lock");
+            std::fs::write(&lock, "{}").unwrap();
+            let command = plan().unwrap();
+            assert_eq!(command.cwd, root);
+            assert_eq!(command.argv, ["composer", subcommand, flag, "--no-interaction", "--no-scripts", "--no-plugins"]);
+            assert_eq!(command.env[0], ("COMPOSER".into(), root.join(manifest).to_str().unwrap().into()));
+            assert!(!root.join("local deps").exists());
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "{}");
+            std::fs::remove_file(lock).unwrap();
+        }
     }
 
     #[test]

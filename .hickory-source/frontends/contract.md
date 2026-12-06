@@ -687,9 +687,13 @@ test script, including a script array. A project that declares PHPUnit can
 also run its installed local PHPUnit suite when it has no test script.
 Both paths use the project terminal for results.
 
-**Analyze** on `composer.json` runs the installed PHPStan from the
+**Analyze** on `composer.json` defaults to the installed PHPStan from the
 configured Composer bin directory. PHPStan uses the project configuration
 and reports findings in Problems with jumps to their saved source lines.
+**Package vulnerabilities** reports Composer advisories for packages in
+the saved lockfile. **PHP platform requirements** checks that lockfile against
+the installed PHP version and extensions. Both reports appear in Terminal
+without installing packages or changing the manifest or lockfile.
 
 Build diagnostics for generated files can open the authored Markdown line
 when the saved generated file and its unique source match the build snapshot.
