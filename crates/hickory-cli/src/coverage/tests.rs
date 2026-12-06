@@ -134,6 +134,38 @@ fn test_comparison_refuses_other_manifests_in_the_same_directory() {
 }
 
 #[test]
+fn test_comparison_distinguishes_replay_scope_from_missing_results() {
+    let (_temp, root) = project();
+    let mut original = store::new_record(&root, &root, &req(json!({"action":"run","language":"python"}))).unwrap();
+    original.status = "failed".into();
+    original.identity.collector = "pytest-cov".into();
+    let result = |id, status| json!({"id":id,"status":status,"output":"","path":null,"line":null,"labels":[]});
+    original.tests = serde_json::from_value(json!([
+        result("recovered", "failed"), result("missing", "failed"), result("outside", "passed"),
+    ])).unwrap();
+    let mut replay = original.clone();
+    replay.id = store::fresh_id();
+    replay.replay = Some(ReplayOrigin {
+        run_id: original.id.clone(), case_ids: vec!["missing".into(), "recovered".into()],
+    });
+    replay.tests = serde_json::from_value(json!([result("recovered", "passed")])).unwrap();
+
+    for (selected, other, absent_side) in [(&replay, &original, "selected"), (&original, &replay, "other")] {
+        let comparison = results::compare_tests(&root, selected, other).unwrap();
+        assert_eq!(comparison["outside_selection"], 1, "{comparison}");
+        let changes = comparison["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "{comparison}");
+        let missing = changes.iter().find(|row| row["id"] == "missing").unwrap();
+        assert!(missing[absent_side].is_null(), "{missing}");
+        assert!(changes.iter().any(|row| row["id"] == "recovered"), "{comparison}");
+    }
+    original.id = store::fresh_id();
+    let unrelated = results::compare_tests(&root, &replay, &original).unwrap();
+    assert_eq!(unrelated["outside_selection"], 0);
+    assert_eq!(unrelated["changes"].as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn test_comparison_pairs_only_measured_passing_durations() {
     let (_temp, root) = project();
     let mut selected = store::new_record(&root, &root, &req(json!({"action":"run","language":"python"}))).unwrap();

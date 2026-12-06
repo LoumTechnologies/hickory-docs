@@ -384,6 +384,10 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert_eq!(repeat["tests"][0]["id"], selected["id"]);
     let retained = store::load(&root, repeat["id"].as_str().unwrap()).unwrap();
     assert_eq!(json!(retained.replay), json!({"run_id":run["id"],"case_ids":[selected["id"]]}));
+    let comparison = dispatch(&root, req(json!({"action":"compare","id":repeat["id"],"other":run["id"],"metric":"tests"}))).await.unwrap();
+    assert_eq!(comparison["outside_selection"], 2, "{comparison}");
+    assert_eq!(comparison["unchanged"], 1, "{comparison}");
+    assert!(comparison["changes"].as_array().unwrap().is_empty(), "{comparison}");
     assert!(!run.as_object().unwrap().contains_key("replay"));
     let files = repeat["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["passing/app.go"]);

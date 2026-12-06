@@ -145,6 +145,9 @@ them when each passes the saved-source checks. A refused rerun leaves the
 comparison visible. A replay retains its original run and selected case
 identities. Its report links to that run and uses it as the default test
 comparison baseline, even after it leaves the recent history list.
+Comparing a replay with its original counts cases outside the requested
+selection separately. A selected case with no recorded outcome stays
+unobserved.
 Comparisons can span saved revisions and report a case
 missing on one side as unobserved. A changed case can
 open its captured source from either run when that run has a location. Each

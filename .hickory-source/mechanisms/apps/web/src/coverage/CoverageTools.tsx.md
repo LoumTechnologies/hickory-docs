@@ -455,6 +455,7 @@ The .NET panel renders the native names first and attaches later source location
           <option value={selected.replay.run_id}>{selected.replay.run_id.slice(0,8)} · Original test run</option>}{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select aria-label="Metric" value={metric} onChange={e => {comparisonRevision.current++;setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
         {comparison && "kind" in comparison ? <div role="status">
           <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
+            {!!comparison.outside_selection && ` ${comparison.outside_selection} ${comparison.outside_selection === 1 ? "case" : "cases"} outside the replay selection.`}
             {!comparison.same_source && " The runs used different saved sources."}</p>
           {outcomeDifferences.length > 0 && <details open><summary>Test outcome differences</summary>
             <label>Test outcome filter<select value={outcomeFilter}

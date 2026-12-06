@@ -628,16 +628,31 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
         }
         Ok(unique)
     }
+    // Only a direct replay pair proves that an absent case was outside the
+    // requested selection. Other comparisons keep absence as unobserved.
+    fn replay_selection<'a>(run: &'a Record, original: &Record) -> Option<std::collections::BTreeSet<&'a str>> {
+        run.replay.as_ref().filter(|replay| replay.run_id == original.id && !replay.case_ids.is_empty())
+            .map(|replay| replay.case_ids.iter().map(String::as_str).collect())
+    }
+    let selected_replay = replay_selection(selected, other);
+    let other_replay = replay_selection(other, selected);
     let left = cases(selected, &workspace)?;
     let right = cases(other, &workspace)?;
     let ids = left.keys().chain(right.keys()).copied().collect::<std::collections::BTreeSet<_>>();
     let mut unchanged = 0;
+    let mut outside_selection = 0;
     let mut changes = Vec::new();
     let mut timings = Vec::new();
     let mut measured = 0;
     for id in ids {
         let selected_case = left.get(id).copied();
         let other_case = right.get(id).copied();
+        if (selected_case.is_none() && selected_replay.as_ref().is_some_and(|cases| !cases.contains(id)))
+            || (other_case.is_none() && other_replay.as_ref().is_some_and(|cases| !cases.contains(id)))
+        {
+            outside_selection += 1;
+            continue;
+        }
         let selected_status = selected_case.map(|test| &test.status);
         let other_status = other_case.map(|test| &test.status);
         if selected_status == other_status {
@@ -662,7 +677,7 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
     }
     timings.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(right.1)));
     let timings = timings.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>();
-    Ok(json!({"kind":"tests","unchanged":unchanged,"changes":changes,
+    Ok(json!({"kind":"tests","unchanged":unchanged,"changes":changes,"outside_selection":outside_selection,
         "timings":{"measured":measured,"changes":timings},
         "same_source":selected.identity.source_hashes == other.identity.source_hashes}))
 }

@@ -401,8 +401,8 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             discovery::inspect_vstest_locations(&root, &project, &request.language, coverage_manifest(&request)).await
         }
         "compare" => {
-            let a = store::load(&root, id(&request)?)?;
-            let b = store::load(
+            let a = store::selected(&root, id(&request)?)?;
+            let b = store::selected(
                 &root,
                 request.other.as_deref().context("Other run required")?,
             )?;

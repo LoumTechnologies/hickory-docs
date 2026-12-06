@@ -327,7 +327,8 @@ it("opens and compares the original replay report outside the recent history lis
   const replay = {...record("b"),replay:{run_id:original.id,case_ids:["Suite.One","Suite.Two"]}};
   const surface = client(async body => {
     if (body.action === "list") return {runs:[replay]};
-    if (body.action === "compare") return {kind:"tests",same_source:true,unchanged:2,changes:[]};
+    if (body.action === "compare") return {kind:"tests",same_source:true,unchanged:1,outside_selection:23,
+      changes:[{id:"Suite.Two",name:"Missing case",other:"failed",selected:null}]};
     return body.id === original.id ? original : replay;
   });
   render(<CoveragePanel close={() => {}} client={surface} initialSelectedId={replay.id} />);
@@ -339,7 +340,8 @@ it("opens and compares the original replay report outside the recent history lis
   await waitFor(() => expect(surface.call).toHaveBeenCalledWith({
     action:"compare",id:replay.id,other:original.id,metric:"tests",
   }));
-  await screen.findByText(/0 case differences, 2 unchanged/);
+  await screen.findByText(/1 case differences, 1 unchanged. 23 cases outside the replay selection/);
+  expect(screen.getByText(/Missing case · Other: failed → Selected: unobserved/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Open original test run"}));
   await screen.findByText(original.id,{selector:"code"});
   expect(surface.call).toHaveBeenCalledWith({action:"get",id:original.id});
