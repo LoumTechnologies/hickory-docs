@@ -256,7 +256,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     } else if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
-        (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
+        (results::discover_bats(root, project, &before, &metadata, manifest)?, String::new(), "source")
     } else {
         let mut command = commands::discovery(root, project, language)?;
         if let Some((_, native)) = &native {

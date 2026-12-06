@@ -442,7 +442,9 @@ async fn prepare_bats(
         "Bats project changed before selection");
     let artifacts = commands::PrivateArtifacts::new()?;
     for (file, wanted) in &files {
-        ensure!(sources.contains_key(file) && file.ends_with(".bats"), "Bats source no longer exists in the saved project");
+        ensure!(sources.contains_key(file) && is_bats_source(Path::new(file)), "Bats source no longer exists in the saved project");
+        ensure!(current.manifest.as_ref().is_none_or(|original| original == file),
+            "Bats case is outside its original test file");
         let path = safe_path(root, file)?;
         ensure!(path == root.join(file) && path.starts_with(project) && path.is_file(),
             "Bats case is outside its original project");

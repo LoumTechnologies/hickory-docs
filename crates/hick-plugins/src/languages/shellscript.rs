@@ -51,6 +51,38 @@ pub static BATS_PLUGIN: Plugin = Plugin {
     id: "bats",
     languages: &["bats"],
     interfaces: &[
+        Interface::ProjectMembers {
+            extensions: &["bats"],
+            matches_name: |_| false,
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                build_available: None,
+                requires_members: |_| false,
+                configurations: |_, _, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, file, _, _| {
+                        use anyhow::Context;
+                        let directory = file.parent().context("Missing Bats file directory")?;
+                        let plan = bats_command(directory, file, "").map_err(anyhow::Error::msg)?;
+                        Ok((plan.cwd, plan.argv).into())
+                    },
+                }],
+                diagnostics: |_| Vec::new(),
+                source_extensions: &["bats"],
+            }),
+            edit: None,
+        },
+        Interface::ProjectCoverage {
+            language: |path, _| path.extension()?.to_str()?.eq_ignore_ascii_case("bats").then_some("bats"),
+            scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("bats", "bats", crate::routing::Highlight::Editor)],

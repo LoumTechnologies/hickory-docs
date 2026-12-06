@@ -562,6 +562,29 @@ async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
     assert_eq!(rerun["tests"][0]["id"], failure["id"]);
     assert!(!rerun["output"].as_str().unwrap().contains("UNEXPECTED_BATS_SIBLING"));
 
+    // Selecting one file must exclude a same-name neighbor in the same directory.
+    let selected_file = "spec/choice.bats";
+    std::fs::write(root.join("spec/neighbor.bats"), r#"@test "positive [branch]" {
+  echo WRONG_BATS_FILE >&3
+  return 1
+}
+"#).unwrap();
+    let listing = dispatch(&root, req(json!({"action":"discover","path":selected_file,"language":"bats"}))).await.unwrap();
+    assert_eq!(listing["manifest"], selected_file);
+    assert_eq!(listing["tests"].as_array().unwrap().len(), 2, "{listing}");
+    assert!(listing["tests"].as_array().unwrap().iter().all(|case| case["path"] == selected_file));
+    let started = dispatch(&root, req(json!({"action":"run","path":selected_file,"language":"bats"}))).await.unwrap();
+    let scoped = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(scoped["identity"]["scope"], selected_file);
+    assert_eq!(scoped["tests"].as_array().unwrap().len(), 2, "{scoped}");
+    assert!(scoped["tests"].as_array().unwrap().iter().all(|case| case["path"] == selected_file));
+    assert!(scoped["evidence"]["report"]["files"]["app.bash"].is_object(), "{scoped}");
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":scoped["id"]}))).await.unwrap();
+    let scoped_replay = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(scoped_replay["manifest"], selected_file);
+    assert_eq!(scoped_replay["tests"].as_array().unwrap().len(), 2, "{scoped_replay}");
+    assert!(!scoped_replay["output"].as_str().unwrap().contains("WRONG_BATS_FILE"));
+
     // A fresh native count must refuse a declaration that has been renamed.
     let path = root.join("spec/choice.bats");
     let moved = std::fs::read_to_string(&path).unwrap().replace("positive [branch]", "new name");

@@ -754,6 +754,10 @@ fn uses_minitest_coverage(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::MinitestRubyCoverage)
 }
 
+fn is_bats_source(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("bats"))
+}
+
 fn uses_bats_kcov(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BatsKcov)
 }

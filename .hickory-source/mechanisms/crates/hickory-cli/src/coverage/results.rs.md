@@ -605,9 +605,13 @@ pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, Stri
     }
 }
 
-pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
-    let mut tests = discover_saved_declarations("bats", root, hashes, metadata,
-        |path| path.to_str().is_some_and(|name| name.ends_with(".bats")) && path.starts_with(project))?;
+pub(super) fn discover_bats(
+    root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config, selected: Option<&str>,
+) -> Result<Vec<TestResult>> {
+    let mut tests = discover_saved_declarations("bats", root, hashes, metadata, |path| {
+        is_bats_source(path) && path.starts_with(project)
+            && selected.is_none_or(|file| path == root.join(file))
+    })?;
     exact::qualify("bats-kcov", &mut tests);
     Ok(tests)
 }

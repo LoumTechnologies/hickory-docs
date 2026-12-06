@@ -107,6 +107,11 @@ preserved the saved Bash test and the editor geometry. The coverage panel
 can list saved Bats declarations and open their source lines before any Bash
 code runs. Runtime registrations and runner filtering are outside that listing.
 
+A saved `.bats` file offers Test and Tests and coverage in Projects. Opening
+coverage there lists and runs the selected file from its containing directory.
+The retained run and failed-only replay keep the exact file scope, including
+when a neighboring file uses the same case names.
+
 With Bats and Kcov installed on the engine host, the coverage panel can run
 saved Bats tests and retain outcomes alongside Bash line reachability. A
 failed result links to a unique declaration in the saved test file when the

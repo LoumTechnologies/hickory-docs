@@ -304,7 +304,12 @@ pub(super) fn automated(
         return minitest_coverage(root, project, record, selectors, private, None);
     }
     if uses_bats_kcov(&record.language) {
-        return bats_kcov(root, project, record, selectors, private, None);
+        let selected = record.manifest.clone();
+        if let Some(file) = selected.as_deref() {
+            let (_, native) = validate_coverage_manifest(root, file, &record.identity.source_hashes)?;
+            ensure!(native.cwd == project, "The saved Bats file directory changed");
+        }
+        return bats_kcov(root, project, record, selectors, private, selected.as_ref().map(std::slice::from_ref));
     }
     let artifacts = private.path().to_path_buf();
     // Providers may clean their report directory; the held private parent is never theirs to replace.
@@ -1006,7 +1011,7 @@ fn bats_kcov(
     ensure!(!root_arg.contains(','), "Kcov cannot scope coverage to a path containing commas");
     let mut files = Vec::new();
     for file in record.identity.source_hashes.keys() {
-        if !file.ends_with(".bats") || exact_files.is_some_and(|scope| !scope.contains(file)) { continue; }
+        if !is_bats_source(Path::new(file)) || exact_files.is_some_and(|scope| !scope.contains(file)) { continue; }
         let absolute = root.join(file);
         let Ok(relative) = absolute.strip_prefix(project) else { continue; };
         let current = safe_path(root, file)?;
