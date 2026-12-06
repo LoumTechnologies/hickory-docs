@@ -11,7 +11,10 @@ provider and keeps its credential out of source, receipts and browser links.
 Use ordinary JSON constructed in the criterion document or saved with its
 existing source relationship. Set `id` to the test node ID used by the
 criterion's `verifies` relationship. Anchor that node to the complete saved
-query file to let Coverage open the exact verifier revision.
+query file to let Coverage open it beside the criterion, including before the
+first observation. In the criterion's Verification reading, use **Open saved
+query**, edit the file in the ordinary editor, and update the whole-file
+anchor when you change the saved query revision.
 
 ```json
 {

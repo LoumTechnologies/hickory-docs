@@ -2073,6 +2073,11 @@ function VerificationStageDetails({ row, openVerifier }: { row: VerificationStag
 
 </ui:copy>
 
+Use the criterion's Verification reading to open an explicitly linked release
+query before the runner has produced a receipt. Open it in the same guarded
+source editor as an ordinary query file. Once an observation links to these
+exact query bytes, that observation provides the same navigation.
+
 <ui:copy id="browser-specification-coverage">
 
 type PassageAnchor = { type: "passage"; path: string; lines: [number, number]; sha256: string };
@@ -2097,6 +2102,7 @@ const coverageMetrics = {
   provenance: ["Provenance", "Implemented behaviors with fully traced recorded goals. The total includes behaviors with unknown provenance."],
 } as const;
 type CoverageMeasure = keyof typeof coverageMetrics;
+const releaseProviders = { posthog: "PostHog", sentry: "Sentry", datadog: "Datadog", newrelic: "New Relic" };
 type CoverageReading = { path: string; source_sha256: string; freshness_token?: string | null } & (
   { state: "undeclared" | "unchanged" } | {
     state: "declared";
@@ -2111,6 +2117,7 @@ type CoverageReading = { path: string; source_sha256: string; freshness_token?: 
     provenance?: CoverageMetric;
     verification_evidence?: VerificationEvidence[];
     verification_review?: { state: "recorded" | "unavailable"; stages: VerificationStageReading[] } | null;
+    release_queries?: { target: string; query: string; provider: keyof typeof releaseProviders }[] | null;
     release_review?: { state: "recorded" | "unavailable"; stages: VerificationStageReading[];
       notices: { target: string; query: string; message: string }[] } | null;
     provenance_evidence?: ProvenanceEvidence[];
@@ -2459,6 +2466,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const verification = graph?.verification_evidence?.find(row => row.target === selection);
   const stageRows = [...(graph?.verification_review?.stages ?? []), ...(graph?.release_review?.stages ?? [])]
     .filter(row => row.target === selection);
+  const releaseQueries = (graph?.release_queries ?? []).filter(item => item.target === selection);
+  const queryLinks = releaseQueries.filter(item => !stageRows.some(row => row.verifier_node === item.query));
   const releaseNotices = graph?.release_review?.notices.filter(item => item.target === selection) ?? [];
   const inspectVerification = metric === "verification" || openedPassage === selection;
   const provenance = graph?.provenance_evidence?.find(row => row.target === selection);
@@ -2518,6 +2527,13 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
           {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
             decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
+          {inspectVerification && queryLinks.map(item => {
+            const query = nodes.get(item.query);
+            return query?.anchor_state === "current" && <div key={item.query}>
+              <span>{query.node.title} · {releaseProviders[item.provider]}</span>{" "}
+              <button type="button" onClick={() => void open(query)}>Open saved query</button>
+            </div>;
+          })}
           {inspectVerification && !!releaseNotices.length && <ul aria-label="Unavailable release observations">
             {releaseNotices.map(item => <li key={item.query}>{item.query} · {item.message}</li>)}
           </ul>}
@@ -2535,7 +2551,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
               return <div key={check.test}>
                 <strong>{test?.node.title ?? check.test} · {check.status.replaceAll("-", " ")}</strong>
                 {check.receipt && <p>Run {check.receipt.id} · {check.receipt.collector} · {check.receipt.case}. Compared {check.receipt.compared_inputs.join(", ")}. {check.receipt.uncompared_inputs} other captured inputs.</p>}
-                {test?.anchor_state === "current" && <button type="button" onClick={() => void open(test)}>Open test</button>}
+                {test?.anchor_state === "current" && !releaseQueries.some(item => item.query === check.test) &&
+                  <button type="button" onClick={() => void open(test)}>Open test</button>}
               </div>;
             })}
           </section>}

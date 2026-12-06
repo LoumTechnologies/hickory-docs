@@ -870,13 +870,15 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
 "#;
     let separate = "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"version.txt\">v1\n</h:file>\n</h:doc>\n";
     let test = "def test_export():\n    assert True\n";
-    let query = "{\"event\":\"install_finished\"}\n";
+    let query = concat!(r#"{"schema_version":1,"id":"outcomes","criterion":"export-criterion","document":"project.md","deployment":"release-5","provider":"posthog","event":"install_finished"}"#, "\n");
+    let unrelated_query = query.replace("outcomes", "other-outcomes").replace("project.md", "implementation.md");
     write("project.md", source);
     write("implementation.md", separate);
     write("output.txt", "three\n");
     write("version.txt", "v1\n");
     write("test_export.py", test);
     write("query.json", query);
+    write("other-query.json", &unrelated_query);
     write(".gitignore", ".hick-verification-review.json\n");
 
     let node = |id: &str, kind: &str, path: &str, lines: [usize; 2], text: &str| {
@@ -904,6 +906,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
                 node("generated","implementation","output.txt",[1,1],"three\n"),
                 node("separate-implementation","implementation","implementation.md",[2,3],separate),
                 node("outcomes","test","query.json",[1,1],query),
+                node("other-outcomes","test","other-query.json",[1,1],&unrelated_query),
                 verifier,
             ],"edges":[
                 link("export-criterion","export-behavior","specifies","explicit"),
@@ -913,6 +916,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
                 link("separate-implementation","version-behavior","implements","explicit"),
                 link("named-test","export-criterion","verifies","explicit"),
                 link("outcomes","export-criterion","verifies","explicit"),
+                link("other-outcomes","export-criterion","verifies","explicit"),
             ],
         })
         .to_string(),
@@ -988,6 +992,10 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
     let route = "/api/specification-coverage?path=project.md";
     let (status, graph) = get(&mounted, route).await;
     assert_eq!(status, 200, "{graph}");
+    assert!(graph["release_review"].is_null());
+    assert_eq!(graph["release_queries"], json!([{
+        "target":"export-criterion","query":"outcomes","provider":"posthog"
+    }]));
     let stages = &graph["verification_review"]["stages"];
     assert_eq!(stages[0]["stage"]["status"], "failed");
     assert_eq!(stages[0]["correspondence"], "current_revision", "{stages}");
@@ -1073,6 +1081,7 @@ async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_cover
     let query_path = root.join("query.json");
     std::fs::write(&query_path, format!("{query}\n")).unwrap();
     let (_, changed_query) = get(&mounted, &conditional).await;
+    assert_eq!(changed_query["release_queries"], json!([]));
     let stage = &changed_query["release_review"]["stages"][0];
     assert_eq!(stage["correspondence"], "stale");
     assert_eq!(stage["receipt"]["observation"]["value"]["count"], 3);

@@ -726,6 +726,7 @@ fn read_graph(
     let verification_review = verification_review(
         retained.as_ref().map(|(text, _)| text.as_str()), head.as_deref(), &nodes, &edges, &mut observed,
     );
+    let release_queries = project_evidence.then(|| saved_release_queries(&nodes, &edges, &mut observed));
     let release_review = release_review(release.as_deref(), &nodes, &edges, &mut observed);
     let passage_sources: BTreeMap<_, _> = nodes
         .values()
@@ -755,6 +756,7 @@ fn read_graph(
         "provenance":evidence.as_ref().map(|result| &result.provenance),
         "verification_evidence":evidence.as_ref().map(|result| &result.verification_evidence),
         "verification_review":verification_review,
+        "release_queries":release_queries,
         "release_review":release_review,
         "provenance_evidence":evidence.as_ref().map(|result| &result.provenance_evidence),
     }))
@@ -1700,6 +1702,41 @@ fn verification_review(
     json!({"state":"recorded","stages":stages})
 }
 const RELEASE_REVIEW: &str = ".hick-release-review.json";
+
+fn saved_release_queries(
+    nodes: &EvidenceNodes<'_>,
+    edges: &[EdgeObservation<'_>],
+    observed: &mut Observation<'_>,
+) -> Vec<Value> {
+    edges.iter().filter_map(|(edge, state)| {
+        if *state != EvidenceState::Current || edge.relationship != Relationship::Verifies
+            || edge.claim != Claim::Explicit
+        {
+            return None;
+        }
+        let (test, _) = nodes.get(edge.from.as_str())?;
+        let (criterion, _) = nodes.get(edge.to.as_str())?;
+        let Some(Anchor::Passage { path, sha256, .. }) = &test.anchor else { return None; };
+        if test.kind != Kind::Test || !matches!(criterion.kind, Kind::Behavior | Kind::Requirement) {
+            return None;
+        }
+        let (text, file_digest, ..) = observed.file(path)?;
+        if file_digest != sha256 || text.len() > VERIFICATION_REVIEW_LIMIT {
+            return None;
+        }
+        let query: Value = serde_json::from_str(text).ok()?;
+        let provider = query["provider"].as_str()?;
+        if query["schema_version"] != hick_observe::verification::SCHEMA_VERSION
+            || query["id"] != test.id || query["criterion"] != criterion.id
+            || query["document"] != criterion.anchor.as_ref()?.path()
+            || query["deployment"].as_str().is_none_or(str::is_empty)
+            || !matches!(provider, "posthog" | "sentry" | "datadog" | "newrelic")
+        {
+            return None;
+        }
+        Some(json!({"target":criterion.id,"query":test.id,"provider":provider}))
+    }).collect()
+}
 
 fn release_review(
     saved: Option<&str>,
