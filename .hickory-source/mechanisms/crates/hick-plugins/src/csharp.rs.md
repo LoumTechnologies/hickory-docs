@@ -13,6 +13,11 @@ This page owns the output construction and the explained fragments below. Source
 
 The C# plugin: declarations only. The host owns each protocol and process.
 
+Projects Analyze forces a fresh analyzer-enabled compilation of the
+selected .NET configuration. It uses the saved restore state and the same
+workspace checks as Build. Use the MSBuild console logger so Problems can
+recover positioned messages without interpreting terminal redraws.
+
 The Projects Test action uses the saved solution or project and the chosen
 build configuration. The closest workspace `global.json` determines whether
 the command uses the VSTest positional manifest or the Microsoft Testing
@@ -88,6 +93,14 @@ pub static PLUGIN: Plugin = Plugin {
                         available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Test)
+                        },
+                    },
+                    AdditionalProjectCommand {
+                        operation: ProjectBuildOperation::Analyze,
+                        configurations: None,
+                        available: |_| true,
+                        command: |root, path, source, configuration| {
+                            build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Analyze)
                         },
                     },
                 ],
@@ -1246,7 +1259,10 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         ProjectBuildOperation::Pack => &["dotnet", "pack", "--nologo"],
         ProjectBuildOperation::Test if mtp => &["dotnet", "test"],
         ProjectBuildOperation::Test => &["dotnet", "test", "--nologo"],
-        ProjectBuildOperation::Analyze => anyhow::bail!("This .NET manifest does not expose Analyze"),
+        ProjectBuildOperation::Analyze => &[
+            "dotnet", "build", "--nologo", "--no-restore", "--no-incremental",
+            "-p:RunAnalyzers=true", "-p:RunAnalyzersDuringBuild=true", "-p:EnforceCodeStyleInBuild=true",
+        ],
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {
@@ -1269,7 +1285,12 @@ fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&Projec
         argv.push(option.into());
     }
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
-    Ok((cwd, argv).into())
+    let env = if operation == ProjectBuildOperation::Analyze {
+        vec![("MSBUILDTERMINALLOGGER".into(), "off".into())]
+    } else {
+        Vec::new()
+    };
+    Ok(ManifestCommand { cwd, argv, env })
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
@@ -1881,6 +1902,14 @@ mod source_scope_tests {
             Some(browser), crate::ProjectBuildOperation::Test).unwrap();
         assert_eq!(test.argv, ["dotnet", "test", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
             "--framework", "net10.0-browser", root.join(manifest).to_str().unwrap()]);
+        assert!(reading.can_analyze);
+        let analyze = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(browser), crate::ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(analyze.argv, ["dotnet", "build", "--nologo", "--no-restore", "--no-incremental",
+            "-p:RunAnalyzers=true", "-p:RunAnalyzersDuringBuild=true", "-p:EnforceCodeStyleInBuild=true",
+            "-p:Configuration=Debug", "-p:Platform=AnyCPU", "--framework", "net10.0-browser",
+            root.join(manifest).to_str().unwrap()]);
+        assert_eq!(analyze.env, [("MSBUILDTERMINALLOGGER".into(), "off".into())]);
         let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
         assert!(crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
             Some(&unoffered), crate::ProjectBuildOperation::Pack).is_err());
