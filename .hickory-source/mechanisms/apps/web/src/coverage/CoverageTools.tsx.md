@@ -65,6 +65,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [profile, setProfile] = useState(""), [error, setError] = useState(""), [pending, setPending] = useState(false);
   const [discovered, setDiscovered] = useState<CoverageRun["tests"]>([]), [config, setConfig] = useState<CoverageRun["metadata"] | null>(null);
   const [caseFilter, setCaseFilter] = useState("");
+  const [caseStatus, setCaseStatus] = useState("");
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | null>(null);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
@@ -158,8 +159,14 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const filtered = rows.filter(row => !filter || `${row.file}:${row.line} ${row.count ? "covered" : "uncovered"}`.includes(filter));
   const visibleRuns = runs.filter(r => !label || label.split(",").some(l => [...r.labels, ...(r.evidence?.labels ?? [])].includes(l.trim())));
   const results = selected?.tests ?? discovered;
+  const caseStatusCounts = new Map<string, number>();
+  for (const test of results) {
+    caseStatusCounts.set(test.status, (caseStatusCounts.get(test.status) ?? 0) + 1);
+  }
+  const visibleCaseStatus = caseStatusCounts.has(caseStatus) ? caseStatus : "";
   const caseTerms = caseFilter.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const shownCases = results.flatMap((test, index) => {
+    if (visibleCaseStatus && test.status !== visibleCaseStatus) return [];
     const fields = [test.runner_name, test.id, test.path, test.status, ...test.labels];
     const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
     return matches ? [{test, key: `${test.id}:${index}`}] : [];
@@ -225,7 +232,7 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
     {error && <p className="error" role="alert">{error}</p>}
 </storycode:copy>
 
-Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. The case filter applies to display only. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
+Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. The status choices report totals for the entire listing. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
 
 <storycode:copy id="coverage-surface-evidence-view">
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
@@ -250,7 +257,13 @@ Retain run/checkpoint history, measurement denominators, branch-data limits, raw
         {results.length > 0 && <label>Filter test cases<input type="search" value={caseFilter}
           onChange={event => setCaseFilter(event.target.value)} placeholder="Name, path, status, or label" /></label>}
         {results.length === 0 && <p>No individual test results available.</p>}
-        {caseTerms.length > 0 && results.length > 0 &&
+        {(caseStatusCounts.size > 1 || visibleCaseStatus) && <label>Test status<select value={visibleCaseStatus}
+          onChange={event => setCaseStatus(event.target.value)}>
+          <option value="">All statuses ({results.length})</option>
+          {[...caseStatusCounts].sort(([left], [right]) => left.localeCompare(right)).map(([status, count]) =>
+            <option key={status} value={status}>{status} ({count})</option>)}
+        </select></label>}
+        {(caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{shownCases.length === 0 ? "No test cases match." : `Showing ${shownCases.length} of ${results.length} cases.`}</p>}
         {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>

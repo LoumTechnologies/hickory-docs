@@ -80,7 +80,8 @@ A later save can still be replayed when the provider verifies the failed cases
 against current source.
 
 The coverage panel filters discovered cases and retained results by test name,
-path, status or label. The filter affects the visible rows. Failed-only replay
+path, status or label. Counts beside the exact status choices describe the
+whole listing. The filters affect the visible rows. Failed-only replay
 uses the whole selected run.
 
 A stable discovery listing can link any provider's reported test location to

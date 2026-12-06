@@ -70,16 +70,23 @@ it("filters cases locally while failed-only replay uses the whole selected run",
   run.tests = [
     {id:"first",runner_name:"Reject input",status:"failed",output:"",path:"payments.py",line:1,labels:["smoke"]},
     {id:"other",runner_name:"Reject empty",status:"failed",output:"",path:"accounts.py",line:1,labels:[]},
+    {id:"passing",runner_name:"Accept input",status:"passed",output:"",path:"payments.py",line:2,labels:["smoke"]},
   ];
   const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
   render(<CoveragePanel close={() => {}} client={surface} />);
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
   await screen.findByText(/Reject empty/);
   const filter = screen.getByRole("searchbox",{name:"Filter test cases"});
-  fireEvent.change(filter,{target:{value:"PAYMENTS smoke failed"}});
+  const status = screen.getByRole("combobox",{name:"Test status"});
+  expect(screen.getByRole("option",{name:"failed (2)"})).toBeTruthy();
+  expect(screen.getByRole("option",{name:"passed (1)"})).toBeTruthy();
+  fireEvent.change(status,{target:{value:"failed"}});
+  expect(screen.queryByText(/Accept input/)).toBeNull();
+  expect(screen.getByText("Showing 2 of 3 cases.")).toBeTruthy();
+  fireEvent.change(filter,{target:{value:"PAYMENTS smoke"}});
   expect(screen.getByText(/Reject input/)).toBeTruthy();
   expect(screen.queryByText(/Reject empty/)).toBeNull();
-  expect(screen.getByText("Showing 1 of 2 cases.")).toBeTruthy();
+  expect(screen.getByText("Showing 1 of 3 cases.")).toBeTruthy();
   fireEvent.change(filter,{target:{value:"unmatched"}});
   expect(screen.getByText("No test cases match.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"Rerun failed tests from selected run"}));

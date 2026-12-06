@@ -34,6 +34,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [profile, setProfile] = useState(""), [error, setError] = useState(""), [pending, setPending] = useState(false);
   const [discovered, setDiscovered] = useState<CoverageRun["tests"]>([]), [config, setConfig] = useState<CoverageRun["metadata"] | null>(null);
   const [caseFilter, setCaseFilter] = useState("");
+  const [caseStatus, setCaseStatus] = useState("");
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | null>(null);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
@@ -112,8 +113,14 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const filtered = rows.filter(row => !filter || `${row.file}:${row.line} ${row.count ? "covered" : "uncovered"}`.includes(filter));
   const visibleRuns = runs.filter(r => !label || label.split(",").some(l => [...r.labels, ...(r.evidence?.labels ?? [])].includes(l.trim())));
   const results = selected?.tests ?? discovered;
+  const caseStatusCounts = new Map<string, number>();
+  for (const test of results) {
+    caseStatusCounts.set(test.status, (caseStatusCounts.get(test.status) ?? 0) + 1);
+  }
+  const visibleCaseStatus = caseStatusCounts.has(caseStatus) ? caseStatus : "";
   const caseTerms = caseFilter.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const shownCases = results.flatMap((test, index) => {
+    if (visibleCaseStatus && test.status !== visibleCaseStatus) return [];
     const fields = [test.runner_name, test.id, test.path, test.status, ...test.labels];
     const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
     return matches ? [{test, key: `${test.id}:${index}`}] : [];
@@ -183,7 +190,13 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
         {results.length > 0 && <label>Filter test cases<input type="search" value={caseFilter}
           onChange={event => setCaseFilter(event.target.value)} placeholder="Name, path, status, or label" /></label>}
         {results.length === 0 && <p>No individual test results available.</p>}
-        {caseTerms.length > 0 && results.length > 0 &&
+        {(caseStatusCounts.size > 1 || visibleCaseStatus) && <label>Test status<select value={visibleCaseStatus}
+          onChange={event => setCaseStatus(event.target.value)}>
+          <option value="">All statuses ({results.length})</option>
+          {[...caseStatusCounts].sort(([left], [right]) => left.localeCompare(right)).map(([status, count]) =>
+            <option key={status} value={status}>{status} ({count})</option>)}
+        </select></label>}
+        {(caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{shownCases.length === 0 ? "No test cases match." : `Showing ${shownCases.length} of ${results.length} cases.`}</p>}
         {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
