@@ -172,7 +172,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build),
+                command: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
                 artifact_commands: &[],
@@ -249,7 +249,7 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build),
+                command: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build)),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
                 artifact_commands: &[],
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),

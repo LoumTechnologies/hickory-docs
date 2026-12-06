@@ -114,7 +114,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |root, path, source, _| go_project_build(root, path, source, false),
+                command: Some(|root, path, source, _| go_project_build(root, path, source, false)),
                 rebuild: Some(|root, path, source, _| go_project_build(root, path, source, true)),
                 clean: None,
                 artifact_commands: &[],

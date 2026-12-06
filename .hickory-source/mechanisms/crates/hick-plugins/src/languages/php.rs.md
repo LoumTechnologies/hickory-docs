@@ -36,7 +36,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |_, manifest, source, _| php_syntax_check(manifest, source),
+                command: Some(|_, manifest, source, _| php_syntax_check(manifest, source)),
                 rebuild: None,
                 clean: None,
                 artifact_commands: &[],

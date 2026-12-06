@@ -54,6 +54,7 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &python::PLUGIN,
     &LATEX_FORMULA,
     &typescript::PLUGIN,
+    &typescript::NPM_ARTIFACTS,
     &react::PLUGIN,
     &go::PLUGIN,
     &c::PLUGIN,

@@ -585,6 +585,12 @@ Chromium verified the markers on both sides of the PHP mapping. The
 **Generated at** action in Problems opens the compiler's exact location
 after checking the generated file, independently of the authored jump.
 
+**Pack** in the `package.json` Projects popover writes a local npm tarball for
+the saved package name and version. For an npm workspace member, the terminal
+uses the owning workspace and selects that member by path. The archive is
+written inside the member's directory. npm uses its saved-file inclusion
+rules, with package lifecycle scripts disabled.
+
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
 workspace, the selected member uses its owning npm root. Hickory matches

@@ -24,7 +24,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
-                command: cargo_manifest_build,
+                command: Some(cargo_manifest_build),
                 rebuild: None,
                 clean: Some(cargo_manifest_clean),
                 artifact_commands: &[ProjectArtifactCommand {

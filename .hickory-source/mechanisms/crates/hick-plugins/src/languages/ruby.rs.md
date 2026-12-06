@@ -49,7 +49,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |_, manifest, _, _| ruby_syntax_check(manifest),
+                command: Some(|_, manifest, _, _| ruby_syntax_check(manifest)),
                 rebuild: None,
                 clean: None,
                 artifact_commands: &[],

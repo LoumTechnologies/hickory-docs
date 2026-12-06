@@ -1419,7 +1419,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
-      || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)
+      || !result.manifest_hash || restorePending.current || (action === "build" && !result.can_build)
+      || (action === "rebuild" && !result.can_rebuild)
       || (action === "clean" && !result.can_clean)
       || (action === "publish" && !result.can_publish)
       || (action === "pack" && !result.can_pack)
@@ -1612,7 +1613,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         <button type="button" disabled={editingDisabled || !candidate || candidate.dir || members.includes(candidatePath)}
           onClick={() => void reviewMember(result, candidatePath, "add")}>Review add project</button>
       </div>}
-      {result.can_build && <>
+      {(result.can_build || result.can_rebuild || result.can_clean || result.can_publish || result.can_pack) && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>
           <option value="">Default</option>
@@ -1620,9 +1621,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
             {[choice.configuration, choice.platform, choice.framework].filter(Boolean).join(" · ")}
           </option>)}
         </select></label>}
-        <button type="button" disabled={restoring || !actions.saved(file.path)}
+        {result.can_build && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before building"}
-          onClick={() => void startManifestCommand(result, "build")}>{restoring ? "Starting build…" : "Build"}</button>
+          onClick={() => void startManifestCommand(result, "build")}>{restoring ? "Starting build…" : "Build"}</button>}
         {result.can_rebuild && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before rebuilding"}
           onClick={() => void startManifestCommand(result, "rebuild")}>Rebuild</button>}

@@ -166,9 +166,10 @@ data class NativeProjectMembership(
     val editHash: String? = null,
     val canPublish: Boolean = false,
     val canPack: Boolean = false,
+    val canBuild: Boolean = true,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
-        NativeProjectOperation.BUILD -> true
+        NativeProjectOperation.BUILD -> canBuild
         NativeProjectOperation.REBUILD -> canRebuild
         NativeProjectOperation.CLEAN -> canClean
         NativeProjectOperation.PUBLISH -> canPublish
@@ -410,10 +411,10 @@ class Engine(address: String) {
             NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
-            hash.takeIf { wire.opt("can_build") == true },
+            hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack").any { wire.opt(it) == true } },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
-            wire.opt("can_publish") == true, wire.opt("can_pack") == true)
+            wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true)
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,

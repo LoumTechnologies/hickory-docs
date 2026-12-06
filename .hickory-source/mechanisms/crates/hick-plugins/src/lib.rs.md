@@ -1272,7 +1272,8 @@ pub struct ProjectMembershipBuild {
     /// A manifest that builds itself can have zero declared dependencies.
     pub requires_members: fn(&Path) -> bool,
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
-    pub command: BuildManifestCommand,
+    /// A manifest may provide artifact commands without a compile action.
+    pub command: Option<BuildManifestCommand>,
     pub rebuild: Option<BuildManifestCommand>,
     pub clean: Option<BuildManifestCommand>,
     /// Artifact commands offered by the provider through the owned terminal.
@@ -1353,7 +1354,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
     Ok(ProjectMembership {
         members: normalized.into_iter().collect(),
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
-        can_build: available_build.is_some(),
+        can_build: available_build.is_some_and(|build| build.command.is_some()),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
         can_publish: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Publish, source).is_some()),
@@ -1488,7 +1489,7 @@ pub fn project_members_build_operation(
     anyhow::ensure!(inventory.manifest_hash == expected_hash,
         "The saved project manifest changed. Reopen its project list before building.");
     let (_, command, _) = membership_provider(&relative)?;
-    let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
+    let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer project commands"))?;
     anyhow::ensure!(!inventory.members.is_empty() || !(build.requires_members)(&relative),
         "The manifest has no projects to build");
     anyhow::ensure!(configuration.is_none_or(|choice| inventory.configurations.contains(choice)),
@@ -1499,7 +1500,8 @@ pub fn project_members_build_operation(
             "The project member {member} must be an ordinary saved file in the workspace");
     }
     let plan = match operation {
-        ProjectBuildOperation::Build => build.command,
+        ProjectBuildOperation::Build => build.command
+            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?,
         ProjectBuildOperation::Rebuild => build.rebuild
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean

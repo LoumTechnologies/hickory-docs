@@ -33,9 +33,9 @@ pub static PLUGIN: Plugin = Plugin {
                     if is_solution_extension(extension) { solution_configurations(extension, source) }
                     else { managed_project_configurations(extension, source) }
                 },
-                command: |root, path, source, configuration| {
+                command: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Build)
-                },
+                }),
                 rebuild: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Rebuild)
                 }),

@@ -17,7 +17,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| true,
                 configurations: cmake_build_configurations,
-                command: cmake_project_build,
+                command: Some(cmake_project_build),
                 rebuild: None,
                 clean: None,
                 artifact_commands: &[],

@@ -89,7 +89,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
-                command: |root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build),
+                command: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Clean)),
                 artifact_commands: &[],
@@ -486,6 +486,88 @@ fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage
     Ok(packages)
 }
 
+// npm package manifests register artifact actions independently of the
+// TypeScript compiler project interface.
+pub static NPM_ARTIFACTS: Plugin = Plugin {
+    id: "npm-artifacts",
+    languages: &[],
+    interfaces: &[
+        Interface::ProjectMembers {
+            edit: None,
+            extensions: &[],
+            matches_name: |name| name == "package.json",
+            read: |_, _, source| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(source.trim_start_matches('\u{feff}'))?;
+                Ok(Vec::new())
+            },
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: npm_can_pack,
+                    command: |root, manifest, source, _| npm_pack(root, manifest, source),
+                }],
+                diagnostics: |_| Vec::new(),
+                source_extensions: &[],
+            }),
+        },
+    ],
+};
+
+// npm treats a workspace path as a selector. Use its admitted owner as cwd,
+// pass the selected directory, and keep the archive in that package. A local
+// Pack only archives saved files, so package lifecycle scripts stay off.
+fn npm_can_pack(source: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(source.trim_start_matches('\u{feff}'))
+        .is_ok_and(|saved| npm_pack_filename(&saved).is_some()
+            && matches!(hick_project_env::providers::node::resolve(&saved, |_| false), Ok(None | Some("npm"))))
+}
+
+fn npm_pack_filename(saved: &serde_json::Value) -> Option<String> {
+    let name = saved["name"].as_str()?;
+    let version = semver::Version::parse(saved["version"].as_str()?).ok()?;
+    if !npm_dependency_name(name)
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@/._-".contains(&byte)) {
+        return None;
+    }
+    Some(format!("{}-{version}.tgz", name.trim_start_matches('@').replace('/', "-")))
+}
+
+fn npm_pack(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    use hick_project_env::{Provider, providers::node};
+
+    let directory = manifest.parent().context("Missing npm package directory")?;
+    let saved: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    let filename = npm_pack_filename(&saved).context("Pack needs a saved npm package name and version")?;
+    anyhow::ensure!(matches!(node::resolve(&saved, |lock| directory.join(lock).symlink_metadata().is_ok()),
+        Ok(None | Some("npm"))), "The selected package has conflicting or non-npm package manager declarations");
+    match std::fs::symlink_metadata(directory.join(filename)) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink(),
+            "npm Pack requires an ordinary archive output path"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Inspecting the npm package archive path"),
+    }
+    let owner = node::Node.detects(directory).and_then(|project| node::member_owner(&project, root));
+    let destination = directory.to_str().context("The npm package directory is not UTF-8")?;
+    let mut argv = ["npm", "pack", "--global=false", "--ignore-scripts", "--offline", "--dry-run=false", "--pack-destination", destination]
+        .map(str::to_owned).to_vec();
+    let cwd = if let Some(owner) = owner {
+        anyhow::ensure!(owner.manager == "npm", "The selected workspace uses a different package manager");
+        crate::read_project_manifest(root, owner.root.join("package.json").strip_prefix(root)?)?;
+        argv.extend(["--workspace", destination, "--include-workspace-root=false"].map(str::to_owned));
+        owner.root
+    } else {
+        argv.extend(["--workspaces=false", "--", "."].map(str::to_owned));
+        directory.to_owned()
+    };
+    Ok((cwd, argv).into())
+}
+
 fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<ManifestCommand>>
 {
@@ -789,6 +871,35 @@ config or a nested reference that leaves the open folder.
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn npm_pack_offers_artifact_only_commands_for_one_saved_workspace_member() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("packages/a/package.json");
+        let member = root.join("packages/a");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(root.join("package.json"),
+            r#"{"name":"root","packageManager":"npm@11.0.0","workspaces":["packages/*"]}"#).unwrap();
+        let source = r#"{"name":"@fixture/a","version":"1.2.3"}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(!reading.can_build && reading.can_pack);
+        assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        let pack = |hash: &str| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Pack);
+        let plan = pack(&reading.manifest_hash).unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(&plan.argv[6..], ["--pack-destination", member.to_str().unwrap(), "--workspace",
+            member.to_str().unwrap(), "--include-workspace-root=false"]);
+        std::fs::write(root.join("package.json"),
+            r#"{"name":"root","packageManager":"pnpm@10.0.0","workspaces":["packages/*"]}"#).unwrap();
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages: ['packages/*']\n").unwrap();
+        assert!(pack(&reading.manifest_hash).is_err());
+        std::fs::write(root.join(manifest), r#"{"name":"@fixture/a"}"#).unwrap();
+        assert!(!project_membership(&root, manifest).unwrap().can_pack);
+        assert!(pack(&reading.manifest_hash).is_err());
+    }
+
 
     #[test]
     fn typescript_membership_edit_preserves_jsonc_and_refuses_cycles() {

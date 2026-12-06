@@ -278,7 +278,7 @@ struct NativeProjectMembership: Decodable {
     func supports(_ operation: NativeProjectOperation) -> Bool {
         guard buildHash != nil else { return false }
         switch operation {
-        case .build: return true
+        case .build: return can_build == true
         case .rebuild: return can_rebuild == true
         case .clean: return can_clean == true
         case .publish: return can_publish == true
@@ -287,7 +287,9 @@ struct NativeProjectMembership: Decodable {
     }
 
     var editHash: String? { can_edit_members == true ? guardedHash : nil }
-    var buildHash: String? { can_build == true ? guardedHash : nil }
+    var buildHash: String? {
+        [can_build, can_rebuild, can_clean, can_publish, can_pack].contains(true) ? guardedHash : nil
+    }
 
     private var guardedHash: String? {
         guard let manifest_hash, manifest_hash.utf8.count == 64,
