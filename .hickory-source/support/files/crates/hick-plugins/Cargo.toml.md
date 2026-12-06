@@ -36,6 +36,7 @@ tree-sitter-typescript = "0.23"
 anyhow = "1"
 tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "time", "sync"] }
 serde_json = "1"
+serde_yaml = "0.9"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 graphql-parser = "0.4"
