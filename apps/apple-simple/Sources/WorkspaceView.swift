@@ -80,7 +80,7 @@ struct WorkspaceView: View {
     }
     var body: some View {
         let epoch = workspace.sourceNavigationEpoch
-        VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             #if !os(macOS)
             HStack {
                 Menu("File") {
@@ -180,6 +180,7 @@ struct WorkspaceView: View {
                 }
             }
         }
+        let popovers = content
         .popover(isPresented:Binding(get:{workspace.editorRecovery.showing},set:{if !$0{workspace.editorRecovery.close()}})){EditorRecoveryView(workspace:workspace).onKeyPress(.escape){workspace.editorRecovery.close();return .handled}}
         .popover(isPresented: $workspace.showAnalysis) { WorkspaceAnalysisView(workspace: workspace) }
         .popover(isPresented: $workspace.showProblems) { WorkspaceProblemsView(workspace: workspace) }
@@ -208,6 +209,7 @@ struct WorkspaceView: View {
         .popover(isPresented:Binding(get:{workspace.sourceHistory.showing},set:{if !$0{workspace.sourceHistory.close()}})) {SourceHistoryView(workspace:workspace).onKeyPress(.escape){workspace.sourceHistory.close();workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showTests) {TestSourcesView(workspace:workspace).onKeyPress(.escape){workspace.showTests=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showEverywhere) {SearchEverywhereView(workspace:workspace,commands:menuCommands)}
+        let dialogs = popovers
         .alert(workspace.tabClosePrompt?.saving == true ? "Save in progress" : "Save changes?",
                isPresented: Binding(get: { workspace.tabClosePrompt != nil },
                                     set: { if !$0 { workspace.tabClosePrompt = nil } }),
@@ -242,6 +244,7 @@ struct WorkspaceView: View {
             }
         }
         .sheet(isPresented: $workspace.showWorkspaceSearch, onDismiss: { workspace.search.revision = UUID(); workspace.currentBuffer?.focusSource?() }) { WorkspaceSearchView(workspace: workspace) }
+        return dialogs
         .sheet(isPresented: Binding(get: { directoryPicker != nil }, set: { if !$0 { directoryPicker = nil } })) {
             let folder = directoryPicker ?? ""
             let entry = workspace.workspaceFile(folder)
@@ -2104,7 +2107,7 @@ private struct FileProjectsButton: View {
         buildError = nil
         Task { @MainActor in
             defer { building = false }
-            func current() -> Bool {
+            @MainActor func current() -> Bool {
                 workspace.engine?.session === engine.session && workspace.sourceNavigationEpoch == epoch
                     && exactUTF8(workspace.sourceWorkspaceID, identity)
             }
@@ -2282,7 +2285,7 @@ private struct FileProjectReading: View {
             analyzeSelection = nil
             guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
             let epoch = workspace.sourceNavigationEpoch
-            func current() -> Bool {
+            @MainActor func current() -> Bool {
                 !Task.isCancelled && workspace.engine?.session === engine.session
                     && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
             }
@@ -2369,7 +2372,7 @@ private struct FilePackagesButton: View {
         restoreError = nil
         Task { @MainActor in
             defer { restorePending = false }
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 workspace.engine?.session === engine.session
                     && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
             }
@@ -2446,7 +2449,7 @@ private struct FilePackageReading: View {
             trail = []
             guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
             let epoch = workspace.sourceNavigationEpoch
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 !Task.isCancelled && workspace.engine?.session === engine.session
                     && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
             }
