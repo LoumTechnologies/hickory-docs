@@ -327,7 +327,11 @@ the archive to its package output directory. Pack can use saved changes
 that have yet to be committed. **Test** on a workspace manifest runs every
 member, even when the default build selects fewer packages. Opening Test
 on a member manifest runs that package’s suite. **Analyze** runs Clippy on
-all targets in the chosen workspace or package. Cargo Build and Analyze
+all targets in the chosen workspace or package by default. The **Formatting**
+choice checks saved Rust files for the selected package or workspace members.
+Formatting findings link from Problems to the changed lines and show the
+diff in the terminal. The check leaves source files untouched.
+Cargo Build and Clippy
 retain the compiler's primary source spans. Problems selects a span when
 both endpoints match the saved source.
 Go offers Build, Rebuild, Test and Analyze in Projects on `go.work` and `go.mod`. A workfile

@@ -17,7 +17,10 @@ manifest keeps its own package selection. Cargo continues through the test
 executables after a test failure so the terminal can show the rest of the suite.
 Analyze shares the Test package selection and asks Clippy to lint all targets,
 including tests and examples. Cargo’s short diagnostics use the same saved
-source checks and Problems links as Build.
+source checks and Problems links as Build. The Formatting choice runs rustfmt
+in check mode. Explicit package selectors cover saved workspace members even
+when the workspace has default members, and avoid cargo fmt's recursive
+path-dependency traversal.
 
 <storycode:copy id="f-e752d4988cd1-PLUGIN">
 use super::{dap, dap_install, lsp};
@@ -63,9 +66,14 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| cargo_workspace_command(root, path, source, &["test", "--no-fail-fast"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                        configuration: "Formatting".into(), platform: "rustfmt".into(), framework: None,
+                    }])),
                     available: |_| true,
-                    command: |root, path, source, _| cargo_workspace_command(root, path, source, &["clippy", "--all-targets"]),
+                    command: |root, path, source, configuration| match configuration {
+                        Some(_) => cargo_format_check(root, path, source),
+                        None => cargo_workspace_command(root, path, source, &["clippy", "--all-targets"]),
+                    },
                 }],
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
@@ -418,6 +426,22 @@ fn cargo_workspace_command(
     cargo_manifest_command(root, path, source, &arguments)
 }
 
+fn cargo_format_check(root: &Path, path: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = cargo_workspace_directory(root, path, source)?;
+    let directory = path.parent().context("The Cargo manifest has no parent")?;
+    let manifest_path = path.to_str().context("The Cargo manifest path is not UTF-8")?;
+    let mut argv = ["cargo", "fmt", "--manifest-path", manifest_path, "--check"]
+        .map(str::to_owned).to_vec();
+    for member in cargo_members(path, source)? {
+        let (_, member_source) = crate::read_project_manifest(root, &directory.join(member))?;
+        let manifest: toml::Value = toml::from_str(&member_source)?;
+        let package = cargo_literal_package(&manifest).context("A saved Cargo member does not name a literal package")?;
+        argv.extend(["--package".into(), package.into()]);
+    }
+    Ok((cwd, argv).into())
+}
+
 // Pack takes its identity from the selected saved package. An explicit
 // literal selector keeps the workspace's default-members out of the request.
 // Cargo performs its normal archive verification in the package staging area.
@@ -471,6 +495,16 @@ fn cargo_test_and_analysis_bind_workspace_and_package_scopes() {
         arguments.extend(["--manifest-path", path.to_str().unwrap(), "--message-format=json,json-diagnostic-short", "--color=never"]);
         assert_eq!(analyze.argv, arguments);
         assert_eq!(analyze.cwd, root);
+        let formatting = ProjectBuildConfiguration {
+            configuration: "Formatting".into(), platform: "rustfmt".into(), framework: None,
+        };
+        let check = project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(&formatting), ProjectBuildOperation::Analyze).unwrap();
+        let mut arguments = vec!["cargo", "fmt", "--manifest-path", path.to_str().unwrap(), "--check"];
+        if manifest == workspace { arguments.extend(["--package", "primary"]); }
+        arguments.extend(["--package", "peer"]);
+        assert_eq!(check.argv, arguments);
+        assert_eq!(check.cwd, root);
     }
 
     let reading = project_membership(&root, workspace).unwrap();
@@ -538,7 +572,8 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     static SHORT: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (error|warning)(?:\[([^\]]+)\])?: (.+)$").unwrap()
     });
-    let mut rows = std::collections::BTreeSet::new();
+    let mut rows = rustfmt_diagnostics(output).take(512).collect::<std::collections::BTreeSet<_>>();
+    if rows.len() == 512 { return rows.into_iter().collect(); }
     // Cargo's progress line can end with a carriage return just before a lint.
     for line in output.split(['\r', '\n']) {
         if let Ok(CargoMessage::Compiler { message }) = serde_json::from_str(line) {
@@ -565,6 +600,42 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         }
     }
     rows.into_iter().collect()
+}
+
+// Rustfmt announces a hunk at the start of its context. Count unchanged
+// lines to place the Problems link on the first line that differs.
+fn rustfmt_diagnostics(output: &str) -> impl Iterator<Item = BuildDiagnostic> + '_ {
+    let mut hunk = None;
+    output.lines().filter_map(move |line| {
+        if let Some(header) = line.strip_prefix("Diff in ") {
+            hunk = header.strip_suffix(':').and_then(|header| header.rsplit_once(':'))
+                .and_then(|(path, line)| Some((path, line.parse::<u32>().ok()?)))
+                .filter(|(path, line)| Path::new(path).is_absolute() && *line > 0);
+            return None;
+        }
+        let (path, number) = hunk?;
+        if line.starts_with(' ') {
+            hunk = number.checked_add(1).map(|number| (path, number));
+            return None;
+        }
+        hunk = None;
+        if !line.starts_with(['-', '+']) { return None; }
+        Some(BuildDiagnostic {
+            path: path.into(), line: number, column: 1, column_unit: BuildColumnUnit::Utf16,
+            end: None, severity: "info".into(), code: "rustfmt".into(),
+            message: "Rust formatting differs from rustfmt. See the diff in the terminal.".into(),
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_formatting_points_to_the_first_changed_line() {
+    let file = if cfg!(windows) { r"C:\peer tools\lib.rs" } else { "/peer tools/lib.rs" };
+    let output = format!("Diff in {file}:1:\n // heading\n \n-pub fn x(){{}}\n+pub fn x() {{}}\n");
+    let rows = project_build_diagnostics(Path::new("Cargo.toml"), &output).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].line, &*rows[0].code), (file, 3, "rustfmt"));
 }
 
 #[cfg(test)]
