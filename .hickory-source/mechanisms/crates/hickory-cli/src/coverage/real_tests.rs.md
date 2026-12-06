@@ -626,6 +626,20 @@ async fn real_minitest_retains_failed_outcomes_and_authored_coverage() {
         "end\n",
     );
     std::fs::write(root.join("answer_test.rb"), test_source).unwrap();
+    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{
+        "focused":{"selectors":["AnswerTest#test_failed"],"labels":["ruby-group"]},
+        "missing":{"selectors":["AnswerTest#test_failed","test_passed"]}
+    }}"#).unwrap();
+    let missing = dispatch(&root, req(json!({"action":"run","path":".","language":"ruby","group":"missing"}))).await;
+    assert!(missing.unwrap_err().to_string().contains("matches group selector test_passed"));
+    let group = dispatch(&root, req(json!({"action":"run","path":".","language":"ruby","group":"focused"}))).await.unwrap();
+    let group = finished(&root, group["id"].as_str().unwrap()).await;
+    assert_eq!(group["group"], "focused", "{group}");
+    assert!(group["labels"].as_array().unwrap().contains(&json!("ruby-group")));
+    assert_eq!(group["tests"].as_array().unwrap().len(), 1, "{group}");
+    assert_eq!(group["tests"][0]["runner_name"], "AnswerTest#test_failed", "{group}");
+    assert_eq!(group["evidence"]["report"]["files"]["answer.rb"]["lines"]["3"], 1, "{group}");
+    assert!(!root.join("unselected.log").exists());
     let started = dispatch(&root, req(json!({"action":"run","path":"answer.rb","language":"ruby"}))).await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "failed", "{run}");

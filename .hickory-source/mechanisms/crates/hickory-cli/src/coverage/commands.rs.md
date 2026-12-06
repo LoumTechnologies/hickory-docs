@@ -681,9 +681,10 @@ fn busted_luacov(
 
 // The saved declarations choose which test files to load. Runtime outcomes
 // come from Minitest, and the same project boundary limits measured files.
-// A replay resolves retained case IDs against fresh declarations. Minitest
-// then checks the loaded method roster and installs an exact qualified
-// filter before running any test methods. The reporter also guards each start.
+// A named group resolves literal class-qualified method names to the same
+// IDs used by a replay. Each selection is checked against the loaded
+// Minitest roster before any test methods start. The reporter also guards
+// each start.
 // Ruby counts physical executable lines. Retain zeroes and omit nil entries
 // (comments and other non-executable lines) when writing LCOV.
 const MINITEST_COVERAGE_DRIVER: &str = r##"
@@ -773,12 +774,28 @@ pub(super) fn minitest_failed_only(root: &Path, project: &Path, record: &mut Rec
 
 fn minitest_coverage(
     root: &Path, project: &Path, record: &mut Record, selectors: &[String], private: PrivateArtifacts,
-    expected_case_ids: Option<std::collections::BTreeSet<String>>,
+    mut expected_case_ids: Option<std::collections::BTreeSet<String>>,
 ) -> Result<Plan> {
-    ensure!(selectors.is_empty(), "Minitest coverage currently runs the discovered project files. Choose All project tests.");
     let mut declarations = results::discover_ruby(root, project, &record.identity.source_hashes, &record.metadata)?;
-    let selection = if let Some(expected) = &expected_case_ids {
+    if expected_case_ids.is_some() || !selectors.is_empty() {
         exact::qualify("minitest-ruby-coverage", &mut declarations);
+    }
+    if !selectors.is_empty() {
+        let names = selectors.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+        let mut remaining = names.clone();
+        let mut ids = std::collections::BTreeSet::new();
+        for case in &declarations {
+            if let Some(name) = case.runner_name.as_deref().filter(|name| names.contains(name)) {
+                ensure!(remaining.remove(name), "More than one saved Minitest declaration matches group selector {name}");
+                ids.insert(case.id.clone());
+            }
+        }
+        if let Some(name) = remaining.first() {
+            bail!("No saved Minitest declaration matches group selector {name}. Use the full class#method name.");
+        }
+        expected_case_ids = Some(ids);
+    }
+    let selection = if let Some(expected) = &expected_case_ids {
         let mut selected = BTreeMap::new();
         let mut remaining = expected.clone();
         for case in declarations.iter().filter(|case| expected.contains(&case.id)) {
@@ -786,9 +803,9 @@ fn minitest_coverage(
             let path = safe_path(root, case.path.as_deref().context("Saved Minitest path missing")?)?;
             let line = case.line.context("Saved Minitest line missing")?;
             ensure!(remaining.remove(&case.id) && selected.insert(name, (path, line)).is_none(),
-                "More than one saved declaration matches a failed Minitest case");
+                "More than one saved declaration matches a selected Minitest case");
         }
-        ensure!(remaining.is_empty(), "A failed Minitest case no longer has a matching saved declaration");
+        ensure!(remaining.is_empty(), "A selected Minitest case no longer has a matching saved declaration");
         Some(selected)
     } else {
         None

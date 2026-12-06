@@ -417,7 +417,10 @@ available even when a test fails. The run links measured lines back to a
 verified Markdown author. **Rerun failed tests from selected run** checks
 each retained case against its saved declaration and the loaded Minitest
 method before it runs. Replay records a fresh coverage report and preserves
-the earlier run. Minitest coverage test groups remain unavailable.
+the earlier run. In `.hick-tests.json`, a Ruby test group's `selectors`
+list uses full Minitest names such as `AnswerTest#test_failed`. Read the
+project groups in the test panel before choosing one. Every selector must
+resolve to a unique saved declaration and loaded method before the run.
 
 The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
 syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
