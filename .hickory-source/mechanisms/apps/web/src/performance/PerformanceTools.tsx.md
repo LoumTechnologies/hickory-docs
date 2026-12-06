@@ -95,6 +95,10 @@ function row. For a qualified symbol without usable coordinates, offer
 a separate member search. It starts from the trailing identifier and lets
 the workspace provider present source-current candidates for the user.
 
+The heap table can reorder its filtered rows by type or by the selected
+scope's measurement. Sort the entire filtered set before pagination, keeping
+each row's actions bound to the original type identity.
+
 <storycode:copy id="f-1b2de125f849-PerformancePanel">
 interface CallSource { path: string; line: number }
 interface ProfileCallTree {
@@ -492,6 +496,11 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
   const [otherThread, setOtherThread] = useState("");
   const [callTree, setCallTree] = useState<ProfileCallTree | null>(null);
+  const [heapSort, setHeapSort] = useState<{ key: "type" | "weight"; descending: boolean }>();
+  const sortHeap = (key: "type" | "weight") => {
+    setHeapSort(previous => ({ key, descending: previous?.key === key ? !previous.descending : key === "weight" }));
+    setLimit(100);
+  };
   const [heapPaths, setHeapPaths] = useState<{
     run: string; type: string; paths: string[][]; truncated: boolean;
   } | null>(null);
@@ -620,10 +629,24 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     return () => { enrolled = false; };
   }, [completedRun, pending]);
   const heapTable = selected?.report?.format === "dotnet-heapstat";
-  const rows = useMemo(
-    () => scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [],
-    [scope, filter],
-  );
+  const rows = useMemo(() => {
+    const filtered = scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [];
+    if (heapTable && heapSort) {
+      const direction = heapSort.descending ? -1 : 1;
+      filtered.sort((a, b) => direction * (heapSort.key === "type"
+        ? a.frame.name.localeCompare(b.frame.name)
+        : a.self_weight - b.self_weight));
+    }
+    return filtered;
+  }, [scope, filter, heapTable, heapSort]);
+  const heapHeading = (key: "type" | "weight", label: string | undefined) => {
+    const order = heapSort?.key === key ? (heapSort.descending ? "descending" : "ascending") : undefined;
+    return <th scope="col" aria-sort={order}>
+      <button type="button" className="coverage-link" onClick={() => sortHeap(key)}>
+        {label}{order && <span aria-hidden="true">{order === "ascending" ? " ↑" : " ↓"}</span>}
+      </button>
+    </th>;
+  };
   return <div className="coverage-backdrop"><section className="coverage-panel" role="dialog" aria-modal="true" aria-label="Performance profiles"><header><h2>Performance profiles</h2><button className="btn" onClick={closePanel}>Close</button></header>
     {sourceTest ? <p>Profile test <strong>{sourceTest.name}</strong></p>
       : <p>Measure a workload, select a scope, then inspect function hotspots inline in its literate source. Function anchors are not per-line timings. Sampling observations are not calls; inclusive costs overlap.</p>}
@@ -681,9 +704,9 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
                 onClick={() => { void showCallTree(selected.id, thread); }}>Show call tree</button>)}
           <label>{heapTable ? "Filter object types" : "Filter functions or source"}<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
           <table><thead><tr>{heapTable
-            ? <><th>Object type</th><th>{scope?.name}</th></>
+            ? <>{heapHeading("type", "Object type")}{heapHeading("weight", scope?.name)}</>
             : <><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></>}</tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
-            if (heapTable) return <tr key={index}>
+            if (heapTable) return <tr key={row.frame.name}>
               <td>{row.frame.name}
                 {selected.recording?.name.endsWith(".gcdump") && <>
                   <button type="button" className="coverage-link" disabled={pending}

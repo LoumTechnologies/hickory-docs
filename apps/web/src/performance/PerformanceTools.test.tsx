@@ -176,9 +176,10 @@ it("offers a binary recording download from the selected run's original evidence
 });
 it("shows managed heap rows as object types and switches between bytes and counts", async () => {
   const typeRow = { ...run.report.threads[0].rows[0], frame: { name: "Sample.Buffer [App.dll]" }, self_weight: 4096 };
+  const smallRow = { ...typeRow, frame: { name: "Alpha.Tiny [App.dll]" }, self_weight: 512 };
   const heap = { ...run, source_state: "unknown", recording: { name: "heap.gcdump", bytes: 120, sha256: "receipt" }, report: { ...run.report, format: "dotnet-heapstat", threads: [
-    { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow] },
-    { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }] },
+    { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow, smallRow] },
+    { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }, { ...smallRow, self_weight: 64 }] },
   ] } };
   const after = { ...heap, id: "b".repeat(32) };
   vi.mocked(request).mockClear();
@@ -214,6 +215,14 @@ it("shows managed heap rows as object types and switches between bytes and count
   fireEvent.click(screen.getByRole("button", { name: "Hide retained size" }));
   fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
   expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Object type" }));
+  expect(screen.getByRole("columnheader", { name: "Object type" }).getAttribute("aria-sort")).toBe("ascending");
+  expect(screen.getAllByRole("row")[1].textContent).toContain("Alpha.Tiny");
+  const countHeader = screen.getByRole("button", { name: "Objects by type" });
+  fireEvent.click(countHeader);
+  expect(screen.getAllByRole("row")[1].textContent).toContain("Alpha.Tiny");
+  fireEvent.click(countHeader);
+  expect(screen.getAllByRole("row")[1].textContent).toContain("Sample.Buffer");
   fireEvent.change(screen.getByLabelText("Compare heap snapshots"), { target: { value: after.id } });
   fireEvent.change(screen.getByLabelText("Scope in second run"), { target: { value: "1" } });
   fireEvent.click(screen.getByRole("button", { name: "Compare snapshots" }));

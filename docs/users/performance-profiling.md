@@ -39,6 +39,9 @@ on a new .NET heap or Java Flight Recorder capture and choose **Download origina
 `.gcdump` or `.jfr` file. The download is checked against the recorded
 size and digest.
 
+In a browser heap report, choose **Object type** or the measurement column
+heading to sort the table. Choose the heading again to reverse the order.
+
 To inspect why an object type remains live, select **Paths to GC roots** beside
 the type in a browser heap report that has its original `.gcdump`. Hickory
 searches the recorded object graph and shows up to eight distinct example
