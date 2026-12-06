@@ -1206,8 +1206,15 @@ impl HickBackend {
 
     /// Read installed projection bytes without asking a language server.
     async fn local_outline(&self, uri: &Url, revision: crate::source_identity::SourceRevision, hash: &str) -> HashMap<Url, Vec<DocumentSymbol>> {
-        let inspection_current = self.documents.read().await.get(uri)
-            .is_some_and(|entry| entry.source_revision == revision && !entry.preparing);
+        let (inspection_current, markdown) = {
+            let documents = self.documents.read().await;
+            let current = documents.get(uri).filter(|entry| entry.source_revision == revision);
+            let markdown = current.filter(|entry| is_markdown_path(uri)
+                && entry.source_text.len() <= crate::fenced_source::MAX_SOURCE)
+                .map(|entry| entry.source_text.clone());
+            (current.is_some_and(|entry| !entry.preparing), markdown)
+        };
+        let directory = self.fenced_inspection_directory(uri);
         let index = self.vfile_index.read().await;
         let mut sources = index.iter()
             .filter(|(_, mapping)| &mapping.hick_uri == uri && mapping.primary_source_hash == hash
@@ -1217,12 +1224,32 @@ impl HickBackend {
             .collect::<Vec<_>>();
         sources.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
         let mut budget: usize = 2 * 1024 * 1024;
-        let sources = sources.into_iter().take(32).filter_map(|(virtual_uri, mapping)| {
+        let mut sources = sources.into_iter().take(32).filter_map(|(virtual_uri, mapping)| {
             budget = budget.checked_sub(mapping.provider_source.len())?;
             Some((virtual_uri.clone(), mapping.language_id.clone(), mapping.provider_source.clone(), mapping.position_map.clone()))
         }).collect::<Vec<_>>();
         drop(index);
         let symbols = tokio::task::spawn_blocking(move || {
+            // Fences can supply local declarations whether or not a provider
+            // opened their inspection documents. Use the same URI to merge
+            // the local and provider results for a fence.
+            if let Some(markdown) = markdown
+                && let Ok(prepared) = crate::fenced_source::FencedReadings::prepare(&markdown)
+            {
+                for reading in prepared.readings {
+                    if sources.len() == 32 { break; }
+                    if !hick_structure::supports_outline(&reading.language)
+                        || reading.content.len() > 512 * 1024 { continue; }
+                    let virtual_uri = directory.as_deref().and_then(|path| fenced_child_uri(path, &reading))
+                        .or_else(|| Url::parse(&format!("hick-local-outline:///fence/{}", reading.ordinal)).ok());
+                    let Some(virtual_uri) = virtual_uri else { continue; };
+                    if sources.iter().any(|(existing, ..)| *existing == virtual_uri) { continue; }
+                    let Some(remaining) = budget.checked_sub(reading.content.len()) else { continue; };
+                    let Ok(map) = PositionMap::inspection(&reading, prepared.sources.clone()) else { continue; };
+                    budget = remaining;
+                    sources.push((virtual_uri, reading.language, reading.content, map));
+                }
+            }
             let mut by_file = HashMap::new();
             let mut count = 0;
             for (virtual_uri, language, source, map) in sources {
@@ -4672,26 +4699,45 @@ impl HickBackend {
 
 After normal source preparation, pathless static fences join only the read routing index. A per-backend private URI scope isolates them from runtime files and other editors. No code file is written. Installed providers receive the original workspace root and in-memory body; failed providers leave readable source untouched. Existing close lifecycle removes these addresses. The source lease is checked before installation, and read replies are rejected after any newer preparation or close. Mutation callers retain their original routing and inspection maps refuse edit ranges independently. Exact embedded readings take precedence over a whole-document Markdown map: hash-table order cannot select an unavailable Markdown child instead of the fence provider. The regression below also retires source leases during preparation, equal-byte edit/Undo and close.
 
+When a fence has no installed provider, File Outline reads its literal bytes on
+demand from the current Markdown snapshot. It shares the inspection position
+map and the provider's fence identity without registering an extra child
+document or writing generated code.
+
 <storycode:copy id="fenced-backend-readings">
+fn is_markdown_path(uri: &Url) -> bool {
+    let path = uri.path().to_ascii_lowercase();
+    path.ends_with(".md") || path.ends_with(".markdown")
+}
+
+fn fenced_child_uri(directory: &std::path::Path, reading: &crate::fenced_source::FencedReading) -> Option<Url> {
+    let (suffix, _, _) = crate::lang_detect::extensions().iter()
+        .find(|(_, language, _)| *language == reading.language)?;
+    Url::from_file_path(directory.join(format!("{}.{}", reading.ordinal, suffix))).ok()
+}
+
 impl HickBackend {
+    fn fenced_inspection_directory(&self, uri: &Url) -> Option<std::path::PathBuf> {
+        let scope = self.inspection_space.as_ref()?;
+        let digest = diagnostic_source_digest(uri.as_str()).replace(':', "-");
+        Some(scope.path().join(digest))
+    }
+
     /// Inspection ownership is local to this backend and never names an output.
     async fn sync_fenced_readings(&self, uri:&Url, source:&str, expected:crate::source_identity::SourceRevision) {
-        let path=uri.path().to_ascii_lowercase();
-        if !path.ends_with(".md") && !path.ends_with(".markdown") {return;}
+        if !is_markdown_path(uri) { return; }
         let prepared=match crate::fenced_source::FencedReadings::prepare(source) {
             Ok(value)=>value,
             Err(error)=>{self.client.log_message(MessageType::WARNING,error).await;return;}
         };
         if prepared.readings.is_empty(){return;}
-        let Some(space)=&self.inspection_space else {
+        let Some(directory) = self.fenced_inspection_directory(uri) else {
             self.client.log_message(MessageType::WARNING,"Fenced language readings are unavailable: no private inspection URI scope").await;return;
         };
         let root=self.plain_root_uri(uri).await;
-        let digest=diagnostic_source_digest(uri.as_str()).replace(':',"-");
         for reading in prepared.readings {
             if lsp_command(&reading.language).is_err(){continue;}
-            let Some((suffix,_,_))=crate::lang_detect::extensions().iter().find(|(_,language,_)|*language==reading.language) else {continue;};
-            let Ok(child_uri)=Url::from_file_path(space.path().join(&digest).join(format!("{}.{}",reading.ordinal,suffix))) else {continue;};
+            let Some(child_uri) = fenced_child_uri(&directory, &reading) else { continue; };
             let Ok(position_map)=PositionMap::inspection(&reading,prepared.sources.clone()) else {continue;};
             let mut dispatcher=self.dispatcher.lock().await;
             let handle=match dispatcher.get_or_spawn(&reading.language,&root).await {

@@ -11,7 +11,7 @@ Known complete static pathless fences become bounded inspection documents. Canon
 //! Literal inspection documents: source bytes and read positions, never outputs.
 use hick_lang::{source_context::source_code_regions, ByteOrigin};
 use std::{collections::BTreeMap, sync::Arc};
-const MAX_SOURCE: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_SOURCE: usize = 8 * 1024 * 1024;
 const MAX_READINGS: usize = 256;
 const MAX_ORIGINS: usize = 100_000;
 #[derive(Clone, Debug)]

@@ -2185,6 +2185,11 @@ both a plain file and a Markdown-authored block, immediately after multibyte
 text, while retaining the editor frame and saved bytes. The local outline
 uses the shared grammar registry and authored position maps. In a document with several code blocks, each provider response takes precedence for its own projection. A missing response leaves that projection’s local declarations available alongside the other blocks. Chromium exercised that combination with a controlled Python language server returning a flat symbol response and a C# block using the local grammar.
 
+A pathless Markdown code fence can also contribute local declarations without
+a language server. Chromium opened an indented C# example and reached the
+method name inside the fence. The editor frame and saved bytes stayed exact,
+and the action created no generated source file.
+
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the
 rename to drafts and coordinated Undo restored both original texts. Its plain

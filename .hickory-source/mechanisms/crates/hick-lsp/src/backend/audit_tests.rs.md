@@ -35,7 +35,12 @@ async fn local_csharp_outline_maps_exact_utf16_names_to_plain_and_authored_sourc
     let body = r#"class Café { string Tag = "✨😀"; void Run() {} }"#;
     let authored = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"Program.cs\">\n{body}\n</h:file>\n</h:doc>\n");
     let column = body[..body.find("Run").unwrap()].encode_utf16().count() as u32;
-    for (name, source, row) in [("Program.cs", body, 0), ("Program.md", authored.as_str(), 2)] {
+    let fenced = format!("A C# example.\r\n\r\n  ```csharp\r\n  {body}\r\n  ```\r\n");
+    for (name, source, row, indent) in [
+        ("Program.cs", body, 0, 0),
+        ("Program.md", authored.as_str(), 2, 0),
+        ("Example.markdown", fenced.as_str(), 3, 2),
+    ] {
         let uri = Url::from_file_path(workspace.path().join(name)).unwrap();
         backend.process_document(&uri, source).await;
         let Some(DocumentSymbolResponse::Nested(outline)) = backend.document_symbol(DocumentSymbolParams {
@@ -45,7 +50,7 @@ async fn local_csharp_outline_maps_exact_utf16_names_to_plain_and_authored_sourc
         }).await.unwrap() else { panic!("No outline for {name}"); };
         let result = outline.iter().find(|symbol| symbol.name == "Run").unwrap();
         assert_eq!(result.detail.as_deref(), Some("Local syntax"));
-        assert_eq!(result.selection_range, Range::new(Position::new(row, column), Position::new(row, column + 3)));
+        assert_eq!(result.selection_range, Range::new(Position::new(row, column + indent), Position::new(row, column + indent + 3)));
         assert_eq!(backend.documents.read().await[&uri].source_text, source);
     }
 }
