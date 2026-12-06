@@ -102,9 +102,35 @@ it.each([["fsharp", "src/Checks.fs"], ["vb", "src/Checks.vb"]])(
     const discover = screen.getByRole("button", {name:"Discover runner cases"}) as HTMLButtonElement;
     expect(discover.disabled).toBe(false);
     fireEvent.click(discover);
-    await waitFor(() => expect(surface.call).toHaveBeenCalledWith({action:"discover", path, language}));
+    await waitFor(() => expect(surface.call).toHaveBeenCalledWith({action:"discover", path, language, source_locations:false}));
   },
 );
+it.each([false, true])("shows .NET names before source and guards the later snapshot (changed=%s)", async changed => {
+  const run = record("a");
+  const initial: CoverageDiscovery = {
+    version:1, tests:[{id:"Suite.Case",status:"discovered",output:"",path:null,line:null,labels:[]}],
+    output:"",metadata:run.metadata,project:".",language:"csharp",discovery:"runner",
+    source_hashes:{"App.cs":"a".repeat(64)},source_state:"current",source_changed_during_discovery:false,
+    source_frozen:false,workspace_id:"root",fingerprint:"names",
+  };
+  const pending = deferred<CoverageDiscovery>();
+  const surface = client(async body => body.action === "list" ? {runs:[]}
+    : body.source_locations === false ? initial : pending.promise);
+  render(<CoveragePanel close={() => {}} client={surface} initialLanguage="csharp" />);
+  fireEvent.click(screen.getByRole("button",{name:"Discover runner cases"}));
+  fireEvent.click(await screen.findByText(/discovered · Suite.Case/));
+  expect(screen.getByText("Finding test source locations…")).toBeTruthy();
+  expect((screen.getByRole("button",{name:"Run saved project with coverage"}) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole("button",{name:"Open source line 7"})).toBeNull();
+
+  await act(async () => {
+    pending.resolve({...initial, tests:[{...initial.tests[0],path:"App.cs",line:7}],
+      source_hashes:{"App.cs":(changed?"b":"a").repeat(64)},fingerprint:"with-source"});
+    await pending.promise;
+  });
+  expect(screen.queryByText("Finding test source locations…")).toBeNull();
+  expect(Boolean(screen.queryByRole("button",{name:"Open source line 7"}))).toBe(!changed);
+});
 it("a newer selected run retires an older response and editor-selection effect",async()=>{
   const first=record("a"),second=record("b"),held=deferred<CoverageRun>();
   const surface=client(async body=>body.action==="list"?{runs:[first,second]}:body.id===first.id?held.promise:second);

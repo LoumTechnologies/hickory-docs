@@ -111,9 +111,9 @@ async fn attach_vstest_source(
     Ok(())
 }
 
-pub(super) async fn inspect(root: &Path, project: &Path, language: &str) -> Result<Value> {
+pub(super) async fn inspect(root: &Path, project: &Path, language: &str, source_locations: bool) -> Result<Value> {
     let scope=crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, &scope, None, true).await
+    observe(root, project, language, &scope, None, source_locations).await
 }
 pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,false).await}
 pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),false).await}
@@ -205,14 +205,14 @@ mod tests {
         );
         std::fs::write(root.join("tests.bats"), tests).unwrap();
         std::fs::write(root.join("Tests.md"), &author).unwrap();
-        let listing = inspect(&root, &root, "bats").await.unwrap();
+        let listing = inspect(&root, &root, "bats", true).await.unwrap();
         assert_eq!(listing["discovery"], "source");
         assert_eq!(listing["tests"][0]["runner_name"], "choice");
         assert_eq!(listing["tests"][0]["path"], "tests.bats");
         assert_eq!(listing["mappings"]["tests.bats"]["1"], json!({"path":"Tests.md","line":4}));
 
         std::fs::write(root.join("Other.md"), format!("# Other author\n{author}")).unwrap();
-        let shared = inspect(&root, &root, "bats").await.unwrap();
+        let shared = inspect(&root, &root, "bats", true).await.unwrap();
         assert_eq!(shared["tests"], listing["tests"]);
         assert!(shared["mappings"]["tests.bats"]["1"].is_null());
     }

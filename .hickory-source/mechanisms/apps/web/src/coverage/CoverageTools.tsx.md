@@ -70,6 +70,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [caseStatus, setCaseStatus] = useState("");
   const [casePage, setCasePage] = useState(0);
   const [slowestFirst, setSlowestFirst] = useState(false);
+  const [sourceLookup, setSourceLookup] = useState<number | null>(null);
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | CoverageTestComparison | null>(null);
   const [differenceLimit, setDifferenceLimit] = useState(casesPerPage);
@@ -91,7 +92,8 @@ Deduplicate history reads so a slow list cannot accumulate interval requests. Su
   useEffect(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},[refresh]);
   // Watch only the product's own collector records; never CI or post-commit checks.
   useEffect(()=>{if(!runs.some(run=>run.status==="running"))return;const timer=setInterval(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},2000);return()=>clearInterval(timer);},[runs,refresh]);
-  const inputs=useRef("");inputs.current=path+"\0"+language;
+  const inputRevision = useRef(0);
+  const inputs=useRef("");inputs.current=JSON.stringify([path,language,inputRevision.current]);
   const install=(run:CoverageRun)=>{setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
 </storycode:copy>
 
@@ -133,8 +135,35 @@ Each explicit operation receives a ticket. A newer selection or command retires 
   const discover=async()=>{
     retireNavigation?.();
     const id=++ticket.current,basis=inputs.current;setPending(true);setError("");setComparison(null);
-    try {const value=await coverageCall<CoverageDiscovery>({action:"discover",path,language});if(current(id)&&inputs.current===basis){setCasePage(0);setDiscovered(value.tests);setConfig(value.metadata);setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);}}
-    catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
+    const request = {action:"discover",path,language};
+    const canEnrich = language === "csharp" || language === "fsharp" || language === "vb";
+    const admitted = () => current(id) && inputs.current === basis;
+    try {
+      const value = await coverageCall<CoverageDiscovery>(canEnrich ? {...request, source_locations:false} : request);
+      if (!admitted()) return;
+      setCasePage(0);setDiscovered(value.tests);setConfig(value.metadata);
+      setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);
+      if (canEnrich && value.version === 1 && value.source_state === "current" && value.tests.length) {
+        setSourceLookup(id);
+        void coverageCall<CoverageDiscovery>(request).then(located => {
+          if (!admitted() || located.version !== 1 || located.source_state !== "current"
+            || value.workspace_id !== located.workspace_id || value.project !== located.project
+            || value.language !== located.language) return;
+          const hashes = Object.entries(value.source_hashes);
+          if (hashes.length !== Object.keys(located.source_hashes).length
+            || hashes.some(([file,hash]) => located.source_hashes[file] !== hash)) return;
+          const ids = value.tests.map(test => test.id).sort();
+          const locatedIds = located.tests.map(test => test.id).sort();
+          if (ids.length !== locatedIds.length || ids.some((id,index) => id !== locatedIds[index])) return;
+          const locations = new Map(located.tests.map(test => [test.id, test]));
+          setDiscovery(located);
+          setDiscovered(value.tests.map(test => {
+            const location = locations.get(test.id);
+            return location?.path && location.line ? {...test, path:location.path, line:location.line} : test;
+          }));
+        }).catch(() => {}).finally(() => setSourceLookup(lookup => lookup === id ? null : lookup));
+      }
+    }catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
   const comparisonRevision = useRef(0);
   const comparisonBasis=useRef("");
@@ -232,8 +261,8 @@ scope and points Kotlin developers to their Gradle results.
     <p>Coverage measures executed code. Test results and manual workflow verdicts are separate. Uninstrumented or missing data is unknown. Runner discovery may build or import the saved project; it does not inspect unsaved drafts.</p>
     {!supported && <p>Use a project directory to read settings or import a coverage report. {language === "kotlin" && "For Kotlin tests, run the appropriate Gradle task and review its test report."}</p>}
     <div className="coverage-controls">
-      <label>{supported ? "Project or source file" : "Project directory"}<input value={path} onChange={e => {setPath(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}} /></label>
-      <label>Language<select aria-label="Language" value={language} onChange={e => {setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!supported&&<option value={language}>{language} (collector unavailable)</option>}{coverageRunners.map(s => <option key={s}>{s}</option>)}</select></label>
+      <label>{supported ? "Project or source file" : "Project directory"}<input value={path} onChange={e => {inputRevision.current++;setPath(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}} /></label>
+      <label>Language<select aria-label="Language" value={language} onChange={e => {inputRevision.current++;setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!supported&&<option value={language}>{language} (collector unavailable)</option>}{coverageRunners.map(s => <option key={s}>{s}</option>)}</select></label>
       <label>Group<select aria-label="Group" value={group} onChange={e => setGroup(e.target.value)}><option value="">All project tests</option>{Object.keys(config?.groups ?? {}).map(g => <option key={g}>{g}</option>)}</select></label>
       <label>Labels / history filter (comma separated)<input value={label} onChange={e => setLabel(e.target.value)} placeholder="happy-path, boundary" /></label>
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
@@ -270,7 +299,7 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
     {error && <p className="error" role="alert">{error}</p>}
 </storycode:copy>
 
-A comparison row opens source from the selected run through the same hash guard as the test listing. Load the other run on demand for its own source and hashes. Retire that request if the comparison changes while it is loading. Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. Cases with measured durations can be sorted across the whole filtered list, with missing durations last. The status choices report totals for the entire listing. Filter the whole listing before taking the visible page, so a case outside the current page is still searchable. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
+The .NET panel renders the native names first and attaches later source locations only when the listing and saved hashes agree. Filtering and execution controls stay usable while locations load. A comparison row opens source from the selected run through the same hash guard as the test listing. Load the other run on demand for its own source and hashes. Retire that request if the comparison changes while it is loading. Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. Cases with measured durations can be sorted across the whole filtered list, with missing durations last. The status choices report totals for the entire listing. Filter the whole listing before taking the visible page, so a case outside the current page is still searchable. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
 
 <storycode:copy id="coverage-surface-evidence-view">
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
@@ -326,6 +355,8 @@ A comparison row opens source from the selected run through the same hash guard 
       </>}
       <details open><summary>Test discovery and results ({results.length})</summary>
         {!selected&&discovered.length>0&&<p>{discovery?`${discovery.discovery==="source"?"Saved declarations":"Runner listing"} from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
+        {!selected && sourceLookup === ticket.current && discovered.length > 0 &&
+          <p role="status">Finding test source locations…</p>}
         {results.length > 0 && <label>Filter test cases<input type="search" value={caseFilter}
           onChange={event => { setCaseFilter(event.target.value); setCasePage(0); }} placeholder="Name, path, status, or label" /></label>}
         {results.length === 0 && <p>No individual test results available.</p>}

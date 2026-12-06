@@ -110,6 +110,7 @@ On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored
 declarations. Cases that share a native identity across solution members
 remain unlocated.
+The panel displays the native case listing while source locations load.
 Unsupported layouts retain the native case listing.
 
 A failed .NET coverage result can open the test's own stack frame when VSTest
