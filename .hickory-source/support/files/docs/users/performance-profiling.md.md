@@ -35,18 +35,24 @@ Hickory launches it with `java -jar` from the JAR's containing directory, using
 the JAR's declared entry point. For workloads launched via a build-tool task
 or a separate classpath command, capture and import the recording below.
 
+Choose **Java allocation sampling** to find which functions allocate memory.
+The report estimates bytes allocated from sampled stacks and shows each
+thread separately. It measures allocation pressure. Use a heap analysis tool
+for live objects and retention.
+
 ## Inspect a Java Flight Recorder recording
 
-Export Java execution samples with the JDK's [`jfr print` command](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html).
+Export Java execution and allocation samples with the JDK's [`jfr print` command](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html).
 
 ```sh
-jfr print --json --events jdk.ExecutionSample --stack-depth 128 recording.jfr > profile.json
+jfr print --json --events jdk.ExecutionSample,jdk.ObjectAllocationSample --stack-depth 128 recording.jfr > profile.json
 ```
 
 Under **Import a profile**, choose **jfr-json** and select `profile.json`.
-Choose a Java thread to inspect function weights or open **Call tree** to follow
-callers. Weights count recorded samples. The export can omit deeper callers, so
-a displayed root may be partway down a stack. Use method names to search
+Choose a Java thread and metric to inspect function weights or open **Call tree**
+to follow callers. Execution scopes count observations and allocation scopes
+show estimated bytes. The export can omit deeper callers, so a displayed root
+may be partway down a stack. Use method names to search
 workspace declarations. The recording does not establish source file identity.
 
 ## Profile a browser interaction

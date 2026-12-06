@@ -149,62 +149,61 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
             if requested_manifest.as_ref().is_some_and(|manifest| manifest != &path) {
                 continue;
             }
-            let Some((language, recipe)) = hick_plugins::project_profiler(&path) else {
-                continue;
-            };
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             let relative_manifest = relative(root, &path);
-            let programs = match recipe.program {
-                hick_plugins::ProfilerProgram::Build { frameworks, artifact_argument } => {
-                    let source = std::fs::read_to_string(&path).unwrap_or_default();
-                    let frameworks = frameworks(&source);
-                    if frameworks.is_empty() {
-                        vec![ProjectProgram::Build { framework: None, artifact_argument }]
-                    } else {
-                        frameworks.into_iter().map(|framework| ProjectProgram::Build {
-                            framework: Some(framework), artifact_argument
-                        }).collect()
+            for (language, recipe) in hick_plugins::project_profilers(&path) {
+                let programs = match recipe.program {
+                    hick_plugins::ProfilerProgram::Build { frameworks, artifact_argument } => {
+                        let source = std::fs::read_to_string(&path).unwrap_or_default();
+                        let frameworks = frameworks(&source);
+                        if frameworks.is_empty() {
+                            vec![ProjectProgram::Build { framework: None, artifact_argument }]
+                        } else {
+                            frameworks.into_iter().map(|framework| ProjectProgram::Build {
+                                framework: Some(framework), artifact_argument
+                            }).collect()
+                        }
                     }
-                }
-                hick_plugins::ProfilerProgram::SelectedFile => {
-                    if requested_manifest.is_none() { continue; }
-                    let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
-                    vec![ProjectProgram::SavedEntry(file.to_owned())]
-                }
-                hick_plugins::ProfilerProgram::SavedEntry(read) => {
-                    let source = std::fs::read_to_string(&path).unwrap_or_default();
-                    let Some(entry) = read(&source) else { continue };
-                    let package = path.parent().context("Profiling package has no directory")?;
-                    if resolve_saved_entry(root, package, &entry).is_err() { continue; }
-                    vec![ProjectProgram::SavedEntry(entry)]
-                }
-            };
-            for program in programs {
-                let label = match &program {
-                    ProjectProgram::Build { framework: Some(framework), .. } =>
-                        format!("{}: {relative_manifest} ({framework})", recipe.label),
-                    _ => format!("{}: {relative_manifest}", recipe.label),
+                    hick_plugins::ProfilerProgram::SelectedFile => {
+                        if requested_manifest.is_none() { continue; }
+                        let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                        vec![ProjectProgram::SavedEntry(file.to_owned())]
+                    }
+                    hick_plugins::ProfilerProgram::SavedEntry(read) => {
+                        let source = std::fs::read_to_string(&path).unwrap_or_default();
+                        let Some(entry) = read(&source) else { continue };
+                        let package = path.parent().context("Profiling package has no directory")?;
+                        if resolve_saved_entry(root, package, &entry).is_err() { continue; }
+                        vec![ProjectProgram::SavedEntry(entry)]
+                    }
                 };
-                discovered.insert(label, Profile {
-                    argv: recipe.argv.iter().map(|arg| (*arg).into()).collect(),
-                    format: recipe.format.into(),
-                    report: format!(".hick-cache/profiles/{{run}}/{}", recipe.report_name),
-                    collector: recipe.collector.into(),
-                    version: String::new(),
-                    version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
-                    finish: vec![],
-                    accepts_arguments: true,
-                    configurations: recipe.configurations.to_vec(),
-                    launch: Some(ProjectLaunch {
-                        language,
-                        manifest: path.clone(),
-                        program,
-                        interrupt_collector_first: recipe.interrupt_collector_first,
-                        export: recipe.export,
-                    }),
-                });
+                for program in programs {
+                    let label = match &program {
+                        ProjectProgram::Build { framework: Some(framework), .. } =>
+                            format!("{}: {relative_manifest} ({framework})", recipe.label),
+                        _ => format!("{}: {relative_manifest}", recipe.label),
+                    };
+                    discovered.insert(label, Profile {
+                        argv: recipe.argv.iter().map(|arg| (*arg).into()).collect(),
+                        format: recipe.format.into(),
+                        report: format!(".hick-cache/profiles/{{run}}/{}", recipe.report_name),
+                        collector: recipe.collector.into(),
+                        version: String::new(),
+                        version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
+                        finish: vec![],
+                        accepts_arguments: true,
+                        configurations: recipe.configurations.to_vec(),
+                        launch: Some(ProjectLaunch {
+                            language,
+                            manifest: path.clone(),
+                            program,
+                            interrupt_collector_first: recipe.interrupt_collector_first,
+                            export: recipe.export,
+                        }),
+                    });
+                }
             }
         }
         if !discovered.is_empty() {

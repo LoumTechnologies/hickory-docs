@@ -57,9 +57,12 @@ async fn java_profiles_capture_source_and_packaged_thread_paths() {
     std::fs::write(root.join(path), r#"
 class Work {
     static volatile long sink;
+    static volatile byte[] allocated;
     static void hot() {
         long end = System.nanoTime() + 2_000_000_000L;
-        while (System.nanoTime() < end) sink++;
+        while (System.nanoTime() < end) {
+            if ((sink++ & 2047) == 0) allocated = new byte[4096];
+        }
     }
     public static void main(String[] args) throws Exception {
         Thread worker = new Thread(Work::hot, args[0]);
@@ -84,18 +87,19 @@ class Work {
 
     let folder = dispatch(&root, req(json!({"action":"inspect","path":"."}))).await.unwrap();
     assert!(folder["profiles"].as_object().unwrap().is_empty());
-    assert_java_profile(&root, path).await;
-    let archived = assert_java_profile(&root, jar).await;
+    assert_java_profile(&root, path, "Java Flight Recorder", "samples").await;
+    let archived = assert_java_profile(&root, jar, "Java Flight Recorder", "samples").await;
+    assert_java_profile(&root, jar, "Java allocation sampling", "bytes").await;
     std::fs::OpenOptions::new().write(true).open(root.join(jar)).unwrap()
         .set_len(1).unwrap();
     let saved = dispatch(&root, req(json!({"action":"get","id":archived["id"]}))).await.unwrap();
     assert_eq!(saved["source_state"], "historical");
 }
 
-async fn assert_java_profile(root: &Path, path: &str) -> Value {
+async fn assert_java_profile(root: &Path, path: &str, recipe: &str, unit: &str) -> Value {
     let file = dispatch(root, req(json!({"action":"inspect","path":path}))).await.unwrap();
-    let profile = file["profiles"].as_object().unwrap().keys().next().unwrap();
-    assert_eq!(profile, &format!("Java Flight Recorder: {path}"));
+    let profile = format!("{recipe}: {path}");
+    assert!(file["profiles"].get(&profile).is_some(), "{file}");
     let running = dispatch(root, req(json!({
         "action":"run", "path":path, "profile":profile, "arguments":["my worker"]
     }))).await.unwrap();
@@ -110,7 +114,7 @@ async fn assert_java_profile(root: &Path, path: &str) -> Value {
     for name in ["main (", "my worker ("] {
         let (thread, scope) = scopes.iter().enumerate()
             .find(|(_, scope)| scope["name"].as_str().unwrap().starts_with(name)).unwrap();
-        assert_eq!(scope["unit"], "samples");
+        assert_eq!(scope["unit"], unit);
         let tree = dispatch(root, req(json!({
             "action":"call-tree", "id":id, "thread":thread
         }))).await.unwrap();

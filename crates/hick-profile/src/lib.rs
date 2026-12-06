@@ -172,8 +172,8 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         "speedscope" => (speedscope::parse(&value, None)?,vec!["Per-thread/profile weights; inclusive costs overlap; call counts unavailable".into()]),
         "firefox" => (firefox::parse(&value, None)?,vec!["Processed/symbolicated Firefox profiles; native addresses without source metadata stay unresolved".into()]),
         "jfr-json" => (jfr(&value, None)?, vec![
-            "JDK execution samples only. Each recorded Java stack counts once".into(),
-            "Export and recording depth can limit caller paths. JVM symbols carry no verified source locations".into(),
+            "Execution stacks count once per observation. Allocation weights estimate bytes allocated, with a separate scope per thread and metric".into(),
+            "Allocation estimates describe allocation pressure, not live or retained heap. Export depth can limit caller paths. JVM symbols carry no verified source locations".into(),
         ]),
         "cprofile-json" => (cprofile(&value)?,vec!["Deterministic function aggregates include instrumentation overhead; cumulative costs overlap".into()]),
         _ => bail!("Unsupported profile format: {format}"),
@@ -192,22 +192,30 @@ fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Th
     let mut indices = BTreeMap::new();
     let mut rows = Vec::new();
 
-    for event in events.iter().filter(|event| event["type"] == "jdk.ExecutionSample") {
+    for event in events {
         let values = &event["values"];
-        let thread = &values["sampledThread"];
+        let (allocation, thread, weight) = match event["type"].as_str() {
+            Some("jdk.ExecutionSample") => (false, &values["sampledThread"], 1.),
+            Some("jdk.ObjectAllocationSample") => (
+                true,
+                &values["eventThread"],
+                values["weight"].as_u64().context("JFR allocation sample has invalid weight")? as f64,
+            ),
+            _ => continue,
+        };
         let id = thread["javaThreadId"].as_u64().filter(|id| *id > 0)
-            .context("JFR execution sample is missing a Java thread ID")?;
+            .context("JFR sample is missing a Java thread ID")?;
         let trace = &values["stackTrace"];
-        let frames = trace["frames"].as_array().context("JFR execution sample is missing its stack")?;
-        ensure!(!frames.is_empty(), "JFR execution sample has an empty stack");
-        let index = *indices.entry(id).or_insert_with(|| {
+        let frames = trace["frames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let index = *indices.entry((id, allocation)).or_insert_with(|| {
             let index = scopes.len();
             let name = thread["javaName"].as_str().filter(|name| !name.is_empty())
                 .or_else(|| thread["osName"].as_str()).unwrap_or("Java thread");
             scopes.push(Thread {
-                name: format!("{name} (Java thread {id})"),
-                unit: "samples".into(),
-                aggregation: "jfr-execution-samples".into(),
+                name: if allocation { format!("{name} (Java thread {id}) · allocation estimates") }
+                    else { format!("{name} (Java thread {id})") },
+                unit: if allocation { "bytes" } else { "samples" }.into(),
+                aggregation: if allocation { "jfr-allocation-sample-weight" } else { "jfr-execution-samples" }.into(),
                 interval_unit: "samples".into(),
                 clock: "thread-sample-index".into(),
                 interval_start: 0.,
@@ -218,7 +226,7 @@ fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Th
             rows.push(BTreeMap::new());
             index
         });
-        let stack = frames.iter().rev().map(|frame| {
+        let mut stack = frames.iter().rev().map(|frame| {
             let method = &frame["method"];
             let class = method["type"]["name"].as_str().context("Missing JFR frame class")?;
             let name = method["name"].as_str().context("Missing JFR frame method")?;
@@ -232,14 +240,20 @@ fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Th
             })
         }).collect::<Result<Vec<_>>>()?;
 
-        add(&mut rows[index], &stack, 1., true);
+        if stack.is_empty() {
+            stack.push(Frame {
+                name: "[JFR stack unavailable]".into(), file: None, line: None,
+                column: None, script_id: None,
+            });
+        }
+        add(&mut rows[index], &stack, weight, true);
         if let Some((selected, tree)) = &mut tree {
             if *selected == index {
-                tree.add(&stack, 1.)?;
-                tree.truncated |= trace["truncated"] == true;
+                tree.add(&stack, weight)?;
+                tree.truncated |= trace["truncated"] == true || frames.is_empty();
             }
         }
-        scopes[index].measured_weight += 1.;
+        scopes[index].measured_weight += weight;
         scopes[index].interval_end += 1.;
     }
 
@@ -266,7 +280,7 @@ mod call_tree_tests {
     }
 
     #[test]
-    fn jfr_keeps_same_named_threads_and_overloaded_methods_separate() {
+    fn jfr_keeps_threads_overloads_and_metrics_separate() {
         let frame = |name: &str, descriptor: &str| serde_json::json!({
             "method": {"type": {"name": "demo/Work"}, "name": name, "descriptor": descriptor},
             "lineNumber": 12,
@@ -280,12 +294,19 @@ mod call_tree_tests {
                 ]}
             }
         });
+        let mut allocation = sample(3, "()V", false);
+        allocation["type"] = "jdk.ObjectAllocationSample".into();
+        allocation["values"]["eventThread"] = allocation["values"]["sampledThread"].take();
+        allocation["values"]["weight"] = 4096.into();
+        let mut unmapped = allocation.clone();
+        unmapped["values"]["stackTrace"] = Value::Null;
+        unmapped["values"]["weight"] = 256.into();
         let raw = serde_json::json!({"recording": {"events": [
             sample(3, "()V", false), sample(4, "()V", false), sample(3, "(I)V", true),
-            {"type": "jdk.NativeMethodSample"}
+            allocation, unmapped, {"type": "jdk.NativeMethodSample"}
         ]}}).to_string();
         let report = parse("jfr-json", &raw).unwrap();
-        assert_eq!(report.threads.len(), 2);
+        assert_eq!(report.threads.len(), 3);
         assert_ne!(report.threads[0].name, report.threads[1].name);
         assert_eq!(report.threads[0].measured_weight, 2.);
         assert_eq!(report.threads[1].measured_weight, 1.);
@@ -299,7 +320,17 @@ mod call_tree_tests {
         assert_eq!(tree.nodes[1].parent, Some(0));
         assert_eq!(tree.nodes[1].self_weight, 1.);
         assert_eq!(tree.nodes[1].member_query.as_deref(), Some("run"));
-        assert!(call_tree("jfr-json", &raw, 2).is_err());
+        let allocation = &report.threads[2];
+        assert_eq!(allocation.unit, "bytes");
+        assert_eq!(allocation.aggregation, "jfr-allocation-sample-weight");
+        assert_eq!(allocation.measured_weight, 4352.);
+        assert_eq!(allocation.interval_end, 2.);
+        let tree = call_tree("jfr-json", &raw, 2).unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.nodes[1].self_weight, 4096.);
+        assert_eq!(tree.nodes[2].name, "[JFR stack unavailable]");
+        assert_eq!(tree.nodes[2].self_weight, 256.);
+        assert!(call_tree("jfr-json", &raw, 3).is_err());
         assert!(parse("jfr-json", r#"{"recording":{"events":[]}}"#).is_err());
     }
 

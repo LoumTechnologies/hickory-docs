@@ -636,7 +636,7 @@ impl Registry {
                         }
                     }
                     Interface::ProjectProfiling(recipes) => {
-                        if recipes.is_empty() || recipes.iter().any(|recipe| !profiler_manifests.insert(recipe.manifest)) {
+                        if recipes.is_empty() || recipes.iter().any(|recipe| !profiler_manifests.insert((recipe.manifest, recipe.label))) {
                             return Err(format!("missing or conflicting profiling selector in {}", plugin.id));
                         }
                     }
@@ -829,9 +829,10 @@ while Hickory normalizes workspace-relative paths and rejects escapes before
 a frontend can use the list for navigation.
 
 A language contributes one profiling interface with a list of launch recipes.
-Each recipe claims its own filename or extension selector. This lets the Java
-provider share recorder settings across source files and packaged applications,
-while registry validation rejects repeated selectors.
+Each recipe pairs a filename or extension selector with a distinct display
+label. Java offers separate CPU and allocation captures for the same program.
+Reject duplicate labels for the same selector so discovery never silently
+replaces one of those recipes.
 
 <storycode:copy id="f-ff0c576452e2-registry">
 fn manifest_extension(path: &Path) -> &str {
@@ -843,15 +844,19 @@ fn project_readers<T>(reader: impl FnMut(&'static Interface) -> Option<T>) -> im
 }
 
 pub fn project_profiler(path: &Path) -> Option<(&'static str, &'static ProjectProfiler)> {
+    project_profilers(path).next()
+}
+
+pub fn project_profilers(path: &Path) -> impl Iterator<Item = (&'static str, &'static ProjectProfiler)> + '_ {
     let extension = manifest_extension(path);
-    registry().plugins().find_map(|plugin| {
-        plugin.interfaces.iter().find_map(|entry| match entry {
-            Interface::ProjectProfiling(recipes) => recipes.iter().find(|recipe| match recipe.manifest {
-                ProfilerManifest::Extension(value) => extension == value,
-                ProfilerManifest::FileName(value) => path.file_name().is_some_and(|name| name == value),
-            }).map(|recipe| (plugin.id, recipe)),
+    registry().plugins().flat_map(move |plugin| {
+        plugin.interfaces.iter().filter_map(|entry| match entry {
+            Interface::ProjectProfiling(recipes) => Some(*recipes),
             _ => None,
-        })
+        }).flatten().filter(move |recipe| match recipe.manifest {
+            ProfilerManifest::Extension(value) => extension == value,
+            ProfilerManifest::FileName(value) => path.file_name().is_some_and(|name| name == value),
+        }).map(move |recipe| (plugin.id, recipe))
     })
 }
 
