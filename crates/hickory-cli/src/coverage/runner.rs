@@ -272,11 +272,12 @@ async fn collect(
     }
     if let Some(artifacts)=&plan.artifacts{artifacts.check()?;}
     let vstest = uses_vstest_coverlet(&record.language) && record.mode == "automated";
+    let mtp = record.identity.collector == "mtp-codecoverage";
     let mut trx_results = Vec::new();
     if record.mode == "automated" {
         let raw = if vstest {
             let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
-            trx_results = read_vstest_results(artifacts)?;
+            trx_results = read_vstest_results(artifacts, mtp)?;
             String::new()
         } else if let Some(artifacts) = &plan.artifacts {
             artifacts.read(&plan.result, 16 * 1024 * 1024).unwrap_or_default()
@@ -334,7 +335,7 @@ async fn collect(
     record.evidence = Some(if vstest {
         ensure!(record.error.is_none(), "VSTest returned incomplete test results");
         let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
-        let reports = read_vstest_measurements(artifacts, &trx_results)?;
+        let reports = read_vstest_measurements(artifacts, &trx_results, mtp)?;
         let measured = reports.iter().map(|raw| bind_report(raw)).collect::<Result<Vec<_>>>()?;
         merge_vstest_evidence(measured)?
     } else {
@@ -384,8 +385,11 @@ fn find_reports(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
 fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<PathBuf>>{
  let document=roxmltree::Document::parse(trx)?;let mut copies=std::collections::BTreeSet::new();let deployments=document.descendants().filter(|node|node.has_tag_name("Deployment")).filter_map(|node|node.attribute("runDeploymentRoot")).collect::<Vec<_>>();ensure!(deployments.len()<=1,"Unknown native TRX deployment scope");let Some(deployment)=deployments.first() else{return Ok(copies)};
  let relative=|value:&str|->Result<PathBuf>{let path=Path::new(value);ensure!(!value.is_empty()&&!path.is_absolute()&&path.components().all(|part|matches!(part,std::path::Component::Normal(_))),"Unsafe native TRX attachment path");Ok(path.to_path_buf())};let base=root.join(relative(deployment)?).join("In");
- for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|uri.to_ascii_lowercase().contains("coverletcodecoverage"))){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-    name == "coverage.cobertura.xml" || name.strip_prefix("coverage.cobertura[").and_then(|tail| tail.strip_suffix("].xml"))
+ for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|{
+     let uri = uri.to_ascii_lowercase();
+     uri.contains("coverletcodecoverage") || uri.starts_with("datacollector://testingplatformcoveragedynamictestsessionlifetimehandler/")
+ })){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+    name.ends_with(".cobertura.xml") || name.strip_prefix("coverage.cobertura[").and_then(|tail| tail.strip_suffix("].xml"))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
  }) { copies.insert(base.join(path)); }}}}
  Ok(copies)
@@ -395,13 +399,13 @@ fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<
  #[test]fn native_logger_copies_do_not_merge_distinct_target_reports(){let root=Path::new("/private-artifacts");let trx=r#"<TestRun><TestSettings><Deployment runDeploymentRoot="run"/></TestSettings><Collector uri="datacollector://microsoft/CoverletCodeCoverage/1.0"><UriAttachment><A href="machine/coverage.cobertura.xml"/></UriAttachment></Collector></TestRun>"#;let copies=vstest_logger_copies(root,trx).unwrap();let original=root.join("guid/coverage.cobertura.xml");let copy=root.join("run/In/machine/coverage.cobertura.xml");assert_eq!(copies,std::collections::BTreeSet::from([copy.clone()]));let all=vec![original.clone(),copy,root.join("another-target/coverage.cobertura.xml")];assert_eq!(all.into_iter().filter(|path|!copies.contains(path)).collect::<Vec<_>>(),vec![original,root.join("another-target/coverage.cobertura.xml")],"Equal bytes never collapse distinct original attachments");}
  #[test]fn native_attachment_metadata_cannot_escape_private_parent(){for path in ["../foreign/coverage.cobertura.xml","/foreign/coverage.cobertura.xml"]{let trx=format!(r#"<TestRun><Deployment runDeploymentRoot="run"/><Collector uri="CoverletCodeCoverage"><A href="{path}"/></Collector></TestRun>"#);assert!(vstest_logger_copies(Path::new("/private-artifacts"),&trx).is_err());}}
 }
-fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<String>> {
+fn read_vstest_results(artifacts: &commands::PrivateArtifacts, mtp: bool) -> Result<Vec<String>> {
     artifacts.check()?;
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(artifacts.path())? {
         let entry = entry?;
         let name = entry.file_name();
-        if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| name.starts_with("hickory_") && name.ends_with(".trx")) {
+        if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| (mtp || name.starts_with("hickory_")) && name.ends_with(".trx")) {
             paths.push(entry.path());
             ensure!(paths.len() <= 128, "Too many VSTest result files");
         }
@@ -417,7 +421,7 @@ fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<Str
     }).collect()
 }
 
-fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results: &[String]) -> Result<Vec<String>> {
+fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results: &[String], mtp: bool) -> Result<Vec<String>> {
     use sha2::{Digest, Sha256};
     let root = artifacts.path();
     let mut copies = std::collections::BTreeSet::new();
@@ -440,7 +444,18 @@ fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results:
         *measured += usize::from(!empty);
     }
 
-    let mut originals = find_reports(root, "coverage.cobertura.xml")?;
+    let mut originals = if mtp {
+        let mut reports = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && entry.file_name().to_str().is_some_and(|name| name.ends_with(".cobertura.xml")) {
+                reports.push(entry.path());
+            }
+        }
+        reports
+    } else {
+        find_reports(root, "coverage.cobertura.xml")?
+    };
     originals.retain(|path| !copies.contains(path));
     ensure!(originals.len() == copies.len(), "Native VSTest results and original Coverlet reports do not agree");
     originals.sort();

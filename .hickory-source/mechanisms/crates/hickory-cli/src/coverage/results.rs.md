@@ -153,6 +153,31 @@ pub(super) fn discover_phpunit(raw: &str, metadata: &Config) -> Result<Vec<TestR
     }).collect()
 }
 
+// MTP's text listing names cases for display. It does not supply an
+// identity that can be round-tripped through another adapter's filter.
+pub(super) fn discover_mtp(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
+    let mut cases = Vec::new();
+    for block in text.split(" tests in assembly - ").skip(1) {
+        let mut rows = block.lines();
+        rows.next();
+        for row in rows.skip_while(|row| row.trim().is_empty()).take_while(|row| row.starts_with("  ") && !row.trim().is_empty()) {
+            cases.push(test(row.trim().to_owned(), "discovered", String::new(), None, None, metadata));
+            ensure!(cases.len() <= 20_000, "Microsoft Testing Platform discovery exceeds the case limit");
+        }
+    }
+    let count = text.lines().rev().find_map(|line| {
+        let (count, scope) = line.trim().strip_prefix("Discovered ")?.split_once(' ')?;
+        if scope == "tests." || scope.strip_prefix("tests in ").and_then(|tail| tail.strip_suffix(" assemblies."))
+            .is_some_and(|assemblies| assemblies.parse::<usize>().is_ok()) {
+            count.parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    ensure!(count == Some(cases.len()), "Microsoft Testing Platform case listing is incomplete");
+    Ok(cases)
+}
+
 pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<TestResult> {
     if language == "go" {
         return go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())

@@ -1077,6 +1077,41 @@ async fn solution_coverage_combines_line_reachability_across_test_projects() {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned .NET SDK, MSTest SDK, and Microsoft coverage extensions"]
+async fn microsoft_testing_platform_solution_coverage_retains_native_module_results() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
+    let test_project = r#"<Project Sdk="MSTest.Sdk/4.1.0"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include="../Product/Product.csproj"/></ItemGroup></Project>"#;
+    for (name, argument) in [("A", 1), ("B", -1)] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join(format!("{name}.csproj")), test_project).unwrap();
+        std::fs::write(root.join(name).join("Case.cs"), format!(
+            "using Microsoft.VisualStudio.TestTools.UnitTesting; [TestClass] public class {name}Case {{ [TestMethod] public void {name}Check() => Assert.AreEqual(1, Product.Value({argument})); }}"
+        )).unwrap();
+    }
+    std::fs::create_dir(root.join("Product")).unwrap();
+    std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Product/Product.cs"),
+        "public static class Product\n{\n    public static int Value(int x)\n    {\n        if (x > 0)\n            return 1;\n        return -1;\n    }\n}\n").unwrap();
+    std::fs::write(root.join("All.slnx"), r#"<Solution><Project Path="A/A.csproj"/><Project Path="B/B.csproj"/><Project Path="Product/Product.csproj"/></Solution>"#).unwrap();
+    let listed = dispatch(&root, req(json!({"action":"discover","path":"All.slnx","language":"csharp","source_locations":false}))).await.unwrap();
+    let names: std::collections::BTreeSet<_> = listed["tests"].as_array().unwrap().iter()
+        .map(|test| test["id"].as_str().unwrap()).collect();
+    assert_eq!(names, std::collections::BTreeSet::from(["ACheck", "BCheck"]));
+    let started = dispatch(&root, req(json!({"action":"run","path":"All.slnx","language":"csharp"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["identity"]["collector"], "mtp-codecoverage");
+    assert_eq!(run["tests"].as_array().unwrap().len(), 2, "{run}");
+    let coverage = &run["evidence"]["report"]["files"]["Product/Product.cs"];
+    assert_eq!(coverage["lines"]["6"], 1, "{run}");
+    assert_eq!(coverage["lines"]["7"], 1, "{run}");
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
+    assert!(replay.to_string().contains("does not yet support exact failed-only replay"), "{replay:#}");
+}
+
+#[tokio::test]
 #[ignore = "requires .NET SDK, xUnit, and Coverlet"]
 async fn shared_vstest_coverage_maps_fsharp_and_vb_to_literate_source() {
     let fixtures = [

@@ -50,7 +50,7 @@ async fn vstest_source_locations(
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("sln" | "slnx"))
     }
     let manifests = if let Some(manifest) = manifest {
-        let inventory = validate_dotnet_manifest(root, manifest, files)?;
+        let (inventory, _) = validate_dotnet_manifest(root, manifest, files)?;
         if is_project(manifest) { vec![manifest.to_owned()] } else { inventory.members }
     } else {
         let names = files.keys().filter(|path| root.join(path).parent() == Some(project));
@@ -146,12 +146,25 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
     let before = snapshot(root)?;
-    if let Some(manifest) = manifest {
-        validate_dotnet_manifest(root, manifest, &before)?;
-    }
+    let native = manifest.map(|path| validate_dotnet_manifest(root, path, &before)).transpose()?
+        .map(|(_, argv)| argv);
+    let mtp = native.as_ref().is_some_and(|argv| uses_mtp_runner(argv));
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
-    let (mut tests, output, kind) = if vstest_locations == VstestLocations::Only {
+    let (mut tests, output, kind) = if mtp {
+        ensure!(selectors.is_none(), "Microsoft Testing Platform discovery does not verify exact case filters");
+        if vstest_locations == VstestLocations::Only {
+            (Vec::new(), String::new(), "runner")
+        } else {
+            let artifacts = commands::PrivateArtifacts::new()?;
+            let mut command = native.context("Missing Microsoft Testing Platform command")?;
+            command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
+            let output = runner::execute_held(&command, project, None, Some(&held), Some(artifacts.path())).await?;
+            ensure!(output.code == Some(0), "Microsoft Testing Platform discovery failed: {}", output.text);
+            artifacts.check()?;
+            (results::discover_mtp(&output.text, &metadata)?, output.text, "runner")
+        }
+    } else if vstest_locations == VstestLocations::Only {
         #[cfg(unix)]
         {
             let mut artifacts = commands::PrivateArtifacts::new()?;

@@ -345,11 +345,12 @@ async fn collect(
     }
     if let Some(artifacts)=&plan.artifacts{artifacts.check()?;}
     let vstest = uses_vstest_coverlet(&record.language) && record.mode == "automated";
+    let mtp = record.identity.collector == "mtp-codecoverage";
     let mut trx_results = Vec::new();
     if record.mode == "automated" {
         let raw = if vstest {
             let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
-            trx_results = read_vstest_results(artifacts)?;
+            trx_results = read_vstest_results(artifacts, mtp)?;
             String::new()
         } else if let Some(artifacts) = &plan.artifacts {
             artifacts.read(&plan.result, 16 * 1024 * 1024).unwrap_or_default()
@@ -407,7 +408,7 @@ async fn collect(
     record.evidence = Some(if vstest {
         ensure!(record.error.is_none(), "VSTest returned incomplete test results");
         let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
-        let reports = read_vstest_measurements(artifacts, &trx_results)?;
+        let reports = read_vstest_measurements(artifacts, &trx_results, mtp)?;
         let measured = reports.iter().map(|raw| bind_report(raw)).collect::<Result<Vec<_>>>()?;
         merge_vstest_evidence(measured)?
     } else {
@@ -464,8 +465,11 @@ fn find_reports(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
 fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<PathBuf>>{
  let document=roxmltree::Document::parse(trx)?;let mut copies=std::collections::BTreeSet::new();let deployments=document.descendants().filter(|node|node.has_tag_name("Deployment")).filter_map(|node|node.attribute("runDeploymentRoot")).collect::<Vec<_>>();ensure!(deployments.len()<=1,"Unknown native TRX deployment scope");let Some(deployment)=deployments.first() else{return Ok(copies)};
  let relative=|value:&str|->Result<PathBuf>{let path=Path::new(value);ensure!(!value.is_empty()&&!path.is_absolute()&&path.components().all(|part|matches!(part,std::path::Component::Normal(_))),"Unsafe native TRX attachment path");Ok(path.to_path_buf())};let base=root.join(relative(deployment)?).join("In");
- for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|uri.to_ascii_lowercase().contains("coverletcodecoverage"))){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-    name == "coverage.cobertura.xml" || name.strip_prefix("coverage.cobertura[").and_then(|tail| tail.strip_suffix("].xml"))
+ for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|{
+     let uri = uri.to_ascii_lowercase();
+     uri.contains("coverletcodecoverage") || uri.starts_with("datacollector://testingplatformcoveragedynamictestsessionlifetimehandler/")
+ })){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+    name.ends_with(".cobertura.xml") || name.strip_prefix("coverage.cobertura[").and_then(|tail| tail.strip_suffix("].xml"))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
  }) { copies.insert(base.join(path)); }}}}
  Ok(copies)
@@ -478,6 +482,8 @@ fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<
 </storycode:copy>
 ### Bind VSTest results to the original coverage reports
 
+The SDK passes different instrumentation options to VSTest and Microsoft
+Testing Platform, but both can declare Cobertura attachments in native TRX.
 Use separate native TRX files so a second test project cannot overwrite the
 first project’s cases. Require their declared attachments to account for
 the original physical reports and match each original to a logger copy by
@@ -489,13 +495,13 @@ The instrumentation may overlap, so preserve native counters and branch
 totals only where a single report measured the file.
 
 <storycode:copy id="f-6da46651825b-find_report">
-fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<String>> {
+fn read_vstest_results(artifacts: &commands::PrivateArtifacts, mtp: bool) -> Result<Vec<String>> {
     artifacts.check()?;
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(artifacts.path())? {
         let entry = entry?;
         let name = entry.file_name();
-        if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| name.starts_with("hickory_") && name.ends_with(".trx")) {
+        if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| (mtp || name.starts_with("hickory_")) && name.ends_with(".trx")) {
             paths.push(entry.path());
             ensure!(paths.len() <= 128, "Too many VSTest result files");
         }
@@ -511,7 +517,7 @@ fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<Str
     }).collect()
 }
 
-fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results: &[String]) -> Result<Vec<String>> {
+fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results: &[String], mtp: bool) -> Result<Vec<String>> {
     use sha2::{Digest, Sha256};
     let root = artifacts.path();
     let mut copies = std::collections::BTreeSet::new();
@@ -534,7 +540,18 @@ fn read_vstest_measurements(artifacts: &commands::PrivateArtifacts, trx_results:
         *measured += usize::from(!empty);
     }
 
-    let mut originals = find_reports(root, "coverage.cobertura.xml")?;
+    let mut originals = if mtp {
+        let mut reports = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && entry.file_name().to_str().is_some_and(|name| name.ends_with(".cobertura.xml")) {
+                reports.push(entry.path());
+            }
+        }
+        reports
+    } else {
+        find_reports(root, "coverage.cobertura.xml")?
+    };
     originals.retain(|path| !copies.contains(path));
     ensure!(originals.len() == copies.len(), "Native VSTest results and original Coverlet reports do not agree");
     originals.sort();

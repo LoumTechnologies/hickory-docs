@@ -158,6 +158,12 @@ combined branch totals are unknown. When failed-only replay matches no
 tests in a project, that project’s zero-execution report does not contribute
 to the coverage denominator. The original measured reports remain available.
 
+Explicit .NET manifests can also use Microsoft Testing Platform when
+`global.json` selects it and the project provides Microsoft's coverage
+and TRX extensions. Discovery shows the platform's display names. Coverage
+runs use its Cobertura reports and retain TRX outcomes across test modules.
+Exact failed-only replay remains unavailable for Microsoft Testing Platform.
+
 On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored
 declarations. Cases that share a native identity across solution members

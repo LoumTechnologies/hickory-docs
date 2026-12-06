@@ -269,7 +269,7 @@ fn dotnet_manifest(request: &Request) -> Option<&str> {
 
 fn validate_dotnet_manifest(
     root: &Path, manifest: &str, sources: &BTreeMap<String, String>,
-) -> Result<hick_plugins::ProjectMembership> {
+) -> Result<(hick_plugins::ProjectMembership, Vec<String>)> {
     let path = safe_path(root, manifest)?;
     ensure!(path == root.join(manifest) && path.is_file() && store::relative(root, &path) == manifest,
         "Choose an ordinary saved .NET manifest by its workspace-relative path");
@@ -277,9 +277,11 @@ fn validate_dotnet_manifest(
     ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved .NET manifest changed or is outside the source snapshot");
     let plan = hick_plugins::project_members_build_operation(root, Path::new(manifest), &inventory.manifest_hash,
         None, hick_plugins::ProjectBuildOperation::Test)?;
-    ensure!(!plan.argv.iter().any(|argument| argument == "--solution"),
-        "Coverage for .NET manifests requires VSTest with Coverlet");
-    Ok(inventory)
+    Ok((inventory, plan.argv))
+}
+
+fn uses_mtp_runner(argv: &[String]) -> bool {
+    argv.get(2).is_some_and(|arg| matches!(arg.as_str(), "--project" | "--solution"))
 }
 
 fn project(root: &Path, request: &Request) -> Result<PathBuf> {
@@ -537,6 +539,8 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 "Manual sessions have no failed test identities"
             );
             ensure!(previous.status == "failed", "Select a finished failed test run to replay");
+            ensure!(previous.identity.collector != "mtp-codecoverage",
+                "Microsoft Testing Platform coverage does not yet support exact failed-only replay");
             ensure!(
                 !previous.source_changed_during_run,
                 "Saved source changed during the original run. Run the current tests before replaying failures."
