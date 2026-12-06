@@ -35,6 +35,7 @@ export interface CoverageRun {
   metadata: { groups: Record<string, { selectors: string[]; labels: string[] }>; manual: Record<string, unknown>; tests: Record<string, string[]> };
   source_changed_during_run: boolean; manual_verdict: string | null; notes: string; checkpoints: string[];
   parent: string | null;
+  replay?: {run_id: string; case_ids: string[]};
   mappings: Record<string, Record<string, { path: string; line: number }>>;
 }
 </storycode:copy>

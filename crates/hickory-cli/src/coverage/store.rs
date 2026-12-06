@@ -228,6 +228,7 @@ pub(super) fn new_record(root: &Path, project: &Path, request: &Request) -> Resu
         baseline: None,
         profile: request.profile.clone(),
         parent: None,
+        replay: None,
         mappings: BTreeMap::new(),
     })
 }

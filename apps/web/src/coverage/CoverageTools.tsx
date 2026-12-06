@@ -103,7 +103,11 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   };
   const inputRevision = useRef(0);
   const inputs=useRef("");inputs.current=JSON.stringify([path,language,inputRevision.current]);
-  const install=(run:CoverageRun)=>{setComparison(null);setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
+  const setReplayBaseline = useCallback((run: CoverageRun) => {
+    setOther(previous => run.replay?.run_id ?? (previous === run.id ? "" : previous));
+    if (run.replay) setMetric("tests");
+  }, []);
+  const install=(run:CoverageRun)=>{setReplayBaseline(run);setComparison(null);setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
   const act=async(action:string,extra:Record<string,unknown>={})=>{
     retireNavigation?.();
     const id=++ticket.current;setPending(true);setError("");
@@ -118,9 +122,9 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const choose=useCallback(async(id:string)=>{
     retireNavigation?.();
     const request=++ticket.current;setPending(true);setError("");
-    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setCasePage(0);setSelected(run);selectedId.current=run.id;setPath(run.manifest||run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
+    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setReplayBaseline(run);setCasePage(0);setSelected(run);selectedId.current=run.id;setPath(run.manifest||run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
     catch(error){if(current(request))setError(String(error));}finally{if(current(request))setPending(false);}
-  },[coverageCall,selectCoverage,retireNavigation,current]);
+  },[coverageCall,selectCoverage,retireNavigation,current,setReplayBaseline]);
   useEffect(()=>{if(initialSelectedId&&initialSelectedId!==selectedId.current)void choose(initialSelectedId);},[initialSelectedId,choose]);
   // List rows omit report bodies. Refresh the selected body only when its observed
   // status/source state transitions, and never borrow a newer user operation.
@@ -371,11 +375,17 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       </div>)}
     </nav><main>
       {selected && <><h3>{selected.mode} · {selected.status} · {selected.source_state} source</h3><p>Run <code>{selected.id}</code> · {selected.identity.collector} · scope: {selected.manifest || selected.project || "."} · attribution: {selected.evidence?.attribution ?? "unavailable"}</p>
+        {selected.replay && <p>
+          Replayed {selected.replay.case_ids.length} {selected.replay.case_ids.length === 1 ? "case" : "cases"}.{" "}
+          <button className="coverage-link" type="button" disabled={pending}
+            onClick={() => { if (selected.replay) void choose(selected.replay.run_id); }}>Open original test run</button>
+        </p>}
         {selected.error && <p role="alert" className="error">{selected.error}</p>}
         <button className="btn" onClick={() => {ticket.current++;setPending(false);selectedId.current=null;selectCoverage(null);}}>Clear editor coverage</button>
         <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void choose(selected.id); }}>Reload selected run</button>
         {selected.evidence ? <p><strong>{rows.filter(r => r.count > 0).length} / {rows.length} {selected.identity.collector==="go-coverprofile"?"block-start lines reached":"executable lines covered"}</strong>. {files.some(([, f]) => f.branches !== null) ? `${files.reduce((n, [, f]) => n + (f.branches?.filter(b => b.covered).length ?? 0), 0)} / ${files.reduce((n, [, f]) => n + (f.branches?.length ?? 0), 0)} identified branches covered in files with branch data.` : "Identified branch coverage unavailable; provider aggregates, if any, remain in the raw report."}</p> : <p>Coverage unavailable. This is not zero coverage.</p>}
-        <div className="coverage-controls"><label>Compare with<select aria-label="Compare with" value={other} onChange={e => {comparisonRevision.current++;setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select aria-label="Metric" value={metric} onChange={e => {comparisonRevision.current++;setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
+        <div className="coverage-controls"><label>Compare with<select aria-label="Compare with" value={other} onChange={e => {comparisonRevision.current++;setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{selected.replay && !runs.some(run => run.id === selected.replay?.run_id) &&
+          <option value={selected.replay.run_id}>{selected.replay.run_id.slice(0,8)} · Original test run</option>}{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select aria-label="Metric" value={metric} onChange={e => {comparisonRevision.current++;setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
         {comparison && "kind" in comparison ? <div role="status">
           <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
             {!comparison.same_source && " The runs used different saved sources."}</p>

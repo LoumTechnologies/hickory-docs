@@ -175,6 +175,11 @@ pub struct TestResult {
 
 <storycode:copy id="f-670d7c0cde38-Record">
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayOrigin {
+    pub run_id: String,
+    pub case_ids: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     /// Namespace of newly captured records; absent legacy records have unknown origin.
     #[serde(default)]
@@ -207,6 +212,8 @@ pub struct Record {
     pub baseline: Option<String>,
     pub profile: Option<String>,
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayOrigin>,
     #[serde(default)]
     pub mappings: BTreeMap<String, BTreeMap<u32, Value>>,
 }
@@ -626,6 +633,10 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 record.notes = format!("Selected {} test case(s) from run {}. Original evidence is retained independently.",
                     wanted.len(), previous.id);
             }
+            record.replay = Some(ReplayOrigin {
+                run_id: previous.id.clone(),
+                case_ids: wanted.into_iter().collect(),
+            });
             store::save(&root, &record)?;
             runner::start(root.clone(), project, record.clone(), plan)?;
             Ok(json!(record))

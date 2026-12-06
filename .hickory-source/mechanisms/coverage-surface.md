@@ -322,6 +322,30 @@ it.each([false,true])("reruns only new comparison failures from the selected rep
   }));
   expect(screen.queryByText(/First · Other: passed → Selected: failed/)).toBeNull();
 });
+it("opens and compares the original replay report outside the recent history list", async () => {
+  const original = {...record("a"),status:"failed"};
+  const replay = {...record("b"),replay:{run_id:original.id,case_ids:["Suite.One","Suite.Two"]}};
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[replay]};
+    if (body.action === "compare") return {kind:"tests",same_source:true,unchanged:2,changes:[]};
+    return body.id === original.id ? original : replay;
+  });
+  render(<CoveragePanel close={() => {}} client={surface} initialSelectedId={replay.id} />);
+  expect(await screen.findByText(/Replayed 2 cases/)).toBeTruthy();
+  const baseline = screen.getByLabelText("Compare with") as HTMLSelectElement;
+  expect(baseline.value).toBe(original.id);
+  expect((screen.getByLabelText("Metric") as HTMLSelectElement).value).toBe("tests");
+  fireEvent.click(screen.getByRole("button",{name:"Compare test outcomes"}));
+  await waitFor(() => expect(surface.call).toHaveBeenCalledWith({
+    action:"compare",id:replay.id,other:original.id,metric:"tests",
+  }));
+  await screen.findByText(/0 case differences, 2 unchanged/);
+  fireEvent.click(screen.getByRole("button",{name:"Open original test run"}));
+  await screen.findByText(original.id,{selector:"code"});
+  expect(surface.call).toHaveBeenCalledWith({action:"get",id:original.id});
+  expect((screen.getByLabelText("Compare with") as HTMLSelectElement).value).toBe("");
+  expect(screen.queryByText(/Replayed 2 cases/)).toBeNull();
+});
 it("shows test recovery and unobserved cases across saved revisions", async () => {
   const selected = record("a"), other = record("b");
   selected.tests = [{id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]}];

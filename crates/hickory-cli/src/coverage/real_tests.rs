@@ -314,6 +314,11 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     let replay = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(replay["status"], "failed", "{replay}");
     assert_eq!(replay["manifest"], "work/go.work");
+    let failed_ids = run["tests"].as_array().unwrap().iter().filter(|test| test["status"] == "failed")
+        .map(|test| test["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(replay["replay"]["run_id"], run["id"]);
+    assert_eq!(replay["replay"]["case_ids"], json!(failed_ids));
+    assert!(replay["parent"].is_null());
     let tests = replay["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2, "{replay}");
     assert!(tests.iter().all(|test| test["status"] == "failed" && !test["output"].as_str().unwrap().contains("no such file")), "{replay}");
@@ -332,10 +337,14 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert_eq!(repeat["manifest"], "work/go.work");
     assert_eq!(repeat["tests"].as_array().unwrap().len(), 1, "{repeat}");
     assert_eq!(repeat["tests"][0]["id"], selected["id"]);
+    let retained = store::load(&root, repeat["id"].as_str().unwrap()).unwrap();
+    assert_eq!(json!(retained.replay), json!({"run_id":run["id"],"case_ids":[selected["id"]]}));
+    assert!(!run.as_object().unwrap().contains_key("replay"));
     let files = repeat["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["passing/app.go"]);
     let started = rerun_case(repeat["id"].as_str().unwrap(), selected["id"].as_str().unwrap()).await.unwrap();
     let again = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(again["replay"]["run_id"], repeat["id"]);
     assert_eq!(again["status"], "completed", "{again}");
     assert_eq!(again["tests"][0]["id"], selected["id"]);
 
