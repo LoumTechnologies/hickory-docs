@@ -579,6 +579,7 @@ import sys
 
 
 def export(rows, output):
+    # Grouping keys can repeat across distinct records.
     for row in rows:
         output.write(json.dumps(row) + "\n")
 
