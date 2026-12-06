@@ -274,13 +274,14 @@ mv "$0.tmp" "$0.record"
         );
         let (extra, gradle_daemon_record) = match driver {
             JvmTestDriver::Maven { .. } => (vec![format!("-Dmaven.surefire.debug={agent}")], None),
-            JvmTestDriver::Gradle { task, .. } => {
+            JvmTestDriver::Gradle { task, script, .. } => {
                 let daemon = handoff.path().join("gradle.pid");
                 let init = write_gradle_test_debug_init(handoff.path())?;
                 let options = vec![
                     "--no-daemon".into(), "--no-configuration-cache".into(),
                     "--init-script".into(), init.to_str().context("Non-UTF-8 Gradle init script path")?.into(),
                     format!("-Dhickory.testDebug.task={task}"),
+                    format!("-Dhickory.testDebug.script={}", script.to_str().context("Non-UTF-8 Gradle build script path")?),
                     format!("-Dhickory.testDebug.agent={agent}"),
                     format!("-Dhickory.testDebug.daemon={}", daemon.display()),
                 ];
@@ -290,33 +291,52 @@ mv "$0.tmp" "$0.record"
         let (program, arguments) = command.argv.split_first().context("Missing JVM test command")?;
         let mut child = tokio::process::Command::new(program).args(extra).args(arguments)
             .current_dir(command.cwd)
-            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped()).kill_on_drop(true).process_group(0)
             .spawn().context("Starting the selected JVM test")?;
         let pid = child.id().context("Missing test runner process ID")?;
         let mut stdout = BufReader::new(child.stdout.take().context("Missing JVM test runner output")?);
+        let mut stderr = BufReader::new(child.stderr.take().context("Missing JVM test runner error output")?);
         let process = TestProcess { child, pid };
         let (sender, mut lines) = tokio::sync::mpsc::channel(64);
         let output = tokio::spawn(async move {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                match (&mut stdout).take(65536).read_until(b'\n', &mut line).await {
-                    Ok(0) | Err(_) => break,
-                    _ => { let _ = sender.try_send(String::from_utf8_lossy(&line).into_owned()); }
+            async fn forward(
+                stream: &mut (impl AsyncBufReadExt + Unpin),
+                sender: &tokio::sync::mpsc::Sender<BuildOutput>,
+                row: fn(String) -> BuildOutput,
+            ) {
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match (&mut *stream).take(65536).read_until(b'\n', &mut line).await {
+                        Ok(0) | Err(_) => break,
+                        _ => {
+                            let _ = sender.try_send(row(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned()));
+                        }
+                    }
                 }
             }
+            tokio::join!(
+                forward(&mut stdout, &sender, BuildOutput::Out),
+                forward(&mut stderr, &sender, BuildOutput::Err),
+            );
         });
         let mut runner = Self { process, host: 0, output, gradle_daemon_record, _handoff: handoff };
         let (host, port) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
-                while let Ok(line) = lines.try_recv() { on_build(BuildOutput::Out(line)); }
+                while let Ok(row) = lines.try_recv() { on_build(row); }
                 match std::fs::read_to_string(&record) {
                     Ok(text) => return parse_jdwp_record(&text),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                anyhow::ensure!(runner.process.child.try_wait()?.is_none(), "The test runner ended before starting a suspended JVM");
+                if runner.process.child.try_wait()?.is_some() {
+                    // The pipe readers can still have final diagnostics after the child exits.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                        while let Some(row) = lines.recv().await { on_build(row); }
+                    }).await;
+                    anyhow::bail!("The test runner ended before starting a suspended JVM");
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }).await.context("The test runner did not start a suspended JVM in time")??;
@@ -354,6 +374,10 @@ gradle.projectsEvaluated {
     def target = gradle.rootProject.tasks.getByPath(System.getProperty('hickory.testDebug.task'))
     if (!(target instanceof org.gradle.api.tasks.testing.Test)) {
         throw new GradleException('The selected task is not a Gradle Test task')
+    }
+    def expectedScript = new File(System.getProperty('hickory.testDebug.script')).toPath()
+    if (target.project.buildFile.toPath().toRealPath() != expectedScript) {
+        throw new GradleException("The selected task's build file changed after Hickory selected it")
     }
     target.outputs.upToDateWhen { false }
     target.outputs.doNotCacheIf('Hickory Test Debug') { true }
@@ -701,6 +725,20 @@ mod owned_runner_witness {
         let workspace = PathBuf::from(std::env::var_os("HICK_GRADLE_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
         jvm_junit_stop(&workspace, "app/src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "gradle").await;
         jvm_junit_stop(&workspace, "app/src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "gradle").await;
+
+        let source = workspace.join("app/src/test/java/witness/JavaChecks.java");
+        let plan = hick_plugins::testing::test_debug_command(&workspace, &source, "witness.JavaChecks.chosen", "java").unwrap();
+        use hick_plugins::testing::{JvmTestDriver, TestDebugPreparation};
+        let Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Gradle { settings, task, .. }, command, .. }) = plan.preparation else {
+            panic!("expected the selected Gradle test task");
+        };
+        let driver = JvmTestDriver::Gradle { settings, task, script: workspace.join("peer/build.gradle") };
+        let mut diagnostics = Vec::new();
+        let result = JvmTestRunner::start(command, driver, &mut |row| {
+            if let BuildOutput::Err(line) = row { diagnostics.push(line); }
+        }).await;
+        assert!(result.is_err(), "a task from a different build script started a debug JVM");
+        assert!(diagnostics.iter().any(|line| line.contains("build file changed after Hickory selected it")), "{diagnostics:?}");
     }
 
     async fn jvm_junit_stop(workspace: &Path, path: &str, selected: &str, framework: &str) {

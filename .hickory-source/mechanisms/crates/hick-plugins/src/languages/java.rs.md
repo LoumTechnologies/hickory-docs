@@ -44,7 +44,10 @@ inside the workspace and still matches the saved build source.
 Java and Kotlin test runs re-read the selected source and identify its
 nearest owning build file. A POM and a Gradle script in the same directory
 make ownership ambiguous. Gradle selects an explicit subproject task from
-saved settings. Maven runs the owning POM non-recursively and gives
+saved settings. A literal nested include also creates its ancestor projects.
+Use path components to recognize an ancestor so a similarly named sibling
+cannot inherit a task. The focused test exercises both cases through planning.
+Maven runs the owning POM non-recursively and gives
 Surefire a class and method instead of broadening the run to the reactor.
 Both runners pass each saved method filter as one argument.
 
@@ -689,7 +692,7 @@ fn plan_gradle_test(root: &Path, script: &Path, name: &str)
         let relative = module.strip_prefix(directory)?;
         let parsed = read_gradle_settings(settings_source.trim_start_matches('\u{feff}'));
         ensure!(parsed.editable && parsed.includes.iter().flat_map(|entry| &entry.arguments)
-            .any(|(path, _)| Path::new(path) == relative),
+            .any(|(path, _)| Path::new(path).starts_with(relative)),
             "The saved Gradle settings do not identify this literal subproject");
         let path = relative.to_str().context("Non-UTF-8 Gradle project path")?;
         format!(":{}:test", path.replace('/', ":"))
@@ -1055,6 +1058,23 @@ mod tests {
         }
         let shadowed = "import org.junit.*; import other.Test; class Demo { @Test void unrelated() {} }";
         assert!(crate::testing::candidates::detect("java", shadowed).unwrap().candidates.is_empty());
+        for (folder, task) in [("services", Some(":services:test")), ("service", None)] {
+            let java = root.join(folder).join("src/test/java/Demo.java");
+            std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+            std::fs::copy(module.join("src/test/java/Demo.java"), &java).unwrap();
+            std::fs::write(root.join(folder).join("build.gradle.kts"), "").unwrap();
+            let run = crate::testing::test_command(&root, &java, "witness.Demo.selected", "java");
+            let debug = crate::testing::test_debug_command(&root, &java, "witness.Demo.selected", "java");
+            if let Some(task) = task {
+                assert_eq!(run.unwrap().argv[4], task);
+                assert!(matches!(debug.unwrap().preparation, Some(crate::testing::TestDebugPreparation::Jvm {
+                    driver: crate::testing::JvmTestDriver::Gradle { task: selected, .. }, ..
+                }) if selected == task));
+            } else {
+                assert!(run.is_err());
+                assert!(debug.is_err());
+            }
+        }
         std::fs::write(&settings, "include(appModule)\n").unwrap();
         assert!(crate::testing::test_command(&root, &java, "witness.Demo.selected", "java").is_err());
     }
