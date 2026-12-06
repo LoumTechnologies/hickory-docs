@@ -898,6 +898,213 @@ async fn snapshots_keep_saved_notebook_output_without_running_the_cell() {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/tests/serve_blame.rs"><storycode:paste select="#f-39e5027e9d27-Session"/><storycode:paste select="#f-39e5027e9d27-opening_a_csharp_file_exposes_its_debuggable_language"/><storycode:paste select="#f-39e5027e9d27-git"/><storycode:paste select="#f-39e5027e9d27-start"/><storycode:paste select="#f-39e5027e9d27-get"/><storycode:paste select="#f-39e5027e9d27-committed_repo"/><storycode:paste select="#f-39e5027e9d27-every_line_gets_its_author_from_one_blame"/><storycode:paste select="#f-39e5027e9d27-an_uncommitted_line_says_so_rather_than_borrowing_an_author"/><storycode:paste select="#f-39e5027e9d27-a_folder_that_is_not_a_repository_answers_nothing_rather_than_failing"/><storycode:paste select="#f-39e5027e9d27-an_untracked_file_answers_nothing"/><storycode:paste select="#f-39e5027e9d27-a_path_outside_the_folder_is_refused"/><storycode:paste select="#f-39e5027e9d27-urlencoding"/><storycode:paste select="#f-39e5027e9d27-reviews_and_snapshots_preserve_captured_source_without_running_it"/><storycode:paste select="#f-39e5027e9d27-conversation_roles_supply_origin_without_git"/><storycode:paste select="#f-39e5027e9d27-unicode_and_mixed_roles_do_not_fabricate_a_single_origin"/><storycode:paste select="#f-39e5027e9d27-snapshots_keep_saved_notebook_output_without_running_the_cell"/></storycode:file>
+The mounted fixture keeps two requirements in one document with an inline
+patch and a separate implementation. It compares a failed recorded receiver
+result with a historical pass, rotates the Git candidate, and removes the
+selected receipt bytes. The compiler relationship remains independently
+inspectable throughout.
+
+<storycode:copy id="coverage-recorded-stage-witness">
+
+// Guarantee: .hickory-source/guarantees/agent/specification-coverage/contract.md
+#[tokio::test]
+async fn recorded_stages_remain_distinct_from_patch_provenance_and_current_coverage() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let source = r#"<h:doc xmlns:h="http://www.hickorydocs.com/1.0">
+<h:project sources="implementation.md"/>
+<h:file id="base" path="output.txt">one
+</h:file>
+
+## Export all rows
+<h:patch after="base" id="export-change">
+--- a/output.txt
++++ b/output.txt
+@@ -1 +1 @@
+-one
++three
+</h:patch>
+
+## Record the version
+
+</h:doc>
+"#;
+    let separate = "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"version.txt\">v1\n</h:file>\n</h:doc>\n";
+    let test = "def test_export():\n    assert True\n";
+    write("project.md", source);
+    write("implementation.md", separate);
+    write("output.txt", "three\n");
+    write("version.txt", "v1\n");
+    write("test_export.py", test);
+    write(".gitignore", ".hick-verification-review.json\n");
+
+    let node = |id: &str, kind: &str, path: &str, lines: [usize; 2], text: &str| {
+        let covered: String = text
+            .split_inclusive('\n')
+            .skip(lines[0] - 1)
+            .take(lines[1] - lines[0] + 1)
+            .collect();
+        json!({"id":id,"kind":kind,"title":id,"anchor":{
+            "type":"passage","path":path,"lines":lines,"sha256":hash(&covered)
+        }})
+    };
+    let link = |from: &str, to: &str, relationship: &str, claim: &str| json!({"from":from,"to":to,"relationship":relationship,"claim":claim,"reason":"Declared fixture association."});
+    let mut verifier = node("named-test", "test", "test_export.py", [1, 2], test);
+    verifier["test_case"] = json!("test_export");
+    write(
+        "specification-coverage.json",
+        &json!({
+            "version":1,"project_entry":"project.md","nodes":[
+                node("export-criterion","requirement","project.md",[6,6],source),
+                node("version-criterion","requirement","project.md",[15,15],source),
+                node("export-behavior","behavior","project.md",[6,6],source),
+                node("version-behavior","behavior","project.md",[15,15],source),
+                node("inline-patch","implementation","project.md",[7,13],source),
+                node("generated","implementation","output.txt",[1,1],"three\n"),
+                node("separate-implementation","implementation","implementation.md",[2,3],separate),
+                verifier,
+            ],"edges":[
+                link("export-criterion","export-behavior","specifies","explicit"),
+                link("version-criterion","version-behavior","specifies","explicit"),
+                link("inline-patch","export-behavior","implements","explicit"),
+                link("generated","inline-patch","derives-from","derived"),
+                link("separate-implementation","version-behavior","implements","explicit"),
+                link("named-test","export-criterion","verifies","explicit"),
+            ],
+        })
+        .to_string(),
+    );
+
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    let commit = || {
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Record fixture revision",
+                "--allow-empty",
+            ],
+        );
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let previous = commit();
+    let head = commit();
+    let version = |id: &str, revision: &str| json!({"id":id,"revision":revision});
+    let actor = json!({"id":"receiver","kind":"host"});
+    let policy = version("policy", "1");
+    let attempt = |commit: &str, id: &str, status: &str, observed: u8| {
+        let candidate = json!({"kind":"source","commit":version("fixture",commit)});
+        let binding = |criterion: &str, stage: &str| {
+            json!({
+                "criterion":{"id":criterion,"source":{"document":"project.md","sha256":hash(source),"fragment":criterion}},
+                "candidate":candidate,"stage":version(stage,"configured"), "verifier":version("named-test",&hash(test)),
+                "environment":version("receiver/staging","1"), "inputs_sha256":hash("rows"),
+                "scope":{"resource":"receiver/export"}
+            })
+        };
+        let export = binding("export-criterion", "receiver-check");
+        let receipt = json!({
+            "schema_version":1,"id":id,"binding":export,"policy":policy,"observer":actor,"run":version(id,"1"),
+            "started_unix_ms":2,"finished_unix_ms":3,"observation":{"kind":"measurement","value":observed},"artifacts":[]
+        }).to_string();
+        let reason = if status == "passed" {
+            "satisfied"
+        } else {
+            "expected_value_mismatch"
+        };
+        let decision = json!({
+            "schema_version":1,"policy":policy,"approved_by":actor,"candidate":candidate,"at_unix_ms":4,"may_advance":false,
+            "stages":[
+                {"binding":export,"expectation":{"kind":"equals","value":3},"status":status,"reason":reason,
+                 "receipt":{"id":id,"sha256":hash(&receipt)}},
+                {"binding":binding("version-criterion","version-observation"),"expectation":{"kind":"equals","value":"v1"},
+                 "status":"blocked","reason":"observer_blocked"},
+            ]
+        });
+        (decision, receipt)
+    };
+    let (old, old_receipt) = attempt(&previous, "old-pass", "passed", 3);
+    let (selected, new_receipt) = attempt(&head, "new-failure", "failed", 2);
+    let mut review = json!({"schema_version":1,"selected":selected,"history":[old],"receipts":[new_receipt,old_receipt]});
+    write(".hick-verification-review.json", &review.to_string());
+
+    let mounted = start(workspace).await;
+    let root = mounted._dir.path();
+    let path = root.join(".hick-verification-review.json");
+    let route = "/api/specification-coverage?path=project.md";
+    let (status, graph) = get(&mounted, route).await;
+    assert_eq!(status, 200, "{graph}");
+    let stages = &graph["verification_review"]["stages"];
+    assert_eq!(stages[0]["stage"]["status"], "failed");
+    assert_eq!(stages[0]["correspondence"], "current_revision", "{stages}");
+    assert_eq!(stages[0]["verifier_node"], "named-test");
+    assert_eq!(stages[0]["receipt"]["observation"]["value"], 2);
+    assert_eq!(stages[1]["target"], "version-criterion");
+    assert_eq!(stages[1]["stage"]["status"], "blocked");
+    assert!(stages[1]["verifier_node"].is_null());
+    assert_eq!(stages[2]["stage"]["status"], "passed");
+    assert_eq!(stages[2]["correspondence"], "historical");
+    assert_eq!(graph["edges"][2]["compiler_link"], Value::Null);
+    assert_eq!(graph["edges"][3]["compiler_link"], "confirmed");
+    assert_eq!(graph["edges"][4]["edge"]["from"], "separate-implementation");
+    assert_eq!(graph["verification"]["covered"], json!([]));
+
+    let token = graph["freshness_token"].as_str().unwrap();
+    let conditional = format!("{route}&since={token}");
+    assert_eq!(get(&mounted, &conditional).await.1["state"], "unchanged");
+    review["receipts"][0] = json!(format!(" {}", review["receipts"][0].as_str().unwrap()));
+    std::fs::write(&path, review.to_string()).unwrap();
+    let (_, changed) = get(&mounted, &conditional).await;
+    assert_eq!(changed["state"], "declared");
+    assert!(changed["verification_review"]["stages"][0]["receipt"].is_null());
+    assert_eq!(
+        changed["verification_review"]["stages"][2]["receipt"]["id"],
+        "old-pass"
+    );
+
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Move candidate",
+            "--allow-empty",
+        ],
+    );
+    let (_, stale) = get(&mounted, route).await;
+    assert_eq!(
+        stale["verification_review"]["stages"][0]["correspondence"],
+        "stale"
+    );
+
+    std::fs::write(&path, "unsupported").unwrap();
+    let (status, unavailable) = get(&mounted, route).await;
+    assert_eq!(status, 200);
+    assert_eq!(unavailable["verification_review"]["state"], "unavailable");
+    assert_eq!(unavailable["edges"][3]["compiler_link"], "confirmed");
+}
+</storycode:copy>
+
+<storycode:file path="crates/hickory-cli/tests/serve_blame.rs"><storycode:paste select="#f-39e5027e9d27-Session"/><storycode:paste select="#f-39e5027e9d27-opening_a_csharp_file_exposes_its_debuggable_language"/><storycode:paste select="#f-39e5027e9d27-git"/><storycode:paste select="#f-39e5027e9d27-start"/><storycode:paste select="#f-39e5027e9d27-get"/><storycode:paste select="#f-39e5027e9d27-committed_repo"/><storycode:paste select="#f-39e5027e9d27-every_line_gets_its_author_from_one_blame"/><storycode:paste select="#f-39e5027e9d27-an_uncommitted_line_says_so_rather_than_borrowing_an_author"/><storycode:paste select="#f-39e5027e9d27-a_folder_that_is_not_a_repository_answers_nothing_rather_than_failing"/><storycode:paste select="#f-39e5027e9d27-an_untracked_file_answers_nothing"/><storycode:paste select="#f-39e5027e9d27-a_path_outside_the_folder_is_refused"/><storycode:paste select="#f-39e5027e9d27-urlencoding"/><storycode:paste select="#f-39e5027e9d27-reviews_and_snapshots_preserve_captured_source_without_running_it"/><storycode:paste select="#f-39e5027e9d27-conversation_roles_supply_origin_without_git"/><storycode:paste select="#f-39e5027e9d27-unicode_and_mixed_roles_do_not_fabricate_a_single_origin"/><storycode:paste select="#f-39e5027e9d27-snapshots_keep_saved_notebook_output_without_running_the_cell"/><storycode:paste select="#coverage-recorded-stage-witness"/></storycode:file>
 
 </storycode:doc>

@@ -652,9 +652,12 @@ fn read_graph(
         return Err(format!("{MANIFEST}: unsupported version or graph size."));
     }
     let compiled = compiler_links(root, &manifest, &sha256);
+    let retained = project_evidence.then(|| observed.file(VERIFICATION_REVIEW))
+        .flatten().map(|(text, hash, ..)| (text.clone(), hash.clone()));
+    let head = retained.as_ref().and_then(|_| clean_verification_head(root));
     let token = if project_evidence {
         freshness_token(root, focus, &sha256, &manifest, &mut observed).map(|token| {
-            if compiled.is_empty() { token } else { hash_material(&json!([token, &compiled])) }
+            hash_material(&json!([token, &compiled, retained.as_ref().map(|(_, hash)| hash), &head]))
         })
     } else {
         None
@@ -718,6 +721,9 @@ fn read_graph(
     let (requirements, specification) = declaration_counts(&nodes, &edges);
     let (decisions, human_review) = decision_readings(root, &nodes, &edges, &mut observed)?;
     let evidence = project_evidence.then(|| coverage_evidence(root, &nodes, &edges, &mut observed));
+    let verification_review = verification_review(
+        retained.as_ref().map(|(text, _)| text.as_str()), head.as_deref(), &nodes, &edges, &mut observed,
+    );
     let passage_sources: BTreeMap<_, _> = nodes
         .values()
         .filter_map(|(node, state)| match (&node.anchor, state) {
@@ -745,6 +751,7 @@ fn read_graph(
         "verification":evidence.as_ref().map(|result| &result.verification),
         "provenance":evidence.as_ref().map(|result| &result.provenance),
         "verification_evidence":evidence.as_ref().map(|result| &result.verification_evidence),
+        "verification_review":verification_review,
         "provenance_evidence":evidence.as_ref().map(|result| &result.provenance_evidence),
     }))
 }
@@ -1560,4 +1567,130 @@ fn catalog_file_stamp(path: &Path, info: &std::fs::Metadata) -> Option<Value> {
             format!("{:x}", Sha256::digest(bytes))
         ])
     })
+}
+const VERIFICATION_REVIEW: &str = ".hick-verification-review.json";
+const VERIFICATION_REVIEW_LIMIT: usize = 1024 * 1024;
+
+/// Obtain the commit only for a clean checkout, and discard the answer if HEAD
+/// moved across the observation. Git's ignore rules exclude the author's local review file.
+fn clean_verification_head(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .ok()?;
+        result.status.success().then_some(result.stdout)
+    };
+    if git(&["rev-parse", "--show-prefix"])? != b"\n" {
+        return None;
+    }
+    let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if !git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ])?
+    .is_empty()
+        || git(&["rev-parse", "--verify", "HEAD^{commit}"])? != head
+    {
+        return None;
+    }
+    Some(String::from_utf8(head).ok()?.trim().into())
+}
+
+fn verification_review(
+    review: Option<&str>,
+    head: Option<&str>,
+    nodes: &EvidenceNodes<'_>,
+    edges: &[EdgeObservation<'_>],
+    observed: &mut Observation<'_>,
+) -> Value {
+    use hick_observe::verification::{Candidate, RetainedReview};
+
+    let Some(review) = review else {
+        return Value::Null;
+    };
+    let Some(review) = (review.len() <= VERIFICATION_REVIEW_LIMIT)
+        .then(|| RetainedReview::read(review.as_bytes()).ok())
+        .flatten()
+    else {
+        return json!({"state":"unavailable","stages":[]});
+    };
+    let verifiers: BTreeSet<_> = edges
+        .iter()
+        .filter_map(|(edge, state)| {
+            (*state == EvidenceState::Current
+                && edge.relationship == Relationship::Verifies
+                && edge.claim == Claim::Explicit)
+                .then_some((edge.from.as_str(), edge.to.as_str()))
+        })
+        .collect();
+    let stages = review
+        .stages()
+        .filter_map(|row| {
+            let binding = &row.stage.binding;
+            let criterion = &binding.criterion;
+            let (node, state) = nodes.get(criterion.id.as_str())?;
+            let Some(Anchor::Passage { path, lines, .. }) = node.anchor.as_ref() else {
+                return None;
+            };
+            if !matches!(node.kind, Kind::Behavior | Kind::Requirement)
+                || path != &criterion.source.document
+            {
+                return None;
+            }
+            let (text, sha256, ..) = observed.file(path)?;
+            let source_matches =
+                *state == EvidenceState::Current && sha256 == &criterion.source.sha256;
+            let range_matches = criterion.source.bytes.as_ref().is_none_or(|bytes| {
+                line_bytes(text, *lines).is_some_and(|(start, end)| {
+                    start <= bytes.start
+                        && bytes.end <= end
+                        && text.is_char_boundary(bytes.start)
+                        && text.is_char_boundary(bytes.end)
+                })
+            });
+            let correspondence = if !row.selected {
+                "historical"
+            } else if !source_matches {
+                "stale"
+            } else if !range_matches {
+                "unknown"
+            } else {
+                match (&binding.candidate, head) {
+                    (Candidate::Source { commit }, Some(head)) if commit.revision == head => {
+                        "current_revision"
+                    }
+                    (Candidate::Source { .. }, Some(_)) => "stale",
+                    _ => "unknown",
+                }
+            };
+            let verifier_node = verifiers
+                .contains(&(binding.verifier.id.as_str(), criterion.id.as_str()))
+                .then(|| nodes.get(binding.verifier.id.as_str()))
+                .flatten()
+                .and_then(|(node, state)| {
+                    let Some(Anchor::Passage { sha256, .. }) = node.anchor.as_ref() else {
+                        return None;
+                    };
+                    (*state == EvidenceState::Current && sha256 == &binding.verifier.revision)
+                        .then_some(&node.id)
+                });
+            Some(json!({
+                "target":criterion.id,
+                "correspondence":correspondence,
+                "stage":row.stage,
+                "at_unix_ms":row.decision.at_unix_ms,
+                "policy":row.decision.policy,
+                "receipt":row.receipt,
+                "verifier_node":verifier_node,
+            }))
+        })
+        .collect::<Vec<_>>();
+    json!({"state":"recorded","stages":stages})
 }

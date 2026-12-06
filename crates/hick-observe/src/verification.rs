@@ -902,3 +902,87 @@ mod tests {
         assert!(decoded.synthetic && decoded.uncertainty.is_none());
     }
 }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewFile {
+    schema_version: u32,
+    selected: Option<Decision>,
+    history: Vec<Decision>,
+    receipts: Vec<String>,
+}
+
+pub struct RetainedReview {
+    selected: Option<Decision>,
+    history: Vec<Decision>,
+    receipts: std::collections::BTreeMap<String, Receipt>,
+}
+
+pub struct RecordedStage<'a> {
+    pub selected: bool,
+    pub decision: &'a Decision,
+    pub stage: &'a StageResult,
+    pub receipt: Option<&'a Receipt>,
+}
+
+impl RetainedReview {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        let bundle: ReviewFile = serde_json::from_slice(bytes)?;
+        ensure!(
+            bundle.schema_version == SCHEMA_VERSION,
+            "Unsupported review version"
+        );
+        for decision in bundle.selected.iter().chain(&bundle.history) {
+            ensure!(
+                decision.schema_version == SCHEMA_VERSION && decision.policy.is_set(),
+                "Invalid retained decision"
+            );
+            let mut seen = BTreeSet::new();
+            for stage in &decision.stages {
+                ensure!(
+                    stage.binding.valid()
+                        && stage.binding.candidate == decision.candidate
+                        && seen.insert((&stage.binding.criterion.id, &stage.binding.stage.id)),
+                    "Invalid or duplicate retained stage"
+                );
+            }
+        }
+        let mut receipts = std::collections::BTreeMap::new();
+        for raw in bundle.receipts {
+            let receipt: Receipt = serde_json::from_str(&raw)?;
+            ensure!(
+                receipt.schema_version == SCHEMA_VERSION,
+                "Unsupported receipt version"
+            );
+            receipts.insert(sha256(raw.as_bytes()), receipt);
+        }
+        Ok(Self {
+            selected: bundle.selected,
+            history: bundle.history,
+            receipts,
+        })
+    }
+
+    pub fn stages(&self) -> impl Iterator<Item = RecordedStage<'_>> {
+        self.selected
+            .iter()
+            .map(|d| (true, d))
+            .chain(self.history.iter().map(|d| (false, d)))
+            .flat_map(move |(selected, decision)| {
+                decision.stages.iter().map(move |stage| {
+                    let receipt = stage.receipt.as_ref().and_then(|reference| {
+                        self.receipts.get(&reference.sha256).filter(|receipt| {
+                            receipt.id == reference.id
+                                && receipt.binding == stage.binding
+                                && receipt.policy == decision.policy
+                        })
+                    });
+                    RecordedStage {
+                        selected,
+                        decision,
+                        stage,
+                        receipt,
+                    }
+                })
+            })
+    }
+}

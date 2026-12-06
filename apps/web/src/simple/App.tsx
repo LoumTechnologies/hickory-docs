@@ -1811,6 +1811,96 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidenc
   </div>;
 }
 
+type RecordedRevision = { id: string; revision: string };
+type RecordedCandidate = { kind: "source"; commit: RecordedRevision } |
+  { kind: "deployment"; deployment: RecordedRevision; artifact_sha256: string };
+type RecordedArtifact = { uri: string; revision: string; visibility: "selected_for_publication" | "restricted" };
+type RecordedObservation = { kind: "measurement"; value: unknown } |
+  { kind: "signal"; value: unknown; reason: string } |
+  { kind: "unknown" | "unrun" | "blocked"; reason: string };
+type VerificationStageReading = {
+  target: string;
+  correspondence: "current_revision" | "stale" | "unknown" | "historical";
+  stage: {
+    binding: {
+      stage: RecordedRevision;
+      verifier: RecordedRevision;
+      candidate: RecordedCandidate;
+      environment: RecordedRevision;
+      inputs_sha256: string;
+      scope: { resource: string; window_unix_ms?: { start: number; end: number } };
+    };
+    expectation: unknown;
+    status: "passed" | "failed" | "unrun" | "blocked" | "stale" | "unknown";
+    reason: string;
+    receipt?: { id: string; sha256: string } | null;
+  };
+  policy: RecordedRevision;
+  at_unix_ms: number;
+  receipt?: { observer: { id: string; kind: string }; run: RecordedRevision;
+    observation: RecordedObservation; artifacts: RecordedArtifact[] } | null;
+  verifier_node?: string | null;
+};
+
+const verificationStageStatus = {
+  passed: "Passed", failed: "Failed", unrun: "Unrun", blocked: "Blocked", stale: "Stale", unknown: "Unknown",
+};
+const verificationCorrespondence = {
+  current_revision: "Current revision", stale: "Stale revision", unknown: "Revision unconfirmed", historical: "Earlier attempt",
+};
+
+function verificationArtifactLink(uri: string): URL | undefined {
+  try {
+    const link = new URL(uri);
+    if (link.protocol === "https:" && !link.username && !link.password) return link;
+  } catch {
+    // Unrecognized locations remain text. Opening evidence never executes it.
+  }
+}
+
+function VerificationStageDetails({ row, openVerifier }: { row: VerificationStageReading; openVerifier?: () => void }) {
+  const { stage, receipt } = row;
+  const { binding } = stage;
+  const candidate = binding.candidate.kind === "source" ? binding.candidate.commit : binding.candidate.deployment;
+  const requiresReceipt = stage.receipt || stage.status === "passed" || stage.status === "failed";
+  const missingEvidence = requiresReceipt && !receipt;
+  const label = missingEvidence ? "Evidence unavailable" : verificationStageStatus[stage.status];
+  const window = binding.scope.window_unix_ms;
+  const revision = (ref: RecordedRevision) => `${ref.id} @ ${ref.revision}`;
+  return <details>
+    <summary>{binding.stage.id} · {verificationCorrespondence[row.correspondence]} · Recorded result {label}</summary>
+    <dl>
+      <dt>Candidate</dt><dd>{revision(candidate)}{binding.candidate.kind === "deployment" && ` · ${binding.candidate.artifact_sha256}`}</dd>
+      <dt>Stage and policy</dt><dd>{binding.stage.revision} · {revision(row.policy)}</dd>
+      <dt>Verifier</dt><dd>{revision(binding.verifier)}
+        {openVerifier && <button type="button" onClick={openVerifier}>Open verifier</button>}</dd>
+      <dt>Environment</dt><dd>{revision(binding.environment)}</dd>
+      <dt>Inputs</dt><dd>{binding.inputs_sha256}</dd>
+      <dt>Measured scope</dt><dd>{binding.scope.resource}{window && ` · ${window.start} to ${window.end} Unix ms`}</dd>
+      <dt>Expected</dt><dd><pre>{JSON.stringify(stage.expectation, null, 2)}</pre></dd>
+      <dt>Reason</dt><dd>{stage.reason.replaceAll("_", " ")}</dd>
+      {receipt && <>
+        <dt>Observed</dt><dd>
+          {"value" in receipt.observation && <pre>{JSON.stringify(receipt.observation.value, null, 2)}</pre>}
+          {"reason" in receipt.observation && <p>{receipt.observation.reason}</p>}
+        </dd>
+        <dt>Observer</dt><dd>{receipt.observer.id} · {receipt.observer.kind}</dd>
+        <dt>Run</dt><dd>{revision(receipt.run)}</dd>
+      </>}
+      {stage.receipt && <><dt>Receipt</dt><dd>{stage.receipt.id} · {stage.receipt.sha256}</dd></>}
+      {missingEvidence && <><dt>Recorded result</dt><dd>{verificationStageStatus[stage.status]}</dd></>}
+      <dt>Decision time</dt><dd>{new Date(row.at_unix_ms).toLocaleString()}</dd>
+    </dl>
+    {!!receipt?.artifacts.length && <ul aria-label="Run artifacts">{receipt.artifacts.map((artifact, index) => {
+      const link = verificationArtifactLink(artifact.uri);
+      return <li key={index}>
+        {link ? <a href={link.href} rel="noreferrer" target="_blank">{link.host}{link.pathname}</a> : artifact.uri}
+        {" · "}{artifact.visibility.replaceAll("_", " ")}{" · "}{artifact.revision}
+      </li>;
+    })}</ul>}
+  </details>;
+}
+
 
 type PassageAnchor = { type: "passage"; path: string; lines: [number, number]; sha256: string };
 type CoverageAnchor = PassageAnchor | { type: "prompt"; prompt: RecordedPrompt };
@@ -1847,6 +1937,7 @@ type CoverageReading = { path: string; source_sha256: string; freshness_token?: 
     verification?: CoverageMetric;
     provenance?: CoverageMetric;
     verification_evidence?: VerificationEvidence[];
+    verification_review?: { state: "recorded" | "unavailable"; stages: VerificationStageReading[] } | null;
     provenance_evidence?: ProvenanceEvidence[];
   }
 );
@@ -2191,6 +2282,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const reviewedDecision = graph?.decisions?.find(row => row.id === selection);
   const value = graph?.[metric];
   const verification = graph?.verification_evidence?.find(row => row.target === selection);
+  const stageRows = graph?.verification_review?.stages.filter(row => row.target === selection) ?? [];
+  const inspectVerification = metric === "verification" || openedPassage === selection;
   const provenance = graph?.provenance_evidence?.find(row => row.target === selection);
   const entries = metric === "human_review"
     ? graph?.decisions?.map(row => ({ id: row.id, status: row.status.replaceAll("-", " ") })) ?? []
@@ -2213,6 +2306,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
       onKeyDownCapture={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
       <header><strong>Specification coverage</strong><button type="button" onClick={close}>Close</button></header>
       <p role="status">{actionNotice || notice}</p>
+      {metric === "verification" && graph?.verification_review?.state === "unavailable" &&
+        <p>Recorded stages are unavailable.</p>}
       {graph && value && <>
         {(Object.keys(coverageMetrics) as CoverageMeasure[]).map(key => {
           const entry = graph[key];
@@ -2244,7 +2339,14 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
           {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
             decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
-          {(metric === "verification" || openedPassage === selection) && verification && <section aria-label="Verification evidence">
+          {inspectVerification && !!stageRows.length && <section aria-label="Verification stages">
+            {stageRows.map((row, index) => {
+              const verifier = row.verifier_node ? nodes.get(row.verifier_node) : undefined;
+              return <VerificationStageDetails key={index} row={row}
+                openVerifier={verifier ? () => void open(verifier) : undefined} />;
+            })}
+          </section>}
+          {inspectVerification && verification && <section aria-label="Verification evidence">
             <p>{verification.status.replaceAll("-", " ")}</p>
             {verification.checks.map(check => {
               const test = nodes.get(check.test);

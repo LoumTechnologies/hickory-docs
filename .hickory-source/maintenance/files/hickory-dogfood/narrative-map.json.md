@@ -14,6 +14,34 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "coverage-recorded-stage-witness",
+      "output": "crates/hickory-cli/tests/serve_blame.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/tests/serve_blame.rs.md",
+      "symbol": "Mounted verification stage history fixture",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "cv-retained-review",
+      "output": "crates/hick-observe/src/verification.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/contract.md",
+      "symbol": "Retained review files and exact receipt joins",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-stage-review",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Bind recorded verification to saved Coverage passages",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "browser-recorded-verification",
+      "output": "apps/web/src/simple/App.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/App.tsx.md",
+      "symbol": "Inspect recorded stages, values and exact verifier links",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "cv-observation-module",
       "output": "crates/hick-observe/src/lib.rs",
       "page": ".hickory-source/mechanisms/crates/hick-observe/src/lib.rs.md",

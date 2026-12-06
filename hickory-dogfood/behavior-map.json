@@ -41457,7 +41457,7 @@
       "owner": "shared",
       "used_by": [],
       "role": "implementation",
-      "sha256": "570967d11d159a1d611a564d1e75ae616165db8290e810088ab2a342bbc3a465",
+      "sha256": "b58262c02be63c6372798019a9dc69c9bf1a7de620f2ce37efdcc45f2880a9db",
       "construction": "fragments",
       "fragments": [
         "cv-evidence-binding",
@@ -41467,7 +41467,8 @@
         "cv-stage-assessment",
         "cv-analysis-record",
         "cv-export-tests",
-        "cv-study-tests"
+        "cv-study-tests",
+        "cv-retained-review"
       ],
       "narrative_owner": "continuous-verification"
     },
@@ -52054,7 +52055,7 @@
         "lineage/the-blame-column-is-optional-and-honest.md"
       ],
       "role": "test",
-      "sha256": "b0024c92a94c279a88f847417770e05031cbce65babc439861a06c1c00485b77",
+      "sha256": "97a6ac1dae817ef8e0f488618c516141a654fdfce24d4be776ea9c8a2ea96dd7",
       "construction": "fragments",
       "fragments": [
         "f-39e5027e9d27-Session",
@@ -52072,7 +52073,8 @@
         "f-39e5027e9d27-reviews_and_snapshots_preserve_captured_source_without_running_it",
         "f-39e5027e9d27-conversation_roles_supply_origin_without_git",
         "f-39e5027e9d27-unicode_and_mixed_roles_do_not_fabricate_a_single_origin",
-        "f-39e5027e9d27-snapshots_keep_saved_notebook_output_without_running_the_cell"
+        "f-39e5027e9d27-snapshots_keep_saved_notebook_output_without_running_the_cell",
+        "coverage-recorded-stage-witness"
       ],
       "anchor": "output-39e5027e9d27",
       "narrative_owner": "mechanism:crates/hickory-cli"
@@ -62027,14 +62029,15 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "fb013400d65c3f9858439bc2697eeadb844760c15b5b7688045eacd8a568008b",
+      "sha256": "4453c7debd0106b6b10b9f789db4ee8d9281b91d0a3c1f769b6136dc8905866d",
       "construction": "fragments",
       "fragments": [
         "simple-e8a50a27b2-0",
         "simple-e8a50a27b2-1",
         "dev-browser-status-view",
         "browser-specification-coverage",
-        "dev-browser-instruction-view"
+        "dev-browser-instruction-view",
+        "browser-recorded-verification"
       ]
     },
     "apps/web/src/simple/main.tsx": {
@@ -66784,7 +66787,7 @@
       "owner": "agent/specification-coverage",
       "used_by": [],
       "role": "implementation",
-      "sha256": "3ab6989dd28b89d19e05adf1090dfba7c29410222beebf49450badd0a3c4cf5b",
+      "sha256": "f269d1d6e6658393b0d50e0a39cad1134b7c2238be6c3e2c1eec49dacb35fa50",
       "construction": "fragments",
       "fragments": [
         "coverage-declaration",
@@ -66793,7 +66796,8 @@
         "coverage-reading",
         "coverage-decision-review",
         "coverage-retained-evidence",
-        "coverage-freshness-token"
+        "coverage-freshness-token",
+        "coverage-stage-review"
       ]
     },
     "crates/hickory-cli/src/serve/editor_recovery.rs": {

@@ -1025,9 +1025,119 @@ the example records a descriptive difference and leaves uncertainty unknown.
 }
 </book:copy>
 
+## Read selected and historical decisions beside their criterion
+
+The existing Specification Coverage declaration links criteria to named tests.
+Use its criterion node ID in the verification record and keep the exact saved
+document digest and optional passage byte range with it. A restricted review
+bundle can include a selected decision and earlier attempts. Selecting an
+attempt is an explicit input to the reading. Array order and an older pass do
+not fill in a missing result. CI and local runners can retain the same receipt
+bytes here using their existing tools.
+
+The mounted Coverage reader opens `.hick-verification-review.json`.
+Use a version 1 object up to 1 MiB with `schema_version`, `selected` (a decision or null),
+`history` (earlier decisions), and `receipts` (the exact retained JSON receipt
+texts as strings). Keep the file with the customer-controlled evidence and ignore the local copy in Git. Local
+readers display its claims as recorded results. The gate authenticates its
+inputs independently, and the publication path must authorize each field it
+exports.
+
+Join a receipt by its byte digest, ID, policy and full binding before showing
+its observed details. When an attempt names unavailable or misplaced receipt
+bytes, its reference and original verdict remain available and its evidence is
+unresolved in the reading. Never substitute another attempt's values.
+
+<book:copy id="cv-retained-review">
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewFile {
+    schema_version: u32,
+    selected: Option<Decision>,
+    history: Vec<Decision>,
+    receipts: Vec<String>,
+}
+
+pub struct RetainedReview {
+    selected: Option<Decision>,
+    history: Vec<Decision>,
+    receipts: std::collections::BTreeMap<String, Receipt>,
+}
+
+pub struct RecordedStage<'a> {
+    pub selected: bool,
+    pub decision: &'a Decision,
+    pub stage: &'a StageResult,
+    pub receipt: Option<&'a Receipt>,
+}
+
+impl RetainedReview {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        let bundle: ReviewFile = serde_json::from_slice(bytes)?;
+        ensure!(
+            bundle.schema_version == SCHEMA_VERSION,
+            "Unsupported review version"
+        );
+        for decision in bundle.selected.iter().chain(&bundle.history) {
+            ensure!(
+                decision.schema_version == SCHEMA_VERSION && decision.policy.is_set(),
+                "Invalid retained decision"
+            );
+            let mut seen = BTreeSet::new();
+            for stage in &decision.stages {
+                ensure!(
+                    stage.binding.valid()
+                        && stage.binding.candidate == decision.candidate
+                        && seen.insert((&stage.binding.criterion.id, &stage.binding.stage.id)),
+                    "Invalid or duplicate retained stage"
+                );
+            }
+        }
+        let mut receipts = std::collections::BTreeMap::new();
+        for raw in bundle.receipts {
+            let receipt: Receipt = serde_json::from_str(&raw)?;
+            ensure!(
+                receipt.schema_version == SCHEMA_VERSION,
+                "Unsupported receipt version"
+            );
+            receipts.insert(sha256(raw.as_bytes()), receipt);
+        }
+        Ok(Self {
+            selected: bundle.selected,
+            history: bundle.history,
+            receipts,
+        })
+    }
+
+    pub fn stages(&self) -> impl Iterator<Item = RecordedStage<'_>> {
+        self.selected
+            .iter()
+            .map(|d| (true, d))
+            .chain(self.history.iter().map(|d| (false, d)))
+            .flat_map(move |(selected, decision)| {
+                decision.stages.iter().map(move |stage| {
+                    let receipt = stage.receipt.as_ref().and_then(|reference| {
+                        self.receipts.get(&reference.sha256).filter(|receipt| {
+                            receipt.id == reference.id
+                                && receipt.binding == stage.binding
+                                && receipt.policy == decision.policy
+                        })
+                    });
+                    RecordedStage {
+                        selected,
+                        decision,
+                        stage,
+                        receipt,
+                    }
+                })
+            })
+    }
+}
+</book:copy>
+
 ## Assemble the shared contract
 
-<book:file path="crates/hick-observe/src/verification.rs"><book:paste select="#cv-evidence-binding"/><book:paste select="#cv-evidence-records"/><book:paste select="#cv-gate-types"/><book:paste select="#cv-policy-decision"/><book:paste select="#cv-stage-assessment"/><book:paste select="#cv-analysis-record"/><book:paste select="#cv-export-tests"/><book:paste select="#cv-study-tests"/></book:file>
+<book:file path="crates/hick-observe/src/verification.rs"><book:paste select="#cv-evidence-binding"/><book:paste select="#cv-evidence-records"/><book:paste select="#cv-gate-types"/><book:paste select="#cv-policy-decision"/><book:paste select="#cv-stage-assessment"/><book:paste select="#cv-analysis-record"/><book:paste select="#cv-export-tests"/><book:paste select="#cv-study-tests"/><book:paste select="#cv-retained-review"/></book:file>
 
 ## Verification notes
 
