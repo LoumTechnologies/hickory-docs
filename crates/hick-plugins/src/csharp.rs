@@ -43,12 +43,20 @@ pub static PLUGIN: Plugin = Plugin {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Clean)
                 }),
                 artifact_commands: &[
-                    (ProjectBuildOperation::Publish, |root, path, source, configuration| {
-                        build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
-                    }),
-                    (ProjectBuildOperation::Pack, |root, path, source, configuration| {
-                        build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
-                    }),
+                    ProjectArtifactCommand {
+                        operation: ProjectBuildOperation::Publish,
+                        available: |_| true,
+                        command: |root, path, source, configuration| {
+                            build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
+                        },
+                    },
+                    ProjectArtifactCommand {
+                        operation: ProjectBuildOperation::Pack,
+                        available: |_| true,
+                        command: |root, path, source, configuration| {
+                            build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Pack)
+                        },
+                    },
                 ],
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],

@@ -1261,6 +1261,13 @@ pub enum ProjectBuildOperation {
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
 
 #[derive(Debug, Clone, Copy)]
+pub struct ProjectArtifactCommand {
+    pub operation: ProjectBuildOperation,
+    pub available: fn(&str) -> bool,
+    pub command: BuildManifestCommand,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
     /// A manifest that builds itself can have zero declared dependencies.
     pub requires_members: fn(&Path) -> bool,
@@ -1269,14 +1276,15 @@ pub struct ProjectMembershipBuild {
     pub rebuild: Option<BuildManifestCommand>,
     pub clean: Option<BuildManifestCommand>,
     /// Artifact commands offered by the provider through the owned terminal.
-    pub artifact_commands: &'static [(ProjectBuildOperation, BuildManifestCommand)],
+    pub artifact_commands: &'static [ProjectArtifactCommand],
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
 
 impl ProjectMembershipBuild {
-    fn artifact_command(&self, operation: ProjectBuildOperation) -> Option<BuildManifestCommand> {
-        self.artifact_commands.iter().find_map(|&(kind, command)| (kind == operation).then_some(command))
+    fn artifact_command(&self, operation: ProjectBuildOperation, source: &str) -> Option<BuildManifestCommand> {
+        self.artifact_commands.iter().find(|entry| entry.operation == operation && (entry.available)(source))
+            .map(|entry| entry.command)
     }
 }
 
@@ -1348,8 +1356,8 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_build: available_build.is_some(),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
-        can_publish: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Publish).is_some()),
-        can_pack: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Pack).is_some()),
+        can_publish: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Publish, source).is_some()),
+        can_pack: available_build.is_some_and(|build| build.artifact_command(ProjectBuildOperation::Pack, source).is_some()),
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
@@ -1496,7 +1504,7 @@ pub fn project_members_build_operation(
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
         ProjectBuildOperation::Clean => build.clean
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => build.artifact_command(operation)
+        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => build.artifact_command(operation, &source)
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer {operation:?}"))?,
     };
     let path = root.join(relative);

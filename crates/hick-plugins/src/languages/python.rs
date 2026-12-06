@@ -42,7 +42,11 @@ pub static PLUGIN: Plugin = Plugin {
                 command: |root, manifest, _, _| python_syntax_check(root, manifest),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[],
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: python_has_build_backend,
+                    command: |_, manifest, _, _| python_pack(manifest),
+                }],
                 diagnostics: python_syntax_diagnostics,
                 source_extensions: &["py", "pyi"],
             }),
@@ -162,6 +166,63 @@ fn python_syntax_check(root: &Path, manifest: &Path) -> anyhow::Result<ManifestC
         .chain(["-I", "-S", "-c", PYTHON_SYNTAX_DRIVER].into_iter().map(str::to_owned))
         .chain(files).collect();
     Ok((cwd.to_owned(), argv).into())
+}
+
+// Pack applies only when the saved project declares which backend to run.
+// Let uv build both artifacts. Keep the output folder local and leave its
+// existing files and ignore rules in place.
+fn python_has_build_backend(source: &str) -> bool {
+    source.trim_start_matches('\u{feff}').parse::<toml_edit::DocumentMut>()
+        .is_ok_and(|manifest| manifest.get("build-system").and_then(|item| item.get("build-backend"))
+            .and_then(toml_edit::Item::as_str).is_some_and(|name| !name.trim().is_empty()))
+}
+
+fn python_pack(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Python project directory")?;
+    let output = cwd.join("dist");
+    match std::fs::symlink_metadata(&output) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "Python Pack requires dist to be an ordinary project directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Inspecting the Python package output directory"),
+    }
+    let argv = ["uv", "build", "--no-python-downloads", "--no-create-gitignore", "--out-dir", "dist", "--", "."]
+        .into_iter().map(str::to_owned).collect();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+#[cfg(test)]
+#[test]
+fn python_pack_requires_a_saved_backend_and_ordinary_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = Path::new("pyproject.toml");
+    let source = "[project]\nname = \"fixture\"\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_membership(&root, manifest).unwrap();
+    assert!(reading.can_build && !reading.can_pack);
+    let pack = |hash: &str| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Pack);
+    assert!(pack(&reading.manifest_hash).is_err());
+
+    let source = format!("{source}[build-system]\nbuild-backend = \"uv_build\"\nrequires = [\"uv_build\"]\n");
+    std::fs::write(root.join(manifest), &source).unwrap();
+    let changed = project_membership(&root, manifest).unwrap();
+    assert!(changed.can_pack);
+    assert!(pack(&reading.manifest_hash).is_err());
+    let command = pack(&changed.manifest_hash).unwrap();
+    assert_eq!(command.cwd, root);
+    assert_eq!(command.argv, ["uv", "build", "--no-python-downloads", "--no-create-gitignore", "--out-dir", "dist", "--", "."]);
+
+    std::fs::write(root.join("dist"), "").unwrap();
+    assert!(pack(&changed.manifest_hash).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join("dist")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("dist")).unwrap();
+        assert!(pack(&changed.manifest_hash).is_err());
+    }
 }
 
 fn python_syntax_path(path: &Path) -> bool {

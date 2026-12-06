@@ -597,6 +597,11 @@ and leaves the project tree alone. Problems shows syntax errors with verified
 editor columns, including when a line contains supplementary Unicode
 characters. An error in generated Python can also open its authored Markdown.
 
+When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
+for the selected project and writes a wheel and source distribution to
+`dist`. The project terminal shows build progress and backend errors.
+Existing artifacts and ignore rules are left in place.
+
 For a uv-managed Python project, **Check for package updates** shows newer
 index versions from the saved dependency graph in the Packages popover.
 A workspace member checks its own tree. A unique, unmarked direct dependency
