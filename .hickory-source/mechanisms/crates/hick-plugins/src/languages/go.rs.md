@@ -22,6 +22,11 @@ Go profiling uses the selected package's tests. Find its module through
 and mutex recipes use different runtime measurements and collector identities.
 Each stores its pprof report and test binary in the run's cache directory.
 
+Projects Test uses the same checked package patterns as Build. A workfile
+sets `GOWORK` to the selected saved file and passes each member as its own
+pattern. Selecting a module uses its standalone context. Passing `-count=1`
+runs the tests again even when Go has cached a previous successful result.
+
 <storycode:copy id="f-9b16480d1289-PLUGIN">
 use super::{dap, dap_install, lsp};
 use crate::*;
@@ -140,10 +145,15 @@ pub static PLUGIN: Plugin = Plugin {
                 build_available: None,
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
-                command: Some(|root, path, source, _| go_project_build(root, path, source, false)),
-                rebuild: Some(|root, path, source, _| go_project_build(root, path, source, true)),
+                command: Some(|root, path, source, _| go_project_command(root, path, source, &["build"])),
+                rebuild: Some(|root, path, source, _| go_project_command(root, path, source, &["build", "-a"])),
                 clean: None,
-                additional_commands: &[],
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, path, source, _| go_project_command(root, path, source, &["test", "-count=1"]),
+                }],
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
             }),
@@ -837,15 +847,13 @@ fn go_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> 
     }).collect()
 }
 
-fn go_project_build(root: &Path, path: &Path, source: &str, force: bool)
+fn go_project_command(root: &Path, path: &Path, source: &str, arguments: &[&str])
     -> anyhow::Result<ManifestCommand>
 {
     use anyhow::Context;
     let cwd = path.parent().context("Missing Go manifest directory")?;
-    let mut argv = vec!["go".into(), "build".into()];
-    if force {
-        argv.push("-a".into());
-    }
+    let mut argv: Vec<String> = std::iter::once("go").chain(arguments.iter().copied())
+        .map(str::to_owned).collect();
     let workfile = if is_go_workspace(path) {
         let members = go_workspace_members(source)?;
         go_workspace_manifests(root, cwd, members.clone())?;
@@ -1050,6 +1058,11 @@ mod go_package_tests {
         assert_eq!(rebuild.argv, ["go", "build", "-a", "./../app/...", "./../other module/..."]);
         assert_eq!(rebuild.cwd, plan.cwd);
         assert_eq!(rebuild.env, plan.env);
+        assert!(reading.can_test);
+        let test = project_members_build_operation(&root, workfile, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
+        assert_eq!(test.argv, ["go", "test", "-count=1", "./../app/...", "./../other module/..."]);
+        assert_eq!(test.cwd, plan.cwd);
+        assert_eq!(test.env, plan.env);
 
         let module = Path::new("app/go.mod");
         let reading = project_membership(&root, module).unwrap();
@@ -1061,12 +1074,19 @@ mod go_package_tests {
         assert_eq!(rebuild.argv, ["go", "build", "-a", "./..."]);
         assert_eq!(rebuild.cwd, plan.cwd);
         assert_eq!(rebuild.env, plan.env);
+        assert!(reading.can_test);
+        let test = project_members_build_operation(&root, module, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
+        assert_eq!(test.argv, ["go", "test", "-count=1", "./..."]);
+        assert_eq!(test.cwd, plan.cwd);
+        assert_eq!(test.env, plan.env);
 
         let initial = project_membership(&root, workfile).unwrap();
         std::fs::write(root.join(workfile), format!("{work}\n")).unwrap();
         assert!(project_members_build(&root, workfile, &initial.manifest_hash, None).is_err());
         assert!(project_members_build_operation(&root, workfile, &initial.manifest_hash,
             None, ProjectBuildOperation::Rebuild).is_err());
+        assert!(project_members_build_operation(&root, workfile, &initial.manifest_hash,
+            None, ProjectBuildOperation::Test).is_err());
         std::fs::write(root.join(workfile), "go 1.24.0\nuse ../../outside\n").unwrap();
         assert!(project_membership(&root, workfile).is_err());
     }

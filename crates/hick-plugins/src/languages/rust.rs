@@ -25,7 +25,7 @@ pub static PLUGIN: Plugin = Plugin {
                 build_available: None,
                 requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
-                command: Some(cargo_manifest_build),
+                command: Some(|root, path, source, _| cargo_manifest_command(root, path, source, &["build"])),
                 rebuild: None,
                 clean: Some(cargo_manifest_clean),
                 additional_commands: &[AdditionalProjectCommand {
@@ -34,6 +34,11 @@ pub static PLUGIN: Plugin = Plugin {
                     available: |source| toml::from_str::<toml::Value>(source)
                         .is_ok_and(|manifest| cargo_literal_package(&manifest).is_some()),
                     command: cargo_manifest_pack,
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: cargo_manifest_test,
                 }],
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
@@ -328,12 +333,24 @@ fn cargo_membership_edit_matches_cargo_and_preserves_projects() {
     assert!(root.join("ws/crates/first/src/lib.rs").is_file());
 }
 
-fn cargo_manifest_build(root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+fn cargo_manifest_command(root: &Path, path: &Path, source: &str, arguments: &[&str]) -> anyhow::Result<ManifestCommand> {
     let cwd = cargo_workspace_directory(root, path, source)?;
     let path = path.to_str().ok_or_else(|| anyhow::anyhow!("The Cargo manifest path is not UTF-8"))?;
-    let argv = ["cargo", "build", "--manifest-path", path, "--message-format=short", "--color=never"]
-        .map(str::to_owned).to_vec();
-    Ok((cwd, argv).into())
+    let argv = std::iter::once("cargo").chain(arguments.iter().copied())
+        .chain(["--manifest-path", path, "--message-format=short", "--color=never"])
+        .map(str::to_owned).collect();
+    Ok(ManifestCommand { cwd, argv, env: Vec::new() })
+}
+
+fn cargo_manifest_test(
+    root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    let manifest: toml::Value = toml::from_str(source)?;
+    let mut arguments = vec!["test", "--no-fail-fast"];
+    if manifest.get("workspace").is_some() {
+        arguments.push("--workspace");
+    }
+    cargo_manifest_command(root, path, source, &arguments)
 }
 
 // Pack takes its identity from the selected saved package. An explicit
@@ -357,6 +374,37 @@ fn cargo_literal_package(manifest: &toml::Value) -> Option<&str> {
     manifest.get("package").and_then(|table| table.get("name")).and_then(toml::Value::as_str)
         .filter(|name| !name.is_empty() && !name.starts_with('-')
             && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_test_binds_workspace_and_package_scopes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = Path::new("Cargo.toml");
+    let member = Path::new("with spaces/Cargo.toml");
+    let source = "[workspace]\nmembers = ['first', 'with spaces']\ndefault-members = ['first']\n";
+    std::fs::write(root.join(workspace), source).unwrap();
+    for (directory, name) in [("first", "primary"), ("with spaces", "peer")] {
+        std::fs::create_dir(root.join(directory)).unwrap();
+        std::fs::write(root.join(directory).join("Cargo.toml"), format!("[package]\nname = '{name}'\n")).unwrap();
+    }
+
+    for (manifest, flags) in [(workspace, &["--no-fail-fast", "--workspace"][..]), (member, &["--no-fail-fast"][..])] {
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test);
+        let command = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(&command.argv[..2], ["cargo", "test"]);
+        assert_eq!(&command.argv[2..2 + flags.len()], flags);
+        assert!(command.argv.windows(2).any(|args| args == ["--manifest-path", root.join(manifest).to_str().unwrap()]));
+    }
+
+    let reading = project_membership(&root, workspace).unwrap();
+    std::fs::remove_file(root.join(member)).unwrap();
+    assert!(project_members_build_operation(&root, workspace, &reading.manifest_hash, None, ProjectBuildOperation::Test).is_err());
+    std::fs::write(root.join(workspace), "[workspace]\nmembers = []\n").unwrap();
+    assert!(!project_membership(&root, workspace).unwrap().can_test);
 }
 
 #[cfg(test)]

@@ -307,13 +307,17 @@ against the saved bytes that established the build location.
 with `cargo package`, even when the workspace has a different default member.
 Cargo reports the package and verification result in the terminal and writes
 the archive to its package output directory. Pack can use saved changes
-that have yet to be committed.
-Go offers Build and Rebuild in Projects on `go.work` and `go.mod`. A workfile
+that have yet to be committed. **Test** on a workspace manifest runs every
+member, even when the default build selects fewer packages. Opening Test
+on a member manifest runs that package’s suite.
+Go offers Build, Rebuild and Test in Projects on `go.work` and `go.mod`. A workfile
 build compiles the declared modules. Projects can add and remove saved modules
 through draft review on go.work. Add raises the workspace's Go version when a
 module requires it. Remove retains the module files. A module build uses that module's
 standalone context. Rebuild uses `go build -a` to compile even up-to-date
-packages. Compiler messages use the same Problems view and saved-source
+packages. **Test** runs the saved workfile’s modules or the selected standalone
+module and bypasses cached test results. The terminal shows the suite results.
+Compiler messages use the same Problems view and saved-source
 checks as Cargo and .NET.
 TypeScript and JavaScript offer Build, Clean and Rebuild in Projects through
 `tsconfig.json`, `jsconfig.json` and their named variants. The actions check
