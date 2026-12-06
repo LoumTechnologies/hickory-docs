@@ -111,18 +111,17 @@ async function selectGutterAction(action) {
     };
   }, offset);
 
-  const opensOverflow = !await action.isVisible();
+  const overflow = debugRail().locator(`.cm-gutter-more[data-source-offset=${JSON.stringify(offset)}]`);
   const before = await positions();
-  let icons = [];
-  if (opensOverflow) {
-    await debugRail().locator(`.cm-gutter-more[data-source-offset=${JSON.stringify(offset)}]`).click();
-    icons = await grid.evaluate(dialog => dialog.getAttribute("aria-owns").split(" ").map(id => {
-      const button = dialog.ownerDocument.getElementById(id);
-      const { x, y } = button.getBoundingClientRect();
-      return { label: button.getAttribute("aria-label"), x, y };
-    }));
-  }
-  const after = opensOverflow ? await positions() : before;
+  // Layout can move an action into or out of overflow while waiting for a click.
+  await action.or(overflow).filter({ visible: true }).first().click();
+  if (!await grid.isVisible()) return { before, after: before, icons: [] };
+  const icons = await grid.evaluate(dialog => dialog.getAttribute("aria-owns").split(" ").map(id => {
+    const button = dialog.ownerDocument.getElementById(id);
+    const { x, y } = button.getBoundingClientRect();
+    return { label: button.getAttribute("aria-label"), x, y };
+  }));
+  const after = await positions();
   await action.click();
   await grid.waitFor({ state: "detached" });
   return { before, after, icons };
@@ -141,7 +140,7 @@ try {
           // The context outlives its first page so a popup can remain open after that page closes.
           page = await (await browser.newContext({ viewport: { width: 1100, height: 750 } })).newPage();
           page.on("pageerror", error => { pageErrors.push(String(error)); if (pageErrors.length > 8) pageErrors.shift(); });
-          page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,line:value.line,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,exit_code:value.exit_code,output:value.event==="run_output"?value.events.map(row=>row.text).join("").slice(-16000):undefined,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
+          page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,line:value.line,frames:value.event==="stopped"?value.frames?.slice(0,3):undefined,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,exit_code:value.exit_code,output:value.event==="run_output"?value.events.map(row=>row.text).join("").slice(-16000):undefined,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
           page.on("request",request=>{if(new URL(request.url()).pathname==="/api/agent-proposals/report"&&request.method()==="POST"){try{proposalReports.push(request.postDataJSON());if(proposalReports.length>8)proposalReports.shift();}catch{}}if(new URL(request.url()).pathname!=="/api/behavior/verify"||request.method()!=="POST")return;const body=request.postData();if(body&&body.length<=1048576){try{behaviorRequests.push(JSON.parse(body));if(behaviorRequests.length>16)behaviorRequests.shift();}catch{}}});
           if (request.url) await page.goto(request.url);
           break;

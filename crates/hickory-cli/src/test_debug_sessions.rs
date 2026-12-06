@@ -607,8 +607,16 @@ fn prepare_test_target(launch: &TestLaunch) -> Result<(PathBuf, Option<tempfile:
             .is_some_and(|entry| entry.kind == hick_lang::EntryKind::File),
         "Selected test target is absent or is not a regular constructed file"
     );
-    hick_lsp::write_tree(scratch.path(), &tree).map_err(anyhow::Error::msg)?;
-    let root = scratch.path().to_path_buf();
+    // JDT LS declines to import a project containing its own data directory.
+    // Keep the generated sources and the private JDT data as siblings.
+    let root = if matches!(target.extension().and_then(|ext| ext.to_str()), Some("java" | "kt")) {
+        let root = scratch.path().join("project");
+        std::fs::create_dir(&root)?;
+        root
+    } else {
+        scratch.path().to_path_buf()
+    };
+    hick_lsp::write_tree(&root, &tree).map_err(anyhow::Error::msg)?;
     Ok((root.clone(), Some(scratch), root.join(target)))
 }
 

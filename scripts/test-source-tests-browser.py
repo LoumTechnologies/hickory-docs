@@ -98,7 +98,7 @@ def main():
                 try:
                     debug_flow(driver,root,path,source,fixture,
                                test_name="witness.Checks.chosen" if gradle else "test_selected",
-                               expected_exit=1 if kotlin else 0, check_watch=not kotlin)
+                               expected_exit=1 if kotlin else 0)
                     if gradle:
                         assert set((root/"guides").iterdir())=={root/path}
                         assert not (root/"guides/app").exists()
@@ -148,7 +148,7 @@ def main():
             if driver:driver.close()
             for process in reversed(processes):fixture.stop(process)
 
-def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expected_exit=0,check_watch=True):
+def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expected_exit=0):
     def wait_state(fragment):
         deadline=time.monotonic()+30
         while time.monotonic()<deadline:
@@ -166,9 +166,8 @@ def debug_flow(driver,root,path,source,fixture,*,test_name="test_selected",expec
     assert "Process state and exit code are not collected test verdicts" in record,record
     driver.act("source-tests-debug-link");wait_state("paused")
     stops=[event for event in driver.act("debug-wire") if event.get("event")=="stopped"]
+    assert "41" in driver.act("debug-watch",expression="selected_value")
     assert any(event.get("line")==marker-1 for event in stops),(marker,stops)
-    if check_watch:
-        assert "41" in driver.act("debug-watch",expression="selected_value")
     fixture.eventually(lambda:any("selected_value = 41" in value for value in driver.act("debug-values")),True)
     assert driver.act("editor-is-retained",path=path)
     assert driver.act("editor-size",path=path)==size

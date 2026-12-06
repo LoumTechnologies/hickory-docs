@@ -384,6 +384,11 @@ Start jdt.ls on `project_dir`, and ask it for a debug session for
 where jdt.ls's own workspace is kept, so that an import survives a
 session and the second run is fast.
 
+A suspended Kotlin test reaches Java Debug without the main class used for a
+standalone Java launch. Give the adapter the Java project reported for the
+exact test source set so evaluation can resolve that frame. An absent or
+ambiguous import leaves the attach available for breakpoints and locals.
+
 <storycode:copy id="f-2d734a88c587-prepare">
 /// Start jdt.ls on `project_dir`, and ask it for a debug session for
 /// `source`.
@@ -422,10 +427,30 @@ pub async fn prepare_attach(
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<Prepared> {
     let (server, lsp) = start_host(source, project_dir, cache_root, private_workspace, on_output).await?;
+    let mut launch = json!({ "hostName": "127.0.0.1", "sourcePaths": [source_root] });
+    if source.extension().is_some_and(|extension| extension == "kt") {
+        // JDT cannot infer an evaluation project from a Kotlin class name.
+        // Use the exact source set registered by the successful Gradle import.
+        let projects = lsp.request(
+            "workspace/executeCommand",
+            json!({ "command": "java.project.listSourcePaths", "arguments": [] }),
+            COMMAND_TIMEOUT,
+        ).await;
+        if let Ok(projects) = projects {
+            let names = projects["data"].as_array().into_iter().flatten().filter_map(|entry| {
+                let path = Path::new(entry["path"].as_str()?);
+                if path != source_root { return None; }
+                entry["projectName"].as_str().filter(|name| !name.is_empty())
+            }).collect::<std::collections::BTreeSet<_>>();
+            if names.len() == 1 {
+                launch["projectName"] = json!(names.into_iter().next());
+            }
+        }
+    }
     let port = adapter_port(&lsp).await?;
     Ok(Prepared {
         port,
-        launch: json!({ "hostName": "127.0.0.1", "sourcePaths": [source_root] }),
+        launch,
         server,
         _lsp: lsp,
     })
@@ -518,6 +543,14 @@ async fn start_host(
             "initializationOptions": {
                 "bundles": [bundle.to_string_lossy()],
                 "workspaceFolders": [file_uri(project_dir)],
+                // The selected test runner compiles Kotlin. Eclipse's Java
+                // autobuilder would copy .kt files into bin/test and report
+                // those copies as the frames' sources.
+                "settings": if source.extension().is_some_and(|extension| extension == "kt") {
+                    json!({ "java": { "autobuild": { "enabled": false } } })
+                } else {
+                    json!({})
+                },
             },
         }),
         READY_TIMEOUT,
