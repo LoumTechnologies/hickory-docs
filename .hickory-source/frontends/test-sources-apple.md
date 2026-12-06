@@ -63,16 +63,27 @@ func unambiguousTestSourcePaths(_ paths:[String])->Bool {
     return true
 }
 struct SourceTestDebugBinding:Decodable {
-    var version:Int;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var checked_sources:[String:String];var language:String;var framework:String
+    var version:Int;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var checked_sources:[String:String];var language:String;var framework:String;var target_framework:String?=nil
 }
 struct SourceTestDebugSelection:Codable {var kind:String}
+struct SourceTestFrameworkChoices:Codable {
+    var values:[String];var manifest_hash:String
+    var valid:Bool {
+        values.count>1 && Set(values).count==values.count && values.allSatisfy{!$0.isEmpty} &&
+        manifest_hash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil
+    }
+    func input(_ framework:String)throws->[String:String] {
+        guard valid,values.contains(where:{exactUTF8($0,framework)}) else{throw EngineError(message:"Choose a declared target framework.")}
+        return ["kind":"saved_framework","framework":framework,"manifest_hash":manifest_hash]
+    }
+}
 struct SourceTestDebugPlan:Codable {
-    var version:Int;var test_debug_protocol:Int;var available:Bool;var reason:String?;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var source_uri:String;var source_hash:String;var language:String;var framework:String;var name:String;var notices:[String]
+    var version:Int;var test_debug_protocol:Int;var available:Bool;var reason:String?;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var source_uri:String;var source_hash:String;var language:String;var framework:String;var name:String;var notices:[String];var target_framework:String?=nil;var framework_choices:SourceTestFrameworkChoices?=nil
     func matches(_ before:TestSourceSnapshot,_ facts:SourceTestScan,_ candidate:SourceTestCandidate,_ choice:TestSourceSelection)->Bool {
         version==1 && test_debug_protocol==1 && exactUTF8(workspace_id,facts.workspace_id) && exactUTF8(input_path,facts.input_path) && exactUTF8(input_hash,facts.input_hash) && exactUTF8(input_hash,facts.source_hashes.first(where:{exactUTF8($0.key,input_path)})?.value) && exactUTF8(source_hash,input_hash) && exactUTF8(input_hash,nativeSourceHash(before.request.source)) && exactUTF8(analysis_fingerprint,facts.fingerprint) && exactUTF8(candidate_id,candidate.id) && exactUTF8(candidate_name,candidate.name) && exactUTF8(selection.kind,choice.rawValue) && exactUTF8(source_uri,languageURI(input_path)) && exactUTF8(language,candidate.language)
     }
     func admits(_ binding:SourceTestDebugBinding,_ facts:SourceTestScan)->Bool {
-        binding.version==1 && exactUTF8(binding.workspace_id,workspace_id) && exactUTF8(binding.input_path,input_path) && exactUTF8(binding.input_hash,input_hash) && exactUTF8(binding.analysis_fingerprint,analysis_fingerprint) && exactUTF8(binding.candidate_id,candidate_id) && exactUTF8(binding.candidate_name,candidate_name) && exactUTF8(binding.selection.kind,selection.kind) && exactUTF8(binding.language,language) && exactUTF8(binding.framework,framework) && exactSourceValues(binding.checked_sources)==exactSourceValues(facts.source_hashes)
+        binding.version==1 && exactUTF8(binding.workspace_id,workspace_id) && exactUTF8(binding.input_path,input_path) && exactUTF8(binding.input_hash,input_hash) && exactUTF8(binding.analysis_fingerprint,analysis_fingerprint) && exactUTF8(binding.candidate_id,candidate_id) && exactUTF8(binding.candidate_name,candidate_name) && exactUTF8(binding.selection.kind,selection.kind) && exactUTF8(binding.language,language) && exactUTF8(binding.framework,framework) && exactUTF8(binding.target_framework,target_framework) && exactSourceValues(binding.checked_sources)==exactSourceValues(facts.source_hashes)
     }
 }
 </ui:copy>
@@ -111,6 +122,13 @@ final class TestSourcesTests:XCTestCase {
         stale=plan;stale.selection.kind="containing_scope";XCTAssertFalse(stale.matches(before,facts,facts.candidates[0],.nameFilter))
         stale=plan;stale.source_uri="hick:///runtime.py";XCTAssertFalse(stale.matches(before,facts,facts.candidates[0],.nameFilter))
         stale=plan;stale.test_debug_protocol=2;XCTAssertFalse(stale.matches(before,facts,facts.candidates[0],.nameFilter))
+        let choices=SourceTestFrameworkChoices(values:["net8.0","net10.0"],manifest_hash:String(repeating:"a",count:64))
+        XCTAssertTrue(choices.valid);XCTAssertEqual(try choices.input("net10.0")["framework"],"net10.0")
+        XCTAssertThrowsError(try choices.input("net9.0"))
+        var selected=plan;selected.target_framework="net10.0"
+        XCTAssertFalse(selected.admits(binding,facts))
+        var chosen=binding;chosen.target_framework="net10.0";XCTAssertTrue(selected.admits(chosen,facts))
+        chosen.target_framework="net8.0";XCTAssertFalse(selected.admits(chosen,facts))
         var changed=binding;changed.checked_sources["new-helper"]="hash";XCTAssertFalse(plan.admits(changed,facts))
         changed=binding;changed.input_hash="other";XCTAssertFalse(plan.admits(changed,facts))
         var bool=raw;bool["version"]=true;XCTAssertThrowsError(try JSONDecoder().decode(SourceTestDebugBinding.self,from:JSONSerialization.data(withJSONObject:bool)))
@@ -141,6 +159,31 @@ final class TestSourcesTests:XCTestCase {
         ResponseProtocol.resetRequests();buffer.text="unsaved"
         await model.debug(facts.candidates[0],.nameFilter,workspace:space);XCTAssertTrue(sent.isEmpty);XCTAssertEqual(ResponseProtocol.requestCount("/api/tests/debug-plan"),0)
         buffer.text=before.request.source;space.showTests=false;XCTAssertFalse(model.preparingDebug)
+    }
+    @MainActor func testFrameworkPickerWaitsAndCloseRetiresSelection()async throws {
+        let (_,facts,base,_)=try debugFixture(),config=URLSessionConfiguration.ephemeral;config.protocolClasses=[ResponseProtocol.self]
+        let engine=try Engine(address:"http://fixture.invalid",session:URLSession(configuration:config)),space=Workspace(),buffer=DocumentBuffer(file:FileNode(name:"cases.md",path:"cases.md",dir:false),text:FileText(path:"cases.md",content:"draft",hash:"base")),debug=NativeDebugger(engine:engine)
+        space.engine=engine;space.debugger=debug;space.buffers["cases.md"]=buffer;space.layout.activate("cases.md",in:"document-group");space.showTests=true
+        let model=space.testSources;model.entry="project.md";model.observation=(try XCTUnwrap(model.snapshot(space)),facts)
+        var sent:[[String:Any]]=[];debug.emitForTest={sent.append($0)}
+        var offered=base;offered.available=false;offered.framework_choices=SourceTestFrameworkChoices(values:["net8.0","net10.0"],manifest_hash:String(repeating:"a",count:64))
+        ResponseProtocol.status=200;ResponseProtocol.responsesByPath["/api/tests/debug-plan"]=try JSONEncoder().encode(offered)
+        defer{space.showTests=false;ResponseProtocol.responsesByPath=[:];debug.close()}
+        let cancelled=Task{await model.debug(facts.candidates[0],.nameFilter,workspace:space)}
+        for _ in 0..<200{if !model.frameworkChoices.isEmpty{break};try await Task.sleep(for:.milliseconds(5))}
+        XCTAssertEqual(model.frameworkChoices,["net8.0","net10.0"]);XCTAssertTrue(sent.isEmpty)
+        space.showTests=false;await cancelled.value;XCTAssertTrue(model.frameworkChoices.isEmpty);XCTAssertTrue(sent.isEmpty)
+        space.showTests=true
+        let selected=Task{await model.debug(facts.candidates[0],.nameFilter,workspace:space)}
+        for _ in 0..<200{if !model.frameworkChoices.isEmpty{break};try await Task.sleep(for:.milliseconds(5))}
+        guard !model.frameworkChoices.isEmpty else{space.showTests=false;await selected.value;XCTFail("No framework choice");return}
+        var plan=base;plan.target_framework="net10.0"
+        ResponseProtocol.responsesByPath["/api/tests/debug-plan"]=try JSONEncoder().encode(plan)
+        model.chooseFramework("net10.0");await selected.value
+        let start=try XCTUnwrap(sent.first(where:{$0["op"] as? String=="start_test"}))
+        let request=try XCTUnwrap(start["source_test"] as? [String:Any])
+        let input=try XCTUnwrap(request["input"] as? [String:String])
+        XCTAssertEqual(input["framework"],"net10.0");XCTAssertEqual(input["manifest_hash"],offered.framework_choices?.manifest_hash)
     }
     @MainActor func testHeldPlanCannotReviveClosedOrForeignContext()async throws {
         for change in ["closed","editor","draft","saving","deleted","engine","observation","debugger","contributor"] {

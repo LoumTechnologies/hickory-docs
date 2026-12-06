@@ -40,15 +40,26 @@ func unambiguousTestSourcePaths(_ paths:[String])->Bool {
     return true
 }
 struct SourceTestDebugBinding:Decodable {
-    var version:Int;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var checked_sources:[String:String];var language:String;var framework:String
+    var version:Int;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var checked_sources:[String:String];var language:String;var framework:String;var target_framework:String?=nil
 }
 struct SourceTestDebugSelection:Codable {var kind:String}
+struct SourceTestFrameworkChoices:Codable {
+    var values:[String];var manifest_hash:String
+    var valid:Bool {
+        values.count>1 && Set(values).count==values.count && values.allSatisfy{!$0.isEmpty} &&
+        manifest_hash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil
+    }
+    func input(_ framework:String)throws->[String:String] {
+        guard valid,values.contains(where:{exactUTF8($0,framework)}) else{throw EngineError(message:"Choose a declared target framework.")}
+        return ["kind":"saved_framework","framework":framework,"manifest_hash":manifest_hash]
+    }
+}
 struct SourceTestDebugPlan:Codable {
-    var version:Int;var test_debug_protocol:Int;var available:Bool;var reason:String?;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var source_uri:String;var source_hash:String;var language:String;var framework:String;var name:String;var notices:[String]
+    var version:Int;var test_debug_protocol:Int;var available:Bool;var reason:String?;var workspace_id:String;var input_path:String;var input_hash:String;var analysis_fingerprint:String;var candidate_id:String;var candidate_name:String;var selection:SourceTestDebugSelection;var source_uri:String;var source_hash:String;var language:String;var framework:String;var name:String;var notices:[String];var target_framework:String?=nil;var framework_choices:SourceTestFrameworkChoices?=nil
     func matches(_ before:TestSourceSnapshot,_ facts:SourceTestScan,_ candidate:SourceTestCandidate,_ choice:TestSourceSelection)->Bool {
         version==1 && test_debug_protocol==1 && exactUTF8(workspace_id,facts.workspace_id) && exactUTF8(input_path,facts.input_path) && exactUTF8(input_hash,facts.input_hash) && exactUTF8(input_hash,facts.source_hashes.first(where:{exactUTF8($0.key,input_path)})?.value) && exactUTF8(source_hash,input_hash) && exactUTF8(input_hash,nativeSourceHash(before.request.source)) && exactUTF8(analysis_fingerprint,facts.fingerprint) && exactUTF8(candidate_id,candidate.id) && exactUTF8(candidate_name,candidate.name) && exactUTF8(selection.kind,choice.rawValue) && exactUTF8(source_uri,languageURI(input_path)) && exactUTF8(language,candidate.language)
     }
     func admits(_ binding:SourceTestDebugBinding,_ facts:SourceTestScan)->Bool {
-        binding.version==1 && exactUTF8(binding.workspace_id,workspace_id) && exactUTF8(binding.input_path,input_path) && exactUTF8(binding.input_hash,input_hash) && exactUTF8(binding.analysis_fingerprint,analysis_fingerprint) && exactUTF8(binding.candidate_id,candidate_id) && exactUTF8(binding.candidate_name,candidate_name) && exactUTF8(binding.selection.kind,selection.kind) && exactUTF8(binding.language,language) && exactUTF8(binding.framework,framework) && exactSourceValues(binding.checked_sources)==exactSourceValues(facts.source_hashes)
+        binding.version==1 && exactUTF8(binding.workspace_id,workspace_id) && exactUTF8(binding.input_path,input_path) && exactUTF8(binding.input_hash,input_hash) && exactUTF8(binding.analysis_fingerprint,analysis_fingerprint) && exactUTF8(binding.candidate_id,candidate_id) && exactUTF8(binding.candidate_name,candidate_name) && exactUTF8(binding.selection.kind,selection.kind) && exactUTF8(binding.language,language) && exactUTF8(binding.framework,framework) && exactUTF8(binding.target_framework,target_framework) && exactSourceValues(binding.checked_sources)==exactSourceValues(facts.source_hashes)
     }
 }

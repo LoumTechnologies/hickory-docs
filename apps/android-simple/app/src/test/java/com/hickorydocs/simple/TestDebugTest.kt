@@ -23,8 +23,18 @@ class TestDebugTest {
         val model=TestDebugChoices();val choice=model.offer(context(),before,facts,"opaque-candidate",TestSourceSelection.NAME_FILTER)
         val value=JSONObject().put("version",1).put("test_debug_protocol",1).put("available",true).put("workspace_id",facts.workspaceID).put("input_path",facts.inputPath).put("input_hash",hash).put("source_hash",hash).put("analysis_fingerprint",facts.fingerprint).put("candidate_id",choice.candidate.id).put("candidate_name",choice.candidate.name).put("selection",JSONObject().put("kind","name_filter")).put("language","python").put("framework","pytest").put("source_uri",languageURI(facts.inputPath)).put("notices",org.json.JSONArray())
         val plan=TestDebugPlan.decode(value,choice)
+        val offered=JSONObject(value.toString()).put("available",false).put("framework_choices",
+            JSONObject().put("values",org.json.JSONArray(listOf("net8.0","net10.0"))).put("manifest_hash",hash))
+        val options=TestDebugPlan.decode(offered,choice).frameworkChoices()!!
+        assertEquals("net10.0",options.input("net10.0").getString("framework"))
+        assertEquals(hash,options.input("net10.0").getString("manifest_hash"))
+        refuses{options.input("net9.0")}
+        val chosen=TestDebugPlan.decode(JSONObject(value.toString()).put("target_framework","net10.0"),choice)
         val binding=JSONObject(value.toString()).put("checked_sources",JSONObject(facts.sourceHashes))
         assertTrue(plan.admits(binding,facts));assertFalse(plan.admits(null,facts))
+        assertFalse(chosen.admits(binding,facts))
+        assertTrue(chosen.admits(JSONObject(binding.toString()).put("target_framework","net10.0"),facts))
+        assertFalse(chosen.admits(JSONObject(binding.toString()).put("target_framework","net8.0"),facts))
         for(key in listOf("workspace_id","input_path","input_hash","analysis_fingerprint","candidate_id","candidate_name","language","framework"))assertFalse(plan.admits(JSONObject(binding.toString()).put(key,"changed"),facts))
         assertFalse(plan.admits(JSONObject(binding.toString()).put("checked_sources",JSONObject(mapOf("cases.md" to hash))),facts))
         assertFalse(plan.admits(JSONObject(binding.toString()).put("checked_sources",JSONObject(facts.sourceHashes+mapOf("extra" to "hash"))),facts))
@@ -90,6 +100,46 @@ class TestDebugTest {
             workspace.showTests=false;assertFalse(model.debugging);workspace.showTests=true;release.countDown();pending.await()
             assertTrue(sent.isEmpty());assertFalse(model.debugging);assertEquals("idle",debug.status)
         }finally{release.countDown();debug.close();server.stop(0)}
+    }
+
+    @Test(timeout=10000) fun frameworkPickerWaitsForChoiceAndDismissalRetiresIt()=kotlinx.coroutines.runBlocking {
+        val reply=java.util.concurrent.atomic.AtomicReference(JSONObject())
+        val requests=java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val server=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/api/tests/debug-plan"){exchange->
+            val request=JSONObject(exchange.requestBody.bufferedReader().readText())
+            requests.add(request)
+            val descriptor=JSONObject(reply.get().toString())
+            if(request.getJSONObject("input").getString("kind")=="saved_framework"){
+                descriptor.remove("framework_choices")
+                descriptor.put("available",true).put("target_framework",request.getJSONObject("input").getString("framework"))
+            }
+            val bytes=descriptor.toString().toByteArray()
+            exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}
+        };server.start()
+        val engine=Engine("http://127.0.0.1:${server.address.port}");val workspace=Workspace(this);workspace.engine=engine
+        val file=FileNode("cases.md","cases.md",false,emptyList(),null,null);val buffer=DocumentBuffer(file,FileText("source","saved"))
+        workspace.buffers[file.path]=buffer;workspace.show(file.path);workspace.showTests=true
+        val debug=NativeDebugger(engine,this);workspace.debugger=debug;val sent=mutableListOf<JSONObject>();debug.emitForTest={sent+=it}
+        val model=workspace.testSources;val before=model.snapshot(workspace)!!;val (_,old)=fixture();val hash=debugHash(before.request.source)
+        val facts=old.copy(workspaceID="server-workspace",inputHash=hash,sourceHashes=mapOf("cases.md" to hash));model.observation=before to facts
+        val candidate=facts.candidates.single()
+        val descriptor=JSONObject().put("version",1).put("test_debug_protocol",1).put("available",false).put("workspace_id",facts.workspaceID).put("input_path",facts.inputPath).put("input_hash",hash).put("source_hash",hash).put("analysis_fingerprint",facts.fingerprint).put("candidate_id",candidate.id).put("candidate_name",candidate.name).put("selection",JSONObject().put("kind","name_filter")).put("language",candidate.language).put("framework","VSTest").put("source_uri",languageURI(facts.inputPath)).put("notices",org.json.JSONArray())
+        descriptor.put("framework_choices",JSONObject().put("values",org.json.JSONArray(listOf("net8.0","net10.0"))).put("manifest_hash",hash));reply.set(descriptor)
+        try {
+            val cancelled=async{model.debug(candidate,TestSourceSelection.NAME_FILTER,workspace)}
+            repeat(100){if(model.frameworkChoices.isEmpty())kotlinx.coroutines.delay(10)}
+            assertEquals(listOf("net8.0","net10.0"),model.frameworkChoices);assertTrue(sent.isEmpty())
+            workspace.showTests=false;cancelled.await();assertTrue(model.frameworkChoices.isEmpty());assertTrue(sent.isEmpty())
+            workspace.showTests=true
+            val selected=async{model.debug(candidate,TestSourceSelection.NAME_FILTER,workspace)}
+            repeat(100){if(model.frameworkChoices.isEmpty())kotlinx.coroutines.delay(10)}
+            assertTrue(model.frameworkChoices.isNotEmpty())
+            model.chooseFramework("net10.0");selected.await()
+            val input=sent.single{it.getString("op")=="start_test"}.getJSONObject("source_test").getJSONObject("input")
+            assertEquals("net10.0",input.getString("framework"));assertEquals(hash,input.getString("manifest_hash"))
+            assertEquals(3,requests.size)
+        }finally{model.closeDebugPreparation();debug.close();server.stop(0)}
     }
 
     @Test fun exactChoiceProducesExistingSavedRequestOnce(){

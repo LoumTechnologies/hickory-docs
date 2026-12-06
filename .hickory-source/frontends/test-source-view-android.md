@@ -38,9 +38,15 @@ class TestSourcesModel {
         return { pointNavigation == intent }
     }
     var debugging by mutableStateOf(false);private set
-    data class DebugRun(val id:String,val name:String,val candidateID:String,val inputPath:String,val inputHash:String,val framework:String,val selection:String,val fingerprint:String,val contributors:Map<String,String>,val state:String="running",val exit:Int?=null,val terminalID:String?=null)
+    data class DebugRun(val id:String,val name:String,val candidateID:String,val inputPath:String,val inputHash:String,val framework:String,val selection:String,val fingerprint:String,val contributors:Map<String,String>,val state:String="running",val exit:Int?=null,val terminalID:String?=null,val targetFramework:String?=null)
     var debugRuns by mutableStateOf<List<DebugRun>>(emptyList());private set
-    fun closeDebugPreparation(){debugTicket=UUID.randomUUID();debugChoices.cancel();debugging=false}
+    var frameworkChoices by mutableStateOf<List<String>>(emptyList());private set
+    private var frameworkSelection:kotlinx.coroutines.CompletableDeferred<String?>?=null
+    fun chooseFramework(value:String?) {
+        val pending=frameworkSelection;frameworkSelection=null;frameworkChoices=emptyList()
+        pending?.complete(value)
+    }
+    fun closeDebugPreparation(){chooseFramework(null);debugTicket=UUID.randomUUID();debugChoices.cancel();debugging=false}
     private var ticket=UUID.randomUUID();private val outputTickets=mutableMapOf<String,UUID>()
     fun snapshot(workspace:Workspace):TestSourceSnapshot? {
         val buffer=workspace.currentBuffer ?: return null;if(workspace.engine==null)return null
@@ -59,7 +65,7 @@ class TestSourcesModel {
     }
 </ui:copy>
 
-Test Debug retains an immutable saved choice across provider planning and rechecks editor identity, the entire retained source namespace, observation and namespace before its one-shot send. Dedicated `start_test` admission never becomes a profile or raw argument guess. Process receipts remain in the model after the floating reading closes; exit is not a collected case verdict.
+A framework picker suspends preparation in the floating test surface. Cancelling completes the pending choice without a launch; selecting rechecks the same observation and obtains a fresh plan for that framework. Test Debug retains an immutable saved choice across provider planning and rechecks editor identity, the entire retained source namespace, observation and namespace before its one-shot send. Dedicated `start_test` admission never becomes a profile or raw argument guess. Process receipts remain in the model after the floating reading closes; exit is not a collected case verdict.
 
 Execution requires the model to construct an explicit saved-source request. Prevent overlapping run clicks, retain the returned terminal identity, and refresh only a user-selected test run. Exit state and terminal output remain distinct from structured per-case results.
 
@@ -87,14 +93,29 @@ Execution requires the model to construct an explicit saved-source request. Prev
         try {
             require(current()&&!debugger.active){"Save this source and inspect or stop the active debugger before choosing Test Debug."}
             val request=sourceTestRun(before,facts,snapshot(workspace)!!,candidate.id,selection)
-            val plan=TestDebugPlan.decode(engine.request("POST","/api/tests/debug-plan",request),choice)
+            var plan=TestDebugPlan.decode(engine.request("POST","/api/tests/debug-plan",request),choice)
             if(!current())return
+            var target:String?=null
+            val choices=plan.frameworkChoices()
+            if(choices!=null){
+                val pending=kotlinx.coroutines.CompletableDeferred<String?>()
+                frameworkSelection=pending;frameworkChoices=choices.values
+                target=try {pending.await()} finally {
+                    if(frameworkSelection===pending)chooseFramework(null)
+                }
+                if(!current()||target==null)return
+                request.put("input",choices.input(target))
+                plan=TestDebugPlan.decode(engine.request("POST","/api/tests/debug-plan",request),choice)
+                if(!current())return
+            }
+            require(plan.targetFramework==target&&plan.frameworkChoices()==null){"The Test Debug target does not match the selection."}
             require(plan.available){plan.reason}
             // Only the dedicated plan's protocol admits start_test. Ordinary
             // launch profiles may legitimately have no program for this source.
             val body=debugChoices.take(choice,context,snapshot(workspace)!!,TestDebugHostState(!buffer.dirty,buffer.saving,buffer.resourceDeleted,debugger.active),JSONObject().put("test_debug_protocol",1))
+            if(target!=null)body.put("input",request.getJSONObject("input"))
             debugger.launchSourceTest(buffer,body,plan,facts,::current,
-                admitted={session->debugging=false;notice="Saved test debug admitted. Process outcomes are retained separately from case verdicts.";debugRuns=listOf(DebugRun(session,candidate.name,candidate.id,facts.inputPath,facts.inputHash,plan.framework,selection.wire,facts.fingerprint,LinkedHashMap(facts.sourceHashes)))+debugRuns},
+                admitted={session->debugging=false;notice="Saved test debug admitted. Process outcomes are retained separately from case verdicts.";debugRuns=listOf(DebugRun(session,candidate.name,candidate.id,facts.inputPath,facts.inputHash,plan.framework,selection.wire,facts.fingerprint,LinkedHashMap(facts.sourceHashes),targetFramework=plan.targetFramework))+debugRuns},
                 rejected={detail->if(debugTicket==id){debugging=false;notice=detail}},
                 outcome={session,state,exit->debugRuns=debugRuns.map{if(it.id==session)it.copy(state=state,exit=exit,terminalID=debugger.terminalID)else it}})
         }catch(cancelled:kotlinx.coroutines.CancellationException){throw cancelled}
@@ -179,6 +200,13 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
             Text("${if(valid) "Source observation" else "Stale observation — refresh before running"} · ${facts.scope} · ${if(facts.syntaxComplete) "parsed" else "partial syntax"}",fontSize=12.sp)
             (facts.notices+facts.unsupportedLanguages.map {"No source detector: $it"}+facts.unclassifiedOutputs.map {"Unclassified output: $it"}).forEach {Text(it,fontSize=12.sp)}
         }
+        if(model.frameworkChoices.isNotEmpty()){
+            Text("Choose a Test Debug target framework",fontSize=12.sp)
+            model.frameworkChoices.forEach {value->
+                TextButton(enabled=valid,onClick={model.chooseFramework(value)}){Text(value)}
+            }
+            TextButton(onClick={model.closeDebugPreparation()}){Text("Cancel framework selection")}
+        }
         if(model.notice.isNotEmpty())Text(model.notice,fontSize=12.sp)
         OutlinedTextField(model.query,{model.query=it;model.page=0},label={Text("Filter source tests")},singleLine=true)
         candidates.drop(page*100).take(100).forEach {item->
@@ -197,7 +225,7 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
             var revisions by remember(run.id){mutableStateOf(false)}
             TextButton(onClick={revisions=!revisions}){Text("Saved test debug identity")}
             if(revisions){
-                Text("${run.framework} · ${run.inputPath} · ${run.inputHash}\nCandidate ${run.candidateID}\nProcess outcome only; no collected case verdict.\n${run.fingerprint}\n"+run.contributors.entries.joinToString("\n"){"${it.key}: ${it.value}"},fontSize=12.sp)
+                Text("${run.framework}${run.targetFramework?.let{" · $it"} ?: ""} · ${run.inputPath} · ${run.inputHash}\nCandidate ${run.candidateID}\nProcess outcome only; no collected case verdict.\n${run.fingerprint}\n"+run.contributors.entries.joinToString("\n"){"${it.key}: ${it.value}"},fontSize=12.sp)
             }
             run.terminalID?.let { id ->
                 TextButton(onClick = { workspace.showTests = false; workspace.engine?.let { workspace.showDebugTerminal(it, id) } }) {

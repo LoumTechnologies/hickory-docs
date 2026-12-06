@@ -5,7 +5,13 @@ import Observation
     var entry="";var query="";var page=0;var reading=false;var running=false;var notice=""
     var observation:(TestSourceSnapshot,SourceTestScan)?
     struct Run:Identifiable {var id:String;var name:String;var scope:String;var state:String;var exit:Int?;var output="";var sourceHash:String;var fingerprint:String;var contributors:[String:String]}
-    struct DebugRun:Identifiable {var id:String;var name:String;var selection:String;var sourceHash:String;var fingerprint:String;var contributors:[String:String];var state="runtime admitted";var exit:Int?=nil}
+    struct DebugRun:Identifiable {var id:String;var name:String;var selection:String;var sourceHash:String;var fingerprint:String;var contributors:[String:String];var state="runtime admitted";var exit:Int?=nil;var targetFramework:String?=nil}
+    var frameworkChoices:[String]=[]
+    private var frameworkSelection:CheckedContinuation<String?,Never>?
+    func chooseFramework(_ value:String?) {
+        let pending=frameworkSelection;frameworkSelection=nil;frameworkChoices=[]
+        pending?.resume(returning:value)
+    }
     var debugRuns:[DebugRun]=[];var preparingDebug=false;private var debugTicket=UUID();private var debugSource:UUID?
     var runs:[Run]=[];var selected:String?;private var ticket=UUID();private var outputTickets:[String:UUID]=[:]
     func snapshot(_ workspace:Workspace)->TestSourceSnapshot? {
@@ -36,10 +42,10 @@ import Observation
     }
     func sourceClosed(_ buffer:DocumentBuffer,workspace:Workspace) {if preparingDebug,debugSource==buffer.id{closeDebugPreparation(workspace)}}
     func closeDebugPreparation(_ workspace:Workspace) {
-        debugSource=nil;debugTicket=UUID();preparingDebug=false;workspace.debugger?.retireSourceTestPreparation()
+        chooseFramework(nil);debugSource=nil;debugTicket=UUID();preparingDebug=false;workspace.debugger?.retireSourceTestPreparation()
     }
     func debug(_ candidate:SourceTestCandidate,_ selection:TestSourceSelection,workspace:Workspace) async {
-        guard let (before,facts)=observation,let now=snapshot(workspace),let engine=workspace.engine,let buffer=workspace.currentBuffer,let debugger=workspace.debugger,!debugger.active else{notice="Stop the current debugger before choosing test Debug.";return}
+        guard !preparingDebug,let (before,facts)=observation,let now=snapshot(workspace),let engine=workspace.engine,let buffer=workspace.currentBuffer,let debugger=workspace.debugger,!debugger.active else{notice="Stop the current debugger before choosing test Debug.";return}
         guard let preparation=debugger.claimTestPreparation() else{notice="Stop the current debugger before choosing test Debug.";return}
         func paths(_ nodes:[FileNode])->[String]{nodes.flatMap{[$0.path]+paths($0.children ?? [])}}
         guard unambiguousTestSourcePaths(paths(workspace.rootFiles)+workspace.buffers.values.map{$0.file.path}+Array(facts.source_hashes.keys)) else{notice="Canonically equivalent source-path aliases are unsupported by this native host. Test Debug refused without merging identities.";return}
@@ -50,14 +56,29 @@ import Observation
             return contributors.allSatisfy{item,identity,path in item.id==identity && !item.resourceDeleted && !item.dirty && !item.saving && exactUTF8(item.file.path,path) && workspace.buffers.values.contains(where:{$0 === item}) && exactUTF8(facts.source_hashes.first(where:{exactUTF8($0.key,path)})?.value,nativeSourceHash(item.text))}
         }
         do {
-            let body=try sourceTestRun(before,facts,now,id:candidate.id,selection:selection)
+            var body=try sourceTestRun(before,facts,now,id:candidate.id,selection:selection)
             guard current() else{throw EngineError(message:"Save all contributing sources and refresh before test Debug.")}
-            let plan:SourceTestDebugPlan=try await engine.request("POST","/api/tests/debug-plan",body:body)
+            var plan:SourceTestDebugPlan=try await engine.request("POST","/api/tests/debug-plan",body:body)
             guard current(),debugger.testPreparationCurrent(preparation) else{if debugTicket==id{preparingDebug=false;notice="Test Debug choice changed during preparation. Refresh saved candidates."};return}
             guard plan.matches(before,facts,candidate,selection) else{throw EngineError(message:"Test Debug plan identity or protocol did not match this saved choice. No Start was sent.")}
+            var target:String?
+            if let choices=plan.framework_choices {
+                guard !plan.available,plan.target_framework==nil,choices.valid else{throw EngineError(message:"Invalid Test Debug framework choices.")}
+                let selected=await withCheckedContinuation { continuation in
+                    frameworkSelection=continuation;frameworkChoices=choices.values
+                }
+                guard current(),debugger.testPreparationCurrent(preparation),let selected else {
+                    if debugTicket==id {preparingDebug=false;notice="Test Debug framework choice retired."}
+                    return
+                }
+                target=selected;body["input"]=try choices.input(selected)
+                plan=try await engine.request("POST","/api/tests/debug-plan",body:body)
+                guard current(),debugger.testPreparationCurrent(preparation),plan.matches(before,facts,candidate,selection) else{throw EngineError(message:"Test Debug framework plan retired.")}
+            }
+            guard exactUTF8(plan.target_framework,target),plan.framework_choices==nil else{throw EngineError(message:"The Test Debug target does not match the selection.")}
             guard plan.available else{throw EngineError(message:([plan.reason ?? "This provider cannot debug the selected test."]+plan.notices).joined(separator:"\n"))}
             debugger.launchSourceTest(buffer,body:body,plan:plan,facts:facts,current:current,admitted:{[weak self] session in
-                guard let self else{return};self.preparingDebug=false;self.debugRuns.insert(DebugRun(id:session,name:candidate.name,selection:selection.rawValue,sourceHash:plan.source_hash,fingerprint:plan.analysis_fingerprint,contributors:facts.source_hashes),at:0);self.notice="Test debugger admitted. User breakpoints control pausing. Process state is not a per-case verdict."
+                guard let self else{return};self.preparingDebug=false;self.debugRuns.insert(DebugRun(id:session,name:candidate.name,selection:selection.rawValue,sourceHash:plan.source_hash,fingerprint:plan.analysis_fingerprint,contributors:facts.source_hashes,targetFramework:plan.target_framework),at:0);self.notice="Test debugger admitted. User breakpoints control pausing. Process state is not a per-case verdict."
             },rejected:{[weak self] message in guard let self,self.debugTicket==id else{return};self.preparingDebug=false;self.notice=message},outcome:{[weak self] session,state,exit in
                 guard let self,let run=self.debugRuns.firstIndex(where:{$0.id==session}) else{return};self.debugRuns[run].state=state;self.debugRuns[run].exit=exit
             })
@@ -120,6 +141,13 @@ struct TestSourcesView:View {
             if let (_,facts)=model.observation {Text("\(valid ? "Source observation":"Stale observation — refresh before running") · \(facts.scope) · \(facts.syntax_complete ? "parsed":"partial syntax")").font(.caption)
                 ForEach(facts.notices+facts.unsupported_languages.map {"No source detector: "+$0}+facts.unclassified_outputs.map {"Unclassified output: "+$0},id:\.self){Text($0).font(.caption)}
             }
+            if !model.frameworkChoices.isEmpty {
+                Text("Choose a Test Debug target framework").font(.caption)
+                ForEach(model.frameworkChoices,id:\.self){value in
+                    Button(value){model.chooseFramework(value)}.disabled(reason: !valid ? "Refresh the candidate against the current source." : nil)
+                }
+                Button("Cancel framework selection"){model.closeDebugPreparation(workspace)}
+            }
             if !model.notice.isEmpty {Text(model.notice).font(.caption).textSelection(.enabled).accessibilityLabel("Test notice")}
             TextField("Filter source tests",text:$model.query).textFieldStyle(.roundedBorder).onChange(of:model.query){_,_ in model.page=0}
             ForEach(Array(candidates.dropFirst(page*100).prefix(100))) {item in VStack(alignment:.leading) {
@@ -134,7 +162,7 @@ struct TestSourcesView:View {
             if last>0 {HStack {Button("Previous"){model.page=page-1}.disabled(reason: page==0 ? "You’re on the first page." : nil);Text("\(page+1)/\(last+1)");Button("Next"){model.page=page+1}.disabled(reason: page==last ? "You’re on the last page." : nil)}}
             Divider();Text("Retained test debugger sessions (\(model.debugRuns.count))").font(.headline)
             Text("Debugger/process outcomes are not structured per-case results. Checked sources identify saved admission; files remain mutable during execution.").font(.caption)
-            ForEach(model.debugRuns){run in VStack(alignment:.leading){Button("Inspect debugger · \(run.name) · \(run.selection.replacingOccurrences(of:"_",with:" "))"){Task {await model.inspectDebug(run,workspace:workspace)}};Text("Session "+run.id+" · "+(workspace.debugger?.retainedSessionID==run.id ? workspace.debugger?.status ?? run.state:run.state )+(run.exit.map{" · process exit \($0)"} ?? "")).font(.caption);DisclosureGroup("Saved admission revisions"){Text(run.fingerprint+"\n"+run.contributors.keys.sorted().map{"\($0): \(run.contributors[$0]!)"}.joined(separator:"\n")).font(.system(.caption,design:.monospaced)).textSelection(.enabled)}}}
+            ForEach(model.debugRuns){run in VStack(alignment:.leading){Button("Inspect debugger · \(run.name) · \(run.selection.replacingOccurrences(of:"_",with:" "))"){Task {await model.inspectDebug(run,workspace:workspace)}};Text("Session "+run.id+" · "+(workspace.debugger?.retainedSessionID==run.id ? workspace.debugger?.status ?? run.state:run.state )+(run.exit.map{" · process exit \($0)"} ?? "")).font(.caption);DisclosureGroup("Saved admission revisions"){if let target=run.targetFramework{Text("Target framework: "+target)};Text(run.fingerprint+"\n"+run.contributors.keys.sorted().map{"\($0): \(run.contributors[$0]!)"}.joined(separator:"\n")).font(.system(.caption,design:.monospaced)).textSelection(.enabled)}}}
             Divider();Text("Retained test runs (\(model.runs.count))").font(.headline)
             ForEach(model.runs) {run in Button("\(run.name) · \(run.scope) · \(run.state)\(run.exit.map {" · exit \($0)"} ?? "")"){model.selected=run.id;Task {await model.refreshRun(run.id,workspace:workspace)}}}
             if let run=model.runs.first(where:{$0.id==model.selected}) {
