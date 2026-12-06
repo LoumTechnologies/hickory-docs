@@ -817,7 +817,11 @@ workspace and can create or update pubspec.lock and package configuration.
 **Check for package updates** reads Pub's report inline, including indirect
 dependencies and the shared workspace scope for member launches. The report
 requires a saved lockfile. **Check in Terminal** shows Pub's full version
-comparison, including the resolvable version.
+comparison, including the resolvable version. An update to a single literal
+runtime or development requirement can open draft review for the inspected
+pubspec. Packages can also add or remove ordinary scalar requirements while
+preserving comments and line endings. Applying a review edits the draft.
+Pub still resolves and installs packages only when explicitly invoked.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to
