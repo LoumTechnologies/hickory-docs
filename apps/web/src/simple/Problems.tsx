@@ -10,6 +10,7 @@ import { validProblemPosition } from "../shell/nextWorkspaceProblem";
 import { useWorkspaceLanguageLookup, useWorkspaceProblems } from "./WorkspaceLanguages";
 import { openLocation } from "../lib/revealLine";
 import { api, request } from "../api/client";
+import type { FileNode } from "../api/types";
 
 export interface BuildProblemsInput {
   workspace_id: string;
@@ -108,13 +109,15 @@ type ProblemNavigationTarget =
   | { current: boolean; location: SemanticLocation | null; problem: WorkspaceProblem }
   | { current: true; location: SemanticLocation; buildRow: BuildDiagnostic };
 
-async function readBuildSource(path: string) {
-  const saved = await api.file(path);
+async function readBuildSource(file: FileNode) {
+  const saved = file.doc_id
+    ? await api.doc(file.doc_id).then(doc => ({ path: doc.path, content: doc.source }))
+    : await api.file(file.path);
   const hash = (await sourceDigest(saved.content)).slice("sha256:".length);
   return { saved, hash };
 }
 
-export function WorkspaceProblems({ buffers, source, visible, setVisible, current, focusCurrent, captureOrigin, revealBuildProblem }: {
+export function WorkspaceProblems({ buffers, source, visible, setVisible, current, focusCurrent, captureOrigin, findFile, revealBuildProblem }: {
   buffers: Buffers;
   source?: Buffer;
   visible: boolean;
@@ -122,6 +125,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
   current: () => SemanticLocation | null;
   focusCurrent: () => void;
   captureOrigin: () => { current: () => boolean; editorCurrent: () => boolean };
+  findFile: (path: string) => FileNode | undefined;
   revealBuildProblem: (path: string, line: number, character: number, source: string,
     current: () => boolean, originCurrent: () => boolean) => Promise<boolean>;
 }) {
@@ -158,7 +162,9 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
         || !navigation.current() || !navigation.origin() || !cleanBuildDestination(row.path)) return false;
     let pending = cache.get(row.path);
     if (!pending) {
-      pending = readBuildSource(row.path);
+      const file = findFile(row.path);
+      if (!file || file.dir) return false;
+      pending = readBuildSource(file);
       cache.set(row.path, pending);
     }
     const {saved, hash} = await pending;

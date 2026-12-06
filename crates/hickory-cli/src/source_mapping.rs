@@ -3,7 +3,21 @@ use crate::coverage::safe_path;
 use anyhow::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path};
+fn read_captured_source(path: &Path) -> std::io::Result<Vec<u8>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err(std::io::Error::other("Source exceeds the mapping read limit"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("Source grew beyond the mapping read limit"));
+    }
+    Ok(bytes)
+}
+
 pub fn capture(
     root: &Path,
     hashes: &BTreeMap<String, String>,
@@ -18,7 +32,7 @@ pub fn capture(
         let Ok(path) = safe_path(root, doc) else {
             continue;
         };
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = read_captured_source(&path).and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other)) else {
             continue;
         };
         // The XML parser resolves the namespace; the prefix is author-chosen.
@@ -40,7 +54,7 @@ pub fn capture(
                     .to_string_lossy()
                     .replace('\\', "/");
                 let measured = locations.get(&relative)?;
-                let bytes = std::fs::read(&generated).ok()?;
+                let bytes = read_captured_source(&generated).ok()?;
                 (bytes == f.written_content().as_bytes()
                     && hashes.get(&relative) == Some(&format!("{:x}", Sha256::digest(&bytes))))
                 .then_some((relative, generated, measured.clone()))

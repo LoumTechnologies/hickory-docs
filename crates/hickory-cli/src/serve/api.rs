@@ -892,6 +892,7 @@ fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins:
 fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap<String, BuildSourceStamp> {
     let mut captured = HashMap::new();
     let mut budget = 32 * 1024 * 1024;
+    let mut authored_budget = 8 * 1024 * 1024;
     if extensions.is_empty() { return captured; }
     let walk = ignore::WalkBuilder::new(root).follow_links(false).filter_entry(|entry| {
         !entry.file_type().is_some_and(|kind| kind.is_dir())
@@ -899,15 +900,19 @@ fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap
     }).build();
     for entry in walk.take(12_000).filter_map(Result::ok) {
         let path = entry.path();
-        if !entry.file_type().is_some_and(|kind| kind.is_file())
-            || !path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| extensions.contains(&extension)) {
-            continue;
-        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) { continue; }
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        let authored = extension == Some("md");
+        if !authored && !extension.is_some_and(|extension| extensions.contains(&extension)) { continue; }
+        let budget = if authored { &mut authored_budget } else { &mut budget };
         let Some(name) = path.strip_prefix(root).ok().and_then(std::path::Path::to_str) else { continue };
         let size = entry.metadata().ok().and_then(|value| usize::try_from(value.len()).ok()).unwrap_or(usize::MAX);
-        if size > budget { continue; }
-        if let Some((stamp, _)) = observe_build_source(path) {
-            budget -= size;
+        if size > *budget { continue; }
+        if let Some((stamp, bytes)) = observe_build_source(path) {
+            if bytes.len() > *budget || authored && !bytes.windows(5).any(|window| window == b":file") {
+                continue;
+            }
+            *budget -= bytes.len();
             captured.insert(name.replace('\\', "/"), stamp);
         }
     }
@@ -998,21 +1003,66 @@ pub async fn project_build_diagnostics(
             row.path = path.replace('\\', "/");
             true
         });
-        Ok::<_, anyhow::Error>(rows.into_iter().map(|mut row| {
-            let source_hash = sources.as_ref().filter(|_| done).and_then(|entries| entries.get(&row.path))
-                .and_then(|expected| {
-                    let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
-                    if &observed != expected { return None; }
-                    row.column = build_utf16_column(&bytes, row.line, row.column, row.column_unit)?;
-                    Some(expected.hash.as_str())
-                });
-            let mut value = json!(row);
-            value["source_hash"] = json!(source_hash);
-            value
-        }).collect::<Vec<_>>())
+        Ok::<_, anyhow::Error>(build_diagnostic_rows(&root, sources.as_deref().filter(|_| done), rows))
     }).await.map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|error| ApiError::unprocessable(error.to_string()))?;
     Ok(Json(json!({"diagnostics": rows, "done": done})))
+}
+
+fn build_diagnostic_rows(
+    root: &std::path::Path,
+    sources: Option<&HashMap<String, BuildSourceStamp>>,
+    rows: Vec<hick_plugins::BuildDiagnostic>,
+) -> Vec<Value> {
+    use std::collections::BTreeMap;
+    let checked = rows.into_iter().map(|mut row| {
+        let hash = sources.and_then(|entries| entries.get(&row.path)).and_then(|expected| {
+            let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
+            if &observed != expected { return None; }
+            row.column = build_utf16_column(&bytes, row.line, row.column, row.column_unit)?;
+            Some(expected.hash.as_str())
+        });
+        (row, hash)
+    }).collect::<Vec<_>>();
+    let mut locations = BTreeMap::<String, Vec<u32>>::new();
+    let mut hashes = BTreeMap::new();
+    for (row, hash) in &checked {
+        if let Some(hash) = hash.filter(|_| row.line > 0) {
+            locations.entry(row.path.clone()).or_default().push(row.line);
+            hashes.insert(row.path.clone(), hash.to_owned());
+        }
+    }
+    let mappings = if let Some(sources) = sources.filter(|_| !locations.is_empty()) {
+        hashes.extend(sources.iter().filter(|(path, _)| path.ends_with(".md"))
+            .map(|(path, stamp)| (path.clone(), stamp.hash.clone())));
+        crate::source_mapping::capture(root, &hashes, &locations).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    checked.into_iter().map(|(row, hash)| {
+        let authored = mappings.get(&row.path).and_then(|rows| rows.get(&row.line)).and_then(|mapping| {
+            let path = mapping["path"].as_str()?;
+            let line = u32::try_from(mapping["line"].as_u64()?).ok()?;
+            if path == row.path || !path.ends_with(".md") { return None; }
+            let expected = sources?.get(path)?;
+            let (observed, bytes) = observe_build_source(&root.join(path))?;
+            if &observed != expected { return None; }
+            build_utf16_column(&bytes, line, 1, hick_plugins::BuildColumnUnit::Utf8Byte)?;
+            Some((path, line, expected.hash.as_str()))
+        });
+        let mut value = json!(row);
+        value["source_hash"] = json!(hash);
+        if let Some((path, line, authored_hash)) = authored {
+            value["generated_location"] = json!({
+                "path": row.path, "line": row.line, "column": row.column, "source_hash": hash,
+            });
+            value["path"] = json!(path);
+            value["line"] = json!(line);
+            value["column"] = json!(1);
+            value["source_hash"] = json!(authored_hash);
+        }
+        value
+    }).collect()
 }
 
 fn start_manifest_command(

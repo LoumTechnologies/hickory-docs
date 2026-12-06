@@ -503,7 +503,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         if (!ownsRequest() || !foreground() || !cleanBuildDestination(report.path)) return false
         val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return false
         if (report.path !in cache) {
-            val source = owner.engine.file(file.copy(docID = null)).content
+            val source = owner.engine.file(file).content
             val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(source) }
             cache[report.path] = SavedBuildSource(source, hash)
         }

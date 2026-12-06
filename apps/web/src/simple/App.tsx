@@ -996,7 +996,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     }
     if (command.id === "workspace.problems") {
       return <WorkspaceProblems key={command.id} buffers={buffers} source={buffer ?? undefined} visible={showProblems} setVisible={setShowProblems} current={currentLocation} focusCurrent={focusCurrent}
-        captureOrigin={captureProblemOrigin} revealBuildProblem={revealBuildProblem} />;
+        captureOrigin={captureProblemOrigin} findFile={findPath} revealBuildProblem={revealBuildProblem} />;
     }
     return <button key={command.id} disabled={command.reason!==null} data-tip={command.reason??command.label} aria-description={command.reason??undefined} onClick={command.run}>{command.label}</button>;
   });

@@ -677,10 +677,9 @@ struct StartupSourceObservation {
             current() && ownsBuildProblems(owner) && editorCurrent() && !Task.isCancelled
         }
         guard problem.hasLocationProof, ownsRequest(), foreground(), cleanBuildDestination(problem.path),
-              var file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else { return false }
+              let file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else { return false }
         let key = NativeSourceKey(problem.path)
         if cache[key] == nil {
-            file.doc_id = nil
             let saved = try await owner.engine.file(file)
             guard exactUTF8(saved.path, problem.path) else { return false }
             let source = saved.content

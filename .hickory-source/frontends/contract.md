@@ -524,6 +524,14 @@ Chromium opened two parse errors in Workspace Problems and followed one to
 its saved line. The fixture confirmed dependency output and a nested
 Composer project were excluded from the check.
 
+Build diagnostics for generated files can open the authored Markdown line
+when the saved generated file and its unique source match the build snapshot.
+The report retains the compiler's generated location. If the authored mapping
+is stale or ambiguous when the report is assembled, the report keeps the
+verified generated location. Navigation checks the destination again before
+jumping. Chromium verified both the authored jump and an ordinary PHP jump in
+the same report.
+
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
 workspace, the selected member uses its owning npm root. Hickory matches

@@ -28,6 +28,38 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
 }
 
 #[test]
+fn build_diagnostics_follow_current_authored_lines_and_keep_generated_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let generated = "<?php\necho ;\n";
+    let authored = format!("<demo:doc xmlns:demo=\"http://www.hickorydocs.com/1.0\">\n<demo:file path=\"app.php\">\n{generated}</demo:file>\n</demo:doc>\n");
+    std::fs::write(root.join("app.php"), generated).unwrap();
+    std::fs::write(root.join("Words.md"), &authored).unwrap();
+    let snapshot = build_source_snapshot(&root, &["php"]);
+    let diagnostic = hick_plugins::BuildDiagnostic {
+        path: "app.php".into(), line: 2, column: 4, column_unit: hick_plugins::BuildColumnUnit::Utf8Byte,
+        severity: "error".into(), code: "Parse error".into(), message: "Invalid PHP".into(),
+    };
+    let report = || build_diagnostic_rows(&root, Some(&snapshot), vec![diagnostic.clone()]);
+    let mapped = report();
+    assert_eq!(mapped[0]["path"], "Words.md");
+    assert_eq!(mapped[0]["line"], 4);
+    assert_eq!(mapped[0]["column"], 1);
+    assert_eq!(mapped[0]["source_hash"], snapshot["Words.md"].hash);
+    assert_eq!(mapped[0]["generated_location"]["path"], "app.php");
+    assert_eq!(mapped[0]["generated_location"]["column"], 4);
+
+    std::fs::write(root.join("Words.md"), format!("# edit\n{authored}")).unwrap();
+    let direct = report();
+    assert_eq!(direct[0]["path"], "app.php");
+    assert_eq!(direct[0]["source_hash"], snapshot["app.php"].hash);
+    assert!(direct[0].get("generated_location").is_none());
+
+    std::fs::write(root.join("app.php"), "<?php\necho 1;\n").unwrap();
+    assert!(report()[0]["source_hash"].is_null());
+}
+
+#[test]
 fn project_output_replacement_cannot_overlap_compilation() {
     let mut store = BuildSources::default();
     let workspace = "workspace";
