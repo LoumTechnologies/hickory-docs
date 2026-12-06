@@ -15,6 +15,8 @@ pub(super) struct Profile {
     pub finish: Vec<String>,
     #[serde(skip_deserializing)]
     pub accepts_arguments: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub test_selector: Option<&'static str>,
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub configurations: Vec<&'static str>,
     #[serde(skip)]
@@ -47,6 +49,15 @@ pub(super) struct Plan {
     export_argv: Vec<String>,
     arguments: Vec<String>,
     configuration: Option<String>,
+    source_test: Option<ProfiledSourceTest>,
+}
+struct ProfiledSourceTest {
+    workspace_id: String,
+    expected: BTreeMap<String, String>,
+    path: PathBuf,
+    line: u32,
+    hash: String,
+    method: String,
 }
 type Sessions = Mutex<BTreeMap<String, Option<oneshot::Sender<()>>>>;
 fn sessions() -> &'static Sessions {
@@ -156,6 +167,7 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
                         finish: vec![],
                         accepts_arguments: true,
+                        test_selector: matches!(program, ProjectProgram::VstestHost { .. }).then_some("vstest"),
                         configurations: recipe.configurations.to_vec(),
                         launch: Some(ProjectLaunch {
                             language,
@@ -183,6 +195,52 @@ fn resolve_saved_entry(root: &Path, package: &Path, entry: &str) -> Result<PathB
     Ok(path)
 }
 
+fn admit_profiled_test(
+    root: &Path,
+    request: &Request,
+    profile: &Profile,
+    choice: &crate::serve::source_tests::RunRequest,
+) -> Result<ProfiledSourceTest> {
+    use crate::serve::{source_tests, test_debug};
+    use hick_plugins::testing::{TestDebugPreparation, test_debug_command_with_manifest};
+
+    let selected = profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }))
+        .context("Choose a VSTest sampling profile for the selected test")?;
+    ensure!(request.arguments.is_empty() && matches!(choice.selection, source_tests::Selection::NameFilter {}),
+        "A source-test profile accepts exactly the admitted declaration");
+    let admitted = test_debug::admit(root, choice).map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
+    ensure!(admitted.plan.available, "{}", admitted.plan.reason.as_deref().unwrap_or("Test selection unavailable"));
+    let launch = admitted.launch;
+    let target = safe_path(root, &launch.target)?;
+    ensure!(safe_path(root, &request.path)? == target, "The selected test belongs to a different saved file");
+
+    let mut expected = launch.expected_sources;
+    expected.insert(launch.target, launch.target_hash.clone());
+    let manifest = launch.construction.as_ref().zip(launch.runtime_manifest.as_ref())
+        .map(|((_, entry), (path, hash))| {
+            let path = entry.parent().unwrap_or(root).join(path);
+            expected.insert(relative(root, &path), hash.clone());
+            path
+        });
+    source_tests::check_saved_sources(root, &expected).map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
+    let runner = test_debug_command_with_manifest(root, &target, &launch.filter, &launch.language, manifest.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    let Some(TestDebugPreparation::DotnetVSTest { project }) = runner.preparation else {
+        bail!("The selected source does not supply a VSTest test host");
+    };
+    ensure!(project.canonicalize()? == selected.manifest,
+        "The profiler belongs to a different test project");
+
+    Ok(ProfiledSourceTest {
+        workspace_id: launch.workspace_id,
+        expected,
+        path: target,
+        line: launch.target_line,
+        hash: launch.target_hash,
+        method: launch.filter,
+    })
+}
+
 pub(super) fn plan(
     root: &Path,
     project: &Path,
@@ -198,6 +256,8 @@ pub(super) fn plan(
                 .context("Select a project profiling profile")?,
         )
         .context("Unknown profiling profile")?;
+    let source_test = request.source_test.as_ref()
+        .map(|choice| admit_profiled_test(root, request, original, choice)).transpose()?;
     ensure!(
         request.arguments.is_empty() || original.launch.is_some(),
         "Application arguments require a discovered project profile"
@@ -240,6 +300,7 @@ pub(super) fn plan(
         }
         let mut profile = original.clone();
         profile.configurations.clear();
+        profile.test_selector = None;
         let manifest = relative(root, &launch.manifest);
         let mut identity = match &launch.program {
             ProjectProgram::Build { framework, .. } => json!({
@@ -279,6 +340,9 @@ pub(super) fn plan(
         }
         if let Some(export) = launch.export {
             identity["export"] = json!(export.argv);
+        }
+        if let Some(test) = &source_test {
+            identity["source_test"] = json!({"method":test.method,"path":relative(root, &test.path)});
         }
         identity.to_string()
     } else {
@@ -346,6 +410,7 @@ pub(super) fn plan(
         export_argv,
         arguments: request.arguments.clone(),
         configuration: request.configuration.clone(),
+        source_test,
     })
 }
 pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan) -> Result<()> {
@@ -383,6 +448,7 @@ fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profi
 
 #[cfg(unix)]
 async fn collect_vstest(
+    root: &Path,
     run: &mut Record,
     launch: &ProjectLaunch,
     cwd: &Path,
@@ -416,8 +482,19 @@ async fn collect_vstest(
         prepared = prepare => prepared?,
         _ = &mut *stop => bail!("Profiling stopped while preparing the VSTest assembly"),
     }.context("The selected project is not a supported VSTest project")?;
-    test.extend(["--profile".into(), port.into()]);
-    test.extend(plan.arguments.iter().cloned());
+    if let Some(source) = &plan.source_test {
+        crate::serve::source_tests::check_saved_sources(root, &source.expected)
+            .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
+        ensure!(crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?
+            == source.workspace_id, "Workspace changed before starting the profiled test");
+        test.extend(crate::test_debug_sessions::vstest_source_arguments(
+            &source.path, source.line, &source.method, &source.hash,
+        )?);
+        test.extend(["--profile".into(), port.into()]);
+    } else {
+        test.extend(["--profile".into(), port.into()]);
+        test.extend(plan.arguments.iter().cloned());
+    }
 
     let trace: Vec<_> = plan.profile.argv.iter().map(|arg| arg.replace("{diagnostic-port}", port)).collect();
     run.environment["launch"] = json!({
@@ -545,7 +622,7 @@ async fn collect(
     let test_host = plan.profile.launch.as_ref().filter(|launch| matches!(launch.program, ProjectProgram::VstestHost { .. }));
     let output = if let Some(launch) = test_host {
         #[cfg(unix)]
-        { collect_vstest(run, launch, cwd, &plan, &mut stop).await? }
+        { collect_vstest(root, run, launch, cwd, &plan, &mut stop).await? }
         #[cfg(not(unix))]
         { let _ = launch; bail!("VSTest profiling requires Unix diagnostic sockets"); }
     } else if collector_first {
@@ -575,12 +652,18 @@ async fn collect(
         let report = plan.report;
         tokio::task::spawn_blocking(move || parse_artifact(&root, &report, &format)).await??
     };
+    let mut report = report;
+    let incomplete_trace = plan.profile.collector == "dotnet-trace"
+        && run.output.contains("Detected a potentially broken trace");
+    if incomplete_trace {
+        report.limitations.push("dotnet-trace reported incomplete stack data. Method symbols and caller paths may be missing.".into());
+    }
     run.report = Some(report);
     if plan.profile.format == "chrome-cpu" && let Some(entry) = &saved_entry {
         resolve::map_saved_entry(root, run, entry);
     }
     resolve::bind(root, run, None)?;
-    run.status = if code == Some(0) && !output.stop_requested {
+    run.status = if code == Some(0) && !output.stop_requested && !incomplete_trace {
         "completed"
     } else {
         "partial"

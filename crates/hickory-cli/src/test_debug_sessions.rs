@@ -892,6 +892,12 @@ async fn prepare_dotnet_argv(
         let (stdout, _) = test_preparation_output(command).await?;
         Ok(String::from_utf8(stdout)?)
     }).await?.context("The selected project is not a VSTest project")?;
+    argv.extend(vstest_source_arguments(source, line, method, expected_hash)?);
+    Ok(argv)
+}
+
+#[cfg(unix)]
+pub(crate) fn vstest_source_arguments(source: &Path, line: u32, method: &str, expected_hash: &str) -> Result<Vec<String>> {
     let source_bytes = std::fs::read(source)?;
     anyhow::ensure!(
         crate::serve::source_tests::digest(&source_bytes) == expected_hash,
@@ -908,9 +914,8 @@ async fn prepare_dotnet_argv(
     });
     let last = line.checked_add(u32::from(next_line_is_in_method))
         .context("Invalid .NET test source range")?;
-    argv.push(source.to_str().context("VSTest input path must be UTF-8")?.into());
-    argv.extend([line.to_string(), last.to_string(), method.into()]);
-    Ok(argv)
+    Ok(vec![source.to_str().context("VSTest input path must be UTF-8")?.into(),
+        line.to_string(), last.to_string(), method.into()])
 }
 
 #[cfg(unix)]

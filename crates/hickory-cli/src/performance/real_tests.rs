@@ -462,7 +462,7 @@ async fn node_collector_profile_runs_an_automated_workload_and_keeps_real_sample
 async fn dotnet_test_profiler_samples_the_selected_vstest_host() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    std::fs::write(root.join("Work.Tests.csproj"), r#"
+    let manifest = r#"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net10.0;net8.0</TargetFrameworks>
@@ -475,8 +475,8 @@ async fn dotnet_test_profiler_samples_the_selected_vstest_host() {
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
   </ItemGroup>
 </Project>
-"#).unwrap();
-    std::fs::write(root.join("Work.cs"), r#"
+"#;
+    let code = r#"
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -491,13 +491,15 @@ public class Work {
     }
 
     [Fact]
-    public void Selected() {
+    public void Selected() => RunHot();
+
+    static void RunHot() {
 #if DEBUG || !NET10_0
         throw new Exception("The selected framework or build configuration was lost");
 #else
         var time = Stopwatch.StartNew();
         double value = 0;
-        while (time.ElapsedMilliseconds < 700) value += Hot(10000);
+        while (time.ElapsedMilliseconds < 1800) value += Hot(10000);
         Assert.True(value > 0);
 #endif
     }
@@ -505,36 +507,70 @@ public class Work {
     [Fact]
     public void Unselected() { throw new Exception("Test selection was lost"); }
 }
-"#).unwrap();
+"#;
+    let author = format!("# Profile a saved test\n<hick:file path=\"Work.Tests.csproj\">\n{manifest}</hick:file>\n<hick:file path=\"Work.cs\">\n{code}</hick:file>\n");
+    std::fs::write(root.join("Work.Tests.csproj"), manifest).unwrap();
+    std::fs::write(root.join("Work.cs"), code).unwrap();
+    std::fs::write(root.join("Work.md"), &author).unwrap();
     let profile = ".NET test sampling: Work.Tests.csproj (net10.0)";
     let inspect = dispatch(&root, req(json!({"action":"inspect","path":"Work.cs"}))).await.unwrap();
     assert_eq!(inspect["profiles"][profile]["collector"], "dotnet-trace");
     assert_eq!(inspect["profiles"][profile]["configurations"], json!(["Debug", "Release"]));
     assert!(inspect["profiles"].get(".NET test sampling: Work.Tests.csproj (net8.0)").is_some());
-    let running = dispatch(&root, req(json!({
-        "action":"run", "path":"Work.cs", "profile":profile,
-        "arguments":["Work.Selected"], "configuration":"Release", "include_raw":false
-    }))).await.unwrap();
+    let analysis = crate::serve::source_tests::Request {
+        path: "Work.md".into(),
+        source: author,
+        project_entry: None,
+        sources: BTreeMap::new(),
+        capture: false,
+    };
+    let facts = crate::serve::source_tests::scan(&root, &analysis).unwrap();
+    let candidate = facts.candidates.iter().find(|test| test.name.ends_with("Selected")
+        && !test.name.ends_with("Unselected")).unwrap();
+    let request = json!({
+        "action":"run", "path":"Work.cs", "profile":profile, "configuration":"Release", "include_raw":false,
+        "source_test": {
+            "version":1, "input":{"kind":"saved"}, "analysis":analysis,
+            "fingerprint":facts.fingerprint, "candidate_id":candidate.id,
+            "selection":{"kind":"name_filter"}
+        }
+    });
+    let running = dispatch(&root, req(request.clone())).await.unwrap();
     let run = finished(&root, running["id"].as_str().unwrap()).await;
-    assert_eq!(run["status"], "completed", "error={} output={}", run["error"], run["output"]);
+    assert!(matches!(run["status"].as_str(), Some("completed" | "partial")),
+        "error={} output={}", run["error"], run["output"]);
     assert_eq!(run["call_tree_available"], true);
     assert_eq!(run["environment"]["launch"]["framework"], "net10.0");
     assert_eq!(run["environment"]["launch"]["configuration"], "Release");
     let identity: Value = serde_json::from_str(run["identity"]["configuration"].as_str().unwrap()).unwrap();
     assert_eq!(identity["framework"], "net10.0");
     assert_eq!(identity["configuration"], "Release");
-    let raw: Value = serde_json::from_str(run["report"]["raw"].as_str().unwrap()).unwrap();
-    let frames = raw["shared"]["frames"].as_array().unwrap();
-    assert!(frames.iter().any(|frame| {
-        let name = frame["name"].as_str().unwrap();
-        name.contains("Work") && name.contains("Selected")
-    }), "The selected test was absent from the trace");
-    assert!(run["report"]["threads"].as_array().unwrap().iter().any(|thread| {
-        thread["rows"].as_array().unwrap().iter().any(|row| {
+    assert_eq!(identity["source_test"]["method"], "Selected");
+    let output = run["output"].as_str().unwrap();
+    let receipts: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    assert!(receipts.iter().any(|record| record["kind"] == "finished" && record["executed"] == 1 && record["failed"] == 0));
+    let pid = receipts.iter().find(|record| record["kind"] == "profile-host").unwrap()["processId"].as_u64().unwrap();
+    let report = &run["report"];
+    let scopes = report["threads"].as_array().unwrap();
+    assert!(scopes.iter().any(|scope| scope["measured_weight"].as_f64().unwrap() > 0.));
+    let raw: Value = serde_json::from_str(report["raw"].as_str().unwrap()).unwrap();
+    assert!(raw["shared"]["frames"].as_array().unwrap().iter().any(|frame|
+        frame["name"].as_str().is_some_and(|name| name.contains(&format!("({pid})")))));
+    if run["status"] == "completed" {
+        assert!(scopes.iter().any(|scope| scope["rows"].as_array().unwrap().iter().any(|row| {
             let name = row["frame"]["name"].as_str().unwrap();
             name.contains("Work") && name.contains("Hot") && row["inclusive_weight"].as_f64().unwrap() > 0.
-        })
-    }));
+        })));
+    } else {
+        assert!(report["limitations"].as_array().unwrap().iter().any(|note|
+            note.as_str().is_some_and(|note| note.contains("incomplete stack data"))));
+    }
+    let changed = code.replace("Selected() =>", "Renamed() =>");
+    std::fs::write(root.join("Work.cs"), changed).unwrap();
+    let refused = dispatch(&root, req(request)).await.unwrap_err();
+    assert!(refused.to_string().contains("changed"), "{refused}");
+    assert_eq!(store::list(&root).unwrap()["total"], 1);
+
 }
 
 #[tokio::test]

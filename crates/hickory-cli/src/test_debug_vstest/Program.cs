@@ -9,9 +9,10 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 bool listOnly = args.Length == 3 && args[2] == "--list";
 bool profileOnly = (args.Length == 4 || args.Length == 5) && args[2] == "--profile";
 bool runOnly = args.Length == 7 && args[6] == "--run";
+bool profileSource = args.Length == 8 && args[6] == "--profile";
 int firstLine = 0;
 int lastLine = 0;
-if (!listOnly && !profileOnly && ((args.Length != 6 && !runOnly)
+if (!listOnly && !profileOnly && ((args.Length != 6 && !runOnly && !profileSource)
     || !int.TryParse(args[3], out firstLine) || firstLine < 1
     || !int.TryParse(args[4], out lastLine) || lastLine < firstLine
     || string.IsNullOrWhiteSpace(args[5])))
@@ -29,6 +30,7 @@ const string settings = """
 </RunConfiguration></RunSettings>
 """;
 var wrapper = new VsTestConsoleWrapper(Path.GetFullPath(args[0]));
+Host? profiledHost = null;
 try
 {
     var discovery = new Discovery();
@@ -59,8 +61,8 @@ try
             throw new InvalidOperationException("VSTest found no tests for the profiling selection.");
 
         var result = new Run();
-        using var host = new Host(Path.GetFullPath(args[3]));
-        wrapper.RunTestsWithCustomTestHost(requested, settings, result, host);
+        profiledHost = new Host(Path.GetFullPath(args[3]));
+        wrapper.RunTestsWithCustomTestHost(requested, settings, result, profiledHost);
         if (result.Complete is not { IsAborted: false, IsCanceled: false } completed
             || completed.TestRunStatistics is not { ExecutedTests: > 0 } profileStatistics)
             throw new InvalidOperationException("VSTest did not complete a profiled test.");
@@ -83,6 +85,11 @@ try
     {
         wrapper.RunTests(selected, settings, run);
     }
+    else if (profileSource)
+    {
+        profiledHost = new Host(Path.GetFullPath(args[7]));
+        wrapper.RunTestsWithCustomTestHost(selected, settings, run, profiledHost);
+    }
     else
     {
         using var host = new Host();
@@ -102,7 +109,8 @@ catch (Exception error)
 }
 finally
 {
-    wrapper.EndSession();
+    try { wrapper.EndSession(); }
+    finally { profiledHost?.Dispose(); }
 }
 
 sealed class Discovery : ITestDiscoveryEventsHandler
@@ -161,11 +169,13 @@ sealed class Host(string? diagnosticPort = null) : ITestHostLauncher2, IDisposab
         {
             start.Environment.Remove("VSTEST_HOST_DEBUG");
             start.Environment["DOTNET_DiagnosticPorts"] = diagnosticPort;
+
         }
 
         process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the VSTest host.");
         if (diagnosticPort is not null)
         {
+            Console.WriteLine(JsonSerializer.Serialize(new { kind = "profile-host", processId = process.Id }));
             _ = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
             return process.Id;
         }
@@ -220,12 +230,14 @@ sealed class Host(string? diagnosticPort = null) : ITestHostLauncher2, IDisposab
         {
             try
             {
+                if (diagnosticPort is not null && !process.HasExited) process.WaitForExit(3000);
                 if (!process.HasExited) process.Kill(entireProcessTree: true);
             }
             catch (InvalidOperationException) {}
         }
     }
 }
+
 
 sealed class Run : ITestRunEventsHandler
 {

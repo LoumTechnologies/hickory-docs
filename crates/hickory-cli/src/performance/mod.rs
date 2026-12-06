@@ -59,6 +59,7 @@ pub struct Request {
     pub format: Option<String>,
     pub raw: Option<String>,
     pub include_raw: Option<bool>,
+    pub source_test: Option<crate::serve::source_tests::RunRequest>,
     pub identity: Option<Identity>,
     #[serde(default)]
     pub labels: Vec<String>,

@@ -92,6 +92,42 @@ it("sends a pprof upload as reversible binary evidence", async () => {
   const download = (await screen.findByRole("link", { name: "Download original profile" })) as HTMLAnchorElement;
   expect(download.href).toBe("data:application/gzip;base64,H4sA/w==");
 });
+it("profiles the chosen saved test without replacing its source selection with launch arguments", async () => {
+  const selection = {
+    version: 1 as const, input: { kind: "saved" as const },
+    analysis: { path: "CartTests.cs", source: "saved test" },
+    fingerprint: "observed", candidate_id: "cart-test",
+    selection: { kind: "name_filter" as const },
+  };
+  const profile = ".NET test sampling: Cart.Tests.csproj";
+  let current = true;
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {
+      [profile]: { test_selector: "vstest", accepts_arguments: true, configurations: ["Debug", "Release"] },
+      ".NET sampling: Cart.Tests.csproj": { accepts_arguments: true },
+    } } as never;
+    if (action === "list") return { runs: [] } as never;
+    return run as never;
+  });
+  render(<PerformancePanel close={() => {}} sourceTest={{
+    name: "AppliesDiscount", path: "CartTests.cs", request: selection, current: () => current,
+  }} />);
+  await waitFor(() => expect((screen.getByRole("button", { name: "Run profiler profile" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.queryByLabelText("Application arguments (one per line)")).toBeNull();
+  expect(screen.queryByText(".NET sampling: Cart.Tests.csproj")).toBeNull();
+  current = false;
+  fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
+  await screen.findByText("Error: The saved test selection changed. Reopen it from Source tests.");
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({ action: "run" }));
+  current = true;
+  fireEvent.change(screen.getByLabelText("Profiling build configuration"), { target: { value: "Release" } });
+  fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
+  })));
+});
 it.each([false, true])("carries the captured author into hotspot navigation (changed=%s)", async changed => {
   const author = "# Workload\nbody\n";
   const frame = {...run.report.threads[0].rows[0].frame,file:"app.py",line:1};

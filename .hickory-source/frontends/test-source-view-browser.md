@@ -8,6 +8,7 @@ Retain the observation and test-run identities independently of visibility. Refr
 <ui:copy id="source-test-view-browser-0">
 import {useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {createPortal} from "react-dom";
+import {PerformancePanel,type SourceTestProfileChoice} from "../performance/PerformanceTools";
 import type {SourceTestInspection} from "./SourceTestGutters";
 import {editorForBuffer} from "./Document";
 import type {Buffer} from "./buffers";
@@ -21,6 +22,7 @@ type Run={id:string;name:string;scope:string;state:string;exit:number|null;outpu
 export function TestSourcesView({visible,close,current,navigate,terminal,buffers,inspection,inspectDebugger}:{inspection:SourceTestInspection|null;buffers:Buffers;visible:boolean;close:()=>void;current:(entry:string)=>TestSourceSnapshot|null;navigate:(point:TestSourcePoint)=>Promise<void>;terminal:(id:string)=>void;inspectDebugger:(owner:Buffer)=>void}) {
   const [entry,setEntry]=useState(""),[query,setQuery]=useState(""),[page,setPage]=useState(0);
   const [observation,setObservation]=useState<{snapshot:TestSourceSnapshot;facts:SourceTestScan}|null>(null);
+  const [profiling,setProfiling]=useState<SourceTestProfileChoice|null>(null);
   const [reading,setReading]=useState(false),[running,setRunning]=useState(false),[notice,setNotice]=useState("");
   const [runs,setRuns]=useState<Run[]>([]),[selected,setSelected]=useState<string|null>(null);
   type DebugRow={key:string;owner:Buffer;host:string;record:SourceTestDebugProcess};
@@ -35,7 +37,8 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
   useEffect(()=>{setDebugs(items=>{let changed=false;const next=items.map(item=>{const current=readPlainDebugOwner(item.host)?.sourceTestProcesses?.().find(record=>record.session===item.record.session);if(current&&(current.phase!==item.record.phase||current.exitCode!==item.record.exitCode||current.message!==item.record.message)){changed=true;return {...item,record:current};}return item;});return changed?next:items;});},[hostRevision,debugs.length]);
   const outputTickets=useRef(new Map<string,number>());
   const ticket=useRef(0),busy=useRef(false),latest=useRef(current);latest.current=current;const panel=useRef<HTMLDivElement>(null);
-  useEffect(()=>{if(visible)panel.current?.focus();},[visible]);
+  useEffect(()=>{if(visible&&!profiling)panel.current?.focus();},[visible,profiling]);
+  useEffect(()=>{if(!visible)setProfiling(null);},[visible]);
   useEffect(()=>()=>{ticket.current++;},[]);
   const now=current(entry.trim()),valid=!!observation&&!!now&&testSourceCurrent(observation.snapshot,observation.facts,now);
   const observedPaths=[...new Set([...(now?[now.request.path]:[]),...Object.keys(observation?.facts.source_hashes??{})])];
@@ -52,6 +55,11 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
 
 Execution requires the model to construct an explicit saved-source request. Prevent overlapping run clicks, retain the returned terminal identity, and refresh only a user-selected test run. Exit state and terminal output remain distinct from structured per-case results.
 
+A managed test candidate can open the profiler with its source observation
+attached. Opening the panel runs nothing. The profile request carries the
+same saved test selection used by the test controls, and the engine
+rechecks it before launch.
+
 <ui:copy id="source-test-view-browser-1">
   const inspected=useRef<SourceTestInspection|null>(null);
   useEffect(()=>{if(!visible||!inspection||inspection===inspected.current||now?.request.path!==inspection.path||!!inspection.owner&&(buffers.values.get(inspection.path)!==inspection.owner||inspection.owner.sourceRevision!==inspection.revision))return;inspected.current=inspection;setQuery(inspection.name);void read();},[visible,inspection,now?.request.path]);
@@ -63,6 +71,25 @@ Execution requires the model to construct an explicit saved-source request. Prev
       setRuns(items=>[{id:reply.id,name:candidate.name,scope:selection==="name_filter"?"name filter":candidate.run_scope,state:reply.state,exit:reply.exit_code??null,output:"",sourceHash:reply.source_hash,fingerprint:reply.analysis_fingerprint,contributors:reply.checked_sources},...items]);setSelected(reply.id);
       setNotice("Run admitted against saved bytes. Files remain mutable while it executes.");
     }catch(error){setNotice(String(error));}finally{busy.current=false;setRunning(false);}
+  }
+  function profileTest(candidate: SourceTestCandidate) {
+    if (busy.current || !observation) return;
+    const sourceEntry = entry.trim(), held = observation;
+    const snapshot = latest.current(sourceEntry);
+    if (!snapshot) return;
+    try {
+      const request = sourceTestRun(held.snapshot, held.facts, snapshot, candidate.id, "name_filter");
+      setProfiling({
+        name: candidate.name, path: candidate.target.path, request,
+        current: () => {
+          const next = latest.current(sourceEntry);
+          return shown.current && observed.current === held && !!next && next.executionCurrent !== false
+            && testSourceCurrent(held.snapshot, held.facts, next);
+        },
+      });
+    } catch (error) {
+      setNotice(String(error));
+    }
   }
   async function debug(candidate:SourceTestCandidate,selection:'name_filter'|'containing_scope'){
     if(busy.current||!observation)return;const snapshot=latest.current(entry.trim()),owner=snapshot&&((snapshot.owner as Buffer|undefined)??buffers.values.get(snapshot.request.path));if(!snapshot||!owner){setNotice('Retained source editor unavailable. Reopen it and refresh candidates.');return;}
@@ -100,6 +127,7 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
   const debugActive=!!debugInput&&!!readPlainDebugBuffer(debugInput)?.debug.isActive?.();
   const last=Math.max(0,Math.ceil(candidates.length/100)-1),index=Math.min(page,last),record=runs.find(item=>item.id===selected);
   if(!visible)return null;
+  if(profiling)return createPortal(<PerformancePanel sourceTest={profiling} close={()=>setProfiling(null)} />,document.body);
   return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label="Source tests" onKeyDown={event=>{if(event.key==="Escape"){event.preventDefault();dismiss();}}}>
     <button aria-label="Close source tests" onClick={dismiss}>×</button><strong>Source tests</strong>
     <p>Source declarations are candidates. Name filters may match several cases; parameterized cases need runner discovery. Results below are terminal runs, not per-case verification.</p>
@@ -111,7 +139,9 @@ Render paged candidates, explicit name-filter/containing-scope choices, partial/
     {notice&&<p role="status">{notice}</p>}
     {observation&&<p>{[...observation.facts.notices,...observation.facts.unsupported_languages.map(item=>`No source detector: ${item}`),...observation.facts.unclassified_outputs.map(item=>`Unclassified output: ${item}`)].join(" · ")}</p>}
     <input aria-label="Filter source tests" value={query} onChange={event=>{invalidateDebug();setQuery(event.target.value);setPage(0);}}/>
-    {candidates.slice(index*100,(index+1)*100).map(item=><div key={item.id}><strong>{item.name}</strong> · {item.confidence}<p>{item.target.path}:{item.target.line}</p><button disabled={!valid} title={!valid ? "This candidate is stale. Refresh candidates from current source." : undefined} onClick={()=>{void navigate(candidatePoint(item)).catch(error=>setNotice(String(error)));}}>{item.source?"Open authored source":"Open runtime source"} {candidatePoint(item).line}</button><button disabled={!valid||now?.executionCurrent===false||running||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void run(item,"name_filter");}}>Run name filter</button><button disabled={!valid||now?.executionCurrent===false||running} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : undefined} onClick={()=>{void run(item,"containing_scope");}}>Run {item.run_scope.replaceAll("_"," ")} scope</button><button disabled={!valid||running||!debugSourceReady||debugActive||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : running ? "A test run is in progress." : !debugSourceReady ? "Save the source so the debugger can bind to it." : debugActive ? "Stop the current debugger session first." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void debug(item,'name_filter');}}>Debug name filter</button><button disabled={!valid||running||!debugSourceReady||debugActive} title={!valid ? "This candidate is stale. Refresh candidates from current source." : running ? "A test run is in progress." : !debugSourceReady ? "Save the source so the debugger can bind to it." : debugActive ? "Stop the current debugger session first." : undefined} onClick={()=>{void debug(item,'containing_scope');}}>Debug containing {item.run_scope==='file_filter'?'file':item.run_scope.replaceAll('_',' ')} scope</button></div>)}
+    {candidates.slice(index*100,(index+1)*100).map(item=><div key={item.id}><strong>{item.name}</strong> · {item.confidence}<p>{item.target.path}:{item.target.line}</p><button disabled={!valid} title={!valid ? "This candidate is stale. Refresh candidates from current source." : undefined} onClick={()=>{void navigate(candidatePoint(item)).catch(error=>setNotice(String(error)));}}>{item.source?"Open authored source":"Open runtime source"} {candidatePoint(item).line}</button><button disabled={!valid||now?.executionCurrent===false||running||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void run(item,"name_filter");}}>Run name filter</button><button disabled={!valid||now?.executionCurrent===false||running} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : undefined} onClick={()=>{void run(item,"containing_scope");}}>Run {item.run_scope.replaceAll("_"," ")} scope</button><button disabled={!valid||running||!debugSourceReady||debugActive||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : running ? "A test run is in progress." : !debugSourceReady ? "Save the source so the debugger can bind to it." : debugActive ? "Stop the current debugger session first." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void debug(item,'name_filter');}}>Debug name filter</button>{["csharp", "fsharp", "vb"].includes(item.language) && <button
+      disabled={!valid || now?.executionCurrent === false || running || !item.name_filter || item.confidence === "dynamic"}
+      onClick={() => profileTest(item)}>Profile test</button>}<button disabled={!valid||running||!debugSourceReady||debugActive} title={!valid ? "This candidate is stale. Refresh candidates from current source." : running ? "A test run is in progress." : !debugSourceReady ? "Save the source so the debugger can bind to it." : debugActive ? "Stop the current debugger session first." : undefined} onClick={()=>{void debug(item,'containing_scope');}}>Debug containing {item.run_scope==='file_filter'?'file':item.run_scope.replaceAll('_',' ')} scope</button></div>)}
     {observation&&candidates.length===0&&<p>No source candidates returned. This does not prove the project has no tests.</p>}
     {last>0&&<p><button disabled={!index} title={!index ? "You’re on the first page." : undefined} onClick={()=>setPage(index-1)}>Previous</button>{index+1}/{last+1}<button disabled={index===last} title={index===last ? "You’re on the last page." : undefined} onClick={()=>setPage(index+1)}>Next</button></p>}
     <details open><summary>Retained test debug sessions ({debugs.length})</summary><p>Process state and exit code are not collected test verdicts. No entry breakpoint is inserted; execution continues until your breakpoint or completion.</p>{debugs.map(item=><button key={item.key} aria-pressed={selectedDebug===item.key} onClick={()=>setSelectedDebug(item.key)}>{item.record.choice.candidateName} · {item.record.choice.selection.kind} · {item.record.phase}{item.record.exitCode===null?'':` · process exit ${item.record.exitCode}`}</button>)}{debugs.filter(item=>item.key===selectedDebug).map(item=><div key={item.key}><button onClick={()=>openDebug(item)}>Open this debugger/source</button><p>{item.record.message??'No collected case result is available for this debug process.'}</p><details><summary>Saved selection and revisions checked at admission</summary><pre>{JSON.stringify(item.record.binding,null,2)}</pre></details></div>)}</details>

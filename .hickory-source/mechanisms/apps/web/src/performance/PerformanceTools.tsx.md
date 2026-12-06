@@ -17,6 +17,7 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { request } from "../api/client";
+import type { SourceTestRunRequest } from "../api/testSources";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { openLocation } from "../lib/revealLine";
 import { selectPerformance } from "./selection";
@@ -222,8 +223,18 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   </>;
 }
 
-export function PerformancePanel({ initialPath = ".", close, searchMember }: {
+export interface SourceTestProfileChoice {
+  name: string;
+  path: string;
+  request: SourceTestRunRequest;
+  current: () => boolean;
+}
+
+type ProfileOption = { accepts_arguments?: boolean; configurations?: string[]; test_selector?: string };
+
+export function PerformancePanel({ initialPath = ".", close, searchMember, sourceTest }: {
   initialPath?: string;
+  sourceTest?: SourceTestProfileChoice;
   close: () => void;
   searchMember?: (name: string) => void;
 }) {
@@ -245,7 +256,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     closePanel();
     openLocation(target.path, target.line, undefined, true, source);
   };
-  const [path, setPath] = useState(initialPath), [labels, setLabels] = useState(""), [runs, setRuns] = useState<PerformanceRun[]>([]), [selected, setSelected] = useState<PerformanceRun | null>(null), [thread, setThread] = useState(0);
+  const [path, setPath] = useState(sourceTest?.path ?? initialPath), [labels, setLabels] = useState(""), [runs, setRuns] = useState<PerformanceRun[]>([]), [selected, setSelected] = useState<PerformanceRun | null>(null), [thread, setThread] = useState(0);
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState(""), [profile, setProfile] = useState(""), [program, setProgram] = useState("");
   const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [importFile, setImportFile] = useState<File | null>(null), [identity, setIdentity] = useState("");
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
@@ -254,23 +265,27 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   const otherScopes = runs.find(run => run.id === other)?.report?.threads ?? [];
   const [configuration, setConfiguration] = useState("");
   const [argumentsText, setArgumentsText] = useState("");
-  const [inspection, setInspection] = useState<{ path: string; profiles: Record<string, { accepts_arguments?: boolean; configurations?: string[] }>; error?: string } | null>(null);
+  const [inspection, setInspection] = useState<{ path: string; profiles: Record<string, ProfileOption>; error?: string } | null>(null);
   const [inspectionRevision, refreshInspection] = useState(0);
   useEffect(() => {
     let current = true;
-    void profileCall<{ profiles: Record<string, { accepts_arguments?: boolean; configurations?: string[] }> }>({ action: "inspect", path }).then(result => {
+    void profileCall<{ profiles: Record<string, ProfileOption> }>({ action: "inspect", path }).then(result => {
       if (!current) return;
-      setInspection({ path, profiles: result.profiles });
-      const discovered = Object.keys(result.profiles).filter(label => result.profiles[label].accepts_arguments);
+      const profiles = sourceTest
+        ? Object.fromEntries(Object.entries(result.profiles).filter(([, option]) => option.test_selector === "vstest"))
+        : result.profiles;
+      setInspection({ path, profiles });
+      const discovered = Object.keys(profiles).filter(label => profiles[label].accepts_arguments);
       if (discovered.length === 1) setProfile(previous => previous || discovered[0]);
     }).catch(error => {
       if (current) setInspection({ path, profiles: {}, error: String(error) });
     });
     return () => { current = false; };
-  }, [path, inspectionRevision]);
+  }, [path, inspectionRevision, sourceTest]);
   const activeInspection = inspection?.path === path ? inspection : null;
   const profileOptions = activeInspection?.profiles[profile];
-  const acceptsArguments = profileOptions?.accepts_arguments === true;
+  const acceptsArguments = !sourceTest && profileOptions?.accepts_arguments === true;
+  const canRun = !!profile && (!sourceTest || !!profileOptions);
   const configurations = profileOptions?.configurations ?? [];
   const refresh = useCallback(async () => {
     const revision = ++historyRequest.current;
@@ -320,8 +335,12 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     try {
       const fields = typeof extra === "function" ? await extra() : extra;
       if (!current()) return;
+      if (action === "run" && sourceTest && !sourceTest.current()) {
+        throw new Error("The saved test selection changed. Reopen it from Source tests.");
+      }
       const result = await profileCall<PerformanceRun>({ action, path, ...(selected ? { id: selected.id } : {}),
-        labels: labels.split(",").map(label => label.trim()).filter(Boolean), include_raw: false, ...fields });
+        labels: labels.split(",").map(label => label.trim()).filter(Boolean), include_raw: false, ...fields,
+        ...(action === "run" && sourceTest ? { source_test: sourceTest.request } : {}), });
       if (current() && result.id && result.status !== "stopping") await load(result.id, current);
       if (live.current) await refresh();
     } finally {
@@ -354,25 +373,26 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     [scope, filter],
   );
   return <div className="coverage-backdrop"><section className="coverage-panel" role="dialog" aria-modal="true" aria-label="Performance profiles"><header><h2>Performance profiles</h2><button className="btn" onClick={closePanel}>Close</button></header>
-    <p>Measure a workload, select a scope, then inspect function hotspots inline in its literate source. Function anchors are not per-line timings. Sampling observations are not calls; inclusive costs overlap.</p>
-    <div className="coverage-controls"><label>Project or saved file<input value={path} onChange={e => { setPath(e.target.value); setProfile(""); setArgumentsText(""); setConfiguration(""); setInspection(null); }} /></label><label>Labels<input value={labels} onChange={e => setLabels(e.target.value)} placeholder="happy-path, manual" /></label>
+    {sourceTest ? <p>Profile test <strong>{sourceTest.name}</strong></p>
+      : <p>Measure a workload, select a scope, then inspect function hotspots inline in its literate source. Function anchors are not per-line timings. Sampling observations are not calls; inclusive costs overlap.</p>}
+    <div className="coverage-controls"><label>Project or saved file<input value={path} readOnly={!!sourceTest} onChange={e => { setPath(e.target.value); setProfile(""); setArgumentsText(""); setConfiguration(""); setInspection(null); }} /></label><label>Labels<input value={labels} onChange={e => setLabels(e.target.value)} placeholder="happy-path, manual" /></label>
       <button className="btn" onClick={() => { setInspection(null); refreshInspection(revision => revision + 1); }}>Refresh project profiles</button>
     </div>
-    <details open><summary>Human or AI browser profiling</summary><div className="coverage-controls"><label>Chrome CDP URL<input value={url} onChange={e => setUrl(e.target.value)} /></label><label>Page URL contains<input value={page} onChange={e => setPage(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("browser-start", { url, selector: page || undefined }); }}>Start browser CPU profile</button><button className="btn" disabled={pending || !active} title={pending ? "An operation is already in progress." : !active ? "Start a profiling session first." : undefined} onClick={() => { void act("stop"); }}>Stop and collect profile</button></div><p>Exercise the selected browser tab yourself or with an AI. No application instrumentation is required for sampling. Inline TypeScript anchors require source maps with matching original contents; unresolved frames remain in the table.</p></details>
-    <details><summary>Saved Python and native apps or test workloads</summary><div className="coverage-controls"><label>Generated Python entry (optional)<input value={program} onChange={e => setProgram(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("capture-python", { program: program || undefined, seconds: 10 }); }}>Profile saved Python confined</button><label>Native collector profile<input value={profile} onChange={e => { setProfile(e.target.value); setArgumentsText(""); setConfiguration(""); }} list="performance-profiles" /><datalist id="performance-profiles">{Object.keys(activeInspection?.profiles ?? {}).map(p => <option value={p} key={p} />)}</datalist></label>{configurations.length > 0 && <label>Profiling build configuration
+    {!sourceTest && <details open><summary>Human or AI browser profiling</summary><div className="coverage-controls"><label>Chrome CDP URL<input value={url} onChange={e => setUrl(e.target.value)} /></label><label>Page URL contains<input value={page} onChange={e => setPage(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("browser-start", { url, selector: page || undefined }); }}>Start browser CPU profile</button><button className="btn" disabled={pending || !active} title={pending ? "An operation is already in progress." : !active ? "Start a profiling session first." : undefined} onClick={() => { void act("stop"); }}>Stop and collect profile</button></div><p>Exercise the selected browser tab yourself or with an AI. No application instrumentation is required for sampling. Inline TypeScript anchors require source maps with matching original contents; unresolved frames remain in the table.</p></details>}
+    <details open={sourceTest ? true : undefined}><summary>{sourceTest ? "Test sampling" : "Saved Python and native apps or test workloads"}</summary><div className="coverage-controls">{!sourceTest && <><label>Generated Python entry (optional)<input value={program} onChange={e => setProgram(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("capture-python", { program: program || undefined, seconds: 10 }); }}>Profile saved Python confined</button></>}<label>Native collector profile<input value={profile} onChange={e => { setProfile(e.target.value); setArgumentsText(""); setConfiguration(""); }} list="performance-profiles" /><datalist id="performance-profiles">{Object.keys(activeInspection?.profiles ?? {}).map(p => <option value={p} key={p} />)}</datalist></label>{configurations.length > 0 && <label>Profiling build configuration
       <select value={configuration} onChange={e => setConfiguration(e.target.value)}>
         <option value="">Project build default</option>
         {configurations.map(option => <option key={option}>{option}</option>)}
       </select>
-    </label>}{acceptsArguments && <label>Application arguments (one per line)<textarea value={argumentsText} onChange={e => setArgumentsText(e.target.value)} /></label>}<button className="btn" disabled={pending || !profile} title={pending ? "An operation is already in progress." : !profile ? "Choose a profiler profile." : undefined} onClick={() => { void act("run", { profile, configuration: configurations.includes(configuration) ? configuration : undefined, arguments: acceptsArguments && argumentsText ? argumentsText.split(/\r?\n/) : [] }); }}>Run profiler profile</button><button className="btn" disabled={pending || !active || selected?.mode !== "native-profile"} onClick={() => { void act("stop"); }}>Stop native collection</button></div><p>Discovered .NET profiles build and sample the selected app using dotnet-trace on PATH. You can also define a collector in .hick-profile.json. Collectors run with local permissions. Use Stop to end collection early.</p>{activeInspection?.error && <p className="error" role="status">{activeInspection.error}</p>}</details>
-    <details><summary>Import a profile</summary><div className="coverage-controls"><label>Format<select value={format} onChange={e => setFormat(e.target.value)}>{["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json", "pprof"].map(f => <option key={f}>{f}</option>)}</select></label><label>Profile file<input type="file" accept={format === "pprof" ? ".pprof,.prof,.out,.pb,.pb.gz,.gz" : ".json,.cpuprofile"} onChange={e => setImportFile(e.target.files?.[0] ?? null)} /></label><label>Original identity JSON (optional)<textarea value={identity} onChange={e => setIdentity(e.target.value)} /></label><button className="btn" disabled={pending || !importFile} title={pending ? "An operation is already in progress." : !importFile ? "Choose a profile file." : undefined} onClick={() => {
+    </label>}{acceptsArguments && <label>Application arguments (one per line)<textarea value={argumentsText} onChange={e => setArgumentsText(e.target.value)} /></label>}<button className="btn" disabled={pending || !canRun} title={pending ? "An operation is already in progress." : !canRun ? "Choose a profiler profile." : undefined} onClick={() => { void act("run", { profile, configuration: configurations.includes(configuration) ? configuration : undefined, arguments: acceptsArguments && argumentsText ? argumentsText.split(/\r?\n/) : [] }); }}>Run profiler profile</button><button className="btn" disabled={pending || !active || selected?.mode !== "native-profile"} onClick={() => { void act("stop"); }}>Stop native collection</button></div>{!sourceTest && <p>Discovered .NET profiles build and sample the selected app using dotnet-trace on PATH. You can also define a collector in .hick-profile.json. Collectors run with local permissions. Use Stop to end collection early.</p>}{sourceTest && activeInspection && !Object.keys(activeInspection.profiles).length && !activeInspection.error && <p role="status">No compatible test sampling profile was found.</p>}{activeInspection?.error && <p className="error" role="status">{activeInspection.error}</p>}</details>
+    {!sourceTest && <details><summary>Import a profile</summary><div className="coverage-controls"><label>Format<select value={format} onChange={e => setFormat(e.target.value)}>{["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json", "pprof"].map(f => <option key={f}>{f}</option>)}</select></label><label>Profile file<input type="file" accept={format === "pprof" ? ".pprof,.prof,.out,.pb,.pb.gz,.gz" : ".json,.cpuprofile"} onChange={e => setImportFile(e.target.files?.[0] ?? null)} /></label><label>Original identity JSON (optional)<textarea value={identity} onChange={e => setIdentity(e.target.value)} /></label><button className="btn" disabled={pending || !importFile} title={pending ? "An operation is already in progress." : !importFile ? "Choose a profile file." : undefined} onClick={() => {
       const file = importFile;
       if (!file) return;
       void act("import", async () => ({
         format, raw: await readProfileFile(file, format),
         ...(identity ? { identity: JSON.parse(identity) as unknown } : {}),
       }));
-    }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>
+    }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh(); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}

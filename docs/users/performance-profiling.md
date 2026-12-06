@@ -22,6 +22,11 @@ framework in the profile name. Select **Debug** or **Release** under
 to collect sampled stacks from the process that executes the tests. Leave
 **Application arguments** empty to profile the project, or enter one fully
 qualified test name such as `Checkout.Tests.CartTests.AppliesDiscount`.
+From a saved .NET test declaration, open **Source tests** using its gutter
+control and choose **Profile test**. Pick the build profile and start the
+run. Hickory checks the saved declaration again and asks VSTest to resolve
+the specific case before sampling. For an authored test, materialize the
+generated files from the saved Markdown before profiling.
 Open **Call tree** to follow paths from the test into the code it exercised.
 
 ## Record a Go package's test heap
