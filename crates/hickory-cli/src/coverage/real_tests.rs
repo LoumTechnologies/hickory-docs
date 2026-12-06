@@ -802,7 +802,10 @@ End Class
         let source = format!("# Product\n<hick:file path=\"{path}\">\n{code}</hick:file>\n");
         std::fs::write(root.join(&path), code).unwrap();
         std::fs::write(root.join("Product.md"), source).unwrap();
-        std::fs::write(root.join(format!("Checks.{extension}")), cases).unwrap();
+        let test_file = format!("Checks.{extension}");
+        let test_author = format!("# Test cases\n<hick:file path=\"{test_file}\">\n{cases}</hick:file>\n");
+        std::fs::write(root.join(&test_file), cases).unwrap();
+        std::fs::write(root.join("Tests.md"), &test_author).unwrap();
         let product_items = if language == "fsharp" { r#"<Compile Include="Code.fs" />"# } else { "" };
         let test_items = if language == "fsharp" { r#"<Compile Include="Checks.fs" />"# }
             else { r#"<Compile Remove="Product/**/*.vb" />"# };
@@ -825,9 +828,29 @@ End Class
             </Project>"#
         )).unwrap();
 
-        let discovery = dispatch(&root, req(json!({"action":"discover","path":".","language":language}))).await.unwrap();
+        let discovery = dispatch(&root, req(json!({"action":"discover","path":".","language":language,"source_locations":false}))).await.unwrap();
         assert_eq!(discovery["language"], language);
         assert_eq!(discovery["tests"].as_array().unwrap().len(), 2, "{discovery}");
+        #[cfg(unix)]
+        {
+            let locations = dispatch(&root, req(json!({
+                "action":"discover-source","path":".","language":language
+            }))).await.unwrap();
+            assert_eq!(locations["source_state"], "current");
+            assert_eq!(locations["source_hashes"], discovery["source_hashes"]);
+            let rows = locations["tests"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{locations}");
+            for row in rows {
+                assert!(discovery["tests"].as_array().unwrap().iter().any(|listed| listed["id"] == row["id"]));
+                assert_eq!(row["path"], test_file, "{row}");
+                let line = row["line"].as_u64().unwrap();
+                let authored = &locations["mappings"][&test_file][line.to_string()];
+                assert_eq!(authored, &json!({"path":"Tests.md","line":line+2}), "{locations}");
+                let name = row["id"].as_str().unwrap().rsplit('.').next().unwrap();
+                let start = cases.lines().position(|text| text.contains(name)).unwrap() as u64 + 1;
+                assert!((start..=start + 1).contains(&line), "{row}");
+            }
+        }
         let start = dispatch(&root, req(json!({"action":"run","path":".","language":language}))).await.unwrap();
         let run = finished(&root, start["id"].as_str().unwrap()).await;
         assert_eq!(run["status"], "failed", "{run}");
@@ -835,6 +858,10 @@ End Class
         assert_eq!(tests.len(), 2, "{run}");
         let failing = tests.iter().find(|test| test["status"] == "failed").unwrap();
         assert!(failing["id"].as_str().unwrap().ends_with(".Negative"));
+        assert_eq!(failing["path"], test_file, "{failing}");
+        let failure_line = failing["line"].as_u64().unwrap();
+        assert_eq!(run["mappings"][&test_file][failure_line.to_string()],
+            json!({"path":"Tests.md","line":failure_line+2}), "{run}");
         let mappings = run["mappings"][&path].as_object().unwrap();
         assert!(mappings.values().any(|location| location["path"] == "Product.md"), "{run}");
 
