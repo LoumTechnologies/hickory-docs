@@ -22,6 +22,11 @@ local runner with ordinary PHPUnit configuration discovery. Both paths use
 the selected Composer manifest, and the local runner lookup is shared with
 source-gutter testing.
 
+Analyze uses the same installed-tool lookup for PHPStan. It runs the saved
+Composer project's PHPStan configuration and links raw diagnostics to the
+start of the reported line in Problems. PHPStan's raw format gives a line
+number and message for each source finding.
+
 <storycode:copy id="f-087f7a38d451-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -51,8 +56,13 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: php_has_test_suite,
                     command: |_, manifest, source, _| php_test_suite(manifest, source),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, source, _| phpstan_analyze(manifest, source),
                 }],
-                diagnostics: php_syntax_diagnostics,
+                diagnostics: php_project_diagnostics,
                 source_extensions: &["php"],
             }),
             edit: None,
@@ -168,6 +178,33 @@ failure rather than a successful-looking test session.
 
 <storycode:copy id="phpunit-runner">
 
+fn php_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static PHPSTAN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.[pP][hH][pP]):([0-9]+): *(.+)$").unwrap()
+    });
+    let analysis = output.lines().filter_map(|row| {
+        let record = PHPSTAN.captures(row)?;
+        let path = &record[1];
+        let line = record[2].parse::<u32>().ok().filter(|line| *line > 0)?;
+        if !Path::new(path).is_absolute() { return None; }
+        Some(BuildDiagnostic {
+            path: path.into(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            severity: "error".into(), code: String::new(), message: record[3].into(),
+        })
+    });
+    php_syntax_diagnostics(output).into_iter().chain(analysis).take(512).collect()
+}
+
+fn phpstan_analyze(manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Composer analysis project directory")?;
+    let saved: ComposerManifest = serde_json::from_str(source)?;
+    let executable = composer_php_runner(cwd, &saved.config, "phpstan", "PHPStan")?;
+    let mut argv = vec!["php".into(), executable];
+    argv.extend(["analyse", "--error-format=raw", "--no-progress", "--no-interaction"].map(str::to_owned));
+    Ok((cwd.to_owned(), argv).into())
+}
+
 pub fn phpunit_project_command(cwd: &Path) -> anyhow::Result<Vec<String>> {
     let (_, source) = crate::read_project_manifest(cwd, Path::new("composer.json"))?;
     let saved: ComposerManifest = serde_json::from_str(&source)?;
@@ -175,13 +212,18 @@ pub fn phpunit_project_command(cwd: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 fn phpunit_local_runner(cwd: &Path, config: &ComposerConfig) -> anyhow::Result<Vec<String>> {
+    let runner = composer_php_runner(cwd, config, "phpunit", "PHPUnit")?;
+    Ok(vec!["php".into(), runner, "--do-not-cache-result".into(), "--fail-on-empty-test-suite".into()])
+}
+
+fn composer_php_runner(cwd: &Path, config: &ComposerConfig, program: &str, title: &str) -> anyhow::Result<String> {
     use anyhow::Context;
     let vendor = composer_vendor_directory(cwd, config)?;
     let bin = composer_bin_directory(cwd, &vendor, config)?;
-    let runner = bin.join("phpunit").canonicalize().context("Restore the project's local PHPUnit dependency first")?;
-    anyhow::ensure!(runner.starts_with(&cwd) && runner.is_file(), "Use an ordinary PHPUnit runner inside the project");
-    Ok(vec!["php".into(), runner.to_str().context("PHPUnit path must be UTF-8")?.into(),
-        "--do-not-cache-result".into(), "--fail-on-empty-test-suite".into()])
+    let runner = bin.join(program).canonicalize()
+        .with_context(|| format!("Restore the project's local {title} dependency first"))?;
+    anyhow::ensure!(runner.starts_with(cwd) && runner.is_file(), "Use an ordinary {title} runner inside the project");
+    Ok(runner.to_str().with_context(|| format!("{title} path must be UTF-8"))?.into())
 }
 
 fn phpunit_command(root: &Path, file: &Path, name: &str) -> Result<testing::TestCommand, String> {
@@ -535,6 +577,30 @@ fn edit_composer_requirement(_: &Path, manifest: &Path, source: &str, change: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn php_project_analysis_uses_the_configured_local_phpstan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("composer.json");
+        std::fs::write(root.join(manifest), r#"{"config":{"vendor-dir":"deps","bin-dir":"local bin"}}"#).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_analyze);
+        let run = || project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze);
+        assert!(run().is_err());
+        let executable = root.join("local bin/phpstan");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "").unwrap();
+        let plan = run().unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(plan.argv, ["php", executable.to_str().unwrap(), "analyse", "--error-format=raw", "--no-progress", "--no-interaction"]);
+
+        let source = root.join("source with spaces.php");
+        let output = format!("Note: Using configuration file phpstan.neon.\n{}:7:Function missing not found.\n", source.display());
+        let rows = project_build_diagnostics(manifest, &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), (source.to_str().unwrap(), 7, 1));
+    }
 
     #[test]
     fn php_project_test_prefers_scripts_and_binds_the_saved_local_runner() {
