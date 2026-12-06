@@ -639,6 +639,15 @@ and leaves the project tree alone. Problems shows syntax errors with verified
 editor columns, including when a line contains supplementary Unicode
 characters. An error in generated Python can also open its authored Markdown.
 
+**Test** on `pyproject.toml`, `pytest.ini`, or `.pytest.ini` runs pytest
+from the selected project directory. It uses the configured uv interpreter
+when available and passes the selected INI configuration explicitly.
+
+**Test** on a Ruby `Gemfile` runs Bundler with that file. It uses a local
+Rakefile’s test task when present. Otherwise it loads conventional
+`test_*.rb` and `*_test.rb` files under `test/`, skipping nested projects.
+Both languages report suite results in the project terminal.
+
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to
 `dist`. The project terminal shows build progress and backend errors.

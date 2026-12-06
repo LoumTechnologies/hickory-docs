@@ -273,6 +273,7 @@ provider can coexist with Maven's separate POM provider.
 pub static PLUGINS: &[&crate::Plugin] = &[
     &rust::PLUGIN,
     &python::PLUGIN,
+    &python::PYTEST_PROJECTS,
     &LATEX_FORMULA,
     &typescript::PLUGIN,
     &typescript::NPM_ARTIFACTS,

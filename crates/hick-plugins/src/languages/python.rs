@@ -48,7 +48,7 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: python_has_build_backend,
                     command: |_, manifest, _, _| python_pack(manifest),
-                }],
+                }, PYTEST_SUITE],
                 diagnostics: python_syntax_diagnostics,
                 source_extensions: &["py", "pyi"],
             }),
@@ -124,6 +124,30 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+// pytest can own a test suite in a directory without a Python build manifest.
+pub static PYTEST_PROJECTS: Plugin = Plugin {
+    id: "pytest-projects",
+    languages: &[],
+    interfaces: &[
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| matches!(name, "pytest.ini" | ".pytest.ini"),
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                build_available: None,
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                additional_commands: &[PYTEST_SUITE],
+                diagnostics: |_| Vec::new(),
+                source_extensions: &[],
+            }),
+            edit: None,
+        },
+    ],
+};
 // Use the same configured interpreter as source Run and editor services so
 // the syntax check recognizes the project's Python grammar. Its site and
 // startup hooks remain outside the check even in a virtual environment.
@@ -159,15 +183,36 @@ fn python_syntax_check(root: &Path, manifest: &Path) -> anyhow::Result<ManifestC
             || path.join("pyvenv.cfg").is_file()
             || path.join("pyproject.toml").symlink_metadata().is_ok(),
     )?;
-    let executable = match hick_project_env::python_interpreter(cwd, root) {
-        Some(path) => path.into_os_string().into_string()
-            .map_err(|_| anyhow::anyhow!("The project Python interpreter path must be UTF-8"))?,
-        None => "python3".into(),
-    };
+    let executable = project_python(root, cwd)?;
     let argv = std::iter::once(executable)
         .chain(["-I", "-S", "-c", PYTHON_SYNTAX_DRIVER].into_iter().map(str::to_owned))
         .chain(files).collect();
     Ok((cwd.to_owned(), argv).into())
+}
+
+fn project_python(root: &Path, directory: &Path) -> anyhow::Result<String> {
+    match hick_project_env::python_interpreter(directory, root) {
+        Some(path) => path.into_os_string().into_string()
+            .map_err(|_| anyhow::anyhow!("The project Python interpreter path must be UTF-8")),
+        None => Ok("python3".into()),
+    }
+}
+
+const PYTEST_SUITE: AdditionalProjectCommand = AdditionalProjectCommand {
+    operation: ProjectBuildOperation::Test,
+    configurations: None,
+    available: |_| true,
+    command: |root, manifest, _, _| python_test_suite(root, manifest),
+};
+
+fn python_test_suite(root: &Path, manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Python test project directory")?;
+    let mut argv = vec![project_python(root, directory)?, "-m".into(), "pytest".into()];
+    if manifest.extension().is_some_and(|extension| extension == "ini") {
+        argv.extend(["-c".into(), manifest.to_str().context("The pytest config path must be UTF-8")?.into()]);
+    }
+    Ok((directory.to_owned(), argv).into())
 }
 
 // Pack applies only when the saved project declares which backend to run.
@@ -272,7 +317,7 @@ fn python_syntax_build_selects_the_project_and_retains_scalar_columns() {
 
 #[cfg(test)]
 #[test]
-fn python_syntax_build_uses_the_declared_uv_workspace_interpreter() {
+fn python_build_and_test_use_the_declared_uv_workspace_interpreter() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let member = root.join("package");
@@ -298,6 +343,19 @@ fn python_syntax_build_uses_the_declared_uv_workspace_interpreter() {
     assert_eq!(plan.argv[0], python.to_str().unwrap());
     assert_eq!(&plan.argv[1..4], ["-I", "-S", "-c"]);
     assert_eq!(&plan.argv[5..], ["./module.py"]);
+    assert!(reading.can_test);
+    let test = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
+    assert_eq!(test.cwd, member);
+    assert_eq!(test.argv, [python.to_str().unwrap(), "-m", "pytest"]);
+
+    let ini = Path::new("package/.pytest.ini");
+    std::fs::write(root.join(ini), "[pytest]\ntestpaths = checks\n").unwrap();
+    let config = project_membership(&root, ini).unwrap();
+    assert!(config.can_test && !config.can_build);
+    let test = project_members_build_operation(&root, ini, &config.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
+    assert_eq!(test.argv, [python.to_str().unwrap(), "-m", "pytest", "-c", root.join(ini).to_str().unwrap()]);
+    std::fs::write(root.join(ini), "[pytest]\n").unwrap();
+    assert!(project_members_build_operation(&root, ini, &config.manifest_hash, None, ProjectBuildOperation::Test).is_err());
 
     std::fs::write(&owner, "[tool.uv.workspace]\nmembers = [\"other\"]\n").unwrap();
     let plan = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();

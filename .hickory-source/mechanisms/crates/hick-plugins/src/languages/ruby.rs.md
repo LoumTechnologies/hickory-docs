@@ -18,6 +18,11 @@ saved Ruby files with the interpreter's syntax-only mode. It never loads the
 Gemfile or starts Bundler. The existing build report checks each saved location
 before presenting it in Problems.
 
+The Gemfile's Test action uses Bundler and pins it to the same saved Gemfile.
+A local Rakefile can define the test task. Without a Rakefile, load the
+conventionally named files in `test/` together so Minitest can report the
+suite in one run. Keep nested Ruby projects outside that fallback scan.
+
 The Minitest provider runs the selected saved Ruby file. Re-read that file
 before planning so the filter must still identify one declared method.
 Minitest accepts the class-qualified name as a literal argument, which
@@ -53,7 +58,12 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|_, manifest, _, _| ruby_syntax_check(manifest)),
                 rebuild: None,
                 clean: None,
-                additional_commands: &[],
+                additional_commands: &[AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, _, _| ruby_test_suite(manifest),
+                }],
                 diagnostics: ruby_syntax_diagnostics,
                 source_extensions: &["rb"],
             }),
@@ -178,6 +188,36 @@ fn ruby_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
     Ok((cwd.to_owned(), argv).into())
 }
 
+fn ruby_test_suite(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Ruby test project directory")?;
+    let mut argv = vec!["bundle".into(), "exec".into()];
+    let rakefile = ["Rakefile", "rakefile", "Rakefile.rb", "rakefile.rb"].into_iter()
+        .find(|name| directory.join(name).symlink_metadata().is_ok());
+    if let Some(rakefile) = rakefile {
+        anyhow::ensure!(directory.join(rakefile).symlink_metadata()?.is_file(),
+            "Ruby Test requires an ordinary Rakefile in the selected project");
+        argv.extend(["rake", "--rakefile", rakefile, "test"].map(str::to_owned));
+    } else {
+        let test_directory = directory.join("test");
+        let files = super::saved_syntax_paths(directory, "Ruby",
+            |path| path.starts_with(&test_directory) && path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_test.rb") || (name.starts_with("test_") && name.ends_with(".rb"))),
+            |path| !path.starts_with(&test_directory) || path.join("Gemfile").symlink_metadata().is_ok(),
+        ).context("Ruby Test needs a Rakefile with a test task or saved test files in test/")?;
+        // Minitest reads ARGV during autorun. Remove the loader's file arguments first.
+        let loader = "paths = ARGV.dup; ARGV.clear; paths.each { |path| require File.expand_path(path) }";
+        argv.extend(["ruby", "-Itest", "-e", loader, "--"].map(str::to_owned));
+        argv.extend(files);
+    }
+    let gemfile = manifest.to_str().context("The Gemfile path must be UTF-8")?;
+    Ok(ManifestCommand {
+        cwd: directory.to_owned(),
+        argv,
+        env: vec![("BUNDLE_GEMFILE".into(), gemfile.into())],
+    })
+}
+
 fn ruby_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     output.lines().filter_map(|row| {
         let row = row.trim();
@@ -286,6 +326,33 @@ mod tests {
         let rows = gemspec_pack_diagnostics("Invalid gemspec in [./-with spaces.gemspec]: ./-with spaces.gemspec:2: syntax errors found");
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line), ("-with spaces.gemspec", 2));
+    }
+
+    #[test]
+    fn ruby_test_uses_rake_or_conventional_owned_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("Gemfile");
+        std::fs::write(root.join(manifest), "gem 'minitest'\n").unwrap();
+        std::fs::create_dir_all(root.join("test/nested")).unwrap();
+        for file in ["test/test_first.rb", "test/with spaces_test.rb", "test/test_helper_disabled.txt",
+            "test/support.rb", "test/nested/Gemfile", "test/nested/test_neighbor.rb"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test);
+        let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test);
+        let fallback = plan().unwrap();
+        assert_eq!(fallback.cwd, root);
+        assert_eq!(&fallback.argv[..5], ["bundle", "exec", "ruby", "-Itest", "-e"]);
+        assert_eq!(&fallback.argv[7..], ["./test/test_first.rb", "./test/with spaces_test.rb"]);
+        assert_eq!(fallback.env, [("BUNDLE_GEMFILE".into(), root.join(manifest).to_str().unwrap().into())]);
+
+        std::fs::write(root.join("Rakefile"), "task :test\n").unwrap();
+        let rake = plan().unwrap();
+        assert_eq!(rake.argv, ["bundle", "exec", "rake", "--rakefile", "Rakefile", "test"]);
+        std::fs::write(root.join(manifest), "").unwrap();
+        assert!(plan().is_err());
     }
 
     #[test]
