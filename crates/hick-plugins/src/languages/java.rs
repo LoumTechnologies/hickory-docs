@@ -113,6 +113,11 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Test),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: maven_declares_checkstyle,
+                    command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Analyze),
                 }],
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
@@ -313,6 +318,22 @@ fn edit_maven_modules(
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
 }
 
+fn maven_declares_checkstyle(source: &str) -> bool {
+    let Ok(document) = maven_document(source) else { return false };
+    maven_children(document.root_element(), "build").any(|build| {
+        std::iter::once(build).chain(maven_children(build, "pluginManagement"))
+            .flat_map(|section| maven_children(section, "plugins"))
+            .flat_map(|plugins| maven_children(plugins, "plugin"))
+            .any(|plugin| {
+                let artifact = maven_children(plugin, "artifactId").next()
+                    .and_then(|node| node.text()).map(str::trim);
+                let group = maven_children(plugin, "groupId").next()
+                    .and_then(|node| node.text()).map(str::trim);
+                artifact == Some("maven-checkstyle-plugin") && matches!(group, None | Some("org.apache.maven.plugins"))
+            })
+    })
+}
+
 fn maven_project_command(root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation)
     -> anyhow::Result<ManifestCommand>
 {
@@ -331,10 +352,30 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         ProjectBuildOperation::Pack => &["package"],
         ProjectBuildOperation::Publish => anyhow::bail!("Maven Publish is unavailable through project builds"),
         ProjectBuildOperation::Test => &["test"],
-        ProjectBuildOperation::Analyze => anyhow::bail!("This Maven manifest does not expose Analyze"),
+        ProjectBuildOperation::Analyze => &[
+            "--fail-at-end", "-Dcheckstyle.consoleOutput=true", "org.apache.maven.plugins:maven-checkstyle-plugin:check",
+        ],
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
+}
+
+fn maven_checkstyle_diagnostic(row: &str) -> Option<BuildDiagnostic> {
+    static CONSOLE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^\[(ERROR|WARNING|WARN|INFO)\] (.+?\.java):([0-9]+)(?::([0-9]+))?: (.+) \[([a-zA-Z0-9_]+)\]$").unwrap()
+    });
+    let record = CONSOLE.captures(row)?;
+    let path = &record[2];
+    if !Path::new(path).is_absolute() { return None; }
+    let line = record[3].parse::<u32>().ok().filter(|line| *line > 0)?;
+    let reported_column = record.get(4).and_then(|value| value.as_str().parse::<u32>().ok());
+    let column = reported_column.filter(|column| *column > 0);
+    Some(BuildDiagnostic {
+        path: path.into(), line, column: column.unwrap_or(1),
+        column_unit: if column.is_some() { BuildColumnUnit::UnicodeScalarWithoutTabs } else { BuildColumnUnit::Utf16 },
+        severity: match &record[1] { "ERROR" => "error", "INFO" => "info", _ => "warning" }.into(),
+        code: record[6].into(), message: record[5].into(),
+    })
 }
 
 fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -347,8 +388,20 @@ fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     let mut rows = std::collections::BTreeSet::new();
     for line in output.lines() {
         let line = ANSI.replace_all(line, "");
+        if let Some(row) = maven_checkstyle_diagnostic(&line) {
+            rows.insert(row);
+            if rows.len() == 512 { break; }
+            continue;
+        }
         let Some(record) = ROW.captures(&line) else { continue };
         let (Ok(line), Ok(column)) = (record[3].parse(), record[4].parse()) else { continue };
+        // The Checkstyle summary can repeat console findings using a module-relative path.
+        let summary = record[5].strip_prefix('(').and_then(|detail| detail.split_once(") "))
+            .and_then(|(_, detail)| detail.split_once(": "));
+        if summary.is_some_and(|(code, message)| rows.iter().any(|row| {
+            row.code == code && row.message == message && row.line == line && row.column == column
+                && Path::new(&row.path).ends_with(&record[2])
+        })) { continue; }
         rows.insert(BuildDiagnostic {
             path: record[2].into(), line, column, column_unit: BuildColumnUnit::Utf16WithTabStops,
             severity: if &record[1] == "ERROR" { "error" } else { "warning" }.into(),
@@ -999,6 +1052,31 @@ mod tests {
         for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack, ProjectBuildOperation::Test] {
             assert!(command(operation).is_err());
         }
+    }
+
+    #[test]
+    fn maven_analysis_binds_checkstyle_to_the_saved_pom() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("pom.xml");
+        let source = "<project xmlns='http://maven.apache.org/POM/4.0.0'><build><pluginManagement><plugins><plugin><artifactId>maven-checkstyle-plugin</artifactId></plugin></plugins></pluginManagement></build></project>";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_analyze);
+        let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(&plan.argv[5..], ["--fail-at-end", "-Dcheckstyle.consoleOutput=true",
+            "org.apache.maven.plugins:maven-checkstyle-plugin:check"]);
+        std::fs::write(root.join(manifest), "<project/>").unwrap();
+        assert!(!project_membership(&root, manifest).unwrap().can_analyze);
+
+        let file = root.join("src/with spaces.java");
+        let output = format!("[ERROR] {}:1:59: Missing braces. [NeedBraces]\n[ERROR] src/with spaces.java:[1,59] (blocks) NeedBraces: Missing braces.\n", file.display());
+        let rows = project_build_diagnostics(manifest, &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (file.to_str().unwrap(), 59, "NeedBraces"));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalarWithoutTabs);
     }
 
     #[test]

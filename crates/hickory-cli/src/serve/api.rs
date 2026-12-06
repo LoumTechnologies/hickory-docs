@@ -885,6 +885,7 @@ fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins:
     let text = std::str::from_utf8(source).ok()?;
     let line = text.split('\n').nth(line.checked_sub(1)? as usize)?.trim_end_matches('\r');
     let index = column.checked_sub(1)? as usize;
+    if unit == BuildColumnUnit::UnicodeScalarWithoutTabs && line.contains('\t') { return None; }
     let offset = if unit == BuildColumnUnit::AsciiLine {
         // Native compilers may report display or byte columns. On a printable
         // ASCII row the standard one-based coordinates coincide.

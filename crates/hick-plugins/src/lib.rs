@@ -1034,6 +1034,7 @@ pub struct ProjectBuildConfiguration {
 pub enum BuildColumnUnit {
     Utf16,
     UnicodeScalar,
+    UnicodeScalarWithoutTabs,
     Utf8Byte,
     Utf16WithTabStops,
     AsciiLine,

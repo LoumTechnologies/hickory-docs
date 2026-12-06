@@ -18,9 +18,11 @@ fn file_tree_lists_hidden_project_manifests_but_not_other_dotfiles() {
 
 #[test]
 fn build_columns_use_utf16_only_for_valid_saved_positions() {
-    use hick_plugins::BuildColumnUnit::{UnicodeScalar, Utf8Byte};
+    use hick_plugins::BuildColumnUnit::{UnicodeScalar, UnicodeScalarWithoutTabs, Utf8Byte};
     let source = "first\r\n😀x\r\n".as_bytes();
     assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalar), Some(3));
+    assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalarWithoutTabs), Some(3));
+    assert_eq!(build_utf16_column(b"indent\ttarget", 1, 9, UnicodeScalarWithoutTabs), None);
     assert_eq!(build_utf16_column(source, 2, 3, UnicodeScalar), Some(4));
     assert_eq!(build_utf16_column(source, 2, 4, UnicodeScalar), None);
     assert_eq!(build_utf16_column(source, 2, 5, Utf8Byte), Some(3));
