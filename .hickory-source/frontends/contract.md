@@ -2190,6 +2190,11 @@ a language server. Chromium opened an indented C# example and reached the
 method name inside the fence. The editor frame and saved bytes stayed exact,
 and the action created no generated source file.
 
+Java, Kotlin, Ruby and Lua use their registered local grammars for File
+Outline. Chromium showed declarations from all four languages in one
+Markdown document and followed the Lua function entry to its exact name,
+preserving the editor frame and saved text.
+
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the
 rename to drafts and coordinated Undo restored both original texts. Its plain

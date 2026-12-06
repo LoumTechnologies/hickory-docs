@@ -106,17 +106,18 @@ fn parse_candidate_tree(source: &str, grammar: &tree_sitter::Language) -> Result
         .parse(source, None)
         .ok_or_else(|| "Source test analysis timed out. Use runner discovery or narrow the file.".into())
 }
-fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateScan, String> {
-    let Some(crate::Interface::Structure { grammar, .. }) =
+fn source_grammar(language: &str) -> Result<tree_sitter::Language, String> {
+    if let Some(crate::Interface::Structure { grammar, .. }) =
         crate::registry().interface(language, crate::InterfaceKind::Structure)
-    else {
-        return Err(format!(
-            "No source grammar for {language}. Use runner discovery."
-        ));
-    };
-    let grammar = grammar(language)
-        .ok_or_else(|| format!("No source grammar for {language}. Use runner discovery."))?;
-    scan_grammar(source, &grammar, extract)
+        && let Some(grammar) = grammar(language)
+    {
+        return Ok(grammar);
+    }
+    Err(format!("No source grammar for {language}. Use runner discovery."))
+}
+
+fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateScan, String> {
+    scan_grammar(source, &source_grammar(language)?, extract)
 }
 fn scan_grammar(source: &str, grammar: &tree_sitter::Language, extract: Extractor) -> Result<CandidateScan, String> {
     let tree = parse_candidate_tree(source, grammar)?;
@@ -229,8 +230,8 @@ pub fn bats(_language: &str, source: &str) -> Result<CandidateScan, String> {
     finish(source, found, false, vec!["Static Bats declarations only. Dynamically registered cases need runner discovery.".into()])
 }
 
-pub fn lua(_language: &str, source: &str) -> Result<CandidateScan, String> {
-    scan_grammar(source, &tree_sitter_lua::LANGUAGE.into(), |node, source| {
+pub fn lua(language: &str, source: &str) -> Result<CandidateScan, String> {
+    syntax(language, source, |node, source| {
         let label = busted_call(node, source, "it")?;
         let mut names = vec![label];
         let mut owner = node.parent()?;
@@ -250,8 +251,8 @@ pub fn lua(_language: &str, source: &str) -> Result<CandidateScan, String> {
     })
 }
 
-pub fn ruby(_language: &str, source: &str) -> Result<CandidateScan, String> {
-    scan_grammar(source, &tree_sitter_ruby::LANGUAGE.into(), |node, source| {
+pub fn ruby(language: &str, source: &str) -> Result<CandidateScan, String> {
+    syntax(language, source, |node, source| {
         if node.kind() != "method" {
             return None;
         }
@@ -836,12 +837,12 @@ and dynamic tests still use Gradle's runner semantics.
 
 <ui:copy id="test-source-jvm-candidates">
 pub fn jvm(language: &str, source: &str) -> Result<CandidateScan, String> {
-    let (grammar, package_node, import_node, method_node) = match language {
-        "java" => (tree_sitter_java::LANGUAGE.into(), "package_declaration", "import_declaration", "method_declaration"),
-        "kotlin" => (tree_sitter_kotlin_ng::LANGUAGE.into(), "package_header", "import", "function_declaration"),
+    let (package_node, import_node, method_node) = match language {
+        "java" => ("package_declaration", "import_declaration", "method_declaration"),
+        "kotlin" => ("package_header", "import", "function_declaration"),
         _ => return Err("Choose a Java or Kotlin test source".into()),
     };
-    let tree = parse_candidate_tree(source, &grammar)?;
+    let tree = parse_candidate_tree(source, &source_grammar(language)?)?;
     let root = tree.root_node();
     let mut cursor = root.walk();
     let package = root.named_children(&mut cursor).find(|node| node.kind() == package_node)

@@ -4,6 +4,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "lua",
     languages: &["lua"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["lua"],
+            language: |_| "lua",
+            grammar: |_| Some(tree_sitter_lua::LANGUAGE.into()),
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("lua", "lua", crate::routing::Highlight::Editor)],

@@ -4,6 +4,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "ruby",
     languages: &["ruby"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["ruby"],
+            language: |_| "ruby",
+            grammar: |_| Some(tree_sitter_ruby::LANGUAGE.into()),
+        },
         Interface::Project {
             markers: &["Gemfile"],
         },

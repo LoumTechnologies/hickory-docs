@@ -18,6 +18,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "kotlin",
     languages: &["kotlin"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["kotlin"],
+            language: |_| "kotlin",
+            grammar: |_| Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+        },
         Interface::Project {
             markers: &["build.gradle.kts"],
         },

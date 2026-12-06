@@ -106,8 +106,11 @@ fn parser_for(language: &str) -> Option<Parser> {
 fn definition_kind(node_kind: &str) -> Option<&'static str> {
     Some(match node_kind {
         "function_definition" | "function_declaration" | "function_item" => "function",
-        "class_definition" | "class_declaration" => "class",
-        "method_definition" | "method_declaration" => "method",
+        "class_definition" | "class_declaration" | "class" => "class",
+        "module" => "module",
+        "object_declaration" => "object",
+        "method_definition" | "method_declaration" | "method" | "singleton_method" => "method",
+        "constructor_declaration" | "compact_constructor_declaration" => "constructor",
         "struct_item" | "struct_declaration" => "struct",
         "record_declaration" => "record",
         "property_declaration" => "property",
@@ -116,8 +119,8 @@ fn definition_kind(node_kind: &str) -> Option<&'static str> {
         "enum_item" | "enum_declaration" => "enum",
         "trait_item" => "trait",
         "impl_item" => "impl",
-        "interface_declaration" => "interface",
-        "type_alias_declaration" | "type_item" => "type",
+        "interface_declaration" | "annotation_type_declaration" => "interface",
+        "type_alias_declaration" | "type_alias" | "type_item" => "type",
         "const_item" | "static_item" => "const",
         _ => return None,
     })
@@ -136,8 +139,17 @@ fn name_node(node: Node<'_>) -> Option<Node<'_>> {
     if let Some(name) = node.child_by_field_name("name") {
         return Some(name);
     }
+    if node.kind() == "type_alias" {
+        return node.child_by_field_name("type");
+    }
     let mut cursor = node.walk();
-    node.named_children(&mut cursor).find(|child| child.kind() == "identifier")
+    let declaration = if node.kind() == "property_declaration" {
+        node.named_children(&mut cursor).find(|child| child.kind() == "variable_declaration")?
+    } else {
+        node
+    };
+    let mut cursor = declaration.walk();
+    declaration.named_children(&mut cursor).find(|child| child.kind().contains("identifier"))
 }
 
 pub fn supports_outline(language: &str) -> bool {
@@ -183,19 +195,8 @@ pub fn outline(language: &str, source: &str) -> Option<Vec<OutlineEntry>> {
 }
 
 /// The identifier a definition node names.
-fn name_of<'a>(node: Node<'a>, source: &'a str) -> Option<String> {
-    // Every grammar here puts the declared name in a `name` field; falling
-    // back to the first identifier child covers the few that do not.
-    if let Some(child) = node.child_by_field_name("name") {
-        return Some(source[child.byte_range()].to_string());
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind().contains("identifier") {
-            return Some(source[child.byte_range()].to_string());
-        }
-    }
-    None
+fn name_of(node: Node<'_>, source: &str) -> Option<String> {
+    Some(source.get(name_node(node)?.byte_range())?.to_owned())
 }
 
 fn call_reference(node: Node<'_>, source: &str, language: &str) -> Option<Reference> {
@@ -412,6 +413,27 @@ class Report:
         .unwrap();
         assert_eq!(ts.language, "typescript");
         assert!(ts.definitions.iter().any(|d| d.name == "helper"));
+    }
+
+    #[test]
+    fn offline_outline_uses_registered_java_kotlin_ruby_and_lua_grammars() {
+        let fixtures: &[(&str, &str, &[(&str, &str)])] = &[
+            ("java", "class Example { Example() {} void run() {} }", &[("Example", "class"), ("Example", "constructor"), ("run", "method")]),
+            ("kotlin", "typealias Label = String\nobject Example { val title: Label = \"x\"; fun run() {} }", &[("Label", "type"), ("Example", "object"), ("title", "property"), ("run", "function")]),
+            ("ruby", "module Example\n  def self.run; end\n  def instance?; end\nend", &[("Example", "module"), ("run", "method"), ("instance?", "method")]),
+            ("lua", "function Example.run() end\nlocal function helper() end", &[("Example.run", "function"), ("helper", "function")]),
+        ];
+        for &(language, source, expected) in fixtures {
+            let entries = outline(language, source).unwrap();
+            let actual = entries.iter().map(|item| (item.name.as_str(), item.kind)).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{language}");
+            for entry in entries {
+                let line = source.lines().nth(entry.start.0 as usize).unwrap();
+                let selected = line.encode_utf16().skip(entry.start.1 as usize)
+                    .take((entry.end.1 - entry.start.1) as usize).collect::<Vec<_>>();
+                assert_eq!(String::from_utf16(&selected).unwrap(), entry.name, "{language}");
+            }
+        }
     }
 
     #[test]

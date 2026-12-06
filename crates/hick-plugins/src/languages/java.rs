@@ -4,6 +4,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "java",
     languages: &["java"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["java"],
+            language: |_| "java",
+            grammar: |_| Some(tree_sitter_java::LANGUAGE.into()),
+        },
         Interface::Project {
             markers: &["pom.xml", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"],
         },

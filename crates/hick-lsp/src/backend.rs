@@ -1231,6 +1231,8 @@ impl HickBackend {
                     let kind = match item.kind {
                         "class" | "record" => SymbolKind::CLASS,
                         "struct" => SymbolKind::STRUCT,
+                        "constructor" => SymbolKind::CONSTRUCTOR,
+                        "module" => SymbolKind::MODULE,
                         "property" => SymbolKind::PROPERTY,
                         "event" => SymbolKind::EVENT,
                         "function" | "delegate" => SymbolKind::FUNCTION,
