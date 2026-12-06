@@ -140,7 +140,7 @@ Measurement rows, source ownership and reported results remain separate. Use the
 
 <storycode:copy id="coverage-surface-source-projection">
   const supported=coverageRunners.includes(language);
-  const canDiscover = supported && language !== "bats";
+  const canDiscover = supported;
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
   const canRerun = failed.length > 0 && (selected?.language !== "bats" ||
     failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
@@ -233,7 +233,7 @@ Retain run/checkpoint history, measurement denominators, branch-data limits, raw
         {selected.mode === "manual" && <div className="coverage-controls"><label>Manual workflow verdict<select value={verdict} onChange={e => setVerdict(e.target.value)}>{["passed", "failed", "partial", "blocked", "untested"].map(v => <option key={v}>{v}</option>)}</select></label><label>Observation / prerequisites<textarea value={notes} onChange={e => setNotes(e.target.value)} /></label><button className="btn" disabled={pending || !!active} title={pending ? "An operation is already in progress." : !!active ? "Stop active coverage collection before recording a verdict." : undefined} onClick={() => { void act("annotate", { verdict, notes }); }}>Record manual verdict</button><p>Recorded verdict: {selected.manual_verdict ?? "none"}</p></div>}
       </>}
       <details open><summary>Test discovery and results ({results.length})</summary>
-        {!selected&&discovered.length>0&&<p>{discovery?`Runner listing from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
+        {!selected&&discovered.length>0&&<p>{discovery?`${discovery.discovery==="source"?"Saved declarations":"Runner listing"} from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
         {results.length===0&&<p>No individual test results available.</p>}{results.map((test,index)=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={`${test.id}:${index}`}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;

@@ -78,6 +78,12 @@ def prepare_bats_coverage(root):
 
 def check_bats_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
+    listing = driver.act("coverage-discover", language="bats", test="positive [branch]")
+    assert "Saved declarations" in listing and "discovered · positive b" in listing, listing
+    driver.act("coverage-case-source", path="spec/choice.bats", line=1, test="discovered · positive [branch]")
+    fixture.eventually(lambda: driver.act("editor-position", path="spec/choice.bats")["head"], 0)
+    driver.act("file-command", command="Open File", path=path)
+    driver.act("coverage-open")
     driver.act("coverage-project-groups", language="bats", group="selected")
     result = driver.act("coverage-run-group", group="selected")
     assert "bats-kcov" in result and "executable lines covered" in result, result

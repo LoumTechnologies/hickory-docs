@@ -49,19 +49,26 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let held=std::fs::File::open(project)?;
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
-    let mut command = commands::discovery(project, language)?;
-    if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
-    let artifacts=commands::PrivateArtifacts::new()?;
-    if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
     let before = snapshot(root)?;
     scope.check(root).map_err(anyhow::Error::msg)?;
-    let output = runner::execute_held(&command, project, None,Some(&held),Some(artifacts.path())).await?;
-    ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
-    artifacts.check()?;
+    let (mut tests, output, kind) = if uses_bats_kcov(language) {
+        // Bats has no public case-listing output. The declaration scanner
+        // reads saved files without loading Bash code or running test bodies.
+        (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
+    } else {
+        let mut command = commands::discovery(project, language)?;
+        if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
+        let artifacts=commands::PrivateArtifacts::new()?;
+        if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
+        let output = runner::execute_held(&command, project, None,Some(&held),Some(artifacts.path())).await?;
+        ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
+        artifacts.check()?;
+        (results::discover(language, &output.text, &metadata), output.text, "runner")
+    };
     let original=scope.check(root).is_ok();
     let after = if original{snapshot(root)?}else{BTreeMap::new()};
-    let mut tests = results::discover(language, &output.text, &metadata);
-    if original{source_paths(root, project, &mut tests);}else{for test in &mut tests{test.path=None;test.line=None;}}
+    if !original{for test in &mut tests{test.path=None;test.line=None;}}
+    else if kind == "runner"{source_paths(root, project, &mut tests);}
     if uses_busted_luacov(language) {
         exact::qualify("busted-luacov", &mut tests);
     } else if matches!(language, "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact")
@@ -75,7 +82,7 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         &json!({"version":1,"workspace":workspace,"project":project,"language":language,"sources":before,"tests":tests.iter().map(|test|(&test.id,&test.path,&test.line)).collect::<Vec<_>>()}),
     )?);
     Ok(
-        json!({"version":1,"tests":tests,"output":output.text,"metadata":metadata,"project":project,"language":language,"discovery":"runner","source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"workspace_id":workspace,"fingerprint":fingerprint}),
+        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"workspace_id":workspace,"fingerprint":fingerprint}),
     )
 }
 #[cfg(test)]

@@ -244,32 +244,54 @@ fn bats_fixture_failures_preserve_observed_cases_without_inventing_results() {
     assert!(parse_bats("1..2\nsuite x.bats\nbegin 2 b\nok 2 b\n", &metadata).is_err());
 }
 
-pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
+// Use the same bounded, snapshot-checked declarations for navigation from a
+// native result and for the source listing before any runner is launched.
+fn bats_declarations(root: &Path, path: &str, expected: &str) -> Option<BTreeMap<String, Vec<u32>>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let file = std::fs::File::open(safe_path(root, path).ok()?).ok()?;
+    let mut source = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut source).ok()?;
+    if source.len() as u64 > LIMIT || format!("{:x}", Sha256::digest(source.as_bytes())) != expected {
+        return None;
+    }
+    let facts = hick_plugins::testing::candidates::detect("bats", &source).ok()?;
+    let mut names = BTreeMap::<String, Vec<u32>>::new();
+    for candidate in facts.candidates {
+        if let Some(name) = candidate.name_filter {
+            names.entry(name).or_default().push(candidate.line);
+        }
+    }
+    Some(names)
+}
+
+pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
     let mut declarations = BTreeMap::new();
     for case in tests {
         let Some(path) = &case.path else { continue; };
         let names = declarations.entry(path.clone()).or_insert_with(|| {
-            let read = || -> Option<BTreeMap<String, Vec<u32>>> {
-                let file = std::fs::File::open(safe_path(root, path).ok()?).ok()?;
-                let mut source = String::new();
-                file.take(2 * 1024 * 1024 + 1).read_to_string(&mut source).ok()?;
-                let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
-                if hashes.get(path) != Some(&hash) { return None; }
-                let facts = hick_plugins::testing::candidates::detect("bats", &source).ok()?;
-                let mut names = BTreeMap::<String, Vec<u32>>::new();
-                for candidate in facts.candidates {
-                    if let Some(name) = candidate.name_filter {
-                        names.entry(name).or_default().push(candidate.line);
-                    }
-                }
-                Some(names)
-            };
-            read().unwrap_or_default()
+            hashes.get(path).and_then(|hash| bats_declarations(root, path, hash)).unwrap_or_default()
         });
         case.line = names.get(&case.id).filter(|lines| lines.len() == 1).map(|lines| lines[0]);
     }
+}
+
+pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
+    let mut tests = Vec::new();
+    for (path, hash) in hashes.iter().filter(|(path, _)| path.ends_with(".bats") && root.join(path).starts_with(project)) {
+        let names = bats_declarations(root, path, hash)
+            .with_context(|| format!("Cannot read saved Bats declarations in {path}. Refresh the listing and retry."))?;
+        for (name, lines) in names {
+            ensure!(tests.len().saturating_add(lines.len()) <= 4096, "Bats listing exceeds 4096 cases. Select a smaller project.");
+            for line in lines {
+                tests.push(test(name.clone(), "discovered", String::new(), Some(path.clone()), Some(line), metadata));
+            }
+        }
+    }
+    tests.sort_by(|left, right| (&left.path, left.line).cmp(&(&right.path, right.line)));
+    exact::qualify("bats-kcov", &mut tests);
+    Ok(tests)
 }
 
 pub(super) fn parse(

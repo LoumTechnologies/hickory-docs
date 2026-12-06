@@ -61,7 +61,9 @@ Bats test files offer source test actions through the shared runner. The static
 detector recognizes quoted `@test` descriptions and Bash functions marked
 `# @test`. A Chromium replay selected a test with regular-expression
 punctuation from a Markdown-authored file, excluded the sibling bodies, and
-preserved the saved Bash test and the editor geometry.
+preserved the saved Bash test and the editor geometry. The coverage panel
+can list saved Bats declarations and open their source lines before any Bash
+code runs. Runtime registrations and runner filtering are outside that listing.
 
 With Bats and Kcov installed on the engine host, the coverage panel can run
 saved Bats tests and retain outcomes alongside Bash line reachability. A
