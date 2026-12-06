@@ -1545,6 +1545,8 @@ pub enum CoverageProvider {
     GoCoverprofile,
 }
 
+pub use csharp::test_project as dotnet_source_test_project;
+
 pub fn dotnet_project_extension(language: &str) -> Option<&'static str> {
     match language {
         "csharp" => Some("csproj"),

@@ -272,6 +272,58 @@ async fn bind_mtp_locations(
     Ok(false)
 }
 
+/// Resolve a saved gutter declaration against the same native IDs the
+/// coverage panel uses. A provider without verified identities cannot run a
+/// broader filter in place of the selected declaration.
+#[cfg(unix)]
+pub(crate) async fn mtp_source_run(
+    root: &Path, candidate: &crate::serve::source_tests::Candidate,
+    scope: &crate::serve::resource_inputs::RootIdentity,
+) -> Result<Option<hick_plugins::ManifestCommand>> {
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    let target = &candidate.target;
+    let (project, manifest) = hick_plugins::dotnet_source_test_project(
+        root, &root.join(&target.path), &target.path,
+    ).map_err(anyhow::Error::msg)?;
+    let manifest = store::relative(root, &manifest);
+    let membership = hick_plugins::project_membership(root, Path::new(&manifest))?;
+    let mut plan = hick_plugins::project_members_build_operation(
+        root, Path::new(&manifest), &membership.manifest_hash, None, hick_plugins::ProjectBuildOperation::Test,
+    )?;
+    if !uses_mtp_runner(&plan.argv) {
+        return Ok(None);
+    }
+    let source = crate::serve::source_tests::saved_source(root, &target.path)
+        .map_err(anyhow::Error::msg)?;
+    ensure!(crate::serve::source_tests::digest(source.as_bytes()) == target.hash,
+        "Saved test source changed during Microsoft Testing Platform selection. Refresh and retry.");
+    let observation = observe(root, &project, &candidate.language, Some(&manifest), scope, None, VstestLocations::Include).await?;
+    ensure!(observation["case_selection"] == "mtp-uid" && observation["source_state"] == "current",
+        "Microsoft Testing Platform did not provide unique saved test identities. Discover runner cases or choose the containing scope.");
+    let hashes: BTreeMap<String, String> = serde_json::from_value(observation["source_hashes"].clone())?;
+    ensure!(hashes.get(&target.path) == Some(&target.hash)
+        && hashes.get(&manifest) == Some(&membership.manifest_hash)
+        && snapshot(root)? == hashes, "Saved source changed during Microsoft Testing Platform selection. Refresh and retry.");
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    let declaration_start = if candidate.language == "csharp" {
+        hick_plugins::testing::candidates::csharp_test_start(&source, target.line, target.character)
+    } else {
+        None
+    };
+    let cases: Vec<TestResult> = serde_json::from_value(observation["tests"].clone())?;
+    let mut matching = cases.iter().filter(|case| {
+        case.path.as_deref() == Some(&target.path)
+            && case.line.is_some_and(|line| line == target.line || Some(line) == declaration_start)
+            && case.runner_name.as_deref() == candidate.name_filter.as_deref()
+    });
+    let selected = matching.next().context("The runner did not identify this saved declaration. Discover runner cases or choose the containing scope.")?;
+    ensure!(matching.next().is_none(), "The saved declaration matches more than one runner case. Discover runner cases to choose one.");
+    let uid = selected.id.strip_prefix("mtp-uid:").context("Missing native test GUID")?;
+    ensure!(results::mtp_case_id(uid).as_ref() == Some(&selected.id), "Invalid native test GUID");
+    plan.argv.extend(["--filter-uid".into(), uid.into()]);
+    Ok(Some(plan))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VstestLocations { Skip, Include, Only }
 

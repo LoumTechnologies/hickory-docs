@@ -222,6 +222,11 @@ result that supplies no source location. Locations
 must point into the saved workspace snapshot. When GUIDs are ambiguous,
 Hickory can still link unique display names to their source.
 The panel displays the native case listing while structured discovery loads.
+On Unix, Run name filter from a saved source declaration can launch an MTP
+case when native discovery identifies one GUID at that declaration. For C#,
+the provider recognizes both the method name and the start of its attributes.
+An unresolved declaration can still use runner discovery or the containing
+project action.
 Unsupported layouts retain the native case listing.
 
 A failed .NET coverage result can open the test's own stack frame when VSTest

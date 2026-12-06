@@ -650,24 +650,43 @@ pub async fn run(
         let candidate_name = candidate.name.clone();
         let target_hash = candidate.target.hash.clone();
         let fingerprint = scan.fingerprint.clone();
-        let admitted = tokio::task::spawn_blocking({
-            let root = state.index.root().to_path_buf();
-            let request = request.clone();
-            move || super::test_debug::admit(&root, &request)
-        }).await.map_err(|error| ApiError::internal(error.to_string()))??;
-        if !admitted.plan.available {
-            return Err(ApiError::unprocessable(admitted.plan.reason.unwrap_or_else(|| "The selected VSTest case is unavailable".into())));
-        }
-        let checked_sources = admitted.binding.checked_sources;
-        let workspace = admitted.launch.workspace.clone();
-        let prepared = crate::test_debug_sessions::prepare_vstest_run(admitted.launch).await
-            .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
-        if state.resource_root.check(state.index.root()).map_err(ApiError::conflict)? != root_lease {
+        let root = state.index.root();
+        let checked = check_saved_sources(root, &scan.source_hashes)?;
+        let (profile, workspace, run_root, scratch, checked_sources) =
+            if let Some(command) = crate::coverage::mtp_source_run(root, candidate, &state.resource_root).await
+                .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?
+            {
+                let cwd = command.cwd.strip_prefix(root)
+                    .map_err(|_| ApiError::unprocessable("The selected test project escaped the workspace"))?;
+                let cwd = if cwd.as_os_str().is_empty() { ".".into() } else { cwd.to_string_lossy().replace('\\', "/") };
+                let profile = crate::launch_profiles::command_profile(
+                    format!("test:mtp:{}", candidate.id), format!("test: {}", candidate.name),
+                    command.argv, cwd, "test gutter",
+                );
+                (profile, root.to_path_buf(), root.to_path_buf(), None, checked)
+            } else {
+                let admitted = tokio::task::spawn_blocking({
+                    let root = root.to_path_buf();
+                    let request = request.clone();
+                    move || super::test_debug::admit(&root, &request)
+                }).await.map_err(|error| ApiError::internal(error.to_string()))??;
+                if !admitted.plan.available {
+                    return Err(ApiError::unprocessable(admitted.plan.reason.unwrap_or_else(|| "The selected VSTest case is unavailable".into())));
+                }
+                let checked_sources = admitted.binding.checked_sources;
+                let workspace = admitted.launch.workspace.clone();
+                let prepared = crate::test_debug_sessions::prepare_vstest_run(admitted.launch).await
+                    .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+                (prepared.profile, workspace, prepared.root, Some(prepared.scratch), checked_sources)
+            };
+        if state.resource_root.check(root).map_err(ApiError::conflict)? != root_lease {
             return Err(ApiError::conflict("Workspace changed before test launch; no test was started."));
         }
+        if check_saved_sources(root, &scan.source_hashes)? != checked_sources {
+            return Err(ApiError::conflict("Saved test contributors changed before launch; refresh before running."));
+        }
         let summary = super::launch_profiles::open_run(
-            &state, &prepared.profile, &workspace, &prepared.root, Some(prepared.scratch),
-            Some(prepared.profile.definition.name.clone()),
+            &state, &profile, &workspace, &run_root, scratch, Some(profile.definition.name.clone()),
         ).map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
         let mut result = json!(summary);
         result["version"] = json!(1);

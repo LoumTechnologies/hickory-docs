@@ -487,6 +487,30 @@ pub fn javascript(language: &str, source: &str) -> Result<CandidateScan, String>
         })
     })
 }
+/// C# source actions are anchored to the method name. Native test discovery
+/// may instead report the start of its attribute list.
+pub fn csharp_test_start(source: &str, line: u32, character: u32) -> Option<u32> {
+    let mut rows = source.split_inclusive('\n');
+    let start: usize = rows.by_ref().take(line.checked_sub(1)? as usize).map(str::len).sum();
+    let row = rows.next()?;
+    let mut column = 0u32;
+    let offset = row.char_indices().find_map(|(byte, ch)| {
+        let matches = column == character;
+        column += ch.len_utf16() as u32;
+        matches.then_some(byte)
+    })?;
+    let byte = start + offset;
+    let tree = parse_candidate_tree(source, &source_grammar("csharp").ok()?).ok()?;
+    let mut node = tree.root_node().named_descendant_for_byte_range(byte, byte + 1)?;
+    loop {
+        if node.kind() == "method_declaration" {
+            return (csharp_test(node, source)?.byte == byte)
+                .then_some(node.start_position().row as u32 + 1);
+        }
+        node = node.parent()?;
+    }
+}
+
 fn csharp_test(node: Node<'_>, source: &str) -> Option<Found> {
     if node.kind() != "method_declaration" {
         return None;

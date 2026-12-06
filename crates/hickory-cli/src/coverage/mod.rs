@@ -2,6 +2,8 @@
 mod exact;
 mod commands;
 mod discovery;
+#[cfg(unix)]
+pub(crate) use discovery::mtp_source_run;
 pub(crate) use runner::{Output, execute, execute_collector_first, execute_report_export};
 mod mapping;
 #[cfg(test)]

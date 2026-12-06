@@ -1991,11 +1991,15 @@ fn test_command(
     let s = |text: &str| text.to_string();
 
     let (dir, project) = test_project(root, file, &rel)?;
-    let mut argv = vec![
-        s("dotnet"),
-        s("test"),
-        project.to_string_lossy().into_owned(),
-    ];
+    let mtp = uses_microsoft_testing_platform(root, &dir).map_err(|error| error.to_string())?;
+    if mtp && !name.is_empty() {
+        return Err("Choose a saved declaration or discover runner cases to run an exact Microsoft Testing Platform case".into());
+    }
+    let mut argv = vec![s("dotnet"), s("test")];
+    if mtp {
+        argv.push(s("--project"));
+    }
+    argv.push(project.to_string_lossy().into_owned());
     if !name.is_empty() {
         argv.push(s("--filter"));
         argv.push(format!("FullyQualifiedName~{name}"));
@@ -2006,7 +2010,7 @@ fn test_command(
         argv,
     })
 }
-fn test_project(
+pub fn test_project(
     root: &std::path::Path,
     file: &std::path::Path,
     rel: &str,

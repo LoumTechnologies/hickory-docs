@@ -18,6 +18,8 @@ Project testing and instrumented manual sessions. UI and MCP use this service.
 mod exact;
 mod commands;
 mod discovery;
+#[cfg(unix)]
+pub(crate) use discovery::mtp_source_run;
 </storycode:copy>
 <a id="f-670d7c0cde38-use_declaration"></a>
 ### `use_declaration`
