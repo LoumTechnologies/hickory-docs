@@ -850,7 +850,7 @@ pub(crate) async fn prepare_vstest_assembly<F>(
     project: &Path,
     scratch: &Path,
     execute: impl Fn(Vec<String>) -> F,
-) -> Result<Vec<String>>
+) -> Result<Option<Vec<String>>>
 where
     F: std::future::Future<Output = Result<String>>,
 {
@@ -872,8 +872,11 @@ where
     let property = |name: &str| -> Result<&str> {
         properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
     };
+    if !property("IsTestProject")?.eq_ignore_ascii_case("true") {
+        return Ok(None);
+    }
     anyhow::ensure!(
-        property("IsTestProject")? == "true" && !property("TargetFramework")?.is_empty()
+        !property("TargetFramework")?.is_empty()
             && property("TargetFrameworks")?.is_empty(),
         "Choose a single-target VSTest project"
     );
@@ -898,7 +901,7 @@ where
     for path in [&helper, &console, &assembly] {
         argv.push(path.to_str().context("VSTest input path must be UTF-8")?.into());
     }
-    Ok(argv)
+    Ok(Some(argv))
 }
 
 #[cfg(unix)]
@@ -917,7 +920,7 @@ async fn prepare_dotnet_argv(
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
         let (stdout, _) = test_preparation_output(command).await?;
         Ok(String::from_utf8(stdout)?)
-    }).await?;
+    }).await?.context("The selected project is not a VSTest project")?;
     let source_bytes = std::fs::read(source)?;
     anyhow::ensure!(
         crate::serve::source_tests::digest(&source_bytes) == expected_hash,

@@ -107,7 +107,9 @@ a link into the saved author when the test is generated from Markdown. A
 failed-only replay captures a new location against the current saved files.
 
 On Unix engine hosts, .NET coverage discovery can link uniquely located
-VSTest cases in a single-target project to their authored declarations.
+VSTest cases in a single-target project or solution to their authored
+declarations. Cases that share a native identity across solution members
+remain unlocated.
 Unsupported layouts retain the native case listing.
 
 A failed .NET coverage result can open the test's own stack frame when VSTest
