@@ -2084,59 +2084,100 @@ fn gradle_catalog_packages(source: &str) -> anyhow::Result<Vec<ProjectPackage>> 
     Ok(packages)
 }
 
+fn gradle_catalog_alias_version_edit(
+    document: &toml_edit::Document<&str>, section: &str, alias: &str, version: &str,
+) -> anyhow::Result<(std::ops::Range<usize>, String)> {
+    use anyhow::{Context, ensure};
+    let entry = document.get(section).and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get(alias)).context("This catalog does not declare that alias")?;
+    let (item, replacement) = if section == "libraries" && let Some(coordinate) = entry.as_str() {
+        let mut parts = coordinate.split(':');
+        let group = parts.next().unwrap_or_default();
+        let artifact = parts.next().unwrap_or_default();
+        let current = parts.next().unwrap_or_default();
+        ensure!(!group.is_empty() && !artifact.is_empty() && !current.is_empty()
+            && parts.next().is_none() && !current.contains("!!") && !version.contains(':'),
+            "Edit this library coordinate directly in the catalog");
+        (entry, format!("{group}:{artifact}:{version}"))
+    } else {
+        let item = entry.as_table_like().and_then(|table| table.get("version"))
+            .context("This alias has no local version to update")?;
+        if let Some(reference) = item.as_table_like().and_then(|table| table.get("ref"))
+            .and_then(toml_edit::Item::as_str) {
+            anyhow::bail!("Review the shared version using versions.{reference}");
+        }
+        ensure!(item.as_str().is_some_and(|current| !current.contains("!!")),
+            "Edit this rich version constraint directly in the catalog");
+        (item, version.to_owned())
+    };
+    let span = item.span().context("The Gradle version has no source position")?;
+    Ok((span, replacement))
+}
+
 fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
     use anyhow::{Context, ensure};
     let (name, version) = match change {
         PackageEdit::Set { name, version } => (name, Some(version.as_str())),
         PackageEdit::Remove { name } => (name, None),
     };
-    let alias = name.strip_prefix("versions.").context("Choose a shared catalog version as versions.<alias>")?;
+    let (section, alias) = name.split_once('.')
+        .filter(|(section, _)| matches!(*section, "versions" | "libraries" | "plugins"))
+        .context("Choose a catalog row using versions.<alias>, libraries.<alias>, or plugins.<alias>")?;
     ensure!(!alias.is_empty() && alias.len() <= 255 && alias.bytes().all(|byte|
         byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)), "Enter a literal Gradle version alias");
-    ensure!(version.is_none_or(|value| !value.trim().is_empty() && value.len() <= 512
+    ensure!(version.is_none_or(|value| !value.trim().is_empty() && value.len() <= 512 && !value.contains("!!")
         && !value.chars().any(char::is_control)), "Enter a literal Gradle version");
     let text = source.trim_start_matches('\u{feff}');
     let document = toml_edit::Document::parse(text)?;
     let table = document.get("versions");
     let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let (range, replacement) = match (version, entry) {
-        (Some(version), Some((_, item))) => {
-            ensure!(item.as_str().is_some(), "Edit this rich version constraint in the catalog");
-            let span = item.span().context("The Gradle version has no source position")?;
-            let replacement = if text[span.clone()].starts_with('\'') && !version.contains('\'') {
-                format!("'{version}'")
-            } else { serde_json::to_string(version)? };
-            (span, replacement)
-        }
-        (Some(version), None) => {
-            let key = serde_json::to_string(alias)?;
-            let value = serde_json::to_string(version)?;
-            let line = format!("{key} = {value}{newline}");
-            if let Some(table) = table {
-                let start = table.as_table().and_then(toml_edit::Table::span)
-                    .context("Add this version directly to its catalog table")?.start;
-                ensure!(text[start..].starts_with("[versions]"), "Add this version directly to its catalog table");
-                match text[start..].find('\n') {
-                    Some(offset) => (start + offset + 1..start + offset + 1, line),
-                    None => (text.len()..text.len(), format!("{newline}{line}")),
-                }
-            } else {
-                let gap = if text.ends_with('\n') { "" } else { newline };
-                (text.len()..text.len(), format!("{gap}{newline}[versions]{newline}{line}"))
+    let literal = |span: std::ops::Range<usize>, value: &str| -> anyhow::Result<_> {
+        let replacement = if text[span.clone()].starts_with('\'') && !value.contains('\'') {
+            format!("'{value}'")
+        } else { serde_json::to_string(value)? };
+        Ok((span, replacement))
+    };
+    let (range, replacement) = if section != "versions" {
+        let version = version.context("Remove this alias directly in the catalog")?;
+        let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version)?;
+        literal(span, &replacement)?
+    } else {
+        match (version, entry) {
+            (Some(version), Some((_, item))) => {
+                ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
+                let span = item.span().context("The Gradle version has no source position")?;
+                literal(span, version)?
             }
+            (Some(version), None) => {
+                let key = serde_json::to_string(alias)?;
+                let value = serde_json::to_string(version)?;
+                let line = format!("{key} = {value}{newline}");
+                if let Some(table) = table {
+                    let start = table.as_table().and_then(toml_edit::Table::span)
+                        .context("Add this version directly to its catalog table")?.start;
+                    ensure!(text[start..].starts_with("[versions]"), "Add this version directly to its catalog table");
+                    match text[start..].find('\n') {
+                        Some(offset) => (start + offset + 1..start + offset + 1, line),
+                        None => (text.len()..text.len(), format!("{newline}{line}")),
+                    }
+                } else {
+                    let gap = if text.ends_with('\n') { "" } else { newline };
+                    (text.len()..text.len(), format!("{gap}{newline}[versions]{newline}{line}"))
+                }
+            }
+            (None, Some((key, item))) => {
+                let saved: toml::Value = toml::from_str(text)?;
+                ensure!(!gradle_catalog_references(&saved).contains_key(&gradle_catalog_alias(alias)),
+                    "Remove the library and plugin references before removing this shared version");
+                ensure!(item.as_str().is_some() && table.and_then(toml_edit::Item::as_table).is_some(),
+                    "Remove this version directly from its catalog table");
+                let start = key.span().context("The Gradle version key has no source position")?.start;
+                let end = item.span().context("The Gradle version has no source position")?.end;
+                (whole_source_line(text, start..end), String::new())
+            }
+            (None, None) => anyhow::bail!("This catalog does not declare that version alias"),
         }
-        (None, Some((key, item))) => {
-            let saved: toml::Value = toml::from_str(text)?;
-            ensure!(!gradle_catalog_references(&saved).contains_key(&gradle_catalog_alias(alias)),
-                "Remove the library and plugin references before removing this shared version");
-            ensure!(item.as_str().is_some() && table.and_then(toml_edit::Item::as_table).is_some(),
-                "Remove this version directly from its catalog table");
-            let start = key.span().context("The Gradle version key has no source position")?.start;
-            let end = item.span().context("The Gradle version has no source position")?.end;
-            (whole_source_line(text, start..end), String::new())
-        }
-        (None, None) => anyhow::bail!("This catalog does not declare that version alias"),
     };
     let mut revised = text.to_owned();
     revised.replace_range(range, &replacement);
@@ -2169,5 +2210,23 @@ fn gradle_catalog_reads_refs_and_guards_shared_version_edits() {
     let (_, added) = edit(&PackageEdit::Set { name: "versions.new".into(), version: "3.0".into() }).unwrap();
     let removed = edit_gradle_catalog_version(&root, manifest, &added, &PackageEdit::Remove { name: "versions.new".into() }).unwrap();
     assert_eq!(removed, source);
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_reviews_a_local_version_without_replacing_the_alias() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[versions]\nshared = '1.2'\n[libraries]\ncore = 'example:core:2.0' # keep\nlinked = { module = 'example:linked', version.ref = 'shared' }\n[plugins]\ntool = { id = 'example.tool', version = '3.0' }\nrich = { id = 'example.rich', version = { strictly = '4.0' } }\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let edit = |name: &str| project_package_edit(&root, manifest, &reading.manifest_hash,
+        &PackageEdit::Set { name: name.into(), version: "5.0".into() });
+    assert_eq!(edit("libraries.core").unwrap().1, source.replace("example:core:2.0", "example:core:5.0"));
+    assert_eq!(edit("plugins.tool").unwrap().1, source.replace("'3.0'", "'5.0'"));
+    assert!(edit("libraries.linked").unwrap_err().to_string().contains("versions.shared"));
+    assert!(edit("plugins.rich").is_err());
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
