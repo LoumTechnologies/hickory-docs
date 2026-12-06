@@ -60,7 +60,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, source, _| php_test_suite(manifest, source),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(COMPOSER_ANALYZE_MODES.map(|(label, _)| ProjectBuildConfiguration {
+                    configurations: Some(|_, _, _| Ok(COMPOSER_ANALYZE_MODES.map(|(label, _)| ProjectBuildConfiguration {
                         configuration: label.into(), platform: "Composer".into(), framework: None,
                     }).into())),
                     available: |_| true,

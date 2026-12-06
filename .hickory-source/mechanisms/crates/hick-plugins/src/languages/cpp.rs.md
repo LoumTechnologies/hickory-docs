@@ -62,17 +62,17 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: None,
                 additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
-                    configurations: Some(cmake_pack_configurations),
+                    configurations: Some(|_, _, source| cmake_pack_configurations("json", source)),
                     available: |source| cmake_pack_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
                     command: cmake_project_pack,
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Test,
-                    configurations: Some(cmake_test_configurations),
+                    configurations: Some(|_, _, source| cmake_test_configurations("json", source)),
                     available: |source| cmake_test_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
                     command: cmake_project_test,
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(cmake_analyze_configurations),
+                    configurations: Some(|_, _, source| cmake_analyze_configurations("json", source)),
                     available: |source| cmake_analyze_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
                     command: cmake_project_analyze,
                 }],

@@ -41,7 +41,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| cargo_workspace_command(root, path, source, &["test", "--no-fail-fast"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![
+                    configurations: Some(|_, _, _| Ok(vec![
                         ProjectBuildConfiguration {
                             configuration: "Formatting".into(), platform: "rustfmt".into(), framework: None,
                         },

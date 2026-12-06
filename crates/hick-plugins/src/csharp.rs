@@ -69,7 +69,7 @@ pub static PLUGIN: Plugin = Plugin {
                     AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Analyze,
                         configurations: Some(dotnet_analyze_configurations),
-                        available: supports_full_dotnet_project_commands,
+                        available: |_| true,
                         command: |root, path, source, configuration| {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Analyze)
                         },
@@ -1053,12 +1053,13 @@ fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<
     else { managed_project_configurations(extension, source) }
 }
 
-fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
-    let mut choices = dotnet_build_configurations(extension, source)?;
-    let members = if is_solution_extension(extension) {
-        solution_members(extension, source)?
-    } else {
-        Vec::new()
+fn dotnet_analyze_configurations(root: &Path, path: &Path, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let mut choices = dotnet_membership_configurations(root, path, source)?;
+    let extension = manifest_extension(path);
+    let members = match extension {
+        "slnf" => solution_filter_members(root, path, source)?,
+        extension if is_solution_extension(extension) => solution_members(extension, source)?,
+        _ => Vec::new(),
     };
     let has_project = |supports: fn(&str) -> bool| {
         supports(extension) || members.iter().any(|member| supports(manifest_extension(Path::new(member))))
@@ -1235,11 +1236,11 @@ fn edit_managed_project_references(
 fn build_managed_project_command(
     root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
 ) -> anyhow::Result<ManifestCommand> {
-    if manifest_extension(path) == "slnf" {
-        return build_solution_filter(root, path, source, configuration, operation);
-    }
     if !is_solution_extension(manifest_extension(path)) {
-        check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
+        check_project_build_members(root, path, source, |root, file, text| {
+            if manifest_extension(file) == "slnf" { solution_filter_members(root, file, text) }
+            else { managed_project_references(text) }
+        })?;
     }
     if operation == ProjectBuildOperation::Analyze && configuration.is_some_and(|choice|
         choice.platform == FANTOMAS_PLATFORM && choice.configuration == FANTOMAS_LABEL)
@@ -1341,9 +1342,13 @@ fn check_fsharp_formatting(root: &Path, path: &Path, source: &str) -> anyhow::Re
     let cwd = path.parent().context("Missing F# project directory")?;
     let directory = cwd.strip_prefix(root)?;
     let extension = manifest_extension(path);
-    let projects = if is_solution_extension(extension) {
-        solution_members(extension, source)?.into_iter()
-            .filter(|entry| manifest_extension(Path::new(entry)) == "fsproj")
+    let projects = if matches!(extension, "sln" | "slnx" | "slnf") {
+        let members = if extension == "slnf" {
+            solution_filter_members(root, path, source)?
+        } else {
+            solution_members(extension, source)?
+        };
+        members.into_iter().filter(|entry| manifest_extension(Path::new(entry)) == "fsproj")
             .map(|entry| {
                 let relative = project_member_path(directory, &entry)?;
                 read_project_manifest(root, Path::new(&relative))
@@ -1526,17 +1531,6 @@ fn edit_solution_filter(root: &Path, filter: &Path, source: &str, change: Projec
                 .context("The solution filter does not select this project")?),
     };
     edit_json_string_array(source, &["solution", "projects"], edit)
-}
-
-fn build_solution_filter(
-    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
-) -> anyhow::Result<ManifestCommand>
-{
-    check_project_build_members(root, path, source, |root, file, text| {
-        if manifest_extension(file) == "slnf" { solution_filter_members(root, file, text) }
-        else { managed_project_references(text) }
-    })?;
-    build_dotnet_manifest(root, path, configuration, operation)
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
@@ -2216,7 +2210,8 @@ mod source_scope_tests {
         assert_eq!(reading.members, ["src/App.csproj"]);
         assert!(reading.can_edit_members);
         assert!(reading.can_test);
-        assert!(!reading.can_pack && !reading.can_analyze && !reading.can_publish);
+        assert!(reading.can_analyze);
+        assert!(!reading.can_pack && !reading.can_publish);
         for (operation, command) in [(ProjectBuildOperation::Build, "build"),
             (ProjectBuildOperation::Rebuild, "build"), (ProjectBuildOperation::Clean, "clean")] {
             let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
@@ -2229,6 +2224,13 @@ mod source_scope_tests {
         assert_eq!(&chosen.argv[3..5], ["-p:Configuration=Release", "-p:Platform=Any CPU"]);
         let invalid = crate::ProjectBuildConfiguration { configuration: "Missing".into(), ..release.clone() };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&invalid)).is_err());
+        let modes = reading.analyze_configurations.as_ref().unwrap();
+        assert!(modes.contains(release));
+        let analyzers = modes.iter().find(|choice| choice.configuration == "Analyzer fixes").unwrap();
+        let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(analyzers), ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.argv, ["dotnet", "format", "analyzers", root.join(manifest).to_str().unwrap(),
+            "--verify-no-changes", "--no-restore", "--severity", "info"]);
         let target = root.join(manifest);
         let filter_path = target.to_str().unwrap();
         let test_plan = || crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,

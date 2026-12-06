@@ -77,7 +77,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, _, _| ruby_test_suite(manifest),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                    configurations: Some(|_, _, _| Ok(vec![ProjectBuildConfiguration {
                         configuration: "Package vulnerabilities".into(),
                         platform: "bundler-audit".into(), framework: None,
                     }])),

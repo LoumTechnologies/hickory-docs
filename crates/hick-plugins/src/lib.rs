@@ -1090,9 +1090,12 @@ pub enum ProjectBuildOperation {
 
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
 
+/// Read configuration choices using the same workspace context as membership.
+pub type ManifestConfigurations = fn(&Path, &Path, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct AdditionalProjectCommand {
-    pub configurations: Option<fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>>,
+    pub configurations: Option<ManifestConfigurations>,
     pub operation: ProjectBuildOperation,
     pub available: fn(&str) -> bool,
     pub command: BuildManifestCommand,
@@ -1105,7 +1108,7 @@ pub struct ProjectMembershipBuild {
     pub requires_members: fn(&Path) -> bool,
     /// Like membership readers, configuration providers can inspect saved
     /// companion manifests using the workspace root and absolute manifest path.
-    pub configurations: fn(&Path, &Path, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
+    pub configurations: ManifestConfigurations,
     /// A manifest may provide artifact commands without a compile action.
     pub command: Option<BuildManifestCommand>,
     pub rebuild: Option<BuildManifestCommand>,
@@ -1180,11 +1183,11 @@ pub fn project_membership(root: &Path, manifest: &Path) -> anyhow::Result<Projec
 
 fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow::Result<ProjectMembership> {
     use sha2::{Digest, Sha256};
-    let extension = manifest_extension(&relative);
+    let path = root.join(relative);
     let (read, build, edit) = membership_provider(relative)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let mut normalized = std::collections::BTreeSet::new();
-    for entry in read(root, &root.join(relative), source)? {
+    for entry in read(root, &path, source)? {
         let path = project_member_path(parent, &entry)?;
         anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
     }
@@ -1204,14 +1207,14 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_test: test.is_some(),
         can_analyze: analyze.is_some(),
         analyze_configurations: analyze.and_then(|entry| entry.configurations)
-            .map(|read| read(extension, source)).transpose()?,
+            .map(|read| read(root, &path, source)).transpose()?,
         test_configurations: test.and_then(|entry| entry.configurations)
-            .map(|read| read(extension, source)).transpose()?,
+            .map(|read| read(root, &path, source)).transpose()?,
         pack_configurations: pack.and_then(|entry| entry.configurations)
-            .map(|read| read(extension, source)).transpose()?,
+            .map(|read| read(root, &path, source)).transpose()?,
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
-            Some(build) => (build.configurations)(root, &root.join(relative), source)?,
+            Some(build) => (build.configurations)(root, &path, source)?,
             None => Vec::new(),
         },
     })

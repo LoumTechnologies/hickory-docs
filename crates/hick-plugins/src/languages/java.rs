@@ -115,7 +115,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Test),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(maven_checkstyle_configurations),
+                    configurations: Some(|_, _, source| maven_checkstyle_configurations("xml", source)),
                     available: maven_declares_checkstyle,
                     command: maven_checkstyle_command,
                 }],

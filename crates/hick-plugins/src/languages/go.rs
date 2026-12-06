@@ -125,7 +125,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| go_project_command(root, path, source, &["test", "-count=1"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![
+                    configurations: Some(|_, _, _| Ok(vec![
                         ProjectBuildConfiguration {
                             configuration: "Formatting".into(), platform: "gofmt".into(), framework: None,
                         },

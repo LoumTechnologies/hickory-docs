@@ -505,7 +505,7 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                     command: |root, manifest, source, _| node_test_suite(root, manifest, source),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                    configurations: Some(|_, _, _| Ok(vec![ProjectBuildConfiguration {
                         configuration: "Package vulnerabilities".into(), platform: "npm".into(), framework: None,
                     }])),
                     available: |_| true,

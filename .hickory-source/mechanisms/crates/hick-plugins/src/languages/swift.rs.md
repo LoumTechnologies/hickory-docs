@@ -46,12 +46,12 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(|_, manifest, _, _| swift_package_clean(manifest)),
                 additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Test,
-                    configurations: Some(|_, _| swift_package_configurations()),
+                    configurations: Some(|_, _, _| swift_package_configurations()),
                     available: |_| true,
                     command: |_, manifest, _, selection| swift_package_command(manifest, &["test"], selection),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(Vec::new())),
+                    configurations: Some(|_, _, _| Ok(Vec::new())),
                     available: |_| true,
                     command: |_, manifest, _, _| swift_package_analyze(manifest),
                 }],

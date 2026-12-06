@@ -50,7 +50,7 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, _, _| python_pack(manifest),
                 }, PYTEST_SUITE, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, source| {
+                    configurations: Some(|_, _, source| {
                         let choices = uv_manages_project(source)?.then(|| ProjectBuildConfiguration {
                             configuration: "Workspace package vulnerabilities".into(),
                             platform: "uv".into(), framework: None,
