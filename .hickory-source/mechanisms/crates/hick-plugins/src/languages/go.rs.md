@@ -26,6 +26,10 @@ Projects Test uses the same checked package patterns as Build. A workfile
 sets `GOWORK` to the selected saved file and passes each member as its own
 pattern. Selecting a module uses its standalone context. Passing `-count=1`
 runs the tests again even when Go has cached a previous successful result.
+Analyze sends the same package patterns to Go vet. The existing parser
+for positioned Go messages handles vet findings, with file paths resolved
+from the saved manifest’s directory and UTF-8 columns verified against the
+saved source.
 
 <storycode:copy id="f-9b16480d1289-PLUGIN">
 use super::{dap, dap_install, lsp};
@@ -153,6 +157,11 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |root, path, source, _| go_project_command(root, path, source, &["test", "-count=1"]),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, path, source, _| go_project_command(root, path, source, &["vet"]),
                 }],
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
@@ -1036,7 +1045,7 @@ mod go_package_tests {
     use super::*;
 
     #[test]
-    fn go_project_build_binds_workspace_members_and_standalone_modules() {
+    fn go_project_actions_bind_workspace_members_and_standalone_modules() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let workfile = Path::new("work/go.work");
@@ -1063,6 +1072,11 @@ mod go_package_tests {
         assert_eq!(test.argv, ["go", "test", "-count=1", "./../app/...", "./../other module/..."]);
         assert_eq!(test.cwd, plan.cwd);
         assert_eq!(test.env, plan.env);
+        assert!(reading.can_analyze);
+        let analyze = project_members_build_operation(&root, workfile, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(analyze.argv, ["go", "vet", "./../app/...", "./../other module/..."]);
+        assert_eq!(analyze.cwd, plan.cwd);
+        assert_eq!(analyze.env, plan.env);
 
         let module = Path::new("app/go.mod");
         let reading = project_membership(&root, module).unwrap();
@@ -1079,6 +1093,11 @@ mod go_package_tests {
         assert_eq!(test.argv, ["go", "test", "-count=1", "./..."]);
         assert_eq!(test.cwd, plan.cwd);
         assert_eq!(test.env, plan.env);
+        assert!(reading.can_analyze);
+        let analyze = project_members_build_operation(&root, module, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(analyze.argv, ["go", "vet", "./..."]);
+        assert_eq!(analyze.cwd, plan.cwd);
+        assert_eq!(analyze.env, plan.env);
 
         let initial = project_membership(&root, workfile).unwrap();
         std::fs::write(root.join(workfile), format!("{work}\n")).unwrap();
@@ -1087,6 +1106,8 @@ mod go_package_tests {
             None, ProjectBuildOperation::Rebuild).is_err());
         assert!(project_members_build_operation(&root, workfile, &initial.manifest_hash,
             None, ProjectBuildOperation::Test).is_err());
+        assert!(project_members_build_operation(&root, workfile, &initial.manifest_hash,
+            None, ProjectBuildOperation::Analyze).is_err());
         std::fs::write(root.join(workfile), "go 1.24.0\nuse ../../outside\n").unwrap();
         assert!(project_membership(&root, workfile).is_err());
     }
@@ -1130,6 +1151,16 @@ mod go_package_tests {
         assert!(root.join(member).is_file());
         assert!(go_version_order("1.24").unwrap() < go_version_order("1.24rc1").unwrap());
         assert!(go_version_order("1.24rc1").unwrap() < go_version_order("1.24.0").unwrap());
+    }
+
+    #[test]
+    fn go_vet_reads_member_diagnostics_relative_to_the_workfile() {
+        let output = "# example.test/peer\n../peer tools/with spaces.go:3:26: fmt.Printf format %d has arg of wrong type string\n";
+        let rows = project_build_diagnostics(Path::new("go.work"), output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), ("../peer tools/with spaces.go", 3, 26));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf8Byte);
+        assert!(rows[0].message.contains("fmt.Printf format %d"));
     }
 
     #[test]
