@@ -52,6 +52,12 @@ pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]
 }
 </ui:copy>
 
+Pytest collection supplies native node IDs. Only after the saved snapshot
+stabilizes do we locate those collected cases in source. For parameterized
+cases we keep the full native ID and use its method name for the link. A
+single declaration can supply a location to many distinct cases. The shared
+source mapper can take a listed location into the matching Markdown author.
+
 Plan through the existing provider, then observe the real runner between two saved snapshots. The fingerprint binds workspace, project, language, captured bytes and reported names/locations. The listing does not become execution authority or a test result. Capture the physical root before planning and hold the project directory through execution. If that root disappears or is replaced, retain the observed names and output as historical, clear location claims, and avoid reading replacement source to bless an equal-byte listing.
 
 <ui:copy id="runner-discovery-observation-1">
@@ -95,12 +101,25 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         exact::qualify(provider, &mut tests);
     }
     let state = if original{source_state(&before, &after)}else{"historical"};
+    let mut mappings = BTreeMap::new();
+    if state == "current" && language == "python" {
+        results::bind_pytest_declarations(root, &before, &mut tests);
+        let mut locations = BTreeMap::<String, Vec<u32>>::new();
+        for test in &tests {
+            if let (Some(path), Some(line)) = (&test.path, test.line) {
+                locations.entry(path.clone()).or_default().push(line);
+            }
+        }
+        if !locations.is_empty() {
+            mappings = crate::source_mapping::capture(root, &before, &locations)?;
+        }
+    }
     let project = store::relative(root, project);
     let fingerprint = hash(&serde_json::to_vec(
         &json!({"version":1,"workspace":workspace,"project":project,"language":language,"sources":before,"tests":tests.iter().map(|test|(&test.id,&test.path,&test.line)).collect::<Vec<_>>()}),
     )?);
     Ok(
-        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"workspace_id":workspace,"fingerprint":fingerprint}),
+        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
     )
 }
 </ui:copy>

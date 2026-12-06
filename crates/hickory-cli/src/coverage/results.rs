@@ -296,6 +296,23 @@ fn saved_test_declarations(language: &str, root: &Path, path: &str, expected: &s
     Some(names)
 }
 
+// Collection owns membership. Use syntax only to locate those collected
+// node IDs, and leave ambiguous or dynamically generated rows unlocated.
+pub(super) fn bind_pytest_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
+    let mut files = BTreeMap::new();
+    for test in tests {
+        let Some(path) = &test.path else { continue };
+        let Some((_, name)) = test.id.split_once("::") else { continue };
+        let declaration = name.split_once('[').map_or(name, |(name, _)| name);
+        let names = files.entry(path.clone()).or_insert_with(|| {
+            hashes.get(path).and_then(|hash| saved_test_declarations("python", root, path, hash))
+        });
+        if let Some([line]) = names.as_ref().and_then(|names| names.get(declaration)).map(Vec::as_slice) {
+            test.line = Some(*line);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct GoPackageFiles {

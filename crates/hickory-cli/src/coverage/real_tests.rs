@@ -571,6 +571,11 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
         std::fs::write(root.join("Tests.md"), author).unwrap();
     };
     write_tests(tests);
+    let listing = dispatch(&root, req(json!({"action":"discover","path":".","language":"python"}))).await.unwrap();
+    let listed = listing["tests"].as_array().unwrap().iter()
+        .find(|test| test["id"] == "test_app.py::test_rejection").unwrap();
+    assert_eq!(listed["line"], 4, "{listing}");
+    assert_eq!(listing["mappings"]["test_app.py"]["4"], json!({"path":"Tests.md","line":7}));
     let started = dispatch(
         &root,
         req(json!({"action":"run","path":".","language":"python"})),

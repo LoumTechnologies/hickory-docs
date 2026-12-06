@@ -79,6 +79,8 @@ source. Results from a run during which the source changed stay readable.
 A later save can still be replayed when the provider verifies the failed cases
 against current source.
 
+Pytest discovery links collected cases to unique declarations in saved source.
+Parameters keep their native case identities and can share a declaration.
 Pytest coverage results carry the runner's declaration file and line, with
 a link into the saved author when the test is generated from Markdown. A
 failed-only replay captures a new location against the current saved files.

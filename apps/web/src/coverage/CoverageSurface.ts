@@ -9,9 +9,10 @@ export interface CoverageSurfaceClient {
 export function coverageLanguage(language:string){return ["javascript","javascriptreact","typescriptreact","jsx","tsx"].includes(language)?"typescript":language;}
 /** A reported line needs a captured owner hash and no observed execution-source change. */
 export function coverageSourceNavigation(run:CoverageRun|null,path:string,line:number|null,discovery:CoverageDiscovery|null=null):CoverageSourceNavigation {
-  const mapping=line===null?undefined:run?.mappings[path]?.[line];
-  const owner=mapping?.path??path,position=mapping?.line??line;
   const listing=discovery?.version===1?discovery:null;
+  const mappings=run?run.mappings:listing?.mappings;
+  const mapping=line===null?undefined:mappings?.[path]?.[line];
+  const owner=mapping?.path??path,position=mapping?.line??line;
   const hashes=run?.identity.source_hashes??listing?.source_hashes??{};
   const stable=run?run.source_changed_during_run===false:!!listing&&listing.source_changed_during_discovery===false;
   const observed=stable?hashes[owner]??null:null;

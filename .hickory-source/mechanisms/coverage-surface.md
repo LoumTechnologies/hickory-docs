@@ -17,9 +17,10 @@ export interface CoverageSurfaceClient {
 export function coverageLanguage(language:string){return ["javascript","javascriptreact","typescriptreact","jsx","tsx"].includes(language)?"typescript":language;}
 /** A reported line needs a captured owner hash and no observed execution-source change. */
 export function coverageSourceNavigation(run:CoverageRun|null,path:string,line:number|null,discovery:CoverageDiscovery|null=null):CoverageSourceNavigation {
-  const mapping=line===null?undefined:run?.mappings[path]?.[line];
-  const owner=mapping?.path??path,position=mapping?.line??line;
   const listing=discovery?.version===1?discovery:null;
+  const mappings=run?run.mappings:listing?.mappings;
+  const mapping=line===null?undefined:mappings?.[path]?.[line];
+  const owner=mapping?.path??path,position=mapping?.line??line;
   const hashes=run?.identity.source_hashes??listing?.source_hashes??{};
   const stable=run?run.source_changed_during_run===false:!!listing&&listing.source_changed_during_discovery===false;
   const observed=stable?hashes[owner]??null:null;
@@ -47,6 +48,9 @@ it("binds mapped owner locations to their own captured bytes, independently of g
 it("keeps changed or unversioned runner listings readable without positional authority",()=>{
   const discovery:CoverageDiscovery={version:1,tests:[],output:"",metadata:{groups:{},manual:{},tests:{}},project:".",language:"python",discovery:"runner",source_hashes:{"test.py":"c".repeat(64)},source_state:"current",source_changed_during_discovery:false,source_frozen:false,workspace_id:"workspace",fingerprint:"listing"};
   expect(coverageSourceNavigation(null,"test.py",2,discovery)).toMatchObject({line:2,sourceHash:"c".repeat(64)});
+  discovery.mappings={"test.py":{2:{path:"Tests.md",line:7}}};
+  discovery.source_hashes["Tests.md"]="d".repeat(64);
+  expect(coverageSourceNavigation(null,"test.py",2,discovery)).toMatchObject({path:"Tests.md",line:7,sourceHash:"d".repeat(64)});
   discovery.source_changed_during_discovery=true;expect(coverageSourceNavigation(null,"test.py",2,discovery).line).toBeNull();
   expect(coverageSourceNavigation(null,"test.py",2,{...discovery,version:2} as unknown as CoverageDiscovery).sourceState).toBe("unknown");
   expect(coverageSourceNavigation(null,"test.py",-1,{...discovery,source_changed_during_discovery:false}).line).toBeNull();
