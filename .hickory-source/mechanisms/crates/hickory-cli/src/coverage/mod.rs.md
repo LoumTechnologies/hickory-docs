@@ -257,23 +257,23 @@ fn config(project: &Path) -> Result<Config> {
 ### `project`
 
 <storycode:copy id="f-670d7c0cde38-project">
-// Keep explicit .NET manifest scope separate from the directory used to execute
-// tools and resolve relative source paths. Directory requests keep their
-// existing runner selection.
-fn dotnet_manifest(request: &Request) -> Option<&str> {
-    if !uses_vstest_coverlet(&request.language) { return None; }
+// Keep the provider's exact manifest separate from its working directory.
+// Match the collector family so .NET solutions preserve existing language aliases.
+fn coverage_manifest(request: &Request) -> Option<&str> {
     let target = hick_plugins::project_coverage_target(Path::new(&request.path), None)?;
-    (target.path == request.path && uses_vstest_coverlet(target.language)).then_some(request.path.as_str())
+    (target.path == request.path
+        && hick_plugins::coverage_provider(target.language) == hick_plugins::coverage_provider(&request.language))
+        .then_some(request.path.as_str())
 }
 
-fn validate_dotnet_manifest(
+fn validate_coverage_manifest(
     root: &Path, manifest: &str, sources: &BTreeMap<String, String>,
 ) -> Result<(hick_plugins::ProjectMembership, Vec<String>)> {
     let path = safe_path(root, manifest)?;
     ensure!(path == root.join(manifest) && path.is_file() && store::relative(root, &path) == manifest,
-        "Choose an ordinary saved .NET manifest by its workspace-relative path");
+        "Choose an ordinary saved coverage manifest by its workspace-relative path");
     let inventory = hick_plugins::project_membership(root, Path::new(manifest))?;
-    ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved .NET manifest changed or is outside the source snapshot");
+    ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved coverage manifest changed or is outside the source snapshot");
     let plan = hick_plugins::project_members_build_operation(root, Path::new(manifest), &inventory.manifest_hash,
         None, hick_plugins::ProjectBuildOperation::Test)?;
     Ok((inventory, plan.argv))
@@ -295,11 +295,11 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     if p.is_dir() {
         return Ok(p);
     }
-    if dotnet_manifest(request).is_some() {
-        ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved .NET manifest");
+    if coverage_manifest(request).is_some() {
+        ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved coverage manifest");
         ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run"),
-            "This action does not accept a .NET manifest");
-        return Ok(p.parent().context("Missing .NET manifest directory")?.to_owned());
+            "This action does not accept a coverage manifest");
+        return Ok(p.parent().context("Missing coverage manifest directory")?.to_owned());
     }
     if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover" | "run") {
         return Ok(p.ancestors().skip(1).take_while(|directory| directory.starts_with(root))
@@ -358,7 +358,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover" => {
             let project = project(&root, &request)?;
-            discovery::inspect(&root, &project, &request.language, dotnet_manifest(&request), request.source_locations.unwrap_or(true)).await
+            discovery::inspect(&root, &project, &request.language, coverage_manifest(&request), request.source_locations.unwrap_or(true)).await
         }
         "run" | "manual-start" => {
             let project = project(&root, &request)?;
@@ -484,7 +484,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover-source" => {
             let project = project(&root, &request)?;
-            discovery::inspect_vstest_locations(&root, &project, &request.language, dotnet_manifest(&request)).await
+            discovery::inspect_vstest_locations(&root, &project, &request.language, coverage_manifest(&request)).await
         }
         "compare" => {
             let a = store::load(&root, id(&request)?)?;
@@ -562,8 +562,9 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             )?;
             if let Some(manifest) = previous.manifest.as_deref() {
                 ensure!(record.manifest.as_deref() == Some(manifest)
-                    && previous.identity.source_hashes.get(manifest) == record.identity.source_hashes.get(manifest),
-                    "The saved .NET manifest changed. Run the current tests before replaying failures.");
+                    && previous.identity.source_hashes.get(manifest)
+                        .is_some_and(|hash| record.identity.source_hashes.get(manifest) == Some(hash)),
+                    "The saved coverage manifest changed. Run the current tests before replaying failures.");
             }
             let plan = exact::prepare(&root, &project, &mut record, &previous).await?;
             store::save(&root, &record)?;
@@ -746,7 +747,7 @@ fn coverage_languages() -> Vec<&'static str> {
 pub fn catalogue() -> Value {
     json!({"name":"code_coverage","description":"Discover/run project tests, rerun failures, import/compare coverage, or collect human/AI manual application coverage. Start manual browser testing with a loopback Chrome CDP url and optional page URL selector; browser-checkpoint reads Istanbul counters and subtracts pre-session hits. Native manual profiles in .hick-tests.json launch instrumented apps; checkpoint flushes configured collectors, stop ends collection. Inspect locations for a bounded page of reached/missed executable lines and branches with attribution and source mappings. get retrieves the full report and output; prefer locations to avoid large raw reports. annotate records a separate manual verdict. Missing instrumentation is unavailable, never zero. Coverage does not prove assertions or workflow success.","inputSchema":{"type":"object","required":["action"],"properties":{
         "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","rerun-failed","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
-        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file or project directory; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
+        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file, project directory, or supported coverage manifest; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
     }}})
 }
 

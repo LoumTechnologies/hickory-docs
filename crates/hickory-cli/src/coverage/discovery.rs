@@ -50,7 +50,7 @@ async fn vstest_source_locations(
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("sln" | "slnx"))
     }
     let manifests = if let Some(manifest) = manifest {
-        let (inventory, _) = validate_dotnet_manifest(root, manifest, files)?;
+        let (inventory, _) = validate_coverage_manifest(root, manifest, files)?;
         if is_project(manifest) { vec![manifest.to_owned()] } else { inventory.members }
     } else {
         let names = files.keys().filter(|path| root.join(path).parent() == Some(project));
@@ -146,9 +146,9 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
     let before = snapshot(root)?;
-    let native = manifest.map(|path| validate_dotnet_manifest(root, path, &before)).transpose()?
+    let native = manifest.map(|path| validate_coverage_manifest(root, path, &before)).transpose()?
         .map(|(_, argv)| argv);
-    let mtp = native.as_ref().is_some_and(|argv| uses_mtp_runner(argv));
+    let mtp = uses_vstest_coverlet(language) && native.as_ref().is_some_and(|argv| uses_mtp_runner(argv));
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
     let (mut tests, output, kind) = if mtp {
@@ -200,8 +200,13 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
     } else {
         let mut command = commands::discovery(root, project, language)?;
-        if let Some(manifest) = manifest {
-            command.insert(2, root.join(manifest).to_str().context(".NET manifest path must be UTF-8")?.into());
+        if let Some(native) = native {
+            if language == "python" {
+                // Keep the configured interpreter and -c selection from Projects Test.
+                command.splice(..3, native);
+            } else if let Some(manifest) = manifest {
+                command.insert(2, root.join(manifest).to_str().context(".NET manifest path must be UTF-8")?.into());
+            }
         }
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
         #[allow(unused_mut)]

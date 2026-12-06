@@ -401,21 +401,27 @@ pub(super) fn automated(
         }
     }
     if let Some(manifest) = record.manifest.as_deref() {
-        let (_, native) = validate_dotnet_manifest(root, manifest, &record.identity.source_hashes)?;
-        let path = root.join(manifest);
-        let path = path.to_str().context(".NET manifest path must be UTF-8")?;
-        if uses_mtp_runner(&native) {
-            // Let the extensions name their files per module. A fixed name
-            // lets projects overwrite each other's results in a solution.
-            ensure!(selectors.is_empty(), "Microsoft Testing Platform coverage requires all tests in the selected manifest");
-            collector = "mtp-codecoverage";
-            argv = native;
-            argv.extend(strings(&["--results-directory", &artifacts.to_string_lossy(),
-                "--coverage", "--coverage-output-format", "cobertura", "--report-trx"]));
+        let (_, native) = validate_coverage_manifest(root, manifest, &record.identity.source_hashes)?;
+        if record.language == "python" {
+            // Reuse the project's interpreter and explicit config before adding coverage flags.
+            version[0] = native[0].clone();
+            argv.splice(..3, native);
         } else {
-            argv.insert(2, path.to_owned());
+            let path = root.join(manifest);
+            let path = path.to_str().context(".NET manifest path must be UTF-8")?;
+            if uses_mtp_runner(&native) {
+                // Let the extensions name their files per module. A fixed name
+                // lets projects overwrite each other's results in a solution.
+                ensure!(selectors.is_empty(), "Microsoft Testing Platform coverage requires all tests in the selected manifest");
+                collector = "mtp-codecoverage";
+                argv = native;
+                argv.extend(strings(&["--results-directory", &artifacts.to_string_lossy(),
+                    "--coverage", "--coverage-output-format", "cobertura", "--report-trx"]));
+            } else {
+                argv.insert(2, path.to_owned());
+            }
+            version.insert(2, path.to_owned());
         }
-        version.insert(2, path.to_owned());
     }
     record.argv = argv.clone();
     record.identity.collector = collector.into();

@@ -149,9 +149,13 @@ pub static PYTEST_PROJECTS: Plugin = Plugin {
     id: "pytest-projects",
     languages: &[],
     interfaces: &[
+        Interface::ProjectCoverage {
+            language: |path, _| pytest_config_name(path.file_name()?.to_str()?).then_some("python"),
+            scope: ProjectCoverageScope::Manifest,
+        },
         Interface::ProjectMembers {
             extensions: &[],
-            matches_name: |name| matches!(name, "pytest.ini" | ".pytest.ini"),
+            matches_name: pytest_config_name,
             read: |_, _, _| Ok(Vec::new()),
             build: Some(ProjectMembershipBuild {
                 build_available: None,
@@ -168,6 +172,9 @@ pub static PYTEST_PROJECTS: Plugin = Plugin {
         },
     ],
 };
+fn pytest_config_name(name: &str) -> bool {
+    matches!(name, "pytest.ini" | ".pytest.ini")
+}
 // Use the same configured interpreter as source Run and editor services so
 // the syntax check recognizes the project's Python grammar. Its site and
 // startup hooks remain outside the check even in a virtual environment.
@@ -457,7 +464,11 @@ fn python_build_and_test_use_the_declared_uv_workspace_interpreter() {
     let ini = Path::new("package/.pytest.ini");
     std::fs::write(root.join(ini), "[pytest]\ntestpaths = checks\n").unwrap();
     let config = project_membership(&root, ini).unwrap();
-    assert!(config.can_test && !config.can_build && config.coverage.is_none());
+    assert!(config.can_test && !config.can_build);
+    assert_eq!(config.coverage, Some(ProjectCoverageTarget {
+        path: "package/.pytest.ini".into(),
+        language: "python",
+    }));
     let test = project_members_build_operation(&root, ini, &config.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
     assert_eq!(test.argv, [python.to_str().unwrap(), "-m", "pytest", "-c", root.join(ini).to_str().unwrap()]);
     std::fs::write(root.join(ini), "[pytest]\n").unwrap();

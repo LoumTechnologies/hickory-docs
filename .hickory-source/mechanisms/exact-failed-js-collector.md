@@ -240,7 +240,7 @@ async fn prepare_mtp(
         "Microsoft Testing Platform replay requires unchanged saved source");
     let manifest = current.manifest.as_deref().context("Replay requires a saved .NET manifest")?;
     ensure!(previous.manifest.as_deref() == Some(manifest), "The original test manifest changed");
-    let (_, native) = validate_dotnet_manifest(root, manifest, &current.identity.source_hashes)?;
+    let (_, native) = validate_coverage_manifest(root, manifest, &current.identity.source_hashes)?;
     ensure!(uses_mtp_runner(&native), "The original Microsoft Testing Platform runner changed");
 
     let mut wanted = std::collections::BTreeSet::new();

@@ -687,6 +687,48 @@ final class ValueTest extends TestCase {
 }
 
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires HICK_COVERAGE_PYTHON_ENV with pytest-cov"]
+async fn explicit_pytest_ini_binds_discovery_coverage_and_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(
+        std::env::var("HICK_COVERAGE_PYTHON_ENV").unwrap(),
+        root.join(".venv"),
+    ).unwrap();
+    let app = root.join("suite");
+    std::fs::create_dir_all(app.join("selected")).unwrap();
+    std::fs::create_dir_all(app.join("default")).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[tool.uv.workspace]\nmembers = ['suite']\n").unwrap();
+    std::fs::write(app.join("pyproject.toml"), "[project]\nname = 'suite'\n").unwrap();
+    std::fs::write(app.join("pytest.ini"), "[pytest]\ntestpaths = default\n").unwrap();
+    std::fs::write(app.join(".pytest.ini"), "[pytest]\ntestpaths = selected\n").unwrap();
+    std::fs::write(app.join("value.py"), "def value():\n    return 42\n").unwrap();
+    std::fs::write(app.join("selected/test_value.py"), "from value import value\ndef test_selected():\n    assert value() == 41\n").unwrap();
+    std::fs::write(app.join("default/test_default.py"), "def test_default():\n    assert False\n").unwrap();
+    let manifest = "suite/.pytest.ini";
+    let invoke = |action| dispatch(&root, req(json!({"action":action,"path":manifest,"language":"python"})));
+    let listing = invoke("discover").await.unwrap();
+    assert_eq!(listing["manifest"], manifest);
+    assert_eq!(listing["tests"].as_array().unwrap().len(), 1, "{listing}");
+    assert_eq!(listing["tests"][0]["id"], "selected/test_value.py::test_selected");
+    let started = invoke("run").await.unwrap();
+    let failed = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["identity"]["scope"], manifest);
+    assert_eq!(failed["tests"].as_array().unwrap().len(), 1, "{failed}");
+    assert!(!failed["evidence"].is_null(), "{failed}");
+    let replay = || dispatch(&root, req(json!({"action":"rerun-failed","id":failed["id"]})));
+    let queued = replay().await.unwrap();
+    let rerun = finished(&root, queued["id"].as_str().unwrap()).await;
+    assert_eq!(rerun["manifest"], manifest);
+    assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
+    assert_eq!(rerun["tests"][0]["id"], failed["tests"][0]["id"]);
+    std::fs::write(app.join(".pytest.ini"), "[pytest]\ntestpaths = default\n").unwrap();
+    assert!(replay().await.unwrap_err().to_string().contains("manifest changed"));
+}
+
 #[tokio::test]
 #[ignore = "requires pytest-cov; verifies failed-run evidence and targeted reruns"]
 async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
@@ -953,7 +995,7 @@ async fn solution_filter_coverage_preserves_scope_in_discovery_collection_and_re
     assert!(run_project["evidence"]["report"]["files"].get("Product/Product.cs").is_some(), "{run_project}");
     std::fs::write(root.join(manifest), filter.replace("Selected/Selected", "Excluded/Excluded")).unwrap();
     let error = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
-    assert!(error.to_string().contains(".NET manifest changed"), "{error:#}");
+    assert!(error.to_string().contains("coverage manifest changed"), "{error:#}");
     assert!(!root.join("Excluded/bin").exists());
     let solution = dispatch(&root, req(json!({"action":"discover","path":"All.slnx","language":"csharp","source_locations":false}))).await.unwrap();
     assert_eq!(solution["manifest"], "All.slnx");
