@@ -35,6 +35,7 @@ pub enum InterfaceKind {
     SessionWrites,
     Project,
     ProjectMembers,
+    ProjectCoverage,
     ProjectPackages,
     ImportOrganizer,
     Syntax,
@@ -239,6 +240,10 @@ pub enum Interface {
         build: Option<ProjectMembershipBuild>,
         edit: Option<ProjectMembershipEditor>,
     },
+    ProjectCoverage {
+        language: fn(&Path) -> Option<&'static str>,
+        scope: ProjectCoverageScope,
+    },
     ProjectPackages {
         extensions: &'static [&'static str],
         file_names: &'static [&'static str],
@@ -356,6 +361,7 @@ impl Interface {
             Self::SessionWrites { .. } => InterfaceKind::SessionWrites,
             Self::Project { .. } => InterfaceKind::Project,
             Self::ProjectMembers { .. } => InterfaceKind::ProjectMembers,
+            Self::ProjectCoverage { .. } => InterfaceKind::ProjectCoverage,
             Self::ProjectPackages { .. } => InterfaceKind::ProjectPackages,
             Self::ImportOrganizer { .. } => InterfaceKind::ImportOrganizer,
             Self::Syntax { .. } => InterfaceKind::Syntax,
@@ -1152,6 +1158,35 @@ impl<'a> ProjectMembershipChange<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectMemberOperation { Add, Remove }
 
+/// An exact manifest is distinct from a directory whose runner selects tests
+/// according to the language's project conventions.
+#[derive(Debug, Clone, Copy)]
+pub enum ProjectCoverageScope {
+    Manifest,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectCoverageTarget {
+    pub path: String,
+    pub language: &'static str,
+}
+
+pub fn project_coverage_target(manifest: &Path) -> Option<ProjectCoverageTarget> {
+    let mut providers = project_readers(|entry| match entry {
+        Interface::ProjectCoverage { language, scope } => Some((language(manifest)?, *scope)),
+        _ => None,
+    });
+    let (language, scope) = providers.next()?;
+    if providers.next().is_some() || coverage_provider(language).is_none() { return None; }
+    let path = match scope {
+        ProjectCoverageScope::Manifest => manifest,
+        ProjectCoverageScope::Directory => manifest.parent()?,
+    };
+    let path = path.to_str()?.replace('\\', "/");
+    Some(ProjectCoverageTarget { path: if path.is_empty() { ".".into() } else { path }, language })
+}
+
 pub struct ProjectMembership {
     pub members: Vec<String>,
     pub manifest_hash: String,
@@ -1161,6 +1196,7 @@ pub struct ProjectMembership {
     pub can_publish: bool,
     pub can_pack: bool,
     pub can_test: bool,
+    pub coverage: Option<ProjectCoverageTarget>,
     pub can_analyze: bool,
     pub analyze_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub test_configurations: Option<Vec<ProjectBuildConfiguration>>,
@@ -1205,6 +1241,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_publish: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Publish, source).is_some()),
         can_pack: pack.is_some(),
         can_test: test.is_some(),
+        coverage: test.and_then(|_| project_coverage_target(relative)),
         can_analyze: analyze.is_some(),
         analyze_configurations: analyze.and_then(|entry| entry.configurations)
             .map(|read| read(root, &path, source)).transpose()?,

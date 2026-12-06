@@ -10,7 +10,7 @@ func coverageEngineMatches(_ current:Engine?,_ original:Engine?)->Bool {
 @MainActor @Observable final class SimpleCoverageState {
     let identity=UUID().uuidString
     var selected:String?;var notice=""
-    var projectPath: String?
+    var projectTarget: NativeProjectCoverageTarget?
     let digests=SourceDigests()
     private var record:CoverageProjectionRecord?
     private var projected:[String:[CoverageProjectedLine]]=[:]
@@ -87,9 +87,9 @@ extension DocumentBuffer {
     func display() {
         guard ready, current else { return }
         let buffer = workspace.currentBuffer
-        let project = state.projectPath
-        let path = project ?? buffer?.file.path
-        let language = project == nil ? buffer?.file.language ?? "unsupported" : "unsupported"
+        let project = state.projectTarget
+        let path = project?.path ?? buffer?.file.path
+        let language = project?.language ?? buffer?.file.language ?? "unsupported"
         let selected = project == nil ? state.selected : nil
         send("update", ["workspace": state.identity, "path": path as Any? ?? NSNull(),
                         "language": language, "selectedId": selected as Any? ?? NSNull()])

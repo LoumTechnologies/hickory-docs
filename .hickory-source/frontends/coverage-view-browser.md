@@ -5,7 +5,7 @@ For maintainers changing workspace services independently of the editor renderer
 
 The existing menu opens a floating, replaceable tool surface. The editor remains mounted and retains its own selection, scroll and undo state. A native local-only web renderer delegates only fixed coverage operations to the connected engine; workspace replacement retires its replies. Source navigation opens unbound files without positional claims, and accepts a reported line only after matching its captured hash against available text. Selecting a report retains its record identity; source-line mark binding is a separate capability.
 
-A Projects launch supplies its own saved test target. Keep the current
+A Projects launch supplies the provider’s saved coverage path and runner. Keep the current
 editor mounted, and open a new form for that target so a previously selected
 run cannot redirect the request. The ordinary workspace command still
 restores its retained selection.

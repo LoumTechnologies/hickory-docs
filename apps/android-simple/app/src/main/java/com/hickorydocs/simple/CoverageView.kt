@@ -7,7 +7,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONObject
 class SimpleCoverageState {
- internal var projectPath by mutableStateOf<String?>(null)
+ internal var projectTarget by mutableStateOf<NativeProjectCoverageTarget?>(null)
  val identity=java.util.UUID.randomUUID().toString();var selected by mutableStateOf<String?>(null);var notice by mutableStateOf("")
  private var record by mutableStateOf<JSONObject?>(null);private var projected by mutableStateOf<Map<String,List<CoverageProjectedLine>>>(emptyMap());private var ticket=java.util.UUID.randomUUID()
  private var sourceLink = 0L
@@ -91,9 +91,9 @@ private class CoverageWebController(val workspace:Workspace,val scope:CoroutineS
     fun display() {
         if (!bridge.current || !bridge.ready) return
         val buffer = workspace.currentBuffer
-        val project = bridge.state.projectPath
-        val path = project ?: buffer?.file?.path
-        val language = if (project == null) buffer?.file?.language ?: "unsupported" else "unsupported"
+        val project = bridge.state.projectTarget
+        val path = project?.path ?: buffer?.file?.path
+        val language = project?.language ?: buffer?.file?.language ?: "unsupported"
         val selected = if (project == null) bridge.state.selected else null
         val value = JSONObject().put("workspace", bridge.state.identity).put("path", path ?: JSONObject.NULL)
             .put("language", language).put("selectedId", selected ?: JSONObject.NULL)

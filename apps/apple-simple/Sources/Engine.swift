@@ -234,6 +234,11 @@ enum NativeProjectOperation: String, CaseIterable {
     case build, rebuild, clean, publish, pack, test, analyze
 }
 
+struct NativeProjectCoverageTarget: Decodable {
+    let path: String
+    let language: String
+}
+
 struct NativeProjectMembership: Decodable {
     struct TestTerminal: Decodable {
         let terminal: String
@@ -270,6 +275,7 @@ struct NativeProjectMembership: Decodable {
     let can_pack: Bool?
     let pack_configurations: [Configuration]?
     let can_test: Bool?
+    var coverage: NativeProjectCoverageTarget? = nil
     let can_analyze: Bool?
     let analyze_configurations: [Configuration]?
     let test_configurations: [Configuration]?

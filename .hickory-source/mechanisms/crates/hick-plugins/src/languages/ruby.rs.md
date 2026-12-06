@@ -59,6 +59,10 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["Gemfile"],
         },
+        Interface::ProjectCoverage {
+            language: |path| (path.file_name().and_then(|name| name.to_str()) == Some("Gemfile")).then_some("ruby"),
+            scope: ProjectCoverageScope::Directory,
+        },
         Interface::ProjectMembers {
             extensions: &[],
             matches_name: |name| name == "Gemfile",
@@ -648,6 +652,9 @@ mod tests {
         }
         let reading = project_membership(&root, manifest).unwrap();
         assert!(reading.can_test);
+        assert_eq!(reading.coverage, Some(ProjectCoverageTarget { path: ".".into(), language: "ruby" }));
+        let nested = project_membership(&root, Path::new("test/nested/Gemfile")).unwrap();
+        assert_eq!(nested.coverage, Some(ProjectCoverageTarget { path: "test/nested".into(), language: "ruby" }));
         let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Test);
         let fallback = plan().unwrap();
         assert_eq!(fallback.cwd, root);

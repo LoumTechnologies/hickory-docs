@@ -140,10 +140,9 @@ fn config(project: &Path) -> Result<Config> {
 // tools and resolve relative source paths. Directory requests keep their
 // existing runner selection.
 fn dotnet_manifest(request: &Request) -> Option<&str> {
-    (uses_vstest_coverlet(&request.language)
-        && matches!(Path::new(&request.path).extension().and_then(|ext| ext.to_str()),
-            Some("csproj" | "fsproj" | "vbproj" | "sln" | "slnx" | "slnf")))
-        .then_some(request.path.as_str())
+    if !uses_vstest_coverlet(&request.language) { return None; }
+    let target = hick_plugins::project_coverage_target(Path::new(&request.path))?;
+    (target.path == request.path && uses_vstest_coverlet(target.language)).then_some(request.path.as_str())
 }
 
 fn validate_dotnet_manifest(

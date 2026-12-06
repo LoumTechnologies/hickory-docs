@@ -559,7 +559,7 @@ struct StartupSourceObservation {
     var performanceRequest: PerformancePanelRequest?
     var coverage=SimpleCoverageState()
     var showCoverage = false {
-        didSet { if !showCoverage { coverage.projectPath = nil } }
+        didSet { if !showCoverage { coverage.projectTarget = nil } }
     }
     var showTests = false {
         didSet {

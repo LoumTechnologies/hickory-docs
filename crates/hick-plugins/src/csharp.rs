@@ -79,6 +79,15 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["cs", "fs", "fsi", "fsx", "vb", "razor"],
             }),
         },
+        Interface::ProjectCoverage {
+            language: |path| match manifest_extension(path) {
+                "sln" | "slnx" | "slnf" | "csproj" => Some("csharp"),
+                "fsproj" => Some("fsharp"),
+                "vbproj" => Some("vb"),
+                _ => None,
+            },
+            scope: ProjectCoverageScope::Manifest,
+        },
         Interface::ProjectPackages {
             extensions: &["csproj", "fsproj", "vbproj"],
             file_names: &["Directory.Packages.props"],
@@ -2206,6 +2215,9 @@ mod source_scope_tests {
         assert_eq!(reading.members, ["src/App.csproj"]);
         assert!(reading.can_edit_members);
         assert!(reading.can_test);
+        assert_eq!(reading.coverage, Some(crate::ProjectCoverageTarget {
+            path: "filters/Focus.slnf".into(), language: "csharp",
+        }));
         assert!(reading.can_analyze);
         assert!(reading.can_pack && reading.can_publish);
         for (operation, command) in [(ProjectBuildOperation::Build, "build"),

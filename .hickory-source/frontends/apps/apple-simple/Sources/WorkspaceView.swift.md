@@ -2347,12 +2347,11 @@ private struct FileProjectReading: View {
                         close()
                     }
                 }
-                if reading.supports(.test),
-                   ["csproj", "fsproj", "vbproj", "sln", "slnx", "slnf"].contains(URL(fileURLWithPath: node.path).pathExtension.lowercased()) {
+                if let target = reading.coverage {
                     Button("Tests and coverage") {
                         guard saved, exactUTF8(workspace.sourceWorkspaceID, reading.workspace_id) else { return }
                         close()
-                        workspace.coverage.projectPath = node.path
+                        workspace.coverage.projectTarget = target
                         workspace.showCoverage = true
                     }
                     .disabled(building || !saved)

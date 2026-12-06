@@ -275,7 +275,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [workspaceCoverage, setWorkspaceCoverage] = useState<{ mount: string; graph?: CoverageGraph }>();
   const [notice, setNotice] = useState("");
   const [analysis] = useState(() => new WorkspaceAnalysisModel());
-  const [coverageRequest, setCoverageRequest] = useState<{ scope: string; path?: string; opener?: HTMLButtonElement | null } | null>(null);
+  const [coverageRequest, setCoverageRequest] = useState<{ scope: string; target?: ProjectCoverageTarget; opener?: HTMLButtonElement | null } | null>(null);
   const [showTests,setShowTests]=useState(false);
   const [performanceScope, setPerformanceScope] = useState<string | null>(null);
   const [newProjectScope, setNewProjectScope] = useState<string | null>(null);
@@ -867,7 +867,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
           open={openFileVisit} coverage={coverageTree} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
             acquire: file => buffers.open(file),
             built: setBuildProblems,
-            openCoverage: (path, opener) => setCoverageRequest({scope:overlayScope,path,opener}),
+            openCoverage: (target, opener) => setCoverageRequest({scope:overlayScope,target,opener}),
             searchProfileMember,
             saved: path => {
               const project = buffers.values.get(path);
@@ -1044,8 +1044,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     {performanceOpen && createPortal(
       <PerformancePanel key={overlayScope} searchMember={searchProfileMember} close={() => setPerformanceScope(null)} />, document.body)}
     <SimpleCoverageView key={`coverage:${overlayScope}`} visible={coverageRequest?.scope===overlayScope} workspace={overlayScope}
-      path={coverageRequest?.path??buffer?.file.path??null} language={coverageRequest?.path?"unsupported":buffer?.file.language??"unsupported"}
-      restoreSelection={!coverageRequest?.path} close={navigated=>{
+      path={coverageRequest?.target?.path??buffer?.file.path??null} language={coverageRequest?.target?.language??buffer?.file.language??"unsupported"}
+      restoreSelection={!coverageRequest?.target} close={navigated=>{
         setCoverageRequest(null);
         if (navigated || !overlayCurrent()) return;
         if (coverageRequest?.opener?.isConnected) coverageRequest.opener.focus();
@@ -1213,6 +1213,8 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
   </section></main>;
 }
 
+type ProjectCoverageTarget = { path: string; language: string };
+
 type ProjectTreeActions = {
   workspace: string;
   current: () => boolean;
@@ -1220,7 +1222,7 @@ type ProjectTreeActions = {
   saved: (path: string) => boolean;
   acquire: (file: FileNode) => Promise<Buffer>;
   built: (input: BuildProblemsInput) => void;
-  openCoverage: (path: string, opener: HTMLButtonElement | null) => void;
+  openCoverage: (target: ProjectCoverageTarget, opener: HTMLButtonElement | null) => void;
   searchProfileMember: (name: string) => void;
 };
 
@@ -1246,6 +1248,7 @@ type ProjectReading = {
   can_publish?: boolean;
   can_pack?: boolean;
   can_test?: boolean;
+  coverage?: ProjectCoverageTarget | null;
   can_analyze?: boolean;
   analyze_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   last_test?: { terminal: string; title: string; exit_code: number | null } | null;
@@ -1668,13 +1671,13 @@ function ProjectFileReading({ file, kind, actions, open }: {
         panel.current?.hidePopover();
         showTerminalRequest(result.last_test.terminal, result.last_test.title);
       }}>{result.last_test.exit_code == null ? "Last test terminal" : `Last test terminal · exit ${result.last_test.exit_code}`}</button>}
-      {result.can_test && /\.(?:csproj|fsproj|vbproj|sln[xf]?)$/i.test(file.path) && <button type="button"
+      {result.coverage && <button type="button"
         disabled={restoring || !actions.saved(file.path)}
         title={actions.saved(file.path) ? undefined : "Save the manifest before opening its test coverage"}
         onClick={() => {
-          if (!actions.current()) return;
+          if (!actions.current() || !result.coverage) return;
           panel.current?.hidePopover();
-          actions.openCoverage(file.path, opener.current);
+          actions.openCoverage(result.coverage, opener.current);
         }}>Tests and coverage</button>}
       {result.can_test && result.last_test?.exit_code != null && <button type="button"
         disabled={restoring || !actions.saved(file.path)}

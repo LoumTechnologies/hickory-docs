@@ -148,7 +148,9 @@ failed-only replay captures a new location against the current saved files.
 For VSTest with Coverlet, open the coverage panel from a saved .NET project,
 solution, or solution filter, or enter its manifest path.
 **Tests and coverage** in Projects opens the panel for that manifest while
-keeping the current editor in place on browser, Apple, and Android. Opening from a manifest chooses the .NET runner and keeps the requested test scope even
+keeping the current editor in place on browser, Apple, and Android.
+The project provider supplies the runner language and the scope. For a Ruby
+`Gemfile`, the action opens coverage for its containing directory. Opening from a manifest chooses the .NET runner and keeps the requested test scope even
 in a folder with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same
 manifest and requires a fresh run if its saved text changed.

@@ -470,7 +470,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         set(value) {
             if (!value) {
                 if (coverageVisible) coverage.retireSourceLink()
-                coverage.projectPath = null
+                coverage.projectTarget = null
             }
             coverageVisible = value
         }

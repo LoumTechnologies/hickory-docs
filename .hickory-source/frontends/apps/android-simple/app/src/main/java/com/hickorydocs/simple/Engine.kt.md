@@ -207,6 +207,8 @@ enum class NativeProjectOperation(val wire: String, val label: String) {
 
 data class NativeProjectTestTerminal(val id: String, val exitCode: Int?)
 
+data class NativeProjectCoverageTarget(val path: String, val language: String)
+
 data class NativeProjectMembership(
     val members: List<String>,
     val configurations: List<NativeBuildConfiguration>,
@@ -223,6 +225,7 @@ data class NativeProjectMembership(
     val lastTest: NativeProjectTestTerminal? = null,
     val canAnalyze: Boolean = false,
     val analyzeConfigurations: List<NativeBuildConfiguration>? = null,
+    val coverage: NativeProjectCoverageTarget? = null,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> canBuild
@@ -482,12 +485,17 @@ class Engine(address: String) {
             val id = test.optional("terminal") ?: return@let null
             NativeProjectTestTerminal(id, (test.opt("exit_code") as? Number)?.toInt())
         }
+        val coverage = wire.optJSONObject("coverage")?.let {
+            val path = it.optional("path") ?: return@let null
+            val language = it.optional("language") ?: return@let null
+            NativeProjectCoverageTarget(path, language)
+        }
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
             hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack", "can_test", "can_analyze").any { wire.opt(it) == true } },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
             wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"),
-            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest, wire.opt("can_analyze") == true, readConfigurations("analyze_configurations"))
+            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest, wire.opt("can_analyze") == true, readConfigurations("analyze_configurations"), coverage)
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,
