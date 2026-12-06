@@ -119,41 +119,12 @@ fn php_syntax_check(manifest: &Path, source: &str) -> anyhow::Result<ManifestCom
     let vendor = composer_vendor_directory(cwd, &saved.config)?;
     let configured_bin = saved.config.bin_dir.as_deref()
         .map(|path| composer_local_path(cwd, Path::new(path))).transpose()?;
-    let mut directories = vec![cwd.to_owned()];
-    let mut files = Vec::new();
-    let mut entries = 0;
-    let mut argument_bytes = 0;
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let path = entry.path();
-            entries += 1;
-            anyhow::ensure!(entries <= 16_384, "The PHP syntax check exceeds its project scan limit");
-            if kind.is_dir() {
-                if path == vendor || configured_bin.as_ref() == Some(&path)
-                    || matches!(entry.file_name().to_str(), Some(".git" | ".hick-cache" | "vendor" | "node_modules"))
-                    || path.join("composer.json").symlink_metadata().is_ok()
-                {
-                    continue;
-                }
-                directories.push(path);
-            } else if kind.is_file() && path.extension().and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("php"))
-            {
-                let relative = path.strip_prefix(cwd)?.to_str().context("PHP source paths must be UTF-8")?;
-                anyhow::ensure!(!relative.chars().any(char::is_control), "PHP source path contains control characters");
-                // PHP lint treats '--' as an end-of-options marker before a
-                // script argument, so pass explicit relative paths instead.
-                let argument = format!("./{relative}");
-                argument_bytes += argument.len() + 4;
-                anyhow::ensure!(argument_bytes <= 24_000, "PHP source paths exceed the terminal command limit");
-                files.push(argument);
-            }
-        }
-    }
-    anyhow::ensure!(!files.is_empty(), "The project has no saved PHP files to check");
-    files.sort();
+    let files = super::saved_syntax_paths(cwd, "PHP",
+        |path| path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("php")),
+        |path| path == vendor || configured_bin.as_deref() == Some(path)
+            || path.file_name().is_some_and(|name| name == "vendor")
+            || path.join("composer.json").symlink_metadata().is_ok(),
+    )?;
     let argv = ["php", "-n", "-r", PHP_LINT_DRIVER, "--"].into_iter().map(str::to_owned)
         .chain(files).collect();
     Ok((cwd.to_owned(), argv).into())

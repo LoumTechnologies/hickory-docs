@@ -89,3 +89,43 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &vb::PLUGIN,
     &crate::csharp::PLUGIN,
 ];
+fn saved_syntax_paths(
+    cwd: &std::path::Path,
+    language: &str,
+    is_source: impl Fn(&std::path::Path) -> bool,
+    skip_directory: impl Fn(&std::path::Path) -> bool,
+) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+
+    let mut directories = vec![cwd.to_owned()];
+    let mut files = Vec::new();
+    let mut entries = 0;
+    let mut argument_bytes = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            entries += 1;
+            anyhow::ensure!(entries <= 16_384, "The {language} syntax check exceeds its project scan limit");
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some(".git" | ".hick-cache" | "node_modules"))
+                    && !skip_directory(&path)
+                {
+                    directories.push(path);
+                }
+            } else if kind.is_file() && is_source(&path) {
+                let relative = path.strip_prefix(cwd)?.to_str()
+                    .with_context(|| format!("{language} source paths must be UTF-8"))?;
+                anyhow::ensure!(!relative.chars().any(char::is_control), "{language} source path contains control characters");
+                let argument = format!("./{relative}");
+                argument_bytes += argument.len() + 4;
+                anyhow::ensure!(argument_bytes <= 24_000, "{language} source paths exceed the terminal command limit");
+                files.push(argument);
+            }
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "The project has no saved {language} files to check");
+    files.sort();
+    Ok(files)
+}

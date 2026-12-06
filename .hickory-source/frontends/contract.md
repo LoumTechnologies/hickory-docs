@@ -572,6 +572,13 @@ that declaration against the saved manifest. Every frontend uses the same
 review target and the guarded edit planner. **Check in Terminal**
 retains npm's table, including the wanted version.
 
+**Build** on `pyproject.toml` checks the selected Python project's saved
+`.py` and `.pyi` files with the engine host's Python 3 interpreter. It skips
+virtual environments and nested projects. The check compiles source in memory
+and leaves the project tree alone. Problems shows syntax errors with verified
+editor columns, including when a line contains supplementary Unicode
+characters. An error in generated Python can also open its authored Markdown.
+
 For a uv-managed Python project, **Check for package updates** shows newer
 index versions from the saved dependency graph in the Packages popover.
 A workspace member checks its own tree. A unique, unmarked direct dependency

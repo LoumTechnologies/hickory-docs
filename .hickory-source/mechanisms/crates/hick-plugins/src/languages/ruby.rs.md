@@ -107,36 +107,11 @@ exit(ok ? 0 : 1)
 fn ruby_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let cwd = manifest.parent().context("Missing Gemfile project directory")?;
-    let mut directories = vec![cwd.to_owned()];
-    let mut files = Vec::new();
-    let mut entries = 0;
-    let mut argument_bytes = 0;
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let path = entry.path();
-            entries += 1;
-            anyhow::ensure!(entries <= 16_384, "The Ruby syntax check exceeds its project scan limit");
-            if kind.is_dir() {
-                if matches!(entry.file_name().to_str(), Some(".git" | ".hick-cache" | ".bundle" | "vendor" | "node_modules"))
-                    || path.join("Gemfile").symlink_metadata().is_ok()
-                {
-                    continue;
-                }
-                directories.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rb") {
-                let relative = path.strip_prefix(cwd)?.to_str().context("Ruby source paths must be UTF-8")?;
-                anyhow::ensure!(!relative.chars().any(char::is_control), "Ruby source path contains control characters");
-                let argument = format!("./{relative}");
-                argument_bytes += argument.len() + 4;
-                anyhow::ensure!(argument_bytes <= 24_000, "Ruby source paths exceed the terminal command limit");
-                files.push(argument);
-            }
-        }
-    }
-    anyhow::ensure!(!files.is_empty(), "The project has no saved Ruby files to check");
-    files.sort();
+    let files = super::saved_syntax_paths(cwd, "Ruby",
+        |path| path.extension().is_some_and(|extension| extension == "rb"),
+        |path| matches!(path.file_name().and_then(|name| name.to_str()), Some(".bundle" | "vendor"))
+            || path.join("Gemfile").symlink_metadata().is_ok(),
+    )?;
     let argv = ["ruby", "--disable=rubyopt,gems", "-e", RUBY_SYNTAX_DRIVER, "--"]
         .into_iter().map(str::to_owned).chain(files).collect();
     Ok((cwd.to_owned(), argv).into())

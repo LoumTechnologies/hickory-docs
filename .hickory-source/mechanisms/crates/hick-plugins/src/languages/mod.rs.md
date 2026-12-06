@@ -312,10 +312,60 @@ pub static PLUGINS: &[&crate::Plugin] = &[
 ];
 </storycode:copy>
 
+### Select saved files for project syntax checks
+
+The language module admits file types and identifies nested projects and
+reserved dependency directories. The shared scan passes only ordinary files,
+keeps arguments bounded for the terminal, and protects option-like names by
+passing explicit relative paths.
+
+<storycode:copy id="saved-project-syntax-paths">
+fn saved_syntax_paths(
+    cwd: &std::path::Path,
+    language: &str,
+    is_source: impl Fn(&std::path::Path) -> bool,
+    skip_directory: impl Fn(&std::path::Path) -> bool,
+) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+
+    let mut directories = vec![cwd.to_owned()];
+    let mut files = Vec::new();
+    let mut entries = 0;
+    let mut argument_bytes = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            entries += 1;
+            anyhow::ensure!(entries <= 16_384, "The {language} syntax check exceeds its project scan limit");
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some(".git" | ".hick-cache" | "node_modules"))
+                    && !skip_directory(&path)
+                {
+                    directories.push(path);
+                }
+            } else if kind.is_file() && is_source(&path) {
+                let relative = path.strip_prefix(cwd)?.to_str()
+                    .with_context(|| format!("{language} source paths must be UTF-8"))?;
+                anyhow::ensure!(!relative.chars().any(char::is_control), "{language} source path contains control characters");
+                let argument = format!("./{relative}");
+                argument_bytes += argument.len() + 4;
+                anyhow::ensure!(argument_bytes <= 24_000, "{language} source paths exceed the terminal command limit");
+                files.push(argument);
+            }
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "The project has no saved {language} files to check");
+    files.sort();
+    Ok(files)
+}
+</storycode:copy>
+
 ### Assemble `crates/hick-plugins/src/languages/mod.rs`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/mod.rs"><storycode:paste select="#f-0786fc45b7c7-c"/><storycode:paste select="#f-0786fc45b7c7-cpp"/><storycode:paste select="#f-0786fc45b7c7-css"/><storycode:paste select="#f-0786fc45b7c7-dap"/><storycode:paste select="#f-0786fc45b7c7-dap_install"/><storycode:paste select="#f-0786fc45b7c7-dart"/><storycode:paste select="#f-0786fc45b7c7-dockerfile"/><storycode:paste select="#f-0786fc45b7c7-elixir"/><storycode:paste select="#f-0786fc45b7c7-fsharp"/><storycode:paste select="#f-0786fc45b7c7-go"/><storycode:paste select="#f-0786fc45b7c7-groovy"/><storycode:paste select="#f-0786fc45b7c7-haskell"/><storycode:paste select="#f-0786fc45b7c7-html"/><storycode:paste select="#f-0786fc45b7c7-index_install"/><storycode:paste select="#f-0786fc45b7c7-java"/><storycode:paste select="#f-0786fc45b7c7-json"/><storycode:paste select="#f-0786fc45b7c7-kotlin"/><storycode:paste select="#f-0786fc45b7c7-lsp"/><storycode:paste select="#f-0786fc45b7c7-lsp_install"/><storycode:paste select="#f-0786fc45b7c7-lua"/><storycode:paste select="#f-0786fc45b7c7-markdown"/><storycode:paste select="#f-0786fc45b7c7-nix"/><storycode:paste select="#f-0786fc45b7c7-php"/><storycode:paste select="#f-0786fc45b7c7-python"/><storycode:paste select="#f-0786fc45b7c7-r"/><storycode:paste select="#f-0786fc45b7c7-react"/><storycode:paste select="#f-0786fc45b7c7-ruby"/><storycode:paste select="#f-0786fc45b7c7-rust"/><storycode:paste select="#f-0786fc45b7c7-scala"/><storycode:paste select="#f-0786fc45b7c7-shellscript"/><storycode:paste select="#f-0786fc45b7c7-sql"/><storycode:paste select="#f-0786fc45b7c7-swift"/><storycode:paste select="#f-0786fc45b7c7-terraform"/><storycode:paste select="#f-0786fc45b7c7-toml"/><storycode:paste select="#f-0786fc45b7c7-typescript"/><storycode:paste select="#f-0786fc45b7c7-vb"/><storycode:paste select="#f-0786fc45b7c7-xml"/><storycode:paste select="#f-0786fc45b7c7-yaml"/><storycode:paste select="#f-0786fc45b7c7-zig"/><storycode:paste select="#latex-formula-plugin"/><storycode:paste select="#f-0786fc45b7c7-PLUGINS"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/mod.rs"><storycode:paste select="#f-0786fc45b7c7-c"/><storycode:paste select="#f-0786fc45b7c7-cpp"/><storycode:paste select="#f-0786fc45b7c7-css"/><storycode:paste select="#f-0786fc45b7c7-dap"/><storycode:paste select="#f-0786fc45b7c7-dap_install"/><storycode:paste select="#f-0786fc45b7c7-dart"/><storycode:paste select="#f-0786fc45b7c7-dockerfile"/><storycode:paste select="#f-0786fc45b7c7-elixir"/><storycode:paste select="#f-0786fc45b7c7-fsharp"/><storycode:paste select="#f-0786fc45b7c7-go"/><storycode:paste select="#f-0786fc45b7c7-groovy"/><storycode:paste select="#f-0786fc45b7c7-haskell"/><storycode:paste select="#f-0786fc45b7c7-html"/><storycode:paste select="#f-0786fc45b7c7-index_install"/><storycode:paste select="#f-0786fc45b7c7-java"/><storycode:paste select="#f-0786fc45b7c7-json"/><storycode:paste select="#f-0786fc45b7c7-kotlin"/><storycode:paste select="#f-0786fc45b7c7-lsp"/><storycode:paste select="#f-0786fc45b7c7-lsp_install"/><storycode:paste select="#f-0786fc45b7c7-lua"/><storycode:paste select="#f-0786fc45b7c7-markdown"/><storycode:paste select="#f-0786fc45b7c7-nix"/><storycode:paste select="#f-0786fc45b7c7-php"/><storycode:paste select="#f-0786fc45b7c7-python"/><storycode:paste select="#f-0786fc45b7c7-r"/><storycode:paste select="#f-0786fc45b7c7-react"/><storycode:paste select="#f-0786fc45b7c7-ruby"/><storycode:paste select="#f-0786fc45b7c7-rust"/><storycode:paste select="#f-0786fc45b7c7-scala"/><storycode:paste select="#f-0786fc45b7c7-shellscript"/><storycode:paste select="#f-0786fc45b7c7-sql"/><storycode:paste select="#f-0786fc45b7c7-swift"/><storycode:paste select="#f-0786fc45b7c7-terraform"/><storycode:paste select="#f-0786fc45b7c7-toml"/><storycode:paste select="#f-0786fc45b7c7-typescript"/><storycode:paste select="#f-0786fc45b7c7-vb"/><storycode:paste select="#f-0786fc45b7c7-xml"/><storycode:paste select="#f-0786fc45b7c7-yaml"/><storycode:paste select="#f-0786fc45b7c7-zig"/><storycode:paste select="#latex-formula-plugin"/><storycode:paste select="#f-0786fc45b7c7-PLUGINS"/><storycode:paste select="#saved-project-syntax-paths"/></storycode:file>
 
 </storycode:doc>

@@ -15,6 +15,10 @@ The code-model declaration makes Python discoverable through the same PATH and
 project-local model cache as other languages. Installation remains explicit;
 registering the provider does not execute project code.
 
+Python's project Build action compiles saved source to check syntax, and
+the registered manifest adapter sends its line and column through the shared
+Problems workflow. The focused fixture exercises scope and diagnostic decoding.
+
 <storycode:copy id="f-3783720f4686-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
 use crate::*;
@@ -46,6 +50,24 @@ pub static PLUGIN: Plugin = Plugin {
                 "setup.py",
                 "requirements.txt",
             ],
+        },
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| name == "pyproject.toml",
+            read: |_, _, source| {
+                source.trim_start_matches('\u{feff}').parse::<toml_edit::DocumentMut>()?;
+                Ok(Vec::new())
+            },
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: |_, manifest, _, _| python_syntax_check(manifest),
+                rebuild: None,
+                clean: None,
+                diagnostics: python_syntax_diagnostics,
+                source_extensions: &["py", "pyi"],
+            }),
+            edit: None,
         },
         Interface::ProjectPackages {
             extensions: &[],
@@ -122,6 +144,83 @@ pub static PLUGIN: Plugin = Plugin {
 ### `test_command`
 
 <storycode:copy id="f-3783720f4686-test_command">
+// Compile saved bytes to honor Python's encoding declaration. Isolated,
+// site-free startup keeps workspace modules and site hooks out of the check.
+// Write one structured header per error so terminal styling, paths with
+// spaces, and the interpreter's human traceback layout cannot shift fields.
+const PYTHON_SYNTAX_DRIVER: &str = r#"
+import json
+import sys
+
+failed = False
+for path in sys.argv[1:]:
+    try:
+        with open(path, 'rb') as source:
+            compile(source.read(), path, 'exec', dont_inherit=True)
+    except SyntaxError as error:
+        row = [path, error.lineno or 0, max(1, error.offset or 1), type(error).__name__, error.msg]
+        print('Python syntax: ' + json.dumps(row), flush=True)
+        failed = True
+    except OSError as error:
+        print('Could not read ' + path + ': ' + str(error), flush=True)
+        failed = True
+sys.exit(1 if failed else 0)
+"#;
+
+fn python_syntax_check(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Python project directory")?;
+    let files = super::saved_syntax_paths(cwd, "Python", python_syntax_path,
+        |path| matches!(path.file_name().and_then(|name| name.to_str()),
+            Some(".venv" | "venv" | ".tox" | ".nox" | "__pycache__" | ".pytest_cache" | "build" | "dist"))
+            || path.join("pyproject.toml").symlink_metadata().is_ok(),
+    )?;
+    let argv = ["python3", "-I", "-S", "-c", PYTHON_SYNTAX_DRIVER]
+        .into_iter().map(str::to_owned).chain(files).collect();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn python_syntax_path(path: &Path) -> bool {
+    matches!(path.extension().and_then(|extension| extension.to_str()), Some("py" | "pyi"))
+}
+
+fn python_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    output.lines().filter_map(|row| {
+        let record = row.trim().strip_prefix("Python syntax: ")?;
+        let (path, line, column, code, message) =
+            serde_json::from_str::<(String, u32, u32, String, String)>(record).ok()?;
+        let path = path.strip_prefix("./")?;
+        if !python_syntax_path(Path::new(path)) || column == 0 { return None; }
+        Some(BuildDiagnostic {
+            path: path.to_owned(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            severity: "error".to_owned(), code, message,
+        })
+    }).take(512).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn python_syntax_build_selects_the_project_and_retains_scalar_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = Path::new("pyproject.toml");
+    std::fs::write(root.join(manifest), "[project]\nname = \"fixture\"\n").unwrap();
+    for folder in ["src", "nested", ".venv"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("with spaces.py"), "broken (").unwrap();
+    }
+    std::fs::write(root.join("nested/pyproject.toml"), "").unwrap();
+    std::fs::write(root.join("-stub.pyi"), "value: str").unwrap();
+    let report = project_membership(&root, manifest).unwrap();
+    assert!(report.can_build);
+    let plan = project_members_build(&root, manifest, &report.manifest_hash, None).unwrap();
+    assert_eq!(&plan.argv[5..], ["./-stub.pyi", "./src/with spaces.py"]);
+    let rows = python_syntax_diagnostics(r#"Python syntax: ["./src/with spaces.py", 8, 12, "SyntaxError", "invalid syntax"]"#);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), ("src/with spaces.py", 8, 12));
+    assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+}
+
 fn test_command(
     root: &std::path::Path,
     file: &std::path::Path,
