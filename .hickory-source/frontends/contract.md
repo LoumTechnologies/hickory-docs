@@ -74,6 +74,12 @@ preserving the editor geometry and saved text. The failed-only action uses
 native Bats counts to verify the file and name selection before running. It
 refuses a combined filter that would select additional cases.
 
+The coverage panel can list and run the saved tests in one Go package.
+Named groups select literal top-level test names. The retained report pairs
+native test outcomes with block-start reachability and keeps the full Go
+profile. With a matching saved author, those locations open in Markdown.
+Go's list mode builds the package and can execute initialization code.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

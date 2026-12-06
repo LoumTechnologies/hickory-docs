@@ -67,6 +67,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
             "-q".into(),
         ],
         "rust" => strings(&["cargo", "test", "--", "--list"]),
+        "go" => strings(&["go", "test", "-json", "-list", "^(Test|Example|Fuzz)", "."]),
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
         language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
@@ -188,6 +189,19 @@ pub(super) fn automated(
     let report_arg = report.to_string_lossy().into_owned();
     let result_arg = result.to_string_lossy().into_owned();
     let (mut argv, format, collector, version) = match record.language.as_str() {
+        "go" => {
+            let mut argv = strings(&["go", "test", "-json", "-count=1", "-covermode=set"]);
+            argv.push(format!("-coverprofile={report_arg}"));
+            if !selectors.is_empty() {
+                ensure!(selectors.len() <= 128 && selectors.iter().all(|name| {
+                    name.len() <= 256 && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                }), "Go run groups require literal top-level test names");
+                let names = selectors.iter().map(|name| regex::escape(name)).collect::<Vec<_>>().join("|");
+                argv.extend(["-run".into(), format!("^({names})$")]);
+            }
+            argv.push(".".into());
+            (argv, "go-coverprofile", "go-coverprofile", strings(&["go", "version"]))
+        }
         "python" => (
             vec![
                 python(project),
@@ -270,6 +284,7 @@ pub(super) fn automated(
     };
     match record.language.as_str() {
         "python" => argv.extend(selectors.iter().cloned()),
+        "go" => {}
         "rust" => {
             if !selectors.is_empty() {
                 argv.push("--".into());
@@ -303,7 +318,11 @@ pub(super) fn automated(
     record.argv = argv.clone();
     record.identity.collector = collector.into();
     // Exclude selectors and output paths: these change the contributing group, not instrumentation.
-    record.identity.configuration = format!("{collector}:default-project-config:branch-requested");
+    record.identity.configuration = if collector == "go-coverprofile" {
+        "go-coverprofile:package:set:block-starts".into()
+    } else {
+        format!("{collector}:default-project-config:branch-requested")
+    };
     let report = match collector {
         "vitest" | "jest" => reports.join("lcov.info"),
         _ => report,

@@ -40,7 +40,67 @@ fn test(
 The .NET CLI indents the actual list beneath its marker. Only each contiguous block supplies test identities; retain every native framework block so duplicate unqualified identities can refuse an exact rerun: the process runner retains stdout and stderr together, so first-use welcome or workload diagnostics can follow a valid list. Those messages remain visible output and must never become runnable test names.
 
 <storycode:copy id="f-60cbf3a3d12c-discover">
+fn go_events(text: &str) -> impl Iterator<Item = Value> + '_ {
+    text.lines().filter_map(|row| serde_json::from_str(row).ok())
+}
+
+pub(super) fn go_package(text: &str) -> Result<String> {
+    let packages = go_events(text).filter(|event| event["Action"] == "start")
+        .filter_map(|event| event["Package"].as_str().filter(|name| !name.is_empty()).map(str::to_owned))
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(packages.len() == 1, "Expected one native Go test package");
+    Ok(packages.into_iter().next().unwrap())
+}
+
+fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
+    let package = go_package(text)?;
+    let mut tests: Vec<TestResult> = Vec::new();
+    let mut active = BTreeMap::<String, usize>::new();
+    for event in go_events(text).filter(|event| event["Package"] == package) {
+        let Some(name) = event["Test"].as_str() else { continue; };
+        match event["Action"].as_str() {
+            Some("run") => {
+                ensure!(tests.len() < 4096, "Go run exceeded 4096 observed tests");
+                ensure!(!active.contains_key(name), "Overlapping Go results have the same native name");
+                active.insert(name.into(), tests.len());
+                let mut case = test(format!("{package}::{name}::{}", tests.len() + 1), "unknown", String::new(), None, None, metadata);
+                case.labels = metadata.tests.get(name).cloned().unwrap_or_default();
+                case.runner_name = Some(name.into());
+                tests.push(case);
+            }
+            Some("output") => {
+                if let Some(index) = active.get(name)
+                    && let Some(output) = event["Output"].as_str()
+                    && tests[*index].output.len().saturating_add(output.len()) <= 64 * 1024
+                {
+                    tests[*index].output.push_str(output);
+                }
+            }
+            Some(action @ ("pass" | "fail" | "skip")) => {
+                if let Some(index) = active.remove(name) {
+                    tests[index].status = match action {
+                        "pass" => "passed",
+                        "fail" => "failed",
+                        _ => "skipped",
+                    }.into();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(tests)
+}
+
 pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<TestResult> {
+    if language == "go" {
+        return go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())
+            .filter_map(|event| {
+                let name = event["Output"].as_str()?.trim_end();
+                if !["Test", "Example", "Fuzz"].iter().any(|prefix| name.starts_with(prefix))
+                    || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') { return None; }
+                Some(test(name.into(), "discovered", String::new(), None, None, metadata))
+            }).take(4096).collect();
+    }
     if language == "rust" {
         return text
             .lines()
@@ -341,6 +401,9 @@ pub(super) fn parse(
             let output = row["message"].as_str().unwrap_or_default().into();
             Ok(test(name.into(), status, output, path, line, metadata))
         }).collect();
+    }
+    if language == "go" {
+        return go_test_results(output, metadata);
     }
     if uses_bats_kcov(language) {
         return parse_bats(raw, metadata);

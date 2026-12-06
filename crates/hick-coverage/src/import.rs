@@ -13,6 +13,7 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         "coverage-py" => python(raw)?,
         "cobertura" => cobertura(raw)?,
         "istanbul" => istanbul(raw)?,
+        "go-coverprofile" => go_coverprofile(raw)?,
         _ => bail!("Unsupported coverage format: {format}"),
     };
     ensure!(!files.is_empty(), "Report contains no measured files");
@@ -29,6 +30,33 @@ fn line(value: u64) -> Result<u32> {
         "Invalid source line {value}"
     );
     Ok(value as u32)
+}
+
+// A Go profile measures blocks. Anchor reachability at each instrumented
+// block's start and preserve the full coordinates and counts in the raw report.
+fn go_coverprofile(raw: &str) -> Result<BTreeMap<String, FileCoverage>> {
+    fn position(value: &str) -> Result<(u32, u32)> {
+        let (row, column) = value.split_once('.').context("Invalid Go coverage position")?;
+        Ok((line(row.parse()?)?, line(column.parse()?)?))
+    }
+    let mut rows = raw.lines();
+    ensure!(rows.next() == Some("mode: set"), "Expected a Go set-mode coverprofile");
+    let mut files = BTreeMap::<String, FileCoverage>::new();
+    for row in rows {
+        let (region, count) = row.rsplit_once(' ').context("Invalid Go coverage count")?;
+        let (region, statements) = region.rsplit_once(' ').context("Missing Go coverage statement count")?;
+        let (path, coordinates) = region.rsplit_once(':').context("Missing Go coverage source")?;
+        let (start, end) = coordinates.split_once(',').context("Missing Go coverage extent")?;
+        let (start, end) = (position(start)?, position(end)?);
+        let count: u64 = count.parse()?;
+        let statements: u64 = statements.parse()?;
+        ensure!(!path.is_empty() && count <= 1 && start <= end, "Invalid Go coverage block");
+        if statements > 0 {
+            let reached = files.entry(path.into()).or_default().lines.entry(start.0).or_default();
+            *reached = (*reached).max(count);
+        }
+    }
+    Ok(files)
 }
 
 fn lcov(raw: &str) -> Result<BTreeMap<String, FileCoverage>> {

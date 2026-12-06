@@ -541,9 +541,21 @@ pub(super) fn evidence(
 ) -> Result<Evidence> {
     let mut report = parse_collector_report(record, format, raw)?;
     let project = root.join(&record.project);
+    let go_prefix = if format == "go-coverprofile" {
+        Some(format!("{}/", results::go_package(&record.output)?))
+    } else {
+        None
+    };
     let mut files = BTreeMap::new();
     for (path, data) in report.files {
-        let p = Path::new(&path);
+        let report_path = if let Some(prefix) = &go_prefix {
+            let file = path.strip_prefix(prefix).context("Coverage belongs to another Go package")?;
+            ensure!(file.ends_with(".go") && !file.contains(['/', '\\']), "Go profile source is not a file in the selected package");
+            file
+        } else {
+            &path
+        };
+        let p = Path::new(report_path);
         let absolute = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -557,6 +569,10 @@ pub(super) fn evidence(
             "Collector source is outside workspace: {path}"
         );
         let rel = store::relative(root, &absolute);
+        if go_prefix.is_some() {
+            ensure!(project.join(report_path) == absolute && record.identity.source_hashes.contains_key(&rel),
+                "Go coverage source has no matching saved package file");
+        }
         ensure!(
             !files.contains_key(&rel),
             "Ambiguous collector source aliases: {rel}"

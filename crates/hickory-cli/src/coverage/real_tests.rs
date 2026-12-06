@@ -201,6 +201,56 @@ end)
 }
 
 #[tokio::test]
+#[ignore = "requires Go on PATH"]
+async fn real_go_coverage_retains_failed_outcomes_and_authored_block_starts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".hick-cache")).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.org/coverage\n\ngo 1.22\n").unwrap();
+    let source = "package coverage\nfunc Choose(n int) int {\n if n > 0 { return 1 }\n return 0\n}\n";
+    let author = format!("# Coverage example\n<hick:file path=\"app.go\">\n{source}</hick:file>\n");
+    std::fs::write(root.join("Product.md"), &author).unwrap();
+    std::fs::write(root.join("app.go"), source).unwrap();
+    std::fs::write(root.join("app_test.go"), r#"package coverage
+import ("os"; "testing")
+func TestChosen(t *testing.T) {
+    _ = os.WriteFile(".hick-cache/ran", nil, 0600)
+    if Choose(1) == 1 { t.Fatal("selected failure") }
+}
+func TestSibling(t *testing.T) {}
+"#).unwrap();
+
+    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["TestChosen"]}}}"#).unwrap();
+
+    let listing = dispatch(&root, req(json!({"action":"discover","path":".","language":"go"}))).await.unwrap();
+    assert_eq!(listing["tests"].as_array().unwrap().iter().map(|case| case["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["TestChosen", "TestSibling"]);
+    assert!(!root.join(".hick-cache/ran").exists(), "Native listing ran a test body");
+
+    let started = dispatch(&root, req(json!({"action":"run","path":".","language":"go"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(run["error"].is_null(), "{run}");
+    let cases = run["tests"].as_array().unwrap();
+    assert_eq!(cases.iter().map(|case| (&case["runner_name"], &case["status"])).collect::<Vec<_>>(),
+        [(&json!("TestChosen"), &json!("failed")), (&json!("TestSibling"), &json!("passed"))]);
+    let file = &run["evidence"]["report"]["files"]["app.go"];
+    assert_eq!(file["lines"]["3"], 1, "{run}");
+    assert_eq!(file["lines"]["4"], 0, "{run}");
+    assert_eq!(file["line_counts"], false);
+    assert!(file["branches"].is_null());
+    assert_eq!(run["mappings"]["app.go"]["3"]["path"], "Product.md");
+    assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), author);
+    assert_eq!(std::fs::read_to_string(root.join("app.go")).unwrap(), source);
+
+    let selected = dispatch(&root, req(json!({"action":"run","path":".","language":"go","group":"selected"}))).await.unwrap();
+    let selected = finished(&root, selected["id"].as_str().unwrap()).await;
+    assert!(selected["error"].is_null(), "{selected}");
+    assert_eq!(selected["tests"].as_array().unwrap().len(), 1, "{selected}");
+    assert_eq!(selected["tests"][0]["runner_name"], "TestChosen");
+}
+
+#[tokio::test]
 #[ignore = "requires Bats and kcov on PATH"]
 async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
     let temp = tempfile::tempdir().unwrap();

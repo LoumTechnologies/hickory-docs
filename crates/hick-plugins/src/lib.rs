@@ -1236,6 +1236,7 @@ pub enum CoverageProvider {
     VstestCoverlet,
     BustedLuaCov,
     BatsKcov,
+    GoCoverprofile,
 }
 
 pub fn dotnet_project_extension(language: &str) -> Option<&'static str> {

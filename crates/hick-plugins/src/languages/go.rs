@@ -4,6 +4,7 @@ pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
+        Interface::TestCoverage(CoverageProvider::GoCoverprofile),
         Interface::Structure {
             languages: &["go"],
             language: |_| "go",
