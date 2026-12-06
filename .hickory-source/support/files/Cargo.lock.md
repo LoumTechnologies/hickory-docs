@@ -3395,6 +3395,7 @@ dependencies = [
  "hick-lang",
  "hick-plugins",
  "hick-project-env",
+ "hick-structure",
  "oxc_allocator",
  "oxc_regular_expression",
  "serde",

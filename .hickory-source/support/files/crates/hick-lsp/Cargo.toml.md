@@ -28,6 +28,7 @@ path = "src/emit_languages.rs"
 
 [dependencies]
 hick-plugins = { path = "../hick-plugins" }
+hick-structure = { path = "../hick-structure" }
 hick-lang = { path = "../hick-lang" }
 hick-blocks = { path = "../hick-blocks" }
 hick-project-env = { path = "../hick-project-env" }

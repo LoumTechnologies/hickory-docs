@@ -2179,6 +2179,12 @@ The original editor kept its frame after the keyboard appeared, and the
 saved source, provider configuration and workspace entries stayed exact.
 See `target/parity-rendered-android.sgYIt7/continuation-receipts/final-android-9wtgynfc/clangd-quick-fix/rendered-clangd-quick-fix.json`.
 
+**File outline** can use the local syntax provider when a language server
+does not return symbols. A Chromium smoke test reached the C# method name in
+both a plain file and a Markdown-authored block, immediately after multibyte
+text, while retaining the editor frame and saved bytes. The local outline
+uses the shared grammar registry and authored position maps.
+
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the
 rename to drafts and coordinated Undo restored both original texts. Its plain

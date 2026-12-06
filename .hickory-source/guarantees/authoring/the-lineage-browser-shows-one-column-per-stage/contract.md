@@ -627,7 +627,71 @@ fn definition_kind(node_kind: &str) -> Option<&'static str> {
 <a id="f-c5b2cd2e7e50-name_of"></a>
 ### `name_of`
 
+
+The local outline uses the same grammar registry and declaration kinds as
+the structure graph. It walks only syntax and returns an identifier selection
+in UTF-16 for the editor. The work and number of entries are bounded per file.
+
 <storycode:copy id="f-c5b2cd2e7e50-name_of">
+/// One local outline entry. Its positions select the identifier in UTF-16.
+pub struct OutlineEntry {
+    pub name: String,
+    pub kind: &'static str,
+    pub start: (u32, u32),
+    pub end: (u32, u32),
+}
+
+/// Resolve the grammar's declared name without inspecting references.
+fn name_node(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return Some(name);
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).find(|child| child.kind() == "identifier")
+}
+
+pub fn supports_outline(language: &str) -> bool {
+    hick_plugins::registry().interface(language, hick_plugins::InterfaceKind::Structure).is_some()
+}
+
+pub fn outline(language: &str, source: &str) -> Option<Vec<OutlineEntry>> {
+    if source.len() > 512 * 1024 {
+        return None;
+    }
+    let mut parser = parser_for(language)?;
+    #[allow(deprecated)]
+    parser.set_timeout_micros(100_000);
+    let tree = parser.parse(source, None)?;
+    let lines = source.split('\n').collect::<Vec<_>>();
+    let position = |point: tree_sitter::Point| {
+        let prefix = lines.get(point.row)?.get(..point.column)?;
+        Some((point.row as u32, prefix.encode_utf16().count() as u32))
+    };
+    let mut result = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if let Some(kind) = definition_kind(node.kind())
+            && let Some(name) = name_node(node).filter(|name| !name.is_missing())
+            && let Some(start) = position(name.start_position())
+            && let Some(end) = position(name.end_position())
+        {
+            if result.len() == 4096 {
+                return None;
+            }
+            result.push(OutlineEntry { name: source.get(name.byte_range())?.into(), kind, start, end });
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(result);
+            }
+        }
+    }
+}
+
 /// The identifier a definition node names.
 fn name_of<'a>(node: Node<'a>, source: &'a str) -> Option<String> {
     // Every grammar here puts the declared name in a `name` field; falling

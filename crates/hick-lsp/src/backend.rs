@@ -677,7 +677,7 @@ impl HickBackend {
             }
 
             let forward_to_lsp = lsp_command(lang_id).is_ok();
-            if !forward_to_lsp && !has_import_organizer(lang_id) {
+            if !forward_to_lsp && !has_import_organizer(lang_id) && !hick_structure::supports_outline(lang_id) {
                 continue;
             }
 
@@ -797,7 +797,7 @@ impl HickBackend {
         let Some(language_id) = plain_language(uri) else {
             return;
         };
-        if lsp_command(language_id).is_err() && !has_import_organizer(language_id) {
+        if lsp_command(language_id).is_err() && !has_import_organizer(language_id) && !hick_structure::supports_outline(language_id) {
             tracing::debug!(
                 language_id,
                 "no LSP command for language, skipping plain file"
@@ -1132,12 +1132,23 @@ impl HickBackend {
         language_id: &str,
         extra: Option<serde_json::Value>,
     ) -> Option<serde_json::Value> {
+        self.child_document_request_with_deadline(method, vf_uri, language_id, extra, None).await
+    }
+
+    async fn child_document_request_with_deadline(
+        &self, method: &str, vf_uri: &Url, language_id: &str,
+        extra: Option<serde_json::Value>, deadline: Option<tokio::time::Instant>,
+    ) -> Option<serde_json::Value> {
         let root_uri = self.root_of(vf_uri).await?;
         let inspection=self.vfile_index.read().await.get(vf_uri).is_some_and(|mapping|mapping.position_map.is_inspection());
         let lease=if inspection {self.inspection_request_lease(vf_uri).await} else {None};
         if inspection && lease.is_none() {return None;}
         let handle = {
-            let dispatcher = self.dispatcher.lock().await;
+            let dispatcher = if deadline.is_some() {
+                self.dispatcher.try_lock().ok()?
+            } else {
+                self.dispatcher.lock().await
+            };
             dispatcher.get_child(language_id, &root_uri).ok()?.clone()
         };
         let mut params = serde_json::json!({ "textDocument": { "uri": vf_uri.as_str() } });
@@ -1148,11 +1159,69 @@ impl HickBackend {
                 obj.insert(k, v);
             }
         }
-        let reply=handle.request(method,params).await;
+        let reply = if let Some(deadline) = deadline {
+            let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+            handle.request_with_reply_timeout(method, params, remaining).await
+        } else {
+            handle.request(method, params).await
+        };
         if let Some(lease)=lease {if !self.inspection_request_current(vf_uri,&lease).await {return None;}}
         match reply {
             Ok(v) if !v.is_null() => Some(v),
             _ => None,
+        }
+    }
+
+    /// Read installed projection bytes without asking a language server.
+    async fn local_outline(&self, uri: &Url, revision: crate::source_identity::SourceRevision, hash: &str) -> Vec<DocumentSymbol> {
+        let index = self.vfile_index.read().await;
+        let mut sources = index.iter()
+            .filter(|(_, mapping)| &mapping.hick_uri == uri && mapping.primary_source_hash == hash
+                && !mapping.position_map.is_inspection() && hick_structure::supports_outline(&mapping.language_id)
+                && mapping.provider_source.len() <= 512 * 1024)
+            .collect::<Vec<_>>();
+        sources.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+        let mut budget: usize = 2 * 1024 * 1024;
+        let sources = sources.into_iter().take(32).filter_map(|(_, mapping)| {
+            budget = budget.checked_sub(mapping.provider_source.len())?;
+            Some((mapping.language_id.clone(), mapping.provider_source.clone(), mapping.position_map.clone()))
+        }).collect::<Vec<_>>();
+        drop(index);
+        let symbols = tokio::task::spawn_blocking(move || {
+            let mut symbols = Vec::new();
+            for (language, source, map) in sources {
+                let Some(outline) = hick_structure::outline(&language, &source) else { continue; };
+                for item in outline {
+                    let Some((line, column)) = map.to_source(item.start.0, item.start.1) else { continue; };
+                    let Some((end_line, end_column)) = map.to_source(item.end.0, item.end.1) else { continue; };
+                    let selection = Range::new(Position::new(line, column), Position::new(end_line, end_column));
+                    if selection.start >= selection.end { continue; }
+                    let kind = match item.kind {
+                        "class" | "record" => SymbolKind::CLASS,
+                        "struct" => SymbolKind::STRUCT,
+                        "property" => SymbolKind::PROPERTY,
+                        "event" => SymbolKind::EVENT,
+                        "function" | "delegate" => SymbolKind::FUNCTION,
+                        "method" => SymbolKind::METHOD,
+                        "enum" => SymbolKind::ENUM,
+                        "trait" | "interface" => SymbolKind::INTERFACE,
+                        "const" => SymbolKind::CONSTANT,
+                        _ => SymbolKind::OBJECT,
+                    };
+                    #[allow(deprecated)]
+                    symbols.push(DocumentSymbol {
+                        name: item.name, detail: Some("Local syntax".into()), kind, tags: None,
+                        deprecated: None, range: selection, selection_range: selection, children: None,
+                    });
+                    if symbols.len() == 4096 { return symbols; }
+                }
+            }
+            symbols
+        }).await.unwrap_or_default();
+        if self.documents.read().await.get(uri).is_some_and(|entry| entry.source_revision == revision) {
+            symbols
+        } else {
+            Vec::new()
         }
     }
 
@@ -1163,11 +1232,12 @@ impl HickBackend {
         method: &str,
         hick_uri: &Url,
         extra: Option<serde_json::Value>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         for (vf_uri, language, map) in self.virtual_read_files_of(hick_uri).await {
             let Some(result) = self
-                .child_document_request(method, &vf_uri, &language, extra.clone())
+                .child_document_request_with_deadline(method, &vf_uri, &language, extra.clone(), deadline)
                 .await
             else {
                 continue;
@@ -3602,19 +3672,20 @@ impl LanguageServer for HickBackend {
         &self,
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
-        // The outline of a document is the outline of every block in it.
-        let items = self
-            .fan_out_array(
-                "textDocument/documentSymbol",
-                &params.text_document.uri,
-                None,
-            )
-            .await;
-        if items.is_empty() {
+        let uri = &params.text_document.uri;
+        let state = self.documents.read().await.get(uri)
+            .and_then(|entry| Some((entry.source_revision, entry.source_hash.clone()?)));
+        let Some((revision, hash)) = state else { return Ok(None); };
+        let local = self.local_outline(uri, revision, &hash).await;
+        // Let a responsive provider supply semantic detail. A child that
+        // is starting or missing cannot hold the local outline open.
+        let deadline = (!local.is_empty()).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250));
+        let items = self.fan_out_array("textDocument/documentSymbol", uri, None, deadline).await;
+        if !self.documents.read().await.get(uri).is_some_and(|entry| entry.source_revision == revision) {
             return Ok(None);
         }
-        let value = serde_json::Value::Array(items);
-        Ok(serde_json::from_value(value).ok())
+        let native = (!items.is_empty()).then(|| serde_json::from_value(serde_json::Value::Array(items)).ok()).flatten();
+        Ok(native.or_else(|| (!local.is_empty()).then_some(DocumentSymbolResponse::Nested(local))))
     }
 
     async fn semantic_tokens_full(
@@ -3960,7 +4031,7 @@ impl LanguageServer for HickBackend {
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         let items = self
-            .fan_out_array("textDocument/codeLens", &params.text_document.uri, None)
+            .fan_out_array("textDocument/codeLens", &params.text_document.uri, None, None)
             .await;
         if items.is_empty() {
             return Ok(None);

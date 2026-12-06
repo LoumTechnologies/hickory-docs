@@ -17,10 +17,39 @@ body formatter edit up to the closing delimiter without consuming prose. BOM,
 CRLF, alternate closing markers, empty metadata and path collisions exercise the
 projection boundaries; this does not claim the YAML provider is installed.
 
+The local C# outline witness exercises the normal document-symbol request.
+A multibyte character and a surrogate pair precede the selected name. The
+result must select the same UTF-16 name in the plain file and in the authored
+block, with their respective source line numbers.
+
 <storycode:copy id="f-c123076e88e3-provider_rename_refusal_is_an_error_instead_of_no_changes">
 use super::*;
 use crate::virtual_file::VirtualSegment;
 use hick_lang::SourceSpan;
+
+#[tokio::test]
+async fn local_csharp_outline_maps_exact_utf16_names_to_plain_and_authored_source() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (service, _) = tower_lsp::LspService::new(HickBackend::new);
+    let backend = service.inner();
+    let body = r#"class Café { string Tag = "✨😀"; void Run() {} }"#;
+    let authored = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"Program.cs\">\n{body}\n</h:file>\n</h:doc>\n");
+    let column = body[..body.find("Run").unwrap()].encode_utf16().count() as u32;
+    for (name, source, row) in [("Program.cs", body, 0), ("Program.md", authored.as_str(), 2)] {
+        let uri = Url::from_file_path(workspace.path().join(name)).unwrap();
+        backend.process_document(&uri, source).await;
+        let Some(DocumentSymbolResponse::Nested(outline)) = backend.document_symbol(DocumentSymbolParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        }).await.unwrap() else { panic!("No outline for {name}"); };
+        let result = outline.iter().find(|symbol| symbol.name == "Run").unwrap();
+        assert_eq!(result.detail.as_deref(), Some("Local syntax"));
+        assert_eq!(result.selection_range, Range::new(Position::new(row, column), Position::new(row, column + 3)));
+        assert_eq!(backend.documents.read().await[&uri].source_text, source);
+    }
+}
+
 
 #[test]
 fn frontmatter_yaml_maps_features_and_whole_body_formatting() {
