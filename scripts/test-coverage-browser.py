@@ -182,6 +182,68 @@ def check_go_coverage(driver, fixture, root, path, source, size):
     print("PASS: Go failed-only rerun after save navigates to the new authored declaration")
 
 
+def prepare_vstest_coverage(root):
+    path = "Tests.md"
+    tests = """using Xunit;
+public class App {
+    [Fact] public void Positive() => Assert.Equal(1, Product.Classify(1));
+    [Fact] public void Negative() {
+        Assert.Equal(1, Product.Classify(-1));
+    }
+}
+"""
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Tests\n'
+        f'<h:file path="App.cs">\n{tests}</h:file>\n</h:doc>\n'
+    )
+    (root/path).write_text(source)
+    (root/"App.cs").write_text(tests)
+    (root/"global.json").write_text('{"sdk":{"version":"10.0.401","rollForward":"disable"}}')
+    (root/"App.Tests.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Product/**/*.cs" />
+    <ProjectReference Include="Product/Product.csproj" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.1" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+</Project>
+""")
+    product = root/"Product"
+    product.mkdir()
+    (product/"Product.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+        '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'
+    )
+    (product/"Code.cs").write_text(
+        'public class Product { public static int Classify(int input) => input < 0 ? -1 : 1; }\n'
+    )
+    return path, source
+
+
+def check_vstest_coverage(driver, fixture, root, path, source, size):
+    driver.act("coverage-open")
+    listing = driver.act("coverage-discover", language="csharp", test="App.Negative")
+    assert "discovered · App.Positive" in listing, listing
+    result = driver.act("coverage-run-group", group="")
+    assert "failed · App.Negative" in result and "passed · App.Positive" in result, result
+    replay = driver.act("coverage-rerun-failed")
+    assert "failed · App.Negative" in replay and "App.Positive" not in replay, replay
+    offset = source.index("        Assert.Equal(1, Product.Classify(-1));")
+    line = source[:offset].count("\n") + 1
+    driver.act("coverage-case-source", path=path, line=line, test="failed · App.Negative")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    print("PASS: VSTest failure replay opens the authored assertion in the retained browser editor")
+
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
@@ -190,7 +252,10 @@ def main():
         lua = "--lua" in sys.argv
         bats = "--bats" in sys.argv
         go = "--go" in sys.argv
-        if go:
+        dotnet = "--dotnet" in sys.argv
+        if dotnet:
+            path, source = prepare_vstest_coverage(root)
+        elif go:
             path, source = prepare_go_coverage(root)
         elif bats:
             path, source = prepare_bats_coverage(root)
@@ -211,6 +276,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if dotnet:
+                check_vstest_coverage(driver, fixture, root, path, source, size)
+                return
             if go:
                 check_go_coverage(driver, fixture, root, path, source, size)
                 return
