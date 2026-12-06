@@ -108,6 +108,11 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Pack),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Test),
                 }],
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
@@ -190,6 +195,11 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Pack),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Test),
                 }],
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
                 diagnostics: gradle_build_diagnostics,
@@ -320,7 +330,7 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         // Stop at packaging so subsequent install and deploy phases are not selected.
         ProjectBuildOperation::Pack => &["package"],
         ProjectBuildOperation::Publish => anyhow::bail!("Maven Publish is unavailable through project builds"),
-        ProjectBuildOperation::Test => anyhow::bail!("Use the Maven test runner for project tests"),
+        ProjectBuildOperation::Test => &["test"],
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
@@ -860,7 +870,7 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         ProjectBuildOperation::Clean => argv.push("clean".into()),
         ProjectBuildOperation::Pack => argv.push("assemble".into()),
         ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
-        ProjectBuildOperation::Test => anyhow::bail!("Use the Gradle test runner for project tests"),
+        ProjectBuildOperation::Test => argv.push("test".into()),
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())
@@ -962,12 +972,13 @@ mod tests {
         assert_eq!(plan.cwd, root);
         assert_eq!(plan.argv, ["mvn", "--batch-mode", "-Dstyle.color=never", "--file",
             root.join(selected).to_str().unwrap(), "compile"]);
-        assert!(reading.can_rebuild && reading.can_clean && reading.can_pack);
+        assert!(reading.can_rebuild && reading.can_clean && reading.can_pack && reading.can_test);
         let command = |operation| project_members_build_operation(&root, selected, &reading.manifest_hash, None, operation);
         for (operation, phases) in [
             (ProjectBuildOperation::Clean, &["clean"][..]),
             (ProjectBuildOperation::Rebuild, &["clean", "compile"][..]),
             (ProjectBuildOperation::Pack, &["package"][..]),
+            (ProjectBuildOperation::Test, &["test"][..]),
         ] {
             let action = command(operation).unwrap();
             assert_eq!(action.cwd, root);
@@ -979,11 +990,11 @@ mod tests {
         assert!(reading.members.is_empty() && reading.can_build && !reading.can_edit_members);
         assert!(project_members_build(&root, standalone, &reading.manifest_hash, None).is_ok());
         std::fs::write(&child, "<project><modules><module>../../outside</module></modules></project>").unwrap();
-        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack] {
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack, ProjectBuildOperation::Test] {
             assert!(command(operation).is_err());
         }
         std::fs::write(root.join(selected), format!("{source}\n")).unwrap();
-        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack] {
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack, ProjectBuildOperation::Test] {
             assert!(command(operation).is_err());
         }
     }
@@ -1010,13 +1021,14 @@ mod tests {
         std::fs::write(root.join(settings), source).unwrap();
         let reading = project_membership(&root, settings).unwrap();
         assert_eq!(reading.members, ["workspace/app/build.gradle.kts", "workspace/libs/core/build.gradle"]);
-        assert!(reading.can_pack);
+        assert!(reading.can_pack && reading.can_test);
         let directory = root.join("workspace");
         for (operation, args) in [
             (ProjectBuildOperation::Build, &["build"][..]),
             (ProjectBuildOperation::Clean, &["clean"][..]),
             (ProjectBuildOperation::Rebuild, &["--rerun-tasks", "build"][..]),
             (ProjectBuildOperation::Pack, &["assemble"][..]),
+            (ProjectBuildOperation::Test, &["test"][..]),
         ] {
             let plan = project_members_build_operation(&root, settings, &reading.manifest_hash, None, operation).unwrap();
             assert_eq!(plan.cwd, directory);
@@ -1031,8 +1043,9 @@ mod tests {
 
         let wrapper = directory.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
         std::fs::write(&wrapper, "").unwrap();
-        let plan = project_members_build(&root, settings, &reading.manifest_hash, None).unwrap();
+        let plan = project_members_build_operation(&root, settings, &reading.manifest_hash, None, ProjectBuildOperation::Test).unwrap();
         assert_eq!(plan.argv[0], wrapper.to_str().unwrap());
+        assert_eq!(plan.argv.last().unwrap(), "test");
         std::fs::write(root.join(settings), "include(\":app\")\nproject(\":app\").projectDir = file(\"ignored\")\n").unwrap();
         assert!(project_members_build(&root, settings, &reading.manifest_hash, None).is_err());
         let remapped = project_membership(&root, settings).unwrap();
@@ -1158,7 +1171,10 @@ mod tests {
         std::fs::write(&script, "fixture wrapper\n").unwrap();
         let build = maven_project_command(&root, &pom, "<project/>", ProjectBuildOperation::Build).unwrap();
         let run = crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java").unwrap();
+        let test = maven_project_command(&root, &pom, "<project/>", ProjectBuildOperation::Test).unwrap();
         assert_eq!(build.argv[0], script.to_str().unwrap());
+        assert_eq!(test.argv[..5], build.argv[..5]);
+        assert_eq!(&test.argv[5..], ["test"]);
         assert_eq!(run.argv[0], build.argv[0]);
         assert_eq!(run.cwd, module);
         #[cfg(unix)]

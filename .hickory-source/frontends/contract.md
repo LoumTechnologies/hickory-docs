@@ -323,19 +323,22 @@ draft, preserving comments and unrelated settings. Add rejects cycles in the
 saved reference graph. Configurations with an empty reference list can build. Clean uses `tsc --build --clean` to remove generated outputs.
 Rebuild uses `tsc --build --force` to compile the graph again. Source
 diagnostics use the shared Problems view.
-Maven exposes Build, Clean, Rebuild and Pack in Projects on `pom.xml`. Projects reads
-declared top-level reactor modules. An aggregator can add or remove saved
+Maven exposes Build, Clean, Rebuild, Pack and Test in Projects on `pom.xml`.
+Projects reads declared top-level reactor modules. An aggregator can add or remove saved
 module POMs through a guarded draft. Adds that would create a cycle in the
 saved reactor are refused. Removals keep the module files and leave profile
 declarations available in the POM. Build runs Maven's compile phase, Clean
 runs its clean phase, and Rebuild runs clean then compile. Pack runs the
 reactor's package phase, including the earlier lifecycle phases and any
-tests configured there.
+tests configured there. Test runs the selected reactor through the test phase
+and shows Maven’s results in the terminal.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
-Clean and Pack in Projects. Pack runs Gradle's assemble task. The popover links to existing build scripts for literal
-top-level includes with default locations. The settings popover can add or
+Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs
+the test task across the selected build and shows Gradle’s results in the terminal.
+The popover links to existing build scripts for literal top-level includes
+with default locations. The settings popover can add or
 remove these subprojects through a guarded draft, keeping other include
 arguments, comments and build scripts. A nested include keeps its parent in
 the build. Computed and composite includes or remapped projects are edited
