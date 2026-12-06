@@ -11,6 +11,11 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-087f7a38d451-PLUGIN"></a>
 ### `PLUGIN`
 
+The direct Run provider gives standalone PHP scripts the existing launch
+profile, terminal and authored-file workflow. Name the script with `-f` and
+place `--` before the launch profile arguments so PHP hands flag-looking
+arguments to the script.
+
 <storycode:copy id="f-087f7a38d451-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -25,6 +30,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &[],
             extensions: &[("php", "php", crate::routing::Highlight::Editor)],
         },
+        Interface::ScriptRunner { extensions: &["php"], command: script_command },
         Interface::Lsp {
             candidates: lsp::C_PHP,
             project_dirs: &[],
@@ -32,6 +38,10 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+fn script_command(path: &std::path::Path) -> Vec<String> {
+    vec!["php".into(), "-f".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
 </storycode:copy>
 
 ### Assemble `crates/hick-plugins/src/languages/php.rs`

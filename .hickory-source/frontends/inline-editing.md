@@ -2760,6 +2760,7 @@ let nativeRunOnlyExtensions: Set<String> = [
     "bash",
     "fsx",
     "lua",
+    "php",
     "sh",
 ]
 </ui:copy>
@@ -2798,6 +2799,7 @@ internal val nativeRunOnlyExtensions = setOf(
     "bash",
     "fsx",
     "lua",
+    "php",
     "sh",
 )
 </ui:copy>

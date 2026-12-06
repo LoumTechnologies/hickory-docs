@@ -27,5 +27,6 @@ let nativeRunOnlyExtensions: Set<String> = [
     "bash",
     "fsx",
     "lua",
+    "php",
     "sh",
 ]

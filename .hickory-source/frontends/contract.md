@@ -27,6 +27,12 @@ runs all three from one Markdown authoring document, verifies a flag-looking
 argument and an argument containing spaces for each, and checks that the
 source and profiles remain private.
 
+PHP CLI scripts use the same Run action. The PHP provider names the script
+with `-f` and sends launch profile arguments after `--`. The browser fixture
+passes a flag-looking argument, an argument with spaces and an environment
+value, while keeping the Markdown authoring document and generated script
+private.
+
 The source-test gutter recognizes statically named Lua Busted tests in plain
 and Markdown-authored source. Selecting a named test uses the verified saved
 test file and its qualified Busted filter. A Chromium replay ran one nested

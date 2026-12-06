@@ -29,5 +29,6 @@ internal val nativeRunOnlyExtensions = setOf(
     "bash",
     "fsx",
     "lua",
+    "php",
     "sh",
 )

@@ -281,11 +281,14 @@ end)
     (root/target).write_text(script)
     return path, source, target, script
 
-def prepare_run_only_scripts(root, *, fsharp):
+def prepare_run_only_scripts(root, *, fsharp, php=False):
     # Use the same retained editor and launch-profile assertions across providers.
     if fsharp:
         scripts = [("witness.fsx",
             'printfn "%s:%s" (System.Environment.GetEnvironmentVariable("HICK_SCRIPT")) fsi.CommandLineArgs[1]')]
+    elif php:
+        scripts = [("witness.php",
+            '<?php echo getenv("HICK_SCRIPT"), ":", $argv[1], ":", $argv[2], PHP_EOL;')]
     else:
         scripts = [
             ("witness.lua", 'print(os.getenv("HICK_SCRIPT") .. ":" .. arg[1] .. ":" .. arg[2])'),
@@ -317,7 +320,8 @@ def main():
     bats="--bats" in sys.argv
     busted="--busted" in sys.argv
     fsharp_script="--fsharp-script" in sys.argv
-    run_only=fsharp_script or "--lua-shell-scripts" in sys.argv
+    php_script="--php-script" in sys.argv
+    run_only=fsharp_script or php_script or "--lua-shell-scripts" in sys.argv
     ruby_plain="--ruby-program-plain" in sys.argv
     ruby_program=ruby_plain or "--ruby-program" in sys.argv
     minitest_debug="--minitest-debug" in sys.argv
@@ -338,7 +342,7 @@ def main():
             prepare = prepare_bats if bats else prepare_busted
             path,source,test_path,test_source=prepare(root)
         elif run_only:
-            path,source,script_runs=prepare_run_only_scripts(root,fsharp=fsharp_script)
+            path,source,script_runs=prepare_run_only_scripts(root,fsharp=fsharp_script,php=php_script)
         elif ruby_program:
             path,source=prepare_ruby_program(root,plain=ruby_plain)
         elif minitest:
