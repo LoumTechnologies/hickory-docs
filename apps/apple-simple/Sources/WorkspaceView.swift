@@ -2410,13 +2410,8 @@ private struct FilePackageReading: View {
                             FilePackageEditControls(node: node, workspace: workspace, reading: reading,
                                                     restoring: restorePending, close: close)
                                 .id(reading.workspace_id)
-                        }
-                        DisclosureGroup("Declared packages (\(reading.packages.count))") {
-                            ForEach(reading.packages.indices, id: \.self) { index in
-                                let package = reading.packages[index]
-                                Text(([package.name, package.requirement].compactMap { $0 } + package.conditions)
-                                    .joined(separator: " · "))
-                            }
+                        } else {
+                            FileDeclaredPackages(reading: reading)
                         }
                         if let restore = reading.restore {
                             if restore.state == "available", let packages = restore.packages {
@@ -2495,6 +2490,30 @@ private struct FilePackageReading: View {
         }
     }
 }
+private struct FileDeclaredPackages: View {
+    let reading: NativePackageReading
+    var canSelect = false
+    var select: ((String) -> Void)?
+
+    var body: some View {
+        DisclosureGroup("Declared packages (\(reading.packages.count))") {
+            ForEach(reading.packages.indices, id: \.self) { index in
+                let package = reading.packages[index]
+                if let select {
+                    Button(package.name) { select(package.name) }
+                        .accessibilityLabel("Edit \(package.name)")
+                        .disabled(!canSelect)
+                    let details = [package.requirement].compactMap { $0 } + package.conditions
+                    if !details.isEmpty { Text(details.joined(separator: " · ")).font(.caption) }
+                } else {
+                    Text(([package.name, package.requirement].compactMap { $0 } + package.conditions)
+                        .joined(separator: " · "))
+                }
+            }
+        }
+    }
+}
+
 private struct FilePackageEditControls: View {
     private struct Intent: Hashable {
         let id = UUID()
@@ -2510,6 +2529,9 @@ private struct FilePackageEditControls: View {
     let close: () -> Void
     @State private var name = ""
     @State private var version = ""
+    @State private var expanded = false
+    @State private var focusVersion = false
+    @FocusState private var versionFocused: Bool
     @State private var intent: Intent?
     @State private var failure: String?
 
@@ -2571,12 +2593,30 @@ private struct FilePackageEditControls: View {
         }
         if intent != nil { ProgressView("Preparing package change…") }
         if let failure { Text(failure).font(.caption) }
+        FileDeclaredPackages(reading: reading, canSelect: canPlan && intent == nil,
+                             select: reading.editHash == nil ? nil : selectPackage)
+    }
+
+    private func selectPackage(_ package: String) {
+        if name != package {
+            name = package
+            version = ""
+        }
+        expanded = true
+        focusVersion = true
     }
 
     private func packageEditFields(packageName: String, packageVersion: String, canPlan: Bool) -> some View {
-        DisclosureGroup("Edit packages") {
+        DisclosureGroup("Edit packages", isExpanded: $expanded) {
             TextField("Package name", text: $name).disabled(intent != nil)
             TextField("Version", text: $version).disabled(intent != nil)
+                .focused($versionFocused)
+                .onChange(of: focusVersion, initial: true) { _, requested in
+                    if requested {
+                        versionFocused = true
+                        focusVersion = false
+                    }
+                }
             Button("Review add or update") { intent = Intent(name: packageName, version: packageVersion) }
                 .disabled(intent != nil || !canPlan || packageName.isEmpty || packageVersion.isEmpty)
             Button("Review removal") { intent = Intent(name: packageName, version: nil) }

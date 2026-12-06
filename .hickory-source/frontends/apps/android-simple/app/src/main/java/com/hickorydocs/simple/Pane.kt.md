@@ -3214,8 +3214,9 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                     }
                     if ((result.editHash != null || result.updateReportHash != null) && engine != null && identity != null && open()) {
                         PackageEditControls(node, workspace, engine, identity, result, restorePending) { close() }
+                    } else {
+                        PackageReadingContent(result)
                     }
-                    PackageReadingContent(result)
                 }
             }
         }
@@ -3230,6 +3231,8 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     var expanded by remember { mutableStateOf(false) }
     var packageName by remember { mutableStateOf("") }
     var version by remember { mutableStateOf("") }
+    val versionFocus = remember { FocusRequester() }
+    var focusVersion by remember { mutableStateOf(false) }
     var planning by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun writable(buffer: DocumentBuffer) = !buffer.dirty && !buffer.readOnly &&
@@ -3348,7 +3351,13 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
         OutlinedTextField(packageName, { packageName = it }, label = { Text("Package name") },
             singleLine = true, enabled = !planning)
         OutlinedTextField(version, { version = it }, label = { Text("Version") },
-            singleLine = true, enabled = !planning)
+            singleLine = true, enabled = !planning, modifier = Modifier.focusRequester(versionFocus))
+        LaunchedEffect(focusVersion) {
+            if (focusVersion) {
+                versionFocus.requestFocus()
+                focusVersion = false
+            }
+        }
         TextButton(enabled = canPlan && packageName.isNotBlank() && version.isNotBlank(),
             onClick = { review(packageName.trim(), version.trim()) }) { Text("Review add or update") }
         TextButton(enabled = canPlan && packageName.isNotBlank(), onClick = { review(packageName.trim(), null) }) {
@@ -3358,16 +3367,32 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     }
     if (planning) Text("Preparing package change…", fontSize = 12.sp)
     failure?.let { Text(it, fontSize = 12.sp) }
+    val select: ((String) -> Unit)? = if (reading.editHash == null) null else { selected ->
+        if (packageName != selected) {
+            packageName = selected
+            version = ""
+        }
+        expanded = true
+        focusVersion = true
+    }
+    PackageReadingContent(reading, canPlan, select)
 }
 
-@Composable private fun PackageReadingContent(reading: NativePackageReading) {
+@Composable private fun PackageReadingContent(
+    reading: NativePackageReading, canSelect: Boolean = false, select: ((String) -> Unit)? = null,
+) {
     var showDeclared by remember(reading) { mutableStateOf(false) }
     var declaredLimit by remember(reading) { mutableStateOf(50) }
     var showResolved by remember(reading) { mutableStateOf(false) }
     TextButton(onClick = { showDeclared = !showDeclared }) { Text("Declared packages (${reading.declared.size})") }
     if (showDeclared) reading.declared.take(declaredLimit).forEach { declaration ->
-        Text(listOfNotNull(declaration.name, declaration.requirement, declaration.conditions.joinToString(" · ").ifEmpty { null })
-            .joinToString(" · "), fontSize = 12.sp)
+        val details = listOfNotNull(declaration.requirement, declaration.conditions.joinToString(" · ").ifEmpty { null })
+        if (select != null) {
+            TextButton(enabled = canSelect, onClick = { select(declaration.name) }) { Text(declaration.name) }
+            if (details.isNotEmpty()) Text(details.joinToString(" · "), fontSize = 12.sp)
+        } else {
+            Text((listOf(declaration.name) + details).joinToString(" · "), fontSize = 12.sp)
+        }
     }
     if (showDeclared && reading.declared.size > declaredLimit) {
         TextButton(onClick = { declaredLimit += 50 }) { Text("Show more declarations") }

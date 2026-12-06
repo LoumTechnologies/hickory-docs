@@ -652,7 +652,7 @@ an update to one of its requirements.
 
 
 
-In the browser, select an editable package by name to open the existing
+Select an editable package by name to open the existing
 edit form with its package ID filled in. Choosing another package clears
 the previous version input so it cannot carry over to the new target.
 Review still uses the saved manifest hash and the source-draft preview.
