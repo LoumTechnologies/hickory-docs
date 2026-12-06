@@ -102,6 +102,13 @@ pub static PLUGIN: Plugin = Plugin {
         MANAGED_PROCESS_PROFILING,
         MANAGED_COVERAGE,
         Interface::ProjectProfiling(&[managed_profiler("csproj"), managed_test_profiler("csproj")]),
+        Interface::RecordingImport(&[RecordingImporter {
+            id: "dotnet-heap",
+            label: "Managed .NET heap",
+            format: "dotnet-heapstat",
+            signature: b"\x14\0\0\0!FastSerialization.1",
+            export: MANAGED_GC_EXPORT,
+        }]),
         Interface::CodeModel {
             bin: "hick-model-csharp",
         },
@@ -192,6 +199,13 @@ pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
     discover: MANAGED_PROCESS_DISCOVERY,
 };
 
+const MANAGED_GC_EXPORT: ProfilerExport = ProfilerExport {
+    argv: &["dotnet-gcdump", "report", "{recording}"],
+    artifact_extension: "gcdump",
+    recording_argument: |path| path.to_str().map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("GC dump path must be UTF-8")),
+};
+
 pub(crate) const MANAGED_PROCESS_PROFILING: Interface = Interface::ProcessProfiling {
     label: ".NET",
     discover: MANAGED_PROCESS_DISCOVERY,
@@ -216,12 +230,7 @@ pub(crate) const MANAGED_PROCESS_PROFILING: Interface = Interface::ProcessProfil
         format: "dotnet-heapstat",
         report_name: "heap.txt",
         recording_name: "heap.gcdump",
-        capture: ProcessCapture::Snapshot(ProfilerExport {
-            argv: &["dotnet-gcdump", "report", "{recording}"],
-            artifact_extension: "gcdump",
-            recording_argument: |path| path.to_str().map(str::to_owned)
-                .ok_or_else(|| anyhow::anyhow!("GC dump path must be UTF-8")),
-        }),
+        capture: ProcessCapture::Snapshot(MANAGED_GC_EXPORT),
     }],
 };
 

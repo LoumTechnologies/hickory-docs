@@ -533,6 +533,12 @@ pub(super) fn plan(
 <a id="f-7c2a7d2033c5-start"></a>
 ### `start`
 
+An upload takes a named importer from the plugin registry. The host holds
+the bytes in a private directory, checks the signature and runs the matching
+exporter with a time limit. Once the report parses, move the original into
+the run's storage and retain its fingerprint. The import carries no assumed
+workspace source or live process identity.
+
 <storycode:copy id="f-7c2a7d2033c5-start">
 // Inventory only the commands in the selected recipe. Discovery is read-only and
 // never probes a tool or talks to a target process.
@@ -578,6 +584,82 @@ fn process_tool_host() -> hick_project_env::host::Host {
     hick_project_env::host::Host {
         path: std::env::var_os("PATH").unwrap_or_default(),
         ..Default::default()
+    }
+}
+
+fn recording_importers() -> impl Iterator<Item = &'static hick_plugins::RecordingImporter> {
+    use hick_plugins::Interface;
+    hick_plugins::registry().plugins().flat_map(|plugin| plugin.interfaces).filter_map(|interface| {
+        match interface {
+            Interface::RecordingImport(recipes) => Some(recipes.iter()),
+            _ => None,
+        }
+    }).flatten()
+}
+
+pub(super) fn recording_import_providers() -> Value {
+    let host = process_tool_host();
+    let providers: Vec<_> = recording_importers().map(|recipe| {
+        let tool = recipe.export.argv[0];
+        json!({"id":recipe.id,"label":recipe.label,"extension":recipe.export.artifact_extension,
+            "missing_tool":host.executable(tool).is_none().then_some(tool)})
+    }).collect();
+    json!({"providers":providers})
+}
+
+pub(crate) struct RecordingImportPlan {
+    root: PathBuf,
+    stage: tempfile::TempDir,
+    file: PathBuf,
+    recipe: &'static hick_plugins::RecordingImporter,
+    command: Vec<String>,
+}
+
+pub(crate) fn begin_recording_import(root: &Path, kind: &str) -> Result<(RecordingImportPlan, std::fs::File)> {
+    let recipe = recording_importers().find(|recipe| recipe.id == kind).context("Unknown recording format")?;
+    let (tool, arguments) = recipe.export.argv.split_first().context("Missing recording exporter")?;
+    let executable = process_tool_host().executable(tool)
+        .with_context(|| format!("Add {tool} to the Hickory host PATH to import this recording"))?;
+    let root = root.canonicalize()?;
+    let stage = tempfile::tempdir_in(store::dir(&root)?)?;
+    let file = stage.path().join(format!("recording.{}", recipe.export.artifact_extension));
+    let executable = executable.to_str().context("Exporter path must be UTF-8")?.to_string();
+    let input = file.to_str().context("Recording path must be UTF-8")?;
+    let mut command = vec![executable];
+    command.extend(arguments.iter().map(|argument| argument.replace("{recording}", input)));
+    let writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?;
+    Ok((RecordingImportPlan { root, stage, file, recipe, command }, writer))
+}
+
+impl RecordingImportPlan {
+    pub(crate) async fn finish(self) -> Result<Value> {
+        use tokio::io::AsyncReadExt;
+        let mut input = tokio::fs::File::open(&self.file).await?;
+        let mut signature = vec![0; self.recipe.signature.len()];
+        input.read_exact(&mut signature).await.context("Recording is too short")?;
+        ensure!(signature == self.recipe.signature, "The file does not match the selected recording format");
+        drop(input);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30),
+            crate::coverage::execute_report_export(&self.command, self.stage.path()))
+            .await.context("Recording export exceeded 30 seconds")??;
+        ensure!(output.code == Some(0), "Recording export failed: {}", output.text.trim());
+        let raw = output.report_stdout.context("Recording exporter did not return a report")?;
+        tokio::task::spawn_blocking(move || {
+            let report = hick_profile::parse(self.recipe.format, &raw)?;
+            let mut record = fresh(&self.root, &self.root, &Request::default(), "import")?;
+            record.identity.collector = self.recipe.label.into();
+            record.identity.configuration = "imported recording".into();
+            record.status = "completed".into();
+            record.output = output.text;
+            record.report = Some(report);
+            resolve::bind(&self.root, &mut record, None)?;
+            let name = self.file.file_name().and_then(|name| name.to_str()).context("Missing recording filename")?;
+            let directory = store::dir(&self.root)?.join(&record.id);
+            std::fs::rename(self.stage.path(), &directory)?;
+            record.recording = Some(store::record_artifact(&self.root, &record.id, name)?);
+            store::save(&self.root, &record)?;
+            store::view(&self.root, &record.id, false)
+        }).await?
     }
 }
 

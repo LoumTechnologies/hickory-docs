@@ -16,7 +16,7 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 <storycode:copy id="f-1b2de125f849-profileCall">
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { request } from "../api/client";
+import { request, uploadProfileRecording } from "../api/client";
 import type { SourceTestRunRequest } from "../api/testSources";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { openLocation } from "../lib/revealLine";
@@ -405,6 +405,54 @@ function ServiceSampling({ busy, active, capture, stop }: {
   </details>;
 }
 
+interface RecordingImportMode { id: string; label: string; extension: string; missing_tool: string | null }
+
+function RecordingImporter({ busy, upload }: {
+  busy: boolean;
+  upload: (mode: string, file: File) => void;
+}) {
+  const [opened, setOpened] = useState(false);
+  const [modes, setModes] = useState<RecordingImportMode[]>([]);
+  const [kind, setKind] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [notice, setNotice] = useState("");
+  const mode = modes.find(item => item.id === kind);
+
+  useEffect(() => {
+    if (!opened) return;
+    let current = true;
+    void profileCall<{ providers: RecordingImportMode[] }>({ action: "recording-import-providers" })
+      .then(result => {
+        if (!current) return;
+        const options = result.providers ?? [];
+        setModes(options);
+        setKind(options[0]?.id ?? "");
+        if (!options.length) setNotice("Original recording import is unavailable on this host.");
+      })
+      .catch(error => { if (current) setNotice(String(error)); });
+    return () => { current = false; };
+  }, [opened]);
+
+  return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
+    <summary>Import original recording</summary>
+    <div className="coverage-controls">
+      <label>Recording format<select value={kind} disabled={busy || !modes.length} onChange={event => {
+        const next = modes.find(item => item.id === event.target.value);
+        setKind(event.target.value);
+        if (next?.extension !== mode?.extension) setFile(null);
+      }}>
+        {modes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select></label>
+      <label>Recording file<input type="file" key={mode?.extension} disabled={busy || !mode}
+        accept={mode ? `.${mode.extension}` : undefined} onChange={event => setFile(event.target.files?.[0] ?? null)} /></label>
+      <button type="button" className="btn" disabled={busy || !mode || !file || !!mode.missing_tool}
+        onClick={() => { if (mode && file) upload(mode.id, file); }}>Import recording</button>
+    </div>
+    {notice && <p role="status">{notice}</p>}
+    {mode?.missing_tool && <p role="status">Add {mode.missing_tool} to the Hickory host PATH to import this recording.</p>}
+  </details>;
+}
+
 export interface SourceTestProfileChoice {
   name: string;
   path: string;
@@ -588,6 +636,13 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
         ...(identity ? { identity: JSON.parse(identity) as unknown } : {}),
       }));
     }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>}
+    {!sourceTest && <RecordingImporter busy={pending} upload={(kind, file) => { void perform(async current => {
+      const result = await uploadProfileRecording<PerformanceRun>(kind, file);
+      if (!current()) return;
+      inlineEnabled.current = true;
+      await load(result.id, current);
+      if (live.current) await refresh();
+    }); }} />}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh(); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}

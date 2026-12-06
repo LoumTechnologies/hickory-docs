@@ -231,6 +231,15 @@ export async function request<T>(
   return decodeRaw?decodeRaw(await res.text()):(await res.json()) as T;
 }
 
+export async function uploadProfileRecording<T>(kind: string, file: File): Promise<T> {
+  const res = await requestResponse(`/api/performance/import-recording/${encodeURIComponent(kind)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+  return (await res.json()) as T;
+}
+
 // Read identity from the small header. TextDecoder's ignoreBOM retains the
 // original leading scalar when it is part of the authored source.
 async function readSource<T>(path: string, key: "source" | "content"): Promise<T> {

@@ -45,6 +45,7 @@ pub enum InterfaceKind {
     ProcessAttach,
     ProcessProfiling,
     EndpointProfiling,
+    RecordingImport,
     Build,
     TestRunner,
     CodeModel,
@@ -317,6 +318,7 @@ pub enum Interface {
         script: &'static str,
     },
     ProjectProfiling(&'static [ProjectProfiler]),
+    RecordingImport(&'static [RecordingImporter]),
     TestCoverage(CoverageProvider),
     Profiling {
         provider: &'static str,
@@ -349,6 +351,7 @@ impl Interface {
             Self::ProcessAttach { .. } => InterfaceKind::ProcessAttach,
             Self::ProcessProfiling { .. } => InterfaceKind::ProcessProfiling,
             Self::EndpointProfiling { .. } => InterfaceKind::EndpointProfiling,
+            Self::RecordingImport(_) => InterfaceKind::RecordingImport,
             Self::Build { .. } => InterfaceKind::Build,
             Self::TestRunner { .. } => InterfaceKind::TestRunner,
             Self::CodeModel { .. } => InterfaceKind::CodeModel,
@@ -700,7 +703,17 @@ pub enum ProfilerProgram {
     },
 }
 
-/// Convert a bounded native recording to the profile parser's JSON on stdout.
+/// Convert an explicitly supplied recording to one of the engine's profile formats.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordingImporter {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub format: &'static str,
+    pub signature: &'static [u8],
+    pub export: ProfilerExport,
+}
+
+/// Convert a bounded native recording to the profile parser's input on stdout.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfilerExport {
     pub argv: &'static [&'static str],

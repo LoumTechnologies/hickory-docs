@@ -839,6 +839,10 @@ class External {
     ]));
     let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"java"}))).await.unwrap();
     let target = targets["processes"].as_array().unwrap().iter().find(|process| process["pid"] == pid).unwrap();
+    let (invalid, mut writer) = begin_recording_import(&root, "java-execution").unwrap();
+    std::io::Write::write_all(&mut writer, b"invalid recording").unwrap();
+    drop(writer);
+    assert!(invalid.finish().await.unwrap_err().to_string().contains("selected recording format"));
     let selection = |profile| req(json!({"action":"attach", "profile":profile, "process":{
         "language":"java", "pid":pid, "start_time":target["start_time"]
     }}));
@@ -878,6 +882,14 @@ class External {
         assert_eq!(artifact.name, "trace.jfr");
         let signature: Vec<_> = std::io::Read::bytes(file).take(4).collect::<std::io::Result<_>>().unwrap();
         assert_eq!(signature.as_slice(), b"FLR\0");
+        let kind = if profile.is_none() { "java-execution" } else { "java-allocation" };
+        let (import, mut uploaded) = begin_recording_import(&root, kind).unwrap();
+        std::io::copy(&mut original_recording(&root, id).unwrap().1, &mut uploaded).unwrap();
+        drop(uploaded);
+        let imported = import.finish().await.unwrap();
+        assert_eq!(imported["report"]["threads"], run["report"]["threads"]);
+        assert_eq!(imported["recording"]["sha256"], artifact.sha256);
+        assert_eq!(imported["source_state"], "unknown");
         assert!(app.try_wait().unwrap().is_none());
         let active = check().await;
         assert!(active.contains("name=baseline") && !active.contains(&name), "{active}");
@@ -1036,6 +1048,20 @@ class Program {
     std::io::Read::read_to_end(&mut &file, &mut bytes).unwrap();
     assert_eq!(bytes, std::fs::read(original).unwrap());
     assert_eq!(bytes.len() as u64, artifact.bytes);
+    let (imported, mut upload) = begin_recording_import(&root, "dotnet-heap").unwrap();
+    std::io::copy(&mut bytes.as_slice(), &mut upload).unwrap();
+    drop(upload);
+    let imported = imported.finish().await.unwrap();
+    assert_eq!(imported["status"], "completed");
+    assert_eq!(imported["mode"], "import");
+    assert_eq!(imported["source_state"], "unknown");
+    assert!(imported["identity"]["source_hashes"].as_object().unwrap().is_empty());
+    assert_eq!(imported["report"]["threads"], run["report"]["threads"]);
+    let (receipt, mut restored) = original_recording(&root, imported["id"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt.sha256, artifact.sha256);
+    let mut restored_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut restored, &mut restored_bytes).unwrap();
+    assert_eq!(restored_bytes, bytes);
     let mut input = app.stdin.take().unwrap();
     input.write_all(b"grow\n").await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())

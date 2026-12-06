@@ -106,6 +106,22 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
+        Interface::RecordingImport(&[
+            RecordingImporter {
+                id: "java-execution",
+                label: "Java execution samples",
+                format: "jfr-json",
+                signature: b"FLR\0",
+                export: JFR_EXECUTION_EXPORT,
+            },
+            RecordingImporter {
+                id: "java-allocation",
+                label: "Java allocation samples",
+                format: "jfr-json",
+                signature: b"FLR\0",
+                export: JFR_ALLOCATION_EXPORT,
+            },
+        ]),
         Interface::ProjectProfiling(&[
             JAVA_SOURCE_PROFILER,
             ProjectProfiler {

@@ -1005,6 +1005,7 @@ pub(crate) fn router(state: LocalState) -> Router {
             post(performance::action).layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
         .route("/performance/{id}/recording", get(performance::recording))
+        .route("/performance/import-recording/{kind}", post(performance::import_recording))
         .route(
             "/tests/coverage",
             get(test_coverage::list)

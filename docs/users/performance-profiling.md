@@ -68,6 +68,17 @@ for a separately running service. Use **Stop service capture** during a timed
 capture to close the request while the service stays running. History shows the
 cancelled capture without a measurements report.
 
+## Open an original recording
+
+In the browser performance panel, open **Import original recording**.
+Select **Managed .NET heap** for a `.gcdump` or choose **Java execution samples**
+or **Java allocation samples** for a `.jfr`. Select the file and click
+**Import recording**. The engine host uses `dotnet-gcdump` or the JDK's `jfr`
+tool to read the measurements. The uploader accepts files up to 128 MiB.
+
+The imported capture keeps the original binary available for download.
+Its source and live process identity remain unknown.
+
 ## Profile a .NET test project
 
 On Linux and macOS, select a VSTest project and choose **.NET test sampling**.

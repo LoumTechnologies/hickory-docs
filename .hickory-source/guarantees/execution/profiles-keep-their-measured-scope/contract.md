@@ -46,8 +46,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
 import { selectedPerformance } from "./selection";
 import { openLocation } from "../lib/revealLine";
-import { request } from "../api/client";
-vi.mock("../api/client", () => ({ request: vi.fn() }));
+import { request, uploadProfileRecording } from "../api/client";
+vi.mock("../api/client", () => ({ request: vi.fn(), uploadProfileRecording: vi.fn() }));
 </storycode:copy>
 <a id="f-9f4934c1bafd-expression_statement-2"></a>
 ### `expression_statement`
@@ -193,6 +193,33 @@ it("profiles the chosen saved test without replacing its source selection with l
   fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
+  })));
+});
+it("uploads an original recording to the selected provider and opens its retained report", async () => {
+  const Binary = { ...run, id: "9".repeat(32), mode: "import", source_state: "unknown" };
+  const file = new File([new Uint8Array([70, 76, 82, 0, 255])], "flight.jfr");
+  vi.mocked(uploadProfileRecording).mockClear();
+  vi.mocked(uploadProfileRecording).mockResolvedValue(Binary as never);
+  vi.mocked(request).mockImplementation(async (_method, _path, input) => {
+    const { action } = input as { action: string };
+    if (action === "list") return { runs: [] } as never;
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-providers") return { providers: [] } as never;
+    if (action === "recording-import-providers") return { providers: [
+      { id: "dotnet-heap", label: "Managed .NET heap", extension: "gcdump", missing_tool: "dotnet-gcdump" },
+      { id: "java-allocation", label: "Java allocation samples", extension: "jfr", missing_tool: null },
+    ] } as never;
+    return Binary as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(screen.getByText("Import original recording"));
+  expect(await screen.findByText(/Add dotnet-gcdump/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Recording format"), { target: { value: "java-allocation" } });
+  fireEvent.change(screen.getByLabelText("Recording file"), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: "Import recording" }));
+  await waitFor(() => expect(uploadProfileRecording).toHaveBeenCalledWith("java-allocation", file));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "get", id: Binary.id,
   })));
 });
 it("offers a binary recording download from the selected run's original evidence", async () => {

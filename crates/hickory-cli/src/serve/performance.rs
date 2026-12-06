@@ -14,6 +14,42 @@ pub async fn action(
         .map_err(|e| ApiError::unprocessable(format!("{e:#}")))
 }
 
+pub async fn import_recording(
+    State(state): State<LocalState>,
+    Path(kind): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> ApiResult<Json<Value>> {
+    if headers.get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()) != Some("application/octet-stream") {
+        return Err(ApiError::unprocessable("Use application/octet-stream for an original recording"));
+    }
+    let root = state.index.root().to_owned();
+    let (plan, file) = tokio::task::spawn_blocking(move || {
+        crate::performance::begin_recording_import(&root, &kind)
+    }).await.map_err(|e| ApiError::unprocessable(e.to_string()))?
+        .map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
+    write_recording_body(body, tokio::fs::File::from_std(file)).await?;
+    plan.finish().await.map(Json).map_err(|e| ApiError::unprocessable(format!("{e:#}")))
+}
+
+async fn write_recording_body(body: axum::body::Body, mut output: tokio::fs::File) -> ApiResult<()> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    const LIMIT: usize = 128 * 1024 * 1024;
+    let mut received = 0;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| ApiError::unprocessable(e.to_string()))?;
+        if chunk.len() > LIMIT - received {
+            return Err(ApiError::unprocessable("Recording upload exceeds 128 MiB"));
+        }
+        received += chunk.len();
+        output.write_all(&chunk).await.map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    }
+    output.flush().await.map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    Ok(())
+}
+
 pub async fn recording(
     State(state): State<LocalState>,
     Path(id): Path<String>,
@@ -41,6 +77,22 @@ fn recording_response(recording: crate::performance::RecordingArtifact, file: st
         (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", recording.name)),
         (header::CACHE_CONTROL, "no-store".to_string()),
     ], Body::from_stream(stream)).into_response()
+}
+
+#[tokio::test]
+async fn recording_import_stream_preserves_chunks_without_text_decoding() {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut received = tempfile::tempfile().unwrap();
+    let chunks = futures::stream::iter([
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"FLR\0")),
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"\xff\x01")),
+    ]);
+    write_recording_body(axum::body::Body::from_stream(chunks),
+        tokio::fs::File::from_std(received.try_clone().unwrap())).await.unwrap();
+    received.seek(SeekFrom::Start(0)).unwrap();
+    let mut bytes = Vec::new();
+    received.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.as_slice(), b"FLR\0\xff\x01");
 }
 
 #[tokio::test]

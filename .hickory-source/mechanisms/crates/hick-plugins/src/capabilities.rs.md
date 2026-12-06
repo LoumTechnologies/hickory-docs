@@ -77,6 +77,7 @@ impl Interface {
             | Self::ProcessAttach { .. }
             | Self::ProcessProfiling { .. }
             | Self::EndpointProfiling { .. }
+            | Self::RecordingImport(_)
             | Self::Formula(_)
             | Self::Indexer { .. }
             | Self::RuntimeObservation { .. }
