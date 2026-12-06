@@ -437,6 +437,9 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
   const [otherThread, setOtherThread] = useState("");
   const [callTree, setCallTree] = useState<ProfileCallTree | null>(null);
+  const [heapPaths, setHeapPaths] = useState<{
+    run: string; type: string; paths: string[][]; truncated: boolean;
+  } | null>(null);
   const otherScopes = runs.find(run => run.id === other)?.report?.threads ?? [];
   const [configuration, setConfiguration] = useState("");
   const [argumentsText, setArgumentsText] = useState("");
@@ -494,7 +497,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     const run = await profileCall<PerformanceRun>({ action:"get", id, include_raw: false });
     if (!current()) return;
     const scope = preferredScope(run);
-    setSelected(run);setThread(scope);setCallTree(null);setOther("");setOtherThread("");setComparison(null);
+    setSelected(run);setThread(scope);setCallTree(null);setHeapPaths(null);setOther("");setOtherThread("");setComparison(null);
     wanted.current = run.id;
     if (inlineEnabled.current) selectPerformance(run, scope);
   };
@@ -526,6 +529,11 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const showCallTree = (id: string, scopeIndex: number) => perform(async current => {
     const result = await profileCall<ProfileCallTree>({ action: "call-tree", id, thread: scopeIndex });
     if (current() && result.run === id && result.thread === scopeIndex) setCallTree(result);
+  });
+  const showHeapPaths = (id: string, objectType: string) => perform(async current => {
+    setHeapPaths(null);
+    const result = await profileCall<NonNullable<typeof heapPaths>>({ action: "heap-paths", id, object_type: objectType });
+    if (current() && result.run === id && result.type === objectType) setHeapPaths(result);
   });
   const compare = (id: string) => perform(async current => {
     const result = await profileCall<ProfileComparison>({action: selected?.report?.format === "dotnet-heapstat" ? "compare-heap" : "compare", id, other, thread, right_thread:Number(otherThread)});
@@ -611,7 +619,11 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
             ? <><th>Object type</th><th>{scope?.name}</th></>
             : <><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></>}</tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
             if (heapTable) return <tr key={index}>
-              <td>{row.frame.name}</td><td>{row.self_weight.toLocaleString()}</td>
+              <td>{row.frame.name}
+                {selected.recording?.name.endsWith(".gcdump") && <button type="button" className="coverage-link" disabled={pending}
+                  aria-label={`Paths to GC roots for ${row.frame.name}`}
+                  onClick={() => { void showHeapPaths(selected.id, row.frame.name); }}>Paths to GC roots</button>}
+              </td><td>{row.self_weight.toLocaleString()}</td>
             </tr>;
             const target = profileTarget(selected, row.frame);
             const query = !target && searchMember ? row.member_query : undefined;
@@ -630,6 +642,14 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
             </tr>;
           })}</tbody></table>
           {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more {heapTable ? "types" : "functions"} ({rows.length - limit})</button>}
+          {heapPaths?.run === selected.id && <section aria-label="Paths to GC roots">
+            <h4>{heapPaths.type}</h4>
+            <button type="button" className="btn" onClick={() => setHeapPaths(null)}>Hide root paths</button>
+            {heapPaths.paths.length
+              ? <ol>{heapPaths.paths.map((path, index) => <li key={index} style={{ overflowWrap: "anywhere" }}>{path.join(" → ")}</li>)}</ol>
+              : <p>No path to this type was found in the recorded graph.</p>}
+            {heapPaths.truncated && <p>The search reached its path or traversal limit.</p>}
+          </section>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
         <div className="coverage-controls"><label>{heapTable ? "Compare heap snapshots" : "Compare recorded workload"}<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length && (!heapTable || r.report.format === "dotnet-heapstat")).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>{heapTable ? "Compare snapshots" : "Compare profile costs"}</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (

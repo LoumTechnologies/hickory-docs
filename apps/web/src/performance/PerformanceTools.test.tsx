@@ -176,7 +176,7 @@ it("offers a binary recording download from the selected run's original evidence
 });
 it("shows managed heap rows as object types and switches between bytes and counts", async () => {
   const typeRow = { ...run.report.threads[0].rows[0], frame: { name: "Sample.Buffer [App.dll]" }, self_weight: 4096 };
-  const heap = { ...run, source_state: "unknown", report: { ...run.report, format: "dotnet-heapstat", threads: [
+  const heap = { ...run, source_state: "unknown", recording: { name: "heap.gcdump", bytes: 120, sha256: "receipt" }, report: { ...run.report, format: "dotnet-heapstat", threads: [
     { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow] },
     { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }] },
   ] } };
@@ -187,6 +187,9 @@ it("shows managed heap rows as object types and switches between bytes and count
     if (action === "inspect") return { profiles: {} } as never;
     if (action === "attach-providers") return { providers: [] } as never;
     if (action === "list") return { runs: [heap, after] } as never;
+    if (action === "heap-paths") return {
+      run: heap.id, type: typeRow.frame.name, paths: [["[.NET Roots]", "Sample.Buffer [App.dll]"]], truncated: false,
+    } as never;
     if (action === "compare-heap") return {
       left: heap.id, right: after.id, left_scope: "Objects by type", right_scope: "Objects by type",
       left_source_state: "unknown", right_source_state: "unknown", same_sources: null,
@@ -198,8 +201,11 @@ it("shows managed heap rows as object types and switches between bytes and count
   render(<PerformancePanel close={() => {}} />);
   fireEvent.click(await screen.findByRole("button", { name: new RegExp(heap.id) }));
   expect(await screen.findByRole("columnheader", { name: "Object type" })).toBeTruthy();
-  expect(screen.getByRole("cell", { name: "Sample.Buffer [App.dll]" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: /Sample\.Buffer \[App\.dll\]/ })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Stack observations" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Paths to GC roots for Sample.Buffer [App.dll]" }));
+  expect(await screen.findByText("[.NET Roots] → Sample.Buffer [App.dll]")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Hide root paths" }));
   fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
   expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Compare heap snapshots"), { target: { value: after.id } });

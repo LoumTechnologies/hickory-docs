@@ -39,6 +39,12 @@ on a new .NET heap or Java Flight Recorder capture and choose **Download origina
 `.gcdump` or `.jfr` file. The download is checked against the recorded
 size and digest.
 
+To inspect why an object type remains live, select **Paths to GC roots** beside
+the type in a browser heap report that has its original `.gcdump`. Hickory
+searches the recorded object graph and shows up to eight distinct example
+paths. This requires the .NET 10 SDK and a global or tool-path installation of
+`dotnet-gcdump` on the engine host's PATH.
+
 For a before-and-after heap comparison, take two snapshots of the same
 running process. Select the first snapshot, choose **Compare snapshots** in
 the browser or **Compare with another run** in the native panel, then select

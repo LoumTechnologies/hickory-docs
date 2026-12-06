@@ -1062,6 +1062,18 @@ class Program {
     let mut restored_bytes = Vec::new();
     std::io::Read::read_to_end(&mut restored, &mut restored_bytes).unwrap();
     assert_eq!(restored_bytes, bytes);
+    let roots = dispatch(&root, req(json!({
+        "action":"heap-paths", "id":run["id"], "object_type":"RetainedPayload  [Heap.dll]"
+    }))).await.unwrap();
+    assert_eq!(roots["run"], run["id"]);
+    assert!(roots["paths"].as_array().unwrap().iter().any(|path| {
+        let path = path.as_array().unwrap();
+        path.len() >= 3 && path[0] == "[.NET Roots]"
+            && path.last().unwrap() == "RetainedPayload  [Heap.dll]"
+    }), "{roots}");
+    assert!(dispatch(&root, req(json!({
+        "action":"heap-paths","id":run["id"],"object_type":"A type absent from the snapshot"
+    }))).await.is_err());
     let mut input = app.stdin.take().unwrap();
     input.write_all(b"grow\n").await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())

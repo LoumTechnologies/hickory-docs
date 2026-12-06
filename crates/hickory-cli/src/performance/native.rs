@@ -546,6 +546,160 @@ impl RecordingImportPlan {
     }
 }
 
+// Use the reader shipped by the locally installed collector rather than treating
+// its binary serialization as a stable format shared by unrelated runtimes.
+const DOTNET_HEAP_PATHS: &str = r#"
+#:property PublishAot=false
+#:property NuGetAudit=false
+using System.Runtime.Loader;
+using System.Text.Json;
+
+const int maxNodes = 1_000_000, maxEdges = 8_000_000, maxDepth = 128, maxPaths = 8;
+if (args.Length != 3) return 2;
+
+try
+{
+    string assembly = Path.GetFullPath(args[0]);
+    var directory = Path.GetDirectoryName(assembly)!;
+    AssemblyLoadContext.Default.Resolving += (context, name) =>
+    {
+        var dependency = Path.Combine(directory, name.Name + ".dll");
+        return File.Exists(dependency) ? context.LoadFromAssemblyPath(dependency) : null;
+    };
+    var dumpType = AssemblyLoadContext.Default.LoadFromAssemblyPath(assembly).GetType("GCHeapDump", true)!;
+    dynamic dump = Activator.CreateInstance(dumpType, args[1])!;
+    dynamic graph = dump.MemoryGraph;
+    var nodeCount = checked((int)(long)graph.NodeCount);
+    var root = (int)graph.RootIndex;
+    if (nodeCount > maxNodes || root < 0 || root >= nodeCount)
+        throw new InvalidDataException("Invalid or oversized heap graph");
+    Type indexType = ((object)graph.RootIndex).GetType();
+    dynamic node = graph.AllocNodeStorage();
+    dynamic type = graph.AllocTypeNodeStorage();
+    dynamic pathNode = graph.AllocNodeStorage();
+    dynamic pathType = graph.AllocTypeNodeStorage();
+    var parent = new int[nodeCount];
+    Array.Fill(parent, -2);
+    parent[root] = -1;
+    var queue = new Queue<int>();
+    queue.Enqueue(root);
+    var paths = new List<string[]>();
+    var seen = new HashSet<string>(StringComparer.Ordinal);
+    var truncated = false;
+    int edges = 0;
+
+    string Name(dynamic storage, dynamic item)
+    {
+        dynamic info = item.GetType(storage);
+        string name = info.Name ?? "<unknown type>";
+        string? module = info.ModuleName;
+        if (!string.IsNullOrEmpty(module)) name += "  [" + Path.GetFileName(module) + "]";
+        if (name.Length > 4096) throw new InvalidDataException("Heap type name exceeds 4096 characters");
+        return name;
+    }
+
+    while (queue.TryDequeue(out int current))
+    {
+        graph.GetNode((dynamic)Enum.ToObject(indexType, current), node);
+        if (Name(type, node) == args[2])
+        {
+            var path = new List<string>();
+            int cursor = current;
+            for (; cursor != -1 && path.Count < maxDepth; cursor = parent[cursor])
+            {
+                graph.GetNode((dynamic)Enum.ToObject(indexType, cursor), pathNode);
+                path.Add(Name(pathType, pathNode));
+            }
+            if (cursor != -1) truncated = true;
+            else
+            {
+                path.Reverse();
+                var candidate = path.ToArray();
+                if (seen.Add(JsonSerializer.Serialize(candidate))) paths.Add(candidate);
+                if (paths.Count >= maxPaths) { truncated = true; break; }
+            }
+        }
+        for (int child = (int)node.GetFirstChildIndex(); child != -1; child = (int)node.GetNextChildIndex())
+        {
+            if (++edges > maxEdges) { truncated = true; break; }
+            if (child < 0 || child >= nodeCount) throw new InvalidDataException("Invalid heap reference");
+            if (parent[child] != -2) continue;
+            parent[child] = current;
+            queue.Enqueue(child);
+        }
+        if (edges > maxEdges) break;
+    }
+
+    Console.WriteLine(JsonSerializer.Serialize(new { paths, truncated, nodes = nodeCount }));
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error.GetBaseException().Message);
+    return 2;
+}
+"#;
+
+pub(super) async fn heap_paths(root: &Path, id: &str, object_type: &str) -> Result<Value> {
+    use std::time::Duration;
+    ensure!(!object_type.is_empty() && object_type.len() <= 4096
+        && !object_type.chars().any(char::is_control), "Invalid heap object type");
+    let root = root.to_owned();
+    let run_id = id.to_owned();
+    let selected = object_type.to_owned();
+    let stage = tokio::task::spawn_blocking(move || {
+        let record = store::load(&root, &run_id)?;
+        let report = record.report.context("This run has no retained profile")?;
+        ensure!(report.format == "dotnet-heapstat"
+            && report.threads.iter().any(|scope| scope.rows.iter().any(|row| row.frame.name == selected)),
+            "Choose an object type present in a managed heap report");
+        let (_, mut original) = original_recording(&root, &run_id)?;
+        let stage = tempfile::tempdir()?;
+        let mut input = std::fs::File::create(stage.path().join("heap.gcdump"))?;
+        std::io::copy(&mut original, &mut input)?;
+        std::fs::write(stage.path().join("HeapPaths.cs"), DOTNET_HEAP_PATHS)?;
+        std::fs::write(stage.path().join("NuGet.Config"), "<configuration><packageSources><clear /></packageSources></configuration>")?;
+        Ok::<_, anyhow::Error>(stage)
+    }).await??;
+    let host = process_tool_host();
+    let dotnet = host.executable("dotnet").context("Install the .NET 10 SDK to read heap paths")?;
+    let collector = host.executable("dotnet-gcdump").context("Install dotnet-gcdump as a .NET tool to read heap paths")?;
+    let collector_path = collector.to_str().context("Collector path must be UTF-8")?.to_owned();
+    let version = tokio::time::timeout(Duration::from_secs(5),
+        crate::coverage::execute(&[collector_path, "--version".into()], stage.path(), None))
+        .await.context("Timed out identifying dotnet-gcdump")??;
+    ensure!(version.code == Some(0), "Could not identify dotnet-gcdump");
+    let version = version.text.trim().split('+').next().unwrap_or_default();
+    ensure!(!version.is_empty() && version.as_bytes()[0].is_ascii_digit()
+        && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')),
+        "dotnet-gcdump returned an unsupported package version");
+    let tools = collector.parent().context("Cannot locate the dotnet-gcdump tool directory")?
+        .join(".store").join("dotnet-gcdump").join(version).join("dotnet-gcdump").join(version).join("tools");
+    let mut assemblies: Vec<_> = std::fs::read_dir(tools)
+        .context("Heap paths require the global or tool-path installation of dotnet-gcdump")?
+        .filter_map(Result::ok).map(|entry| entry.path().join("any/dotnet-gcdump.dll"))
+        .filter(|file| file.is_file()).collect();
+    ensure!(assemblies.len() == 1, "Cannot locate an unambiguous dotnet-gcdump reader assembly");
+    let assembly = assemblies.pop().unwrap().canonicalize()?;
+    let argv = vec![
+        dotnet.to_str().context("SDK path must be UTF-8")?.into(),
+        "run".into(), "--disable-build-servers".into(), "--file".into(), "HeapPaths.cs".into(), "--".into(),
+        assembly.to_str().context("Heap reader path must be UTF-8")?.into(),
+        "heap.gcdump".into(), object_type.into(),
+    ];
+    let result = tokio::time::timeout(Duration::from_secs(45),
+        crate::coverage::execute_report_export(&argv, stage.path())).await.context("Heap path search timed out")??;
+    ensure!(result.code == Some(0), "Could not read heap paths: {}", result.text.trim());
+    let raw = result.report_stdout.context("Heap reader did not return paths")?;
+    #[derive(Deserialize)]
+    struct SearchResult {
+        paths: Vec<Vec<String>>,
+        truncated: bool,
+    }
+    let report: SearchResult = serde_json::from_str(&raw).context("Invalid heap path report")?;
+    Ok(json!({"run":id,"type":object_type,"paths":report.paths,"truncated":report.truncated}))
+}
+
 pub(super) fn endpoint_providers() -> Value {
     use hick_plugins::{Interface, InterfaceKind, registry};
     let providers: Vec<_> = registry().languages(InterfaceKind::EndpointProfiling).filter_map(|language| {
