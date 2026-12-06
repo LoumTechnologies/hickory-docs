@@ -261,7 +261,12 @@ pub(super) fn plan(
     }
     .into();
     run.identity.configuration = if let Some(launch) = &original.launch {
-        run.identity.scope = relative(root, launch.manifest.parent().context("Profiling project has no directory")?);
+        let package = launch.manifest.parent().context("Profiling project has no directory")?;
+        run.identity.scope = relative(root, package);
+        if original.format == "chrome-cpu" && let ProjectProgram::SavedEntry(entry) = &launch.program {
+            let path = resolve_saved_entry(root, package, entry)?;
+            resolve::capture_saved_entry(root, run, package, &path);
+        }
         let mut profile = original.clone();
         profile.configurations.clear();
         let manifest = relative(root, &launch.manifest);

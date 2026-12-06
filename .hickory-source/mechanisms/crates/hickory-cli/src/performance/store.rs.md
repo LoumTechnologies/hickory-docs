@@ -105,6 +105,7 @@ pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
         record.sources.clear();
         record.mappings.clear();
         record.identity.source_hashes.clear();
+        record.additional_source_paths.clear();
         record.output.clear();
         if let Some(report) = &mut record.report {
             report.raw.clear();
@@ -148,15 +149,24 @@ pub(super) fn list(root: &Path) -> Result<Value> {
 <a id="f-2682ea47b7c7-finish"></a>
 ### `finish`
 
+Recheck the workspace snapshot and the precise additional files used by a
+saved-entry capture. Rebuilding the measured entry can invalidate a profile
+even if the entry lives outside the general workspace snapshot.
+
 <storycode:copy id="f-2682ea47b7c7-finish">
 pub(super) fn finish(root: &Path, record: &mut Record, result: Result<()>) {
     if let Err(error) = result {
         record.status = "unavailable".into();
         record.error = Some(format!("{error:#}"));
     }
-    record.source_changed = snapshot(root)
-        .map(|s| s != record.identity.source_hashes)
-        .unwrap_or(true);
+    record.source_changed = (|| -> Result<bool> {
+        let mut current = snapshot(root)?;
+        for path in &record.additional_source_paths {
+            let digest = resolve::saved_file_digest(root, path).context("Captured profiling input unavailable")?;
+            current.insert(path.clone(), digest);
+        }
+        Ok(current != record.identity.source_hashes)
+    })().unwrap_or(true);
     if let Err(e) = save(root, record) {
         log::error!("Saving profile {}: {e}", record.id);
     }

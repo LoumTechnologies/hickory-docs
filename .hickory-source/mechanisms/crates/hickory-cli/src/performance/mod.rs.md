@@ -120,6 +120,8 @@ pub struct Record {
     pub output: String,
     pub error: Option<String>,
     pub source_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_source_paths: Vec<String>,
     pub environment: Value,
 }
 </storycode:copy>
@@ -228,6 +230,7 @@ fn fresh(root: &Path, project: &Path, request: &Request, mode: &str) -> Result<R
         output: String::new(),
         error: None,
         source_changed: false,
+        additional_source_paths: Vec::new(),
         environment: json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH}),
     })
 }

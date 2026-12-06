@@ -118,6 +118,8 @@ JavaScript output. Run any required build before starting the capture.
 For a saved Node entry compiled from TypeScript, include original source contents
 in the map. Hickory can read an embedded map or a captured local map. The saved
 JavaScript, map, and original TypeScript must match their captured evidence.
+A saved entry and its local package map are captured even under an ignored
+build directory such as `dist`. Other build output stays outside that capture.
 When the map cannot prove a TypeScript location, the report keeps the JavaScript
 frame.
 

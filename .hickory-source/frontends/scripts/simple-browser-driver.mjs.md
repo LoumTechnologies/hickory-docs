@@ -1581,6 +1581,18 @@ try {
           }, request.path);
           break;
         }
+        case "performance-run-state": {
+          value = await page.evaluate(async id => {
+            const response = await fetch("/api/performance", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "get", id }),
+            });
+            if (!response.ok) throw Error(await response.text());
+            return (await response.json()).source_state;
+          }, request.id);
+          break;
+        }
         case "performance-capture-node": {
           const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
           await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
@@ -1602,7 +1614,11 @@ try {
             has: page.getByText("Environment, source identity and original evidence", { exact: true }),
           });
           await evidence.locator("summary").click();
-          value = JSON.parse(await evidence.locator("pre").first().innerText());
+          const run = panel.getByRole("navigation", { name: "Profile run history" })
+            .getByRole("button", { name: /native-profile · completed/ });
+          await run.waitFor();
+          value = { ...JSON.parse(await evidence.locator("pre").first().innerText()),
+            id: await run.locator("small").innerText() };
           break;
         }
         case "performance-capture-dotnet": {

@@ -533,7 +533,7 @@ def check_dotnet_profile(driver, root, path, source, size):
 
 def prepare_node_profile(root, source_map):
     path = "Workload.md"
-    entry = "src/app {run}.js"
+    entry = "dist/app {run}.js" if source_map == "dist" else "src/app {run}.js"
     code = """function hot() {
   let total = 0;
   for (let i = 0; i < 10000; i++) total += Math.sqrt(i);
@@ -546,7 +546,10 @@ while (Date.now() < end) hot();
     authored = entry
     (root/"src").mkdir()
     if source_map:
-        authored = entry.removesuffix(".js") + ".ts"
+        authored = "src/app {run}.ts"
+        (root/entry).parent.mkdir(exist_ok=True)
+        if source_map == "dist":
+            (root/"dist"/"unrelated.js").write_text("// Unrelated generated output\n")
         code = code.replace("hot() {", "hot(): number {", 1)
         (root/authored).write_text(code)
         subprocess.run(["node", "-e", """
@@ -559,7 +562,11 @@ const result = ts.transpileModule(fs.readFileSync(source, 'utf8'), {
     sourceMap: !embedded, inlineSourceMap: embedded },
 });
 fs.writeFileSync(output, result.outputText);
-if (result.sourceMapText) fs.writeFileSync(output + '.map', result.sourceMapText);
+if (result.sourceMapText) {
+  const map = JSON.parse(result.sourceMapText);
+  if (mode === 'dist') map.sources = [path.relative(path.dirname(output), source)];
+  fs.writeFileSync(output + '.map', JSON.stringify(map));
+}
 """, str(ROOT/"apps/web/node_modules/typescript/lib/typescript.js"),
             str(root/authored), str(root/entry), source_map], check=True)
         if source_map == "mismatched":
@@ -589,7 +596,8 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
     hotspot = f"hot · src/app {{run}}.{language}:1{author_link}"
     report = driver.act("performance-capture-node", hotspot=hotspot)
     argv = report["environment"]["launch"]["argv"]
-    assert argv[-2].endswith("/src/app {run}.js"), argv
+    output_dir = "dist" if source_map == "dist" else "src"
+    assert argv[-2].endswith(f"/{output_dir}/app {{run}}.js"), argv
     assert argv[-1] == "heavy {run}", argv
     if source_map == "mismatched":
         driver.act("performance-hotspot", path="src/app {run}.js", hotspot=hotspot)
@@ -602,6 +610,16 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
         assert driver.act("editor-size", path=path) == size
         print(f"PASS: Node.js {source_map or 'JavaScript'} sampling opens the measured authored function")
     assert (root/path).read_text() == source
+    if source_map == "dist":
+        hashes = report["identity"]["source_hashes"]
+        assert "dist/app {run}.js" in hashes and "dist/app {run}.js.map" in hashes
+        assert "dist/unrelated.js" not in hashes
+        (root/"dist"/"unrelated.js").write_text("// Rebuilt unrelated output\n")
+        assert driver.act("performance-run-state", id=report["id"]) == "current"
+        sidecar = root/"dist"/"app {run}.js.map"
+        sidecar.write_text(sidecar.read_text() + "\n")
+        assert driver.act("performance-run-state", id=report["id"]) == "historical"
+        print("PASS: only the measured dist entry and map participate in source freshness")
 
 
 def prepare_profile_source(root, live):
@@ -667,7 +685,7 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
-        node_map = next((mode for mode in ("inline", "external", "mismatched")
+        node_map = next((mode for mode in ("inline", "external", "mismatched", "dist")
                          if f"--profile-node-{mode}" in sys.argv), None)
         node_profile = node_map is not None or "--profile-node" in sys.argv
         dotnet_profile = "--profile-dotnet" in sys.argv
