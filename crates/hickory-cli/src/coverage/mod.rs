@@ -479,6 +479,10 @@ fn uses_vstest_coverlet(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::VstestCoverlet)
 }
 
+fn uses_busted_luacov(language: &str) -> bool {
+    hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BustedLuaCov)
+}
+
 fn coverage_languages() -> Vec<&'static str> {
     ["python", "typescript", "rust"].into_iter()
         .chain(hick_plugins::registry().languages(hick_plugins::InterfaceKind::TestCoverage))

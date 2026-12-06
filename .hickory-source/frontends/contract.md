@@ -33,6 +33,12 @@ test file and its qualified Busted filter. A Chromium replay ran one nested
 test containing pattern punctuation and excluded a sibling with the same
 short name. The editor, its geometry and both saved files stayed unchanged.
 
+The coverage panel also offers Lua discovery and line coverage through Busted
+and LuaCov with its LCOV reporter. The real collector witness selects a
+qualified group, retains its failed test and reached and missed lines, and
+maps those lines back to the unchanged authoring document. Collector artifacts
+stay in the private run directory. This provider records group attribution.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

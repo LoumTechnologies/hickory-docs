@@ -81,6 +81,19 @@ pub(crate) fn nearest_glob(root: &Path, file: &Path, extension: &str) -> Option<
 ### `test_command`
 
 <storycode:copy id="f-9a1aec043cf8-test_command">
+/// A complete, literal match in a Lua pattern consumer.
+pub fn lua_literal_pattern(value: &str) -> String {
+    let mut pattern = String::from("^");
+    for ch in value.chars() {
+        if "^$()%.[]*+-?".contains(ch) {
+            pattern.push('%');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('$');
+    pattern
+}
+
 pub fn test_command(
     root: &Path,
     file: &Path,

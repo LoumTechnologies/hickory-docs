@@ -2,6 +2,7 @@ import { PerformanceTools } from "../performance/PerformanceTools";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { coverageCall } from "./client";
+import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
 import type { CoverageComparison, CoverageDiscovery, CoverageRun } from "./types";
 import {coverageSourceNavigation,coverageLanguage,type CoverageSurfaceClient} from "./CoverageSurface";
 import { selectCoverage } from "./selection";
@@ -16,7 +17,9 @@ export function CoverageTools({ path, navigate }: { path?: string | null; naviga
   return <><PerformanceTools path={path} /><button className="btn" onClick={() => { void invoke(id); }}>Tests &amp; coverage</button>{open && createPortal(<CoveragePanel initialPath={path ?? "."} client={client} close={() => setOpen(false)} />, document.body)}</>;
 }
 const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCoverage,navigate:()=>false};
-const coverageRunners = ["python", "csharp", "fsharp", "vb", "typescript", "rust"];
+const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
+  language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
+), "typescript", "rust"];
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
   const live=useRef(true),ticket=useRef(0),selectedId=useRef<string|null>(null),listPending=useRef<Promise<void>|null>(null),listTicket=useRef(0);
@@ -91,6 +94,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
   const supported=coverageRunners.includes(language);
+  const canRerun = selected?.language !== "lua" && selected?.tests.some(t => t.status === "failed");
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -116,7 +120,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void discover(); }}>Discover runner cases</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      <button className="btn" disabled={pending || !selected?.tests.some(t => t.status === "failed")} title={pending ? "An operation is already in progress." : !selected?.tests.some(t => t.status === "failed") ? "Select a retained run with failed tests." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
+      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.language === "lua" ? "Failed-only reruns are unavailable for Busted." : !canRerun ? "Select a retained run with failed tests." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
     <details><summary>Human or AI manual testing</summary>
       <p>Start an instrumented app, exercise it yourself or with an AI, then collect checkpoints. Browser counters use the start-time baseline; reloads or counter resets require a new session.</p>

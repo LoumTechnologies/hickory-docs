@@ -24,6 +24,7 @@ import { PerformanceTools } from "../performance/PerformanceTools";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { coverageCall } from "./client";
+import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
 import type { CoverageComparison, CoverageDiscovery, CoverageRun } from "./types";
 import {coverageSourceNavigation,coverageLanguage,type CoverageSurfaceClient} from "./CoverageSurface";
 import { selectCoverage } from "./selection";
@@ -47,7 +48,9 @@ a source link. Closing the surface retires request authority.
 
 <storycode:copy id="f-3a1d89696711-CoveragePanel">
 const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCoverage,navigate:()=>false};
-const coverageRunners = ["python", "csharp", "fsharp", "vb", "typescript", "rust"];
+const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
+  language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
+), "typescript", "rust"];
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
   const live=useRef(true),ticket=useRef(0),selectedId=useRef<string|null>(null),listPending=useRef<Promise<void>|null>(null),listTicket=useRef(0);
@@ -137,6 +140,7 @@ Measurement rows, source ownership and reported results remain separate. Use the
 
 <storycode:copy id="coverage-surface-source-projection">
   const supported=coverageRunners.includes(language);
+  const canRerun = selected?.language !== "lua" && selected?.tests.some(t => t.status === "failed");
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -173,7 +177,7 @@ scope and points Kotlin developers to their Gradle results.
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void discover(); }}>Discover runner cases</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      <button className="btn" disabled={pending || !selected?.tests.some(t => t.status === "failed")} title={pending ? "An operation is already in progress." : !selected?.tests.some(t => t.status === "failed") ? "Select a retained run with failed tests." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
+      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.language === "lua" ? "Failed-only reruns are unavailable for Busted." : !canRerun ? "Select a retained run with failed tests." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
 </storycode:copy>
 

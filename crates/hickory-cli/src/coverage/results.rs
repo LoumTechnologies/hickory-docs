@@ -43,6 +43,13 @@ pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<Tes
             })
             .collect();
     }
+    if uses_busted_luacov(language) {
+        return text.lines().filter_map(|row| {
+            let (location, name) = row.split_once(": ")?;
+            let (path, line) = location.rsplit_once(':')?;
+            Some(test(name.into(), "discovered", String::new(), Some(path.into()), Some(line.parse().ok()?), metadata))
+        }).collect();
+    }
     if uses_vstest_coverlet(language) {
         return text
             .split("The following Tests are available:")
@@ -159,6 +166,29 @@ pub(super) fn parse(
                 ))
             })
             .collect());
+    }
+    if uses_busted_luacov(language) {
+        let doc = roxmltree::Document::parse(raw)?;
+        ensure!(doc.root_element().has_tag_name("testsuites"), "Invalid Busted JUnit report");
+        return Ok(doc.descendants().filter(|node| node.has_tag_name("testcase")).filter_map(|node| {
+            let name = node.attribute("name")?;
+            let class = node.attribute("classname").unwrap_or("");
+            let finding = node.children().find(|child| {
+                child.has_tag_name("failure") || child.has_tag_name("error") || child.has_tag_name("pending") || child.has_tag_name("skipped")
+            });
+            let status = match finding.map(|child| child.tag_name().name()) {
+                Some("failure" | "error") => "failed",
+                Some(_) => "skipped",
+                None => "passed",
+            };
+            let id = format!("{class}::{name}");
+            let output = finding.and_then(|child| child.text()).unwrap_or("").into();
+            // Busted's classname is lossy (e.g. dots become underscores).
+            // Only a real file attribute can bind this case to a source.
+            let path = node.attribute("file").map(str::to_string);
+            let line = path.as_ref().and_then(|_| node.attribute("line")?.parse().ok());
+            Some(test(id, status, output, path, line, metadata))
+        }).collect());
     }
     if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;

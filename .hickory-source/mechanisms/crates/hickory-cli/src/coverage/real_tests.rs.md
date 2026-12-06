@@ -164,6 +164,44 @@ async fn real_collectors_retain_automated_results_and_coverage() {
 
 <storycode:copy id="f-19d841a0c554-real_manual_browser_collects_only_paths_exercised_after_start">
 #[tokio::test]
+#[ignore = "requires Busted, LuaCov and its LCOV reporter on PATH"]
+async fn real_lua_busted_preserves_failed_run_coverage_and_source_mapping() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("spec")).unwrap();
+    let app = "return function(value)\n  if value > 0 then\n    return 1\n  end\n  return -1\nend\n";
+    let authored = format!("# Lua product\n<hick:file path=\"app.lua\">\n{app}</hick:file>\n");
+    std::fs::write(root.join("app.lua"), app).unwrap();
+    std::fs::write(root.join("Product.md"), &authored).unwrap();
+    std::fs::write(root.join("spec/choice_spec.lua"), r#"
+local sign = require("app")
+describe("Suite", function()
+  it("selected [1]+", function() assert.equals(2, sign(4)) end)
+  it("sibling", function() error("unselected body") end)
+end)
+"#).unwrap();
+    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["Suite selected [1]+"]}}}"#).unwrap();
+    let discovered = dispatch(&root, req(json!({"action":"discover","path":".","language":"lua"}))).await.unwrap();
+    assert!(discovered["tests"].as_array().unwrap().iter().any(|case| case["id"] == "Suite selected [1]+"), "{discovered}");
+    let run = dispatch(&root, req(json!({"action":"run","path":".","language":"lua","group":"selected"}))).await.unwrap();
+    let end = finished(&root, run["id"].as_str().unwrap()).await;
+    assert_eq!(end["status"], "failed", "{end}");
+    assert_eq!(end["tests"].as_array().unwrap().len(), 1, "{end}");
+    assert_eq!(end["tests"][0]["status"], "failed");
+    assert!(end["tests"][0]["id"].as_str().unwrap().ends_with("::Suite selected [1]+"));
+    let files = end["evidence"]["report"]["files"].as_object().unwrap();
+    assert!(files["app.lua"]["lines"]["3"].as_u64().unwrap() > 0, "{end}");
+    assert_eq!(files["app.lua"]["lines"]["5"], 0, "{end}");
+    assert!(files.keys().all(|path| path == "app.lua" || path == "spec/choice_spec.lua"), "{end}");
+    assert!(!end["mappings"]["app.lua"]["3"].is_null(), "{end}");
+    for leftover in ["luacov.stats.out", "luacov.report.out", "results.xml", "coverage.lcov"] {
+        assert!(!root.join(leftover).exists(), "{leftover}");
+    }
+    assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), authored);
+    assert_eq!(std::fs::read_to_string(root.join("app.lua")).unwrap(), app);
+}
+
+#[tokio::test]
 #[ignore = "requires Chrome and istanbul-lib-instrument; exercises an actual app button"]
 async fn real_manual_browser_collects_only_paths_exercised_after_start() {
     use futures::{SinkExt, StreamExt};

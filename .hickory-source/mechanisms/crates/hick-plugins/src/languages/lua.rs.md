@@ -37,6 +37,7 @@ pub static PLUGIN: Plugin = Plugin {
             debug: None,
             scope: testing::Scope::File,
         },
+        Interface::TestCoverage(CoverageProvider::BustedLuaCov),
         Interface::Lsp {
             candidates: lsp::C_LUA,
             project_dirs: &[],
@@ -53,15 +54,7 @@ fn busted_command(
     let cwd = testing::nearest(root, file, ".busted").unwrap_or_else(|| root.to_path_buf());
     let mut argv = vec!["busted".into(), "--ignore-lua".into()];
     if !name.is_empty() {
-        let mut pattern = String::from("^");
-        for ch in name.chars() {
-            if "^$()%.[]*+-?".contains(ch) {
-                pattern.push('%');
-            }
-            pattern.push(ch);
-        }
-        pattern.push('$');
-        argv.extend(["--filter".into(), pattern]);
+        argv.extend(["--filter".into(), testing::lua_literal_pattern(name)]);
     }
     let source = file.strip_prefix(&cwd).map_err(|_| "Busted source is outside its project")?;
     argv.push(format!("./{}", source.display()));

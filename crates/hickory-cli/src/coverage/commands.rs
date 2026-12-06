@@ -67,6 +67,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
         ],
         "rust" => strings(&["cargo", "test", "--", "--list"]),
         language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
+        language if uses_busted_luacov(language) => strings(&["busted", "--ignore-lua", "--list"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
             let runner = js_runner(project)?;
             if runner == "vitest" {
@@ -171,6 +172,9 @@ pub(super) fn automated(
         "Selectors cannot be runner options"
     );
     let mut private = PrivateArtifacts::new()?;
+    if uses_busted_luacov(&record.language) {
+        return busted_luacov(root, project, record, selectors, private);
+    }
     let artifacts = private.path().to_path_buf();
     // Providers may clean their report directory; the held private parent is never theirs to replace.
     let reports=private.child("reports")?;
@@ -308,6 +312,78 @@ pub(super) fn automated(
         result,
         finish: vec![],
         version,
+    })
+}
+
+/// Encode Lua string literals without relying on JSON-specific escape syntax.
+fn lua_string(value: &str) -> String {
+    use std::fmt::Write;
+    let mut quoted = String::from("\"");
+    for byte in value.bytes() {
+        match byte {
+            b' '..=b'~' if !matches!(byte, b'\\' | b'\"') => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\{byte:03}").expect("writing a string cannot fail"),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn busted_luacov(
+    root: &Path,
+    project: &Path,
+    record: &mut Record,
+    selectors: &[String],
+    private: PrivateArtifacts,
+) -> Result<Plan> {
+    let report = private.path().join("coverage.lcov");
+    let result = private.path().join("results.xml");
+    let stats = private.path().join("luacov.stats");
+    let config = private.path().join("luacov.lua");
+    let result_arg = result.to_str().context("Busted result path must be UTF-8")?;
+    ensure!(!result_arg.contains(','), "Busted cannot write a result path containing commas");
+    let mut includes = std::collections::BTreeSet::new();
+    for source in record.identity.source_hashes.keys().filter(|name| name.ends_with(".lua")) {
+        let absolute = root.join(source);
+        let mut add = |path: &Path| {
+            let normalized = path.to_string_lossy().replace('\\', "/");
+            if let Some(stem) = normalized.strip_suffix(".lua") {
+                includes.insert(lua_string(&hick_plugins::testing::lua_literal_pattern(stem)));
+            }
+        };
+        add(&absolute);
+        if let Ok(relative) = absolute.strip_prefix(project) {
+            add(relative);
+            add(&Path::new(".").join(relative));
+        }
+    }
+    ensure!(!includes.is_empty(), "LuaCov requires saved Lua sources in this workspace");
+    let includes = includes.into_iter().collect::<Vec<_>>().join(", ");
+    std::fs::write(&config, format!(
+        "return {{ statsfile = {}, reportfile = {}, reporter = 'lcov', runreport = true, include = {{{includes}}} }}\n",
+        lua_string(stats.to_str().context("LuaCov stats path must be UTF-8")?),
+        lua_string(report.to_str().context("LuaCov report path must be UTF-8")?),
+    ))?;
+    let mut argv = strings(&[
+        "busted", "--ignore-lua", "--coverage", "--coverage-config-file",
+        config.to_str().context("LuaCov config path must be UTF-8")?,
+        "--output", "junit", "-Xoutput", result_arg,
+    ]);
+    for name in selectors {
+        argv.extend(["--filter".into(), hick_plugins::testing::lua_literal_pattern(name)]);
+    }
+    record.argv = argv.clone();
+    record.identity.collector = "busted-luacov".into();
+    record.identity.configuration = "busted-luacov:workspace-snapshot:line".into();
+    Ok(Plan {
+        argv,
+        exact_results: false,
+        artifacts: Some(private),
+        format: "lcov".into(),
+        report,
+        result,
+        finish: vec![],
+        version: strings(&["busted", "--version"]),
     })
 }
 
