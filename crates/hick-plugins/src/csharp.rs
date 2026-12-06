@@ -139,6 +139,7 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
         argv: &["dotnet-trace", "collect", "--format", "Speedscope", "--output",
             "{root}/.hick-cache/profiles/{run}/trace.nettrace", "--", "dotnet"],
         version_argv: &["dotnet-trace", "--version"],
+        export: None,
         format: "speedscope",
         report_name: "trace.speedscope.json",
         interrupt_collector_first: true,

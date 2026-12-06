@@ -54,6 +54,13 @@ Maven runs the owning POM non-recursively and gives
 Surefire a class and method instead of broadening the run to the reactor.
 Both runners pass each saved method filter as one argument.
 
+The Java provider launches the explicitly selected source file using the JDK's
+source-file mode. Flight Recorder dumps its native recording when the JVM exits.
+The provider then exports execution samples with the JDK tool. The JVM interprets
+the recording filename inside a comma-separated option grammar and expands PID
+and timestamp tokens. Quote the path in the JVM argument while passing the raw
+path as a separate argument to the exporter.
+
 <storycode:copy id="f-ce848aea8da3-PLUGIN">
 use super::{dap, dap_install, lsp, lsp_install};
 use crate::*;
@@ -90,6 +97,31 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
+        Interface::ProjectProfiling(ProjectProfiler {
+            manifest: ProfilerManifest::Extension("java"),
+            label: "Java Flight Recorder",
+            collector: "JDK Flight Recorder",
+            argv: &["java", "-XX:StartFlightRecording=settings=profile,dumponexit=true,maxsize=16m,filename={recording}"],
+            version_argv: &["java", "--version"],
+            format: "jfr-json",
+            report_name: "jfr.json",
+            export: Some(ProfilerExport {
+                argv: &["jfr", "print", "--json", "--events", "jdk.ExecutionSample", "--stack-depth", "128", "{recording}"],
+                artifact_extension: "jfr",
+                recording_argument: |path| {
+                    let name = path.to_str().ok_or_else(|| anyhow::anyhow!("JFR recording path must be UTF-8"))?;
+                    anyhow::ensure!(!name.contains("%p") && !name.contains("%t"), "JFR recording path contains a JVM filename expansion");
+                    if !name.contains('\'') {
+                        return Ok(format!("'{name}'"));
+                    }
+                    anyhow::ensure!(!name.contains('"'), "JFR recording path contains both quote characters");
+                    Ok(format!("\"{name}\""))
+                },
+            }),
+            interrupt_collector_first: false,
+            program: ProfilerProgram::SelectedFile,
+            configurations: &[],
+        }),
         JVM_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],

@@ -15,6 +15,58 @@ async fn finished(root: &Path, id: &str) -> Value {
     panic!("Profile witness timed out")
 }
 #[tokio::test]
+#[ignore = "requires java and jfr from JDK 21 on PATH"]
+async fn java_file_profile_captures_real_thread_and_call_paths() {
+    let temp = tempfile::Builder::new().prefix("java profile, ").tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = "Profile Work.java";
+    std::fs::write(root.join(path), r#"
+class Work {
+    static volatile long sink;
+    static void hot() {
+        long end = System.nanoTime() + 2_000_000_000L;
+        while (System.nanoTime() < end) sink++;
+    }
+    public static void main(String[] args) throws Exception {
+        Thread worker = new Thread(Work::hot, args[0]);
+        worker.start();
+        hot();
+        worker.join();
+    }
+}
+"#).unwrap();
+
+    let folder = dispatch(&root, req(json!({"action":"inspect","path":"."}))).await.unwrap();
+    assert!(folder["profiles"].as_object().unwrap().is_empty());
+    let file = dispatch(&root, req(json!({"action":"inspect","path":path}))).await.unwrap();
+    let profile = file["profiles"].as_object().unwrap().keys().next().unwrap();
+    assert_eq!(profile, "Java Flight Recorder: Profile Work.java");
+    let running = dispatch(&root, req(json!({
+        "action":"run", "path":path, "profile":profile, "arguments":["my worker"]
+    }))).await.unwrap();
+    let id = running["id"].as_str().unwrap();
+    let run = finished(&root, id).await;
+    assert_eq!(run["status"], "completed", "{}", run["error"]);
+    assert_eq!(run["report"]["format"], "jfr-json");
+    assert_eq!(run["call_tree_available"], true);
+    assert!(run["identity"]["source_hashes"][path].is_string());
+    let scopes = run["report"]["threads"].as_array().unwrap();
+    for name in ["main (", "my worker ("] {
+        let (thread, scope) = scopes.iter().enumerate()
+            .find(|(_, scope)| scope["name"].as_str().unwrap().starts_with(name)).unwrap();
+        assert_eq!(scope["unit"], "samples");
+        let tree = dispatch(&root, req(json!({
+            "action":"call-tree", "id":id, "thread":thread
+        }))).await.unwrap();
+        assert!(tree["tree"]["nodes"].as_array().unwrap().iter().any(|node| {
+            node["name"] == "Work.hot()V" && node["parent"].is_number()
+                && node["self_weight"].as_f64().unwrap() > 0.
+                && node["member_query"] == "hot" && node.get("source").is_none()
+        }));
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires Chrome and Node; records a real TypeScript UI workload with an inline source map"]
 async fn browser_ui_workload_maps_samples_to_original_typescript_and_literate_source() {
     let temp = tempfile::tempdir().unwrap();

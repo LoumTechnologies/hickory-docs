@@ -88,13 +88,15 @@ pub(crate) struct Output {
     pub code: Option<i32>,
     pub stop_requested: bool,
     pub text: String,
+    pub report_stdout: Option<String>,
 }
 </storycode:copy>
 <a id="f-6da46651825b-read"></a>
 ### `read`
 
 <storycode:copy id="f-6da46651825b-read">
-async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin, report: bool) -> Result<String> {
+    let limit = if report { 32 * 1024 * 1024 } else { 2 * 1024 * 1024 };
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
@@ -103,11 +105,15 @@ async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
         if n == 0 {
             break;
         }
-        if bytes.len() + n <= 2 * 1024 * 1024 {
+        if !truncated && bytes.len() + n <= limit {
             bytes.extend_from_slice(&chunk[..n]);
         } else {
             truncated = true;
         }
+    }
+    if report {
+        ensure!(!truncated, "Exported profile exceeds 32 MiB");
+        return String::from_utf8(bytes).context("Profile exporter stdout must be UTF-8");
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if truncated {
@@ -118,6 +124,10 @@ async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
 </storycode:copy>
 <a id="f-6da46651825b-execute"></a>
 ### `execute`
+
+Treat exporter stdout as the report and keep stderr as diagnostic output.
+Apply the report's byte limit while reading, so oversized JSON fails instead
+of parsing a truncated prefix and diagnostics cannot corrupt the report.
 
 Keep the stop request separate from the exit code. A collector can handle
 an interrupt, export its evidence, and exit successfully even though the
@@ -134,16 +144,20 @@ pub(crate) async fn execute(
 pub(crate) async fn execute_collector_first(
     argv: &[String], cwd: &Path, stop: oneshot::Receiver<()>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, Some(stop), None, None, true).await
+    execute_process(argv, cwd, Some(stop), None, None, true, false).await
 }
 
 pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::Receiver<()>>,held:Option<&std::fs::File>,artifacts:Option<&Path>)->Result<Output>{
-    execute_process(argv, cwd, stop, held, artifacts, false).await
+    execute_process(argv, cwd, stop, held, artifacts, false, false).await
+}
+
+pub(crate) async fn execute_report_export(argv: &[String], cwd: &Path) -> Result<Output> {
+    execute_process(argv, cwd, None, None, None, false, true).await
 }
 
 async fn execute_process(
     argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
-    held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool,
+    held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool, report_stdout: bool,
 ) -> Result<Output> {
     ensure!(!argv.is_empty(), "Empty collector command");
     let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -168,8 +182,8 @@ async fn execute_process(
         )
     })?;
     let pid = child.id();
-    let stdout = tokio::spawn(read(child.stdout.take().unwrap()));
-    let stderr = tokio::spawn(read(child.stderr.take().unwrap()));
+    let stdout = tokio::spawn(read(child.stdout.take().unwrap(), report_stdout));
+    let stderr = tokio::spawn(read(child.stderr.take().unwrap(), false));
     let stopped = async {
         match stop {
             Some(receiver) => receiver.await.is_ok(),
@@ -203,15 +217,21 @@ async fn execute_process(
         }
     };
     // Descendant pipes must not hold the API indefinitely after the runner exits.
-    let text = tokio::time::timeout(Duration::from_secs(5), async {
-        Ok::<_, anyhow::Error>(format!("{}\n{}", stdout.await??, stderr.await??))
+    let (stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), async {
+        Ok::<_, anyhow::Error>((stdout.await??, stderr.await??))
     })
     .await
     .context("Collector descendants retained output pipes")??;
+    let (text, report_stdout) = if report_stdout {
+        (stderr, Some(stdout))
+    } else {
+        (format!("{stdout}\n{stderr}"), None)
+    };
     Ok(Output {
         code: status.code(),
         stop_requested,
         text,
+        report_stdout,
     })
 }
 </storycode:copy>

@@ -33,6 +33,31 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
+        Interface::ProjectProfiling(ProjectProfiler {
+            manifest: ProfilerManifest::Extension("java"),
+            label: "Java Flight Recorder",
+            collector: "JDK Flight Recorder",
+            argv: &["java", "-XX:StartFlightRecording=settings=profile,dumponexit=true,maxsize=16m,filename={recording}"],
+            version_argv: &["java", "--version"],
+            format: "jfr-json",
+            report_name: "jfr.json",
+            export: Some(ProfilerExport {
+                argv: &["jfr", "print", "--json", "--events", "jdk.ExecutionSample", "--stack-depth", "128", "{recording}"],
+                artifact_extension: "jfr",
+                recording_argument: |path| {
+                    let name = path.to_str().ok_or_else(|| anyhow::anyhow!("JFR recording path must be UTF-8"))?;
+                    anyhow::ensure!(!name.contains("%p") && !name.contains("%t"), "JFR recording path contains a JVM filename expansion");
+                    if !name.contains('\'') {
+                        return Ok(format!("'{name}'"));
+                    }
+                    anyhow::ensure!(!name.contains('"'), "JFR recording path contains both quote characters");
+                    Ok(format!("\"{name}\""))
+                },
+            }),
+            interrupt_collector_first: false,
+            program: ProfilerProgram::SelectedFile,
+            configurations: &[],
+        }),
         JVM_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],

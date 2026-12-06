@@ -24,6 +24,16 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Record a saved Java program
+
+With `java` and `jfr` from the same JDK on your PATH, enter the saved Java
+entry file under **Project or saved file** and select its **Java Flight Recorder**
+profile. Enter any program arguments and start the run. Hickory launches the
+file in Java source-file mode and exports execution samples when the JVM exits.
+Use this profile for programs that run directly with `java YourFile.java`.
+For a Maven or Gradle launch, capture a recording from the built program and
+import its execution samples below.
+
 ## Inspect a Java Flight Recorder recording
 
 Export Java execution samples with the JDK's [`jfr print` command](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html).

@@ -74,6 +74,7 @@ pub static PLUGIN: Plugin = Plugin {
             argv: &["node", "--cpu-prof", "--cpu-prof-dir={root}/.hick-cache/profiles/{run}",
                 "--cpu-prof-name=run.cpuprofile", "--"],
             version_argv: &["node", "--version"],
+            export: None,
             format: "chrome-cpu",
             report_name: "run.cpuprofile",
             interrupt_collector_first: false,

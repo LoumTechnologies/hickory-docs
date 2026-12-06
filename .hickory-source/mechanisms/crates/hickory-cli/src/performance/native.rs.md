@@ -43,6 +43,7 @@ struct ProjectLaunch {
     manifest: PathBuf,
     program: ProjectProgram,
     interrupt_collector_first: bool,
+    export: Option<hick_plugins::ProfilerExport>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,8 @@ enum ProjectProgram {
 pub(super) struct Plan {
     profile: Profile,
     report: PathBuf,
+    recording: Option<PathBuf>,
+    export_argv: Vec<String>,
     arguments: Vec<String>,
     configuration: Option<String>,
 }
@@ -112,7 +115,9 @@ pub(super) fn stop(root: &Path, id: &str) -> bool {
 <a id="f-7c2a7d2033c5-config"></a>
 ### `config`
 
-A provider can build an executable or identify a saved entry in its manifest.
+A provider can build an executable, identify a saved entry in its manifest, or
+receive the explicitly selected source file. Keep the last kind out of folder
+discovery so a directory of source files does not become a list of launch targets.
 Resolve a saved entry inside its package during discovery and again before
 launch. Keep the entry and application arguments outside collector placeholder
 expansion, and include the entry in the workload identity.
@@ -151,9 +156,9 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                 continue;
             }
             let relative_manifest = relative(root, &path);
-            let source = std::fs::read_to_string(&path).unwrap_or_default();
             let programs = match recipe.program {
                 hick_plugins::ProfilerProgram::Build { frameworks, artifact_argument } => {
+                    let source = std::fs::read_to_string(&path).unwrap_or_default();
                     let frameworks = frameworks(&source);
                     if frameworks.is_empty() {
                         vec![ProjectProgram::Build { framework: None, artifact_argument }]
@@ -163,7 +168,13 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         }).collect()
                     }
                 }
+                hick_plugins::ProfilerProgram::SelectedFile => {
+                    if requested_manifest.is_none() { continue; }
+                    let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                    vec![ProjectProgram::SavedEntry(file.to_owned())]
+                }
                 hick_plugins::ProfilerProgram::SavedEntry(read) => {
+                    let source = std::fs::read_to_string(&path).unwrap_or_default();
                     let Some(entry) = read(&source) else { continue };
                     let package = path.parent().context("Profiling package has no directory")?;
                     if resolve_saved_entry(root, package, &entry).is_err() { continue; }
@@ -191,6 +202,7 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         manifest: path.clone(),
                         program,
                         interrupt_collector_first: recipe.interrupt_collector_first,
+                        export: recipe.export,
                     }),
                 });
             }
@@ -212,6 +224,10 @@ Only discovered recipes have a child application argument boundary. Keep its
 arguments separate from collector templates and append them after the artifact.
 Compare runs using the template and workload inputs. The run-specific artifact
 destination belongs in launch evidence because it changes on every capture.
+When a provider exports a native recording, reserve its sibling artifact path
+and pass the provider's exporter argv directly to the shared runner. Check the
+workspace recording path before the exporter consumes it and parse its stdout
+with the same parser used for imported data.
 
 <storycode:copy id="f-7c2a7d2033c5-plan">
 fn resolve_saved_entry(root: &Path, package: &Path, entry: &str) -> Result<PathBuf> {
@@ -249,7 +265,7 @@ pub(super) fn plan(
     );
     ensure!(!original.argv.is_empty(), "Empty profiling command");
     ensure!(
-        ["chrome-cpu", "speedscope", "cprofile-json", "firefox"]
+        ["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json"]
             .contains(&original.format.as_str()),
         "Unsupported profiling format"
     );
@@ -263,9 +279,9 @@ pub(super) fn plan(
     run.identity.configuration = if let Some(launch) = &original.launch {
         let package = launch.manifest.parent().context("Profiling project has no directory")?;
         run.identity.scope = relative(root, package);
-        if original.format == "chrome-cpu" && let ProjectProgram::SavedEntry(entry) = &launch.program {
+        if let ProjectProgram::SavedEntry(entry) = &launch.program {
             let path = resolve_saved_entry(root, package, entry)?;
-            resolve::capture_saved_entry(root, run, package, &path);
+            resolve::capture_saved_entry(root, run, package, &path, original.format == "chrome-cpu");
         }
         let mut profile = original.clone();
         profile.configurations.clear();
@@ -290,6 +306,9 @@ pub(super) fn plan(
             && original.configurations.first() != Some(&configuration)
         {
             identity["configuration"] = json!(configuration);
+        }
+        if let Some(export) = launch.export {
+            identity["export"] = json!(export.argv);
         }
         identity.to_string()
     } else {
@@ -323,6 +342,18 @@ pub(super) fn plan(
         !report.exists(),
         "Profile report already exists; use a unique {{run}} destination"
     );
+    let mut recording = None;
+    let mut export_argv = Vec::new();
+    let mut recording_argument = None;
+    if let Some(export) = original.launch.as_ref().and_then(|launch| launch.export) {
+        let artifact = report.with_extension(export.artifact_extension);
+        recording_argument = Some((export.recording_argument)(&artifact)?);
+        ensure!(!artifact.exists(), "Profile recording already exists");
+        export_argv = export.argv.iter().map(|arg|
+            base(arg).replace("{recording}", &artifact.to_string_lossy())
+        ).collect();
+        recording = Some(artifact);
+    }
     store::dir(root)?;
     std::fs::create_dir_all(report.parent().unwrap())?;
     let mut profile = original.clone();
@@ -333,11 +364,16 @@ pub(super) fn plan(
     ] {
         for arg in argv {
             *arg = base(arg).replace("{report}", &report.to_string_lossy());
+            if let Some(recording) = &recording_argument {
+                *arg = arg.replace("{recording}", recording);
+            }
         }
     }
     Ok(Plan {
         profile,
         report,
+        recording,
+        export_argv,
         arguments: request.arguments.clone(),
         configuration: request.configuration.clone(),
     })
@@ -444,12 +480,18 @@ async fn collect(
         run.output.push_str(&finish.text);
         ensure!(finish.code == Some(0), "Profile export failed");
     }
-    let path = safe_path(root, &relative(root, &plan.report))?;
-    ensure!(
-        std::fs::metadata(&path)?.len() <= 32 * 1024 * 1024,
-        "Profile too large"
-    );
-    let raw = std::fs::read_to_string(path)?;
+    let raw = if let Some(recording) = &plan.recording {
+        let checked = safe_path(root, &relative(root, recording)).context("Collector did not produce a recording")?;
+        ensure!(checked == *recording && checked.is_file(), "Invalid profiler recording path");
+        let export = crate::coverage::execute_report_export(&plan.export_argv, cwd).await?;
+        run.output.push_str(&export.text);
+        ensure!(export.code == Some(0), "Profile export failed: {}", export.text.trim());
+        export.report_stdout.context("Profile exporter did not return stdout")?
+    } else {
+        let path = safe_path(root, &relative(root, &plan.report))?;
+        ensure!(std::fs::metadata(&path)?.len() <= 32 * 1024 * 1024, "Profile too large");
+        std::fs::read_to_string(path)?
+    };
     run.report = Some(hick_profile::parse(&plan.profile.format, &raw)?);
     if plan.profile.format == "chrome-cpu" && let Some(entry) = &saved_entry {
         resolve::map_saved_entry(root, run, entry);

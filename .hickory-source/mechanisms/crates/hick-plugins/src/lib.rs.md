@@ -859,6 +859,17 @@ pub enum ProfilerProgram {
         artifact_argument: fn(&Path) -> anyhow::Result<String>,
     },
     SavedEntry(fn(&str) -> Option<String>),
+    /// The selected file is the program. Directory discovery does not offer it.
+    SelectedFile,
+}
+
+/// Convert a bounded native recording to the profile parser's JSON on stdout.
+#[derive(Debug, Clone, Copy)]
+pub struct ProfilerExport {
+    pub argv: &'static [&'static str],
+    pub artifact_extension: &'static str,
+    /// Encode the recording path for substitution into one launch argument.
+    pub recording_argument: fn(&Path) -> anyhow::Result<String>,
 }
 
 /// Describes a saved-project sampling run. The host owns process lifetime and
@@ -872,6 +883,7 @@ pub struct ProjectProfiler {
     pub version_argv: &'static [&'static str],
     pub format: &'static str,
     pub report_name: &'static str,
+    pub export: Option<ProfilerExport>,
     pub interrupt_collector_first: bool,
     pub program: ProfilerProgram,
     pub configurations: &'static [&'static str],

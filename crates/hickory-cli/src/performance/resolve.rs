@@ -127,10 +127,12 @@ fn add_snapshot_path(run: &mut Record, path: String, bytes: &[u8]) -> bool {
     true
 }
 
-pub(super) fn capture_saved_entry(root: &Path, run: &mut Record, package: &Path, entry: &Path) {
+pub(super) fn capture_saved_entry(
+    root: &Path, run: &mut Record, package: &Path, entry: &Path, reads_source_map: bool,
+) {
     let relative_entry = relative(root, entry);
     let Some(bytes) = saved_bytes(root, &relative_entry) else { return };
-    if !add_snapshot_path(run, relative_entry, &bytes) { return; }
+    if !add_snapshot_path(run, relative_entry, &bytes) || !reads_source_map { return; }
     let Some(path) = (|| {
         let reference = source_map_reference(std::str::from_utf8(&bytes).ok()?)?;
         reqwest::Url::from_file_path(entry).ok()?.join(reference).ok()?
