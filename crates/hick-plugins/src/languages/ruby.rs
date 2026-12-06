@@ -28,9 +28,14 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: |_| true,
                     command: |_, manifest, _, _| ruby_test_suite(manifest),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |_, manifest, _, _| ruby_analyze(manifest),
                 }],
-                diagnostics: ruby_syntax_diagnostics,
-                source_extensions: &["rb"],
+                diagnostics: ruby_project_diagnostics,
+                source_extensions: &["rb", "rake", "gemspec"],
             }),
             edit: None,
         },
@@ -164,12 +169,51 @@ fn ruby_test_suite(manifest: &Path) -> anyhow::Result<ManifestCommand> {
         argv.extend(["ruby", "-Itest", "-e", loader, "--"].map(str::to_owned));
         argv.extend(files);
     }
+    bundled_ruby_command(manifest, argv)
+}
+
+fn bundled_ruby_command(manifest: &Path, argv: Vec<String>) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Gemfile project directory")?;
     let gemfile = manifest.to_str().context("The Gemfile path must be UTF-8")?;
     Ok(ManifestCommand {
         cwd: directory.to_owned(),
         argv,
         env: vec![("BUNDLE_GEMFILE".into(), gemfile.into())],
     })
+}
+
+const RUBOCOP_ANALYZE: &str = r#"
+options = { formatters: [['emacs']], display_cop_names: true, color: false, cache: false }
+runner = RuboCop::Runner.new(options, RuboCop::ConfigStore.new)
+passed = runner.run([])
+runner.warnings.each { |message| warn message }
+runner.errors.each { |message| warn message }
+exit(passed && runner.errors.empty? ? 0 : 1)
+"#;
+
+fn ruby_analyze(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    let argv = ["bundle", "exec", "ruby", "-rrubocop", "-e", RUBOCOP_ANALYZE].map(str::to_owned).to_vec();
+    bundled_ruby_command(manifest, argv)
+}
+
+fn ruby_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static RUBOCOP: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?):([0-9]+):([0-9]+): ([EFWICR]): (?:\[Correctable\] )?(?:([A-Za-z0-9_/]+): )?(.+)$").unwrap()
+    });
+    let lint = output.lines().filter_map(|line| {
+        let record = RUBOCOP.captures(line)?;
+        let path = &record[1];
+        let (line, column) = (record[2].parse().ok()?, record[3].parse().ok()?);
+        if !Path::new(path).is_absolute() || line == 0 || column == 0 { return None; }
+        Some(BuildDiagnostic {
+            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            severity: match &record[4] { "E" | "F" => "error", "I" => "info", _ => "warning" }.into(),
+            code: record.get(5).map_or("", |code| code.as_str()).into(),
+            message: record[6].into(),
+        })
+    });
+    ruby_syntax_diagnostics(output).into_iter().chain(lint).take(512).collect()
 }
 
 fn ruby_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -273,6 +317,28 @@ mod tests {
         let rows = gemspec_pack_diagnostics("Invalid gemspec in [./-with spaces.gemspec]: ./-with spaces.gemspec:2: syntax errors found");
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line), ("-with spaces.gemspec", 2));
+    }
+
+    #[test]
+    fn ruby_analysis_bind_gemfile_and_decode_rubocop_positions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("Gemfile");
+        let gemfile = root.join(manifest);
+        std::fs::write(&gemfile, "gem 'rubocop'\n").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_analyze);
+        let run = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(run.cwd, root);
+        assert_eq!(&run.argv[..5], ["bundle", "exec", "ruby", "-rrubocop", "-e"]);
+        assert_eq!(run.env, [("BUNDLE_GEMFILE".into(), gemfile.to_str().unwrap().into())]);
+
+        let source = root.join("with spaces.rb");
+        let output = format!("{}:1:12: C: [Correctable] Style/Semicolon: Do not use semicolons.\n", source.display());
+        let rows = project_build_diagnostics(manifest, &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (source.to_str().unwrap(), 12, "Style/Semicolon"));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
     }
 
     #[test]

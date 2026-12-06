@@ -682,6 +682,10 @@ Rakefile’s test task when present. Otherwise it loads conventional
 `test_*.rb` and `*_test.rb` files under `test/`, skipping nested projects.
 Both languages report suite results in the project terminal.
 
+**Analyze** on `Gemfile` runs the project's bundled RuboCop with the
+project configuration and autocorrection disabled. Positioned findings
+appear in Problems.
+
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM
 build products. Positioned Swift compiler messages appear in Problems.
