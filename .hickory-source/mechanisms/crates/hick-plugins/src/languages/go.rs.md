@@ -11,14 +11,41 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-9b16480d1289-PLUGIN"></a>
 ### `PLUGIN`
 
+Go test heap profiling runs the tests in the selected package. The provider
+finds an owning module through `go.mod` and checks for saved test files without
+invoking Go. The test binary and the heap profile go to the run's cache
+directory, leaving the package directory free of profiling outputs.
+
 <storycode:copy id="f-9b16480d1289-PLUGIN">
 use super::{dap, dap_install, lsp};
 use crate::*;
+fn has_go_tests(directory: &std::path::Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.filter_map(std::result::Result::ok).any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_str().is_some_and(|name| name.ends_with("_test.go"))
+        })
+    })
+}
+
 pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
+        Interface::ProjectProfiling(&[ProjectProfiler {
+            manifest: ProfilerManifest::FileName("go.mod"),
+            label: "Go test heap",
+            collector: "go test heap pprof",
+            argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
+            version_argv: &["go", "version"],
+            format: "pprof",
+            report_name: "heap.pprof",
+            export: None,
+            interrupt_collector_first: false,
+            program: ProfilerProgram::SelectedDirectory(has_go_tests),
+            configurations: &[],
+        }]),
         Interface::Structure {
             languages: &["go"],
             language: |_| "go",

@@ -1,10 +1,32 @@
 use super::{dap, dap_install, lsp};
 use crate::*;
+fn has_go_tests(directory: &std::path::Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.filter_map(std::result::Result::ok).any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_str().is_some_and(|name| name.ends_with("_test.go"))
+        })
+    })
+}
+
 pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
+        Interface::ProjectProfiling(&[ProjectProfiler {
+            manifest: ProfilerManifest::FileName("go.mod"),
+            label: "Go test heap",
+            collector: "go test heap pprof",
+            argv: &["go", "test", "-count=1", "-memprofile={report}", "-o", "{report}.test", ".", "-args"],
+            version_argv: &["go", "version"],
+            format: "pprof",
+            report_name: "heap.pprof",
+            export: None,
+            interrupt_collector_first: false,
+            program: ProfilerProgram::SelectedDirectory(has_go_tests),
+            configurations: &[],
+        }]),
         Interface::Structure {
             languages: &["go"],
             language: |_| "go",

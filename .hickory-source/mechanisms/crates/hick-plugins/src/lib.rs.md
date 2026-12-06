@@ -875,6 +875,8 @@ pub enum ProfilerProgram {
     SavedEntry(fn(&str) -> Option<String>),
     /// The selected file is the program. Directory discovery does not offer it.
     SelectedFile,
+    /// Run an argv recipe in a selected directory that satisfies the provider's discovery check.
+    SelectedDirectory(fn(&Path) -> bool),
 }
 
 /// Convert a bounded native recording to the profile parser's JSON on stdout.

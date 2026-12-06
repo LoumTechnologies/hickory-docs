@@ -37,6 +37,7 @@ enum ProjectProgram {
         artifact_argument: fn(&Path) -> Result<String>,
     },
     SavedEntry(String),
+    SelectedDirectory,
 }
 pub(super) struct Plan {
     profile: Profile,
@@ -109,6 +110,10 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                         let Some(file) = path.file_name().and_then(|name| name.to_str()) else { continue };
                         vec![ProjectProgram::SavedEntry(file.to_owned())]
                     }
+                    hick_plugins::ProfilerProgram::SelectedDirectory(supports) => {
+                        if !supports(project) { continue; }
+                        vec![ProjectProgram::SelectedDirectory]
+                    }
                     hick_plugins::ProfilerProgram::SavedEntry(read) => {
                         let source = std::fs::read_to_string(&path).unwrap_or_default();
                         let Some(entry) = read(&source) else { continue };
@@ -121,6 +126,8 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                     let label = match &program {
                         ProjectProgram::Build { framework: Some(framework), .. } =>
                             format!("{}: {relative_manifest} ({framework})", recipe.label),
+                        ProjectProgram::SelectedDirectory =>
+                            format!("{}: {}", recipe.label, relative(root, project)),
                         _ => format!("{}: {relative_manifest}", recipe.label),
                     };
                     discovered.insert(label, Profile {
@@ -188,7 +195,7 @@ pub(super) fn plan(
     );
     ensure!(!original.argv.is_empty(), "Empty profiling command");
     ensure!(
-        ["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json"]
+        ["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json", "pprof"]
             .contains(&original.format.as_str()),
         "Unsupported profiling format"
     );
@@ -201,7 +208,11 @@ pub(super) fn plan(
     .into();
     run.identity.configuration = if let Some(launch) = &original.launch {
         let package = launch.manifest.parent().context("Profiling project has no directory")?;
-        run.identity.scope = relative(root, package);
+        run.identity.scope = relative(root, if matches!(launch.program, ProjectProgram::SelectedDirectory) {
+            project
+        } else {
+            package
+        });
         if let ProjectProgram::SavedEntry(entry) = &launch.program {
             let path = resolve_saved_entry(root, package, entry)?;
             resolve::capture_saved_entry(root, run, package, &path, original.format == "chrome-cpu")?;
@@ -214,6 +225,13 @@ pub(super) fn plan(
                 "manifest": manifest,
                 "language": launch.language,
                 "framework": framework,
+                "profile": profile,
+                "arguments": request.arguments,
+            }),
+            ProjectProgram::SelectedDirectory => json!({
+                "manifest": manifest,
+                "language": launch.language,
+                "directory": run.identity.scope,
                 "profile": profile,
                 "arguments": request.arguments,
             }),
@@ -317,6 +335,23 @@ pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan
     });
     Ok(())
 }
+fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profile::Report> {
+    use base64::Engine;
+    use std::io::Read;
+    let path = safe_path(root, &relative(root, report)).context("Collector did not produce a profile report")?;
+    ensure!(path.is_file(), "Profile report must be a regular file");
+    let limit = if format == "pprof" { 24 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "Profile report exceeds {} MiB", limit / (1024 * 1024));
+    let raw = if format == "pprof" {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    } else {
+        String::from_utf8(bytes).context("Profile report must be UTF-8")?
+    };
+    hick_profile::parse(format, &raw)
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
@@ -339,8 +374,11 @@ async fn collect(
     let mut cwd = project;
     let mut saved_entry = None;
     if let Some(launch) = &plan.profile.launch {
-        cwd = launch.manifest.parent().context("Profiling project has no directory")?;
+        if !matches!(launch.program, ProjectProgram::SelectedDirectory) {
+            cwd = launch.manifest.parent().context("Profiling project has no directory")?;
+        }
         let argument = match &launch.program {
+            ProjectProgram::SelectedDirectory => None,
             ProjectProgram::Build { framework, artifact_argument } => {
                 let mut on_output = |_| {};
                 let artifact = tokio::select! {
@@ -355,16 +393,18 @@ async fn collect(
                         &mut on_output,
                     ) => artifact,
                 }?;
-                artifact_argument(&artifact)?
+                Some(artifact_argument(&artifact)?)
             }
             ProjectProgram::SavedEntry(entry) => {
                 let path = resolve_saved_entry(root, cwd, entry)?;
                 let argument = path.to_str().context("Profiling entry must be UTF-8")?.to_owned();
                 saved_entry = Some(path);
-                argument
+                Some(argument)
             }
         };
-        plan.profile.argv.push(argument);
+        if let Some(argument) = argument {
+            plan.profile.argv.push(argument);
+        }
         plan.profile.argv.extend(plan.arguments);
         run.environment["launch"] = json!({
             "argv": plan.profile.argv,
@@ -386,19 +426,21 @@ async fn collect(
         run.output.push_str(&finish.text);
         ensure!(finish.code == Some(0), "Profile export failed");
     }
-    let raw = if let Some(recording) = &plan.recording {
+    let format = plan.profile.format.clone();
+    let report = if let Some(recording) = &plan.recording {
         let checked = safe_path(root, &relative(root, recording)).context("Collector did not produce a recording")?;
         ensure!(checked == *recording && checked.is_file(), "Invalid profiler recording path");
         let export = crate::coverage::execute_report_export(&plan.export_argv, cwd).await?;
         run.output.push_str(&export.text);
         ensure!(export.code == Some(0), "Profile export failed: {}", export.text.trim());
-        export.report_stdout.context("Profile exporter did not return stdout")?
+        let raw = export.report_stdout.context("Profile exporter did not return stdout")?;
+        tokio::task::spawn_blocking(move || hick_profile::parse(&format, &raw)).await??
     } else {
-        let path = safe_path(root, &relative(root, &plan.report))?;
-        ensure!(std::fs::metadata(&path)?.len() <= 32 * 1024 * 1024, "Profile too large");
-        std::fs::read_to_string(path)?
+        let root = root.to_owned();
+        let report = plan.report;
+        tokio::task::spawn_blocking(move || parse_artifact(&root, &report, &format)).await??
     };
-    run.report = Some(hick_profile::parse(&plan.profile.format, &raw)?);
+    run.report = Some(report);
     if plan.profile.format == "chrome-cpu" && let Some(entry) = &saved_entry {
         resolve::map_saved_entry(root, run, entry);
     }

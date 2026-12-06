@@ -24,6 +24,15 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Record a Go package's test heap
+
+Enter a package folder or one of its saved files under **Project or saved file**.
+Select **Go test heap** and run the profile. Hickory runs that package's tests
+using the Go toolchain and keeps the heap profile and test binary in its run
+cache. To select a test, put an argument such as `-test.run=^TestCheckout$` in
+**Application arguments**. After the run, choose an allocation or in-use metric
+to inspect its functions and caller paths. [Go test flags](https://pkg.go.dev/cmd/go/internal/test)
+
 ## Inspect Go CPU or heap profiles
 
 Collect a pprof profile using Go's [`runtime/pprof`](https://pkg.go.dev/runtime/pprof)

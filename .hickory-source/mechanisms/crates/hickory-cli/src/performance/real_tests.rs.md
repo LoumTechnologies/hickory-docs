@@ -52,7 +52,69 @@ asks `go test` for a fresh memory recording. It checks caller paths and symbol
 weights in the selected metrics.
 The retained original can still be recovered after opening the lightweight run.
 
+The Go capture witness chooses a test inside a nested package. It checks that
+the binary stays in Hickory's cache and that a retained allocation path opens
+the Markdown author of the saved test file.
+
 <storycode:copy id="f-d7fceee591f2-browser_ui_workload_maps_samples_to_original_typescript_and_literate_source">
+#[tokio::test]
+#[ignore = "requires Go 1.24 on PATH"]
+async fn go_package_heap_capture_maps_callers_to_literate_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("pkg")).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.org/profile\n\ngo 1.24\n").unwrap();
+    let source = r#"package workload
+
+import "testing"
+
+var held [][]byte
+
+//go:noinline
+func retain() {
+    for i := 0; i < 64; i++ { held = append(held, make([]byte, 1<<16)) }
+}
+
+func TestSelected(t *testing.T) { retain() }
+func TestUnexpected(t *testing.T) { t.Fatal("test selection was lost") }
+"#;
+    let file = "pkg/heap_test.go";
+    std::fs::write(root.join(file), source).unwrap();
+    std::fs::write(root.join("Workload.md"),
+        format!("# Profile workload\n<hick:file path=\"{file}\">\n{source}</hick:file>\n")).unwrap();
+
+    let inspect = dispatch(&root, req(json!({"action":"inspect","path":file}))).await.unwrap();
+    let profile = "Go test heap: pkg";
+    assert_eq!(inspect["profiles"][profile]["accepts_arguments"], true);
+    let module = dispatch(&root, req(json!({"action":"inspect","path":"go.mod"}))).await.unwrap();
+    assert!(module["profiles"].as_object().unwrap().is_empty());
+    let started = dispatch(&root, req(json!({
+        "action":"run", "path":file, "profile":profile, "include_raw":false,
+        "arguments":["-test.run=^TestSelected$", "-test.memprofilerate=1"]
+    }))).await.unwrap();
+    let id = started["id"].as_str().unwrap();
+    let run = finished(&root, id).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["source_state"], "current");
+    assert_eq!(run["identity"]["scope"], "pkg");
+    assert_eq!(run["report"]["format"], "pprof");
+    assert_eq!(run["environment"]["launch"]["cwd"], root.join("pkg").to_str().unwrap());
+    assert!(root.join(".hick-cache/profiles").join(id).join("heap.pprof.test").is_file());
+    assert!(!root.join("pkg/workload.test").exists());
+
+    let scopes = run["report"]["threads"].as_array().unwrap();
+    let (thread, _) = scopes.iter().enumerate().find(|(_, scope)| scope["name"] == "inuse_space").unwrap();
+    let paths = dispatch(&root, req(json!({"action":"call-tree","id":id,"thread":thread}))).await.unwrap();
+    let allocation = paths["tree"]["nodes"].as_array().unwrap().iter()
+        .find(|node| node["name"] == "example.org/profile/pkg.retain" &&
+            node["self_weight"].as_f64().unwrap() > 0.).unwrap();
+    assert_eq!(allocation["source"]["path"], "Workload.md");
+    let line = allocation["source"]["line"].as_u64().unwrap() as usize;
+    let author = run["sources"]["Workload.md"].as_str().unwrap();
+    let hotspot = author.lines().nth(line - 1).unwrap();
+    assert!(hotspot.contains("func retain") || hotspot.contains("held = append"), "{hotspot}");
+}
+
 #[tokio::test]
 #[ignore = "requires Go 1.24 with its compiler test fixtures"]
 async fn go_pprof_import_retains_cpu_and_heap_metric_call_paths() {
