@@ -49,6 +49,10 @@ Use `--dotnet-mixed` to verify discovery on a solution that mixes F# and
 Visual Basic. Select each language in turn and follow its reported sequence
 point into the same Markdown editor before running the suite.
 
+Use `python3 scripts/test-coverage-browser.py --profile-source` to import a
+fixed profile with saved source identity. The same function row first opens
+the authored declaration, then refuses to move the caret after a draft edit.
+
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
 coverage location. A draft change retires the marks and blocks stale navigation
@@ -539,6 +543,49 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     print("PASS: pytest outcomes and timing differences link to authored test source")
 
 
+def prepare_profile_source(root):
+    path = "Workload.md"
+    code = "def hot():\n    return 1\nhot()\n"
+    source = f'# Workload\n<hick:file path="app.py">\n{code}</hick:file>\n'
+    (root/path).write_text(source)
+    (root/"app.py").write_text(code)
+    (root/"App.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+        '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'
+    )
+    return path, source
+
+
+def check_profile_source(driver, fixture, root, path, source, size):
+    identity = {
+        "collector": "recorded-fixture", "version": "1", "configuration": "function-profile",
+        "scope": ".", "source_hashes": {
+            file: hashlib.sha256((root/file).read_bytes()).hexdigest()
+            for file in ("app.py", path, "App.csproj")
+        },
+    }
+    report = json.dumps({"elapsed_seconds":1,"functions":[{
+        "name":"hot","file":"app.py","line":1,"total_calls":3,"primitive_calls":3,
+        "self_seconds":0.1,"cumulative_seconds":0.2,
+    }]})
+    driver.act("performance-open", project="App.csproj")
+    driver.act("performance-import", report=report, identity=identity)
+    driver.act("performance-hotspot", path=path)
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("def hot"))
+
+    driver.act("append", path=path, text="\n# unsaved edit\n")
+    draft = driver.act("construction-source", path=path)
+    position = driver.act("editor-position", path=path, anchor=0, head=0)
+    driver.act("performance-open", project="App.csproj")
+    driver.act("performance-hotspot", path=path, retained=True, stale=True)
+    assert driver.act("editor-position", path=path)["head"] == position["head"]
+    assert driver.act("construction-source", path=path) == draft
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    print("PASS: profiler hotspots reach matching author text and preserve a changed draft")
+
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
@@ -551,7 +598,10 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
-        if pytest:
+        profile_source = "--profile-source" in sys.argv
+        if profile_source:
+            path, source = prepare_profile_source(root)
+        elif pytest:
             path, source = prepare_pytest_coverage(root)
         elif dotnet_mixed:
             path, source = prepare_mixed_vstest_solution(root)
@@ -580,6 +630,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if profile_source:
+                check_profile_source(driver, fixture, root, path, source, size)
+                return
             if pytest:
                 check_pytest_discovery(driver, fixture, root, path, source, size)
                 return

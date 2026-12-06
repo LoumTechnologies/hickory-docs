@@ -1491,6 +1491,42 @@ try {
           await editor(request.path).waitFor();
           break;
         }
+        case "performance-open": {
+          await page.getByRole("button", { name: `Profile ${request.project}`, exact: true }).click();
+          await page.getByRole("dialog", { name: "Performance profiles", exact: true }).waitFor();
+          break;
+        }
+        case "performance-import": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          await panel.locator("summary").filter({hasText:"Import a profile"}).click();
+          await panel.locator("select").filter({ has: page.getByRole("option", { name: "cprofile-json", exact: true }) }).selectOption("cprofile-json");
+          await panel.getByLabel("Profile file", { exact: true }).setInputFiles({
+            name: "recorded-fixture.json",
+            mimeType: "application/json",
+            buffer: Buffer.from(request.report),
+          });
+          await panel.getByLabel("Original identity JSON (optional)", {exact:true}).fill(JSON.stringify(request.identity));
+          await panel.getByRole("button", {name:"Import profile",exact:true}).click();
+          await panel.getByRole("heading", {name:"recorded-fixture · completed · current source",exact:true}).waitFor();
+          break;
+        }
+        case "performance-hotspot": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          if (request.retained) {
+            await panel.getByRole("navigation",{name:"Profile run history"}).getByRole("button",{name:/import · completed/}).click();
+          }
+          await panel.getByRole("button", {name:"hot · app.py:1 → document",exact:true}).click();
+          await panel.waitFor({state:"detached"});
+          if (request.stale) {
+            const view = page.locator("summary").filter({ hasText: /^View$/ });
+            await view.click();
+            await page.getByRole("status", { name: "Workspace status", exact: true })
+              .getByText("Source changed. Refresh the query before navigating.", { exact: true }).waitFor();
+            await view.click();
+          }
+          await editor(request.path).waitFor();
+          break;
+        }
         case "coverage-import": {
           const dialog=page.getByRole("dialog",{name:"Tests and code coverage",exact:true});await dialog.locator("summary").filter({hasText:"Import a standard report"}).click();await dialog.getByLabel("Report contents",{exact:true}).fill(request.report);await dialog.getByLabel("Original identity JSON (optional)",{exact:true}).fill(JSON.stringify(request.identity));await dialog.getByRole("button",{name:"Import report",exact:true}).click();await dialog.getByText(/executable lines covered/,{exact:false}).waitFor();value=await dialog.innerText();break;
         }
