@@ -23,7 +23,7 @@ pub mod routing;
 pub mod scaffold;
 pub mod session_writes;
 pub mod testing;
-pub use languages::php::phpunit_project_command;
+pub use languages::php::{composer_package_name, phpunit_project_command};
 pub mod typed_client;
 pub use debug::{DebugCandidate, DebugLaunchKeys, DebugRecipe, PORT_PLACEHOLDER, Transport};
 pub use install::{Asset, Installer};

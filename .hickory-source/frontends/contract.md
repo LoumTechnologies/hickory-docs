@@ -199,14 +199,18 @@ a new folder and opens it in a separate workspace when a local host is available
 Creation refuses an existing destination and surfaces SDK errors in the form.
 
 In connected workspaces, **File → New Project…** offers the installed
-scaffold providers for .NET, Python, Rust, Go and Node.js. Select a template, language
-and destination to preview the command and recipe commit before creation.
+scaffold providers for .NET, Python, Rust, Go, Node.js and PHP. Select a
+template, language and destination to preview the command and recipe commit
+before creation.
 For Go, enter the module import path and the project folder separately.
 For Node.js, npm creates the package manifest without installing dependencies.
 The manifest records the npm version, so the Packages popover can restore the
-project before its first lockfile exists. The
-command runs in Terminal, and Files refreshes after the provider commits the
-project.
+project before its first lockfile exists.
+For PHP, enter the Composer package name and the project folder separately.
+Composer initializes the manifest without installing dependencies. Chromium
+created a project in a folder with spaces and replayed the recorded command
+to reproduce the manifest byte for byte. The command runs in Terminal, and
+Files refreshes after the provider commits the project.
 
 In the browser Files tree, a solution row offers a floating projects list.
 The engine advertises membership support by manifest format. Opening the

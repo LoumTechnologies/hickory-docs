@@ -366,7 +366,7 @@ Restore. Propose one manifest-only edit through the same guarded review as npm.
 
 <storycode:copy id="composer-edit">
 
-fn composer_package_name(name: &str) -> bool {
+pub fn composer_package_name(name: &str) -> bool {
     static PATTERN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$").unwrap()
     });

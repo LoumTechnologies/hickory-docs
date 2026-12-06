@@ -292,7 +292,7 @@ fn composer_update_can_review(update: &PackageUpdate, declaration: &ProjectPacka
         && semver::Version::parse(update.latest.trim_start_matches('v')).is_ok()
 }
 
-fn composer_package_name(name: &str) -> bool {
+pub fn composer_package_name(name: &str) -> bool {
     static PATTERN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$").unwrap()
     });

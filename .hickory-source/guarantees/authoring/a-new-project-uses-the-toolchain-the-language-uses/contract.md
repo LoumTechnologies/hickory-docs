@@ -752,6 +752,12 @@ own tool. So the version is read from the tool that actually ran.
 //! * **How the name is spelled.** `-n` against `--name`.
 //! * **Which help parser reads it.** `dotnet`'s own table, or clap's.
 //!
+//! Composer initializes a scratch working directory. The package name and
+//! directory name are separate because a Composer name includes its vendor.
+//! Use the same child-only environment for the live run and its replay. Bind
+//! the manifest to the scratch directory, keep the command offline and avoid
+//! importing the machine's Git author into the generated manifest.
+//!
 //! # On images
 //!
 //! `Hick-Image` records what a containerised replay would pull. It is a
@@ -790,6 +796,7 @@ pub enum Toolchain {
     Cargo,
     Go,
     Npm,
+    Composer,
 }
 
 </storycode:copy>
@@ -847,8 +854,8 @@ const NPM_INIT_SETTINGS: &[(&str, &str, &str)] = &[
 ];
 
 impl Toolchain {
-    pub const ALL: [Toolchain; 5] = [
-        Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo, Toolchain::Go, Toolchain::Npm,
+    pub const ALL: [Toolchain; 6] = [
+        Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo, Toolchain::Go, Toolchain::Npm, Toolchain::Composer,
     ];
 
     pub fn shape(self) -> Shape {
@@ -914,22 +921,43 @@ impl Toolchain {
                 image: "node:{version}",
                 forced: &[],
             },
+            Toolchain::Composer => Shape {
+                id: "composer",
+                label: "PHP (Composer)",
+                language: "PHP",
+                program: "composer",
+                subcommand: "init",
+                templated: false,
+                output: OutputArg::WorkingDirectory,
+                name_flag: "--name",
+                image: "composer:{version}",
+                forced: &[],
+            },
         }
     }
 
     pub fn name_label(self) -> &'static str {
         match self {
             Toolchain::Go => "Module path",
-            Toolchain::Npm => "Package name",
+            Toolchain::Npm | Toolchain::Composer => "Package name",
             _ => "Project name",
         }
     }
 
     pub fn separate_output(self) -> bool {
-        self == Toolchain::Go
+        matches!(self, Toolchain::Go | Toolchain::Composer)
     }
 
     pub fn validate_project(self, spec: &ScaffoldSpec) -> Result<()> {
+        if self == Toolchain::Composer {
+            anyhow::ensure!(spec.name.len() <= 255 && hick_plugins::composer_package_name(&spec.name),
+                "Enter a lowercase Composer package name in vendor/package form");
+            anyhow::ensure!(spec.options.len() <= 1 && spec.options.iter().all(|option|
+                option.flag == "--description" && option.value.as_deref().is_some_and(|value|
+                    value.len() <= 255 && !value.chars().any(char::is_control))),
+                "Enter an optional Composer project description (up to 255 bytes)");
+            return Ok(());
+        }
         if self != Toolchain::Npm { return Ok(()); }
         let name = spec.name.as_str();
         anyhow::ensure!(name.len() <= 214
@@ -976,6 +1004,16 @@ impl Toolchain {
             serde_json::to_writer(file, &serde_json::json!({ "packageManager": format!("npm@{npm}") }))?;
         }
         Ok(directory)
+    }
+
+    pub fn scaffold_environment(self) -> &'static [(&'static str, &'static str)] {
+        if self == Toolchain::Composer {
+            &[("COMPOSER", "composer.json"), ("COMPOSER_DISABLE_NETWORK", "1"),
+              ("COMPOSER_DEFAULT_AUTHOR", ""), ("COMPOSER_DEFAULT_EMAIL", ""),
+              ("GIT_CONFIG", ".hickory-unused-gitconfig")]
+        } else {
+            &[]
+        }
     }
 
     pub fn id(self) -> &'static str {
@@ -1102,6 +1140,18 @@ impl Toolchain {
                 ..TemplateDetail::default()
             });
         }
+        if self == Toolchain::Composer {
+            return Ok(TemplateDetail {
+                title: "PHP project".into(),
+                description: "Initialize a composer.json without installing packages.".into(),
+                options: vec![TemplateOption {
+                    names: vec!["--description".into()], flag: "--description".into(),
+                    default: None, kind: OptionKind::Text, choices: Vec::new(),
+                    description: "Package description".into(), enabled_if: None, section: None,
+                }],
+                ..TemplateDetail::default()
+            });
+        }
         if self == Toolchain::Go {
             return Ok(TemplateDetail {
                 title: "Go module".into(), author: String::new(),
@@ -1147,6 +1197,17 @@ impl Toolchain {
     pub fn argv(self, spec: &ScaffoldSpec, into: &str) -> Vec<String> {
         if self == Toolchain::Dotnet {
             return scaffold::dotnet_new_argv(spec, into);
+        }
+        if self == Toolchain::Composer {
+            let mut argv = ["composer", "init", "--no-interaction", "--no-plugins", "--no-scripts", "--type=project"]
+                .map(str::to_owned).to_vec();
+            argv.push(format!("--name={}", spec.name));
+            if let Some(description) = spec.options.iter().find(|option| option.flag == "--description")
+                .and_then(|option| option.value.as_deref()).filter(|value| !value.is_empty())
+            {
+                argv.push(format!("--description={description}"));
+            }
+            return argv;
         }
         if self == Toolchain::Go {
             return ["go", "mod", "init", "--", &spec.name].map(str::to_owned).to_vec();
@@ -1209,9 +1270,9 @@ impl Toolchain {
         }
         let output = spec.output.trim().trim_end_matches('/');
         let output = if output.is_empty() { "." } else { output };
-        let command = self.argv(spec, output)
-            .iter()
-            .map(|part| shell_quote(part))
+        let command = self.scaffold_environment().iter()
+            .map(|(name, value)| format!("{name}={}", shell_quote(value)))
+            .chain(self.argv(spec, output).iter().map(|part| shell_quote(part)))
             .collect::<Vec<_>>()
             .join(" ");
         if self == Toolchain::Npm {
@@ -1323,6 +1384,28 @@ mod tests {
             assert_eq!(Toolchain::parse(toolchain.id()), Some(toolchain));
         }
         assert_eq!(Toolchain::parse("nope"), None);
+    }
+
+    #[test]
+    fn composer_scaffold_binds_name_environment_and_output() {
+        let mut spec = spec(Vec::new());
+        spec.name = "fixture/orders".into();
+        spec.output = "php orders".into();
+        spec.options = vec![ChosenOption { flag: "--description".into(), value: Some("--literal description".into()) }];
+        assert!(Toolchain::Composer.validate_project(&spec).is_ok());
+        assert!(Toolchain::Composer.separate_output());
+        assert_eq!(Toolchain::Composer.image("Composer version 2.11.3 2026-11-24"), "composer:2.11.3");
+        let args = Toolchain::Composer.argv(&spec, "php orders");
+        assert!(args.contains(&"--description=--literal description".into()));
+        assert!(args.contains(&"--name=fixture/orders".into()));
+        let recipe = Toolchain::Composer.command(&spec);
+        assert!(recipe.contains("COMPOSER=composer.json COMPOSER_DISABLE_NETWORK=1"));
+        assert!(recipe.contains("cd -- 'php orders'"));
+        spec.name = "Fixture/orders".into();
+        assert!(Toolchain::Composer.validate_project(&spec).is_err());
+        spec.name = "fixture/orders".into();
+        spec.options[0].flag = "--require".into();
+        assert!(Toolchain::Composer.validate_project(&spec).is_err());
     }
 
     #[test]

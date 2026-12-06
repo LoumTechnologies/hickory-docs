@@ -648,14 +648,16 @@ pub async fn create(
     let argv = toolchain.argv(&spec, &leaf);
     let cwd = toolchain.prepare_project_dir(scratch.path(), &leaf, &version)
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+    let environment = toolchain.scaffold_environment().iter()
+        .map(|(key, value)| (key.to_string(), value.to_string())).collect::<Vec<_>>();
     let session = state
         .terminals
-        .open(hick_term::SessionSpec {
+        .open_with_env(hick_term::SessionSpec {
             title: format!("New project: {}", spec.name),
             cwd,
             argv,
             monitor: false,
-        })
+        }, &environment)
         .map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
 
     record(&state.scaffolds, &session.id, Outcome::Running);
