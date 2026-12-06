@@ -188,10 +188,40 @@ def ruby_program_flow(driver, root, path, source, fixture):
         assert not (root/".hick-launch.json").exists()
     print("PASS standalone Ruby Debug: source pause, profile inputs, Watch, process exit, unchanged editor and saved source")
 
+def prepare_run_only_scripts(root, *, fsharp):
+    # Use the same retained editor and launch-profile assertions across providers.
+    if fsharp:
+        scripts = [("witness.fsx",
+            'printfn "%s:%s" (System.Environment.GetEnvironmentVariable("HICK_SCRIPT")) fsi.CommandLineArgs[1]')]
+    else:
+        scripts = [
+            ("witness.lua", 'print(os.getenv("HICK_SCRIPT") .. ":" .. arg[1] .. ":" .. arg[2])'),
+            ("witness.bash", '[[ ${BASH_VERSION} ]] && printf "%s:%s:%s\\n" "$HICK_SCRIPT" "$1" "$2"'),
+            ("witness.sh", 'printf "%s:%s:%s\\n" "$HICK_SCRIPT" "$1" "$2"'),
+        ]
+    blocks, profiles, expected = [], [], []
+    for filename, body in scripts:
+        target = f"scripts/{filename}"
+        blocks.append(f'<h:file path="{target}">\n{body}\n</h:file>\n')
+        witness = filename.rsplit(".", 1)[-1] + "-profile"
+        args = ["two words"] if fsharp else ["--literal", "two words"]
+        expected.append((target, ":".join([witness, *args])))
+        profiles.append({"id":f"app:{target}", "name":f"Run {filename}", "program":target,
+            "cwd":"scripts", "args":args, "env":{"HICK_SCRIPT":witness}})
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n' + "".join(blocks)
+        + '<h:file path=".hick-launch.json">\n' + json.dumps({"version":1,"profiles":profiles})
+        + '\n</h:file>\n</h:doc>\n'
+    )
+    path = "Scripts.md"
+    (root/path).write_text(source)
+    return path, source, expected
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
     fsharp_script="--fsharp-script" in sys.argv
+    run_only=fsharp_script or "--lua-shell-scripts" in sys.argv
     ruby_plain="--ruby-program-plain" in sys.argv
     ruby_program=ruby_plain or "--ruby-program" in sys.argv
     minitest_debug="--minitest-debug" in sys.argv
@@ -206,20 +236,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if fsharp_script:
-            path="Scripts.md"
-            source=(
-                '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n'
-                '<h:file path="scripts/witness.fsx">\n'
-                'printfn "%s:%s" (System.Environment.GetEnvironmentVariable("HICK_FSI")) fsi.CommandLineArgs[1]\n'
-                '</h:file>\n'
-                '<h:file path=".hick-launch.json">\n'
-                + json.dumps({"version":1,"profiles":[{"id":"app:scripts/witness.fsx",
-                    "name":"F# Interactive witness","program":"scripts/witness.fsx","cwd":"scripts",
-                    "args":["two words"],"env":{"HICK_FSI":"fsi-profile"}}]})
-                + '\n</h:file>\n</h:doc>\n'
-            )
-            (root/path).write_text(source)
+        if run_only:
+            path,source,script_runs=prepare_run_only_scripts(root,fsharp=fsharp_script)
         elif ruby_program:
             path,source=prepare_ruby_program(root,plain=ruby_plain)
         elif minitest:
@@ -251,18 +269,20 @@ def main():
 Use adjacent one-line tests to exercise a test action beside an existing debug action, then verify that opening the gutter menu does not move another populated row. The gutter opens a fresh inspection. Also use the actual Edit menu, inspect source candidates and run a name filter. Read only the selected disposable run and require the real runner's success output. The editor must retain its DOM identity and dimensions beneath the floating surface.
 
 <ui:copy id="source-tests-browser-run">
-            if fsharp_script:
+            if run_only:
                 driver.act("file-command",command="Open File",path=path)
                 driver.act("remember-editor",path=path)
                 size=driver.act("editor-size",path=path)
-                driver.act("workbook-run",path=path,target="scripts/witness.fsx",runOnly=True)
-                driver.act("workbook-output",text="fsi-profile:two words")
+                for target, output in script_runs:
+                    driver.act("workbook-run",path=path,target=target,runOnly=True)
+                    driver.act("workbook-output",text=output)
                 assert driver.act("editor-is-retained",path=path)
                 assert driver.act("editor-size",path=path)==size
                 assert (root/path).read_text()==source
                 assert not (root/"scripts").exists()
                 assert not (root/".hick-launch.json").exists()
-                print("PASS authored F# Interactive Run with profile arguments, environment and private source")
+                print("PASS authored Run with profile arguments, environment and private source:",
+                    ", ".join(target for target, _ in script_runs))
                 return
             if ruby_program:
                 try:

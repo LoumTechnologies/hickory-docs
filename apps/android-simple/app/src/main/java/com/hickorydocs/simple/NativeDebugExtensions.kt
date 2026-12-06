@@ -26,5 +26,8 @@ internal val nativeDebugExtensions = mapOf(
     "cs" to true,
 )
 internal val nativeRunOnlyExtensions = setOf(
+    "bash",
     "fsx",
+    "lua",
+    "sh",
 )

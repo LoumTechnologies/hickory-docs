@@ -329,7 +329,10 @@ export const DECLARATION_FILE_EXTENSIONS: readonly string[] = [
 
 /** Script file extensions with a direct Run command and no DAP launch. */
 export const RUN_ONLY_SCRIPT_EXTENSIONS: readonly string[] = [
+  "bash",
   "fsx",
+  "lua",
+  "sh",
 ];
 
 /** Declared providers; this does not claim tools are installed or running. */
@@ -352,7 +355,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "json": ["Syntax", "Lsp"],
   "kotlin": ["Project", "TestRunner", "Syntax", "Lsp"],
   "less": ["Syntax", "Lsp"],
-  "lua": ["Syntax", "Lsp"],
+  "lua": ["Syntax", "ScriptRunner", "Lsp"],
   "markdown": ["Syntax", "Lsp"],
   "nix": ["Project", "Syntax", "Lsp"],
   "php": ["Project", "Syntax", "Lsp"],
@@ -362,7 +365,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "rust": ["Structure", "Project", "ProjectMembers", "ProjectPackages", "Build", "TestRunner", "Syntax", "Lsp", "Dap"],
   "scala": ["Project", "Syntax", "Lsp"],
   "scss": ["Syntax", "Lsp"],
-  "shellscript": ["SessionWrites", "Syntax", "Lsp"],
+  "shellscript": ["SessionWrites", "Syntax", "ScriptRunner", "Lsp"],
   "sql": ["Syntax", "Lsp"],
   "swift": ["Project", "Syntax", "Lsp"],
   "terraform": ["Syntax", "Project", "Lsp"],

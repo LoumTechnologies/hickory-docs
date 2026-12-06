@@ -21,6 +21,12 @@ replay used the real engine to run an authored script with the profile's
 argument and environment, read output at the block end, and retain the editor
 and saved source. Apple runtime and physical device interaction remain unverified.
 
+Lua, POSIX shell and Bash scripts use the same Run action. The provider selects
+`lua` for `.lua`, `sh` for `.sh` and `bash` for `.bash`. The Chromium witness
+runs all three from one Markdown authoring document, verifies a flag-looking
+argument and an argument containing spaces for each, and checks that the
+source and profiles remain private.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

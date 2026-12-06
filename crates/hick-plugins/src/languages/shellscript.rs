@@ -16,6 +16,7 @@ pub static PLUGIN: Plugin = Plugin {
                 ("zsh", "shellscript", crate::routing::Highlight::Editor),
             ],
         },
+        Interface::ScriptRunner { extensions: &["sh", "bash"], command: script_command },
         Interface::Lsp {
             candidates: lsp::C_SHELLSCRIPT,
             project_dirs: &[],
@@ -23,3 +24,14 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+fn script_command(path: &std::path::Path) -> Vec<String> {
+    let interpreter = if path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bash"))
+    {
+        "bash"
+    } else {
+        "sh"
+    };
+    vec![interpreter.into(), "--".into(), path.to_string_lossy().into_owned()]
+}

@@ -3390,6 +3390,26 @@ fn fsharp_scripts_get_a_run_profile_without_a_project_or_debugger() {
 }
 
 #[test]
+fn lua_and_shell_scripts_use_their_own_runner_and_argument_boundary() {
+    for (file, interpreter) in [
+        ("nested/test script.LUA", "lua"),
+        ("nested/test script.BASH", "bash"),
+        ("nested/test script.sh", "sh"),
+    ] {
+        let inventory = tree(&[(file, "")]);
+        let mut profile = launch_profiles::select(&inventory, Some(&format!("app:{file}"))).unwrap();
+        assert_eq!(profile.definition.program.as_deref(), Some(file));
+        assert_eq!(profile.definition.cwd, "nested");
+        assert!(!profile.can_debug);
+        profile.definition.args = vec!["--help".into(), "two words".into(), "".into()];
+        let root = std::path::Path::new("fixture");
+        assert_eq!(profile.run_argv(root).unwrap(), [
+            interpreter, "--", root.join(file).to_str().unwrap(), "--help", "two words", "",
+        ]);
+    }
+}
+
+#[test]
 fn java_source_discovery_offers_the_application_and_preserves_run_arguments() {
     let tree = tree(&[
         ("src/Main.java", "class Main { public static\nvoid main (String[] args) {} }"),

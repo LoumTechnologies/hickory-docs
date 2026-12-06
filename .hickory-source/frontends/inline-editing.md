@@ -2757,7 +2757,10 @@ let nativeDebugExtensions: [String: Bool] = [
     "cs": true,
 ]
 let nativeRunOnlyExtensions: Set<String> = [
+    "bash",
     "fsx",
+    "lua",
+    "sh",
 ]
 </ui:copy>
 
@@ -2792,7 +2795,10 @@ internal val nativeDebugExtensions = mapOf(
     "cs" to true,
 )
 internal val nativeRunOnlyExtensions = setOf(
+    "bash",
     "fsx",
+    "lua",
+    "sh",
 )
 </ui:copy>
 

@@ -8,6 +8,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &[],
             extensions: &[("lua", "lua", crate::routing::Highlight::Editor)],
         },
+        Interface::ScriptRunner { extensions: &["lua"], command: script_command },
         Interface::Lsp {
             candidates: lsp::C_LUA,
             project_dirs: &[],
@@ -15,3 +16,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+fn script_command(path: &std::path::Path) -> Vec<String> {
+    vec!["lua".into(), "--".into(), path.to_string_lossy().into_owned()]
+}

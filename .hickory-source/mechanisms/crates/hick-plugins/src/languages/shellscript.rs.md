@@ -11,6 +11,10 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-700135e00e99-PLUGIN"></a>
 ### `PLUGIN`
 
+Use the host's POSIX shell for `.sh` and Bash for `.bash`. The chosen
+interpreter receives the script as a file and profile arguments as separate
+values. The same declaration supplies Run to each editor.
+
 <storycode:copy id="f-700135e00e99-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -30,6 +34,7 @@ pub static PLUGIN: Plugin = Plugin {
                 ("zsh", "shellscript", crate::routing::Highlight::Editor),
             ],
         },
+        Interface::ScriptRunner { extensions: &["sh", "bash"], command: script_command },
         Interface::Lsp {
             candidates: lsp::C_SHELLSCRIPT,
             project_dirs: &[],
@@ -37,6 +42,17 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+fn script_command(path: &std::path::Path) -> Vec<String> {
+    let interpreter = if path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bash"))
+    {
+        "bash"
+    } else {
+        "sh"
+    };
+    vec![interpreter.into(), "--".into(), path.to_string_lossy().into_owned()]
+}
 </storycode:copy>
 
 ### Assemble `crates/hick-plugins/src/languages/shellscript.rs`

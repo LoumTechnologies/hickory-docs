@@ -24,5 +24,8 @@ let nativeDebugExtensions: [String: Bool] = [
     "cs": true,
 ]
 let nativeRunOnlyExtensions: Set<String> = [
+    "bash",
     "fsx",
+    "lua",
+    "sh",
 ]
