@@ -170,6 +170,33 @@ class PerformanceProfilesTest {
         }
     }
 
+    @Test fun readsCallerSpecificPathsThroughRealEngine() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_CALL_TREE_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val raw = """{
+            "shared":{"frames":[{"name":"first"},{"name":"second"},{"name":"hot"}]},
+            "profiles":[{"type":"sampled","name":"sampled","unit":"seconds","startValue":0,"endValue":12,
+            "samples":[[0,2,2],[0,2],[1,2]],"weights":[2,3,7]}]
+        }"""
+        val imported = engine.request("POST", "/api/performance", JSONObject()
+            .put("action", "import").put("format", "speedscope").put("raw", raw))
+        val id = imported.getString("id")
+        val tree = engine.readProfileCallTree(ProfileScopeChoice(id, 0, "sampled"))
+        val callers = tree.children(null)
+        assertEquals(listOf("second", "first"), callers.map { it.name })
+        val second = tree.children(callers[0].index).single()
+        val first = tree.children(callers[1].index).single()
+        assertEquals("seconds", tree.unit)
+        assertFalse(tree.truncated)
+        assertEquals("hot", second.name)
+        assertEquals(7.0, second.selfWeight, 0.0)
+        assertEquals("hot", first.name)
+        assertEquals(3.0, first.selfWeight, 0.0)
+        assertEquals(5.0, first.inclusiveWeight, 0.0)
+        assertEquals(2.0, tree.children(first.index).single().selfWeight, 0.0)
+    }
+
     @Test fun mappedProfileRevealsOnlyMatchingAuthorText() = runBlocking {
         val workspace = Workspace(this)
         val text = "# Workload\nfun hot() = 1\n"

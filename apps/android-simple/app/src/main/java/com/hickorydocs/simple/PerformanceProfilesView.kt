@@ -343,10 +343,99 @@ private fun ProfileComparisonView(
     }, confirmButton = { TextButton(onClick = close) { Text("Back to profile") } })
 }
 
+internal data class ProfileCallNode(
+    val index: Int, val parent: Int?, val name: String, val selfWeight: Double, val inclusiveWeight: Double,
+)
+
+internal class RetainedProfileCallTree(val unit: String, val truncated: Boolean, nodes: List<ProfileCallNode>) {
+    private val branches = nodes.groupBy { it.parent }
+    fun children(parent: Int?): List<ProfileCallNode> =
+        branches[parent].orEmpty().sortedByDescending { it.inclusiveWeight }
+    fun hasChildren(parent: Int): Boolean = branches.containsKey(parent)
+}
+
+internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): RetainedProfileCallTree {
+    val reply = request("POST", "/api/performance", JSONObject()
+        .put("action", "call-tree").put("id", scope.run).put("thread", scope.index))
+    check(reply.optString("run") == scope.run && reply.optInt("thread", -1) == scope.index) {
+        "The engine returned a call tree for a different scope."
+    }
+    val tree = reply.getJSONObject("tree")
+    val rows = tree.getJSONArray("nodes")
+    val nodes = (0 until rows.length()).map { index ->
+        val node = rows.getJSONObject(index)
+        val parent = if (node.isNull("parent")) null else node.getInt("parent")
+        check(parent == null || parent in 0 until index) { "Invalid call path parent." }
+        ProfileCallNode(index, parent, node.getString("name"),
+            node.getDouble("self_weight"), node.getDouble("inclusive_weight"))
+    }
+    return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
+}
+
+@Composable
+private fun ProfileCallTreeView(
+    engine: Engine, scope: ProfileScopeChoice, current: () -> Boolean, close: () -> Unit,
+) {
+    var tree by remember(scope) { mutableStateOf<RetainedProfileCallTree?>(null) }
+    var path by remember(scope) { mutableStateOf<List<ProfileCallNode>>(emptyList()) }
+    var limit by remember(scope) { mutableIntStateOf(100) }
+    var notice by remember(scope) { mutableStateOf("Reading call paths…") }
+    LaunchedEffect(engine, scope) {
+        try {
+            val reply = engine.readProfileCallTree(scope)
+            if (current()) {
+                tree = reply
+                notice = ""
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (current()) notice = failure.message ?: "Could not read the call tree."
+        }
+    }
+    val loaded = tree
+    val children = loaded?.children(path.lastOrNull()?.index).orEmpty()
+    fun follow(next: List<ProfileCallNode>) {
+        path = next
+        limit = 100
+    }
+    AlertDialog(onDismissRequest = close, title = { Text("Call tree") }, text = {
+        key(path.lastOrNull()?.index) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
+                item { Text(scope.name) }
+                if (path.isNotEmpty()) item {
+                    Text(path.joinToString(" → ") { it.name })
+                    Row {
+                        TextButton(onClick = { follow(emptyList()) }) { Text("All calls") }
+                        TextButton(onClick = { follow(path.dropLast(1)) }) { Text("Parent call") }
+                    }
+                }
+                if (notice.isNotEmpty()) item { Text(notice) }
+                if (loaded != null) {
+                    if (loaded.truncated) item { Text("Some branches exceed the call tree limit.") }
+                    if (children.isEmpty()) item { Text("No recorded child paths.") }
+                    items(children.take(limit)) { node ->
+                        Column(Modifier.padding(vertical = 4.dp)) {
+                            if (loaded.hasChildren(node.index)) {
+                                TextButton(onClick = { follow(path + node) }) { Text(node.name) }
+                            } else Text(node.name)
+                            Text("Self ${node.selfWeight} · inclusive ${node.inclusiveWeight} ${loaded.unit}")
+                        }
+                    }
+                    if (children.size > limit) item {
+                        TextButton(onClick = { limit += 100 }) { Text("Show more call paths") }
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Back to profile") } })
+}
+
 @Composable
 internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, request: PerformancePanelRequest, close: () -> Unit) {
     val jobs = rememberCoroutineScope()
     var capturing by remember(request) { mutableStateOf(request.project != null) }
+    var treeScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selection by remember(engine) { mutableStateOf<String?>(null) }
@@ -419,6 +508,11 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
         }, confirmButton = { TextButton(onClick = back) { Text("Back to profiles") } })
         return
     }
+    val viewedTree = treeScope
+    if (viewedTree != null) {
+        ProfileCallTreeView(engine, viewedTree, { current() && treeScope == viewedTree }) { treeScope = null }
+        return
+    }
     val comparing = compareScope
     if (comparing != null) {
         ProfileComparisonView(engine, comparing, history, { current() && compareScope == comparing }) {
@@ -484,6 +578,12 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                 item {
                     Text(scope.optString("name"), style = MaterialTheme.typography.titleSmall)
                     Text("Scope ${scopeIndex + 1} of ${scopes.size} · ${scope.optString("unit")} · ${scope.optString("aggregation")}")
+                    if (selected.optJSONObject("report")?.optString("format") in setOf("chrome-cpu", "speedscope")) {
+                        TextButton(onClick = {
+                            navigation++
+                            treeScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))
+                        }) { Text("Show call tree") }
+                    }
                     TextButton(onClick = {
                         navigation++
                         compareScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))

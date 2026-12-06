@@ -70,6 +70,26 @@ import XCTest
         XCTAssertNil(workspace.performanceRequest)
     }
 
+    func testCallTreeKeepsRecursivePathsSeparate() throws {
+        let wire = """
+        {"truncated":false,"nodes":[
+           {"parent":null,"name":"first","self_weight":0,"inclusive_weight":5},
+           {"parent":0,"name":"hot","self_weight":3,"inclusive_weight":5},
+           {"parent":1,"name":"hot","self_weight":2,"inclusive_weight":2},
+           {"parent":null,"name":"second","self_weight":0,"inclusive_weight":7},
+           {"parent":3,"name":"hot","self_weight":7,"inclusive_weight":7}
+        ]}
+        """
+        let tree = try JSONDecoder().decode(RetainedProfileCallTree.self, from: Data(wire.utf8))
+        XCTAssertEqual(tree.children(of: nil), [3, 0])
+        XCTAssertEqual(tree.children(of: 0), [1])
+        XCTAssertEqual(tree.children(of: 1), [2])
+        XCTAssertEqual(tree.children(of: 3), [4])
+        XCTAssertEqual(tree.nodes[1].self_weight, 3)
+        XCTAssertEqual(tree.nodes[2].self_weight, 2)
+        XCTAssertEqual(tree.nodes[4].self_weight, 7)
+    }
+
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"
         let hash = nativeSourceHash(text)

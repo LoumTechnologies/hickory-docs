@@ -28,7 +28,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
         let interval_unit: String
         let rows: [Row]
     }
-    struct Report: Decodable { let threads: [Scope] }
+    struct Report: Decodable { let format: String; let threads: [Scope] }
     struct Mapping: Decodable { let path: String; let line: Int }
     struct Environment: Decodable { let stop_requested: Bool? }
 
@@ -83,7 +83,7 @@ struct NativePerformanceOption: Decodable {
     }
 }
 
-struct PerformanceScopeChoice: Equatable {
+struct PerformanceScopeChoice: Hashable {
     let id: String
     let index: Int
     let name: String
@@ -122,6 +122,23 @@ struct PerformanceComparison: Decodable {
     }
 }
 
+struct RetainedProfileCallTree: Decodable {
+    struct Node: Decodable {
+        let parent: Int?
+        let name: String
+        let self_weight: Double
+        let inclusive_weight: Double
+    }
+
+    let nodes: [Node]
+    let truncated: Bool
+
+    func children(of parent: Int?) -> [Int] {
+        nodes.indices.filter { nodes[$0].parent == parent }
+            .sorted { nodes[$0].inclusive_weight > nodes[$1].inclusive_weight }
+    }
+}
+
 extension Engine {
     func performanceHistory() async throws -> [RetainedPerformanceRun] {
         struct History: Decodable { let runs: [RetainedPerformanceRun] }
@@ -145,6 +162,24 @@ extension Engine {
             throw EngineError(message: "The engine returned a different comparison. Refresh the retained runs.")
         }
         return result
+    }
+
+    func readProfileCallTree(scope: PerformanceScopeChoice) async throws -> (String, RetainedProfileCallTree) {
+        struct Reply: Decodable {
+            let run: String
+            let thread: Int
+            let unit: String
+            let tree: RetainedProfileCallTree
+        }
+        let reply: Reply = try await request("POST", "/api/performance",
+            body: ["action": "call-tree", "id": scope.id, "thread": scope.index])
+        guard exactUTF8(reply.run, scope.id), reply.thread == scope.index,
+              reply.tree.nodes.enumerated().allSatisfy({ index, node in
+                  node.parent.map { $0 >= 0 && $0 < index } ?? true
+              }) else {
+            throw EngineError(message: "The engine did not return valid call paths for this scope.")
+        }
+        return (reply.unit, reply.tree)
     }
 
     func nativeProfilerOptions(path: String) async throws -> [String: NativePerformanceOption] {
@@ -465,12 +500,74 @@ struct PerformancePanelRequest: Identifiable {
     private func cost(_ value: Double?) -> String { value.map { String($0) } ?? "unavailable" }
 }
 
+@MainActor private struct ProfileCallTreeView: View {
+    let engine: Engine
+    let scope: PerformanceScopeChoice
+    let current: () -> Bool
+    let close: () -> Void
+    @State private var tree: RetainedProfileCallTree?
+    @State private var unit = ""
+    @State private var path: [Int] = []
+    @State private var limit = 100
+    @State private var notice = "Reading call paths…"
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 6) {
+            Button("Back to profile", action: close)
+            Text("Call tree · \(scope.name)").font(.headline)
+            if !notice.isEmpty { Text(notice) }
+            if let tree {
+                if !path.isEmpty {
+                    Text(path.map { tree.nodes[$0].name }.joined(separator: " → "))
+                    HStack {
+                        Button("All calls") { follow([]) }
+                        Button("Parent call") { follow(Array(path.dropLast())) }
+                    }
+                }
+                if tree.truncated { Text("Some branches exceed the call tree limit.") }
+                let children = tree.children(of: path.last)
+                let parents = Set(tree.nodes.compactMap(\.parent))
+                if children.isEmpty { Text("No recorded child paths.") }
+                ForEach(Array(children.prefix(limit)), id: \.self) { index in
+                    let node = tree.nodes[index]
+                    VStack(alignment: .leading) {
+                        if parents.contains(index) {
+                            Button(node.name) { follow(path + [index]) }
+                        } else {
+                            Text(node.name)
+                        }
+                        Text("Self \(node.self_weight) · inclusive \(node.inclusive_weight) \(unit)").font(.caption)
+                    }
+                }
+                if children.count > limit { Button("Show more call paths") { limit += 100 } }
+            }
+        }
+        .task(id: scope) {
+            do {
+                let result = try await engine.readProfileCallTree(scope: scope)
+                guard current(), !Task.isCancelled else { return }
+                unit = result.0
+                tree = result.1
+                notice = ""
+            } catch {
+                if current(), !Task.isCancelled { notice = error.localizedDescription }
+            }
+        }
+    }
+
+    private func follow(_ next: [Int]) {
+        path = next
+        limit = 100
+    }
+}
+
 @MainActor struct PerformanceProfilesView: View {
     let workspace: Workspace
     let engine: Engine
     let request: PerformancePanelRequest
     @State private var captureForm: UUID?
     @State private var comparison: PerformanceScopeChoice?
+    @State private var callTreeScope: PerformanceScopeChoice?
     @State private var stopping = false
     @State private var history: [RetainedPerformanceRun] = []
     @State private var selection: String?
@@ -502,12 +599,14 @@ struct PerformancePanelRequest: Identifiable {
         reveal = UUID()
         captureForm = nil
         comparison = nil
+        callTreeScope = nil
         if workspace.performanceRequest?.id == request.id { workspace.closePerformanceProfiles() }
     }
 
     private func select(_ id: String?) {
         reveal = UUID()
         comparison = nil
+        callTreeScope = nil
         report = nil
         reportNotice = ""
         scopeIndex = 0
@@ -520,14 +619,18 @@ struct PerformancePanelRequest: Identifiable {
             HStack {
                 Text("Performance profiles").font(.headline)
                 Spacer()
-                if captureForm == nil && comparison == nil {
+                if captureForm == nil && comparison == nil && callTreeScope == nil {
                     Button("Refresh") { reveal = UUID(); report = nil; revision = UUID() }
                 }
                 Button("Close", action: close)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if let first = comparison {
+                    if let viewed = callTreeScope {
+                        ProfileCallTreeView(engine: engine, scope: viewed,
+                            current: { current && callTreeScope == viewed }, close: { callTreeScope = nil })
+                            .id(viewed)
+                    } else if let first = comparison {
                         PerformanceComparisonView(engine: engine, first: first, runs: history,
                             current: { current && comparison == first }, close: { comparison = nil })
                             .id(first.id)
@@ -563,7 +666,7 @@ struct PerformancePanelRequest: Identifiable {
         }
         .padding()
         .frame(idealWidth: 540, idealHeight: 580)
-        .onDisappear { reveal = UUID(); captureForm = nil; comparison = nil }
+        .onDisappear { reveal = UUID(); captureForm = nil; comparison = nil; callTreeScope = nil }
         .onKeyPress(.escape) { close(); return .handled }
         .task(id: revision) {
             let requestRevision = revision
@@ -617,6 +720,12 @@ struct PerformancePanelRequest: Identifiable {
                 }.onChange(of: scopeIndex) { _, _ in reveal = UUID() }
             } else {
                 Text(scope.name)
+            }
+            if let format = run.report?.format, ["chrome-cpu", "speedscope"].contains(format) {
+                Button("Show call tree") {
+                    reveal = UUID()
+                    callTreeScope = .init(id: run.id, index: scopeIndex, name: scope.name)
+                }
             }
             Button("Compare with another run") {
                 reveal = UUID()
