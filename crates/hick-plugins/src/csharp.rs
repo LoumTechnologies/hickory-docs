@@ -812,15 +812,38 @@ fn nuget_assets_path(root: &Path, project: &Path) -> anyhow::Result<std::path::P
         let document = managed_project_root(&source)?;
         let properties = document.root_element().children().filter(|node| node.has_tag_name("PropertyGroup"))
             .flat_map(|group| group.children()).filter(roxmltree::Node::is_element);
-        for name in ["MSBuildProjectExtensionsPath", "BaseIntermediateOutputPath"] {
+        let setting = |name: &str| -> anyhow::Result<Option<&str>> {
             let mut matching = properties.clone().filter(|node| node.tag_name().name().eq_ignore_ascii_case(name));
-            if let Some(property) = matching.next_back() {
-                ensure!(property.attribute("Condition").is_none()
-                    && property.parent().is_some_and(|group| group.attribute("Condition").is_none()),
-                    "NuGet restore path depends on an MSBuild condition");
-                let configured = property.text().context("NuGet restore path is empty")?.trim();
+            let Some(property) = matching.next_back() else { return Ok(None) };
+            ensure!(property.attribute("Condition").is_none()
+                && property.parent().is_some_and(|group| group.attribute("Condition").is_none()),
+                "NuGet restore path depends on an MSBuild condition");
+            Ok(property.text().map(str::trim).filter(|value| !value.is_empty()))
+        };
+        for name in ["MSBuildProjectExtensionsPath", "BaseIntermediateOutputPath"] {
+            if let Some(configured) = setting(name)? {
                 return resolve_nuget_assets_path(root, project, directory, ancestor, configured);
             }
+        }
+
+        let flag = |name, default| match setting(name)? {
+            None => Ok(default),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            _ => anyhow::bail!("NuGet restore path depends on an unevaluated {name} setting"),
+        };
+        let artifacts = setting("ArtifactsPath")?;
+        if flag("UseArtifactsOutput", artifacts.is_some())? && flag("UseArtifactsIntermediateOutput", true)? {
+            let artifacts = artifacts.unwrap_or("$(MSBuildThisFileDirectory)artifacts");
+            let mut intermediate = format!("{}/obj", artifacts.trim_end_matches(['/', '\\']));
+            if flag("IncludeProjectNameInArtifactsPaths", true)? {
+                let name = setting("ArtifactsProjectName")?.unwrap_or("$(MSBuildProjectName)");
+                ensure!(!name.contains(['/', '\\']) && !matches!(name, "." | ".."),
+                    "The artifacts project name must be one directory component");
+                intermediate.push('/');
+                intermediate.push_str(name);
+            }
+            return resolve_nuget_assets_path(root, project, directory, ancestor, &intermediate);
         }
         break;
     }
@@ -2028,6 +2051,50 @@ mod source_scope_tests {
             std::fs::write(&props, "<Project><PropertyGroup><MSBuildProjectExtensionsPath>../linked/</MSBuildProjectExtensionsPath></PropertyGroup></Project>").unwrap();
             assert!(matches!(read(), Some(PackageRestoreReading::Unavailable { .. })));
         }
+    }
+
+    #[test]
+    fn nuget_follows_the_sdk_artifacts_layout_and_explicit_path_precedence() {
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("lib/Library.csproj");
+        let project = root.join(manifest);
+        std::fs::create_dir(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, "<Project />").unwrap();
+        let props = root.join("Directory.Build.props");
+        for (settings, expected) in [
+            ("<UseArtifactsOutput>true</UseArtifactsOutput>", "artifacts/obj/Library/project.assets.json"),
+            ("<ArtifactsPath>../output</ArtifactsPath><ArtifactsProjectName>Renamed</ArtifactsProjectName>",
+                "output/obj/Renamed/project.assets.json"),
+            ("<UseArtifactsOutput>true</UseArtifactsOutput><IncludeProjectNameInArtifactsPaths>false</IncludeProjectNameInArtifactsPaths>",
+                "artifacts/obj/project.assets.json"),
+            ("<UseArtifactsOutput>true</UseArtifactsOutput><UseArtifactsIntermediateOutput>false</UseArtifactsIntermediateOutput>",
+                "lib/obj/project.assets.json"),
+            ("<UseArtifactsOutput>false</UseArtifactsOutput><ArtifactsPath>../output</ArtifactsPath>",
+                "lib/obj/project.assets.json"),
+            ("<UseArtifactsOutput>true</UseArtifactsOutput><BaseIntermediateOutputPath>../explicit</BaseIntermediateOutputPath>",
+                "explicit/project.assets.json"),
+        ] {
+            std::fs::write(&props, format!("<Project><PropertyGroup>{settings}</PropertyGroup></Project>")).unwrap();
+            let assets = root.join(expected);
+            std::fs::create_dir_all(assets.parent().unwrap()).unwrap();
+            let graph = serde_json::json!({
+                "project": { "restore": { "projectPath": project } },
+                "targets": { "net10.0": { "Stored.Package/1.0.0": { "type": "package" } } }
+            });
+            std::fs::write(&assets, graph.to_string()).unwrap();
+            let result = crate::project_packages(&root, manifest).unwrap();
+            let Some(crate::PackageRestoreReading::Available { source, packages }) = result.restore else {
+                panic!("No saved graph for {settings}");
+            };
+            assert_eq!(source, expected);
+            assert_eq!(packages[0].name, "Stored.Package");
+            std::fs::remove_file(assets).unwrap();
+        }
+        std::fs::write(&props, "<Project><PropertyGroup><ArtifactsPath>../../outside</ArtifactsPath></PropertyGroup></Project>").unwrap();
+        assert!(matches!(crate::project_packages(&root, manifest).unwrap().restore,
+            Some(crate::PackageRestoreReading::Unavailable { .. })));
     }
 
     #[test]

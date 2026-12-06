@@ -608,7 +608,9 @@ workspace path set by the nearest `Directory.Build.props`, the package list
 offers a collapsed reading of saved resolved versions. A custom path can
 use literal components and the reserved properties `MSBuildProjectName`,
 `MSBuildProjectDirectory`, and `MSBuildThisFileDirectory`. The last two
-are supported as directory prefixes. The reading includes
+are supported as directory prefixes. The SDK artifacts layout configured
+by `UseArtifactsOutput` or `ArtifactsPath` in that file also locates the
+graph under the artifacts intermediate directory. The reading includes
 transitives and the target framework or runtime. Missing or invalid
 restore output leaves the authored declarations readable. Expand a restored
 package’s dependencies to see what it requires and which packages require it.
