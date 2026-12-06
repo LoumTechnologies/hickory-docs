@@ -807,6 +807,11 @@ diagnostics in Problems. Findings select the analyzer's span when the
 source matches the build observation and both endpoints fit the editor.
 Flutter analysis uses the existing package
 resolution and prefers the Dart executable bundled with its SDK.
+The Packages popover on pubspec.yaml shows authored Dart and Flutter
+requirements and saved versions from pubspec.lock, including the lockfile
+of an enclosing workspace that declares the selected member. The lockfile
+labels describe the whole workspace. A member reading retains the shared
+versions and leaves those labels blank. Browsing runs no package command.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to

@@ -60,6 +60,18 @@ pub static PLUGIN: Plugin = Plugin {
             }),
             edit: None,
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["pubspec.yaml"],
+            read: |_, source| dart_package_requirements(source),
+            read_restore: |_| Some(dart_locked_packages),
+            restore_command: |_, _, _| Ok(None),
+            resolve_command: None,
+            check_updates: None,
+            update_report: None,
+            shared_versions: None,
+            edit: |_| None,
+        },
         Interface::Syntax {
             file_names: &[],
             extensions: &[("dart", "dart", crate::routing::Highlight::Editor)],
@@ -224,6 +236,154 @@ fn dart_analysis_reads_escaped_machine_positions() {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/dart.rs"><storycode:paste select="#f-8808bc8642f5-PLUGIN"/></storycode:file>
+### Read saved Dart and Flutter package versions
+
+Show authored requirements while reading the lockfile independently. For a
+workspace member, follow saved workspace declarations before using a shared
+lock. Lockfile roles describe the workspace as a whole, so the member's
+reading does not reuse those roles as if they belonged to that member.
+Pub records pinned versions and source types, but stores no dependency edges
+in this artifact.
+
+<storycode:copy id="dart-package-lock-reading">
+fn dart_package_requirements(source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    use anyhow::Context;
+    let saved: serde_yaml::Value = serde_yaml::from_str(source.trim_start_matches('\u{feff}'))?;
+    anyhow::ensure!(saved.is_mapping(), "The pubspec must be a YAML mapping");
+    let mut rows = Vec::new();
+    for (group, scope) in [("dependencies", None), ("dev_dependencies", Some("Development")),
+        ("dependency_overrides", Some("Override"))]
+    {
+        let Some(declarations) = saved.get(group).filter(|value| !value.is_null()) else { continue };
+        for (name, value) in declarations.as_mapping().context("A pubspec dependency group must be a mapping")? {
+            let name = name.as_str().context("Invalid pubspec dependency name")?;
+            let mut conditions = scope.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let requirement = if value.is_null() || value.is_string() {
+                value.as_str()
+            } else {
+                anyhow::ensure!(value.is_mapping(), "Invalid pubspec dependency requirement");
+                if let Some(kind) = ["sdk", "path", "git", "hosted"].into_iter().find(|kind| value.get(*kind).is_some()) {
+                    conditions.push(dart_package_source(kind, &value[kind]));
+                }
+                value["version"].as_str()
+            };
+            rows.push(ProjectPackage { name: name.into(), requirement: requirement.map(str::to_owned), conditions });
+        }
+    }
+    Ok(rows)
+}
+
+fn dart_package_source(kind: &str, description: &serde_yaml::Value) -> String {
+    match kind {
+        "sdk" if description.as_str() == Some("flutter") => "Flutter SDK",
+        "sdk" => "SDK",
+        "path" => "Local path",
+        "git" => "Git",
+        "hosted" => "Hosted",
+        _ => return kind.to_owned(),
+    }.into()
+}
+
+fn dart_locked_packages(
+    root: &Path, manifest: &Path, source: &str,
+) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Dart package directory")?;
+    let saved: serde_yaml::Value = serde_yaml::from_str(source.trim_start_matches('\u{feff}'))?;
+    let owner = if saved["resolution"].as_str() == Some("workspace") {
+        dart_lock_workspace(root, directory)?
+    } else {
+        directory
+    };
+    let lock = owner.join("pubspec.lock");
+    match lock.symlink_metadata() {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "pubspec.lock must be an ordinary workspace file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let (_, text) = read_project_manifest(root, &lock)?;
+    let report: serde_yaml::Value = serde_yaml::from_str(&text)?;
+    let packages = report["packages"].as_mapping().context("Invalid Dart lockfile package inventory")?;
+    anyhow::ensure!(packages.len() <= 20_000, "Too many Dart package pins");
+    let pins = packages.iter().map(|(name, data)| {
+        let name = name.as_str().context("Invalid locked Dart package name")?;
+        let version = data["version"].as_str().context("Missing locked Dart package version")?;
+        let kind = data["source"].as_str().context("Missing locked Dart package source")?;
+        let direct = if owner == directory {
+            match data["dependency"].as_str() {
+                Some("direct main" | "direct dev") => Some(true),
+                Some("transitive") => Some(false),
+                _ => None,
+            }
+        } else { None };
+        Ok(ResolvedPackage {
+            direct, name: name.into(), version: version.into(), target: None,
+            source: Some(dart_package_source(kind, &data["description"])), dependencies: None,
+        })
+    }).collect::<anyhow::Result<_>>()?;
+    Ok(Some((lock, pins)))
+}
+
+fn dart_lock_workspace<'a>(root: &Path, directory: &'a Path) -> anyhow::Result<&'a Path> {
+    let mut member = directory;
+    for parent in directory.ancestors().skip(1).take_while(|path| path.starts_with(root)) {
+        let pubspec = parent.join("pubspec.yaml");
+        match pubspec.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let (_, source) = read_project_manifest(root, &pubspec)?;
+        let saved: serde_yaml::Value = serde_yaml::from_str(source.trim_start_matches('\u{feff}'))?;
+        let relative = member.strip_prefix(parent)?;
+        let contains = saved["workspace"].as_sequence().into_iter().flatten()
+            .filter_map(serde_yaml::Value::as_str).any(|entry| {
+                let entry = entry.trim_start_matches("./").trim_end_matches('/');
+                glob::Pattern::new(entry).is_ok_and(|pattern| pattern.matches_path_with(relative,
+                    glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() }))
+            });
+        if contains {
+            if saved["resolution"].as_str() != Some("workspace") {
+                return Ok(parent);
+            }
+            member = parent;
+        }
+    }
+    anyhow::bail!("No enclosing pub workspace declares this member")
+}
+
+#[cfg(test)]
+#[test]
+fn dart_packages_read_the_saved_workspace_pins_without_assigning_member_roles() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let path = Path::new("pubspec.yaml");
+    let member = Path::new("packages/app/pubspec.yaml");
+    std::fs::create_dir_all(root.join(member.parent().unwrap())).unwrap();
+    std::fs::write(root.join(path), "name: root\nworkspace: ['packages/*']\n").unwrap();
+    std::fs::write(root.join(member), "name: app\nresolution: workspace\ndev_dependencies:\n  test: ^1.25.0\ndependencies:\n  flutter:\n    sdk: flutter\n").unwrap();
+    std::fs::write(root.join("packages/app/pubspec.lock"), "unrelated").unwrap();
+    let lock = "packages:\n  test:\n    dependency: direct dev\n    source: hosted\n    version: '1.25.0'\n  helper:\n    dependency: transitive\n    source: hosted\n    version: '2.0.0'\n";
+    std::fs::write(root.join("pubspec.lock"), lock).unwrap();
+    for manifest in [path, member] {
+        let reading = project_packages(&root, manifest).unwrap();
+        assert!(!reading.can_restore && !reading.can_edit);
+        if manifest == member {
+            assert_eq!(reading.packages[0].conditions, ["Flutter SDK"]);
+            assert_eq!(reading.packages[1].conditions, ["Development"]);
+        }
+        let Some(PackageRestoreReading::Available { source, packages }) = reading.restore else {
+            panic!("Expected the saved pub workspace pins");
+        };
+        assert_eq!(source, "pubspec.lock");
+        assert_eq!(packages[0].direct, (manifest == path).then_some(true));
+        assert_eq!(packages[1].direct, (manifest == path).then_some(false));
+        assert!(packages[0].dependencies.is_none());
+    }
+    assert_eq!(std::fs::read_to_string(root.join("pubspec.lock")).unwrap(), lock);
+}
+</storycode:copy>
+
+<storycode:file path="crates/hick-plugins/src/languages/dart.rs"><storycode:paste select="#f-8808bc8642f5-PLUGIN"/><storycode:paste select="#dart-package-lock-reading"/></storycode:file>
 
 </storycode:doc>
