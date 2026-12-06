@@ -19,6 +19,13 @@ test class's file and each method's native ID to match retained JUnit cases.
 A filtered observation verifies the exact set PHPUnit will select before a
 failed-only run can start.
 
+Microsoft Testing Platform can return source coordinates when a built test
+module supports JSON discovery. Use the SDK listing to find modules, check that
+each is an ordinary assembly in a selected project's build directory, and
+accept locations only for names that are unique across the listing and point
+into the saved source snapshot. The initial roster stays usable on older
+runners and whenever a location cannot be verified.
+
 <ui:copy id="runner-discovery-observation-0">
 //! Observe a runner listing against saved source before and after it executes.
 use super::*;
@@ -169,6 +176,72 @@ fn attach_vstest_source(tests: &mut [TestResult], locations: &BTreeMap<String, (
     }
 }
 
+async fn bind_mtp_locations(
+    root: &Path, project: &Path, held: &std::fs::File, artifacts: &Path,
+    members: &[String], output: &str, saved: &BTreeMap<String, String>,
+    scope: &crate::serve::resource_inputs::RootIdentity, tests: &mut [TestResult],
+) -> Result<()> {
+    let modules = output.lines().filter_map(|row| {
+        let (count, tail) = row.trim().strip_prefix("Discovered ")?
+            .split_once(" tests in assembly - ")?;
+        let (path, target) = tail.rsplit_once(" (")?;
+        target.strip_suffix(')')?.split_once('|')?;
+        Some((Path::new(path), count.parse::<usize>().ok()?))
+    }).collect::<BTreeMap<_, _>>();
+    if modules.is_empty() || modules.len() > 64
+        || modules.values().try_fold(0usize, |sum, count| sum.checked_add(*count)) != Some(tests.len())
+    {
+        return Ok(());
+    }
+    let mut locations = BTreeMap::new();
+    let mut roster = BTreeMap::new();
+    for test in tests.iter() {
+        *roster.entry(test.id.clone()).or_insert(0usize) += 1;
+    }
+    let mut reported = BTreeMap::new();
+    for (module, expected) in modules {
+        if module.extension().and_then(|extension| extension.to_str()) != Some("dll")
+            || !members.iter().any(|member| {
+                root.join(member).parent().is_some_and(|parent| module.starts_with(parent.join("bin")))
+            })
+            || module.canonicalize().ok().as_deref() != Some(module)
+            || !module.is_file()
+        {
+            return Ok(());
+        }
+        scope.check(root).map_err(anyhow::Error::msg)?;
+        let argv = ["dotnet", module.to_str().context("Test assembly path is not UTF-8")?,
+            "--list-tests", "json", "--no-banner"].map(str::to_owned);
+        let report = runner::execute_report_held(&argv, project, Some(held), Some(artifacts)).await?;
+        let Some(raw) = report.report_stdout.filter(|_| report.code == Some(0)) else { return Ok(()); };
+        let Ok(document) = serde_json::from_str::<Value>(&raw) else { return Ok(()); };
+        let Some(cases) = document["tests"].as_array().filter(|cases| {
+            document["schemaVersion"].as_u64() == Some(1) && cases.len() == expected
+        }) else { return Ok(()); };
+        for case in cases {
+            let Some(name) = case["displayName"].as_str() else { return Ok(()); };
+            *reported.entry(name.to_owned()).or_insert(0usize) += 1;
+            let location = &case["location"];
+            if let (Some(file), Some(line)) = (location["file"].as_str(), location["lineStart"].as_u64())
+                && let Ok(line) = u32::try_from(line)
+                && line > 0
+                && Path::new(file).is_absolute()
+                && let Ok(path) = Path::new(file).canonicalize()
+                && path.starts_with(root)
+                && path.is_file()
+                && saved.contains_key(&store::relative(root, &path))
+                && let Some(path) = path.to_str()
+            {
+                locations.insert(name.to_owned(), (path.to_owned(), line));
+            }
+        }
+    }
+    if reported == roster {
+        attach_vstest_source(tests, &locations);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VstestLocations { Skip, Include, Only }
 
@@ -203,21 +276,32 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         .transpose()?;
     let mut go_files = None;
     let (mut tests, output, kind) = if mtp {
-        if vstest_locations == VstestLocations::Only {
-            (Vec::new(), String::new(), "runner")
-        } else {
-            let artifacts = commands::PrivateArtifacts::new()?;
-            let mut command = native.as_ref().context("Missing Microsoft Testing Platform command")?.1.argv.clone();
-            command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
-            if let Some(selectors) = selectors {
-                command.extend(["--filter".into(), commands::vstest_filter(selectors),
-                    "--ignore-exit-code".into(), "8".into()]);
-            }
-            let output = runner::execute_held(&command, project, None, Some(&held), Some(artifacts.path())).await?;
-            ensure!(output.code == Some(0), "Microsoft Testing Platform discovery failed: {}", output.text);
-            artifacts.check()?;
-            (results::discover_mtp(&output.text, &metadata)?, output.text, "runner")
+        let artifacts = commands::PrivateArtifacts::new()?;
+        let (inventory, plan) = native.as_ref().context("Missing Microsoft Testing Platform command")?;
+        let mut command = plan.argv.clone();
+        command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
+        if let Some(selectors) = selectors {
+            command.extend(["--filter".into(), commands::vstest_filter(selectors),
+                "--ignore-exit-code".into(), "8".into()]);
         }
+        let output = runner::execute_held(&command, project, None, Some(&held), Some(artifacts.path())).await?;
+        ensure!(output.code == Some(0), "Microsoft Testing Platform discovery failed: {}", output.text);
+        artifacts.check()?;
+        let mut tests = results::discover_mtp(&output.text, &metadata)?;
+        if vstest_locations != VstestLocations::Skip {
+            let selected_project = [manifest.context("Missing test project manifest")?.to_owned()];
+            let members = if plan.argv[2] == "--project" { &selected_project[..] } else { &inventory.members };
+            if let Err(error) = bind_mtp_locations(root, project, &held, artifacts.path(),
+                members, &output.text, &before, scope, &mut tests).await
+            {
+                tracing::debug!(%error, "Microsoft Testing Platform declaration links unavailable");
+            }
+            artifacts.check()?;
+        }
+        if vstest_locations == VstestLocations::Only {
+            tests.retain(|test| test.path.is_some() && test.line.is_some());
+        }
+        (tests, output.text, "runner")
     } else if vstest_locations == VstestLocations::Only {
         #[cfg(unix)]
         {

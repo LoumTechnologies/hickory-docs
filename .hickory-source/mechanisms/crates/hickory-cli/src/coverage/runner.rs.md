@@ -154,7 +154,13 @@ pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::R
 }
 
 pub(crate) async fn execute_report_export(argv: &[String], cwd: &Path) -> Result<Output> {
-    execute_process(argv, cwd, None, None, None, false, true, None).await
+    execute_report_held(argv, cwd, None, None).await
+}
+
+pub(super) async fn execute_report_held(
+    argv: &[String], cwd: &Path, held: Option<&std::fs::File>, artifacts: Option<&Path>,
+) -> Result<Output> {
+    execute_process(argv, cwd, None, held, artifacts, false, true, None).await
 }
 
 pub(super) async fn execute_held_with_go_scope(

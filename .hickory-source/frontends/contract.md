@@ -214,6 +214,9 @@ On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored
 declarations. Cases that share a native identity across solution members
 remain unlocated.
+Microsoft Testing Platform can also supply source locations when its built
+test modules support JSON discovery. Hickory links names that occur once
+across the verified listing and point into the saved workspace snapshot.
 The panel displays the native case listing while source locations load.
 Unsupported layouts retain the native case listing.
 
