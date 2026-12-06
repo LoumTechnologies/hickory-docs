@@ -4571,6 +4571,12 @@ The shared engine exposes read-only source test candidates for plain files, loca
 
 The separate versioned saved-run route recomputes those facts and rechecks both target and authored contributor bytes before opening a terminal. Unknown execution modes/fields, stale scans and dynamic name-filter selections refuse admission. Files remain mutable during execution; admission does not claim frozen source. JavaScript literal names are escaped as runner regex filters. C# planning names one explicit project and refuses ambiguous project ownership. C# source candidates attach recognized test attributes to method declarations through the C# syntax tree. Qualified and multiline attributes retain the method name and source position. Runner verification still establishes executable identity.
 
+The Chromium `test-source-tests-browser.py --csharp` fixture opened the gutter
+for a qualified multiline xUnit declaration in Markdown. The .NET 10 VSTest
+run reported one executed case and zero failures, and the similarly named
+sibling left no execution marker. The fixture navigated to the method name
+in the author, preserving the editor frame and both saved source files.
+
 Verification: four focused service witnesses, four source-detector witnesses and the C# scope witness passed. The real HTTP witness verifies read-only inspection, foreign compiler origins, stale contributor refusal, strict protocol selection and an actual dependency-free Rust test run in a disposable workspace. TypeScript checking, API codegen consistency and source reconstruction/audit passed. This establishes the common engine protocol; the simple-host interaction evidence follows below.
 
 ## Floating source-test interaction

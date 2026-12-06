@@ -153,6 +153,50 @@ def ruby_program_flow(driver, root, path, source, fixture):
         assert not (root/".hick-launch.json").exists()
     print("PASS standalone Ruby Debug: source pause, profile inputs, Watch, process exit, unchanged editor and saved source")
 
+def prepare_csharp(root):
+    target = "app/Checks.cs"
+    sentinel = json.dumps(str(root / "sibling-ran.txt"))
+    tests = f'''namespace Witness;
+public class Checks {{
+    private const string Example = """
+        [Fact] public void QuotedExample() {{}}
+        """;
+
+    [Xunit.Trait("area", "source-tests"),
+        global::Xunit.FactAttribute]
+    public void Selected() => Xunit.Assert.Equal(42, 40 + 2);
+
+    [Xunit.Fact]
+    public void SelectedOther() {{
+        System.IO.File.WriteAllText({sentinel}, "unexpected sibling execution");
+    }}
+}}
+'''
+    manifest = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+</Project>
+"""
+    (root / "app").mkdir()
+    (root / "app/Checks.csproj").write_text(manifest)
+    (root / target).write_text(tests)
+    path = "CSharpTests.md"
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# C# source tests\n'
+        f'<h:file path="app/Checks.csproj">\n{manifest}</h:file>\n'
+        f'<h:file path="{target}">\n{tests}</h:file>\n</h:doc>\n'
+    )
+    (root / path).write_text(source)
+    return path, source, target, tests
+
 def prepare_bats(root):
     target = "spec/-a space.bats"
     script = """@test "literal [1]+$" {
@@ -227,6 +271,7 @@ def prepare_run_only_scripts(root, *, fsharp):
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    csharp="--csharp" in sys.argv
     bats="--bats" in sys.argv
     busted="--busted" in sys.argv
     fsharp_script="--fsharp-script" in sys.argv
@@ -245,7 +290,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-source-test-ui-",dir=project.parent if project else None) as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         debug=project is not None or minitest_debug or "--debug" in sys.argv;captured="--captured" in sys.argv
-        if bats or busted:
+        if csharp:
+            path,source,test_path,test_source=prepare_csharp(root)
+        elif bats or busted:
             prepare = prepare_bats if bats else prepare_busted
             path,source,test_path,test_source=prepare(root)
         elif run_only:
@@ -298,6 +345,39 @@ def main():
                     print("DEBUG WIRE",driver.act("debug-wire"),flush=True)
                     print("DEBUG UI",driver.act("debug-diagnostics"),flush=True)
                     raise
+                return
+            if csharp:
+                driver.act("open", path=path)
+                driver.act("remember-editor", path=path)
+                size = driver.act("editor-size", path=path)
+                gutter = driver.act("source-tests-gutter", name="Selected")
+                assert gutter["before"] == gutter["after"], gutter
+                assert "Selected · syntax" in gutter["text"], gutter
+                assert not driver.act("capability-ui", path=path, kind="test", name="QuotedExample")
+                try:
+                    driver.act("source-tests-run")
+                except AssertionError:
+                    print(driver.act("source-tests-state")["text"], flush=True)
+                    raise
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    result = driver.act("source-tests-refresh-run")["text"]
+                    if "exit 0" in result and '{"kind":"finished","executed":1,"failed":0}' in result:
+                        break
+                    if "exit 1" in result:
+                        raise AssertionError(result)
+                    time.sleep(.2)
+                else:
+                    raise AssertionError(result)
+                assert not (root / "sibling-ran.txt").exists()
+                driver.act("source-tests-source")
+                fixture.eventually(lambda: driver.act("editor-position", path=path)["head"],
+                                   source.index("Selected()"))
+                assert driver.act("editor-is-retained", path=path)
+                assert driver.act("editor-size", path=path) == size
+                assert (root / path).read_text() == source
+                assert (root / test_path).read_text() == test_source
+                print("PASS authored C#: qualified gutter, one real VSTest case, source navigation and retained editor")
                 return
             if bats or busted or minitest and not minitest_debug:
                 driver.act("open",path=path);driver.act("remember-editor",path=path)
