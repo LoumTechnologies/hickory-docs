@@ -1340,9 +1340,9 @@ async fn microsoft_testing_platform_solution_coverage_retains_native_module_resu
     assert!(error.to_string().contains("requires unchanged saved source"), "{error:#}");
 }
 
-// Two test classes deliberately use the same method name. The discovered
-// GUID for the passing declaration must select just that body, and a later
-// saved change must invalidate the observation before launching it again.
+// Two classes have identically named data rows. The source action runs the
+// selected method's two rows, while coverage can run a single GUID. A later
+// saved change invalidates the observation before launching again.
 #[tokio::test]
 #[ignore = "requires .NET 10, MSTest SDK 4.5.3, and Microsoft coverage extensions"]
 async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
@@ -1353,32 +1353,36 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
     std::fs::write(root.join("Product/Product.cs"), "public static class Product\n{\n    public static int Select(bool first)\n    {\n        if (first)\n            return 1;\n        return 2;\n    }\n}\n").unwrap();
     std::fs::write(root.join("Tests.csproj"), r#"<Project Sdk="MSTest.Sdk/4.5.3"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit><MicrosoftTestingExtensionsCodeCoverageVersion>18.4.1</MicrosoftTestingExtensionsCodeCoverageVersion></PropertyGroup><ItemGroup><Compile Remove="Product/**/*.cs"/><ProjectReference Include="Product/Product.csproj"/></ItemGroup></Project>"#).unwrap();
-    let source = "using Microsoft.VisualStudio.TestTools.UnitTesting;\n[TestClass] public class Passing {\n[TestMethod]\npublic void Check() => Assert.AreEqual(1, Product.Select(true));\n}\n[TestClass] public class Failing {\n[TestMethod]\npublic void Check() => Assert.AreEqual(1, Product.Select(false));\n}\n";
+    let source = "using Microsoft.VisualStudio.TestTools.UnitTesting;\n[TestClass] public class Passing {\n[TestMethod]\n[DataRow(1)]\n[DataRow(2)]\npublic void Check(int value) => Assert.AreEqual(1, Product.Select(value > 0));\n}\n[TestClass] public class Failing {\n[TestMethod]\n[DataRow(1)]\n[DataRow(2)]\npublic void Check(int value) => Assert.AreEqual(1, Product.Select(value < 0));\n}\n";
     std::fs::write(root.join("Cases.cs"), source).unwrap();
     let authored = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Cases\n<h:file path=\"Cases.cs\">\n{source}</h:file>\n</h:doc>\n");
     std::fs::write(root.join("Cases.md"), &authored).unwrap();
     let quick = dispatch(&root, req(json!({"action":"discover","language":"csharp","path":"Tests.csproj","source_locations":false}))).await.unwrap();
     assert_eq!(quick["can_run_cases"], false);
-    assert!(quick["tests"].as_array().unwrap().iter().all(|test| test["id"] == "Check"));
+    assert_eq!(quick["tests"].as_array().unwrap().iter().filter(|test| test["id"] == "Check (1)").count(), 2);
     let observed = dispatch(&root, req(json!({"action":"discover-source","language":"csharp","path":"Tests.csproj"}))).await.unwrap();
     assert_eq!(observed["case_selection"], "mtp-uid", "{observed}");
     let cases = observed["tests"].as_array().unwrap();
-    assert_eq!(cases.len(), 2, "{observed}");
-    assert!(cases.iter().all(|test| test["runner_name"] == "Check"));
-    let passing = cases.iter().find(|test| test["line"] == 3).unwrap();
-    let failing = cases.iter().find(|test| test["line"] == 7).unwrap();
+    assert_eq!(cases.len(), 4, "{observed}");
+    let passing = cases.iter().find(|test| test["line"] == 3 && test["runner_name"] == "Check (1)").unwrap();
+    let failing = cases.iter().find(|test| test["line"] == 9 && test["runner_name"] == "Check (1)").unwrap();
     assert_ne!(passing["id"], failing["id"]);
     // Use the actual authored gutter selection. Its target points to the
     // method name while the MTP result points to the attribute above it.
     let analysis = serde_json::from_value(json!({"path":"Cases.md", "source":authored})).unwrap();
     let scan = crate::serve::source_tests::scan(&root, &analysis).unwrap();
-    let candidate = scan.candidates.iter().find(|candidate| candidate.target.line == 4).unwrap();
+    let candidate = scan.candidates.iter().find(|candidate| candidate.target.line == 6).unwrap();
     let scope = crate::serve::resource_inputs::RootIdentity::bind(&root);
     let launch = super::mtp_source_run(&root, candidate, &scope).await.unwrap().unwrap();
-    let uid = passing["id"].as_str().unwrap().strip_prefix("mtp-uid:").unwrap();
-    assert_eq!(&launch.argv[launch.argv.len()-2..], ["--filter-uid", uid]);
+    let expected = cases.iter().filter(|test| test["line"] == 3).map(|test| {
+        test["id"].as_str().unwrap().strip_prefix("mtp-uid:").unwrap()
+    }).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(launch.argv[launch.argv.len()-3], "--filter-uid");
+    assert_eq!(launch.argv[launch.argv.len()-2..].iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), expected);
     let terminal = runner::execute(&launch.argv, &launch.cwd, None).await.unwrap();
     assert_eq!(terminal.code, Some(0), "{}", terminal.text);
+    assert!(terminal.text.contains("total: 2"), "{}", terminal.text);
 
     let request = json!({"action":"run-discovered","language":"csharp","path":"Tests.csproj",
         "discovery_fingerprint":observed["fingerprint"],"case_id":passing["id"]});

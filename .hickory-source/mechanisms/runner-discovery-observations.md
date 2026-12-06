@@ -178,10 +178,13 @@ fn attach_vstest_source(tests: &mut [TestResult], locations: &BTreeMap<String, (
     }
 }
 
+type MtpMethods = BTreeMap<String, Value>;
+
 async fn bind_mtp_locations(
     root: &Path, project: &Path, held: &std::fs::File, artifacts: &Path,
     members: &[String], output: &str, saved: &BTreeMap<String, String>,
     scope: &crate::serve::resource_inputs::RootIdentity, tests: &mut [TestResult],
+    mut methods: Option<&mut MtpMethods>,
 ) -> Result<bool> {
     let modules = output.lines().filter_map(|row| {
         let (count, tail) = row.trim().strip_prefix("Discovered ")?
@@ -237,6 +240,16 @@ async fn bind_mtp_locations(
             };
             if !test.id.is_empty() {
                 ids.insert(test.id.clone());
+                if let Some(methods) = methods.as_deref_mut()
+                    && let Some(method) = case.get("type").filter(|method| {
+                        method["methodName"].as_str().is_some_and(|name| !name.is_empty())
+                            && method["typeName"].as_str().is_some_and(|name| !name.is_empty())
+                            && method["methodArity"].is_u64()
+                            && method["parameterTypeFullNames"].as_array().is_some_and(|parameters| parameters.iter().all(Value::is_string))
+                    })
+                {
+                    methods.insert(test.id.clone(), method.clone());
+                }
             }
             let location = &case["location"];
             if let (Some(file), Some(line)) = (location["file"].as_str(), location["lineStart"].as_u64())
@@ -297,7 +310,9 @@ pub(crate) async fn mtp_source_run(
         .map_err(anyhow::Error::msg)?;
     ensure!(crate::serve::source_tests::digest(source.as_bytes()) == target.hash,
         "Saved test source changed during Microsoft Testing Platform selection. Refresh and retry.");
-    let observation = observe(root, &project, &candidate.language, Some(&manifest), scope, None, VstestLocations::Include).await?;
+    let mut methods = BTreeMap::new();
+    let observation = observe(root, &project, &candidate.language, Some(&manifest), scope, None,
+        VstestLocations::Include, Some(&mut methods)).await?;
     ensure!(observation["case_selection"] == "mtp-uid" && observation["source_state"] == "current",
         "Microsoft Testing Platform did not provide unique saved test identities. Discover runner cases or choose the containing scope.");
     let hashes: BTreeMap<String, String> = serde_json::from_value(observation["source_hashes"].clone())?;
@@ -311,16 +326,34 @@ pub(crate) async fn mtp_source_run(
         None
     };
     let cases: Vec<TestResult> = serde_json::from_value(observation["tests"].clone())?;
-    let mut matching = cases.iter().filter(|case| {
+    // A data row has its own UID and display name. Select the exact GUID
+    // family only when all matched rows identify the same native method.
+    let located = cases.iter().filter(|case| {
         case.path.as_deref() == Some(&target.path)
             && case.line.is_some_and(|line| line == target.line || Some(line) == declaration_start)
-            && case.runner_name.as_deref() == candidate.name_filter.as_deref()
-    });
-    let selected = matching.next().context("The runner did not identify this saved declaration. Discover runner cases or choose the containing scope.")?;
-    ensure!(matching.next().is_none(), "The saved declaration matches more than one runner case. Discover runner cases to choose one.");
-    let uid = selected.id.strip_prefix("mtp-uid:").context("Missing native test GUID")?;
-    ensure!(results::mtp_case_id(uid).as_ref() == Some(&selected.id), "Invalid native test GUID");
-    plan.argv.extend(["--filter-uid".into(), uid.into()]);
+    }).collect::<Vec<_>>();
+    let name = candidate.name_filter.as_deref().context("The saved declaration has no runner method name")?;
+    let matching = located.iter().copied().filter(|case| {
+        if let Some(method) = methods.get(&case.id) {
+            method["methodName"].as_str() == Some(name)
+        } else {
+            located.len() == 1 && case.runner_name.as_deref() == Some(name)
+        }
+    }).collect::<Vec<_>>();
+    let first = matching.first().context("The runner did not identify this saved declaration. Discover runner cases or choose the containing scope.")?;
+    if located.len() > 1 {
+        let method = methods.get(&first.id).context("The declaration has no unique native method identity")?;
+        ensure!(located.iter().all(|case| methods.contains_key(&case.id))
+            && matching.iter().all(|case| case.line == first.line && methods.get(&case.id) == Some(method)),
+            "The saved location matches more than one native declaration. Discover runner cases to choose exact cases.");
+    }
+    ensure!(matching.len() <= 128, "The declaration has more than 128 runner cases. Discover runner cases or choose the containing scope.");
+    plan.argv.push("--filter-uid".into());
+    for selected in matching {
+        let uid = selected.id.strip_prefix("mtp-uid:").context("Missing native test GUID")?;
+        ensure!(results::mtp_case_id(uid).as_ref() == Some(&selected.id), "Invalid native test GUID");
+        plan.argv.push(uid.into());
+    }
     Ok(Some(plan))
 }
 
@@ -330,20 +363,20 @@ enum VstestLocations { Skip, Include, Only }
 pub(super) async fn inspect_vstest_locations(root: &Path, project: &Path, language: &str, manifest: Option<&str>) -> Result<Value> {
     ensure!(uses_vstest_coverlet(language), "Source-only discovery requires a .NET runner");
     let scope = crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, manifest, &scope, None, VstestLocations::Only).await
+    observe(root, project, language, manifest, &scope, None, VstestLocations::Only, None).await
 }
 
 pub(super) async fn inspect(root: &Path, project: &Path, language: &str, manifest: Option<&str>, source_locations: bool) -> Result<Value> {
     let scope=crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, manifest, &scope, None, if source_locations { VstestLocations::Include } else { VstestLocations::Skip }).await
+    observe(root, project, language, manifest, &scope, None, if source_locations { VstestLocations::Include } else { VstestLocations::Skip }, None).await
 }
-pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,None,VstestLocations::Skip).await}
-pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,manifest:Option<&str>,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,Some(selectors),VstestLocations::Skip).await}
+pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,None,VstestLocations::Skip,None).await}
+pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,manifest:Option<&str>,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,Some(selectors),VstestLocations::Skip,None).await}
 pub(super) async fn inspect_filtered_phpunit(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{
     ensure!(uses_phpunit(language), "Filtered PHPUnit discovery requires a PHP project");
-    observe(root,project,language,None,scope,Some(selectors),VstestLocations::Skip).await
+    observe(root,project,language,None,scope,Some(selectors),VstestLocations::Skip,None).await
 }
-async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations)->Result<Value>{
+async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations,mtp_methods:Option<&mut MtpMethods>)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
     let held=std::fs::File::open(project)?;
@@ -375,7 +408,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
             let selected_project = [manifest.context("Missing test project manifest")?.to_owned()];
             let members = if plan.argv[2] == "--project" { &selected_project[..] } else { &inventory.members };
             match bind_mtp_locations(root, project, &held, artifacts.path(),
-                members, &output.text, &before, scope, &mut tests).await
+                members, &output.text, &before, scope, &mut tests, mtp_methods).await
             {
                 Ok(exact) => mtp_uid = exact,
                 Err(error) => tracing::debug!(%error, "Microsoft Testing Platform declaration links unavailable"),
