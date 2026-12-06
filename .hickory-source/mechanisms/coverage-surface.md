@@ -105,6 +105,18 @@ it.each([["fsharp", "src/Checks.fs"], ["vb", "src/Checks.vb"]])(
     await waitFor(() => expect(surface.call).toHaveBeenCalledWith({action:"discover", path, language, source_locations:false}));
   },
 );
+it.each([false, true])("opens coverage with an active solution filter (embedded=%s)", async embedded => {
+  const path = "Filters/Selected.slnf";
+  const metadata = {groups:{}, manual:{}, tests:{}};
+  const surface = client(async body => body.action === "list" ? {runs:[]} : {metadata, tests:[]});
+  render(<CoveragePanel close={() => {}} client={surface} initialLanguage="json" initialPath={path} embedded={embedded}/>);
+  expect((screen.getByLabelText("Project or source file") as HTMLInputElement).value).toBe(path);
+  expect((screen.getByLabelText("Language") as HTMLSelectElement).value).toBe("csharp");
+  fireEvent.click(screen.getByRole("button", {name:"Discover runner cases"}));
+  await waitFor(() => expect(surface.call).toHaveBeenCalledWith({
+    action:"discover", path, language:"csharp", source_locations:false,
+  }));
+});
 it.each([false, true])("shows .NET names before source and guards the later snapshot (changed=%s)", async changed => {
   const run = record("a");
   const initial: CoverageDiscovery = {

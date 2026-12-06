@@ -21,6 +21,7 @@ const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
   language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
 ), "typescript", "rust"];
 const casesPerPage = 100;
+const dotnetLanguages = ["csharp", "fsharp", "vb"];
 
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
@@ -28,7 +29,11 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const current=useCallback((id:number)=>live.current&&ticket.current===id,[]);
   useEffect(()=>{live.current=true;return()=>{live.current=false;ticket.current++;listTicket.current++;listPending.current=null;};},[]);
   const closeSurface=(navigated=false)=>{ticket.current++;close(navigated);};
-  const [language, setLanguage] = useState(()=>coverageLanguage(initialLanguage));
+  const [language, setLanguage] = useState(() => {
+    const detected = coverageLanguage(initialLanguage);
+    // A .slnf is a .NET target even when the editor classifies its text as JSON.
+    return /\.slnf$/i.test(initialPath) && !dotnetLanguages.includes(detected) ? "csharp" : detected;
+  });
   const [path, setPath] = useState(()=>coverageRunners.includes(language) ? initialPath : ".");
   const [runs, setRuns] = useState<CoverageRun[]>([]), [selected, setSelected] = useState<CoverageRun | null>(null);
   const [group, setGroup] = useState(""), [label, setLabel] = useState(""), [filter, setFilter] = useState("");
@@ -95,7 +100,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     retireNavigation?.();
     const id=++ticket.current,basis=inputs.current;setPending(true);setError("");setComparison(null);
     const request = {action:"discover",path,language};
-    const canEnrich = language === "csharp" || language === "fsharp" || language === "vb";
+    const canEnrich = dotnetLanguages.includes(language);
     const admitted = () => current(id) && inputs.current === basis;
     try {
       const value = await coverageCall<CoverageDiscovery>(canEnrich ? {...request, source_locations:false} : request);
@@ -106,7 +111,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
         setSourceLookup(id);
         void coverageCall<CoverageDiscovery>({...request, action:"discover-source"}).then(located => {
           if (!admitted() || located.version !== 1 || located.source_state !== "current"
-            || value.workspace_id !== located.workspace_id || value.project !== located.project
+            || value.workspace_id !== located.workspace_id || value.project !== located.project || value.manifest !== located.manifest
             || value.language !== located.language) return;
           const hashes = Object.entries(value.source_hashes);
           if (hashes.length !== Object.keys(located.source_hashes).length
@@ -242,7 +247,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
       {visibleRuns.length === 0 && <p>No recorded evidence.</p>}{visibleRuns.map(r => <button key={r.id} className="coverage-run" aria-pressed={selected?.id === r.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ") || "unlabeled"}<br /><small>{r.id}</small></button>)}
     </nav><main>
-      {selected && <><h3>{selected.mode} · {selected.status} · {selected.source_state} source</h3><p>Run <code>{selected.id}</code> · {selected.identity.collector} · scope: {selected.project || "."} · attribution: {selected.evidence?.attribution ?? "unavailable"}</p>
+      {selected && <><h3>{selected.mode} · {selected.status} · {selected.source_state} source</h3><p>Run <code>{selected.id}</code> · {selected.identity.collector} · scope: {selected.manifest || selected.project || "."} · attribution: {selected.evidence?.attribution ?? "unavailable"}</p>
         {selected.error && <p role="alert" className="error">{selected.error}</p>}
         <button className="btn" onClick={() => {ticket.current++;setPending(false);selectedId.current=null;selectCoverage(null);}}>Clear editor coverage</button>
         <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void choose(selected.id); }}>Reload selected run</button>

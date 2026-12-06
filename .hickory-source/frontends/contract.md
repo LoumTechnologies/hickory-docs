@@ -145,8 +145,9 @@ Pytest coverage results carry the runner's declaration file and line, with
 a link into the saved author when the test is generated from Markdown. A
 failed-only replay captures a new location against the current saved files.
 
-For VSTest with Coverlet, enter a saved `.slnf` path in the coverage panel
-to discover and run its selected test projects. A retained run records the
+For VSTest with Coverlet, open the coverage panel from a saved `.slnf` file
+or enter the filter path to discover and run its selected test projects.
+Opening the panel from a filter selects the .NET runner automatically. A retained run records the
 filter path separately from its working directory. Failed-only replay
 uses that same filter and requires a fresh run if its saved text changed.
 
