@@ -68,6 +68,11 @@ pub static PLUGIN: Plugin = Plugin {
         managed_import_organizer(Some("CS8019")),
         managed_build("*.csproj", "a `hick:file path=\"app/app.csproj\"` block, or `hick ingest` the one `dotnet new` writes"),
         MANAGED_TEST_RUNNER,
+        Interface::Structure {
+            languages: &["csharp"],
+            language: |_| "csharp",
+            grammar: |_| Some(tree_sitter_c_sharp::LANGUAGE.into()),
+        },
         Interface::TypedClient {
             languages: &["csharp"],
             target: crate::typed_client::emit::Target::CSharp,

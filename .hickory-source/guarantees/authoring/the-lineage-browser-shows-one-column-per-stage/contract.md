@@ -334,6 +334,12 @@ export function searchRanges(file: FileModel, query: string, context = 2): Range
 <a id="f-88ca70181fed-walk"></a>
 ### `walk`
 
+The C# provider registers one grammar for test recognition and the local
+lineage analysis. Collect the invoked identifier from the syntax tree,
+including calls through a receiver and calls with type arguments. Preserve
+the identifier's source line and use the same name matching as other languages.
+Overloads remain separate possible destinations.
+
 Traversal
 Everything reachable from `id`, following only the kinds in `kinds`.
 Filtering by kind changes the GRAPH, not just the drawing: turning off the
@@ -602,7 +608,11 @@ fn definition_kind(node_kind: &str) -> Option<&'static str> {
         "function_definition" | "function_declaration" | "function_item" => "function",
         "class_definition" | "class_declaration" => "class",
         "method_definition" | "method_declaration" => "method",
-        "struct_item" => "struct",
+        "struct_item" | "struct_declaration" => "struct",
+        "record_declaration" => "record",
+        "property_declaration" => "property",
+        "delegate_declaration" => "delegate",
+        "event_declaration" => "event",
         "enum_item" | "enum_declaration" => "enum",
         "trait_item" => "trait",
         "impl_item" => "impl",
@@ -639,6 +649,31 @@ fn name_of<'a>(node: Node<'a>, source: &'a str) -> Option<String> {
 ### `walk`
 
 <storycode:copy id="f-c5b2cd2e7e50-walk">
+fn call_reference(node: Node<'_>, source: &str, language: &str) -> Option<Reference> {
+    let callee = node.child_by_field_name("function")?;
+    let (name, line) = match node.kind() {
+        "invocation_expression" if language == "csharp" => {
+            let name = if callee.kind() == "member_access_expression" {
+                callee.child_by_field_name("name")?
+            } else {
+                callee
+            };
+            let name = if name.kind() == "generic_name" { name.named_child(0)? } else { name };
+            if name.kind() != "identifier" {
+                return None;
+            }
+            (source.get(name.byte_range())?.trim_start_matches('@'), name.start_position().row)
+        }
+        "call" | "call_expression" => {
+            let text = source.get(callee.byte_range())?;
+            (text.rsplit(['.', ':']).next()?, callee.start_position().row)
+        }
+        _ => return None,
+    };
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| Reference { name: name.into(), line })
+}
+
 fn walk(node: Node, source: &str, out: &mut FileStructure, depth: usize) {
     // A depth bound rather than recursion the tree could exhaust: a generated
     // file with pathological nesting must not take the process down.
@@ -649,31 +684,15 @@ fn walk(node: Node, source: &str, out: &mut FileStructure, depth: usize) {
         && let Some(name) = name_of(node, source)
     {
         out.definitions.push(Definition {
-            name,
+            name: if out.language == "csharp" { name.trim_start_matches('@').into() } else { name },
             kind: kind.to_string(),
             start_line: node.start_position().row,
             end_line: node.end_position().row,
         });
     }
 
-    // References: the callee of a call, and field/attribute access. Bare
-    // identifiers are deliberately NOT collected — every parameter, local and
-    // keyword would become a "reference", and a navigation list where
-    // everything is a hit is a list nobody reads.
-    if (node.kind() == "call" || node.kind() == "call_expression")
-        && let Some(callee) = node.child_by_field_name("function")
-    {
-        {
-            let text = source[callee.byte_range()].to_string();
-            // `a.b.c()` refers to `c`.
-            let name = text.rsplit(['.', ':']).next().unwrap_or(&text).to_string();
-            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                out.references.push(Reference {
-                    name,
-                    line: callee.start_position().row,
-                });
-            }
-        }
+    if let Some(reference) = call_reference(node, source, &out.language) {
+        out.references.push(reference);
     }
 
     let mut cursor = node.walk();

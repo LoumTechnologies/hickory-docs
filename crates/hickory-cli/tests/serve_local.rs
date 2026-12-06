@@ -241,6 +241,19 @@ def load(path):
 def summarise(path):
     return len(load(path))
 </hick:file>
+<hick:file path="Library.cs">
+public record Entry(int Value);
+public class Library {
+    public int Count => 1;
+    public static T Read<T>(T value) => value;
+    public static int Read(int value) => value;
+}
+</hick:file>
+<hick:file path="Program.cs">
+public class Program {
+    public int Run() => Library.Read<int>(42);
+}
+</hick:file>
 </hick:doc>
 "##,
     )
@@ -292,6 +305,20 @@ def summarise(path):
     assert_eq!(call["to_path"], "app.py");
     // One definition of that name, so the link is not a guess among several.
     assert_eq!(call["candidates"], 1);
+
+    let library = files.iter().find(|file| file["path"] == "Library.cs").unwrap();
+    assert_eq!(library["language"], "csharp");
+    let declarations = library["definitions"].as_array().unwrap();
+    assert!(declarations.iter().any(|row| row["name"] == "Entry" && row["kind"] == "record"));
+    assert!(declarations.iter().any(|row| row["name"] == "Count" && row["kind"] == "property"));
+    let calls = links.iter().filter(|row| row["name"] == "Read").collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for link in calls {
+        assert_eq!(link["from_path"], "Program.cs");
+        assert_eq!(link["from_line"], 1);
+        assert_eq!(link["to_path"], "Library.cs");
+        assert_eq!(link["candidates"], 2);
+    }
 }
 
 /// Yjs frames are channel 0x00; run events are 0x01.

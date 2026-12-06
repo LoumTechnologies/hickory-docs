@@ -697,7 +697,7 @@ fn go_candidates(source: &str) -> Result<CandidateScan, String> {
 }
 pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
     if language == "csharp" {
-        return scan_grammar(source, &tree_sitter_c_sharp::LANGUAGE.into(), csharp_test);
+        return syntax(language, source, csharp_test);
     }
     if source.len() > 2 * 1024 * 1024 {
         return Err("Source test analysis supports up to 2 MiB. Use runner discovery.".into());
