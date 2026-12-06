@@ -125,9 +125,14 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| go_project_command(root, path, source, &["test", "-count=1"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                        configuration: "Formatting".into(), platform: "gofmt".into(), framework: None,
+                    }])),
                     available: |_| true,
-                    command: |root, path, source, _| go_project_command(root, path, source, &["vet"]),
+                    command: |root, path, source, selection| match selection {
+                        Some(_) => go_format_check(root, path, source),
+                        None => go_project_command(root, path, source, &["vet"]),
+                    },
                 }],
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
@@ -754,11 +759,71 @@ fn go_project_command(root: &Path, path: &Path, source: &str, arguments: &[&str]
     Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())], input: None })
 }
 
+fn go_format_check(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Go manifest directory")?;
+    let modules = if is_go_workspace(manifest) {
+        go_workspace_manifests(root, cwd, go_workspace_members(source)?)?
+    } else {
+        vec![manifest.to_owned()]
+    };
+    let mut argv = vec!["gofmt".to_owned(), "-d".to_owned(), "--".to_owned()];
+    let mut argument_bytes = 0;
+    for module in modules {
+        let directory = module.parent().context("Missing Go module directory")?;
+        let files = super::saved_source_paths(directory, "Go",
+            |path| path.extension().is_some_and(|extension| extension == "go")
+                && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.')),
+            |path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name|
+                name.starts_with('.') || name == "vendor")
+                || path.join("go.mod").symlink_metadata().is_ok(),
+        )?;
+        for file in files {
+            let path = directory.join(file.trim_start_matches("./"));
+            let file = path.to_str().context("The Go source path must be UTF-8")?;
+            argument_bytes += file.len() + 4;
+            anyhow::ensure!(argument_bytes <= 24_000, "The Go source paths exceed the terminal command limit");
+            argv.push(file.into());
+        }
+    }
+    anyhow::ensure!(argv.len() > 3, "The selection has no saved Go source files to format-check");
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn gofmt_diagnostics(output: &str) -> impl Iterator<Item = BuildDiagnostic> + '_ {
+    static HUNK: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@").expect("valid diff hunk")
+    });
+    let (mut original, mut file, mut line) = (None, None, None);
+    output.lines().filter_map(move |row| {
+        if row.starts_with("diff ") {
+            (original, file, line) = (None, None, None);
+        } else if let Some(path) = row.strip_prefix("--- ").and_then(|path| path.strip_suffix(".orig")) {
+            (original, file, line) = (Some(path), None, None);
+        } else if let Some(path) = row.strip_prefix("+++ ") {
+            file = original.take().filter(|original| *original == path
+                && Path::new(path).is_absolute() && path.ends_with(".go"));
+        } else if let Some(hunk) = HUNK.captures(row) {
+            line = hunk[1].parse::<u32>().ok().map(|start| start.max(1));
+        } else if row.starts_with(' ') {
+            line = line.and_then(|number| number.checked_add(1));
+        } else if row.starts_with(['-', '+']) {
+            return Some(BuildDiagnostic {
+                path: file?.into(), line: line.take()?, column: 1, column_unit: BuildColumnUnit::Utf16,
+                end: None, severity: "info".into(), code: "gofmt".into(),
+                message: "Go formatting differs from gofmt. See the diff in the terminal.".into(),
+            });
+        }
+        None
+    })
+}
+
 fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?\.go):(\d+):(\d+): (.+)$").unwrap()
     });
-    let mut rows = std::collections::BTreeSet::new();
+    let mut rows = gofmt_diagnostics(output).take(512).collect::<std::collections::BTreeSet<_>>();
+    if rows.len() >= 512 { return rows.into_iter().collect(); }
     for record in output.lines().filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
@@ -911,6 +976,31 @@ fn go_workspace_download(root: &Path, manifest: &Path, source: &str)
 #[cfg(test)]
 mod go_package_tests {
     use super::*;
+
+    #[test]
+    fn go_formatting_checks_workspace_sources_and_reveals_the_changed_line() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workfile = Path::new("go.work");
+        std::fs::write(root.join(workfile), "go 1.24.0\nuse (\n ./app\n ./empty\n)\n").unwrap();
+        for name in ["app", "empty", "app/vendor", "app/nested"] {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("go.mod"), "module example.com/demo\ngo 1.24.0\n").unwrap();
+            if name != "empty" { std::fs::write(directory.join("source file.go"), "package demo\n").unwrap(); }
+        }
+        let reading = project_membership(&root, workfile).unwrap();
+        let choice = &reading.analyze_configurations.as_ref().unwrap()[0];
+        let plan = project_members_build_operation(&root, workfile, &reading.manifest_hash,
+            Some(choice), ProjectBuildOperation::Analyze).unwrap();
+        let go_file = root.join("app/source file.go");
+        assert_eq!(plan.argv, ["gofmt", "-d", "--", go_file.to_str().unwrap()]);
+        let output = format!("diff report\n--- {0}.orig\n+++ {0}\n@@ -1,3 +1,3 @@\n package demo\n \n-func f(){{}}\n+func f() {{}}",
+            go_file.display());
+        let rows = project_build_diagnostics(workfile, &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line, &*rows[0].code), (go_file.to_str().unwrap(), 3, "gofmt"));
+    }
 
     #[test]
     fn go_project_actions_bind_workspace_members_and_standalone_modules() {

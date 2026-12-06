@@ -330,6 +330,17 @@ fn saved_syntax_paths(
     is_source: impl Fn(&std::path::Path) -> bool,
     skip_directory: impl Fn(&std::path::Path) -> bool,
 ) -> anyhow::Result<Vec<String>> {
+    let files = saved_source_paths(cwd, language, is_source, skip_directory)?;
+    anyhow::ensure!(!files.is_empty(), "The project has no saved {language} files to check");
+    Ok(files)
+}
+
+fn saved_source_paths(
+    cwd: &std::path::Path,
+    language: &str,
+    is_source: impl Fn(&std::path::Path) -> bool,
+    skip_directory: impl Fn(&std::path::Path) -> bool,
+) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
 
     let mut directories = vec![cwd.to_owned()];
@@ -360,7 +371,6 @@ fn saved_syntax_paths(
             }
         }
     }
-    anyhow::ensure!(!files.is_empty(), "The project has no saved {language} files to check");
     files.sort();
     Ok(files)
 }

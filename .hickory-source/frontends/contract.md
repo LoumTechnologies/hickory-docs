@@ -337,8 +337,11 @@ module requires it. Remove retains the module files. A module build uses that mo
 standalone context. Rebuild uses `go build -a` to compile even up-to-date
 packages. **Test** runs the saved workfile’s modules or the selected standalone
 module and bypasses cached test results. The terminal shows the suite results.
-**Analyze** runs Go vet across the same workspace or standalone module scope.
-Positioned compiler and vet messages share Problems and its saved-source checks.
+**Analyze** defaults to Go vet across the same workspace or standalone module.
+The **Formatting** choice runs gofmt in diff mode on saved module sources,
+skipping vendored files and nested modules outside the selection. Problems
+links each formatting hunk to its first changed saved line. The terminal
+shows the proposed diff.
 TypeScript and JavaScript offer Build, Clean and Rebuild in Projects through
 `tsconfig.json`, `jsconfig.json` and their named variants. The actions check
 project references inside the workspace and use the installed TypeScript
