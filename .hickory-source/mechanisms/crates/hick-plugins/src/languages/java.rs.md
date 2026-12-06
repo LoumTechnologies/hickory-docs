@@ -2233,13 +2233,32 @@ fn gradle_catalog_packages(source: &str) -> anyhow::Result<Vec<ProjectPackage>> 
     Ok(packages)
 }
 
+</storycode:copy>
+
+To retarget an alias that already uses a shared version, replace only the
+`ref` value. The package identity, other consumers and both shared
+declarations stay intact. A literal version request still directs the user
+to the shared declaration, and converting a literal or rich constraint to a
+reference remains a direct catalog edit.
+
+<storycode:copy id="gradle-catalog-alias-version">
 fn gradle_catalog_alias_version_edit(
     document: &toml_edit::Document<&str>, section: &str, alias: &str, version: &str,
+    shared_alias: Option<&str>,
 ) -> anyhow::Result<(std::ops::Range<usize>, String)> {
     use anyhow::{Context, ensure};
     let entry = document.get(section).and_then(toml_edit::Item::as_table_like)
         .and_then(|table| table.get(alias)).context("This catalog does not declare that alias")?;
-    let (item, replacement) = if section == "libraries" && let Some(coordinate) = entry.as_str() {
+    let local_version = entry.as_table_like().and_then(|table| table.get("version"));
+    let reference = local_version.and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("ref"));
+    let (item, replacement) = if let Some(shared_alias) = shared_alias {
+        let item = reference.context("Add a shared version reference directly in the catalog")?;
+        let current = item.as_str().context("This alias has no literal shared version reference")?;
+        ensure!(gradle_catalog_alias(current) != gradle_catalog_alias(shared_alias),
+            "This alias already uses that shared version");
+        (item, shared_alias.to_owned())
+    } else if section == "libraries" && let Some(coordinate) = entry.as_str() {
         let mut parts = coordinate.split(':');
         let group = parts.next().unwrap_or_default();
         let artifact = parts.next().unwrap_or_default();
@@ -2249,10 +2268,8 @@ fn gradle_catalog_alias_version_edit(
             "Edit this library coordinate directly in the catalog");
         (entry, format!("{group}:{artifact}:{version}"))
     } else {
-        let item = entry.as_table_like().and_then(|table| table.get("version"))
-            .context("This alias has no local version to update")?;
-        if let Some(reference) = item.as_table_like().and_then(|table| table.get("ref"))
-            .and_then(toml_edit::Item::as_str) {
+        let item = local_version.context("This alias has no local version to update")?;
+        if let Some(reference) = reference.and_then(toml_edit::Item::as_str) {
             anyhow::bail!("Review the shared version using versions.{reference}");
         }
         ensure!(item.as_str().is_some_and(|current| !current.contains("!!")),
@@ -2395,7 +2412,7 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     ensure!(section != "bundles", "A bundle does not declare a version");
     let table = document.get(section);
     let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
-    let shared_alias = if identity.is_some() && let Some(reference) = version.strip_prefix("@versions.") {
+    let shared_alias = if matches!(section, "libraries" | "plugins") && let Some(reference) = version.strip_prefix("@versions.") {
         let normalized = gradle_catalog_alias(reference);
         let versions = document.get("versions").and_then(toml_edit::Item::as_table_like)
             .context("This catalog does not declare shared versions")?;
@@ -2419,7 +2436,7 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     } else if section != "versions" {
         ensure!(entry.is_some(),
             "For a new alias, enter libraries.alias=group:artifact or plugins.alias=plugin.id as the package ID");
-        let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version)?;
+        let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version, shared_alias)?;
         literal(span, &replacement)?
     } else if let Some((_, item)) = entry {
         ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
@@ -2457,6 +2474,13 @@ fn gradle_catalog_reads_refs_and_guards_shared_version_edits() {
     let edit = |change: &PackageEdit| project_package_edit(&root, manifest, &reading.manifest_hash, change);
     let (_, updated) = edit(&PackageEdit::Set { name: "versions.core-version".into(), version: "2.0".into() }).unwrap();
     assert_eq!(updated, source.replace("'1.0'", "'2.0'"));
+    let retarget = |name: &str, version: &str| edit(&PackageEdit::Set { name: name.into(), version: version.into() });
+    assert_eq!(retarget("libraries.core", "@versions.rich").unwrap().1,
+        source.replace("version.ref = 'core_version'", "version.ref = 'rich'"));
+    assert_eq!(retarget("plugins.tool", "@versions.rich").unwrap().1,
+        source.replace("version.ref = 'core-version'", "version.ref = 'rich'"));
+    assert!(retarget("libraries.core", "@versions.core-version").is_err());
+    assert!(retarget("plugins.tool", "@versions.missing").is_err());
     assert!(edit(&PackageEdit::Remove { name: "versions.core-version".into() }).is_err());
     assert!(edit(&PackageEdit::Set { name: "versions.rich".into(), version: "3.0".into() }).is_err());
     let (_, added) = edit(&PackageEdit::Set { name: "versions.new".into(), version: "3.0".into() }).unwrap();
@@ -2551,6 +2575,6 @@ fn gradle_catalog_reviews_new_aliases_that_reference_saved_shared_versions() {
 }
 </storycode:copy>
 
-<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/><storycode:paste select="#maven-package-reading"/><storycode:paste select="#maven-package-update-report"/><storycode:paste select="#maven-package-draft-review"/><storycode:paste select="#gradle-catalog-packages"/><storycode:paste select="#gradle-catalog-removal"/><storycode:paste select="#gradle-catalog-upserts"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/java.rs"><storycode:paste select="#f-ce848aea8da3-PLUGIN"/><storycode:paste select="#maven-package-reading"/><storycode:paste select="#maven-package-update-report"/><storycode:paste select="#maven-package-draft-review"/><storycode:paste select="#gradle-catalog-packages"/><storycode:paste select="#gradle-catalog-alias-version"/><storycode:paste select="#gradle-catalog-removal"/><storycode:paste select="#gradle-catalog-upserts"/></storycode:file>
 
 </storycode:doc>

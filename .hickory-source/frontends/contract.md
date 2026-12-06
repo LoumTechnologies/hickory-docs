@@ -399,7 +399,9 @@ a version used by an alias shows which catalog entries to update first.
 To add an alias, enter a package ID such as `libraries.extra=example:extra`
 or `plugins.tool=example.tool`. Supply a literal version or enter
 `@versions.<alias>` in **Version** to reference an existing shared entry.
-An equivalent existing alias must be updated by its name. Inspection and review run without Gradle.
+To retarget an alias that already uses a shared version, use its existing
+package ID and enter the new `@versions.<alias>`. Inspection and review
+run without Gradle.
 
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,
 Clean, Pack and Test in Projects. Pack runs Gradle's assemble task. Test runs
