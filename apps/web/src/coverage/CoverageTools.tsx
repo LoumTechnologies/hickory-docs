@@ -145,7 +145,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const canDiscover = coverageRunners.includes(language);
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
   const stableFailure = selected?.mode === "automated" && selected.status === "failed" && selected.source_changed_during_run === false;
-  const canRerunGo = selected?.language !== "go" || failed.every(test =>
+  const canRerunGo = selected?.language !== "go" || !selected.manifest && failed.every(test =>
     (selected.source_state === "current" || !!test.path && !!test.line) &&
     !!test.runner_name && /^[\p{L}\p{N}_]+$/u.test(test.runner_name) &&
     selected.tests.filter(other => other.runner_name === test.runner_name).length === 1 &&
@@ -225,7 +225,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats discovery reads saved test declarations without running them." : !canDiscover ? "Select a saved project with test discovery." : undefined} onClick={() => { void discover(); }}>{language === "ruby" ? "Discover saved tests" : "Discover runner cases"}</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.source_changed_during_run ? "Saved source changed during the original run. Run the current tests before replaying failures." : !canRerunMtp ? "Replay requires unchanged saved source and plain MSTest cases with retained runner identities." : !canRerunGo ? "Go reruns need unique failed cases without subtests. Replaying after edits also needs the retained declaration links." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
+      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.source_changed_during_run ? "Saved source changed during the original run. Run the current tests before replaying failures." : !canRerunMtp ? "Replay requires unchanged saved source and plain MSTest cases with retained runner identities." : !canRerunGo ? "Go reruns require a package run with unique failed cases without subtests. Replaying after edits also needs the retained declaration links." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
     <details><summary>Human or AI manual testing</summary>
       <p>Start an instrumented app, exercise it yourself or with an AI, then collect checkpoints. Browser counters use the start-time baseline; reloads or counter resets require a new session.</p>

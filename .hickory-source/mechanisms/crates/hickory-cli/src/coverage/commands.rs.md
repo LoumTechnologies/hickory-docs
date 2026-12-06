@@ -112,8 +112,9 @@ fn python(root: &Path, project: &Path) -> String {
 ### `discovery`
 
 <storycode:copy id="f-024ef726fd84-discovery">
-pub(super) fn go_test_files() -> Vec<String> {
-    strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."])
+pub(super) fn go_test_files(module: bool) -> Vec<String> {
+    let packages = if module { "./..." } else { "." };
+    strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles", packages])
 }
 pub(super) fn discovery(root: &Path, project: &Path, language: &str) -> Result<Vec<String>> {
     Ok(match language {
@@ -415,6 +416,10 @@ pub(super) fn automated(
                 flags.push("--workspace".into());
             }
             argv.splice(3..3, flags);
+        } else if record.language == "go" {
+            ensure!(native.cwd == project && native.argv.last().is_some_and(|arg| arg == "./..."),
+                "The saved Go module selection changed");
+            *argv.last_mut().context("Missing Go package selector")? = "./...".into();
         } else if uses_vstest_coverlet(&record.language) {
             let path = root.join(manifest);
             let path = path.to_str().context(".NET manifest path must be UTF-8")?;
@@ -438,7 +443,11 @@ pub(super) fn automated(
     record.identity.collector = collector.into();
     // Exclude selectors and output paths: these change the contributing group, not instrumentation.
     record.identity.configuration = if collector == "go-coverprofile" {
-        "go-coverprofile:package:set:block-starts".into()
+        if record.manifest.is_some() {
+            "go-coverprofile:module:set:block-starts".into()
+        } else {
+            "go-coverprofile:package:set:block-starts".into()
+        }
     } else {
         format!("{collector}:default-project-config:branch-requested")
     };

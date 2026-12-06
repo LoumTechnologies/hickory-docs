@@ -25,7 +25,10 @@ Each stores its pprof report and test binary in the run's cache directory.
 Projects Test uses the same checked package patterns as Build. A workfile
 sets `GOWORK` to the selected saved file and passes each member as its own
 pattern. Selecting a module uses its standalone context. Passing `-count=1`
-runs the tests again even when Go has cached a previous successful result.
+runs the tests again even when Go has cached a previous successful result. The
+coverage action for `go.mod` preserves this standalone module scope. Go lists
+the packages and files selected for the build so duplicate test names and
+profile filenames can be bound to the right saved sources.
 Default Analyze sends the same package patterns to Go vet. Formatting
 runs gofmt in diff mode on saved workspace or module files. For each hunk,
 Problems points to the first changed line in the original source. The existing parser
@@ -69,6 +72,11 @@ pub static PLUGIN: Plugin = Plugin {
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
+        Interface::ProjectCoverage {
+            language: |path, _| (path.file_name()?.to_str()? == "go.mod").then_some("go"),
+            scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
+        },
         Interface::EndpointProfiling {
             label: "Go pprof",
             profiles: &[

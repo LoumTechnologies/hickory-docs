@@ -472,9 +472,16 @@ pub(super) fn evidence(
     attribution: &str,
     labels: Vec<String>,
 ) -> Result<Evidence> {
+    evidence_with_go_packages(root, record, format, raw, attribution, labels, None)
+}
+
+fn evidence_with_go_packages(
+    root: &Path, record: &Record, format: &str, raw: &str, attribution: &str,
+    labels: Vec<String>, go_packages: Option<&BTreeMap<String, results::GoPackageFiles>>,
+) -> Result<Evidence> {
     let mut report = parse_collector_report(record, format, raw)?;
     let project = root.join(&record.project);
-    let go_prefix = if format == "go-coverprofile" {
+    let go_prefix = if format == "go-coverprofile" && go_packages.is_none() {
         Some(format!("{}/", results::go_package(&record.output)?))
     } else {
         None
@@ -489,21 +496,25 @@ pub(super) fn evidence(
             &path
         };
         let p = Path::new(report_path);
-        let absolute = if p.is_absolute() {
+        let absolute = if let Some(packages) = go_packages {
+            let (package, file) = path.rsplit_once('/').context("Go coverage is missing a package import path")?;
+            packages.get(package).context("Go coverage belongs to an unlisted module package")?
+                .coverage_source(file)?
+        } else if p.is_absolute() {
             p.to_path_buf()
         } else {
             project.join(p)
         };
-        let absolute = absolute.canonicalize().with_context(|| {
+        let canonical = absolute.canonicalize().with_context(|| {
             format!("Unresolved collector source {path}; source-map or path remapping required")
         })?;
         ensure!(
-            absolute.starts_with(root),
+            canonical.starts_with(root),
             "Collector source is outside workspace: {path}"
         );
-        let rel = store::relative(root, &absolute);
-        if go_prefix.is_some() {
-            ensure!(project.join(report_path) == absolute && record.identity.source_hashes.contains_key(&rel),
+        let rel = store::relative(root, &canonical);
+        if format == "go-coverprofile" {
+            ensure!(absolute == canonical && record.identity.source_hashes.contains_key(&rel),
                 "Go coverage source has no matching saved package file");
         }
         ensure!(

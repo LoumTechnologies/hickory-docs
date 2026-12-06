@@ -295,6 +295,7 @@ async fn prepare_go(
 ) -> Result<commands::Plan> {
     ensure!(previous.identity.collector == "go-coverprofile",
         "Failed run did not use the Go coverage collector");
+    ensure!(previous.manifest.is_none(), "Failed-only Go replay currently requires a package run");
     let package = results::go_package(&previous.output)?;
     let sources_changed = previous.identity.source_hashes != current.identity.source_hashes;
     let mut names = BTreeMap::new();
@@ -334,7 +335,7 @@ async fn prepare_go(
             Ok::<_, anyhow::Error>(observed.text)
         }
     };
-    let listing = execute(commands::go_test_files()).await?;
+    let listing = execute(commands::go_test_files(false)).await?;
     let current_package = results::GoPackageFiles::checked(&listing, project, &package)?;
     if sources_changed {
         let declarations = current_package.declarations(root, &current.identity.source_hashes)?;

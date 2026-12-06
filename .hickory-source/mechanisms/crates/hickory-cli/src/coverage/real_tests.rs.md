@@ -313,6 +313,43 @@ end)
 
 #[tokio::test]
 #[ignore = "requires Go on PATH"]
+async fn go_module_coverage_binds_same_name_cases_and_reports_to_each_package() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("go.mod"), "module example.org/module\n\ngo 1.22\n").unwrap();
+    // The workspace would reject this module without the Projects GOWORK policy.
+    std::fs::write(root.join("go.work"), "go 1.22\nuse ./unrelated\n").unwrap();
+    for (dir, expected) in [(".", 42), ("child", 41)] {
+        let folder = root.join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("value.go"), "package fixture\nfunc value() int { return 42 }\n").unwrap();
+        std::fs::write(folder.join("value_test.go"), format!(
+            "package fixture\nimport \"testing\"\nfunc TestSame(t *testing.T) {{ if value() != {expected} {{ t.Fatal(\"unexpected value\") }} }}\n")).unwrap();
+    }
+    let invoke = |action| dispatch(&root, req(json!({"action":action,"path":"go.mod","language":"go"})));
+    let listed = invoke("discover").await.unwrap();
+    assert_eq!(listed["manifest"], "go.mod");
+    let observed = |value: &Value| {
+        value["tests"].as_array().unwrap().iter().map(|case|
+            (case["id"].as_str().unwrap().to_owned(), case["path"].as_str().unwrap().to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let cases = BTreeMap::from([
+        ("example.org/module::TestSame::1".into(), "value_test.go".into()),
+        ("example.org/module/child::TestSame::1".into(), "child/value_test.go".into()),
+    ]);
+    assert_eq!(observed(&listed), cases);
+    let started = invoke("run").await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["identity"]["scope"], "go.mod");
+    assert_eq!(observed(&run), cases);
+    assert!(run["evidence"]["report"]["files"]["value.go"].is_object(), "{run}");
+    assert!(run["evidence"]["report"]["files"]["child/value.go"].is_object(), "{run}");
+}
+
+#[tokio::test]
+#[ignore = "requires Go on PATH"]
 async fn real_go_coverage_retains_failed_outcomes_and_authored_block_starts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

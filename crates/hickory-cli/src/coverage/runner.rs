@@ -85,23 +85,32 @@ pub(crate) async fn execute(
 pub(crate) async fn execute_collector_first(
     argv: &[String], cwd: &Path, stop: oneshot::Receiver<()>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, Some(stop), None, None, true, false).await
+    execute_process(argv, cwd, Some(stop), None, None, true, false, false).await
 }
 
 pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::Receiver<()>>,held:Option<&std::fs::File>,artifacts:Option<&Path>)->Result<Output>{
-    execute_process(argv, cwd, stop, held, artifacts, false, false).await
+    execute_process(argv, cwd, stop, held, artifacts, false, false, false).await
 }
 
 pub(crate) async fn execute_report_export(argv: &[String], cwd: &Path) -> Result<Output> {
-    execute_process(argv, cwd, None, None, None, false, true).await
+    execute_process(argv, cwd, None, None, None, false, true, false).await
+}
+
+pub(super) async fn execute_held_with_go_scope(
+    argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
+    held: &std::fs::File, artifacts: Option<&Path>, module: bool,
+) -> Result<Output> {
+    execute_process(argv, cwd, stop, Some(held), artifacts, false, false, module).await
 }
 
 async fn execute_process(
     argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
     held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool, report_stdout: bool,
+    isolated_go_module: bool,
 ) -> Result<Output> {
     ensure!(!argv.is_empty(), "Empty collector command");
     let mut cmd = tokio::process::Command::new(&argv[0]);
+    if isolated_go_module { cmd.env("GOWORK", "off"); }
     if artifacts.is_some()&&Path::new(&argv[0]).file_name().is_some_and(|name|name=="dotnet"){cmd.env("DOTNET_CLI_UI_LANGUAGE","en-US");}
     cmd.args(&argv[1..])
         .current_dir(cwd)
@@ -221,9 +230,9 @@ pub(super) fn start(
  use super::*;
  #[test]fn visible_terminal_outcome_remains_selectable_before_durable_save_finishes(){let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("app.py"),"assert False\n").unwrap();let running=store::new_record(&root,&root,&Request{language:"python".into(),action:"run".into(),..Default::default()}).unwrap();store::save(&root,&running).unwrap();let scope=std::sync::Arc::new(crate::serve::resource_inputs::RootIdentity::bind(&root));reserve(&root,&running,scope).unwrap();let mut terminal=running.clone();terminal.status="failed".into();terminal.tests=serde_json::from_value(json!([{"id":"app.py::failed","status":"failed","output":"assertion failed","path":"app.py","line":1,"labels":[]}])).unwrap();retain(&root,&terminal);assert_eq!(store::load(&root,&running.id).unwrap().status,"running");assert_eq!(store::view(&root,&running.id).unwrap()["status"],"failed");let selected=store::selected(&root,&running.id).unwrap();assert_eq!(selected.status,"failed");assert_eq!(selected.tests.len(),1);assert_eq!(selected.tests[0].id,"app.py::failed");assert_eq!(selected.workspace_id,running.workspace_id);}
 }
-pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>) -> Option<String> {
-    let argv = commands::go_test_files();
-    tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifacts))
+pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>, module: bool) -> Option<String> {
+    let argv = commands::go_test_files(module);
+    tokio::time::timeout(Duration::from_secs(5), execute_held_with_go_scope(&argv, project, None, held, artifacts, module))
         .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
 }
 
@@ -253,15 +262,16 @@ async fn collect(
     scope.check(root).map_err(anyhow::Error::msg)?;
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
+    let go_module = record.language == "go" && record.manifest.is_some();
     let go_files = if record.mode == "automated" && record.language == "go" {
-        go_test_metadata(project, held, artifact_path).await
+        go_test_metadata(project, held, artifact_path, go_module).await
     } else {
         None
     };
     scope.check(root).map_err(anyhow::Error::msg)?;
     if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
     if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
-    let output = execute_held(&plan.argv, project, Some(stop),Some(held),artifact_path).await?;
+    let output = execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_module).await?;
     record.output = output.text;
     record.exit_code = output.code;
     if !plan.finish.is_empty() {
@@ -312,7 +322,7 @@ async fn collect(
         }
         if let Some(metadata) = &go_files
             && scope.check(root).is_ok()
-            && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, &mut tests)
+            && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, go_module, &mut tests)
         {
             tracing::debug!(%error, "Go test declaration links unavailable");
         }
@@ -334,7 +344,13 @@ async fn collect(
                 attribution: "group".into(),
             })
         } else {
-            evidence(root, record, &plan.format, raw, "group", record.labels.clone())
+            let packages = if go_module {
+                let listing = go_files.as_deref().context("Go module package inventory unavailable")?;
+                Some(results::GoPackageFiles::module(listing, project)?)
+            } else {
+                None
+            };
+            evidence_with_go_packages(root, record, &plan.format, raw, "group", record.labels.clone(), packages.as_ref())
         }
     };
     record.evidence = Some(if vstest {

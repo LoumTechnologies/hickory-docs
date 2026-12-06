@@ -28,6 +28,11 @@ pub static PLUGIN: Plugin = Plugin {
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
+        Interface::ProjectCoverage {
+            language: |path, _| (path.file_name()?.to_str()? == "go.mod").then_some("go"),
+            scope: ProjectCoverageScope::Manifest,
+            requires_test: true,
+        },
         Interface::EndpointProfiling {
             label: "Go pprof",
             profiles: &[

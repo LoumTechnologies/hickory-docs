@@ -351,7 +351,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "dockerfile": ["Syntax", "Lsp"],
   "elixir": ["Syntax", "Project", "Lsp"],
   "fsharp": ["Project", "Build", "Syntax", "DeclarationFiles", "ScriptRunner", "Lsp", "Dap", "ProcessAttach", "ProcessProfiling", "TestCoverage", "TestRunner", "Profiling"],
-  "go": ["TestCoverage", "EndpointProfiling", "Profiling", "Structure", "Project", "ProjectMembers", "ProjectPackages", "TypedClient", "TestRunner", "Syntax", "Lsp", "Dap", "CodeModel"],
+  "go": ["TestCoverage", "ProjectCoverage", "EndpointProfiling", "Profiling", "Structure", "Project", "ProjectMembers", "ProjectPackages", "TypedClient", "TestRunner", "Syntax", "Lsp", "Dap", "CodeModel"],
   "groovy": ["Syntax"],
   "haskell": ["Syntax", "Project", "Lsp"],
   "html": ["Syntax", "Lsp"],

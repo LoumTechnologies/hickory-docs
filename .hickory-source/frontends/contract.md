@@ -167,7 +167,11 @@ JavaScript and TypeScript `package.json` coverage uses the package directory
 and the declared Vitest or Jest runner. A plain runner command or a missing
 Test script allows the shortcut. Packages with custom scripts or lifecycle
 hooks keep their configured Test action. Lua `.busted` Projects Test and
-coverage run in the configuration’s directory.
+coverage run in the configuration’s directory. Go `go.mod` coverage discovers
+and measures packages in the selected module, with Go workspace mode disabled
+as in Projects Test. It uses Go’s package inventory to resolve report paths
+and keeps same-name cases in different packages distinct. Failed-only Go
+replay is available from package runs.
 Opening from a .NET manifest keeps the requested test scope even in a folder
 with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same

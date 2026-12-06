@@ -220,17 +220,23 @@ pub(super) fn discover_mtp(text: &str, metadata: &Config) -> Result<Vec<TestResu
     Ok(cases)
 }
 
+pub(super) fn discover_go(text: &str, metadata: &Config, module: bool) -> Vec<TestResult> {
+    go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())
+        .filter_map(|event| {
+            let name = event["Output"].as_str()?.trim_end();
+            if !["Test", "Example", "Fuzz"].iter().any(|prefix| name.starts_with(prefix))
+                || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') { return None; }
+            let id = if module { go_case_id(event["Package"].as_str()?, name, 1) } else { name.into() };
+            let mut case = test(id, "discovered", String::new(), None, None, metadata);
+            case.labels = metadata.tests.get(name).cloned().unwrap_or_default();
+            case.runner_name = Some(name.into());
+            Some(case)
+        }).take(4096).collect()
+}
+
 pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<TestResult> {
     if language == "go" {
-        return go_events(text).filter(|event| event["Action"] == "output" && event["Test"].is_null())
-            .filter_map(|event| {
-                let name = event["Output"].as_str()?.trim_end();
-                if !["Test", "Example", "Fuzz"].iter().any(|prefix| name.starts_with(prefix))
-                    || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') { return None; }
-                let mut case = test(name.into(), "discovered", String::new(), None, None, metadata);
-                case.runner_name = Some(name.into());
-                Some(case)
-            }).take(4096).collect();
+        return discover_go(text, metadata, false);
     }
     if language == "rust" {
         return text
@@ -496,12 +502,36 @@ pub(super) struct GoPackageFiles {
     dir: PathBuf,
     import_path: String,
     #[serde(default)]
+    go_files: Vec<String>,
+    #[serde(default)]
+    cgo_files: Vec<String>,
+    #[serde(default)]
     test_go_files: Vec<String>,
     #[serde(default)]
     x_test_go_files: Vec<String>,
 }
 
 impl GoPackageFiles {
+    // go list emits consecutive JSON objects for a package pattern.
+    pub(super) fn module(metadata: &str, project: &Path) -> Result<BTreeMap<String, Self>> {
+        let mut packages = BTreeMap::new();
+        for row in serde_json::Deserializer::from_str(metadata).into_iter::<Self>() {
+            let row = row?;
+            ensure!(row.dir.starts_with(project) && row.dir.canonicalize()? == row.dir
+                && !row.import_path.is_empty(), "Go package inventory escaped the selected module");
+            ensure!(packages.len() < 4096, "Go module coverage exceeded 4096 packages");
+            ensure!(packages.insert(row.import_path.clone(), row).is_none(), "Duplicate Go package import path");
+        }
+        Ok(packages)
+    }
+
+    pub(super) fn coverage_source(&self, file: &str) -> Result<PathBuf> {
+        ensure!(file.ends_with(".go") && !file.contains(['/', '\\'])
+            && self.go_files.iter().chain(&self.cgo_files).any(|name| name == file),
+            "Go coverage source is outside the package file inventory");
+        Ok(self.dir.join(file))
+    }
+
     pub(super) fn checked(metadata: &str, project: &Path, import_path: &str) -> Result<Self> {
         let package: Self = serde_json::from_str(metadata)?;
         ensure!(package.dir == project && package.import_path == import_path,
@@ -530,22 +560,36 @@ impl GoPackageFiles {
 /// declaration among the ordinary files selected for that package build.
 pub(super) fn bind_go_declarations(
     root: &Path, project: &Path, hashes: &BTreeMap<String, String>,
-    output: &str, metadata: &str, tests: &mut [TestResult],
+    output: &str, metadata: &str, module: bool, tests: &mut [TestResult],
 ) -> Result<()> {
-    let package = GoPackageFiles::checked(metadata, project, &go_package(output)?)?;
-    let declarations = package.declarations(root, hashes)?;
+    let packages = if module {
+        GoPackageFiles::module(metadata, project)?
+    } else {
+        let name = go_package(output)?;
+        BTreeMap::from([(name.clone(), GoPackageFiles::checked(metadata, project, &name)?)])
+    };
+    for (package, files) in packages {
+        let prefix = if module { format!("{package}::") } else { String::new() };
+        let declarations = files.declarations(root, hashes)?;
+        bind_go_package_tests(&prefix, &declarations, tests);
+    }
+    Ok(())
+}
+
+fn bind_go_package_tests(
+    prefix: &str, declarations: &BTreeMap<String, Vec<(String, u32)>>, tests: &mut [TestResult],
+) {
     let mut counts = BTreeMap::<String, usize>::new();
-    for name in tests.iter().filter_map(|case| case.runner_name.as_ref()) {
+    for name in tests.iter().filter(|case| case.id.starts_with(prefix)).filter_map(|case| case.runner_name.as_ref()) {
         *counts.entry(name.clone()).or_default() += 1;
     }
-    for case in tests {
+    for case in tests.iter_mut().filter(|case| case.id.starts_with(prefix)) {
         let Some(name) = case.runner_name.as_ref().filter(|name| counts.get(*name) == Some(&1)) else { continue; };
         if let Some([(path, line)]) = declarations.get(name).map(Vec::as_slice) {
             case.path = Some(path.clone());
             case.line = Some(*line);
         }
     }
-    Ok(())
 }
 
 pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
