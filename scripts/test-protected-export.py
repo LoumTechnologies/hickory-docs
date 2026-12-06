@@ -41,7 +41,7 @@ class ProtectedExportTests(unittest.TestCase):
             return dict(repository="fixture/customer", candidate=sha * 40, candidate_sha256=sha * 64,
                         approved_revision="c" * 40, run="local-fixture/" + sha, runtime="owned fixture subprocess",
                         assigned_ms=now, started_ms=now, finished_ms=now, input=rows,
-                        received=received, exit_code=0)
+                        received=received, exit_code=0, public_fixture_passed=True)
 
         def gate(folder, case, received, sha, expected_status):
             source = folder / f"capture-{sha}.json"
@@ -82,7 +82,7 @@ class ProtectedExportTests(unittest.TestCase):
             now = runner.now_ms()
             capture = dict(repository="fixture/customer", candidate="a"*40, candidate_sha256="a"*64,
                            approved_revision="c"*40, run="local-fixture/1", runtime="owned fixture subprocess",
-                           assigned_ms=now, started_ms=now, finished_ms=now, input=rows, received=rows, exit_code=0)
+                           assigned_ms=now, started_ms=now, finished_ms=now, input=rows, received=rows, exit_code=0, public_fixture_passed=True)
             source.write_text(json.dumps(capture))
             report = root / "report"
             subprocess.run([command, "capture", str(source), str(report)], check=True)

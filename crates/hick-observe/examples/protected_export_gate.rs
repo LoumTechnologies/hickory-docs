@@ -47,6 +47,7 @@ struct Capture {
     input: Vec<Row>,
     received: Option<Vec<Row>>,
     exit_code: Option<i32>,
+    public_fixture_passed: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -235,6 +236,7 @@ fn retain(capture: Capture, at_ms: u64, destination: &Path) -> Result<bool> {
             "expectation_retained_by": "trusted receiver",
             "approved_verifier_edit_authority": "customer default-branch workflow maintainers",
             "candidate_sha256": capture.candidate_sha256,
+            "public_fixture_passed": capture.public_fixture_passed,
             "receiver_latency_ms": capture.finished_ms - capture.started_ms,
         }))?,
     )?;
