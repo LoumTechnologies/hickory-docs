@@ -444,6 +444,10 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             store::save(&root, &record)?;
             store::view(&root, &record.id)
         }
+        "discover-source" => {
+            let project = project(&root, &request)?;
+            discovery::inspect_vstest_locations(&root, &project, &request.language).await
+        }
         "compare" => {
             let a = store::load(&root, id(&request)?)?;
             let b = store::load(
@@ -689,7 +693,7 @@ fn coverage_languages() -> Vec<&'static str> {
 
 pub fn catalogue() -> Value {
     json!({"name":"code_coverage","description":"Discover/run project tests, rerun failures, import/compare coverage, or collect human/AI manual application coverage. Start manual browser testing with a loopback Chrome CDP url and optional page URL selector; browser-checkpoint reads Istanbul counters and subtracts pre-session hits. Native manual profiles in .hick-tests.json launch instrumented apps; checkpoint flushes configured collectors, stop ends collection. Inspect locations for a bounded page of reached/missed executable lines and branches with attribution and source mappings. get retrieves the full report and output; prefer locations to avoid large raw reports. annotate records a separate manual verdict. Missing instrumentation is unavailable, never zero. Coverage does not prove assertions or workflow success.","inputSchema":{"type":"object","required":["action"],"properties":{
-        "action":{"type":"string","enum":["list","get","locations","inspect","discover","run","rerun-failed","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
+        "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","rerun-failed","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
         "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file or project directory; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
     }}})
 }

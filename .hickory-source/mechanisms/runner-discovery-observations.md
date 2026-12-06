@@ -58,8 +58,10 @@ cases we keep the full native ID and use its method name for the link. A
 single declaration can supply a location to many distinct cases. Apply the
 shared source mapper to every provider's stable locations. A mapping error
 leaves the provider's case listing and generated-file locations readable.
-Callers can request just the native .NET listing to avoid preparing source
-locations in the foreground. For a .NET project or solution, discovery can enrich the existing listing
+Callers can request just the native .NET listing in the foreground and
+resolve structured locations separately. The location-only request builds
+the VSTest assemblies without repeating the native console listing. The
+view joins unique identities against the original names and source hashes. For a .NET project or solution, discovery can enrich the existing listing
 with locations from its built VSTest assemblies. Use the saved solution's
 declared membership and private assembly preparation per test project.
 Reuse one private helper per SDK console within the discovery request.
@@ -76,11 +78,11 @@ Plan through the existing provider, then observe the real runner between two sav
 
 <ui:copy id="runner-discovery-observation-1">
 #[cfg(unix)]
-async fn attach_vstest_source(
+async fn vstest_source_locations(
     project: &Path, files: &BTreeMap<String, String>, root: &Path,
     scope: &crate::serve::resource_inputs::RootIdentity,
-    artifacts: &mut commands::PrivateArtifacts, tests: &mut [TestResult],
-) -> Result<()> {
+    artifacts: &mut commands::PrivateArtifacts,
+) -> Result<BTreeMap<String, (String, u32)>> {
     fn is_project(path: &str) -> bool {
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("csproj" | "fsproj" | "vbproj"))
     }
@@ -97,7 +99,7 @@ async fn attach_vstest_source(
             ensure!(files.get(solution.as_str()) == Some(&inventory.manifest_hash), "Saved solution membership changed");
             inventory.members
         }
-        _ => return Ok(()),
+        _ => return Ok(BTreeMap::new()),
     };
     let mut locations = BTreeMap::new();
     let mut helpers = crate::test_debug_sessions::VstestHelpers::new();
@@ -136,26 +138,39 @@ async fn attach_vstest_source(
             locations.entry(id.to_owned()).and_modify(|value| *value = None).or_insert(location);
         }
     }
+    Ok(locations.into_iter().filter_map(|(id, location)| Some((id, location?))).collect())
+}
+
+#[cfg(unix)]
+fn attach_vstest_source(tests: &mut [TestResult], locations: &BTreeMap<String, (String, u32)>) {
     let mut counts = BTreeMap::new();
     for test in tests.iter() { *counts.entry(test.id.clone()).or_insert(0) += 1; }
     for test in tests {
         if counts.get(&test.id) == Some(&1)
-            && let Some(Some((path, line))) = locations.get(test.id.as_str())
+            && let Some((path, line)) = locations.get(test.id.as_str())
         {
             test.path = Some(path.clone());
             test.line = Some(*line);
         }
     }
-    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VstestLocations { Skip, Include, Only }
+
+pub(super) async fn inspect_vstest_locations(root: &Path, project: &Path, language: &str) -> Result<Value> {
+    ensure!(uses_vstest_coverlet(language), "Source-only discovery requires a .NET runner");
+    let scope = crate::serve::resource_inputs::RootIdentity::bind(root);
+    observe(root, project, language, &scope, None, VstestLocations::Only).await
 }
 
 pub(super) async fn inspect(root: &Path, project: &Path, language: &str, source_locations: bool) -> Result<Value> {
     let scope=crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, &scope, None, source_locations).await
+    observe(root, project, language, &scope, None, if source_locations { VstestLocations::Include } else { VstestLocations::Skip }).await
 }
-pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,false).await}
-pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),false).await}
-async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,_include_vstest_locations:bool)->Result<Value>{
+pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,VstestLocations::Skip).await}
+pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),VstestLocations::Skip).await}
+async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
     let held=std::fs::File::open(project)?;
@@ -164,7 +179,20 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let before = snapshot(root)?;
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
-    let (mut tests, output, kind) = if uses_bats_kcov(language) {
+    let (mut tests, output, kind) = if vstest_locations == VstestLocations::Only {
+        #[cfg(unix)]
+        {
+            let mut artifacts = commands::PrivateArtifacts::new()?;
+            let locations = vstest_source_locations(project, &before, root, scope, &mut artifacts).await?;
+            let tests = locations.into_iter().map(|(id, (path, line))| TestResult {
+                id, runner_name:None, duration_ms:None, status:"discovered".into(),
+                output:String::new(), path:Some(path), line:Some(line), labels:vec![],
+            }).collect();
+            (tests, String::new(), "runner")
+        }
+        #[cfg(not(unix))]
+        bail!("Structured VSTest discovery is unavailable on this engine host");
+    } else if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
         (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
@@ -184,10 +212,11 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         artifacts.check()?;
         let mut tests = results::discover(language, &output.text, &metadata);
         #[cfg(unix)]
-        if _include_vstest_locations && uses_vstest_coverlet(language) && !tests.is_empty()
-            && let Err(error) = attach_vstest_source(project, &before, root, scope, &mut artifacts, &mut tests).await
-        {
-            tracing::debug!(%error, "Structured VSTest source locations unavailable");
+        if vstest_locations == VstestLocations::Include && uses_vstest_coverlet(language) && !tests.is_empty() {
+            match vstest_source_locations(project, &before, root, scope, &mut artifacts).await {
+                Ok(locations) => attach_vstest_source(&mut tests, &locations),
+                Err(error) => tracing::debug!(%error, "Structured VSTest source locations unavailable"),
+            }
         }
         (tests, output.text, "runner")
     };

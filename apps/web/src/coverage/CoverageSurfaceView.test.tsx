@@ -46,15 +46,18 @@ it.each([false, true])("shows .NET names before source and guards the later snap
   fireEvent.click(screen.getByRole("button",{name:"Discover runner cases"}));
   fireEvent.click(await screen.findByText(/discovered · Suite.Case/));
   expect(screen.getByText("Finding test source locations…")).toBeTruthy();
+  expect(surface.call).toHaveBeenCalledWith({action:"discover-source",path:".",language:"csharp"});
   expect((screen.getByRole("button",{name:"Run saved project with coverage"}) as HTMLButtonElement).disabled).toBe(false);
   expect(screen.queryByRole("button",{name:"Open source line 7"})).toBeNull();
 
   await act(async () => {
-    pending.resolve({...initial, tests:[{...initial.tests[0],path:"App.cs",line:7}],
+    pending.resolve({...initial, tests:[{...initial.tests[0],path:"App.cs",line:7},
+        {...initial.tests[0],id:"Not.In.Original",path:"App.cs",line:8}],
       source_hashes:{"App.cs":(changed?"b":"a").repeat(64)},fingerprint:"with-source"});
     await pending.promise;
   });
   expect(screen.queryByText("Finding test source locations…")).toBeNull();
+  expect(screen.queryByText(/Not.In.Original/)).toBeNull();
   expect(Boolean(screen.queryByRole("button",{name:"Open source line 7"}))).toBe(!changed);
 });
 it("a newer selected run retires an older response and editor-selection effect",async()=>{

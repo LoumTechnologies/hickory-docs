@@ -104,22 +104,23 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);
       if (canEnrich && value.version === 1 && value.source_state === "current" && value.tests.length) {
         setSourceLookup(id);
-        void coverageCall<CoverageDiscovery>(request).then(located => {
+        void coverageCall<CoverageDiscovery>({...request, action:"discover-source"}).then(located => {
           if (!admitted() || located.version !== 1 || located.source_state !== "current"
             || value.workspace_id !== located.workspace_id || value.project !== located.project
             || value.language !== located.language) return;
           const hashes = Object.entries(value.source_hashes);
           if (hashes.length !== Object.keys(located.source_hashes).length
             || hashes.some(([file,hash]) => located.source_hashes[file] !== hash)) return;
-          const ids = value.tests.map(test => test.id).sort();
-          const locatedIds = located.tests.map(test => test.id).sort();
-          if (ids.length !== locatedIds.length || ids.some((id,index) => id !== locatedIds[index])) return;
+          const counts = new Map<string, number>();
+          for (const test of value.tests) counts.set(test.id, (counts.get(test.id) ?? 0) + 1);
           const locations = new Map(located.tests.map(test => [test.id, test]));
-          setDiscovery(located);
-          setDiscovered(value.tests.map(test => {
+          const tests = value.tests.map(test => {
             const location = locations.get(test.id);
-            return location?.path && location.line ? {...test, path:location.path, line:location.line} : test;
-          }));
+            return counts.get(test.id) === 1 && location?.path && location.line
+              ? {...test, path:location.path, line:location.line} : test;
+          });
+          setDiscovery({...value, tests, mappings:located.mappings});
+          setDiscovered(tests);
         }).catch(() => {}).finally(() => setSourceLookup(lookup => lookup === id ? null : lookup));
       }
     }catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
