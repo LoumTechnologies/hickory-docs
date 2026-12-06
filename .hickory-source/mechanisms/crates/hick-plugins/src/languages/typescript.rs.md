@@ -921,6 +921,7 @@ fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
         }
         anyhow::ensure!(output_bytes <= LIMIT as usize, "npm graph exceeds the inspection limit");
         packages.push(ResolvedPackage {
+            direct: None,
             name: name.to_owned(), version: version.to_owned(), target: None,
             source: Some(path.to_owned()), dependencies: Some(dependencies),
         });

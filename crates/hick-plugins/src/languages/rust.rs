@@ -879,6 +879,7 @@ fn cargo_locked_packages(
             }
         }
         packages.push(ResolvedPackage {
+            direct: None,
             name: name.into(), version: version.into(), target: None, source: source.map(str::to_owned),
             dependencies: Some(dependencies),
         });

@@ -573,6 +573,11 @@ the package list also offers a collapsed reading of saved resolved versions,
 including transitives and the target framework or runtime. Missing or invalid
 restore output leaves the authored declarations readable. Expand a restored
 package’s dependencies to see what it requires and which packages require it.
+NuGet labels each resolved package as Top-level or Transitive using the
+saved framework's root dependencies. Runtime-specific restore targets use
+their base framework. When the restore output lacks the matching framework
+record the popover leaves the label blank. Following Required by toward a
+Top-level package explains what brought a transitive package into the graph.
 Each version and reverse link is resolved within the same framework or runtime
 target. A dependency without a unique package match retains its saved requirement
 where the provider records one. Cargo uses the saved lockfile package ID,

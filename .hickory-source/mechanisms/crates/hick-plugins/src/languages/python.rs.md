@@ -1141,6 +1141,7 @@ fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
         }
         anyhow::ensure!(output_bytes <= 8 * 1024 * 1024, "uv.lock graph exceeds the inspection limit");
         packages.push(ResolvedPackage {
+            direct: None,
             name: name.clone(), version: (*version).to_owned(), target: None,
             source: Some(source.clone()), dependencies: Some(dependencies),
         });

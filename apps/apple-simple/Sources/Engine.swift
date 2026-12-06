@@ -79,6 +79,11 @@ struct NativePackageReading: Decodable {
         let target: String?
         let source: String?
         let dependencies: [Edge]?
+        let direct: Bool?
+        var label: String {
+            guard let direct else { return id.label }
+            return id.label + (direct ? " · Top-level" : " · Transitive")
+        }
         var id: Identity { Identity(name: name, version: version, target: target, source: source) }
     }
     struct Restore: Decodable {

@@ -962,6 +962,15 @@ fn restored_packages(
     let mut emitted_bytes = 0;
     let mut emitted_edges = 0;
     for (target, entries) in targets {
+        let framework = target.split_once('/').map_or(target.as_str(), |(framework, _)| framework);
+        // A runtime-qualified target uses the base framework's root dependencies.
+        // Without a matching framework record, package depth is unknown.
+        let direct_names = report["project"]["frameworks"][framework].as_object().and_then(|row| {
+            let Some(dependencies) = row.get("dependencies") else {
+                return Some(std::collections::HashSet::new());
+            };
+            Some(dependencies.as_object()?.keys().map(|name| name.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>())
+        });
         let mut resolved_names = std::collections::HashMap::new();
         let mut resolved_rows = Vec::new();
         for (identity, details) in entries.as_object().context("Invalid restore target inventory")? {
@@ -997,6 +1006,7 @@ fn restored_packages(
                 }
             }
             packages.push(ResolvedPackage {
+                direct: direct_names.as_ref().map(|names| names.contains(&name.to_ascii_lowercase())),
                 name: name.into(), version: version.into(), target: Some(target.into()), source: None, dependencies: Some(dependencies),
             });
         }
@@ -2001,7 +2011,9 @@ mod source_scope_tests {
         std::fs::create_dir(root.join("obj")).unwrap();
         let assets = root.join("obj/project.assets.json");
         let mut report = serde_json::json!({
-            "project": { "restore": { "projectPath": project }},
+            "project": { "restore": { "projectPath": project }, "frameworks": {
+                "net10.0": { "dependencies": { "example": { "target": "Package" } } }
+            } },
             "targets": {
                 "net9.0": {
                     "Example/1.0.0": { "type": "package", "dependencies": { "helper": "[1.0.0, )" }},
@@ -2023,6 +2035,10 @@ mod source_scope_tests {
         let older = example("net9.0").dependencies.as_ref().unwrap();
         assert_eq!((&*older[0].name, older[0].requirement.as_deref(), older[0].version.as_deref()),
             ("Helper", Some("[1.0.0, )"), Some("1.0.0")));
+        assert_eq!(example("net9.0").direct, None);
+        assert_eq!(example("net10.0/linux-x64").direct, Some(true));
+        assert_eq!(packages.iter().find(|package| package.name == "Helper" &&
+            package.target.as_deref() == Some("net10.0/linux-x64")).unwrap().direct, Some(false));
         let newer = example("net10.0/linux-x64").dependencies.as_ref().unwrap();
         assert_eq!(newer[0].version.as_deref(), Some("2.0.0"));
         assert_eq!(newer[1].name, "ProjectRef");

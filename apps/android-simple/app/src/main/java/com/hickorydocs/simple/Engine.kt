@@ -83,6 +83,7 @@ data class NativePackageReading(
     val declared: List<NativePackageDeclaration>,
     val restored: Map<NativePackageID, List<NativePackageDependency>>,
     val requiredBy: Map<NativePackageID, List<NativePackageID>>,
+    val direct: Map<NativePackageID, Boolean>,
     val restoreSource: String?,
     val restoreNotice: String?,
     val restoreHash: String?,
@@ -92,6 +93,12 @@ data class NativePackageReading(
     val updateReportHash: String?,
     val sharedVersions: String?,
 ) {
+    fun resolvedLabel(id: NativePackageID): String = when (direct[id]) {
+        true -> "${id.label} · Top-level"
+        false -> "${id.label} · Transitive"
+        null -> id.label
+    }
+
     fun commandHash(action: NativePackageCommand): String? = when (action) {
         NativePackageCommand.RESTORE -> restoreHash
         NativePackageCommand.RESOLVE -> resolveHash
@@ -109,6 +116,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
     val restore = wire.optJSONObject("restore")
     val restored = linkedMapOf<NativePackageID, List<NativePackageDependency>>()
     val requiredBy = mutableMapOf<NativePackageID, MutableList<NativePackageID>>()
+    val direct = mutableMapOf<NativePackageID, Boolean>()
     var notice: String? = null
     var source: String? = null
     when (restore?.optString("state")) {
@@ -118,6 +126,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
                 val id = NativePackageID(row.optional("target"), row.getString("name"),
                     row.getString("version"), row.optional("source"))
                 check(id !in restored) { "The saved restore output repeats a package identity." }
+                (row.opt("direct") as? Boolean)?.let { direct[id] = it }
                 restored[id] = row.optJSONArray("dependencies")?.objects().orEmpty().map { edge ->
                     val name = edge.getString("name")
                     val resolved = edge.optional("version")?.let { NativePackageID(id.target, name, it, edge.optional("source")) }
@@ -130,7 +139,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
         "unavailable" -> notice = restore.getString("reason")
     }
     val manifestHash = wire.optional("manifest_hash")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
-    return NativePackageReading(declared, restored, requiredBy, source, notice,
+    return NativePackageReading(declared, restored, requiredBy, direct, source, notice,
         manifestHash.takeIf { wire.opt("can_restore") == true },
         manifestHash.takeIf { wire.opt("can_resolve") == true },
         manifestHash.takeIf { wire.opt("can_edit") == true },

@@ -667,6 +667,7 @@ fn go_vendored_packages(root: &Path, manifest: &Path, source: &str)
             }
         }).collect();
         packages.push(ResolvedPackage {
+            direct: None,
             name: module.module.context("Missing Go module name")?, version: "local".into(), target: None,
             source: Some(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/")), dependencies: Some(dependencies),
         });
@@ -674,6 +675,7 @@ fn go_vendored_packages(root: &Path, manifest: &Path, source: &str)
     for ((name, version), row) in rows {
         if row.has_packages {
             packages.push(ResolvedPackage {
+                direct: None,
                 name: name.into(), version: version.context("Vendored module has no version")?.into(), target: None,
                 source: row.replacement, dependencies: None,
             });

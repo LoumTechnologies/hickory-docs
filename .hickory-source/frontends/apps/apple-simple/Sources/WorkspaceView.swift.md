@@ -2607,7 +2607,7 @@ private struct FilePackageReading: View {
         }
         TextField("Search packages or targets", text: $query)
         if let selected = trail.last, let package = packages.first(where: { $0.id == selected }) {
-            Text(selected.label).font(.headline)
+            Text(package.label).font(.headline)
             HStack {
                 if trail.count > 1 { Button("Back to package") { trail.removeLast() } }
                 Button("Close dependencies") { trail = [] }
@@ -2630,13 +2630,13 @@ private struct FilePackageReading: View {
             if !parents.isEmpty {
                 Text("Required by").font(.subheadline)
                 ForEach(parents) { parent in
-                    Button(parent.id.label) { trail = Array(trail.suffix(99)) + [parent.id] }
+                    Button(parent.label) { trail = Array(trail.suffix(99)) + [parent.id] }
                 }
             }
         }
         if matches.isEmpty { Text("No matching resolved packages.") }
         ForEach(matches) { package in
-            Button(package.id.label) { trail = [package.id] }
+            Button(package.label) { trail = [package.id] }
         }
     }
 }

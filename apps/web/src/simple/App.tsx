@@ -1216,7 +1216,7 @@ type ProjectTreeActions = {
 
 type ProjectPackage = { name: string; requirement: string | null; conditions: string[] };
 type ResolvedPackageDependency = { name: string; requirement: string | null; version: string | null; source?: string };
-type ResolvedPackage = { name: string; version: string; target: string | null; source?: string; dependencies?: ResolvedPackageDependency[] };
+type ResolvedPackage = { direct?: boolean; name: string; version: string; target: string | null; source?: string; dependencies?: ResolvedPackageDependency[] };
 type RestoreReading = { state: "available"; source?: string; packages: ResolvedPackage[] }
   | { state: "missing" }
   | { state: "unavailable"; reason: string };
@@ -1317,7 +1317,8 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
       {targets.map(value => <option key={value}>{value}</option>)}
     </select></label>}
     {selected && <section ref={details} tabIndex={-1} aria-label="Selected package dependencies">
-      <strong>{selected.name}</strong> {selected.version}{selected.target && <> · {selected.target}</>}
+      <strong>{selected.name}</strong> {selected.version}
+      {selected.direct !== undefined && <> · {selected.direct ? "Top-level" : "Transitive"}</>}{selected.target && <> · {selected.target}</>}
       {selected.source && <> · {selected.source}</>}
       {" "}{trail.length > 1 && <button type="button" onClick={() => {
         setTrail(current => current.slice(0, -1));
@@ -1337,7 +1338,8 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
       })}</ul></div>}
       {!!parents.length && <div><strong>Required by</strong><ul>{parents.slice(0, relationshipsShown).map(parent => {
         const key = resolvedPackageKey(parent.target, parent.name, parent.version, parent.source);
-        return <li key={key}><button type="button" onClick={() => navigate(key)}>{parent.name} {parent.version}</button>
+        return <li key={key}><button type="button" onClick={() => navigate(key)}>{parent.name} {parent.version}{parent.direct !== undefined &&
+            (parent.direct ? " · Top-level" : " · Transitive")}</button>
           {parent.source && <> · {parent.source}</>}</li>;
       })}</ul></div>}
       {Math.max(requires.length, parents.length) > relationshipsShown &&
@@ -1347,7 +1349,8 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
     <ul>{matches.slice(0, shown).map(item => {
       const key = resolvedPackageKey(item.target, item.name, item.version, item.source);
       return <li key={key}>
-        <strong>{item.name}</strong> {item.version}{item.target && <> · {item.target}</>}{item.source && <> · {item.source}</>}
+        <strong>{item.name}</strong> {item.version}
+        {item.direct !== undefined && <> · {item.direct ? "Top-level" : "Transitive"}</>}{item.target && <> · {item.target}</>}{item.source && <> · {item.source}</>}
         {(item.dependencies?.length || requiredBy.has(key)) ? <>
           {" "}<button type="button" aria-expanded={selectedKey === key}
             aria-label={`Dependencies for ${item.name} ${item.version}${item.target ? ` on ${item.target}` : ""}${item.source ? ` from ${item.source}` : ""}`}

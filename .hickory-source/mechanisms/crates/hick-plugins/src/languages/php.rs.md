@@ -353,6 +353,7 @@ fn composer_installed(
     let versions: std::collections::BTreeMap<_, _> = packages.iter()
         .map(|package| (package.name.as_str(), package.version.as_str())).collect();
     let resolved = packages.iter().map(|package| ResolvedPackage {
+        direct: None,
         name: package.name.clone(),
         version: package.version.clone(),
         target: None,

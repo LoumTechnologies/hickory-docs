@@ -255,6 +255,10 @@ pub struct ResolvedPackageDependency {
 
 #[derive(Debug, serde::Serialize)]
 pub struct ResolvedPackage {
+    /// Whether this package is a dependency of the project itself in this restore target.
+    /// Providers without root-edge evidence omit the classification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
     pub name: String,
     pub version: String,
     pub target: Option<String>,

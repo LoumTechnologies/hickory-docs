@@ -3391,7 +3391,7 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     OutlinedTextField(query, { query = it; shown = 50 }, label = { Text("Search packages or targets") }, singleLine = true)
     val selected = trail.lastOrNull()
     if (selected != null) {
-        Text(selected.label, style = MaterialTheme.typography.titleSmall)
+        Text(reading.resolvedLabel(selected), style = MaterialTheme.typography.titleSmall)
         Row {
             if (trail.size > 1) TextButton(onClick = { trail = trail.dropLast(1) }) { Text("Back to package") }
             TextButton(onClick = { trail = emptyList() }) { Text("Close dependencies") }
@@ -3408,7 +3408,7 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
         }
         if (parents.isNotEmpty()) Text("Required by", fontSize = 12.sp)
         parents.take(relationshipLimit).forEach { parent ->
-            TextButton(onClick = { trail = trail.takeLast(99) + parent }) { Text(parent.label) }
+            TextButton(onClick = { trail = trail.takeLast(99) + parent }) { Text(reading.resolvedLabel(parent)) }
         }
         if (maxOf(children.size, parents.size) > relationshipLimit) {
             TextButton(onClick = { relationshipLimit += 50 }) { Text("Show more dependencies") }
@@ -3416,7 +3416,7 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     }
     if (matches.isEmpty()) Text("No matching resolved packages.", fontSize = 12.sp)
     matches.take(shown).forEach { item ->
-        TextButton(onClick = { trail = listOf(item) }) { Text(item.label) }
+        TextButton(onClick = { trail = listOf(item) }) { Text(reading.resolvedLabel(item)) }
     }
     if (matches.size > shown) TextButton(onClick = { shown += 50 }) { Text("Show more packages") }
 }
