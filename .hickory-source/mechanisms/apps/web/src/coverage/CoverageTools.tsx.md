@@ -142,7 +142,11 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const supported=coverageRunners.includes(language);
   const canDiscover = supported;
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
-  const canRerun = failed.length > 0 && selected?.language !== "go" && (selected?.language !== "bats" ||
+  const canRerunGo = selected?.language !== "go" || selected.source_state === "current" && failed.every(test =>
+    !!test.runner_name && /^[\p{L}\p{N}_]+$/u.test(test.runner_name) &&
+    selected.tests.filter(other => other.runner_name === test.runner_name).length === 1 &&
+    !selected.tests.some(other => other.runner_name?.startsWith(`${test.runner_name}/`)));
+  const canRerun = failed.length > 0 && canRerunGo && (selected?.language !== "bats" ||
     failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
     failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
@@ -181,7 +185,7 @@ scope and points Kotlin developers to their Gradle results.
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats lists case results after Run." : !canDiscover ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void discover(); }}>Discover runner cases</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.language === "go" ? "Failed-only reruns are unavailable for Go coverage." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
+      <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : !canRerunGo ? "Go reruns require current saved source and unique failed cases without recorded subtests." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>
 </storycode:copy>
 

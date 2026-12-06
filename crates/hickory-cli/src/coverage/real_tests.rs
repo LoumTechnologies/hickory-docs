@@ -248,6 +248,29 @@ func TestSibling(t *testing.T) {}
     assert!(selected["error"].is_null(), "{selected}");
     assert_eq!(selected["tests"].as_array().unwrap().len(), 1, "{selected}");
     assert_eq!(selected["tests"][0]["runner_name"], "TestChosen");
+
+    let rerun = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let rerun = finished(&root, rerun["id"].as_str().unwrap()).await;
+    assert!(rerun["error"].is_null(), "{rerun}");
+    assert_eq!(rerun["status"], "failed", "{rerun}");
+    assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
+    assert_eq!(rerun["tests"][0]["id"], cases[0]["id"]);
+    assert_eq!(rerun["evidence"]["report"]["files"]["app.go"]["lines"]["4"], 0, "{rerun}");
+
+    std::fs::write(root.join("go.mod"), "module example.org/coverage\n\ngo 1.22\n// changed\n").unwrap();
+    let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
+    assert!(refused.to_string().contains("original saved package sources"), "{refused}");
+
+    std::fs::write(root.join("external_test.go"), r#"package coverage_test
+import "testing"
+func TestChosen(t *testing.T) { t.Fatal("duplicate name") }
+"#).unwrap();
+    let duplicate = dispatch(&root, req(json!({"action":"run","path":".","language":"go","group":"selected"}))).await.unwrap();
+    let duplicate = finished(&root, duplicate["id"].as_str().unwrap()).await;
+    assert_eq!(duplicate["tests"].as_array().unwrap().len(), 2, "{duplicate}");
+    assert_ne!(duplicate["tests"][0]["id"], duplicate["tests"][1]["id"]);
+    let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":duplicate["id"]}))).await.unwrap_err();
+    assert!(refused.to_string().contains("test name is ambiguous"), "{refused}");
 }
 
 #[tokio::test]

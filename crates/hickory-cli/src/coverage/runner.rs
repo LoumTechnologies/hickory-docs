@@ -206,6 +206,7 @@ async fn collect(
     }
     scope.check(root).map_err(anyhow::Error::msg)?;
     if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
+    if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
     let output = execute_held(&plan.argv, project, Some(stop),Some(held),artifact_path).await?;
     record.output = output.text;
     record.exit_code = output.code;
@@ -243,7 +244,8 @@ async fn collect(
         }
         if let Some(expected) = &plan.expected_case_ids {
             let actual = record.tests.iter().map(|case| case.id.clone()).collect::<std::collections::BTreeSet<_>>();
-            ensure!(actual.len() == record.tests.len() && actual == *expected,
+            ensure!(actual.len() == record.tests.len() && actual == *expected
+                && record.tests.iter().all(|case| matches!(case.status.as_str(), "passed" | "failed" | "skipped")),
                 "Exact collector results differ from the selected cases; partial observed results are retained");
         }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}

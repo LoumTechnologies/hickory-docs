@@ -2,12 +2,25 @@ use super::*;
 /// Private output is independent of the workspace path. Cleanup refuses a
 /// replacement directory, so finishing a run never deletes foreign artifacts.
 #[derive(Debug)]
-pub(super) struct PrivateArtifacts { directory:Option<tempfile::TempDir>, identity:same_file::Handle, children:Vec<(PathBuf,same_file::Handle)> }
+pub(super) struct PrivateArtifacts { directory:Option<tempfile::TempDir>, identity:same_file::Handle, children:Vec<(PathBuf,same_file::Handle)>, executable:Option<(PathBuf,same_file::Handle)> }
 impl PrivateArtifacts {
- pub(super) fn new()->Result<Self>{let directory=tempfile::Builder::new().prefix("hickory-collector-").tempdir()?;let identity=same_file::Handle::from_path(directory.path())?;Ok(Self{directory:Some(directory),identity,children:vec![]})}
+ pub(super) fn new()->Result<Self>{let directory=tempfile::Builder::new().prefix("hickory-collector-").tempdir()?;let identity=same_file::Handle::from_path(directory.path())?;Ok(Self{directory:Some(directory),identity,children:vec![],executable:None})}
  pub fn path(&self)->&Path{self.directory.as_ref().unwrap().path()}
  pub fn child(&mut self,name:&str)->Result<PathBuf>{ensure!(Path::new(name).components().count()==1&&matches!(Path::new(name).components().next(),Some(std::path::Component::Normal(_))),"Invalid private collector directory");let path=self.path().join(name);std::fs::create_dir(&path)?;self.children.push((path.clone(),same_file::Handle::from_path(&path)?));Ok(path)}
- pub fn check(&self)->Result<()>{for(path,expected)in std::iter::once((self.path(),&self.identity)).chain(self.children.iter().map(|(path,identity)|(path.as_path(),identity))){let metadata=std::fs::symlink_metadata(path)?;ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink()&&same_file::Handle::from_path(path)?==*expected,"Private collector artifact directory changed; report authority is unavailable");}Ok(())}
+ pub fn hold_executable(&mut self, path: PathBuf) -> Result<()> {
+    self.check()?;
+    ensure!(path.parent() == Some(self.path()) && std::fs::symlink_metadata(&path)?.is_file(),
+        "Expected a physical test binary in the private collector directory");
+    self.executable = Some((path.clone(), same_file::Handle::from_path(&path)?));
+    self.check()
+ }
+ pub fn check(&self)->Result<()>{for(path,expected)in std::iter::once((self.path(),&self.identity)).chain(self.children.iter().map(|(path,identity)|(path.as_path(),identity))){let metadata=std::fs::symlink_metadata(path)?;ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink()&&same_file::Handle::from_path(path)?==*expected,"Private collector artifact directory changed; report authority is unavailable");}
+    if let Some((path, expected)) = &self.executable {
+        ensure!(std::fs::symlink_metadata(path)?.is_file() && same_file::Handle::from_path(path)? == *expected,
+            "Prepared coverage test binary changed");
+    }
+    Ok(())
+ }
  pub fn read(&self,path:&Path,limit:u64)->Result<String>{
   use std::io::Read;self.check()?;let canonical=self.path().canonicalize()?;let relative=path.strip_prefix(self.path()).or_else(|_|path.strip_prefix(&canonical))?;let parts=relative.components().map(|part|match part{std::path::Component::Normal(value)=>Ok(value),_=>bail!("Unsafe private collector report path")}).collect::<Result<Vec<_>>>()?;ensure!(!parts.is_empty(),"Collector report file required");
   #[cfg(unix)] let file={use std::{ffi::CString,os::{fd::{AsRawFd,FromRawFd},unix::ffi::OsStrExt}};let mut parent=self.identity.as_file().try_clone()?;let mut walked=PathBuf::new();for(index,part)in parts.iter().enumerate(){let name=CString::new(part.as_bytes())?;let leaf=index+1==parts.len();let flags=libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_CLOEXEC|if leaf{0}else{libc::O_DIRECTORY};let descriptor=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),flags)};ensure!(descriptor>=0,"Cannot read original private collector artifact: {}",std::io::Error::last_os_error());let opened=unsafe{std::fs::File::from_raw_fd(descriptor)};walked.push(part);if !leaf{if let Some((_,expected))=self.children.iter().find(|(path,_)|path==&self.path().join(&walked)){ensure!(same_file::Handle::from_file(opened.try_clone()?)?==*expected,"Private collector report parent was substituted");}}parent=opened;}parent};

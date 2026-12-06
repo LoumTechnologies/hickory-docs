@@ -80,6 +80,12 @@ native test outcomes with block-start reachability and keeps the full Go
 profile. With a matching saved author, those locations open in Markdown.
 Go's list mode builds the package and can execute initialization code.
 
+Go failed-only coverage replay compiles the original saved package and checks
+the instrumented binary's listing before running it. It supports unique
+top-level failures without recorded subtests and keeps the original run
+available. Changed saved sources or duplicate native names require a new
+package run.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

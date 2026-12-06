@@ -169,6 +169,9 @@ pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
+ if current.language == "go" {
+     return prepare_go(root, project, current, previous, &scope).await;
+ }
  if uses_bats_kcov(&current.language) {
      return prepare_bats(root, project, current, previous, &scope).await;
  }
@@ -199,6 +202,74 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  };
  scope.check(root).map_err(anyhow::Error::msg)?;ensure!(snapshot(root)?==current.identity.source_hashes,"Saved source changed after failed-case selection; refresh and retry");Ok(result)
 }
+// Go's JSON events carry native names but no declaring file. Reuse the
+// original source snapshot so a name cannot silently switch test packages.
+async fn prepare_go(
+    root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    scope: &crate::serve::resource_inputs::RootIdentity,
+) -> Result<commands::Plan> {
+    ensure!(previous.identity.collector == "go-coverprofile" && previous.status == "failed"
+        && !previous.source_changed_during_run && previous.identity.source_hashes == current.identity.source_hashes,
+        "Go failed-only replay requires the original saved package sources. Run the current package for new evidence.");
+    let package = results::go_package(&previous.output)?;
+    let mut names = std::collections::BTreeSet::new();
+    for case in previous.tests.iter().filter(|case| case.status == "failed") {
+        let name = case.runner_name.as_ref().context("Go failure lacks a native name")?;
+        ensure!(name.len() <= 256 && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+            && !previous.tests.iter().any(|other| other.runner_name.as_deref().is_some_and(|child| {
+                child.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))
+            })), "Exact Go failed-only replay requires top-level cases without recorded subtests");
+        ensure!(previous.tests.iter().filter(|other| other.runner_name.as_deref() == Some(name)).count() == 1
+            && names.insert(name.clone()), "The failed Go test name is ambiguous");
+    }
+    ensure!(!names.is_empty() && names.len() <= 128, "Exact Go reruns require one to 128 failed test names");
+    let filter = format!("^({})$", names.iter().map(|name| regex::escape(name)).collect::<Vec<_>>().join("|"));
+    let mut plan = commands::automated(root, project, current, &[])?;
+    let artifacts = plan.artifacts.as_mut().context("Go reruns require a private collector directory")?;
+    let scratch = artifacts.path().to_owned();
+    let coverage = artifacts.child("go-coverage-data")?;
+    let binary = scratch.join(format!("go-tests{}", std::env::consts::EXE_SUFFIX));
+    let held = std::fs::File::open(project)?;
+    ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(project)?,
+        "Go package directory changed before selection");
+    let execute = |argv: Vec<String>| {
+        let held = &held;
+        let scratch = &scratch;
+        async move {
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            let observed = runner::execute_held(&argv, project, None, Some(held), Some(scratch)).await?;
+            ensure!(observed.code == Some(0), "Go failed-case preparation failed: {}", observed.text);
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            Ok::<_, anyhow::Error>(observed.text)
+        }
+    };
+    let current_package = execute(["go", "list", "-overlay=", "-f", "{{.ImportPath}}", "."]
+        .into_iter().map(str::to_owned).collect()).await?;
+    ensure!(current_package.trim() == package, "The original Go package import path changed");
+    let executable = binary.to_str().context("Go test binary path must be UTF-8")?;
+    execute(["go", "test", "-c", "-overlay=", "-cover", "-covermode=set", "-o", executable, "."]
+        .into_iter().map(str::to_owned).collect()).await?;
+    artifacts.hold_executable(binary.clone())?;
+    let coverdir = format!("-test.gocoverdir={}", coverage.display());
+    let listing = execute(vec![executable.into(), format!("-test.list={filter}")]).await?;
+    artifacts.check()?;
+    // Listing runs without coverage counters so the run starts fresh. An
+    // instrumented binary can report this warning during listing.
+    let listed = listing.lines().map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "warning: GOCOVERDIR not set, no coverage data emitted")
+        .collect::<Vec<_>>();
+    ensure!(listed.len() == names.len() && listed.iter().copied().collect::<std::collections::BTreeSet<_>>() == names.iter().map(String::as_str).collect(),
+        "The compiled Go test filter did not list exactly the failed cases");
+    ensure!(snapshot(root)? == current.identity.source_hashes, "Saved source changed after Go selection; refresh and retry");
+    plan.argv = vec!["go".into(), "tool".into(), "test2json".into(), "-p".into(), package.clone(),
+        executable.into(), "-test.v=test2json".into(), "-test.count=1".into(), format!("-test.run={filter}"),
+        coverdir, format!("-test.coverprofile={}", plan.report.display())];
+    plan.expected_case_ids = Some(names.iter().map(|name| results::go_case_id(&package, name, 1)).collect());
+    current.argv = plan.argv.clone();
+    current.notes = format!("Failed-only rerun of {} using one compiled Go package", previous.id);
+    Ok(plan)
+}
+
 // Bats applies one regular expression to every file. Prove that each
 // file admits exactly its own selections before using the combined filter.
 async fn prepare_bats(

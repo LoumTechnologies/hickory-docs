@@ -52,10 +52,15 @@ pub(super) fn go_package(text: &str) -> Result<String> {
     Ok(packages.into_iter().next().unwrap())
 }
 
+pub(super) fn go_case_id(package: &str, name: &str, occurrence: usize) -> String {
+    format!("{package}::{name}::{occurrence}")
+}
+
 fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
     let package = go_package(text)?;
     let mut tests: Vec<TestResult> = Vec::new();
     let mut active = BTreeMap::<String, usize>::new();
+    let mut occurrences = BTreeMap::<String, usize>::new();
     for event in go_events(text).filter(|event| event["Package"] == package) {
         let Some(name) = event["Test"].as_str() else { continue; };
         match event["Action"].as_str() {
@@ -63,7 +68,9 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
                 ensure!(tests.len() < 4096, "Go run exceeded 4096 observed tests");
                 ensure!(!active.contains_key(name), "Overlapping Go results have the same native name");
                 active.insert(name.into(), tests.len());
-                let mut case = test(format!("{package}::{name}::{}", tests.len() + 1), "unknown", String::new(), None, None, metadata);
+                let occurrence = occurrences.entry(name.into()).or_default();
+                *occurrence += 1;
+                let mut case = test(go_case_id(&package, name, *occurrence), "unknown", String::new(), None, None, metadata);
                 case.labels = metadata.tests.get(name).cloned().unwrap_or_default();
                 case.runner_name = Some(name.into());
                 tests.push(case);
