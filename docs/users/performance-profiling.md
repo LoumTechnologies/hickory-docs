@@ -43,7 +43,8 @@ In a browser heap report, choose **Object type** or the measurement column
 heading to sort the table. Choose the heading again to reverse the order.
 
 To inspect why an object type remains live, select **Paths to GC roots** beside
-the type in a browser heap report that has its original `.gcdump`. Hickory
+the type in a heap report that has its original `.gcdump`. On Apple and
+Android, open **Inspect heap type** on the row to find this action. Hickory
 searches the recorded object graph and shows up to eight distinct example
 paths. This requires the .NET 10 SDK and a global or tool-path installation of
 `dotnet-gcdump` on the engine host's PATH.

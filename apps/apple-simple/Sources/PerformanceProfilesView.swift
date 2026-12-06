@@ -30,6 +30,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
         let rows: [Row]
     }
     struct Report: Decodable { let threads: [Scope]; let format: String? }
+    struct Recording: Decodable { let name: String }
     struct Mapping: Decodable { let path: String; let line: Int }
     struct Environment: Decodable { let stop_requested: Bool?; let preferred_scope: Int? }
 
@@ -39,6 +40,7 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let source_state: String
     let source_changed: Bool
     let call_tree_available: Bool?
+    let recording: Recording?
     let identity: Identity
     let environment: Environment?
     let report: Report?
@@ -785,6 +787,85 @@ private enum PerformanceCaptureKind { case project, service, process }
     private func cost(_ value: Double?) -> String { value.map { String($0) } ?? "unavailable" }
 }
 
+private enum HeapDetail: String, CaseIterable {
+    case paths = "heap-paths"
+    case retained = "heap-retained-size"
+
+    var label: String { self == .paths ? "Paths to GC roots" : "Retained size" }
+}
+
+private struct HeapDetailResult: Decodable {
+    let run: String
+    let type: String
+    let paths: [[String]]?
+    let truncated: Bool?
+    let instances: UInt64?
+    let shallow_bytes: UInt64?
+    let retained_bytes: UInt64?
+}
+
+@MainActor private struct HeapDetailView: View {
+    let engine: Engine
+    let run: String
+    let type: String
+    let current: () -> Bool
+    @State private var detail: HeapDetail?
+    @State private var loaded: (HeapDetail, HeapDetailResult)?
+    @State private var error: String?
+
+    var body: some View {
+        Menu("Inspect heap type") {
+            ForEach(HeapDetail.allCases, id: \.self) { mode in
+                Button(mode.label) {
+                    detail = mode
+                    loaded = nil
+                    error = nil
+                }.disabled(detail == mode)
+            }
+        }.task(id: detail) { await load() }
+        if let detail {
+            Button("Hide heap details") {
+                self.detail = nil
+                loaded = nil
+                error = nil
+            }
+            if let error {
+                Text(error)
+            } else if let (mode, result) = loaded, mode == detail {
+                if let paths = result.paths, mode == .paths {
+                    if paths.isEmpty { Text("No paths found in the recorded graph.") }
+                    ForEach(paths.indices, id: \.self) { index in
+                        Text(paths[index].joined(separator: " → "))
+                    }
+                    if result.truncated == true { Text("Search reached its path or traversal limit.") }
+                } else if let instances = result.instances, let shallow = result.shallow_bytes,
+                          let retained = result.retained_bytes {
+                    Text("\(instances.formatted()) reachable instances · \(shallow.formatted()) shallow bytes · \(retained.formatted()) retained bytes")
+                }
+            } else {
+                ProgressView(detail.label)
+            }
+        }
+    }
+
+    private func load() async {
+        guard let mode = detail, current() else { return }
+        do {
+            let result: HeapDetailResult = try await engine.request("POST", "/api/performance",
+                body: ["action": mode.rawValue, "id": run, "object_type": type])
+            guard current(), !Task.isCancelled, detail == mode else { return }
+            guard exactUTF8(result.run, run), exactUTF8(result.type, type),
+                  mode == .paths ? result.paths != nil : (result.instances != nil &&
+                    result.shallow_bytes != nil && result.retained_bytes != nil) else {
+                throw EngineError(message: "The engine returned different heap details.")
+            }
+            loaded = (mode, result)
+        } catch {
+            if current(), !Task.isCancelled, detail == mode { self.error = error.localizedDescription }
+        }
+    }
+}
+
 @MainActor private struct ProfileCallTreeView: View {
     let engine: Engine
     let scope: PerformanceScopeChoice
@@ -1067,6 +1148,10 @@ private enum PerformanceCaptureKind { case project, service, process }
                     Text(row.frame.name)
                     if run.report?.format == "dotnet-heapstat" {
                         Text("\(row.self_weight.formatted()) \(scope.unit)").font(.caption)
+                        if run.recording?.name.hasSuffix(".gcdump") == true {
+                            HeapDetailView(engine: engine, run: run.id, type: row.frame.name,
+                                current: { current && selection == run.id }).id(run.id + ":" + row.frame.name)
+                        }
                     } else {
                         Text("Self \(row.self_weight) · inclusive \(row.inclusive_weight)").font(.caption)
                         Text("Samples \(count(row.samples)) · calls \(count(row.total_calls)) / \(count(row.primitive_calls))").font(.caption)

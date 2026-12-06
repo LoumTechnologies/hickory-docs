@@ -208,6 +208,20 @@ class PerformanceProfilesTest {
         }
     }
 
+    @Test(timeout = 90000) fun inspectsRecordedManagedHeapThroughRealEngine() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_HEAP_ORIGIN")
+        val run = System.getenv("HICKORY_ANDROID_HEAP_RUN")
+        val type = System.getenv("HICKORY_ANDROID_HEAP_TYPE")
+        org.junit.Assume.assumeNotNull(origin, run, type)
+        val engine = Engine(origin!!)
+        val paths = engine.heapDetail(run!!, type!!, HeapDetail.Paths).getJSONArray("paths")
+        assertTrue(paths.length() > 0)
+        assertEquals(type, paths.getJSONArray(0).let { it.getString(it.length() - 1) })
+        val retained = engine.heapDetail(run, type, HeapDetail.Retained)
+        assertTrue(retained.getLong("instances") > 0)
+        assertTrue(retained.getLong("retained_bytes") > retained.getLong("shallow_bytes"))
+    }
+
     @Test(timeout = 90000) fun opensDiscoveredNodeManifestAndRevealsMappedTypeScript() = runBlocking {
         val origin = System.getenv("HICKORY_ANDROID_NODE_PROFILE_ORIGIN")
         org.junit.Assume.assumeNotNull(origin)

@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -651,6 +652,84 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
 
+internal enum class HeapDetail(val action: String, val label: String) {
+    Paths("heap-paths", "Paths to GC roots"),
+    Retained("heap-retained-size", "Retained size"),
+}
+
+internal suspend fun Engine.heapDetail(run: String, type: String, detail: HeapDetail): JSONObject {
+    val reply = request("POST", "/api/performance", JSONObject()
+        .put("action", detail.action).put("id", run).put("object_type", type))
+    check(reply.optString("run") == run && reply.optString("type") == type) {
+        "The engine returned different heap details."
+    }
+    when (detail) {
+        HeapDetail.Paths -> reply.getJSONArray("paths")
+        HeapDetail.Retained -> {
+            reply.getLong("instances")
+            reply.getLong("shallow_bytes")
+            reply.getLong("retained_bytes")
+        }
+    }
+    return reply
+}
+
+@Composable
+private fun HeapDetailView(engine: Engine, run: String, type: String, current: () -> Boolean) {
+    var expanded by remember(run, type) { mutableStateOf(false) }
+    var detail by remember(run, type) { mutableStateOf<HeapDetail?>(null) }
+    var result by remember(run, type) { mutableStateOf<JSONObject?>(null) }
+    var error by remember(run, type) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(engine, run, type, detail) {
+        val requested = detail ?: return@LaunchedEffect
+        if (!current()) return@LaunchedEffect
+        try {
+            val reply = engine.heapDetail(run, type, requested)
+            coroutineContext.ensureActive()
+            if (current() && detail == requested) result = reply
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            coroutineContext.ensureActive()
+            if (current() && detail == requested) error = failure.message ?: "Could not read heap details."
+        }
+    }
+
+    Box {
+        TextButton(onClick = { expanded = true }) { Text("Inspect heap type") }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            HeapDetail.entries.forEach { mode ->
+                DropdownMenuItem(text = { Text(mode.label) }, enabled = detail != mode, onClick = {
+                    expanded = false
+                    detail = mode
+                    result = null
+                    error = null
+                })
+            }
+        }
+    }
+    val mode = detail ?: return
+    TextButton(onClick = { detail = null; result = null; error = null }) { Text("Hide heap details") }
+    val report = result
+    val failure = error
+    when {
+        failure != null -> Text(failure)
+        report == null -> Text("${mode.label}…")
+        mode == HeapDetail.Paths -> {
+            val paths = report.getJSONArray("paths")
+            if (paths.length() == 0) Text("No paths found in the recorded graph.")
+            for (index in 0 until paths.length()) {
+                val path = paths.getJSONArray(index)
+                Text((0 until path.length()).joinToString(" → ") { path.getString(it) })
+            }
+            if (report.optBoolean("truncated")) Text("Search reached its path or traversal limit.")
+        }
+        else -> Text("${report.getLong("instances")} reachable instances · " +
+            "${report.getLong("shallow_bytes")} shallow bytes · ${report.getLong("retained_bytes")} retained bytes")
+    }
+}
+
 @Composable
 private fun ProfileCallTreeView(
     workspace: Workspace, engine: Engine, scope: ProfileScopeChoice, run: JSONObject,
@@ -927,6 +1006,10 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                         Text(frame.optString("name"))
                         if (selected.optJSONObject("report")?.optString("format") == "dotnet-heapstat") {
                             Text("${row.quantity("self_weight")} ${scope.optString("unit")}")
+                            if (selected.optJSONObject("recording")?.optString("name")?.endsWith(".gcdump") == true) {
+                                val runId = selected.getString("id")
+                                HeapDetailView(engine, runId, frame.getString("name")) { current() && selection == runId }
+                            }
                         } else {
                             Text("Self ${row.quantity("self_weight")} · inclusive ${row.quantity("inclusive_weight")}")
                             Text("Samples ${row.quantity("samples")} · calls ${row.quantity("total_calls")}")
