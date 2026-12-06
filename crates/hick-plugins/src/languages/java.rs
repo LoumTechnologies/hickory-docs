@@ -102,7 +102,11 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
-                artifact_commands: &[],
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: |_| true,
+                    command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Pack),
+                }],
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
             }),
@@ -178,7 +182,11 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build)),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
-                artifact_commands: &[],
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: |_| true,
+                    command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Pack),
+                }],
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
                 diagnostics: gradle_build_diagnostics,
                 source_extensions: &["java", "kt", "kts"],
@@ -305,7 +313,9 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         ProjectBuildOperation::Build => &["compile"],
         ProjectBuildOperation::Rebuild => &["clean", "compile"],
         ProjectBuildOperation::Clean => &["clean"],
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => anyhow::bail!("Maven artifact commands are unavailable through project builds"),
+        // Stop at packaging so subsequent install and deploy phases are not selected.
+        ProjectBuildOperation::Pack => &["package"],
+        ProjectBuildOperation::Publish => anyhow::bail!("Maven Publish is unavailable through project builds"),
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
@@ -843,7 +853,8 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
     match operation {
         ProjectBuildOperation::Build => argv.push("build".into()),
         ProjectBuildOperation::Clean => argv.push("clean".into()),
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => anyhow::bail!("Gradle artifact commands are unavailable through project builds"),
+        ProjectBuildOperation::Pack => argv.push("assemble".into()),
+        ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())
@@ -945,11 +956,12 @@ mod tests {
         assert_eq!(plan.cwd, root);
         assert_eq!(plan.argv, ["mvn", "--batch-mode", "-Dstyle.color=never", "--file",
             root.join(selected).to_str().unwrap(), "compile"]);
-        assert!(reading.can_rebuild && reading.can_clean);
+        assert!(reading.can_rebuild && reading.can_clean && reading.can_pack);
         let command = |operation| project_members_build_operation(&root, selected, &reading.manifest_hash, None, operation);
         for (operation, phases) in [
             (ProjectBuildOperation::Clean, &["clean"][..]),
             (ProjectBuildOperation::Rebuild, &["clean", "compile"][..]),
+            (ProjectBuildOperation::Pack, &["package"][..]),
         ] {
             let action = command(operation).unwrap();
             assert_eq!(action.cwd, root);
@@ -961,11 +973,11 @@ mod tests {
         assert!(reading.members.is_empty() && reading.can_build && !reading.can_edit_members);
         assert!(project_members_build(&root, standalone, &reading.manifest_hash, None).is_ok());
         std::fs::write(&child, "<project><modules><module>../../outside</module></modules></project>").unwrap();
-        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack] {
             assert!(command(operation).is_err());
         }
         std::fs::write(root.join(selected), format!("{source}\n")).unwrap();
-        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild, ProjectBuildOperation::Pack] {
             assert!(command(operation).is_err());
         }
     }
@@ -992,11 +1004,13 @@ mod tests {
         std::fs::write(root.join(settings), source).unwrap();
         let reading = project_membership(&root, settings).unwrap();
         assert_eq!(reading.members, ["workspace/app/build.gradle.kts", "workspace/libs/core/build.gradle"]);
+        assert!(reading.can_pack);
         let directory = root.join("workspace");
         for (operation, args) in [
             (ProjectBuildOperation::Build, &["build"][..]),
             (ProjectBuildOperation::Clean, &["clean"][..]),
             (ProjectBuildOperation::Rebuild, &["--rerun-tasks", "build"][..]),
+            (ProjectBuildOperation::Pack, &["assemble"][..]),
         ] {
             let plan = project_members_build_operation(&root, settings, &reading.manifest_hash, None, operation).unwrap();
             assert_eq!(plan.cwd, directory);
