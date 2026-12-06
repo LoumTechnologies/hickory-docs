@@ -77,7 +77,12 @@ struct WorkspaceCommandButton:View {
         case "file.close":button.keyboardShortcut("w")
         case "edit.find":button.keyboardShortcut("f")
         case "shell.search":button.keyboardShortcut("p")
+        #if os(macOS)
+        case "editor.complete":button.keyboardShortcut(.space,modifiers:.control)
+        case "editor.signature":button.keyboardShortcut(.space,modifiers:[.command,.shift])
+        #else
         case "editor.tools":button.keyboardShortcut(.space,modifiers:.control)
+        #endif
         case "editor.cursorBelow":button.keyboardShortcut(.downArrow,modifiers:[.command,.option])
         case "editor.cursorAbove":button.keyboardShortcut(.upArrow,modifiers:[.command,.option])
         default:button

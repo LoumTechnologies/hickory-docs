@@ -3,7 +3,9 @@
 
 For maintainers changing workspace services independently of the editor renderer.
 
-Bind command IDs to existing workspace operations at the UI boundary. Source/save/refactoring methods remain the authoritative implementations. A fresh context getter reads the current buffer and navigation trail when a retained command executes. Window and connection actions are supplied by the scene/activity rather than stored in the workspace, avoiding an activity lifetime or window API in the model. The same command values feed menus and Search Everywhere.
+Bind command IDs to existing workspace operations at the UI boundary. Source/save/refactoring methods remain the authoritative implementations. A fresh context getter reads the current buffer and navigation trail when a retained command executes. Window and connection actions are supplied by the scene/activity rather than stored in the workspace, avoiding an activity lifetime or window API in the model. The same command values feed menus and Search Everywhere. On Mac, asking for
+completions or parameter hints focuses the mounted source and opens its local
+popup. Language tools remains the entry point for inspecting the document.
 
 <ui:copy id="simple-workspace-command-adapters-apple">
 import Foundation
@@ -21,7 +23,12 @@ extension Workspace {
             "workspace.undo":{self.changes.open("undo",workspace:self)},"workspace.redo":{self.changes.open("redo",workspace:self)},
             "document.attribution":{if let path=self.currentBuffer?.file.path{self.gitAttribution.close();self.gitAttribution=GitAttributionModel(path:path);self.showReview=false;self.showHistory=false;self.showAttribution=true}},"workspace.review":{self.showAttribution=false;self.showHistory=false;self.showReview=true},"workspace.history":{self.showAttribution=false;self.gitHistory.close();self.gitHistory=GitHistoryModel(request:.log(nil));self.showReview=false;self.showHistory=true},"document.history":{self.showAttribution=false;self.gitHistory.close();self.gitHistory=GitHistoryModel(request:.log(self.currentBuffer?.file.path));self.showReview=false;self.showHistory=true},"workspace.coverage":{self.showCoverage=true},"workspace.recovery":{self.showRecovery=true},"workspace.construction":{self.showConstruction=true},"workspace.tests":{self.showTests=true},"workspace.problems":{self.showProblems=true},"workspace.analysis":{self.showAnalysis=true},"problem.next":{Task {await self.navigateProblem(1)}},"problem.previous":{Task {await self.navigateProblem(-1)}},
             "navigation.back":{Task {await self.navigateHistory(-1)}},"navigation.forward":{Task {await self.navigateHistory(1)}},
-            "editor.tools":{Task {await self.currentBuffer?.language?.inspect()};Task {await self.currentBuffer?.language?.complete()}},
+            "editor.tools": {
+                Task { await self.currentBuffer?.language?.inspect() }
+                #if os(iOS)
+                Task { await self.currentBuffer?.language?.complete() }
+                #endif
+            },
             "editor.undo":{_ = self.currentBuffer?.undoSource?()},"editor.redo":{_ = self.currentBuffer?.redoSource?()},
             "editor.snippetNext":{_ = self.currentBuffer?.snippets.move(1)},"editor.snippetPrevious":{_ = self.currentBuffer?.snippets.move(-1)},"editor.snippetFinish":{_ = self.currentBuffer?.snippets.finish()},"editor.snippetChoices":{self.currentBuffer?.showSnippetTools=true},
             "editor.rectangle":{self.currentBuffer?.selectRectangle()},"editor.cursorBelow":{self.currentBuffer?.addCursor(1)},"editor.cursorAbove":{self.currentBuffer?.addCursor(-1)},
@@ -31,8 +38,17 @@ extension Workspace {
         if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
             handlers["file.newProject"] = { self.showProviderProject = true }
         }
+        var descriptors = SimpleCommandCatalog.descriptors
+        #if os(macOS)
+        descriptors += [
+            CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable"),
+            CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor"),
+        ]
+        handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }
+        handlers["editor.signature"] = { _ = self.currentBuffer?.showCaretSignature?() }
+        #endif
         handlers.merge(ui){_,new in new}
-        return workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers)
+        return workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers,descriptors:descriptors)
     }
     func openEverywhere(_ target:SearchTarget,commands:[WorkspaceCommand]) async {
         if let id=target.commandID {

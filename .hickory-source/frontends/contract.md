@@ -5464,6 +5464,25 @@ bytes, inode and modification time. See
 and
 `target/parity-rendered-android.sgYIt7/continuation-receipts/final-android-_u1dxqit/clangd-hierarchy/rendered-android-clangd-hierarchy.json`.
 
+## Request language help at the Mac caret
+
+A typed provider trigger such as the period after `Product("Notebook", 800)`
+in the Python playground requests members for the draft at the caret.
+**Show Completions** opens the same compact list explicitly. Keep typing to
+narrow results, use Up or Down to choose, Enter or Tab to apply and Escape to
+close. Focus and the source viewport stay in the editor. Typing an opening
+parenthesis or invoking **Show Parameter Hints** displays the signature in its
+own popup. **Language tools** continues to expose document inspection.
+
+The [Mac caret popup](apps/apple-simple/Sources/NativeEditor.swift.md#offer-language-suggestions-at-the-mac-caret)
+uses the same source-bound completion and acceptance mechanisms on both Mac
+editor surfaces. Its requests and edit authority expire with their source,
+selection and provider identities. A mounted AppKit witness verifies typed
+and explicit requests, current-caret filtering, keyboard navigation, focus
+and viewport retention with controlled replies. Existing AppKit and Rust
+acceptance witnesses cover guarded edits and undo. These checks do not
+establish physical keyboard or assistive-technology acceptance.
+
 ## Retained completion provider context
 
 Completion offers now use the same installed source/ownership revision model as actions and type relationships. Each token retains the actual producing child, original query cursor and standards-expanded provider item. List defaults materialize explicit edits and opaque data before retention; caller mutations cannot select another provider or alter its payload. Resolution handles eager providers without an unsupported RPC, retains complete import edits and refuses stale/foreign artifacts or late source changes. Only known edit fields are projected, so range-shaped opaque data remains untouched. Primary replacements must contain the original cursor on one line; exact source projection refuses edits crossing fragments or authored owners.

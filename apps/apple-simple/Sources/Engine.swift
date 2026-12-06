@@ -932,7 +932,9 @@ struct NativeDependencyReading: Equatable {
             }
         }
         let current = epoch
+        #if os(iOS)
         let completionAtChange = completionID
+        #endif
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard let self, !Task.isCancelled, self.epoch == current else { return }
@@ -947,10 +949,12 @@ struct NativeDependencyReading: Equatable {
             self.sync()
             if self.showingSuggestions {
                 Task { [weak self] in await self?.inspect() }
+                #if os(iOS)
                 Task { [weak self] in
                     guard let self, self.showingSuggestions, self.completionID == completionAtChange else { return }
                     await self.complete()
                 }
+                #endif
             }
             guard let source = self.buffer?.text else { return }
             for attempt in 0..<5 {
@@ -1154,9 +1158,14 @@ struct NativeDependencyReading: Equatable {
         guard epoch==identity,exactUTF8(buffer.text,source),buffer.selection==selection else{throw EngineError(message:"Source, selection or provider changed. Prepare actions again.")}
         guard let value=result as? [String:Any],value["title"] is String else{throw EngineError(message:"Provider did not resolve this action. Prepare actions again.")};return value
     }
-    func complete(fetch: (([String:Any]) async throws -> Any)? = nil) async {
-        showingSuggestions = true
-        guard let buffer, !buffer.readOnly else { return }
+    @discardableResult
+    func complete(fetch: (([String:Any]) async throws -> Any)? = nil,
+                  atCaret: Bool = false, trigger: String? = nil) async -> [NativeCompletion]? {
+        if !atCaret { showingSuggestions = true }
+        guard let buffer, !buffer.readOnly else { return nil }
+        func message(_ value: String) {
+            if atCaret { caretCompletionMessage = value } else { status = value }
+        }
         sync()
         let source = buffer.text, selection = buffer.selection, connectionEpoch = epoch
         let revision = buffer.sourceEditIdentity, selectionRevision = buffer.selectionIdentity, id = UUID()
@@ -1168,28 +1177,31 @@ struct NativeDependencyReading: Equatable {
         }
         completionID = id
         let waiting = "Updating completions; showing last received results…"
-        status = waiting
+        message(waiting)
         do {
             // The bridge prepares virtual files asynchronously after full-text sync.
             // Keep the popup responsive while typing settles; never use an obsolete position.
             try await Task.sleep(for: .milliseconds(350))
-            guard current() else { return }
-            let params: [String:Any] = ["textDocument": ["uri": uri],
+            guard current(), !Task.isCancelled else { return nil }
+            var params: [String:Any] = ["textDocument": ["uri": uri],
                 "position": languagePosition(source, selection.location),
                 "transform_program_versions": supportedSnippetTransformPrograms]
+            if let trigger { params["context"] = ["triggerKind": 2, "triggerCharacter": trigger] }
             let result: Any
             if let fetch {
                 result = try await fetch(params)
             } else {
                 result = try await request("hick/completion", params)
             }
-            guard current() else { return }
+            guard current(), !Task.isCancelled else { return nil }
             if result is NSNull {
-                if status == waiting {
-                    status = suggestions.isEmpty ? "No completions received. Request completions again."
-                        : "Showing last received completions. Request completions again."
+                if atCaret {
+                    message("No completions received")
+                } else if status == waiting {
+                    message(suggestions.isEmpty ? "No completions received. Request completions again."
+                        : "Showing last received completions. Request completions again.")
                 }
-                return
+                return nil
             }
             let items = completionItems(result)
             let prefix=completionPrefix(source,at:selection.location)
@@ -1201,13 +1213,38 @@ struct NativeDependencyReading: Equatable {
                 fresh.append(NativeCompletion(id:index,label:label,detail:item["detail"] as? String ?? "Language server",range:range,insert:item["insertText"] as? String ?? label,source:source,selection:selection,original:item,sourceIdentity:revision,selectionIdentity:selectionRevision))
                 if fresh.count >= 100 { break }
             }
+            if atCaret {
+                message(fresh.isEmpty ? "No completions here" : "")
+                // Keep the provider's relative order within each group. Private
+                // Python members stay reachable without hiding public fields.
+                return fresh.filter { !$0.label.hasPrefix("__") } + fresh.filter { $0.label.hasPrefix("__") }
+            }
             suggestions = fresh
-            status = suggestions.isEmpty ? "No supported completions at this position. Open Language tools for setup or retry." : "LSP · \(suggestions.count) completions"
+            message(suggestions.isEmpty ? "No supported completions at this position. Open Language tools for setup or retry." : "LSP · \(suggestions.count) completions")
+            return fresh
         } catch is CancellationError {
-            return
+            return nil
         } catch {
-            if current() { status = "Completion unavailable: \(error.localizedDescription)" }
+            if current(), !Task.isCancelled { message("Completion unavailable: \(error.localizedDescription)") }
+            return nil
         }
+    }
+    private(set) var caretCompletionMessage = ""
+    func caretSignature() async -> String? {
+        guard let buffer else { return nil }
+        sync()
+        let source = buffer.text, epoch = self.epoch
+        let revision = buffer.sourceEditIdentity, selection = buffer.selectionIdentity
+        let params: [String: Any] = ["textDocument": ["uri": uri],
+                                     "position": languagePosition(source, buffer.selection.location)]
+        do {
+            let raw = try await request("textDocument/signatureHelp", params) as? [String: Any]
+            guard !Task.isCancelled, self.epoch == epoch, buffer.language === self,
+                  buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection,
+                  let signatures = raw?["signatures"] as? [[String: Any]], !signatures.isEmpty else { return nil }
+            let active = raw?["activeSignature"] as? Int ?? 0
+            return signatures[signatures.indices.contains(active) ? active : 0]["label"] as? String
+        } catch { return nil }
     }
     var completionNotice=""
     private var acceptingCompletion=UUID()

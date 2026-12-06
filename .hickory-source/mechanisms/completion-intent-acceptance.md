@@ -21,7 +21,105 @@ import XCTest
  }
 }
 </ui:copy>
-<ui:file path="apps/apple-simple/Tests/CompletionIntentTests.swift"><ui:paste select="#completion-intent-apple-tests"/></ui:file>
+The Mac caret witness mounts an AppKit editor and observes its actual selection
+and viewport. A controlled provider records the difference between a typed
+period and an explicit request, so the same member list can be exercised
+without a locally installed language server. Separate geometry cases cover
+the fallback above the caret and the height available in a short viewport.
+
+<ui:copy id="mac-caret-language-tests">
+
+#if os(macOS)
+import AppKit
+
+@MainActor final class MacCaretCompletionTests: XCTestCase {
+    func testCaretPopupFitsEitherSideAndKeepsVisibleRowsInAShortViewport() throws {
+        let viewport = CGRect(x: 0, y: 0, width: 360, height: 200)
+        let size = CGSize(width: 326, height: 174)
+        var caret = CGRect(x: 340, y: 9, width: 1, height: 14)
+        let below = try XCTUnwrap(macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: true))
+        XCTAssertEqual(below.minY, caret.maxY + 3)
+        XCTAssertEqual(below.maxX, 357)
+
+        caret.origin.y = 176
+        let above = try XCTUnwrap(macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: true))
+        XCTAssertEqual(above.maxY, caret.minY - 3)
+
+        caret.origin.y = 96
+        let clipped = try XCTUnwrap(macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: true))
+        XCTAssertGreaterThan(clipped.height, 30)
+        XCTAssertLessThan(clipped.height, size.height)
+        XCTAssertNil(macCaretPopupFrame(caret: caret.offsetBy(dx: 0, dy: 200), viewport: viewport, size: size, flipped: true))
+    }
+
+    func testTypedDotAndExplicitCommandUseTheMountedEditorCaret() async throws {
+        _ = NSApplication.shared
+        let source = "Product(\"Notebook\", 800),\n"
+        let file = FileNode(name: "orders.py", path: "orders.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let service = NativeLanguage(engine: try Engine(address: "http://fixture.invalid"), buffer: buffer)
+        buffer.language = service
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.orderFront(nil)
+        defer { service.close(); window.orderOut(nil); window.contentView = nil }
+        XCTAssertTrue(window.makeFirstResponder(editor.text))
+        let caret = NSRange(location: source.utf16.count - 2, length: 0)
+        editor.text.setSelectedRange(caret)
+        buffer.selection = caret
+        let viewport = editor.scroll.contentView.bounds
+
+        var queries: [[String: Any]] = []
+        let popup = MacCaretLanguage(buffer: buffer, input: editor.text, scroll: editor.scroll, fetch: { params in
+            queries.append(params)
+            return ["items": ["__doc__", "name", "price_cents"].map { ["label": $0] }]
+        })
+        func event(_ value: String, _ code: UInt16) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                          windowNumber: window.windowNumber, context: nil,
+                                          characters: value, charactersIgnoringModifiers: value,
+                                          isARepeat: false, keyCode: code))
+        }
+        func type(_ value: String, _ code: UInt16) throws {
+            XCTAssertFalse(popup.route(try event(value, code)))
+            editor.text.insertText(value, replacementRange: editor.text.selectedRange())
+        }
+        func settle(_ condition: () -> Bool) async {
+            let deadline = Date().addingTimeInterval(3)
+            while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        }
+        try type(".", 47)
+        await settle { popup.offers.count == 3 }
+        XCTAssertEqual(popup.offers.map(\.label), ["name", "price_cents", "__doc__"])
+        XCTAssertEqual(queries.first?["context"] as? [String: AnyHashable],
+                       ["triggerKind": 2, "triggerCharacter": "."])
+        XCTAssertEqual(queries.first?["position"] as? [String: Int], ["line": 0, "character": caret.location + 1])
+        XCTAssertEqual(popup.selected, 0)
+        XCTAssertTrue(popup.route(try event("\u{F701}", 125)))
+        XCTAssertEqual(popup.selected, 1)
+        XCTAssertTrue(window.firstResponder === editor.text)
+        XCTAssertEqual(editor.scroll.contentView.bounds, viewport)
+        XCTAssertFalse(service.showingSuggestions)
+
+        try type("p", 35)
+        await settle { popup.offers.map(\.label) == ["price_cents"] }
+        XCTAssertEqual(popup.offers.map(\.label), ["price_cents"])
+        XCTAssertTrue(popup.route(try event("\u{1b}", 53)))
+        XCTAssertTrue(popup.offers.isEmpty)
+        XCTAssertTrue(buffer.showCaretCompletions?() == true)
+        await settle { popup.offers.count == 1 }
+        XCTAssertEqual(popup.offers.map(\.label), ["price_cents"])
+        XCTAssertNil(queries.last?["context"])
+        editor.text.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(popup.offers.isEmpty)
+        XCTAssertEqual(buffer.base, source)
+    }
+}
+#endif
+</ui:copy>
+<ui:file path="apps/apple-simple/Tests/CompletionIntentTests.swift"><ui:paste select="#completion-intent-apple-tests"/><ui:paste select="#mac-caret-language-tests"/></ui:file>
 
 <ui:copy id="completion-intent-android-tests">
 package com.hickorydocs.simple

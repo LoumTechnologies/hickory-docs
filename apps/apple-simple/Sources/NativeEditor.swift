@@ -1,3 +1,312 @@
+#if os(macOS)
+/// The provider and guarded edits are shared by both Mac editor surfaces.
+@MainActor final class MacCaretLanguage {
+    private weak var buffer: DocumentBuffer?
+    private weak var input: (NSView & NSTextInputClient)?
+    private weak var scroll: NSScrollView?
+    private var monitor: Any?
+    private var observers: [NSObjectProtocol] = []
+    private var work: Task<Void, Never>?
+    private var request = UUID()
+    private var accepting = false
+    private(set) var offers: [NativeCompletion] = []
+    private(set) var selected = 0
+    private var hint: String?
+    private var offering = false
+    private var showingSignature = false
+    private var host: NSHostingView<AnyView>?
+    private let fetch: (([String: Any]) async throws -> Any)?
+    private var pending: Input?
+    private struct Input {
+        var token: UUID
+        var text: String
+        var revision: UUID
+        var selection: NSRange
+        var deleting: Bool
+    }
+
+    init(buffer: DocumentBuffer, input: NSView & NSTextInputClient, scroll: NSScrollView,
+         fetch: (([String: Any]) async throws -> Any)? = nil) {
+        self.fetch = fetch
+        self.buffer = buffer
+        self.input = input
+        self.scroll = scroll
+        buffer.showCaretCompletions = { [weak self] in self?.invoke(signature: false) ?? false }
+        buffer.showCaretSignature = { [weak self] in self?.invoke(signature: true) ?? false }
+        buffer.caretLanguageChanged = { [weak self] in self?.sourceOrSelectionChanged() }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            self?.route(event) == true ? nil : event
+        }
+        scroll.contentView.postsFrameChangedNotifications = true
+        for notification in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: notification, object: scroll.contentView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self, self.host?.superview != nil { self.render() } }
+            })
+        }
+        observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                if let self, note.object as? NSWindow === self.input?.window { self.dismiss() }
+            }
+        })
+    }
+
+    deinit {
+        work?.cancel()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private var focused: Bool {
+        guard let input, let window = input.window else { return false }
+        return window.firstResponder === input && !input.hasMarkedText()
+    }
+
+    private func invoke(signature: Bool) -> Bool {
+        guard let buffer, let input, let window = input.window, buffer.language != nil else { return false }
+        if window.firstResponder !== input { window.makeFirstResponder(input) }
+        if signature { signatureHelp(explicit: true) } else { complete(explicit: true) }
+        return true
+    }
+
+    func sourceOrSelectionChanged() {
+        if pending == nil && !accepting { dismiss() }
+    }
+
+    func dismiss() {
+        let cancelAcceptance = accepting
+        accepting = false
+        request = UUID()
+        work?.cancel()
+        work = nil
+        pending = nil
+        offering = false
+        showingSignature = false
+        offers = []
+        hint = nil
+        host?.removeFromSuperview()
+        if cancelAcceptance { buffer?.language?.cancelCompletion() }
+    }
+
+    func route(_ event: NSEvent) -> Bool {
+        guard let input, event.window === input.window else { return false }
+        if event.type != .keyDown {
+            if let host, !host.isHidden,
+               host.bounds.contains(host.convert(event.locationInWindow, from: nil)) { return false }
+            dismiss()
+            return false
+        }
+        if let pending { finishInput(pending.token) }
+        guard focused, let buffer else { dismiss(); return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.keyCode
+        if modifiers.isEmpty && key == 53 && (offering || showingSignature || accepting) {
+            dismiss()
+            return true
+        }
+        if modifiers.isEmpty && offering && !offers.isEmpty && host?.isHidden == false {
+            switch key {
+            case 125, 126:
+                selected = (selected + (key == 125 ? 1 : -1) + offers.count) % offers.count
+                render()
+                return true
+            case 36, 48, 76:
+                accept(selected)
+                return true
+            default: break
+            }
+        }
+
+        let value = event.characters ?? ""
+        let deleting = key == 51 && modifiers.isEmpty && (offering || showingSignature)
+        let inserts = (!value.isEmpty && value.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || CharacterSet.nonBaseCharacters.contains($0) || "_.(,) ".unicodeScalars.contains($0)
+        })
+        guard modifiers.subtracting(.shift).isEmpty, deleting || inserts,
+              !buffer.sourceRevision.isRetained, !buffer.readOnly, buffer.selection.length == 0,
+              buffer.multiRanges.count < 2,
+              offering || showingSignature || value == "." || value == "(" else {
+            dismiss()
+            return false
+        }
+        let token = UUID()
+        pending = Input(token: token, text: value, revision: buffer.sourceEditIdentity,
+                        selection: buffer.selection, deleting: deleting)
+        DispatchQueue.main.async { [weak self] in self?.finishInput(token) }
+        return false
+    }
+
+    private func finishInput(_ token: UUID) {
+        guard let edit = pending, edit.token == token else { return }
+        pending = nil
+        guard focused, let buffer, buffer.sourceEditIdentity != edit.revision,
+              buffer.selection.length == 0 else { dismiss(); return }
+        let caret = buffer.selection.location
+        if edit.deleting {
+            guard caret < edit.selection.location else { dismiss(); return }
+        } else {
+            let span = NSRange(location: edit.selection.location, length: edit.text.utf16.count)
+            let source = buffer.text as NSString
+            guard caret == NSMaxRange(span), caret <= source.length,
+                  source.substring(with: span) == edit.text else {
+                dismiss()
+                return
+            }
+        }
+        switch (edit.deleting, edit.text) {
+        case (false, "."): complete(explicit: false, trigger: ".")
+        case (false, "("): signatureHelp(explicit: false)
+        case (false, ")"): dismiss()
+        case (false, ",") where showingSignature: signatureHelp(explicit: false)
+        case (false, ", "), (false, ","), (false, " "):
+            if showingSignature { signatureHelp(explicit: false) } else { dismiss() }
+        default:
+            if offering { complete(explicit: false) }
+            else if showingSignature { signatureHelp(explicit: false) }
+        }
+    }
+
+    func complete(explicit: Bool, trigger: String? = nil) {
+        guard focused, let buffer, let language = buffer.language,
+              !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted else { dismiss(); return }
+        let hadList = offering && host?.superview != nil
+        dismiss()
+        offering = true
+        let ticket = request
+        let selection = buffer.selectionIdentity
+        let revision = buffer.sourceEditIdentity
+        if explicit || hadList {
+            hint = "Finding completions…"
+            render()
+        }
+        work = Task { [weak self, weak buffer, weak language, fetch] in
+            guard let buffer, let language else { return }
+            let result = await language.complete(fetch: fetch, atCaret: true, trigger: trigger)
+            guard let self, self.request == ticket, self.focused,
+                  buffer.language === language, buffer.sourceEditIdentity == revision,
+                  buffer.selectionIdentity == selection, !buffer.readOnly,
+                  !buffer.saving, !buffer.resourceDeleted else { return }
+            self.offers = result ?? []
+            self.selected = 0
+            if self.offers.isEmpty && !explicit { self.dismiss(); return }
+            self.hint = self.offers.isEmpty ? language.caretCompletionMessage : nil
+            self.render()
+        }
+    }
+
+    func signatureHelp(explicit: Bool) {
+        guard focused, let buffer, let language = buffer.language else { dismiss(); return }
+        dismiss()
+        showingSignature = true
+        let ticket = request
+        let revision = buffer.sourceEditIdentity
+        let selection = buffer.selectionIdentity
+        work = Task { [weak self, weak buffer, weak language] in
+            guard let buffer, let language else { return }
+            let result = await language.caretSignature()
+            guard let self, self.request == ticket, self.focused, buffer.language === language,
+                  buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection else { return }
+            if result == nil && !explicit { self.dismiss(); return }
+            self.hint = result ?? "No parameter hints here"
+            self.render()
+        }
+    }
+
+    private func accept(_ index: Int) {
+        guard !accepting, let buffer, let language = buffer.language, offers.indices.contains(index) else { return }
+        let offer = offers[index]
+        guard offer.sourceIdentity == buffer.sourceEditIdentity,
+              offer.selectionIdentity == buffer.selectionIdentity else { dismiss(); return }
+        dismiss()
+        accepting = true
+        let ticket = request
+        work = Task { [weak self, weak language] in
+            guard !Task.isCancelled, let self, let language, self.request == ticket, self.focused else { return }
+            let applied = await language.accept(offer)
+            guard self.request == ticket else { return }
+            self.accepting = false
+            if applied { self.dismiss() }
+            else if self.focused {
+                self.offering = true
+                self.hint = language.completionNotice.isEmpty ? "Completion unavailable" : language.completionNotice
+                self.render()
+            }
+        }
+    }
+
+    private func render() {
+        guard let scroll else { return }
+        let host = host ?? NSHostingView(rootView: AnyView(EmptyView()))
+        self.host = host
+        host.sizingOptions = []
+        if host.superview == nil { scroll.addSubview(host, positioned: .above, relativeTo: scroll.contentView) }
+        guard let frame = popupFrame() else { host.isHidden = true; return }
+        let visibleRows = max(1, Int((frame.height - 6) / 24))
+        let highlighted = selected
+        let start = max(0, highlighted - visibleRows + 1)
+        let rows = Array(offers.enumerated().dropFirst(start).prefix(visibleRows))
+        let choose: (Int) -> Void = { [weak self] in self?.accept($0) }
+        host.rootView = AnyView(
+            VStack(alignment: .leading, spacing: 0) {
+                if let hint {
+                    Text(hint).font(.callout).lineLimit(showingSignature ? 3 : 2)
+                        .padding(7).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(rows, id: \.offset) { row in
+                    Button { choose(row.offset) } label: {
+                        HStack(spacing: 8) {
+                            Text(row.element.label).font(.system(.body, design: .monospaced))
+                            Spacer(minLength: 4)
+                            if row.element.detail != "Language server" {
+                                Text(row.element.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .lineLimit(1).padding(.horizontal, 7).frame(height: 24)
+                        .contentShape(Rectangle())
+                        .background(row.offset == highlighted ? Color.accentColor.opacity(0.22) : .clear)
+                    }
+                    .buttonStyle(.plain).focusable(false)
+                    .accessibilityAddTraits(row.offset == highlighted ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1).allowsHitTesting(false) }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(showingSignature ? "Parameter hints" : "Completions")
+        )
+        host.frame = frame
+        host.isHidden = false
+    }
+
+    private func popupFrame() -> CGRect? {
+        guard let input, let scroll, let window = input.window, focused, let buffer else { return nil }
+        let rect = input.firstRect(forCharacterRange: buffer.selection, actualRange: nil)
+        guard rect.height > 0 else { return nil }
+        let caret = scroll.convert(window.convertFromScreen(rect), from: nil)
+        let viewport = scroll.convert(scroll.contentView.bounds, from: scroll.contentView)
+        let size = CGSize(width: 326, height: hint == nil ? CGFloat(min(8, offers.count) * 24 + 6) : (showingSignature ? 64 : 44))
+        return macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: scroll.isFlipped,
+                                  minimum: hint == nil ? 30 : size.height)
+    }
+}
+
+func macCaretPopupFrame(caret: CGRect, viewport: CGRect, size: CGSize, flipped: Bool, minimum: CGFloat = 30) -> CGRect? {
+    let bounds = viewport.insetBy(dx: 3, dy: 3)
+    guard bounds.width > 0, bounds.height >= minimum,
+          caret.maxX >= viewport.minX, caret.minX <= viewport.maxX,
+          caret.maxY > viewport.minY, caret.minY < viewport.maxY else { return nil }
+    let width = min(size.width, bounds.width)
+    let x = min(max(caret.minX, bounds.minX), bounds.maxX - width)
+    let roomBelow = flipped ? bounds.maxY - caret.maxY - 3 : caret.minY - bounds.minY - 3
+    let roomAbove = flipped ? caret.minY - bounds.minY - 3 : bounds.maxY - caret.maxY - 3
+    let below = roomBelow >= size.height || roomBelow >= roomAbove
+    let height = min(size.height, below ? roomBelow : roomAbove)
+    guard height >= minimum else { return nil }
+    let y = below == flipped ? caret.maxY + 3 : caret.minY - 3 - height
+    return CGRect(x: x, y: y, width: width, height: height)
+}
+#endif
 import SwiftUI
 import CoreText
 import WebKit
@@ -1520,6 +1829,7 @@ private struct EquationLayout: Equatable {
     private let sourceEditorIdentity=UUID()
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
     let text = SimpleMacTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+    private var caretLanguage: MacCaretLanguage?
     let buffer: DocumentBuffer
     private let folding = FoldLayout()
     private let sourceDraftHistory=SourceDraftHistory()
@@ -1624,6 +1934,7 @@ private struct EquationLayout: Equatable {
             )
         }
         scroll.hasVerticalScroller = true; scroll.documentView = text
+        caretLanguage = MacCaretLanguage(buffer: buffer, input: text, scroll: scroll)
         // Retain the wheel recipient across gestures until the pointer moves.
         // Tables and WebKit previews can move under a stationary mouse.
         wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
@@ -1877,7 +2188,7 @@ private struct EquationLayout: Equatable {
             text.insertText(simpleTabText(text.string, at: text.selectedRange().location), replacementRange: text.selectedRange()); return true
         }
         guard NSStringFromSelector(commandSelector) == "complete:" else { return false }
-        Task { await buffer.language?.complete() }; return true
+        return buffer.showCaretCompletions?() == true
     }
     private func scheduleViewportMeasurement() {
         guard !viewportMeasureScheduled else { return }
@@ -3740,6 +4051,7 @@ private struct RustMarkupProjection: Sendable {
     private let sourceDraftHistory = SourceDraftHistory()
     private var revision: UUID
     private var multiSelectionRevision: UUID?
+    private var caretLanguage: MacCaretLanguage?
     private var reflectingWorkspaceDraft = false
     private var source: ExactSourceText
     private var observer: NSObjectProtocol?
@@ -3780,6 +4092,7 @@ private struct RustMarkupProjection: Sendable {
         revision = buffer.sourceEditIdentity
         source = current
         let editor = surface.editor
+        caretLanguage = MacCaretLanguage(buffer: buffer, input: editor, scroll: surface.scroll)
         let opened = editor.document.snapshot()
         if opened.length > Self.retainedDraftThreshold || current.isRetained {
             buffer.retainSavedSource(ExactSourceText(opened))
@@ -5865,7 +6178,9 @@ struct LanguageEditor: View {
                 NSApp.activate()
                 #endif
                 Task { await buffer.language?.inspect() }
+                #if os(iOS)
                 Task { await buffer.language?.complete() }
+                #endif
             }.accessibilityLabel("Language tools")
                 .help(buffer.language?.status ?? "Language services not connected")
                 .padding(4).background(.regularMaterial).padding(.trailing, 42)
@@ -5922,6 +6237,7 @@ struct LanguageEditor: View {
                                 }
                             }
                             if !language.inlayHints.isEmpty { Text("Last received inlay information").font(.caption); ForEach(Array(language.inlayHints.prefix(50).enumerated()), id: \.offset) { _, hint in Text(hint).font(.caption) } }
+                            #if os(iOS)
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(language.suggestions) { item in
@@ -5931,6 +6247,7 @@ struct LanguageEditor: View {
                                     }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.frame(height: 180)
+                            #endif
                             Button("Retry language services") { language.start() }
                         }
                     }.padding() }.frame(width: 350, height: 420)

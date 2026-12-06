@@ -95,6 +95,9 @@ struct StartupSourceObservation {
             retireAgentContext()
             snippets.sourceChanged(sourceValue)
             language?.changed()
+            #if os(macOS)
+            caretLanguageChanged?()
+            #endif
             refreshInline()
         }
     }
@@ -139,7 +142,15 @@ struct StartupSourceObservation {
     @ObservationIgnored var applyLanguageCompletion: ((NSRange, String, String, NSRange) -> Bool)?
     // Cursor round trips cannot revive a retired provider or template context.
     @ObservationIgnored var selectionIdentity=UUID()
-    var selection = NSRange(location: 0, length: 0) {didSet{if selection != oldValue{selectionIdentity=UUID()}}}
+    var selection = NSRange(location: 0, length: 0) {
+        didSet {
+            guard selection != oldValue else { return }
+            selectionIdentity = UUID()
+            #if os(macOS)
+            caretLanguageChanged?()
+            #endif
+        }
+    }
     @ObservationIgnored var receiptEngine: Engine? {
         didSet {
             #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
@@ -374,7 +385,18 @@ struct StartupSourceObservation {
     @ObservationIgnored var inspectCoverage:((Int)->Void)?
     @ObservationIgnored var testIndex:SourceTestIndex?
     @ObservationIgnored var inspectTests:((Int)->Void)?
-    var language: NativeLanguage?
+    #if os(macOS)
+    @ObservationIgnored var showCaretCompletions: (() -> Bool)?
+    @ObservationIgnored var showCaretSignature: (() -> Bool)?
+    @ObservationIgnored var caretLanguageChanged: (() -> Void)?
+    #endif
+    var language: NativeLanguage? {
+        didSet {
+            #if os(macOS)
+            if language !== oldValue { caretLanguageChanged?() }
+            #endif
+        }
+    }
     var hash: String
     var saving = false
     var error = ""

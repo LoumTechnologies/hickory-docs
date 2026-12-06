@@ -14,6 +14,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "mac-caret-language-tests",
+      "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
+      "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",
+      "symbol": "Verify native caret popup placement and keyboard interaction",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "simple-mac-caret-language",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Route native Mac typing and choices through a caret popup",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "ci-portable-reader-workflow",
       "output": ".github/workflows/literate-evidence-reader.yml",
       "page": ".hickory-source/guarantees/verification/literate-ci/site.md",
