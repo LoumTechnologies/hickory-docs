@@ -33,7 +33,9 @@ after the saved author document changes.
 Use `python3 scripts/test-coverage-browser.py --dotnet` with .NET SDK 10.0.401
 and access to the pinned test packages. The witness runs a real xUnit project
 through VSTest and Coverlet, replays only the failure, and opens the assertion's
-stack frame in the retained Markdown editor.
+stack frame in the retained Markdown editor. It then saves a fix in the
+production file and compares both revisions. The original frame can still
+open the test document because the document's saved bytes still match.
 
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
@@ -281,6 +283,7 @@ def check_vstest_coverage(driver, fixture, root, path, source, size):
     assert "discovered · App.Positive" in listing, listing
     result = driver.act("coverage-run-group", group="")
     assert "failed · App.Negative" in result and "passed · App.Positive" in result, result
+    original_id = result.split("Run ", 1)[1].split()[0]
     replay = driver.act("coverage-rerun-failed")
     assert "failed · App.Negative" in replay and "App.Positive" not in replay, replay
     offset = source.index("        Assert.Equal(1, Product.Classify(-1));")
@@ -290,7 +293,26 @@ def check_vstest_coverage(driver, fixture, root, path, source, size):
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("editor-size", path=path) == size
     assert (root/path).read_text() == source
-    print("PASS: VSTest failure replay opens the authored assertion in the retained browser editor")
+    code_path = "Product/Code.cs"
+    code = (root/code_path).read_text()
+    driver.act("file-command", command="Open File", path=code_path)
+    negation = code.index("-1")
+    driver.act("source-text-select", path=code_path, anchor=negation, head=negation + 2)
+    driver.act("source-text-type", path=code_path, text="1")
+    driver.act("save")
+    fixture.eventually(lambda: (root/code_path).read_text(), code[:negation] + code[negation + 1:])
+
+    driver.act("coverage-open")
+    fixed = driver.act("coverage-rerun-failed", status="completed")
+    assert "passed · App.Negative" in fixed and "App.Positive" not in fixed, fixed
+    comparison = driver.act("coverage-compare-tests", other=original_id, test="App.Negative",
+                            path=path, sourceRun="other")
+    assert "App.Negative · Other: failed → Selected: passed" in comparison, comparison
+    assert "App.Positive · Other: passed → Selected: unobserved" in comparison, comparison
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+    assert driver.act("editor-is-retained", path=path)
+    assert (root/path).read_text() == source
+    print("PASS: .NET failure comparison opens the original frame after a production fix")
 
 
 def prepare_pytest_coverage(root):
