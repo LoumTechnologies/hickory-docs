@@ -241,6 +241,10 @@ pub(super) fn start(
 <a id="f-6da46651825b-collect"></a>
 ### `collect`
 
+A VSTest stack frame only becomes navigable when its resolved workspace path
+was captured by the run. External or uncaptured frames remain in the
+diagnostic output. The same mapping pass handles test and coverage locations.
+
 <storycode:copy id="f-6da46651825b-collect">
 async fn collect(
     root: &Path,
@@ -305,6 +309,14 @@ async fn collect(
         ) {
             Ok(mut tests) => {
                 discovery::source_paths(root, project, &mut tests);
+                if uses_vstest_coverlet(&record.language) {
+                    for test in &mut tests {
+                        if !test.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path)) {
+                            test.path = None;
+                            test.line = None;
+                        }
+                    }
+                }
                 if uses_bats_kcov(&record.language) {
                     results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
                 }

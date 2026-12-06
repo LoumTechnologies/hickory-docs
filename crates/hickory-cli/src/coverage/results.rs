@@ -379,6 +379,18 @@ pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<Strin
     Ok(tests)
 }
 
+fn vstest_failure_location(result: roxmltree::Node<'_, '_>, method: &str) -> Option<(String, u32)> {
+    let trace = result.descendants().find(|node| node.has_tag_name("StackTrace")
+        && node.parent().is_some_and(|parent| parent.has_tag_name("ErrorInfo")))?.text()?;
+    trace.lines().find_map(|frame| {
+        let frame = frame.trim().strip_prefix("at ")?.strip_prefix(method)?.strip_prefix('(')?;
+        let (_, location) = frame.split_once(") in ")?;
+        let (path, line) = location.rsplit_once(":line ")?;
+        let line = line.parse().ok()?;
+        (line > 0 && Path::new(path).is_absolute()).then(|| (path.into(), line))
+    })
+}
+
 pub(super) fn parse(
     language: &str,
     raw: &str,
@@ -470,6 +482,12 @@ pub(super) fn parse(
                         Some("NotExecuted") => "skipped",
                         _ => "unknown",
                     };
+                    let (path, line) = if status == "failed" && method.is_some() {
+                        vstest_failure_location(n, &id)
+                            .map(|(path, line)| (Some(path), Some(line))).unwrap_or_default()
+                    } else {
+                        (None, None)
+                    };
                     test(
                         id,
                         status,
@@ -477,8 +495,8 @@ pub(super) fn parse(
                             .filter_map(|c| c.text())
                             .collect::<Vec<_>>()
                             .join("\n"),
-                        None,
-                        None,
+                        path,
+                        line,
                         metadata,
                     )
                 })

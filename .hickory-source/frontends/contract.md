@@ -79,6 +79,10 @@ source. Results from a run during which the source changed stay readable.
 A later save can still be replayed when the provider verifies the failed cases
 against current source.
 
+A failed .NET coverage result can open the test's own stack frame when VSTest
+reports an absolute source location captured by the run. If that source was
+generated and has a matching saved author, the link opens the authored line.
+
 The coverage panel can list and run the saved tests in one Go package.
 Named groups select literal top-level test names. The retained report pairs
 native test outcomes with block-start reachability and keeps the full Go

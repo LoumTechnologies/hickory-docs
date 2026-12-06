@@ -244,6 +244,14 @@ async fn collect(
         ) {
             Ok(mut tests) => {
                 discovery::source_paths(root, project, &mut tests);
+                if uses_vstest_coverlet(&record.language) {
+                    for test in &mut tests {
+                        if !test.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path)) {
+                            test.path = None;
+                            test.line = None;
+                        }
+                    }
+                }
                 if uses_bats_kcov(&record.language) {
                     results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
                 }
