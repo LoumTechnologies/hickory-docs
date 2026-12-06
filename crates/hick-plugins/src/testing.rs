@@ -88,7 +88,7 @@ pub enum TestDebugPreparation {
 }
 #[derive(Debug)]
 pub enum JvmTestDriver {
-    Maven { pom: PathBuf },
+    Maven { pom: PathBuf, wrapper_inputs: Option<[PathBuf; 2]> },
     Gradle { settings: PathBuf, script: PathBuf, task: String },
 }
 

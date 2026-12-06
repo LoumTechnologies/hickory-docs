@@ -178,7 +178,9 @@ in conventional Gradle or Maven test source sets offer saved-source Run by
 method filter or owning project. Gradle subprojects use their own test task
 from the identified root, including projects created as ancestors of literal
 nested includes. Maven uses the nearest owning POM and Surefire
-without traversing sibling modules.
+without traversing sibling modules. Maven project builds and test actions
+use the nearest workspace Maven Wrapper when present. Test Debug checks the
+saved wrapper script and its distribution properties before launch.
 On Unix, a selected method in a saved Maven or Gradle project can use Test
 Debug with the installed Java adapter. The build tool suspends the selected
 test JVM on loopback. The debugger checks the saved source and owning build

@@ -166,7 +166,13 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         let manifest = match &plan.preparation {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
-            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom }, .. }) => Some((pom.clone(), true)),
+            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom, wrapper_inputs }, .. }) => {
+                for path in wrapper_inputs.iter().flatten() {
+                    let (relative, hash) = saved_test_manifest(&root, path, &request.analysis.sources)?;
+                    runtime_sources.insert(relative, hash);
+                }
+                Some((pom.clone(), true))
+            }
             Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Gradle { settings, script, .. }, .. }) => {
                 for path in [settings, script] {
                     let (relative, hash) = saved_test_manifest(&root, path, &request.analysis.sources)?;

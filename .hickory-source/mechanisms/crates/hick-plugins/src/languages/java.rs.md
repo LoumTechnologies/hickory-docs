@@ -20,7 +20,10 @@ and neighboring comments keep their source text. The build validates the corresp
 open workspace before starting Maven. Clean runs the clean lifecycle and
 Rebuild runs clean followed by the same compile phase as Build. All three
 actions pass the selected POM as a separate argument, including paths with
-spaces. The parser retains positioned
+spaces. Build and test actions share wrapper discovery. Look from the owning
+POM toward the workspace root so a nested module uses the workspace's
+pinned Maven distribution while keeping its own POM and working directory.
+Refuse an unsafe wrapper path before execution. The parser retains positioned
 compiler messages and deduplicates repeated summaries. Javac columns expand
 tabs, so the server resolves them back to source columns when it verifies
 the saved source.
@@ -236,7 +239,9 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
     check_project_build_members(root, config, source, maven_modules)?;
     let cwd = config.parent().context("Missing Maven project directory")?;
     let pom = config.to_str().context("The Maven project path is not UTF-8")?;
-    let mut argv = ["mvn", "--batch-mode", "-Dstyle.color=never", "--file", pom].map(str::to_owned).to_vec();
+    let wrapper_inputs = maven_wrapper_inputs(root, cwd)?;
+    let mut argv = maven_command_prefix(wrapper_inputs.as_ref())?;
+    argv.extend(["--file".into(), pom.into()]);
     let phases: &[&str] = match operation {
         ProjectBuildOperation::Build => &["compile"],
         ProjectBuildOperation::Rebuild => &["clean", "compile"],
@@ -574,7 +579,7 @@ fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str) -> anyhow::Result<c
     let (mut command, driver) = plan_jvm_test(root, file, name)?;
     let cwd = command.cwd.clone();
     let (module, title, framework) = match &driver {
-        JvmTestDriver::Maven { pom } => {
+        JvmTestDriver::Maven { pom, .. } => {
             command.argv.extend(["-DforkCount=1".into(), "-DreuseForks=true".into()]);
             (pom, format!("Debug Maven test: {name}"), "maven-surefire")
         }
@@ -629,7 +634,7 @@ fn plan_jvm_test(root: &Path, file: &Path, name: &str)
     ensure!(file.strip_prefix(directory)?.starts_with(source_set),
         "Choose a test in the owning project's {source_set} source set");
     match owner {
-        JvmTestOwner::Maven(pom) => Ok((plan_maven_test(root, &pom, name)?, JvmTestDriver::Maven { pom })),
+        JvmTestOwner::Maven(pom) => plan_maven_test(root, pom, name),
         JvmTestOwner::Gradle(script) => plan_gradle_test(root, &script, name),
     }
 }
@@ -655,14 +660,46 @@ fn jvm_test_owner(root: &Path, file: &Path) -> anyhow::Result<JvmTestOwner> {
     anyhow::bail!("No Maven or Gradle build file owns this test source")
 }
 
-fn plan_maven_test(root: &Path, pom: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+fn maven_wrapper_inputs(root: &Path, module: &Path) -> anyhow::Result<Option<[std::path::PathBuf; 2]>> {
+    let script_name = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+    for directory in module.ancestors().take_while(|path| path.starts_with(root)) {
+        let script = directory.join(script_name);
+        match std::fs::symlink_metadata(&script) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let properties = directory.join(".mvn/wrapper/maven-wrapper.properties");
+        for path in [&script, &properties] {
+            use anyhow::Context;
+            crate::read_project_manifest(root, path)
+                .with_context(|| format!("Choose an ordinary Maven wrapper input at {}", path.display()))?;
+        }
+        return Ok(Some([script, properties]));
+    }
+    Ok(None)
+}
+
+fn maven_command_prefix(wrapper_inputs: Option<&[std::path::PathBuf; 2]>) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
-    let (_, source) = crate::read_project_manifest(root, pom)?;
+    let program = match wrapper_inputs {
+        Some([script, _]) => script.to_str().context("The Maven wrapper path is not UTF-8")?,
+        None => "mvn",
+    };
+    Ok([program, "--batch-mode", "-Dstyle.color=never"].map(str::to_owned).to_vec())
+}
+
+fn plan_maven_test(root: &Path, pom: std::path::PathBuf, name: &str)
+    -> anyhow::Result<(crate::testing::TestCommand, crate::testing::JvmTestDriver)>
+{
+    use anyhow::Context;
+    let (_, source) = crate::read_project_manifest(root, &pom)?;
     maven_document(&source)?;
     let cwd = pom.parent().context("Missing Maven module directory")?.to_owned();
     let path = pom.to_str().context("The Maven POM path is not UTF-8")?;
-    let mut argv = ["mvn", "--batch-mode", "-Dstyle.color=never", "--non-recursive", "--file", path, "test"]
-        .map(str::to_owned).to_vec();
+    let wrapper_inputs = maven_wrapper_inputs(root, &cwd)?;
+    let mut argv = maven_command_prefix(wrapper_inputs.as_ref())?;
+    argv.extend(["--non-recursive".into(), "--file".into(), path.into(), "test".into()]);
     let title = if name.is_empty() {
         "Maven module tests".into()
     } else {
@@ -671,7 +708,7 @@ fn plan_maven_test(root: &Path, pom: &Path, name: &str) -> anyhow::Result<crate:
         argv.push("-Dsurefire.failIfNoSpecifiedTests=true".into());
         format!("Maven test: {name}")
     };
-    Ok(crate::testing::TestCommand { title, cwd, argv })
+    Ok((crate::testing::TestCommand { title, cwd, argv }, crate::testing::JvmTestDriver::Maven { pom, wrapper_inputs }))
 }
 
 fn plan_gradle_test(root: &Path, script: &Path, name: &str)
@@ -1010,6 +1047,29 @@ mod tests {
             let scope = crate::testing::test_command(&root, file, "", language).unwrap();
             assert_eq!(scope.argv, plan.argv[..7]);
             assert!(crate::testing::test_command(&root, file, "witness.Demo.*", language).is_err());
+        }
+        let reactor = root.join("reactor");
+        let wrapper_name = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+        let script = reactor.join(wrapper_name);
+        let properties = reactor.join(".mvn/wrapper/maven-wrapper.properties");
+        std::fs::create_dir_all(properties.parent().unwrap()).unwrap();
+        std::fs::write(&properties, "distributionUrl=fixture\n").unwrap();
+        std::fs::write(&script, "fixture wrapper\n").unwrap();
+        let build = maven_project_command(&root, &pom, "<project/>", ProjectBuildOperation::Build).unwrap();
+        let run = crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java").unwrap();
+        assert_eq!(build.argv[0], script.to_str().unwrap());
+        assert_eq!(run.argv[0], build.argv[0]);
+        assert_eq!(run.cwd, module);
+        #[cfg(unix)]
+        {
+            let debug = crate::testing::test_debug_command(&root, &java, "witness.Demo.chosen", "java").unwrap();
+            assert!(matches!(debug.preparation, Some(crate::testing::TestDebugPreparation::Jvm {
+                driver: crate::testing::JvmTestDriver::Maven { wrapper_inputs: Some(inputs), .. }, command, ..
+            }) if inputs == [script.clone(), properties] && command.argv[0] == run.argv[0]));
+            std::os::unix::fs::symlink(&script, module.join(wrapper_name)).unwrap();
+            let error = crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java").unwrap_err();
+            assert!(error.contains("ordinary Maven wrapper input"), "{error}");
+            std::fs::remove_file(module.join(wrapper_name)).unwrap();
         }
         std::fs::write(module.join("build.gradle"), "").unwrap();
         assert!(crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java")

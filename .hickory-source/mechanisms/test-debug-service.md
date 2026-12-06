@@ -68,7 +68,9 @@ For Rust and .NET, find the nearest manifest in the captured compiler tree.
 Require one ordinary file in the owning directory and remember its digest
 without materializing anything. The runtime checks the scratch copy before and
 after compilation. A saved physical project continues to use its source-side
-manifest.
+manifest. Maven also binds the selected wrapper script and distribution
+properties when the project supplies them. These are runtime source checks so
+the editor does not need to open them before Test Debug.
 
 <ui:copy id="test-debug-service-admission">
 fn constructed_test_manifest(
@@ -189,7 +191,13 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         let manifest = match &plan.preparation {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
-            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom }, .. }) => Some((pom.clone(), true)),
+            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom, wrapper_inputs }, .. }) => {
+                for path in wrapper_inputs.iter().flatten() {
+                    let (relative, hash) = saved_test_manifest(&root, path, &request.analysis.sources)?;
+                    runtime_sources.insert(relative, hash);
+                }
+                Some((pom.clone(), true))
+            }
             Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Gradle { settings, script, .. }, .. }) => {
                 for path in [settings, script] {
                     let (relative, hash) = saved_test_manifest(&root, path, &request.analysis.sources)?;

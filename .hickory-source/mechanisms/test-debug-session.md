@@ -235,6 +235,13 @@ async fn start_jvm_test(
     let Some(TestDebugPreparation::Jvm { driver, command, source_root }) = plan.preparation else {
         anyhow::bail!("Missing JVM test preparation");
     };
+    if let hick_plugins::testing::JvmTestDriver::Maven { wrapper_inputs: Some(inputs), .. } = &driver {
+        for path in inputs {
+            let relative = path.strip_prefix(&launch.workspace)?.to_str().context("Non-UTF-8 Maven wrapper path")?;
+            anyhow::ensure!(launch.expected_sources.contains_key(relative),
+                "The Maven wrapper selection changed after admission");
+        }
+    }
     let current = || -> Result<()> {
         require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
         crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
@@ -815,6 +822,10 @@ mod owned_runner_witness {
         if framework == "gradle" {
             assert!(admitted.launch.expected_sources.contains_key("settings.gradle"));
             assert!(admitted.launch.expected_sources.contains_key("app/build.gradle"));
+        }
+        if framework == "maven-surefire" && workspace.join("mvnw").is_file() {
+            assert!(admitted.launch.expected_sources.contains_key("mvnw"));
+            assert!(admitted.launch.expected_sources.contains_key(".mvn/wrapper/maven-wrapper.properties"));
         }
         let sources = [hick_dap::SourceBreakpoints {
             source: String::new(), source_hash: None, document,
