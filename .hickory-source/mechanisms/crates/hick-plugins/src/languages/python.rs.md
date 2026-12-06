@@ -940,6 +940,9 @@ to a local package in the lockfile. Walk only that package's reachable graph.
 A dependency with an explicit version or source narrows the saved candidates.
 Leave ambiguous links unresolved and show markers as recorded, without evaluating
 them against the host. The result describes the saved universal lockfile.
+Edges from the selected project mark Top-level packages across dependency
+groups and extras. If a root edge has several candidates, a candidate
+reachable by another route can still have an uncertain role.
 
 <storycode:copy id="python-uv-package-graph">
 fn uv_update_report_command(root: &Path, manifest: &Path, source: &str)
@@ -1095,6 +1098,8 @@ fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
         anyhow::ensure!(version == identities[owner].1, "uv.lock belongs to a different project version");
     }
     let mut pending = std::collections::VecDeque::from([owner]);
+    let mut direct = std::collections::HashSet::new();
+    let mut uncertain = std::collections::HashSet::new();
     let mut visited = std::collections::HashSet::new();
     let mut packages = Vec::new();
     let (mut edge_count, mut output_bytes, mut candidates_examined) = (0usize, 0usize, 0usize);
@@ -1114,7 +1119,12 @@ fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
                 });
                 let target = matches.next().filter(|_| matches.next().is_none());
                 anyhow::ensure!(candidates_examined <= 500_000, "uv.lock dependency lookup exceeds the inspection limit");
-                if let Some(target) = target { pending.push_back(target); }
+                if let Some(target) = target {
+                    pending.push_back(target);
+                    if index == owner { direct.insert(target); }
+                } else if index == owner {
+                    uncertain.insert(target_name.clone());
+                }
                 let notes = scope.iter().cloned().chain(
                     edge.get("marker").and_then(toml::Value::as_str).map(str::to_owned)
                 ).collect::<Vec<_>>().join(" · ");
@@ -1140,8 +1150,12 @@ fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
             }
         }
         anyhow::ensure!(output_bytes <= 8 * 1024 * 1024, "uv.lock graph exceeds the inspection limit");
+        let role = if index == owner { None }
+            else if direct.contains(&index) { Some(true) }
+            else if uncertain.contains(name) { None }
+            else { Some(false) };
         packages.push(ResolvedPackage {
-            direct: None,
+            direct: role,
             name: name.clone(), version: (*version).to_owned(), target: None,
             source: Some(source.clone()), dependencies: Some(dependencies),
         });
@@ -1330,6 +1344,8 @@ dependencies = [
     { name = "helper", version = "2", source = { registry = "https://example.invalid/simple" }, marker = "sys_platform == 'linux'" },
     { name = "helper", marker = "sys_platform == 'win32'" },
 ]
+[package.dev-dependencies]
+dev = [{ name = "check-tool" }]
 [[package]]
 name = "worker"
 version = "1.2.0"
@@ -1337,6 +1353,15 @@ source = { virtual = "." }
 [[package]]
 name = "helper"
 version = "2"
+source = { registry = "https://example.invalid/simple" }
+dependencies = [{ name = "leaf" }, { name = "helper", version = "3" }]
+[[package]]
+name = "leaf"
+version = "1"
+source = { registry = "https://example.invalid/simple" }
+[[package]]
+name = "check-tool"
+version = "1"
 source = { registry = "https://example.invalid/simple" }
 [[package]]
 name = "helper"
@@ -1347,7 +1372,13 @@ source = { registry = "https://example.invalid/simple" }
         let reading = project_packages(root, manifest).unwrap();
         let Some(PackageRestoreReading::Available { source, packages }) = reading.restore else { panic!("missing uv graph") };
         assert_eq!(source, "uv.lock");
-        assert_eq!(packages.len(), 2);
+        assert_eq!(packages.len(), 5);
+        let role = |name, version| packages.iter().find(|row| row.name == name && row.version == version).unwrap().direct;
+        assert_eq!(role("worker", "1.2.0"), None);
+        assert_eq!(role("helper", "2"), Some(true));
+        assert_eq!(role("helper", "3"), None);
+        assert_eq!(role("leaf", "1"), Some(false));
+        assert_eq!(role("check-tool", "1"), Some(true));
         let edges = packages[0].dependencies.as_ref().unwrap();
         assert_eq!(edges[0].version.as_deref(), Some("2"));
         assert_eq!(edges[0].source, packages[1].source);

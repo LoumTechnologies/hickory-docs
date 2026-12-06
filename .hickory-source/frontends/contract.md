@@ -780,6 +780,12 @@ for the selected project and writes a wheel and source distribution to
 `dist`. The project terminal shows build progress and backend errors.
 Unrelated output files and existing ignore rules stay in place.
 
+For Python projects with a saved uv graph, Packages labels Top-level and
+Transitive packages relative to the selected project, including edges for
+extras and dependency groups. Markers stay visible on dependency links.
+Where a root edge has several possible locked matches, uncertain roles stay
+unlabeled.
+
 For a uv-managed Python project, **Check for package updates** shows newer
 index versions from the saved dependency graph in the Packages popover.
 A workspace member checks its own tree. A unique, unmarked direct dependency
