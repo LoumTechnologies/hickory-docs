@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import tempfile
@@ -272,6 +273,7 @@ def check_vstest_coverage(driver, fixture, root, path, source, size):
 def prepare_pytest_coverage(root):
     path = "Tests.md"
     tests = """from pathlib import Path
+from time import sleep
 import pytest
 
 class TestProduct:
@@ -319,14 +321,15 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
 
     assertion = source.index("assert value > 1")
     end = assertion + len("assert value > 1")
-    driver.act("source-text-select", path=path, anchor=end - 1, head=end)
-    driver.act("source-text-type", path=path, text="0")
+    replacement = "sleep(0.25 if value == 2 else 0)\n        assert value > 0"
+    driver.act("source-text-select", path=path, anchor=assertion, head=end)
+    driver.act("source-text-type", path=path, text=replacement)
     driver.act("save")
-    fixed = source.replace("assert value > 1", "assert value > 0")
+    fixed = source.replace("assert value > 1", replacement)
     fixture.eventually(lambda: (root/path).read_text(), fixed)
     # Save publishes the author document. Mirror its generated output for this fixture.
     generated = root/"test_product.py"
-    generated.write_text(generated.read_text().replace("assert value > 1", "assert value > 0"))
+    generated.write_text(generated.read_text().replace("assert value > 1", replacement))
 
     driver.act("coverage-open")
     replay = driver.act("coverage-rerun-failed", status="completed")
@@ -344,7 +347,17 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     decorator = fixed.index("    @pytest.mark.parametrize")
     fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], decorator)
     assert driver.act("editor-is-retained", path=path)
-    print("PASS: pytest discovery and comparison open the authored test declaration")
+    driver.act("coverage-open")
+    driver.act("coverage-discover", language="python", test=cases[1])
+    full = driver.act("coverage-run-group", group="", status="completed")
+    assert f"passed · {cases[0]}" in full and f"passed · {cases[1]}" in full, full
+    timings = driver.act("coverage-compare-tests", other=original_id, test=cases[1], path=path, timing=True)
+    assert "Timing differences (1 of 1 measured passing cases)" in timings, timings
+    slowdown = re.search(re.escape(cases[1]) + r" · (\d+) ms slower", timings)
+    assert slowdown and int(slowdown[1]) >= 100, timings
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], decorator)
+    assert driver.act("editor-is-retained", path=path)
+    print("PASS: pytest outcomes and timing differences link to authored test source")
 
 
 def main():

@@ -1443,7 +1443,7 @@ try {
           const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
           await dialog.getByLabel("Group", { exact: true }).selectOption(request.group);
           await dialog.getByRole("button", { name: "Run saved project with coverage", exact: true }).click();
-          await dialog.getByRole("heading", { name: "automated · failed · current source", exact: true }).waitFor({ timeout: 45000 });
+          await dialog.getByRole("heading", { name: `automated · ${request.status ?? "failed"} · current source`, exact: true }).waitFor({ timeout: 45000 });
           value = await dialog.locator("main").innerText(); break;
         }
         case "coverage-rerun-failed": {
@@ -1460,8 +1460,11 @@ try {
           await dialog.getByLabel("Compare with", { exact: true }).selectOption(request.other);
           await dialog.getByLabel("Metric", { exact: true }).selectOption("tests");
           await dialog.getByRole("button", { name: "Compare test outcomes", exact: true }).click();
-          const differences = dialog.locator("summary").filter({ hasText: "Test outcome differences" });
+          const differences = dialog.locator("summary").filter({
+            hasText: request.timing ? "Timing differences" : "Test outcome differences",
+          });
           await differences.waitFor();
+          if (request.timing) await differences.click();
           value = await differences.locator("..").innerText();
           if (request.test) {
             const side = request.sourceRun === "other" ? "other" : "selected";
