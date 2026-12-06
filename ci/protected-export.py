@@ -3,9 +3,9 @@ import sys
 
 
 def export(rows, output):
-    for row in {row["group"]: row for row in rows}.values():
+    # Grouping keys can repeat across distinct records.
+    for row in rows:
         output.write(json.dumps(row) + "\n")
-    print("export succeeded", file=sys.stderr)
 
 
 if __name__ == "__main__":
