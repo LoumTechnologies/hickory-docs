@@ -45,6 +45,12 @@ compiler messages and deduplicates repeated summaries. Javac columns expand
 tabs, so the server resolves them back to source columns when it verifies
 the saved source.
 
+When Gradle runs Checkstyle during Build, its Ant listener prefixes the same
+positioned console findings used by Maven. Use that explicit logger prefix
+to identify Gradle findings and share the source-column verification rules.
+The saved source must match the run before its diagnostic can open the editor
+at a verified position.
+
 Gradle settings have a separate reader and command. The Files popover can
 open existing scripts from plain top-level include calls in either settings
 dialect. Settings scripts can compute the build graph and change where its
@@ -481,7 +487,7 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
     Ok((cwd.to_owned(), argv).into())
 }
 
-fn maven_checkstyle_diagnostic(row: &str) -> Option<BuildDiagnostic> {
+fn checkstyle_console_diagnostic(row: &str) -> Option<BuildDiagnostic> {
     static CONSOLE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^\[(ERROR|WARNING|WARN|INFO)\] (.+?\.java):([0-9]+)(?::([0-9]+))?: (.+) \[([a-zA-Z0-9_]+)\]$").unwrap()
     });
@@ -509,7 +515,7 @@ fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     let mut rows = std::collections::BTreeSet::new();
     for line in output.lines() {
         let line = ANSI.replace_all(line, "");
-        if let Some(row) = maven_checkstyle_diagnostic(&line) {
+        if let Some(row) = checkstyle_console_diagnostic(&line) {
             rows.insert(row);
             if rows.len() == 512 { break; }
             continue;
@@ -1052,12 +1058,16 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
     Ok((directory.to_owned(), argv).into())
 }
 
+// Gradle forwards Checkstyle's Ant listener with a logger prefix. Consume that
+// explicit prefix before sharing the Checkstyle parser and its column rules.
 fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     let mut rows = std::collections::BTreeSet::new();
     let mut carets = output.lines().skip(2);
     for header in output.lines() {
         let caret = carets.next();
-        if let Some(diagnostic) = gradle_kotlin_diagnostic(header)
+        if let Some(diagnostic) = header.strip_prefix("[ant:checkstyle] ")
+            .and_then(checkstyle_console_diagnostic)
+            .or_else(|| gradle_kotlin_diagnostic(header))
             .or_else(|| gradle_javac_diagnostic(header, caret?))
         {
             rows.insert(diagnostic);
@@ -1342,6 +1352,22 @@ mod tests {
         let (_, removed) = project_membership_edit(root, groovy, &saved.manifest_hash,
             "workspace/app/build.gradle", ProjectMemberOperation::Remove).unwrap();
         assert_eq!(removed, "include  ':tools' // keep\r\n");
+    }
+
+    #[test]
+    fn gradle_checkstyle_findings_use_the_ant_listener_prefix() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().canonicalize().unwrap().join("src/with spaces.java");
+        let finding = format!("[ERROR] {}:1:60: Missing braces. [NeedBraces]", file.display());
+        let output = format!("{finding}\n[ant:checkstyle] {finding}\n[ant:checkstyle] {finding}");
+        let rows = project_build_diagnostics(Path::new("settings.gradle"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.path, file.to_str().unwrap());
+        assert_eq!((row.line, row.column), (1, 60));
+        assert_eq!(row.column_unit, BuildColumnUnit::UnicodeScalarWithoutTabs);
+        assert_eq!((&*row.severity, &*row.code), ("error", "NeedBraces"));
+        assert!(project_build_diagnostics(Path::new("settings.gradle"), &finding).unwrap().is_empty());
     }
 
     #[test]

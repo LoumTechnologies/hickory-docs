@@ -363,7 +363,9 @@ arguments, comments and build scripts. A nested include keeps its parent in
 the build. Computed and composite includes or remapped projects are edited
 in the settings file and resolved by Gradle on explicit Build. Gradle runs from the
 selected settings directory, uses its ordinary wrapper when present, and
-shows positioned javac and Kotlin compiler errors in Problems. Kotlin reports
+shows positioned javac and Kotlin compiler errors and Gradle Checkstyle
+console findings in Problems. Checkstyle findings retain their rule and
+severity, with exact columns verified on lines without tabs. Kotlin reports
 can jump through a file URI to the compiler's UTF-16 column when the saved
 source still matches the build observation. Java and Kotlin JUnit declarations
 in conventional Gradle or Maven test source sets offer saved-source Run by
