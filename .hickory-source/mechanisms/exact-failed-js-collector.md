@@ -142,6 +142,7 @@ Native names remain readable labels. Retained JS identities instead hash the ver
 //! Exact retained identities and newly captured failed-only selections.
 use super::*;
 use sha2::{Digest,Sha256};
+use std::collections::BTreeSet;
 pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
  let (schema, prefix) = match provider {
      "jest" | "vitest" => ("js-case-v1", "js-v1"),
@@ -160,37 +161,43 @@ pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
  }
 }
 /// Current native cases are selection inputs, never rewritten historical evidence.
+/// Both a user-selected case and the failed-only shortcut provide concrete
+/// identities. Keep the retained roster intact to detect ambiguous filters.
 #[derive(Debug)]
 struct FailedSelection {provider:String,cases:Vec<TestResult>,wanted:std::collections::BTreeSet<String>}
-fn select(previous:&Record,cases:Vec<TestResult>)->Result<FailedSelection>{
- let wanted=previous.tests.iter().filter(|case|case.status=="failed").map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();ensure!(!wanted.is_empty(),"No failed tests with runner identities");
+pub(super) fn failed_ids(previous: &Record) -> BTreeSet<String> {
+    previous.tests.iter().filter(|case| case.status == "failed").map(|case| case.id.clone()).collect()
+}
+
+fn select(previous:&Record,cases:Vec<TestResult>,wanted:&BTreeSet<String>)->Result<FailedSelection>{
  let old_ids=previous.tests.iter().map(|case|&case.id).collect::<std::collections::BTreeSet<_>>();let current_ids=cases.iter().map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();
  ensure!(old_ids.len()==previous.tests.len()&&current_ids.len()==cases.len(),"Repeated native test names lack a unique source/harness identity; exact failed-only rerun is unavailable");
  ensure!(wanted.iter().all(|id|current_ids.contains(id)),"A previously failed case no longer has one exact current runner identity; run the current suite instead");
  if ["jest","vitest"].contains(&previous.identity.collector.as_str()){ensure!(previous.tests.iter().chain(cases.iter()).all(|case|case.id.starts_with("js-v1:")&&case.runner_name.is_some()&&case.path.is_some()),"Legacy or unlocated JavaScript cases lack exact source-bound identity; run the current project first");}
- Ok(FailedSelection{provider:previous.identity.collector.clone(),cases,wanted})
+ Ok(FailedSelection{provider:previous.identity.collector.clone(),cases,wanted:wanted.clone()})
 }
 fn same_workspace(previous:&Record,current:&Record)->Result<()>{ensure!(previous.workspace_identity_kind.as_deref()==Some("physical-root-v1")&&previous.workspace_id==current.workspace_id&&previous.workspace_identity_kind==current.workspace_identity_kind&&previous.project==current.project&&previous.language==current.language,"Original failed-test physical workspace/project is unavailable");Ok(())}
 /// Same-source entry used by focused policy tests; changed source requires prepare's fresh query.
 #[cfg(test)]
-pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{same_workspace(previous,current)?;ensure!(!previous.source_changed_during_run&&previous.identity.source_hashes==current.identity.source_hashes,"Changed failed-test source requires fresh runner discovery");let selection=select(previous,previous.tests.clone())?;build(root,project,current,&selection)}
-pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
+pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{same_workspace(previous,current)?;ensure!(!previous.source_changed_during_run&&previous.identity.source_hashes==current.identity.source_hashes,"Changed failed-test source requires fresh runner discovery");let selection=select(previous,previous.tests.clone(),&failed_ids(previous))?;build(root,project,current,&selection)}
+pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record,wanted:&BTreeSet<String>)->Result<commands::Plan>{
+ ensure!(!wanted.is_empty(), "No selected tests with runner identities");
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
  if previous.identity.collector == "mtp-codecoverage" {
-     return prepare_mtp(root, project, current, previous, &scope).await;
+     return prepare_mtp(root, project, current, previous, wanted, &scope).await;
  }
  if uses_minitest_coverage(&current.language) {
-     let plan = commands::minitest_failed_only(root, project, current, previous)?;
+     let plan = commands::minitest_replay(root, project, current, previous, wanted)?;
      scope.check(root).map_err(anyhow::Error::msg)?;
      ensure!(snapshot(root)? == current.identity.source_hashes, "Saved source changed during Minitest selection. Refresh and retry.");
      return Ok(plan);
  }
  if current.language == "go" {
-     return prepare_go(root, project, current, previous, &scope).await;
+     return prepare_go(root, project, current, previous, wanted, &scope).await;
  }
  if uses_bats_kcov(&current.language) {
-     return prepare_bats(root, project, current, previous, &scope).await;
+     return prepare_bats(root, project, current, previous, wanted, &scope).await;
  }
  let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_phpunit(language)=>"phpunit-cobertura",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
  let result={
@@ -203,7 +210,7 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
    if observation["source_state"]!="current"{continue;}
    let sources:BTreeMap<String,String>=serde_json::from_value(observation["source_hashes"].clone())?;
    let metadata=config(project)?;if snapshot(root)?!=sources{continue;}
-   let cases:Vec<TestResult>=serde_json::from_value(observation["tests"].clone())?;let selection=select(previous,cases)?;
+   let cases:Vec<TestResult>=serde_json::from_value(observation["tests"].clone())?;let selection=select(previous,cases,wanted)?;
    if uses_phpunit(&current.language) {
     let names = phpunit_selection(root,project,&sources,&selection)?;
     let filtered = discovery::inspect_filtered_phpunit(root,project,&current.language,&names,&scope).await?;
@@ -234,6 +241,7 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
 // unique display name in the full roster before verifying the filtered list.
 async fn prepare_mtp(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    requested: &BTreeSet<String>,
     scope: &crate::serve::resource_inputs::RootIdentity,
 ) -> Result<commands::Plan> {
     ensure!(current.identity.source_hashes == previous.identity.source_hashes,
@@ -245,7 +253,7 @@ async fn prepare_mtp(
 
     let mut wanted = std::collections::BTreeSet::new();
     let mut displays = std::collections::BTreeSet::new();
-    for failure in previous.tests.iter().filter(|test| test.status == "failed") {
+    for failure in previous.tests.iter().filter(|test| requested.contains(&test.id)) {
         let display = failure.runner_name.as_deref().context("Replay requires a retained plain MSTest case")?;
         ensure!(failure.id.rsplit_once('.').is_some_and(|(_, method)| method == display)
             && failure.id.split('.').all(|part| {
@@ -291,6 +299,7 @@ async fn prepare_mtp(
 // otherwise run a passing test in another package with the same name.
 async fn prepare_go(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    requested: &BTreeSet<String>,
     scope: &crate::serve::resource_inputs::RootIdentity,
 ) -> Result<commands::Plan> {
     ensure!(previous.identity.collector == "go-coverprofile",
@@ -321,7 +330,7 @@ async fn prepare_go(
     };
     let mut groups = BTreeMap::<&str, BTreeMap<String, Option<&str>>>::new();
     let mut expected = std::collections::BTreeSet::new();
-    for case in previous.tests.iter().filter(|case| case.status == "failed") {
+    for case in previous.tests.iter().filter(|case| requested.contains(&case.id)) {
         let name = case.runner_name.as_ref().context("Go failure lacks a native name")?;
         let (package, _) = case.id.split_once("::").context("Go failure lacks a package identity")?;
         let prefix = format!("{package}::");
@@ -419,12 +428,13 @@ async fn prepare_go(
 // native count alone cannot supply the current declaration links.
 async fn prepare_bats(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    requested: &BTreeSet<String>,
     scope: &crate::serve::resource_inputs::RootIdentity,
 ) -> Result<commands::Plan> {
     ensure!(previous.identity.collector == "bats-kcov", "Failed run did not use Bats/Kcov");
     let mut files = BTreeMap::<String, Vec<String>>::new();
     let mut expected = std::collections::BTreeSet::new();
-    for case in previous.tests.iter().filter(|case| case.status == "failed") {
+    for case in previous.tests.iter().filter(|case| requested.contains(&case.id)) {
         let file = case.path.as_ref().context("Bats failure has no individual test source")?;
         let name = case.runner_name.as_ref().context("Bats failure has no native test name")?;
         let mut proof = [case.clone()];
@@ -538,7 +548,7 @@ fn build(root:&Path,project:&Path,record:&mut Record,selection:&FailedSelection)
  #[test]fn exact_rerun_preserves_source_name_pairs_and_refuses_ambiguous_native_names(){let dir=tempfile::tempdir().unwrap();let root=dir.path().canonicalize().unwrap();std::fs::write(root.join("package.json"),r#"{"devDependencies":{"jest":"29.7.0"}}"#).unwrap();for file in ["a.test.js","b.test.js"]{std::fs::write(root.join(file),"// source").unwrap();}let mut prior=store::new_record(&root,&root,&Request{language:"javascript".into(),action:"run".into(),..Default::default()}).unwrap();prior.identity.collector="jest".into();prior.tests=vec![case("a.test.js","cohort negative","failed"),case("b.test.js","cohort positive","failed")];qualify("jest",&mut prior.tests);let mut next=prior.clone();let plan=plan(&root,&root,&mut next,&prior).unwrap();let spec:Value=serde_json::from_str(plan.argv.last().unwrap()).unwrap();assert!(plan.exact_results);assert_eq!(spec["groups"][0]["names"],json!(["cohort negative"]));assert_eq!(spec["groups"][1]["names"],json!(["cohort positive"]));let mut duplicate=prior.clone();duplicate.tests.push(duplicate.tests[0].clone());assert!(super::plan(&root,&root,&mut next,&duplicate).unwrap_err().to_string().contains("harness"));let mut stale=prior.clone();stale.identity.source_hashes.insert("a.test.js".into(),"changed".into());assert!(super::plan(&root,&root,&mut next,&stale).is_err());for provider in ["cargo-llvm-cov","coverlet"]{let mut unknown=prior.clone();unknown.identity.collector=provider.into();unknown.tests=vec![case("a.test.js","same","failed"),case("b.test.js","same","passed")];assert!(super::plan(&root,&root,&mut next,&unknown).unwrap_err().to_string().contains("harness"));}}
  #[test]fn ambiguous_declared_collectors_refuse_instead_of_choosing_one(){let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("package.json"),r#"{"devDependencies":{"vitest":"3.2.7","jest":"29.7.0"}}"#).unwrap();assert!(commands::js_runner(dir.path()).unwrap_err().to_string().contains("unambiguous"));}
 
- #[test]fn fresh_current_case_membership_does_not_rewrite_historical_outcomes(){let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("package.json"),r#"{"devDependencies":{"jest":"29.7.0"}}"#).unwrap();std::fs::write(root.join("a.test.js"),"// original").unwrap();let mut prior=store::new_record(&root,&root,&Request{language:"javascript".into(),action:"run".into(),..Default::default()}).unwrap();prior.identity.collector="jest".into();prior.tests=vec![case("a.test.js","cohort negative","failed"),case("a.test.js","cohort positive","passed")];qualify("jest",&mut prior.tests);let sources=prior.identity.source_hashes.clone();let mut fresh=prior.tests.clone();fresh[0].line=Some(20);fresh[0].status="discovered".into();let captured=select(&prior,fresh.clone()).unwrap();assert_eq!(captured.cases[0].line,Some(20));assert_eq!(prior.tests[0].line,None);assert_eq!(prior.identity.source_hashes,sources);assert_eq!(captured.wanted.len(),1);fresh.remove(0);assert!(select(&prior,fresh).unwrap_err().to_string().contains("no longer"));let mut duplicate=prior.tests.clone();duplicate.push(duplicate[0].clone());assert!(select(&prior,duplicate).unwrap_err().to_string().contains("harness"));}
+ #[test]fn fresh_current_case_membership_does_not_rewrite_historical_outcomes(){let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();std::fs::write(root.join("package.json"),r#"{"devDependencies":{"jest":"29.7.0"}}"#).unwrap();std::fs::write(root.join("a.test.js"),"// original").unwrap();let mut prior=store::new_record(&root,&root,&Request{language:"javascript".into(),action:"run".into(),..Default::default()}).unwrap();prior.identity.collector="jest".into();prior.tests=vec![case("a.test.js","cohort negative","failed"),case("a.test.js","cohort positive","passed")];qualify("jest",&mut prior.tests);let sources=prior.identity.source_hashes.clone();let mut fresh=prior.tests.clone();fresh[0].line=Some(20);fresh[0].status="discovered".into();let captured=select(&prior,fresh.clone(),&failed_ids(&prior)).unwrap();assert_eq!(captured.cases[0].line,Some(20));assert_eq!(prior.tests[0].line,None);assert_eq!(prior.identity.source_hashes,sources);assert_eq!(captured.wanted.len(),1);fresh.remove(0);assert!(select(&prior,fresh,&failed_ids(&prior)).unwrap_err().to_string().contains("no longer"));let mut duplicate=prior.tests.clone();duplicate.push(duplicate[0].clone());assert!(select(&prior,duplicate,&failed_ids(&prior)).unwrap_err().to_string().contains("harness"));}
 
 }
 </ui:copy>

@@ -107,7 +107,7 @@ extension DocumentBuffer {
         let navigation = kind == "navigate" ? state.beginNavigation() : nil
         Task {[weak self] in guard let self else{return};defer{active.remove(id)}
             do {guard current else{return}
-                if kind=="api",let body=event["body"] as? [String:Any],let action=body["action"] as? String,["list","get","locations","inspect","discover","run","rerun-failed","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"].contains(action),let engine {
+                if kind=="api",let body=event["body"] as? [String:Any],let action=body["action"] as? String,["list","get","locations","inspect","discover","run","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"].contains(action),let engine {
                     let result:NativeTableJSON=try await engine.request("POST","/api/tests/coverage",body:body);reply(id,result.object,nil)
                 }else if kind=="navigate",let location=event["location"] as? [String:Any] {
                     let revealed=try await workspace.navigateCoverage(location,state:state,isCurrent:{[weak self] in self?.current==true},navigation:navigation)

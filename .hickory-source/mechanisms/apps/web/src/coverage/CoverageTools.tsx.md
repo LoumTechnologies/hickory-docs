@@ -190,23 +190,33 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const supported=coverageRunners.includes(language);
   const canDiscover = coverageRunners.includes(language);
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
-  const stableFailure = selected?.mode === "automated" && selected.status === "failed" && selected.source_changed_during_run === false;
-  const canRerunGo = selected?.language !== "go" || failed.every(test => {
+  const replayStable = selected?.mode === "automated" && selected.source_changed_during_run === false;
+  const goCaseSupported = (test: CoverageRun["tests"][number]) => {
+    if (!selected || selected.language !== "go") return true;
     const prefix = test.id.split("::", 1)[0] + "::";
     const peers = selected.tests.filter(other => other.id.startsWith(prefix));
     return (selected.source_state === "current" || !!test.path && !!test.line) &&
       !!test.runner_name && /^[\p{L}\p{N}_]+$/u.test(test.runner_name) &&
       peers.filter(other => other.runner_name === test.runner_name).length === 1 &&
       !peers.some(other => other.runner_name?.startsWith(`${test.runner_name}/`));
-  });
-  const canRerunRuby = selected?.language !== "ruby" ||
-    failed.every(test => test.id.startsWith("minitest-v1:") && test.path && test.runner_name);
-  const canRerunMtp = selected?.identity.collector !== "mtp-codecoverage" ||
-    (selected.source_state === "current" && failed.every(test => !!test.runner_name));
-  const canRerun = canRerunMtp && canRerunRuby && stableFailure && failed.length > 0 && (selected?.language !== "php" ||
-    failed.every(test => test.id.startsWith("phpunit-v1:") && test.path && test.runner_name)) && canRerunGo && (selected?.language !== "bats" ||
-    failed.every(test => test.id.startsWith("bats-v1:") && test.path)) && (selected?.language !== "lua" ||
-    failed.every(test => test.id.startsWith("busted-v1:") && test.path && test.line));
+  };
+  const mtpCaseSupported = (test: CoverageRun["tests"][number]) =>
+    selected?.identity.collector !== "mtp-codecoverage" || selected.source_state === "current" && !!test.runner_name;
+  const canReplayCase = (test: CoverageRun["tests"][number]) => {
+    switch (selected?.language) {
+      case "ruby": return test.id.startsWith("minitest-v1:") && !!test.path && !!test.runner_name;
+      case "php": return test.id.startsWith("phpunit-v1:") && !!test.path && !!test.runner_name;
+      case "bats": return test.id.startsWith("bats-v1:") && !!test.path;
+      case "lua": return test.id.startsWith("busted-v1:") && !!test.path && !!test.line;
+      default: return goCaseSupported(test) && mtpCaseSupported(test);
+    }
+  };
+  const canRerunGo = failed.every(goCaseSupported);
+  const canRerunMtp = failed.every(mtpCaseSupported);
+  const canRerun = replayStable && selected.status === "failed" && failed.length > 0 && failed.every(canReplayCase);
+  const canRunOne = (test: CoverageRun["tests"][number]) => replayStable &&
+    ["completed", "failed"].includes(selected.status) && ["passed", "failed", "skipped"].includes(test.status) &&
+    selected.tests.filter(caseResult => caseResult.id === test.id).length === 1 && canReplayCase(test);
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -397,7 +407,7 @@ The .NET panel renders the native names first and attaches later source location
             onClick={() => setCasePage(visibleCasePage + 1)}>Next test cases</button>
         </div> : (caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
-        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void act("rerun-case", {case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

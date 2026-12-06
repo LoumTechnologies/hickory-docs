@@ -820,16 +820,17 @@ Minitest.autorun
 scope.fetch('tests').each { |path| require path }
 "##;
 
-pub(super) fn minitest_failed_only(root: &Path, project: &Path, record: &mut Record, previous: &Record) -> Result<Plan> {
+pub(super) fn minitest_replay(
+    root: &Path, project: &Path, record: &mut Record, previous: &Record,
+    wanted: &std::collections::BTreeSet<String>,
+) -> Result<Plan> {
     ensure!(previous.identity.collector == "minitest-ruby-coverage", "Retained run did not use Minitest coverage");
     let ids = previous.tests.iter().map(|test| &test.id).collect::<std::collections::BTreeSet<_>>();
     ensure!(ids.len() == previous.tests.len(), "Retained Minitest identities are ambiguous");
-    let failed = previous.tests.iter().filter(|test| test.status == "failed").map(|test| test.id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    ensure!(!failed.is_empty() && failed.iter().all(|id| id.starts_with("minitest-v1:")),
+    ensure!(!wanted.is_empty() && wanted.iter().all(|id| id.starts_with("minitest-v1:")),
         "Retained failures need exact Minitest identities and saved source");
     record.notes = format!("Failed-only rerun of {}. Original Minitest evidence is retained independently.", previous.id);
-    minitest_coverage(root, project, record, &[], PrivateArtifacts::new()?, Some(failed))
+    minitest_coverage(root, project, record, &[], PrivateArtifacts::new()?, Some(wanted.clone()))
 }
 
 fn minitest_coverage(

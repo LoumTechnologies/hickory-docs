@@ -352,6 +352,23 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert_eq!(paths, ["first/app_test.go", "second space/app_test.go"].into_iter().collect());
     let files = replay["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "second space/app.go"]);
+
+    let selected = run["tests"].as_array().unwrap().iter().find(|case| case["status"] == "passed").unwrap();
+    let rerun_case = |id, case_id| dispatch(&root, req(json!({"action":"rerun-case","id":id,"case_id":case_id})));
+    let id = run["id"].as_str().unwrap();
+    assert!(rerun_case(id, "unknown case").await.unwrap_err().to_string().contains("unique retained outcome"));
+    let started = rerun_case(id, selected["id"].as_str().unwrap()).await.unwrap();
+    let repeat = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(repeat["status"], "completed", "{repeat}");
+    assert_eq!(repeat["manifest"], "work/go.work");
+    assert_eq!(repeat["tests"].as_array().unwrap().len(), 1, "{repeat}");
+    assert_eq!(repeat["tests"][0]["id"], selected["id"]);
+    let files = repeat["evidence"]["report"]["files"].as_object().unwrap();
+    assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["passing/app.go"]);
+    let started = rerun_case(repeat["id"].as_str().unwrap(), selected["id"].as_str().unwrap()).await.unwrap();
+    let again = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(again["status"], "completed", "{again}");
+    assert_eq!(again["tests"][0]["id"], selected["id"]);
 }
 
 #[tokio::test]

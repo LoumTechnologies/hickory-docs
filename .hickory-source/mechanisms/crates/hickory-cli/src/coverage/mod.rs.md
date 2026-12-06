@@ -234,6 +234,7 @@ pub struct Request {
     pub notes: String,
     pub metric: Option<String>,
     pub source_locations: Option<bool>,
+    pub case_id: Option<String>,
     pub url: Option<String>,
     pub selector: Option<String>,
     pub offset: Option<usize>,
@@ -540,13 +541,25 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             store::save(&root, &record)?;
             store::view(&root, &record.id)
         }
-        "rerun-failed" => {
+        "rerun-failed" | "rerun-case" => {
             let previous = store::selected(&root, id(&request)?)?;
             ensure!(
                 previous.mode == "automated",
                 "Manual sessions have no failed test identities"
             );
-            ensure!(previous.status == "failed", "Select a finished failed test run to replay");
+            let single = request.action == "rerun-case";
+            let wanted = if single {
+                ensure!(matches!(previous.status.as_str(), "completed" | "failed"),
+                    "Select a finished automated test run");
+                let id = request.case_id.as_deref().context("Select a retained test case")?;
+                let mut cases = previous.tests.iter().filter(|case| case.id == id);
+                ensure!(cases.next().is_some_and(|case| matches!(case.status.as_str(), "passed" | "failed" | "skipped"))
+                    && cases.next().is_none(), "The selected test has no unique retained outcome");
+                std::collections::BTreeSet::from([id.to_owned()])
+            } else {
+                ensure!(previous.status == "failed", "Select a finished failed test run to replay");
+                exact::failed_ids(&previous)
+            };
             ensure!(
                 !previous.source_changed_during_run,
                 "Saved source changed during the original run. Run the current tests before replaying failures."
@@ -579,7 +592,10 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 ensure!(original == current || uses_bats_kcov(&record.language),
                     "The saved coverage manifest changed. Run the current tests before replaying failures.");
             }
-            let plan = exact::prepare(&root, &project, &mut record, &previous).await?;
+            let plan = exact::prepare(&root, &project, &mut record, &previous, &wanted).await?;
+            if single {
+                record.notes = format!("Selected test case from run {}. Original evidence is retained independently.", previous.id);
+            }
             store::save(&root, &record)?;
             runner::start(root.clone(), project, record.clone(), plan)?;
             Ok(json!(record))
@@ -773,8 +789,8 @@ fn coverage_languages() -> Vec<&'static str> {
 
 pub fn catalogue() -> Value {
     json!({"name":"code_coverage","description":"Discover/run project tests, rerun failures, import/compare coverage, or collect human/AI manual application coverage. Start manual browser testing with a loopback Chrome CDP url and optional page URL selector; browser-checkpoint reads Istanbul counters and subtracts pre-session hits. Native manual profiles in .hick-tests.json launch instrumented apps; checkpoint flushes configured collectors, stop ends collection. Inspect locations for a bounded page of reached/missed executable lines and branches with attribution and source mappings. get retrieves the full report and output; prefer locations to avoid large raw reports. annotate records a separate manual verdict. Missing instrumentation is unavailable, never zero. Coverage does not prove assertions or workflow success.","inputSchema":{"type":"object","required":["action"],"properties":{
-        "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","rerun-failed","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
-        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file, project directory, or supported coverage manifest; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
+        "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
+        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file, project directory, or supported coverage manifest; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"case_id":{"type":"string","description":"Retained test case identity for rerun-case"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
     }}})
 }
 
