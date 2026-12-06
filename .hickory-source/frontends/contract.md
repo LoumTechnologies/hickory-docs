@@ -2195,6 +2195,11 @@ Outline. Chromium showed declarations from all four languages in one
 Markdown document and followed the Lua function entry to its exact name,
 preserving the editor frame and saved text.
 
+C, C++ and Go also contribute local outline entries. Chromium showed a C
+prototype, a C++ member declaration and a Go receiver method in the same
+Markdown author and followed the Go method to its exact name. The C fixture
+kept a function-pointer variable outside the outline.
+
 Configured csharp-ls 0.28.0 on .NET 10.0.401 supplied rendered browser
 definitions, usages, back navigation and a two-file rename. Review applied the
 rename to drafts and coordinated Undo restored both original texts. Its plain

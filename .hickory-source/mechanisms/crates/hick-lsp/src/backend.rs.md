@@ -1265,6 +1265,7 @@ impl HickBackend {
                         "struct" => SymbolKind::STRUCT,
                         "constructor" => SymbolKind::CONSTRUCTOR,
                         "module" => SymbolKind::MODULE,
+                        "namespace" => SymbolKind::NAMESPACE,
                         "property" => SymbolKind::PROPERTY,
                         "event" => SymbolKind::EVENT,
                         "function" | "delegate" => SymbolKind::FUNCTION,

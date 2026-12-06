@@ -25,6 +25,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "cpp",
     languages: &["cpp"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["cpp"],
+            language: |_| "cpp",
+            grammar: |_| Some(tree_sitter_cpp::LANGUAGE.into()),
+        },
         Interface::ProjectMembers {
             edit: None,
             extensions: &[],

@@ -18,6 +18,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "c",
     languages: &["c"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["c"],
+            language: |_| "c",
+            grammar: |_| Some(tree_sitter_c::LANGUAGE.into()),
+        },
         Interface::Build {
             recipe: crate::build::Build::Compile {
                 compilers: &["cc", "gcc", "clang"],

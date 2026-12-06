@@ -105,22 +105,23 @@ fn parser_for(language: &str) -> Option<Parser> {
 /// one more thing to keep in step with a grammar upgrade.
 fn definition_kind(node_kind: &str) -> Option<&'static str> {
     Some(match node_kind {
-        "function_definition" | "function_declaration" | "function_item" => "function",
-        "class_definition" | "class_declaration" | "class" => "class",
+        "function_definition" | "function_declaration" | "function_item" | "declaration" | "field_declaration" => "function",
+        "class_definition" | "class_declaration" | "class_specifier" | "class" => "class",
+        "namespace_definition" => "namespace",
         "module" => "module",
         "object_declaration" => "object",
         "method_definition" | "method_declaration" | "method" | "singleton_method" => "method",
         "constructor_declaration" | "compact_constructor_declaration" => "constructor",
-        "struct_item" | "struct_declaration" => "struct",
+        "struct_item" | "struct_declaration" | "struct_specifier" => "struct",
         "record_declaration" => "record",
         "property_declaration" => "property",
         "delegate_declaration" => "delegate",
         "event_declaration" => "event",
-        "enum_item" | "enum_declaration" => "enum",
+        "enum_item" | "enum_declaration" | "enum_specifier" => "enum",
         "trait_item" => "trait",
         "impl_item" => "impl",
         "interface_declaration" | "annotation_type_declaration" => "interface",
-        "type_alias_declaration" | "type_alias" | "type_item" => "type",
+        "type_alias_declaration" | "type_alias" | "alias_declaration" | "type_spec" | "type_item" => "type",
         "const_item" | "static_item" => "const",
         _ => return None,
     })
@@ -134,8 +135,48 @@ pub struct OutlineEntry {
     pub end: (u32, u32),
 }
 
+/// In C and C++, the declarator nearest the name decides whether it names a
+/// function. An outer function declarator can also describe a pointer variable.
+fn native_callable_name(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut callable = false;
+    for _ in 0..32 {
+        match node.kind() {
+            "function_declarator" => {
+                callable = true;
+                node = node.child_by_field_name("declarator")?;
+            }
+            "pointer_declarator" | "array_declarator" => {
+                callable = false;
+                node = node.child_by_field_name("declarator")?;
+            }
+            "reference_declarator" | "parenthesized_declarator" => {
+                if node.kind() == "reference_declarator" { callable = false; }
+                let mut children = node.walk();
+                node = node.named_children(&mut children)
+                    .find(|child| !child.is_extra() && child.kind() != "ms_call_modifier")?;
+            }
+            "qualified_identifier" => node = node.child_by_field_name("name")?,
+            "identifier" | "field_identifier" | "operator_name" | "destructor_name" => {
+                return callable.then_some(node);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Resolve the grammar's declared name without inspecting references.
 fn name_node(node: Node<'_>) -> Option<Node<'_>> {
+    if matches!(node.kind(), "function_definition" | "declaration" | "field_declaration")
+        && let Some(declarator) = node.child_by_field_name("declarator")
+    {
+        return native_callable_name(declarator);
+    }
+    if matches!(node.kind(), "class_specifier" | "struct_specifier" | "enum_specifier")
+        && node.child_by_field_name("body").is_none()
+    {
+        return None;
+    }
     if let Some(name) = node.child_by_field_name("name") {
         return Some(name);
     }
@@ -432,6 +473,27 @@ class Report:
                 let selected = line.encode_utf16().skip(entry.start.1 as usize)
                     .take((entry.end.1 - entry.start.1) as usize).collect::<Vec<_>>();
                 assert_eq!(String::from_utf16(&selected).unwrap(), entry.name, "{language}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_outlines_find_c_cpp_and_go_declarations_at_their_source_names() {
+        let fixtures: &[(&str, &str, &[(&str, &str)])] = &[
+            ("c", "struct Item { int value; };\nint proto(void);\nint (*callback)(int);\nint *read(void) { return 0; }",
+                &[("Item", "struct"), ("proto", "function"), ("read", "function")]),
+            ("cpp", "namespace tools { class Item { int run(); }; }\nint tools::Item::run() { return 0; }",
+                &[("tools", "namespace"), ("Item", "class"), ("run", "function"), ("run", "function")]),
+            ("go", "package p\ntype Item struct{}\nfunc (Item) Run() {}\nfunc Read() {}\n",
+                &[("Item", "type"), ("Run", "method"), ("Read", "function")]),
+        ];
+        for &(language, source, expected) in fixtures {
+            let entries = outline(language, source).unwrap();
+            let actual = entries.iter().map(|item| (item.name.as_str(), item.kind)).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{language}");
+            for entry in entries {
+                let line = source.lines().nth(entry.start.0 as usize).unwrap();
+                assert_eq!(&line[entry.start.1 as usize..entry.end.1 as usize], entry.name, "{language}");
             }
         }
     }

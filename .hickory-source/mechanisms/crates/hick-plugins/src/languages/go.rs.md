@@ -18,6 +18,11 @@ pub static PLUGIN: Plugin = Plugin {
     id: "go",
     languages: &["go"],
     interfaces: &[
+        Interface::Structure {
+            languages: &["go"],
+            language: |_| "go",
+            grammar: |_| Some(tree_sitter_go::LANGUAGE.into()),
+        },
         Interface::Project {
             markers: &["go.mod", "go.work"],
         },
