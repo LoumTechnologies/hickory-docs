@@ -318,6 +318,16 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const canReplayNewFailures = newFailures.length > 0 && newFailures.length <= maxSelectedCases
     && newFailures.every(change => canReplayNewFailure(change.id));
   const failureLabel = selected?.language === "go" ? "diagnostic" : "failure";
+  const navigateComparisonLocation = (path: string, line: number, useOther: boolean) => {
+    const basis = comparisonBasis.current;
+    return reveal(async () => {
+      const run = useOther ? await coverageCall<CoverageRun>({action:"get", id:other}) : selected;
+      if (!run || run.id !== (useOther ? other : selected?.id)) {
+        throw new Error("The comparison run is unavailable.");
+      }
+      return coverageSourceNavigation(run, path, line);
+    }, () => comparisonBasis.current === basis);
+  };
   const navigateOtherCase = (caseId: string, kind: "source" | "failure" = "source") => {
     const basis = comparisonBasis.current;
     return reveal(async () => {
@@ -454,7 +464,23 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
             {comparison.timings.changes.length > timingLimit && <button className="btn"
               onClick={() => setTimingLimit(limit => limit + casesPerPage)}>Show more timing differences</button>}
           </details>}
-        </div> : comparison && <div role="status"><p>{selected.source_state !== "current" || runs.find(r => r.id === other)?.source_state !== "current" ? "Historical comparison of compatible recorded sources. " : ""}{comparison.denominator} measured {metric} locations: {comparison.shared.length} shared, {comparison.left_only.length} only selected, {comparison.right_only.length} only other, {comparison.missed.length} missed by both.</p>{(["shared", "left_only", "right_only", "missed"] as const).map(key => <details key={key}><summary>{key.replaceAll("_", " ")} ({comparison[key].length})</summary><pre>{comparison[key].join("\n")}</pre></details>)}</div>}
+        </div> : comparison && <div role="status"><p>{selected.source_state !== "current" || runs.find(r => r.id === other)?.source_state !== "current" ? "Historical comparison of compatible recorded sources. " : ""}{comparison.denominator} measured {metric} locations: {comparison.locations?.shared?.length ?? comparison.shared.length} shared, {comparison.locations?.left_only?.length ?? comparison.left_only.length} only selected, {comparison.locations?.right_only?.length ?? comparison.right_only.length} only other, {comparison.locations?.missed?.length ?? comparison.missed.length} missed by both.</p>{([
+          ["shared", "Shared"], ["left_only", "Only selected"],
+          ["right_only", "Only other"], ["missed", "Missed by both"],
+        ] as const).map(([key, title]) => {
+          const rows = comparison.locations?.[key];
+          return <details key={key}><summary>{title} ({rows?.length ?? comparison[key].length})</summary>
+            {rows ? <ul>{rows.slice(0, differenceLimit).map(location => {
+              const label = `${location.path}:${location.line}${location.branch === null ? "" : ` · ${location.branch}`}`;
+              return <li key={JSON.stringify(location)}><button className="coverage-link" type="button" disabled={pending}
+                onClick={() => { void navigateComparisonLocation(location.path, location.line, key === "right_only"); }}>
+                {label}
+              </button></li>;
+            })}</ul> : <pre>{comparison[key].join("\n")}</pre>}
+            {rows && rows.length > differenceLimit && <button className="btn" type="button"
+              onClick={() => setDifferenceLimit(limit => limit + casesPerPage)}>Show more {title.toLowerCase()} locations</button>}
+          </details>;
+        })}</div>}
         <label>Filter executable locations<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} placeholder="file, covered, uncovered" /></label>
         <table><thead><tr><th>Source / document</th><th>Line</th><th>Count</th><th>State</th></tr></thead><tbody>{filtered.slice(0, limit).map(row => <tr key={`${row.file}:${row.line}`}><td><button className="coverage-link" onClick={() => navigate(row.file, row.line)}>{row.file}{selected.mappings[row.file]?.[row.line] ? " → document" : ""}</button></td><td>{row.line}</td><td>{row.countsAvailable ? row.count : "unavailable"}</td><td>{row.count ? "covered" : "uncovered executable"}</td></tr>)}</tbody></table>
         {filtered.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more ({filtered.length - limit})</button>}

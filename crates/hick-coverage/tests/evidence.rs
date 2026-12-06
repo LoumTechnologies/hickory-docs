@@ -26,6 +26,18 @@ fn comparison_uses_sets_and_keeps_missed_executable_lines() {
     assert_eq!(c.left_only.into_iter().collect::<Vec<_>>(), ["a.rs:2"]);
     assert_eq!(c.right_only.into_iter().collect::<Vec<_>>(), ["a.rs:3"]);
     assert_eq!(c.missed.into_iter().collect::<Vec<_>>(), ["a.rs:4"]);
+    assert_eq!(c.locations["right_only"][0].line, 3);
+
+    let a = evidence("SF:a.rs\nDA:7,1\nBRDA:7,0,1,1\nend_of_record\n");
+    let b = evidence("SF:a.rs\nDA:7,1\nBRDA:7,0,1,0\nend_of_record\n");
+    let c = compare(&a, &b, "branch").unwrap();
+    let location = &c.locations["left_only"][0];
+    assert_eq!(location.path, "a.rs");
+    assert_eq!(location.line, 7);
+    assert!(location.branch.as_deref().unwrap().contains(':'));
+    let mut moved = b;
+    moved.report.files.get_mut("a.rs").unwrap().branches.as_mut().unwrap()[0].line = 8;
+    assert!(compare(&a, &moved, "branch").is_err());
 }
 #[test]
 fn incompatible_or_unknown_sources_and_denominators_cannot_compare() {

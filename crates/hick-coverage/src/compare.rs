@@ -10,6 +10,14 @@ pub struct Comparison {
     pub right_only: BTreeSet<String>,
     pub missed: BTreeSet<String>,
     pub denominator: usize,
+    pub locations: BTreeMap<&'static str, Vec<ComparisonLocation>>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ComparisonLocation {
+    pub path: String,
+    pub line: u32,
+    pub branch: Option<String>,
 }
 
 /// Compare only evidence with identical provenance and executable denominators.
@@ -28,20 +36,26 @@ pub fn compare(left: &Evidence, right: &Evidence, metric: &str) -> Result<Compar
         "Report semantics differ"
     );
     let locations =
-        |e: &Evidence| -> Result<BTreeMap<String, bool>> {
+        |e: &Evidence| -> Result<BTreeMap<ComparisonLocation, bool>> {
             let mut out = BTreeMap::new();
             for (path, file) in &e.report.files {
                 match metric {
                     "line" => {
                         for (n, count) in &file.lines {
-                            out.insert(format!("{path}:{n}"), *count > 0);
+                            out.insert(
+                                ComparisonLocation { path: path.clone(), line: *n, branch: None },
+                                *count > 0,
+                            );
                         }
                     }
                     "branch" => {
                         for b in file.branches.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("Branch metric unavailable for {path}")
                         })? {
-                            out.insert(format!("{path}:{}", b.id), b.covered);
+                            out.insert(
+                                ComparisonLocation { path: path.clone(), line: b.line, branch: Some(b.id.clone()) },
+                                b.covered,
+                            );
                         }
                     }
                     _ => anyhow::bail!("Unsupported metric"),
@@ -59,14 +73,16 @@ pub fn compare(left: &Evidence, right: &Evidence, metric: &str) -> Result<Compar
         denominator: a.len(),
         ..Default::default()
     };
-    for (key, covered) in a {
-        match (covered, b[&key]) {
-            (true, true) => &mut result.shared,
-            (true, false) => &mut result.left_only,
-            (false, true) => &mut result.right_only,
-            (false, false) => &mut result.missed,
-        }
-        .insert(key);
+    for (location, covered) in a {
+        let (group, labels) = match (covered, b[&location]) {
+            (true, true) => ("shared", &mut result.shared),
+            (true, false) => ("left_only", &mut result.left_only),
+            (false, true) => ("right_only", &mut result.right_only),
+            (false, false) => ("missed", &mut result.missed),
+        };
+        let suffix = location.branch.clone().unwrap_or_else(|| location.line.to_string());
+        labels.insert(format!("{}:{suffix}", location.path));
+        result.locations.entry(group).or_default().push(location);
     }
     Ok(result)
 }

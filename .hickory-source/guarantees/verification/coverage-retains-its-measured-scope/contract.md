@@ -369,6 +369,9 @@ Related contracts: [Coverage retains its measured scope](contract.md).
 <a id="f-692cdd9dae7c-Comparison"></a>
 ### `Comparison`
 
+Keep the existing display labels for wire consumers. Editor navigation uses
+structured locations because a branch ID is opaque and may contain colons.
+
 <storycode:copy id="f-692cdd9dae7c-Comparison">
 use crate::Evidence;
 use anyhow::{Result, ensure};
@@ -382,6 +385,14 @@ pub struct Comparison {
     pub right_only: BTreeSet<String>,
     pub missed: BTreeSet<String>,
     pub denominator: usize,
+    pub locations: BTreeMap<&'static str, Vec<ComparisonLocation>>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ComparisonLocation {
+    pub path: String,
+    pub line: u32,
+    pub branch: Option<String>,
 }
 
 </storycode:copy>
@@ -390,6 +401,8 @@ pub struct Comparison {
 
 Compare only evidence with identical provenance and executable denominators.
 Missing reports or unsupported metrics are an error, never an empty set.
+Include the reported source line in branch denominator checks so equal IDs
+with different source positions cannot silently compare as the same branch.
 
 <storycode:copy id="f-692cdd9dae7c-compare">
 /// Compare only evidence with identical provenance and executable denominators.
@@ -408,20 +421,26 @@ pub fn compare(left: &Evidence, right: &Evidence, metric: &str) -> Result<Compar
         "Report semantics differ"
     );
     let locations =
-        |e: &Evidence| -> Result<BTreeMap<String, bool>> {
+        |e: &Evidence| -> Result<BTreeMap<ComparisonLocation, bool>> {
             let mut out = BTreeMap::new();
             for (path, file) in &e.report.files {
                 match metric {
                     "line" => {
                         for (n, count) in &file.lines {
-                            out.insert(format!("{path}:{n}"), *count > 0);
+                            out.insert(
+                                ComparisonLocation { path: path.clone(), line: *n, branch: None },
+                                *count > 0,
+                            );
                         }
                     }
                     "branch" => {
                         for b in file.branches.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("Branch metric unavailable for {path}")
                         })? {
-                            out.insert(format!("{path}:{}", b.id), b.covered);
+                            out.insert(
+                                ComparisonLocation { path: path.clone(), line: b.line, branch: Some(b.id.clone()) },
+                                b.covered,
+                            );
                         }
                     }
                     _ => anyhow::bail!("Unsupported metric"),
@@ -439,14 +458,16 @@ pub fn compare(left: &Evidence, right: &Evidence, metric: &str) -> Result<Compar
         denominator: a.len(),
         ..Default::default()
     };
-    for (key, covered) in a {
-        match (covered, b[&key]) {
-            (true, true) => &mut result.shared,
-            (true, false) => &mut result.left_only,
-            (false, true) => &mut result.right_only,
-            (false, false) => &mut result.missed,
-        }
-        .insert(key);
+    for (location, covered) in a {
+        let (group, labels) = match (covered, b[&location]) {
+            (true, true) => ("shared", &mut result.shared),
+            (true, false) => ("left_only", &mut result.left_only),
+            (false, true) => ("right_only", &mut result.right_only),
+            (false, false) => ("missed", &mut result.missed),
+        };
+        let suffix = location.branch.clone().unwrap_or_else(|| location.line.to_string());
+        labels.insert(format!("{}:{suffix}", location.path));
+        result.locations.entry(group).or_default().push(location);
     }
     Ok(result)
 }
@@ -966,6 +987,18 @@ fn comparison_uses_sets_and_keeps_missed_executable_lines() {
     assert_eq!(c.left_only.into_iter().collect::<Vec<_>>(), ["a.rs:2"]);
     assert_eq!(c.right_only.into_iter().collect::<Vec<_>>(), ["a.rs:3"]);
     assert_eq!(c.missed.into_iter().collect::<Vec<_>>(), ["a.rs:4"]);
+    assert_eq!(c.locations["right_only"][0].line, 3);
+
+    let a = evidence("SF:a.rs\nDA:7,1\nBRDA:7,0,1,1\nend_of_record\n");
+    let b = evidence("SF:a.rs\nDA:7,1\nBRDA:7,0,1,0\nend_of_record\n");
+    let c = compare(&a, &b, "branch").unwrap();
+    let location = &c.locations["left_only"][0];
+    assert_eq!(location.path, "a.rs");
+    assert_eq!(location.line, 7);
+    assert!(location.branch.as_deref().unwrap().contains(':'));
+    let mut moved = b;
+    moved.report.files.get_mut("a.rs").unwrap().branches.as_mut().unwrap()[0].line = 8;
+    assert!(compare(&a, &moved, "branch").is_err());
 }
 </storycode:copy>
 <a id="f-eeca04287370-incompatible_or_unknown_sources_and_denominators_cannot_compare"></a>

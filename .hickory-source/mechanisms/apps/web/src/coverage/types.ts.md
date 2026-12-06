@@ -43,7 +43,16 @@ export interface CoverageRun {
 ### `CoverageComparison`
 
 <storycode:copy id="f-f19aeadf1793-CoverageComparison">
-export interface CoverageComparison { shared: string[]; left_only: string[]; right_only: string[]; missed: string[]; denominator: number }
+export type CoverageComparisonGroup = "shared" | "left_only" | "right_only" | "missed";
+export interface CoverageComparisonLocation { path: string; line: number; branch: string | null }
+export interface CoverageComparison {
+  shared: string[];
+  left_only: string[];
+  right_only: string[];
+  missed: string[];
+  denominator: number;
+  locations?: Partial<Record<CoverageComparisonGroup, CoverageComparisonLocation[]>>;
+}
 export interface CoverageTestComparison {
   kind: "tests"; unchanged: number; same_source: boolean; outside_selection?: number;
   timings?: { measured: number; changes: {id: string; name: string; selected_ms: number; other_ms: number}[] };

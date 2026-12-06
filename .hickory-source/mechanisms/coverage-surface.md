@@ -369,6 +369,40 @@ it.each([["python","failure"], ["go","test diagnostic"], ["csharp","failure"]])(
     expect.objectContaining({path:"app.py",line:1,sourceHash:"a".repeat(64),runId:run.id}), expect.any(Function),
   ));
 });
+it("opens an identified branch comparison at the other run's authored source", async () => {
+  const selected = record("a"), other = record("b");
+  other.mappings = {"app.py":{7:{path:"Checks.md",line:12}}};
+  other.identity.source_hashes["Checks.md"] = "d".repeat(64);
+  const held = deferred<CoverageRun>();
+  let delay = false;
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[selected, other]};
+    if (body.action === "compare") return {
+      shared:[], left_only:[], right_only:["app.py:7:-1"], missed:[], denominator:1,
+      locations:{right_only:[{path:"app.py",line:7,branch:"7:-1"}]},
+    };
+    return body.id === other.id ? delay ? held.promise : other : selected;
+  });
+  surface.navigate.mockReturnValue(false);
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
+  fireEvent.change(await screen.findByLabelText("Compare with"),{target:{value:other.id}});
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"branch"}});
+  fireEvent.click(screen.getByRole("button",{name:"Compare compatible groups"}));
+  fireEvent.click(await screen.findByText("Only other (1)"));
+  const branch = screen.getByRole("button",{name:"app.py:7 · 7:-1"});
+  fireEvent.click(branch);
+  await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith({
+    path:"Checks.md",line:12,sourceHash:"d".repeat(64),sourceState:"current",runId:other.id,
+  }, expect.any(Function)));
+
+  await waitFor(() => expect((branch as HTMLButtonElement).disabled).toBe(false));
+  delay = true;
+  fireEvent.click(branch);
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"line"}});
+  await act(async () => held.resolve(other));
+  expect(surface.navigate).toHaveBeenCalledTimes(1);
+});
 it("shows test recovery and unobserved cases across saved revisions", async () => {
   const selected = record("a"), other = record("b");
   selected.tests = [
