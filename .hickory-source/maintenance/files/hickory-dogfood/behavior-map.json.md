@@ -59337,6 +59337,16 @@ The entry below owns this output. Its metadata is separate from semantic verific
     "ci/policy.json": {
       "source": ".hickory-source/ci.md"
     },
+    ".github/workflows/literate-evidence-reader.yml": {
+      "source": ".hickory-source/guarantees/verification/literate-ci/site.md",
+      "owner": "verification/literate-ci",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "ci-portable-reader-workflow"
+      ]
+    },
     ".github/workflows/literate-ci.yml": {
       "source": ".hickory-source/ci.md"
     },

@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import type { CiPublication } from "../src/embed/CiPublication";
 
 test("a static CI publication renders the real document and keeps edits local", async ({ page }) => {
@@ -73,4 +74,22 @@ test("PR evidence keeps the captured failure and refuses it at the repaired revi
   await expect(screenshot).toHaveCount(0);
   await page.getByText("Captured command logs", { exact: true }).click();
   await expect(page.getByText("Expected 3 exported rows. Observed 3.", { exact: true })).toBeVisible();
+});
+
+test("packaged PR evidence opens the captured document and screenshot offline", async ({ page, context }) => {
+  const html = process.env.HICKORY_CI_OFFLINE_HTML;
+  test.skip(!html, "Requires the packaged failed GitHub publication");
+  const httpRequests: string[] = [];
+  page.on("request", request => {
+    if (/^https?:/.test(request.url())) httpRequests.push(request.url());
+  });
+  await context.setOffline(true);
+  await page.goto(pathToFileURL(html!).href);
+  await expect(page.getByRole("heading", { name: "Literate PR evidence" })).toBeVisible();
+  await expect(page.getByText(/^Tested commit [a-f0-9]{40}$/)).toBeVisible();
+  await expect(page.locator(".cm-content")).toHaveAttribute("contenteditable", "false");
+  const screenshot = page.getByRole("img", { name: "Captured verifier failure" });
+  await expect(screenshot).toBeVisible();
+  await expect.poll(() => screenshot.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  expect(httpRequests).toEqual([]);
 });

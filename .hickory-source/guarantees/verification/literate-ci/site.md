@@ -66,6 +66,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 def digest(text):
@@ -178,16 +179,82 @@ def bundle(run, selection, github=None):
 The build includes only the CI entry and its imported assets. A new destination prevents accidental replacement of an existing publication.
 
 <book:copy id="ci-export-package">
+def retained_publication(path, expected):
+    with path.open("rb") as source:
+        content = source.read(8 * 1024 * 1024 + 1)
+    if len(content) > 8 * 1024 * 1024:
+        raise ValueError("Selected bundle exceeds the 8 MiB reader limit")
+    value = json.loads(content)
+    repository, pr, run, attempt, head, tested = expected
+    captured = value.get("github", {})
+    if (value.get("format") != "hickory-ci-publication" or value.get("version") != 1
+            or any(captured.get(field) != wanted for field, wanted in (
+                ("repository", repository), ("pr", pr), ("run", run), ("attempt", attempt),
+                ("head_revision", head),
+            ))
+            or value.get("tested_revision") != tested or value.get("base_revision") != tested):
+        raise ValueError("Selected bundle does not match this GitHub run, attempt and revision")
+    return value
+
+
+def portable_page(build, publication):
+    """Inline the trusted reader assets; captured input is JSON data only."""
+    html = (build / "ci.html").read_text(encoding="utf-8")
+    asset = r'\./assets/[A-Za-z0-9_.-]+'
+
+    def inline_script(match):
+        data = contained_file(build, match[1]).read_bytes()
+        encoded = base64.b64encode(data).decode("ascii")
+        return f'<script type="module" src="data:text/javascript;base64,{encoded}"></script>'
+
+    def inline_css(match):
+        data = contained_file(build, match[1]).read_bytes()
+        encoded = base64.b64encode(data).decode("ascii")
+        return f'<link rel="stylesheet" href="data:text/css;base64,{encoded}">'
+
+    html, scripts = re.subn(
+        f'<script type="module" crossorigin src="({asset})"></script>', inline_script, html)
+    html, styles = re.subn(f'<link rel="stylesheet" crossorigin href="({asset})">', inline_css, html)
+    if scripts != 1 or styles != 1 or "./assets/" in html or "modulepreload" in html:
+        raise ValueError("Portable reader has unresolved build assets")
+    data = json.dumps(publication, ensure_ascii=True).replace("<", "\\u003c")
+    return html.replace("</body>", f'<script type="application/json" id="ci-capture">{data}</script></body>', 1)
+
+
+def build_portable(root, publication, output):
+    with tempfile.TemporaryDirectory(prefix="hickory-ci-reader-") as temporary:
+        build = Path(temporary) / "build"
+        subprocess.run(["npm", "exec", "--", "vite", "build", "--config", "vite.ci.config.ts",
+                        "--mode", "portable", "--outDir", str(build)],
+                       cwd=root / "apps/web", check=True)
+        html = portable_page(build, publication)
+    with output.open("x", encoding="utf-8") as target:
+        target.write(html)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", type=Path, required=True)
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--run", type=Path)
+    sources.add_argument("--portable-input", type=Path)
+    parser.add_argument("--expect-github", nargs=6,
+                        metavar=("REPOSITORY", "PR", "RUN", "ATTEMPT", "HEAD", "TESTED"))
     destination_options = parser.add_mutually_exclusive_group(required=True)
     destination_options.add_argument("--output", type=Path)
     destination_options.add_argument("--bundle-output", type=Path)
+    destination_options.add_argument("--portable-output", type=Path)
     parser.add_argument("--github-pr", nargs=5, metavar=("REPOSITORY", "RUN", "ATTEMPT", "REVISION", "EVENT_FILE"))
     parser.add_argument("--selection", type=Path, default=Path("ci/public-preview.json"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    if args.portable_input:
+        if not args.portable_output or not args.expect_github:
+            raise ValueError("Packaging selected GitHub evidence needs an output and expected run identity")
+        value = retained_publication(args.portable_input, args.expect_github)
+        build_portable(root, value, args.portable_output)
+        return
+    if args.portable_output or args.expect_github:
+        raise ValueError("Pass an existing selected GitHub bundle to package it")
     value = bundle(args.run.resolve(), json.loads(args.selection.read_text()), args.github_pr)
     encoded = json.dumps(value, indent=2) + "\n"
     if args.bundle_output:
@@ -235,14 +302,23 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
 
-export default defineConfig({
-  plugins: [react()],
-  base: "./",
-  publicDir: false,
-  build: {
-    outDir: "dist-ci",
-    rollupOptions: { input: resolve(import.meta.dirname, "ci.html") },
-  },
+export default defineConfig(({ mode }) => {
+  const portable = mode === "portable";
+  return {
+    plugins: [react()],
+    base: "./",
+    publicDir: false,
+    build: {
+      outDir: "dist-ci",
+      assetsInlineLimit: portable ? Number.MAX_SAFE_INTEGER : undefined,
+      modulePreload: !portable,
+      cssCodeSplit: !portable,
+      rollupOptions: {
+        input: resolve(import.meta.dirname, "ci.html"),
+        output: { inlineDynamicImports: portable },
+      },
+    },
+  };
 });
 </book:copy>
 
@@ -410,9 +486,12 @@ export function CiPublicationPage() {
   useEffect(() => {
     if (target) return;
     const controller = new AbortController();
-    void fetch(new URL("ci-preview/bundle.json", location.href), { signal: controller.signal })
-      .then(response => { if (!response.ok) throw Error(`Publication unavailable (${response.status})`); return response.json(); })
-      .then(value => decodeCiPublication(value))
+    const packaged = document.getElementById("ci-capture");
+    const loaded = packaged
+      ? Promise.resolve().then(() => JSON.parse(packaged.textContent ?? ""))
+      : fetch(new URL("ci-preview/bundle.json", location.href), { signal: controller.signal })
+        .then(response => { if (!response.ok) throw Error(`Publication unavailable (${response.status})`); return response.json(); });
+    void loaded.then(value => decodeCiPublication(value))
       .then(value => { if (!controller.signal.aborted) setPublication(value); })
       .catch(failure => { if (!controller.signal.aborted) setError(String(failure)); });
     return () => controller.abort();
@@ -484,6 +563,85 @@ body { margin:0; }
 .ci-loading { padding:3rem; }
 @media(max-width:800px) { .ci-workspace { grid-template-columns:minmax(0,1fr); } .ci-workspace aside { position:static; } .ci-masthead { flex-wrap:wrap; } .ci-intro { padding-top:2rem; } }
 </book:copy>
+
+## Package the trusted reader with the selected evidence
+
+The PR command runs in the candidate workflow. Its artifact supplies data to
+the reader. Build the downloadable HTML in a subsequent default-branch
+workflow to keep the browser code under the customer's approved revision.
+Compare the selected bundle's GitHub identity with the triggering run and the
+tested revision in its artifact name. Embed the JSON as inert data, and use
+the same browser decoder to validate the captured source and screenshot.
+The result opens directly from disk, with no site deployment or web server.
+
+<book:copy id="ci-portable-reader-workflow">
+name: Package literate PR evidence
+
+on:
+  workflow_run:
+    workflows: ["Literate CI pilot"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  portable-reader:
+    name: Package the approved browser reader
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/literate-ci.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.pull_requests[0].number != null
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --prefix apps/web
+      - name: Select the matching evidence and package the reader
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_HEAD: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+          name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts" |
+            jq -er --arg attempt "$SOURCE_ATTEMPT" '
+              .artifacts | map(select(.expired == false and
+                (.name | test("^literate-pr-[a-f0-9]{40}-" + $attempt + "$"))))
+              | if length == 1 then .[0].name else error("Expected one selected evidence artifact") end')
+          tested=${name#literate-pr-}
+          tested=${tested%-"$SOURCE_ATTEMPT"}
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/literate-evidence"
+          python3 scripts/export-ci-site.py --portable-input "$RUNNER_TEMP/literate-evidence/hickory-pr-evidence.json" \
+            --portable-output "$RUNNER_TEMP/hickory-pr-reader.html" --expect-github \
+            "$GITHUB_REPOSITORY" "$PR_NUMBER" "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$SOURCE_HEAD" "$tested"
+      - uses: actions/upload-artifact@v4
+        id: portable
+        with:
+          name: readable-pr-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/hickory-pr-reader.html
+          if-no-files-found: error
+      - name: Link the offline evidence
+        env:
+          ARTIFACT_URL: ${{ steps.portable.outputs.artifact-url }}
+        run: |
+          printf '[Download the packaged Hickory reader](%s). Extract and open the HTML in your browser.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+</book:copy>
+
+<book:file path=".github/workflows/literate-evidence-reader.yml"><book:paste select="#ci-portable-reader-workflow"/></book:file>
 
 ### Assemble `scripts/export-ci-site.py`
 
@@ -599,6 +757,34 @@ class ExportTests(unittest.TestCase):
             export.bundle(self.run, self.selection, arguments)
         with self.assertRaisesRegex(ValueError, "clean tested"):
             export.bundle(self.run, self.selection, [*arguments[:3], "e" * 40, event])
+    def test_packaged_reader_embeds_untrusted_content_as_data_and_refuses_other_revisions(self):
+        value = self.bundle()
+        value["github"] = {
+            "repository": "customer/repo", "pr": "13", "run": "1", "attempt": "2",
+            "head_revision": "b" * 40,
+        }
+        value["tested_revision"] = value["base_revision"]
+        captured = '</script><script>not a renderer</script>'
+        value["checks"][0]["source"] = captured
+        incoming = self.run / "selected.json"
+        incoming.write_text(json.dumps(value))
+        arguments = ["customer/repo", "13", "1", "2", "b" * 40, value["tested_revision"]]
+        self.assertEqual(export.retained_publication(incoming, arguments), value)
+        with self.assertRaises(ValueError):
+            export.retained_publication(incoming, [*arguments[:-1], "e" * 40])
+
+        (self.run / "assets").mkdir()
+        (self.run / "assets/reader.js").write_text("approvedScript();")
+        (self.run / "assets/reader.css").write_text("body { color: black; }")
+        (self.run / "ci.html").write_text('<html><head>'
+            '<script type="module" crossorigin src="./assets/reader.js"></script>'
+            '<link rel="stylesheet" crossorigin href="./assets/reader.css"></head><body></body></html>')
+        packed = export.portable_page(self.run, value)
+        self.assertNotIn(captured, packed)
+        self.assertNotIn("./assets/", packed)
+        data = packed.split('id="ci-capture">', 1)[1].split("</script>", 1)[0]
+        self.assertEqual(json.loads(data)["checks"][0]["source"], captured)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -662,6 +848,7 @@ and checks the narrow layout. It also refuses accidental API requests.
 <book:copy id="ci-static-browser-test">
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import type { CiPublication } from "../src/embed/CiPublication";
 
 test("a static CI publication renders the real document and keeps edits local", async ({ page }) => {
@@ -735,6 +922,24 @@ test("PR evidence keeps the captured failure and refuses it at the repaired revi
   await expect(screenshot).toHaveCount(0);
   await page.getByText("Captured command logs", { exact: true }).click();
   await expect(page.getByText("Expected 3 exported rows. Observed 3.", { exact: true })).toBeVisible();
+});
+
+test("packaged PR evidence opens the captured document and screenshot offline", async ({ page, context }) => {
+  const html = process.env.HICKORY_CI_OFFLINE_HTML;
+  test.skip(!html, "Requires the packaged failed GitHub publication");
+  const httpRequests: string[] = [];
+  page.on("request", request => {
+    if (/^https?:/.test(request.url())) httpRequests.push(request.url());
+  });
+  await context.setOffline(true);
+  await page.goto(pathToFileURL(html!).href);
+  await expect(page.getByRole("heading", { name: "Literate PR evidence" })).toBeVisible();
+  await expect(page.getByText(/^Tested commit [a-f0-9]{40}$/)).toBeVisible();
+  await expect(page.locator(".cm-content")).toHaveAttribute("contenteditable", "false");
+  const screenshot = page.getByRole("img", { name: "Captured verifier failure" });
+  await expect(screenshot).toBeVisible();
+  await expect.poll(() => screenshot.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  expect(httpRequests).toEqual([]);
 });
 </book:copy>
 <book:file path="apps/web/e2e/ciPublication.spec.ts"><book:paste select="#ci-static-browser-test"/></book:file>

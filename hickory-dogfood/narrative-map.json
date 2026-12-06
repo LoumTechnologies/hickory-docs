@@ -6,6 +6,13 @@
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "ci-portable-reader-workflow",
+      "output": ".github/workflows/literate-evidence-reader.yml",
+      "page": ".hickory-source/guarantees/verification/literate-ci/site.md",
+      "symbol": "Package the reader from approved workflow source",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "cv-release-provider-tests",
       "output": "scripts/test-observe-release.py",
       "page": ".hickory-source/guarantees/verification/continuous-verification/release-observations.md",

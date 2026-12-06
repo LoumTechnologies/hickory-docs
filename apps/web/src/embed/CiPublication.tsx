@@ -136,9 +136,12 @@ export function CiPublicationPage() {
   useEffect(() => {
     if (target) return;
     const controller = new AbortController();
-    void fetch(new URL("ci-preview/bundle.json", location.href), { signal: controller.signal })
-      .then(response => { if (!response.ok) throw Error(`Publication unavailable (${response.status})`); return response.json(); })
-      .then(value => decodeCiPublication(value))
+    const packaged = document.getElementById("ci-capture");
+    const loaded = packaged
+      ? Promise.resolve().then(() => JSON.parse(packaged.textContent ?? ""))
+      : fetch(new URL("ci-preview/bundle.json", location.href), { signal: controller.signal })
+        .then(response => { if (!response.ok) throw Error(`Publication unavailable (${response.status})`); return response.json(); });
+    void loaded.then(value => decodeCiPublication(value))
       .then(value => { if (!controller.signal.aborted) setPublication(value); })
       .catch(failure => { if (!controller.signal.aborted) setError(String(failure)); });
     return () => controller.abort();

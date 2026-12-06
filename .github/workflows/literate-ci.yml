@@ -72,4 +72,5 @@ jobs:
             printf 'Tested merge candidate: `%s`\n\n' "$GITHUB_SHA"
             printf '1. [Download selected evidence](%s) and extract the JSON.\n' "$ARTIFACT_URL"
             printf '2. [Open the Hickory reader](https://hickorydocs.com/ci.html?repository=%s&pr=%s&revision=%s&run=%s&attempt=%s) and select the JSON.\n' "$GITHUB_REPOSITORY" "$PR_NUMBER" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf '\nThe [portable reader workflow](%s/%s/actions/workflows/literate-evidence-reader.yml) also packages the selected evidence for this candidate.\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
           } >> "$GITHUB_STEP_SUMMARY"

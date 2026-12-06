@@ -80,6 +80,34 @@ class ExportTests(unittest.TestCase):
             export.bundle(self.run, self.selection, arguments)
         with self.assertRaisesRegex(ValueError, "clean tested"):
             export.bundle(self.run, self.selection, [*arguments[:3], "e" * 40, event])
+    def test_packaged_reader_embeds_untrusted_content_as_data_and_refuses_other_revisions(self):
+        value = self.bundle()
+        value["github"] = {
+            "repository": "customer/repo", "pr": "13", "run": "1", "attempt": "2",
+            "head_revision": "b" * 40,
+        }
+        value["tested_revision"] = value["base_revision"]
+        captured = '</script><script>not a renderer</script>'
+        value["checks"][0]["source"] = captured
+        incoming = self.run / "selected.json"
+        incoming.write_text(json.dumps(value))
+        arguments = ["customer/repo", "13", "1", "2", "b" * 40, value["tested_revision"]]
+        self.assertEqual(export.retained_publication(incoming, arguments), value)
+        with self.assertRaises(ValueError):
+            export.retained_publication(incoming, [*arguments[:-1], "e" * 40])
+
+        (self.run / "assets").mkdir()
+        (self.run / "assets/reader.js").write_text("approvedScript();")
+        (self.run / "assets/reader.css").write_text("body { color: black; }")
+        (self.run / "ci.html").write_text('<html><head>'
+            '<script type="module" crossorigin src="./assets/reader.js"></script>'
+            '<link rel="stylesheet" crossorigin href="./assets/reader.css"></head><body></body></html>')
+        packed = export.portable_page(self.run, value)
+        self.assertNotIn(captured, packed)
+        self.assertNotIn("./assets/", packed)
+        data = packed.split('id="ci-capture">', 1)[1].split("</script>", 1)[0]
+        self.assertEqual(json.loads(data)["checks"][0]["source"], captured)
+
 
 if __name__ == "__main__":
     unittest.main()

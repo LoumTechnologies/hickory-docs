@@ -1,0 +1,64 @@
+name: Package literate PR evidence
+
+on:
+  workflow_run:
+    workflows: ["Literate CI pilot"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  portable-reader:
+    name: Package the approved browser reader
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/literate-ci.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.pull_requests[0].number != null
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --prefix apps/web
+      - name: Select the matching evidence and package the reader
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_HEAD: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+          name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts" |
+            jq -er --arg attempt "$SOURCE_ATTEMPT" '
+              .artifacts | map(select(.expired == false and
+                (.name | test("^literate-pr-[a-f0-9]{40}-" + $attempt + "$"))))
+              | if length == 1 then .[0].name else error("Expected one selected evidence artifact") end')
+          tested=${name#literate-pr-}
+          tested=${tested%-"$SOURCE_ATTEMPT"}
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/literate-evidence"
+          python3 scripts/export-ci-site.py --portable-input "$RUNNER_TEMP/literate-evidence/hickory-pr-evidence.json" \
+            --portable-output "$RUNNER_TEMP/hickory-pr-reader.html" --expect-github \
+            "$GITHUB_REPOSITORY" "$PR_NUMBER" "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$SOURCE_HEAD" "$tested"
+      - uses: actions/upload-artifact@v4
+        id: portable
+        with:
+          name: readable-pr-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/hickory-pr-reader.html
+          if-no-files-found: error
+      - name: Link the offline evidence
+        env:
+          ARTIFACT_URL: ${{ steps.portable.outputs.artifact-url }}
+        run: |
+          printf '[Download the packaged Hickory reader](%s). Extract and open the HTML in your browser.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"

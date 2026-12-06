@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 def digest(text):
@@ -117,16 +118,82 @@ def bundle(run, selection, github=None):
     return value
 
 
+def retained_publication(path, expected):
+    with path.open("rb") as source:
+        content = source.read(8 * 1024 * 1024 + 1)
+    if len(content) > 8 * 1024 * 1024:
+        raise ValueError("Selected bundle exceeds the 8 MiB reader limit")
+    value = json.loads(content)
+    repository, pr, run, attempt, head, tested = expected
+    captured = value.get("github", {})
+    if (value.get("format") != "hickory-ci-publication" or value.get("version") != 1
+            or any(captured.get(field) != wanted for field, wanted in (
+                ("repository", repository), ("pr", pr), ("run", run), ("attempt", attempt),
+                ("head_revision", head),
+            ))
+            or value.get("tested_revision") != tested or value.get("base_revision") != tested):
+        raise ValueError("Selected bundle does not match this GitHub run, attempt and revision")
+    return value
+
+
+def portable_page(build, publication):
+    """Inline the trusted reader assets; captured input is JSON data only."""
+    html = (build / "ci.html").read_text(encoding="utf-8")
+    asset = r'\./assets/[A-Za-z0-9_.-]+'
+
+    def inline_script(match):
+        data = contained_file(build, match[1]).read_bytes()
+        encoded = base64.b64encode(data).decode("ascii")
+        return f'<script type="module" src="data:text/javascript;base64,{encoded}"></script>'
+
+    def inline_css(match):
+        data = contained_file(build, match[1]).read_bytes()
+        encoded = base64.b64encode(data).decode("ascii")
+        return f'<link rel="stylesheet" href="data:text/css;base64,{encoded}">'
+
+    html, scripts = re.subn(
+        f'<script type="module" crossorigin src="({asset})"></script>', inline_script, html)
+    html, styles = re.subn(f'<link rel="stylesheet" crossorigin href="({asset})">', inline_css, html)
+    if scripts != 1 or styles != 1 or "./assets/" in html or "modulepreload" in html:
+        raise ValueError("Portable reader has unresolved build assets")
+    data = json.dumps(publication, ensure_ascii=True).replace("<", "\\u003c")
+    return html.replace("</body>", f'<script type="application/json" id="ci-capture">{data}</script></body>', 1)
+
+
+def build_portable(root, publication, output):
+    with tempfile.TemporaryDirectory(prefix="hickory-ci-reader-") as temporary:
+        build = Path(temporary) / "build"
+        subprocess.run(["npm", "exec", "--", "vite", "build", "--config", "vite.ci.config.ts",
+                        "--mode", "portable", "--outDir", str(build)],
+                       cwd=root / "apps/web", check=True)
+        html = portable_page(build, publication)
+    with output.open("x", encoding="utf-8") as target:
+        target.write(html)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", type=Path, required=True)
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--run", type=Path)
+    sources.add_argument("--portable-input", type=Path)
+    parser.add_argument("--expect-github", nargs=6,
+                        metavar=("REPOSITORY", "PR", "RUN", "ATTEMPT", "HEAD", "TESTED"))
     destination_options = parser.add_mutually_exclusive_group(required=True)
     destination_options.add_argument("--output", type=Path)
     destination_options.add_argument("--bundle-output", type=Path)
+    destination_options.add_argument("--portable-output", type=Path)
     parser.add_argument("--github-pr", nargs=5, metavar=("REPOSITORY", "RUN", "ATTEMPT", "REVISION", "EVENT_FILE"))
     parser.add_argument("--selection", type=Path, default=Path("ci/public-preview.json"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    if args.portable_input:
+        if not args.portable_output or not args.expect_github:
+            raise ValueError("Packaging selected GitHub evidence needs an output and expected run identity")
+        value = retained_publication(args.portable_input, args.expect_github)
+        build_portable(root, value, args.portable_output)
+        return
+    if args.portable_output or args.expect_github:
+        raise ValueError("Pass an existing selected GitHub bundle to package it")
     value = bundle(args.run.resolve(), json.loads(args.selection.read_text()), args.github_pr)
     encoded = json.dumps(value, indent=2) + "\n"
     if args.bundle_output:
