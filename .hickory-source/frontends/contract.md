@@ -265,6 +265,9 @@ native test outcomes with block-start reachability and keeps the full Go
 profile. With a matching saved author, those locations open in Markdown.
 Go's list mode builds the package and can execute initialization code.
 
+Go coverage on versions that support full diagnostic paths can open the
+last saved workspace diagnostic reported by a failed test. The diagnostic
+and the declaration each retain their own saved positions.
 Go discovery and coverage link a native test to its declaration when the name is unique
 in the package's active saved test files and in the observed run. It can
 follow the declaration into its Markdown author when the author is unique.

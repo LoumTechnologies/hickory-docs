@@ -370,21 +370,40 @@ async fn resolve_mtp_suite_cases(
     Ok(Some(native))
 }
 
+fn go_supports_fullpath(version: &str) -> bool {
+    version.split_whitespace().any(|word| {
+        let Some(release) = word.strip_prefix("go") else { return false; };
+        let mut parts = release.split(|ch: char| !ch.is_ascii_digit());
+        match (parts.next().and_then(|part| part.parse::<u32>().ok()),
+               parts.next().and_then(|part| part.parse::<u32>().ok())) {
+            (Some(major), Some(minor)) => (major, minor) >= (1, 21),
+            _ => false,
+        }
+    })
+}
+
 async fn collect(
     root: &Path,
     project: &Path,
     record: &mut Record,
-    plan: commands::Plan,
+    mut plan: commands::Plan,
     mut stop: oneshot::Receiver<()>,
     scope:&crate::serve::resource_inputs::RootIdentity,
     held:&std::fs::File,
 ) -> Result<()> {
     if let Some(artifacts)=&plan.artifacts{artifacts.check()?;}
     let artifact_path=plan.artifacts.as_ref().map(|dir|dir.path());
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    let go_native = record.manifest.as_deref().filter(|_| record.language == "go")
+        .map(|manifest| validate_coverage_manifest(root, manifest, &record.identity.source_hashes)).transpose()?;
+    let go_scope = go_native.as_ref().map(|(inventory, native)| {
+        commands::GoCoverageScope::checked(root, project, inventory, native, &record.identity.source_hashes)
+    }).transpose()?;
     if !plan.version.is_empty() {
         scope.check(root).map_err(anyhow::Error::msg)?;
         let version = execute_process(&plan.version, project,
-            (record.mode == "automated").then_some(&mut stop), Some(held), artifact_path, false, false, None).await?;
+            (record.mode == "automated").then_some(&mut stop), Some(held), artifact_path, false, false,
+            go_scope.as_ref().map(|scope| scope.workfile)).await?;
         if version.stop_requested {
             record.output = version.text;
             record.status = "stopped".into();
@@ -396,17 +415,23 @@ async fn collect(
             version.text
         );
         record.identity.version = version.text.trim().into();
+        if record.identity.collector == "go-coverprofile" && go_supports_fullpath(&record.identity.version) {
+            if plan.go_replay.is_empty() {
+                plan.argv.insert(2, "-fullpath".into());
+            } else {
+                for step in &mut plan.go_replay {
+                    step.argv.push("-test.fullpath".into());
+                }
+                plan.argv = plan.go_replay[0].argv.clone();
+            }
+            record.argv = plan.argv.clone();
+        }
         scope.check(root).map_err(anyhow::Error::msg)?;
         store::save(root, record)?;
     }
     scope.check(root).map_err(anyhow::Error::msg)?;
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
-    let go_native = record.manifest.as_deref().filter(|_| record.language == "go")
-        .map(|manifest| validate_coverage_manifest(root, manifest, &record.identity.source_hashes)).transpose()?;
-    let go_scope = go_native.as_ref().map(|(inventory, native)| {
-        commands::GoCoverageScope::checked(root, project, inventory, native, &record.identity.source_hashes)
-    }).transpose()?;
     let go_files = if record.mode == "automated" && record.language == "go" {
         go_test_metadata(project, held, artifact_path, go_scope.as_ref()).await
     } else {
@@ -500,6 +525,8 @@ async fn collect(
         discovery::source_paths(root, project, &mut tests);
         if matches!(record.identity.collector.as_str(), "jest" | "vitest") {
             results::bind_js_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
+        } else if record.identity.collector == "go-coverprofile" {
+            results::bind_go_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
         }
         for test in &mut tests {
             test.failure_location = test.failure_location.take()

@@ -558,7 +558,8 @@ The .NET panel renders the native names first and attaches later source location
           disabled={pending || selectedCaseIds.length >= maxSelectedCases && !selectedCaseIds.includes(test.id)}
           onClick={event => event.stopPropagation()}
           onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}{failure && <button className="coverage-link" type="button" onClick={() => { void navigate(failure.path,failure.line); }}>
-          {failurePosition?.line ? `Open failure line ${failurePosition.line}` : "Open failure file"}
+          {failurePosition?.line ? `Open ${selected?.language === "go" ? "test diagnostic" : "failure"} line ${failurePosition.line}`
+            : selected?.language === "go" ? "Open test diagnostic file" : "Open failure file"}
         </button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;

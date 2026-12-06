@@ -279,8 +279,14 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
         std::fs::write(dir.join("go.mod"), format!("module example.org/{package}\n\ngo 1.22\n")).unwrap();
         std::fs::write(dir.join("app.go"), "package app\nfunc value() int { return 42 }\n").unwrap();
         let want = if matches!(package, "first" | "second") { 41 } else { 42 };
-        std::fs::write(dir.join("app_test.go"), format!(
-            "package app\nimport (\"os\"; \"testing\")\nfunc TestValue(t *testing.T) {{ if _, err := os.Stat(\"app.go\"); err != nil {{ t.Fatal(err) }}; if value() != {want} {{ t.Fail() }} }}\n")).unwrap();
+        let tests = format!(
+            "package app\nimport (\"os\"; \"testing\")\nfunc TestValue(t *testing.T) {{\n if _, err := os.Stat(\"app.go\"); err != nil {{ t.Fatal(err) }}\n if got := value(); got != {want} {{\n  t.Errorf(\"value: got %d\", got)\n }}\n}}\n");
+        std::fs::write(dir.join("app_test.go"), &tests).unwrap();
+        if package == "second" {
+            std::fs::write(dir.join("Tests.md"), format!(
+                "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Tests\n<h:file path=\"app_test.go\">\n{tests}</h:file>\n</h:doc>\n"
+            )).unwrap();
+        }
     }
     let invoke = |action| dispatch(&root, req(json!({"action":action,"path":"work/go.work","language":"go"})));
     let listing = invoke("discover").await.unwrap();
@@ -308,6 +314,11 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert_eq!(run["identity"]["scope"], "work/go.work");
     assert_eq!(run["identity"]["configuration"], "go-coverprofile:workspace:set:block-starts");
     assert_eq!(run["tests"].as_array().unwrap().len(), 3, "{run}");
+    let archived_failure = run["tests"].as_array().unwrap().iter().find(|test| test["path"] == "second space/app_test.go").unwrap();
+    assert_eq!(archived_failure["line"], 3, "{run}");
+    assert_eq!(archived_failure["failure_location"], json!({"path":"second space/app_test.go","line":6}), "{run}");
+    assert_eq!(run["mappings"]["second space/app_test.go"]["6"], json!({"path":"second space/Tests.md","line":9}));
+
     let files = run["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "passing/app.go", "second space/app.go"]);
     let started = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
@@ -324,6 +335,8 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert!(tests.iter().all(|test| test["status"] == "failed" && !test["output"].as_str().unwrap().contains("no such file")), "{replay}");
     let paths = tests.iter().filter_map(|test| test["path"].as_str()).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(paths, ["first/app_test.go", "second space/app_test.go"].into_iter().collect());
+    assert!(tests.iter().all(|test| test["failure_location"]["path"] == test["path"]
+        && test["failure_location"]["line"] == 6), "{replay}");
     let files = replay["evidence"]["report"]["files"].as_object().unwrap();
     assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "second space/app.go"]);
 

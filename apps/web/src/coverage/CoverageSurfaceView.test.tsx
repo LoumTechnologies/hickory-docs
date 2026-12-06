@@ -274,8 +274,9 @@ it("opens and compares the original replay report outside the recent history lis
   expect((screen.getByLabelText("Compare with") as HTMLSelectElement).value).toBe("");
   expect(screen.queryByText(/Replayed 2 cases/)).toBeNull();
 });
-it("opens the authored failure separately from the test declaration", async () => {
-  const run = {...record("a"),status:"failed"};
+it.each([["python","failure"], ["go","test diagnostic"]])(
+  "opens the authored %s failure separately from the test declaration", async (language, description) => {
+  const run = {...record("a"),status:"failed",language};
   run.tests = [{id:"test_failure",status:"failed",output:"helper.py:2: AssertionError",
     path:"app.py",line:1,labels:[],failure_location:{path:"helper.py",line:2}}];
   run.mappings = {"helper.py":{2:{path:"Helpers.md",line:7}}};
@@ -285,7 +286,7 @@ it("opens the authored failure separately from the test declaration", async () =
   render(<CoveragePanel close={() => {}} client={surface}/>);
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
   fireEvent.click(await screen.findByText(/failed · test_failure/));
-  fireEvent.click(screen.getByRole("button",{name:"Open failure line 7"}));
+  fireEvent.click(screen.getByRole("button",{name:`Open ${description} line 7`}));
   await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith(
     expect.objectContaining({path:"Helpers.md",line:7,sourceHash:"b".repeat(64),runId:run.id}), expect.any(Function),
   ));

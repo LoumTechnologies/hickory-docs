@@ -139,6 +139,31 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
     Ok(tests)
 }
 
+// A case's native Go output can contain diagnostic messages and regular logs.
+// Use the last saved diagnostic location, without claiming it is the assertion.
+pub(super) fn bind_go_failure_locations(
+    root: &Path, project: &Path, saved: &BTreeMap<String, String>, tests: &mut [TestResult],
+) {
+    for test in tests.iter_mut().filter(|test| test.status == "failed") {
+        test.failure_location = test.output.lines().rev().find_map(|row| {
+            let frame = row.trim_start();
+            if frame.len() == row.len() {
+                return None;
+            }
+            frame.match_indices(": ").find_map(|(index, _)| {
+                let (file, line) = frame[..index].rsplit_once(':')?;
+                let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+                let file = Path::new(file);
+                if !file.is_absolute() || file.extension().and_then(|ext| ext.to_str()) != Some("go") {
+                    return None;
+                }
+                let path = discovery::source_path(root, project, file)?;
+                saved.contains_key(&path).then_some(TestFailureLocation { path, line })
+            })
+        });
+    }
+}
+
 #[test]
 fn go_results_separate_interleaved_packages_with_identical_test_names() {
     let stream = r#"
