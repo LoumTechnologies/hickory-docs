@@ -110,7 +110,7 @@ pub static PLUGIN: Plugin = Plugin {
                     },
                 ],
                 diagnostics: solution_build_diagnostics,
-                source_extensions: &["cs", "fs", "vb", "razor"],
+                source_extensions: &["cs", "fs", "fsi", "fsx", "vb", "razor"],
             }),
         },
         Interface::ProjectPackages {
@@ -652,6 +652,11 @@ sources. Deprecated packages uses package feed metadata, which can include a
 suggested replacement. The SDK prints each report in the terminal. Keeping
 these checks separate from restore lets users inspect the graph on disk.
 
+F# formatting uses the installed Fantomas tool and names ordinary saved files
+from literal, unconditional Compile declarations. Explicit paths keep neighboring
+projects and scratch files out of the check. Fantomas reports file-level
+findings, so Problems opens the affected file at its first line.
+
 <storycode:copy id="f-e6a9a65f387a-test_command">
 /// Recognize an SDK executable without evaluating MSBuild during discovery.
 pub fn declares_executable(source: &str) -> bool {
@@ -1058,6 +1063,8 @@ const DOTNET_AUDIT_MODES: [(&str, &str); 2] = [
     ("Package vulnerabilities", "--vulnerable"),
     ("Deprecated packages", "--deprecated"),
 ];
+const FANTOMAS_PLATFORM: &str = "Fantomas (tool)";
+const FANTOMAS_LABEL: &str = "F# formatting";
 const DOTNET_FORMAT_PLATFORM: &str = "dotnet format (SDK)";
 const DOTNET_FORMAT_MODES: [(&str, &str); 2] = [("Whitespace", "whitespace"), ("Code style", "style")];
 
@@ -1068,19 +1075,25 @@ fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<
 
 fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     let mut choices = dotnet_build_configurations(extension, source)?;
-    let supports_format = |extension| matches!(extension, "csproj" | "vbproj");
-    let can_format = if is_solution_extension(extension) {
-        solution_members(extension, source)?.iter()
-            .any(|member| supports_format(manifest_extension(Path::new(member))))
+    let members = if is_solution_extension(extension) {
+        solution_members(extension, source)?
     } else {
-        supports_format(extension)
+        Vec::new()
     };
-    if can_format {
+    let has_project = |supports: fn(&str) -> bool| {
+        supports(extension) || members.iter().any(|member| supports(manifest_extension(Path::new(member))))
+    };
+    if has_project(|extension| matches!(extension, "csproj" | "vbproj")) {
         // Parentheses are excluded from literal MSBuild platform names, so
         // the action's SDK label cannot collide with an authored platform.
         choices.extend(DOTNET_FORMAT_MODES.map(|(label, _)| ProjectBuildConfiguration {
             configuration: label.into(), platform: DOTNET_FORMAT_PLATFORM.into(), framework: None,
         }));
+    }
+    if has_project(|extension| extension == "fsproj") {
+        choices.push(ProjectBuildConfiguration {
+            configuration: FANTOMAS_LABEL.into(), platform: FANTOMAS_PLATFORM.into(), framework: None,
+        });
     }
     choices.extend(DOTNET_AUDIT_MODES.map(|(label, _)| ProjectBuildConfiguration {
         configuration: label.into(), platform: DOTNET_AUDIT_PLATFORM.into(), framework: None,
@@ -1245,6 +1258,11 @@ fn build_managed_project_command(
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
     }
+    if operation == ProjectBuildOperation::Analyze && configuration.is_some_and(|choice|
+        choice.platform == FANTOMAS_PLATFORM && choice.configuration == FANTOMAS_LABEL)
+    {
+        return check_fsharp_formatting(root, path, source);
+    }
     build_dotnet_manifest(root, path, configuration, operation)
 }
 
@@ -1266,6 +1284,21 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     let mut rows = Vec::new();
     for line in output.lines().filter(|line| line.len() <= 8192) {
         let line = ANSI.replace_all(line, "");
+        let finding = line.trim().strip_suffix(" needs formatting")
+            .or_else(|| line.trim().strip_prefix("! ")?.strip_suffix(" needs formatting."));
+        if let Some(path) = finding.filter(|path| {
+            let path = Path::new(path);
+            path.is_absolute() && is_fsharp_format_source(path)
+        }) {
+            let row = BuildDiagnostic {
+                path: path.into(), line: 1, column: 1, column_unit: BuildColumnUnit::Utf16, end: None,
+                severity: "info".into(), code: "Fantomas".into(),
+                message: "F# file needs formatting.".into(),
+            };
+            if seen.insert(row.clone()) { rows.push(row); }
+            if rows.len() == 512 { break; }
+            continue;
+        }
         let Some(record) = RECORD.captures(line.trim()) else { continue };
         let (Ok(line), Ok(column)) = (record[2].parse::<u32>(),
             record.get(3).map_or(Ok(1), |column| column.as_str().parse::<u32>())) else { continue };
@@ -1317,6 +1350,52 @@ fn uses_microsoft_testing_platform(root: &Path, directory: &Path) -> anyhow::Res
         }
     }
     Ok(false)
+}
+
+fn check_fsharp_formatting(root: &Path, path: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::{Context, ensure};
+
+    let cwd = path.parent().context("Missing F# project directory")?;
+    let directory = cwd.strip_prefix(root)?;
+    let extension = manifest_extension(path);
+    let projects = if is_solution_extension(extension) {
+        solution_members(extension, source)?.into_iter()
+            .filter(|entry| manifest_extension(Path::new(entry)) == "fsproj")
+            .map(|entry| {
+                let relative = project_member_path(directory, &entry)?;
+                read_project_manifest(root, Path::new(&relative))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        vec![(path.strip_prefix(root)?.to_owned(), source.to_owned())]
+    };
+    let mut files = std::collections::BTreeSet::new();
+    for (project, source) in projects {
+        let directory = project.parent().context("Missing F# project directory")?;
+        let document = managed_project_root(&source)?;
+        let groups = document.root_element().children()
+            .filter(|node| node.has_tag_name("ItemGroup") && node.attribute("Condition").is_none());
+        for item in groups.flat_map(|group| group.children())
+            .filter(|node| node.has_tag_name("Compile") && node.attribute("Condition").is_none())
+        {
+            let Some(entry) = item.attribute("Include").filter(|entry| !entry.is_empty() &&
+                !entry.contains(['*', '?', '%', '$', '@', ';']) &&
+                is_fsharp_format_source(Path::new(entry))) else { continue };
+            let file = root.join(project_member_path(directory, entry)?);
+            ensure!(file.is_file() && file.canonicalize()? == file,
+                "F# formatting requires an ordinary saved source file in the workspace: {}", file.display());
+            files.insert(file.to_str().context("The F# source path is not UTF-8")?.to_owned());
+            ensure!(files.len() <= 512, "F# formatting exceeds the saved source file limit");
+        }
+    }
+    ensure!(!files.is_empty(), "No literal F# Compile files are available for formatting");
+    let argv = ["dotnet", "fantomas", "--check"].map(str::to_owned)
+        .into_iter().chain(files).collect();
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn is_fsharp_format_source(path: &Path) -> bool {
+    matches!(manifest_extension(path), "fs" | "fsi" | "fsx")
 }
 
 fn build_dotnet_manifest(root: &Path, path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
@@ -2042,6 +2121,41 @@ mod source_scope_tests {
         assert_eq!(Path::new(&reports[0].path), file);
         assert!(reports[0].end.is_none());
         assert_eq!((reports[1].column, &*reports[1].code, &*reports[1].severity), (58, "IDE0007", "info"));
+    }
+
+    #[test]
+    fn fantomas_checks_only_saved_fsharp_compile_files() {
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let solution = Path::new("App.slnx");
+        let managed = Path::new("lib/App.fsproj");
+        std::fs::create_dir(root.join("lib")).unwrap();
+        std::fs::write(root.join(solution), r#"<Solution><Project Path="lib/App.fsproj" /></Solution>"#).unwrap();
+        std::fs::write(root.join(managed), r#"<Project><ItemGroup>
+            <Compile Include="../Library File.fsi" />
+            <Compile Include="App.fs" />
+            <Compile Include="Other.fs" Condition="'$(Flavor)' == 'Other'" />
+            <Compile Include="**/*.fs" />
+        </ItemGroup></Project>"#).unwrap();
+        std::fs::write(root.join("Library File.fsi"), "module App").unwrap();
+        std::fs::write(root.join("lib/App.fs"), "module App").unwrap();
+        std::fs::write(root.join("lib/Other.fs"), "module Other").unwrap();
+        for manifest in [solution, managed] {
+            let reading = crate::project_membership(&root, manifest).unwrap();
+            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                .find(|choice| choice.configuration == "F# formatting").unwrap();
+            let plan = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(choice), crate::ProjectBuildOperation::Analyze).unwrap();
+            assert_eq!(plan.argv, ["dotnet", "fantomas", "--check", root.join("Library File.fsi").to_str().unwrap(),
+                root.join("lib/App.fs").to_str().unwrap()]);
+            let output = format!("{} needs formatting\n", root.join("Library File.fsi").display());
+            let rows = crate::project_build_diagnostics(manifest, &output).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].path, root.join("Library File.fsi").to_str().unwrap());
+            assert_eq!((rows[0].line, rows[0].code.as_str()), (1, "Fantomas"));
+        }
     }
 
     #[test]

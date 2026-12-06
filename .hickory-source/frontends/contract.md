@@ -538,7 +538,11 @@ it by absolute path. The action does not apply source fixes.
 The **Whitespace** and **Code style** Analyze choices for C# and Visual Basic
 projects and solutions containing them run the SDK's EditorConfig checks
 with the existing restore state. Code style includes informational suggestions.
-Both report proposed changes in Problems without writing them.
+Both report proposed changes in Problems without writing them. **F# formatting**
+uses the installed Fantomas .NET tool to check saved, literal, unconditional
+Compile files for the selected F# project or the F# projects in its solution.
+Problems opens the affected file at its first line. The check leaves files
+untouched.
 **Package vulnerabilities** uses the .NET 10 SDK and configured NuGet audit
 sources to report known advisories for direct and transitive dependencies in
 the saved project's or solution's existing restore graph. **Deprecated packages**
