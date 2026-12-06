@@ -145,7 +145,21 @@ class PerformanceProfilesTest {
             val rows = thread.getJSONArray("rows")
             val frame = (0 until rows.length()).map { rows.getJSONObject(it).getJSONObject("frame") }
                 .first { it.getString("name") == "hot" && it.optString("file").endsWith(".ts") }
-            val target = profileSource(run, frame) ?: error("No captured TypeScript source")
+            val rowTarget = profileSource(run, frame) ?: error("No captured TypeScript source")
+            val tree = engine.readProfileCallTree(ProfileScopeChoice(id, 0, thread.getString("name")))
+            val hot = tree.children(null).asSequence().flatMap { root ->
+                val pending = ArrayDeque<ProfileCallNode>()
+                pending.add(root)
+                sequence {
+                    while (pending.isNotEmpty()) {
+                        val node = pending.removeFirst()
+                        yield(node)
+                        pending.addAll(tree.children(node.index))
+                    }
+                }
+            }.first { it.name == "hot" && it.source != null }
+            val target = capturedProfileSource(run, requireNotNull(hot.source)) ?: error("No verified call-tree source")
+            assertEquals(rowTarget, target)
             assertEquals(source.path, target.path)
             val editor = buffer.state
             val original = buffer.text

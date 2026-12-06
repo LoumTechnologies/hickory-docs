@@ -64108,7 +64108,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "4354f6631bb657cd4875b42ead0468413fbb82a630a7b9daf97cc80bd28a4a8b",
+      "sha256": "f3a584a51f23eaaacc751e246638547d32cf5126e8c18927d9136a51939fe257",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader"
@@ -64119,7 +64119,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "5077841f545f6a6511458b823846198398cfb8eda5e5cde63e84bd4220e49ace",
+      "sha256": "15327bab5eec3d64c036f62ca562146da24fe8a132e17857c40df92b3f8787bf",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader-witness"
@@ -64141,7 +64141,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "626f7ffae9e5aa865024b037d28bd2838a97f88b69378354c912cd72716bda0e",
+      "sha256": "e93d2dbbe7f0baecdc4ce8267fae80c9397462877547c8d65f2f56cf26b87a67",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader"
@@ -64152,7 +64152,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "a1987432be026228ee5f75c4fb1ea4fee5fb5fd038c38ef43402b5ea8effffb0",
+      "sha256": "9b8341bf5b8356eac81c4bb35eae9e4530663cf9194c0202b534d709a0fcdb17",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader-witness"

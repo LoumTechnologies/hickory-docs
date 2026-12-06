@@ -46,15 +46,22 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let error: String?
 
     func target(for frame: Frame) -> PerformanceSource? {
-        guard source_state == "current", !source_changed,
-              let file = frame.file, let line = frame.line, line > 0 else { return nil }
+        guard let file = frame.file, let line = frame.line, line > 0 else { return nil }
         let mapping = mappings[file]?[String(line)]
-        let path = mapping?.path ?? file
-        let authorLine = mapping?.line ?? line
-        guard authorLine > 0, let text = sources[path],
-              let hash = identity.source_hashes[path], !hash.isEmpty else { return nil }
-        return PerformanceSource(path: path, line: authorLine, text: text, hash: hash)
+        return target(for: PerformanceSourceAnchor(path: mapping?.path ?? file, line: mapping?.line ?? line))
     }
+
+    func target(for anchor: PerformanceSourceAnchor) -> PerformanceSource? {
+        guard source_state == "current", !source_changed, anchor.line > 0,
+              let text = sources[anchor.path],
+              let hash = identity.source_hashes[anchor.path], !hash.isEmpty else { return nil }
+        return PerformanceSource(path: anchor.path, line: anchor.line, text: text, hash: hash)
+    }
+}
+
+struct PerformanceSourceAnchor: Decodable {
+    let path: String
+    let line: Int
 }
 
 struct PerformanceSource: Equatable {
@@ -129,6 +136,7 @@ struct RetainedProfileCallTree: Decodable {
         let name: String
         let self_weight: Double
         let inclusive_weight: Double
+        let source: PerformanceSourceAnchor?
     }
 
     let nodes: [Node]
@@ -506,6 +514,10 @@ struct PerformancePanelRequest: Identifiable {
     let scope: PerformanceScopeChoice
     let current: () -> Bool
     let close: () -> Void
+    let target: (PerformanceSourceAnchor) -> PerformanceSource?
+    let reveal: (PerformanceSource) -> Void
+    let retireReveal: () -> Void
+    let revealNotice: String
     @State private var tree: RetainedProfileCallTree?
     @State private var unit = ""
     @State private var path: [Int] = []
@@ -517,6 +529,7 @@ struct PerformancePanelRequest: Identifiable {
             Button("Back to profile", action: close)
             Text("Call tree · \(scope.name)").font(.headline)
             if !notice.isEmpty { Text(notice) }
+            if !revealNotice.isEmpty { Text(revealNotice) }
             if let tree {
                 if !path.isEmpty {
                     Text(path.map { tree.nodes[$0].name }.joined(separator: " → "))
@@ -538,6 +551,9 @@ struct PerformancePanelRequest: Identifiable {
                             Text(node.name)
                         }
                         Text("Self \(node.self_weight) · inclusive \(node.inclusive_weight) \(unit)").font(.caption)
+                        if let anchor = node.source, let destination = target(anchor) {
+                            Button("Open source · \(destination.path):\(destination.line)") { reveal(destination) }
+                        }
                     }
                 }
                 if children.count > limit { Button("Show more call paths") { limit += 100 } }
@@ -557,6 +573,7 @@ struct PerformancePanelRequest: Identifiable {
     }
 
     private func follow(_ next: [Int]) {
+        retireReveal()
         path = next
         limit = 100
     }
@@ -629,7 +646,13 @@ struct PerformancePanelRequest: Identifiable {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if let viewed = callTreeScope {
                         ProfileCallTreeView(engine: engine, scope: viewed,
-                            current: { current && callTreeScope == viewed }, close: { callTreeScope = nil })
+                            current: { current && callTreeScope == viewed },
+                            close: { reveal = UUID(); callTreeScope = nil },
+                            target: { anchor in
+                                guard report?.id == viewed.id else { return nil }
+                                return report?.target(for: anchor)
+                            },
+                            reveal: open, retireReveal: { reveal = UUID(); reportNotice = "" }, revealNotice: reportNotice)
                             .id(viewed)
                     } else if let first = comparison {
                         PerformanceComparisonView(engine: engine, first: first, runs: history,
@@ -770,6 +793,7 @@ struct PerformancePanelRequest: Identifiable {
     }
 
     private func open(_ target: PerformanceSource) {
+        reportNotice = ""
         let ticket = UUID()
         reveal = ticket
         let ownsReveal = { current && reveal == ticket }

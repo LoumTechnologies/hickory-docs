@@ -40,18 +40,23 @@ internal fun Workspace.openPerformanceProfiles(project: FileNode? = null): Boole
 }
 
 internal data class ProfileSource(val path: String, val line: Int, val text: String)
+internal data class ProfileSourceAnchor(val path: String, val line: Int)
 
 internal fun profileSource(run: JSONObject, frame: JSONObject): ProfileSource? {
-    if (run.optString("source_state") != "current" || run.optBoolean("source_changed")) return null
     val file = (frame.opt("file") as? String)?.takeIf { it.isNotBlank() } ?: return null
     val line = profileLine(frame) ?: return null
     val mapping = run.optJSONObject("mappings")?.optJSONObject(file)?.optJSONObject(line.toString())
     val path = if (mapping == null) file else (mapping.opt("path") as? String) ?: return null
     val authorLine = if (mapping == null) line else profileLine(mapping) ?: return null
-    val source = run.optJSONObject("sources")?.opt(path) as? String ?: return null
-    val hash = run.optJSONObject("identity")?.optJSONObject("source_hashes")?.opt(path) as? String
-    if (hash.isNullOrBlank() || authorLine > source.count { it == '\n' } + 1) return null
-    return ProfileSource(path, authorLine, source)
+    return capturedProfileSource(run, ProfileSourceAnchor(path, authorLine))
+}
+
+internal fun capturedProfileSource(run: JSONObject, anchor: ProfileSourceAnchor): ProfileSource? {
+    if (run.optString("source_state") != "current" || run.optBoolean("source_changed")) return null
+    val source = run.optJSONObject("sources")?.opt(anchor.path) as? String ?: return null
+    val hash = run.optJSONObject("identity")?.optJSONObject("source_hashes")?.opt(anchor.path) as? String
+    if (hash.isNullOrBlank() || anchor.line < 1) return null
+    return ProfileSource(anchor.path, anchor.line, source)
 }
 
 private fun profileLine(value: JSONObject): Int? {
@@ -60,7 +65,7 @@ private fun profileLine(value: JSONObject): Int? {
 }
 
 internal suspend fun Workspace.revealProfileSource(target: ProfileSource, current: () -> Boolean): Boolean {
-    if (!current()) return false
+    if (!current() || target.line !in 1..(target.text.count { it == '\n' } + 1)) return false
     val foreground = captureForegroundNavigation()
     val file = (buffers[target.path]?.file ?: workspaceFile(target.path))?.takeUnless { it.dir }
         ?: return false
@@ -345,6 +350,7 @@ private fun ProfileComparisonView(
 
 internal data class ProfileCallNode(
     val index: Int, val parent: Int?, val name: String, val selfWeight: Double, val inclusiveWeight: Double,
+    val source: ProfileSourceAnchor?,
 )
 
 internal class RetainedProfileCallTree(val unit: String, val truncated: Boolean, nodes: List<ProfileCallNode>) {
@@ -366,16 +372,24 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
         val node = rows.getJSONObject(index)
         val parent = if (node.isNull("parent")) null else node.getInt("parent")
         check(parent == null || parent in 0 until index) { "Invalid call path parent." }
+        val source = node.optJSONObject("source")?.let {
+            val path = it.opt("path") as? String
+            val line = profileLine(it)
+            if (path != null && line != null) ProfileSourceAnchor(path, line) else null
+        }
         ProfileCallNode(index, parent, node.getString("name"),
-            node.getDouble("self_weight"), node.getDouble("inclusive_weight"))
+            node.getDouble("self_weight"), node.getDouble("inclusive_weight"), source)
     }
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
 
 @Composable
 private fun ProfileCallTreeView(
-    engine: Engine, scope: ProfileScopeChoice, current: () -> Boolean, close: () -> Unit,
+    workspace: Workspace, engine: Engine, scope: ProfileScopeChoice, run: JSONObject,
+    current: () -> Boolean, back: () -> Unit, close: () -> Unit,
 ) {
+    val jobs = rememberCoroutineScope()
+    var navigation by remember(scope) { mutableIntStateOf(0) }
     var tree by remember(scope) { mutableStateOf<RetainedProfileCallTree?>(null) }
     var path by remember(scope) { mutableStateOf<List<ProfileCallNode>>(emptyList()) }
     var limit by remember(scope) { mutableIntStateOf(100) }
@@ -396,10 +410,11 @@ private fun ProfileCallTreeView(
     val loaded = tree
     val children = loaded?.children(path.lastOrNull()?.index).orEmpty()
     fun follow(next: List<ProfileCallNode>) {
+        navigation++
         path = next
         limit = 100
     }
-    AlertDialog(onDismissRequest = close, title = { Text("Call tree") }, text = {
+    AlertDialog(onDismissRequest = back, title = { Text("Call tree") }, text = {
         key(path.lastOrNull()?.index) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
                 item { Text(scope.name) }
@@ -420,6 +435,22 @@ private fun ProfileCallTreeView(
                                 TextButton(onClick = { follow(path + node) }) { Text(node.name) }
                             } else Text(node.name)
                             Text("Self ${node.selfWeight} · inclusive ${node.inclusiveWeight} ${loaded.unit}")
+                            val target = remember(run, node.source) { node.source?.let { capturedProfileSource(run, it) } }
+                            if (target != null) TextButton(onClick = {
+                                val ticket = ++navigation
+                                val ownsReveal = { current() && navigation == ticket }
+                                jobs.launch {
+                                    try {
+                                        if (workspace.revealProfileSource(target, ownsReveal)) {
+                                            if (ownsReveal()) close()
+                                        } else if (ownsReveal()) notice = "Source changed or is unavailable. Refresh before navigating."
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        if (ownsReveal()) notice = failure.message ?: "Could not open the source."
+                                    }
+                                }
+                            }) { Text("Open source · ${target.path}:${target.line}") }
                         }
                     }
                     if (children.size > limit) item {
@@ -428,7 +459,7 @@ private fun ProfileCallTreeView(
                 }
             }
         }
-    }, confirmButton = { TextButton(onClick = close) { Text("Back to profile") } })
+    }, confirmButton = { TextButton(onClick = back) { Text("Back to profile") } })
 }
 
 @Composable
@@ -509,8 +540,10 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
         return
     }
     val viewedTree = treeScope
-    if (viewedTree != null) {
-        ProfileCallTreeView(engine, viewedTree, { current() && treeScope == viewedTree }) { treeScope = null }
+    if (viewedTree != null && selected != null) {
+        ProfileCallTreeView(workspace, engine, viewedTree, selected,
+            current = { current() && treeScope == viewedTree && selection == viewedTree.run },
+            back = { treeScope = null }, close = close)
         return
     }
     val comparing = compareScope

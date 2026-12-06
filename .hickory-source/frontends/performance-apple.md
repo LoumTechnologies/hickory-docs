@@ -21,7 +21,9 @@ cost deltas. Preserve absent costs as unavailable while paging the results.
 
 Open the call tree when the engine advertises it for the report to inspect the original caller
 paths and their weights. Requests and branch navigation stay inside the
-popover and leave the selected report and editor in place.
+popover and leave the selected report and editor in place. A verified tree
+anchor uses the same captured byte and editor-revision checks as a function
+row. Returning to the report retires any pending tree navigation.
 
 The engine supplies captured source and can map a generated frame to its
 authoring document. Check the authoring text, captured hash, editor identity
@@ -77,15 +79,22 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let error: String?
 
     func target(for frame: Frame) -> PerformanceSource? {
-        guard source_state == "current", !source_changed,
-              let file = frame.file, let line = frame.line, line > 0 else { return nil }
+        guard let file = frame.file, let line = frame.line, line > 0 else { return nil }
         let mapping = mappings[file]?[String(line)]
-        let path = mapping?.path ?? file
-        let authorLine = mapping?.line ?? line
-        guard authorLine > 0, let text = sources[path],
-              let hash = identity.source_hashes[path], !hash.isEmpty else { return nil }
-        return PerformanceSource(path: path, line: authorLine, text: text, hash: hash)
+        return target(for: PerformanceSourceAnchor(path: mapping?.path ?? file, line: mapping?.line ?? line))
     }
+
+    func target(for anchor: PerformanceSourceAnchor) -> PerformanceSource? {
+        guard source_state == "current", !source_changed, anchor.line > 0,
+              let text = sources[anchor.path],
+              let hash = identity.source_hashes[anchor.path], !hash.isEmpty else { return nil }
+        return PerformanceSource(path: anchor.path, line: anchor.line, text: text, hash: hash)
+    }
+}
+
+struct PerformanceSourceAnchor: Decodable {
+    let path: String
+    let line: Int
 }
 
 struct PerformanceSource: Equatable {
@@ -160,6 +169,7 @@ struct RetainedProfileCallTree: Decodable {
         let name: String
         let self_weight: Double
         let inclusive_weight: Double
+        let source: PerformanceSourceAnchor?
     }
 
     let nodes: [Node]
@@ -537,6 +547,10 @@ struct PerformancePanelRequest: Identifiable {
     let scope: PerformanceScopeChoice
     let current: () -> Bool
     let close: () -> Void
+    let target: (PerformanceSourceAnchor) -> PerformanceSource?
+    let reveal: (PerformanceSource) -> Void
+    let retireReveal: () -> Void
+    let revealNotice: String
     @State private var tree: RetainedProfileCallTree?
     @State private var unit = ""
     @State private var path: [Int] = []
@@ -548,6 +562,7 @@ struct PerformancePanelRequest: Identifiable {
             Button("Back to profile", action: close)
             Text("Call tree · \(scope.name)").font(.headline)
             if !notice.isEmpty { Text(notice) }
+            if !revealNotice.isEmpty { Text(revealNotice) }
             if let tree {
                 if !path.isEmpty {
                     Text(path.map { tree.nodes[$0].name }.joined(separator: " → "))
@@ -569,6 +584,9 @@ struct PerformancePanelRequest: Identifiable {
                             Text(node.name)
                         }
                         Text("Self \(node.self_weight) · inclusive \(node.inclusive_weight) \(unit)").font(.caption)
+                        if let anchor = node.source, let destination = target(anchor) {
+                            Button("Open source · \(destination.path):\(destination.line)") { reveal(destination) }
+                        }
                     }
                 }
                 if children.count > limit { Button("Show more call paths") { limit += 100 } }
@@ -588,6 +606,7 @@ struct PerformancePanelRequest: Identifiable {
     }
 
     private func follow(_ next: [Int]) {
+        retireReveal()
         path = next
         limit = 100
     }
@@ -660,7 +679,13 @@ struct PerformancePanelRequest: Identifiable {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if let viewed = callTreeScope {
                         ProfileCallTreeView(engine: engine, scope: viewed,
-                            current: { current && callTreeScope == viewed }, close: { callTreeScope = nil })
+                            current: { current && callTreeScope == viewed },
+                            close: { reveal = UUID(); callTreeScope = nil },
+                            target: { anchor in
+                                guard report?.id == viewed.id else { return nil }
+                                return report?.target(for: anchor)
+                            },
+                            reveal: open, retireReveal: { reveal = UUID(); reportNotice = "" }, revealNotice: reportNotice)
                             .id(viewed)
                     } else if let first = comparison {
                         PerformanceComparisonView(engine: engine, first: first, runs: history,
@@ -801,6 +826,7 @@ struct PerformancePanelRequest: Identifiable {
     }
 
     private func open(_ target: PerformanceSource) {
+        reportNotice = ""
         let ticket = UUID()
         reveal = ticket
         let ownsReveal = { current && reveal == ticket }
@@ -905,7 +931,7 @@ import XCTest
         {"truncated":false,"nodes":[
            {"parent":null,"name":"first","self_weight":0,"inclusive_weight":5},
            {"parent":0,"name":"hot","self_weight":3,"inclusive_weight":5},
-           {"parent":1,"name":"hot","self_weight":2,"inclusive_weight":2},
+           {"parent":1,"name":"hot","self_weight":2,"inclusive_weight":2,"source":{"path":"Workload.md","line":2}},
            {"parent":null,"name":"second","self_weight":0,"inclusive_weight":7},
            {"parent":3,"name":"hot","self_weight":7,"inclusive_weight":7}
         ]}
@@ -917,6 +943,8 @@ import XCTest
         XCTAssertEqual(tree.children(of: 3), [4])
         XCTAssertEqual(tree.nodes[1].self_weight, 3)
         XCTAssertEqual(tree.nodes[2].self_weight, 2)
+        XCTAssertEqual(tree.nodes[2].source?.path, "Workload.md")
+        XCTAssertEqual(tree.nodes[2].source?.line, 2)
         XCTAssertEqual(tree.nodes[4].self_weight, 7)
     }
 
@@ -932,6 +960,7 @@ import XCTest
         let run = try JSONDecoder().decode(RetainedPerformanceRun.self, from: JSONSerialization.data(withJSONObject: values))
         let target = try XCTUnwrap(run.target(for: .init(name: "hot", file: "app.swift", line: 1)))
         XCTAssertEqual(target, PerformanceSource(path: path, line: 2, text: text, hash: hash))
+        XCTAssertEqual(run.target(for: PerformanceSourceAnchor(path: path, line: 2)), target)
 
         let workspace = Workspace()
         let file = FileNode(name: path, path: path, dir: false)
