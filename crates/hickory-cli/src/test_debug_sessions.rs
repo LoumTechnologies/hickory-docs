@@ -1346,6 +1346,33 @@ mod owned_runner_witness {
     }
 
     #[tokio::test]
+    #[ignore = "requires a .NET SDK and the saved xUnit fixture"]
+    async fn live_vstest_lists_source_locations_without_executing_cases() {
+        let fixture = PathBuf::from(std::env::var_os("HICK_VSTEST_WITNESS_ROOT").unwrap());
+        let workspace = fixture.join("fixture").canonicalize().unwrap();
+        let source = workspace.join("Probe.cs");
+        let code = std::fs::read(&source).unwrap();
+        let digest = crate::serve::source_tests::digest(&code);
+        let scratch = tempfile::tempdir().unwrap();
+        let argv = prepare_dotnet_argv(
+            &workspace.join("Probe.csproj"), &source, 5, "Selected", &digest, scratch.path(),
+        ).await.unwrap();
+        let output = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..5]).arg("--list").current_dir(&workspace).output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let records = stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).collect::<Vec<_>>();
+        assert!(!records.iter().any(|row| row["kind"] == "finished" || row["kind"] == "attach"));
+        let listing = records.iter().find(|row| row["kind"] == "discovered").expect("structured VSTest listing");
+        assert_eq!(listing["version"], 1);
+        let cases = listing["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 2, "{listing}");
+        assert!(cases.iter().all(|case| case["path"] == source.to_str().unwrap()
+            && case["line"].as_u64().is_some_and(|line| line > 0)), "{listing}");
+        assert!(cases.iter().any(|case| case["id"].as_str().is_some_and(|id| id.ends_with(".Selected"))), "{listing}");
+    }
+
+    #[tokio::test]
     #[ignore = "requires a .NET SDK, a saved xUnit fixture, and netcoredbg on PATH"]
     async fn live_vstest_host_stops_on_the_admitted_source_line() {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};

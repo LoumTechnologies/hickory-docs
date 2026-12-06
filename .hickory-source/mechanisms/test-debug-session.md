@@ -1437,6 +1437,33 @@ mod owned_runner_witness {
     }
 
     #[tokio::test]
+    #[ignore = "requires a .NET SDK and the saved xUnit fixture"]
+    async fn live_vstest_lists_source_locations_without_executing_cases() {
+        let fixture = PathBuf::from(std::env::var_os("HICK_VSTEST_WITNESS_ROOT").unwrap());
+        let workspace = fixture.join("fixture").canonicalize().unwrap();
+        let source = workspace.join("Probe.cs");
+        let code = std::fs::read(&source).unwrap();
+        let digest = crate::serve::source_tests::digest(&code);
+        let scratch = tempfile::tempdir().unwrap();
+        let argv = prepare_dotnet_argv(
+            &workspace.join("Probe.csproj"), &source, 5, "Selected", &digest, scratch.path(),
+        ).await.unwrap();
+        let output = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..5]).arg("--list").current_dir(&workspace).output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let records = stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).collect::<Vec<_>>();
+        assert!(!records.iter().any(|row| row["kind"] == "finished" || row["kind"] == "attach"));
+        let listing = records.iter().find(|row| row["kind"] == "discovered").expect("structured VSTest listing");
+        assert_eq!(listing["version"], 1);
+        let cases = listing["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 2, "{listing}");
+        assert!(cases.iter().all(|case| case["path"] == source.to_str().unwrap()
+            && case["line"].as_u64().is_some_and(|line| line > 0)), "{listing}");
+        assert!(cases.iter().any(|case| case["id"].as_str().is_some_and(|id| id.ends_with(".Selected"))), "{listing}");
+    }
+
+    #[tokio::test]
     #[ignore = "requires a .NET SDK, a saved xUnit fixture, and netcoredbg on PATH"]
     async fn live_vstest_host_stops_on_the_admitted_source_line() {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
@@ -2585,7 +2612,11 @@ Build the helper against the same SDK that supplies the VSTest console. Its prot
 
 ### Run one case from the admitted source range
 
-Request source locations from VSTest, then match the file, declaration range and method name. Pass one native case to the runner. Missing and ambiguous matches refuse before test bodies execute.
+Request source locations from VSTest, then match the file, declaration range and method name.
+The same adapter can emit structured native case identities and source
+locations for one built assembly. Listing ends after discovery, before a
+test host is asked to execute any selected cases. Missing source information
+stays absent. Pass one native case to the runner. Missing and ambiguous matches refuse before test bodies execute.
 
 <ui:copy id="vstest-exact-case">
 using System.Diagnostics;
@@ -2596,18 +2627,20 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 
+bool listOnly = args.Length == 3 && args[2] == "--list";
 bool runOnly = args.Length == 7 && args[6] == "--run";
-if ((args.Length != 6 && !runOnly)
-    || !int.TryParse(args[3], out int firstLine) || firstLine < 1
-    || !int.TryParse(args[4], out int lastLine) || lastLine < firstLine
-    || string.IsNullOrWhiteSpace(args[5]))
+int firstLine = 0;
+int lastLine = 0;
+if (!listOnly && ((args.Length != 6 && !runOnly)
+    || !int.TryParse(args[3], out firstLine) || firstLine < 1
+    || !int.TryParse(args[4], out lastLine) || lastLine < firstLine
+    || string.IsNullOrWhiteSpace(args[5])))
 {
-    Console.Error.WriteLine("Expected VSTest path, test assembly, source path, source line range and method name.");
+    Console.Error.WriteLine("Expected VSTest path and test assembly followed by --list or a source path, line range and method name.");
     return 2;
 }
 
 string assembly = Path.GetFullPath(args[1]);
-string source = Path.GetFullPath(args[2]);
 StringComparison pathComparison = OperatingSystem.IsWindows()
     ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 const string settings = """
@@ -2623,9 +2656,24 @@ try
     if (discovery.Aborted || discovery.Overflow)
         throw new InvalidOperationException("VSTest discovery was incomplete.");
 
-    var selected = discovery.Tests.Where(test =>
-        string.Equals(test.Source, assembly, pathComparison)
-        && string.Equals(test.CodeFilePath, source, pathComparison)
+    var assemblyCases = discovery.Tests.Where(test =>
+        string.Equals(test.Source, assembly, pathComparison));
+    if (listOnly)
+    {
+        var cases = assemblyCases.Select(test =>
+        {
+            string? file = test.LineNumber > 0 && test.CodeFilePath is { } path && Path.IsPathFullyQualified(path)
+                ? path : null;
+            return new { id = test.FullyQualifiedName, name = test.DisplayName, path = file,
+                line = file is null ? (int?)null : test.LineNumber };
+        }).ToArray();
+        Console.WriteLine(JsonSerializer.Serialize(new { kind = "discovered", version = 1, cases }));
+        return 0;
+    }
+
+    string source = Path.GetFullPath(args[2]);
+    var selected = assemblyCases.Where(test =>
+        string.Equals(test.CodeFilePath, source, pathComparison)
         && test.LineNumber >= firstLine && test.LineNumber <= lastLine
         && test.FullyQualifiedName.EndsWith("." + args[5], StringComparison.Ordinal))
         .Take(2).ToArray();

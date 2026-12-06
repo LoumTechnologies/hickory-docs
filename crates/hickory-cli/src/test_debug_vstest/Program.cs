@@ -6,18 +6,20 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 
+bool listOnly = args.Length == 3 && args[2] == "--list";
 bool runOnly = args.Length == 7 && args[6] == "--run";
-if ((args.Length != 6 && !runOnly)
-    || !int.TryParse(args[3], out int firstLine) || firstLine < 1
-    || !int.TryParse(args[4], out int lastLine) || lastLine < firstLine
-    || string.IsNullOrWhiteSpace(args[5]))
+int firstLine = 0;
+int lastLine = 0;
+if (!listOnly && ((args.Length != 6 && !runOnly)
+    || !int.TryParse(args[3], out firstLine) || firstLine < 1
+    || !int.TryParse(args[4], out lastLine) || lastLine < firstLine
+    || string.IsNullOrWhiteSpace(args[5])))
 {
-    Console.Error.WriteLine("Expected VSTest path, test assembly, source path, source line range and method name.");
+    Console.Error.WriteLine("Expected VSTest path and test assembly followed by --list or a source path, line range and method name.");
     return 2;
 }
 
 string assembly = Path.GetFullPath(args[1]);
-string source = Path.GetFullPath(args[2]);
 StringComparison pathComparison = OperatingSystem.IsWindows()
     ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 const string settings = """
@@ -33,9 +35,24 @@ try
     if (discovery.Aborted || discovery.Overflow)
         throw new InvalidOperationException("VSTest discovery was incomplete.");
 
-    var selected = discovery.Tests.Where(test =>
-        string.Equals(test.Source, assembly, pathComparison)
-        && string.Equals(test.CodeFilePath, source, pathComparison)
+    var assemblyCases = discovery.Tests.Where(test =>
+        string.Equals(test.Source, assembly, pathComparison));
+    if (listOnly)
+    {
+        var cases = assemblyCases.Select(test =>
+        {
+            string? file = test.LineNumber > 0 && test.CodeFilePath is { } path && Path.IsPathFullyQualified(path)
+                ? path : null;
+            return new { id = test.FullyQualifiedName, name = test.DisplayName, path = file,
+                line = file is null ? (int?)null : test.LineNumber };
+        }).ToArray();
+        Console.WriteLine(JsonSerializer.Serialize(new { kind = "discovered", version = 1, cases }));
+        return 0;
+    }
+
+    string source = Path.GetFullPath(args[2]);
+    var selected = assemblyCases.Where(test =>
+        string.Equals(test.CodeFilePath, source, pathComparison)
         && test.LineNumber >= firstLine && test.LineNumber <= lastLine
         && test.FullyQualifiedName.EndsWith("." + args[5], StringComparison.Ordinal))
         .Take(2).ToArray();
