@@ -180,6 +180,53 @@ fn same_workspace(previous:&Record,current:&Record)->Result<()>{ensure!(previous
 /// Same-source entry used by focused policy tests; changed source requires prepare's fresh query.
 #[cfg(test)]
 pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{same_workspace(previous,current)?;ensure!(!previous.source_changed_during_run&&previous.identity.source_hashes==current.identity.source_hashes,"Changed failed-test source requires fresh runner discovery");let selection=select(previous,previous.tests.clone(),&failed_ids(previous))?;build(root,project,current,&selection)}
+fn native_provider(language: &str, project: &Path) -> Result<&'static str> {
+    Ok(match language {
+        "python" => "pytest-cov",
+        "rust" => "cargo-llvm-cov",
+        "go" => "go-coverprofile",
+        language if uses_busted_luacov(language) => "busted-luacov",
+        language if uses_phpunit(language) => "phpunit-cobertura",
+        language if uses_vstest_coverlet(language) => "coverlet",
+        language if uses_bats_kcov(language) => "bats-kcov",
+        language if uses_minitest_coverage(language) => "minitest-ruby-coverage",
+        "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => commands::js_runner(project)?,
+        _ => bail!("No supported native provider for this test selection"),
+    })
+}
+
+// Clients select case identities from a fingerprinted listing. Reproduce
+// that observation before giving the exact adapters a source-bound roster.
+pub(super) async fn prepare_discovered(
+    root: &Path, project: &Path, current: &mut Record, request: &Request,
+) -> Result<commands::Plan> {
+    let fingerprint = request.discovery_fingerprint.as_deref().context("Discover saved tests before selecting cases")?;
+    let observation = discovery::inspect(root, project, &current.language, current.manifest.as_deref(),
+        request.source_locations.unwrap_or(true)).await?;
+    let sources: BTreeMap<String, String> = serde_json::from_value(observation["source_hashes"].clone())?;
+    ensure!(observation["fingerprint"] == fingerprint && observation["source_state"] == "current"
+        && observation["workspace_id"].as_str() == current.workspace_id.as_deref()
+        && sources == current.identity.source_hashes, "Saved test discovery changed. Discover the current cases and try again.");
+    ensure!(observation["can_run_cases"] == true, "This runner listing does not provide exact case identities");
+    let mut previous = current.clone();
+    previous.identity.collector = native_provider(&current.language, project)?.into();
+    previous.tests = serde_json::from_value(observation["tests"].clone())?;
+    previous.output = observation["output"].as_str().context("Missing runner discovery output")?.into();
+    let mut wanted = requested_cases(request, &previous.tests, |case| case.status == "discovered")?;
+    if current.language == "go" && current.manifest.is_none() {
+        let package = results::go_package(&previous.output)?;
+        wanted = wanted.into_iter().map(|name| results::go_case_id(&package, &name, 1)).collect();
+        for case in &mut previous.tests {
+            case.id = results::go_case_id(&package, &case.id, 1);
+        }
+    }
+    let mut plan = prepare(root, project, current, &previous, &wanted).await?;
+    ensure!(sources == current.identity.source_hashes, "Saved source changed during case selection. Discover tests again.");
+    plan.expected_case_ids = Some(wanted);
+    current.notes = "Coverage for selected cases from verified saved discovery.".into();
+    Ok(plan)
+}
+
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record,wanted:&BTreeSet<String>)->Result<commands::Plan>{
  ensure!(!wanted.is_empty(), "No selected tests with runner identities");
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
@@ -199,7 +246,8 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  if uses_bats_kcov(&current.language) {
      return prepare_bats(root, project, current, previous, wanted, &scope).await;
  }
- let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_busted_luacov(language)=>"busted-luacov",language if uses_phpunit(language)=>"phpunit-cobertura",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
+ let provider = native_provider(&current.language, project)?;
+ ensure!(provider==previous.identity.collector,"Native test provider changed since the retained selection");
  let result={
   let mut captured=None;
   for _ in 0..3{

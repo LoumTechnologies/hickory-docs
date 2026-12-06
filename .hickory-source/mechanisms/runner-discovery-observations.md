@@ -336,11 +336,15 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         }
     }
     let project = store::relative(root, project);
+    // Runner output may interleave packages in a different order during
+    // revalidation. Keep multiplicity and source coordinates in the identity.
+    let mut identities = tests.iter().map(|test| (&test.id, &test.path, &test.line)).collect::<Vec<_>>();
+    identities.sort_unstable();
     let fingerprint = hash(&serde_json::to_vec(
-        &json!({"version":1,"workspace":workspace,"project":project,"manifest":manifest,"language":language,"sources":before,"tests":tests.iter().map(|test|(&test.id,&test.path,&test.line)).collect::<Vec<_>>()}),
+        &json!({"version":1,"workspace":workspace,"project":project,"manifest":manifest,"language":language,"sources":before,"tests":identities}),
     )?);
     Ok(
-        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"manifest":manifest,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
+        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"manifest":manifest,"language":language,"discovery":kind,"can_run_cases":!mtp,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
     )
 }
 </ui:copy>

@@ -125,10 +125,30 @@ pub struct Request {
     pub source_locations: Option<bool>,
     pub case_id: Option<String>,
     pub case_ids: Option<Vec<String>>,
+    pub discovery_fingerprint: Option<String>,
     pub url: Option<String>,
     pub selector: Option<String>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+}
+
+fn requested_cases(
+    request: &Request, cases: &[TestResult], selectable: impl Fn(&TestResult) -> bool,
+) -> Result<std::collections::BTreeSet<String>> {
+    let ids = match (request.case_id.as_ref(), request.case_ids.as_deref()) {
+        (Some(id), None) => std::slice::from_ref(id),
+        (None, Some(ids)) => ids,
+        _ => bail!("Select test cases using case_id or case_ids"),
+    };
+    ensure!(!ids.is_empty() && ids.len() <= 128, "Select one to 128 test cases");
+    let mut wanted = std::collections::BTreeSet::new();
+    for id in ids {
+        let mut matches = cases.iter().filter(|case| &case.id == id);
+        ensure!(matches.next().is_some_and(&selectable) && matches.next().is_none(),
+            "A selected test has no unique retained outcome or current declaration");
+        ensure!(wanted.insert(id.clone()), "Selected test case identities must be unique");
+    }
+    Ok(wanted)
 }
 
 fn config(project: &Path) -> Result<Config> {
@@ -178,7 +198,7 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     }
     if coverage_manifest(request).is_some() {
         ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved coverage manifest");
-        ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run"),
+        ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run" | "run-discovered"),
             "This action does not accept a coverage manifest");
         if request.language == "rust" {
             // Cargo loads configuration from the command directory. Match Projects Test
@@ -234,6 +254,16 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         "discover" => {
             let project = project(&root, &request)?;
             discovery::inspect(&root, &project, &request.language, coverage_manifest(&request), request.source_locations.unwrap_or(true)).await
+        }
+        "run-discovered" => {
+            let project = project(&root, &request)?;
+            let mut request = request;
+            request.group = None;
+            let mut record = store::new_record(&root, &project, &request)?;
+            let plan = exact::prepare_discovered(&root, &project, &mut record, &request).await?;
+            store::save(&root, &record)?;
+            runner::start(root, project, record.clone(), plan)?;
+            Ok(json!(record))
         }
         "run" | "manual-start" => {
             let project = project(&root, &request)?;
@@ -416,22 +446,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             let wanted = if explicit {
                 ensure!(matches!(previous.status.as_str(), "completed" | "failed"),
                     "Select a finished automated test run");
-                // The panel submits identities from one retained run, including
-                // cases selected on a different page of the same result list.
-                let ids = match (request.case_id.as_ref(), request.case_ids.as_deref()) {
-                    (Some(id), None) => std::slice::from_ref(id),
-                    (None, Some(ids)) => ids,
-                    _ => bail!("Select retained test cases using case_id or case_ids"),
-                };
-                ensure!(!ids.is_empty() && ids.len() <= 128, "Select one to 128 retained test cases");
-                let mut wanted = std::collections::BTreeSet::new();
-                for id in ids {
-                    let mut cases = previous.tests.iter().filter(|case| &case.id == id);
-                    ensure!(cases.next().is_some_and(|case| matches!(case.status.as_str(), "passed" | "failed" | "skipped"))
-                        && cases.next().is_none(), "A selected test has no unique retained outcome");
-                    ensure!(wanted.insert(id.clone()), "Selected test case identities must be unique");
-                }
-                wanted
+                requested_cases(&request, &previous.tests, |case| matches!(case.status.as_str(), "passed" | "failed" | "skipped"))?
             } else {
                 ensure!(previous.status == "failed", "Select a finished failed test run to replay");
                 exact::failed_ids(&previous)
@@ -651,8 +666,8 @@ fn coverage_languages() -> Vec<&'static str> {
 
 pub fn catalogue() -> Value {
     json!({"name":"code_coverage","description":"Discover/run project tests, rerun failures, import/compare coverage, or collect human/AI manual application coverage. Start manual browser testing with a loopback Chrome CDP url and optional page URL selector; browser-checkpoint reads Istanbul counters and subtracts pre-session hits. Native manual profiles in .hick-tests.json launch instrumented apps; checkpoint flushes configured collectors, stop ends collection. Inspect locations for a bounded page of reached/missed executable lines and branches with attribution and source mappings. get retrieves the full report and output; prefer locations to avoid large raw reports. annotate records a separate manual verdict. Missing instrumentation is unavailable, never zero. Coverage does not prove assertions or workflow success.","inputSchema":{"type":"object","required":["action"],"properties":{
-        "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
-        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file, project directory, or supported coverage manifest; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"case_id":{"type":"string","description":"One retained test case identity for rerun-case"},"case_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128,"uniqueItems":true,"description":"Selected retained test identities for rerun-case; use instead of case_id"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
+        "action":{"type":"string","enum":["list","get","locations","inspect","discover","discover-source","run","run-discovered","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate"]},
+        "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},"path":{"type":"string","description":"Workspace-relative source file, project directory, or supported coverage manifest; locations filters this measured file"},"language":{"type":"string","enum":coverage_languages()},"id":{"type":"string"},"case_id":{"type":"string","description":"One test case identity for rerun-case or run-discovered"},"discovery_fingerprint":{"type":"string","description":"Current runner discovery fingerprint for run-discovered"},"case_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128,"uniqueItems":true,"description":"Selected retained test identities for rerun-case; use instead of case_id"},"other":{"type":"string"},"group":{"type":"string"},"profile":{"type":"string"},"url":{"type":"string","description":"Loopback Chrome CDP HTTP URL, e.g. http://127.0.0.1:9222"},"selector":{"type":"string","description":"Substring selecting exactly one page URL"},"labels":{"type":"array","items":{"type":"string"}},"format":{"type":"string","enum":["lcov","coverage-py","cobertura","istanbul"]},"raw":{"type":"string"},"identity":{"type":"object","description":"Explicit original collector/version/configuration/scope/source_hashes for an import; omitted identity remains unknown"},"source_locations":{"type":"boolean","description":"On .NET discovery, include structured source locations (default true)"},"metric":{"type":"string","enum":["line","branch","tests"]},"verdict":{"type":"string","enum":["passed","failed","partial","blocked","untested"]},"notes":{"type":"string"}
     }}})
 }
 

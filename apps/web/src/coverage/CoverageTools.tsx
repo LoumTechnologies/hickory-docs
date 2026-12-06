@@ -169,20 +169,35 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const canRerunGo = failed.every(goCaseSupported);
   const canRerunMtp = failed.every(mtpCaseSupported);
   const canRerun = replayStable && selected.status === "failed" && failed.length > 0 && failed.every(canReplayCase);
-  const canRunOne = (test: CoverageRun["tests"][number]) => replayStable &&
-    ["completed", "failed"].includes(selected.status) && ["passed", "failed", "skipped"].includes(test.status) &&
-    selected.tests.filter(caseResult => caseResult.id === test.id).length === 1 && canReplayCase(test);
-  const [caseSelection, setCaseSelection] = useState<{runId?: string; ids: string[]}>({ids: []});
-  const selectedCaseIds = caseSelection.runId === selected?.id ? caseSelection.ids : [];
+  const liveDiscovery = !selected && discovery?.source_state === "current" && discovery.can_run_cases
+    ? discovery : null;
+  const canRunOne = (test: CoverageRun["tests"][number]) => {
+    if (liveDiscovery) {
+      return test.status === "discovered" && liveDiscovery.tests.filter(item => item.id === test.id).length === 1;
+    }
+    return replayStable && ["completed", "failed"].includes(selected.status) &&
+      ["passed", "failed", "skipped"].includes(test.status) &&
+      selected.tests.filter(caseResult => caseResult.id === test.id).length === 1 && canReplayCase(test);
+  };
+  const runSelected = (selection: {case_id: string} | {case_ids: string[]}) => {
+    if (liveDiscovery) {
+      return act("run-discovered", {...selection, discovery_fingerprint: liveDiscovery.fingerprint,
+        source_locations: !dotnetLanguages.includes(liveDiscovery.language)});
+    }
+    return act("rerun-case", selection);
+  };
+  const selectionScope = selected?.id ?? liveDiscovery?.fingerprint;
+  const [caseSelection, setCaseSelection] = useState<{scope?: string; ids: string[]}>({ids: []});
+  const selectedCaseIds = caseSelection.scope === selectionScope ? caseSelection.ids : [];
   const toggleCase = (id: string, checked: boolean) => {
     setCaseSelection(previous => {
-      const ids = previous.runId === selected?.id ? previous.ids : [];
-      return {runId: selected?.id, ids: checked
+      const ids = previous.scope === selectionScope ? previous.ids : [];
+      return {scope: selectionScope, ids: checked
         ? [...new Set([...ids, id])].slice(0, maxSelectedCases)
         : ids.filter(value => value !== id)};
     });
   };
-  useEffect(() => setCaseSelection({ids: []}), [selected?.id]);
+  useEffect(() => setCaseSelection({ids: []}), [selectionScope]);
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -327,7 +342,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
       </>}
       <details open><summary>Test discovery and results ({results.length})</summary>
         {selectedCaseIds.length > 0 && <div className="coverage-controls">
-          <button type="button" disabled={pending} onClick={() => { void act("rerun-case", {case_ids: selectedCaseIds}); }}>
+          <button type="button" disabled={pending} onClick={() => { void runSelected({case_ids: selectedCaseIds}); }}>
             Run selected tests with coverage ({selectedCaseIds.length})
           </button>
           <button type="button" disabled={pending} onClick={() => setCaseSelection({ids: []})}>Clear selection</button>
@@ -363,7 +378,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
           checked={selectedCaseIds.includes(test.id)}
           disabled={pending || selectedCaseIds.length >= maxSelectedCases && !selectedCaseIds.includes(test.id)}
           onClick={event => event.stopPropagation()}
-          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void act("rerun-case", {case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

@@ -60,7 +60,7 @@ A versioned listing retains the saved hashes captured before runner discovery, a
 
 <storycode:copy id="runner-discovery-protocol">
 export interface CoverageDiscovery {
-  version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;manifest?:string|null;language:string;discovery:"runner"|"source";
+  version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;manifest?:string|null;language:string;discovery:"runner"|"source";can_run_cases?:boolean;
   mappings?:CoverageRun["mappings"];
   source_hashes:Record<string,string>;source_state:"current"|"historical"|"unknown";source_changed_during_discovery:boolean;source_frozen:false;workspace_id:string;fingerprint:string;
 }

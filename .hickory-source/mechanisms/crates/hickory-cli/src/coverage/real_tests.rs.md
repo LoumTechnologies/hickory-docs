@@ -333,6 +333,20 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     assert_eq!(cases.len(), 3, "{listing}");
     assert!(cases.iter().any(|case| case["path"] == "first/app_test.go"), "{listing}");
     assert!(cases.iter().any(|case| case["path"] == "second space/app_test.go"), "{listing}");
+    let discovered_pass = cases.iter().find(|case| case["path"] == "passing/app_test.go").unwrap();
+    let request = || req(json!({"action":"run-discovered","path":"work/go.work","language":"go",
+        "discovery_fingerprint":listing["fingerprint"],"case_id":discovered_pass["id"]}));
+    let source = root.join("passing/app.go");
+    let original = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, format!("{original}\n// changed")).unwrap();
+    assert!(dispatch(&root, request()).await.unwrap_err().to_string().contains("discovery changed"));
+    std::fs::write(&source, original).unwrap();
+    let started = dispatch(&root, request()).await.unwrap();
+    let measured = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(measured["status"], "completed", "{measured}");
+    assert_eq!(measured["tests"].as_array().unwrap().len(), 1, "{measured}");
+    assert_eq!(measured["tests"][0]["id"], discovered_pass["id"]);
+    assert_eq!(measured["evidence"]["report"]["files"].as_object().unwrap().keys().collect::<Vec<_>>(), ["passing/app.go"]);
     let started = invoke("run").await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "failed", "{run}");

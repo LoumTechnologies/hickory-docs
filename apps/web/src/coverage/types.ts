@@ -18,7 +18,7 @@ export interface CoverageTestComparison {
   changes: {id: string; name: string; selected: string | null; other: string | null; other_has_source?: boolean}[];
 }
 export interface CoverageDiscovery {
-  version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;manifest?:string|null;language:string;discovery:"runner"|"source";
+  version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;manifest?:string|null;language:string;discovery:"runner"|"source";can_run_cases?:boolean;
   mappings?:CoverageRun["mappings"];
   source_hashes:Record<string,string>;source_state:"current"|"historical"|"unknown";source_changed_during_discovery:boolean;source_frozen:false;workspace_id:string;fingerprint:string;
 }

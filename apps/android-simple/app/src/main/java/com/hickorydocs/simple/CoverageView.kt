@@ -74,7 +74,7 @@ internal class NativeCoverageController(val workspace:Workspace,val scope:Corout
         val link = if (kind == "navigate") state.beginSourceLink() else null
         val foreground = workspace.captureForegroundNavigation()
         scope.launch{try{if(!current)return@launch
-            if(kind=="api"){val body=event.getJSONObject("body");check(body.optString("action") in listOf("list","get","locations","inspect","discover","run","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate")){"Unsupported coverage request. Reopen the tool."}
+            if(kind=="api"){val body=event.getJSONObject("body");check(body.optString("action") in listOf("list","get","locations","inspect","discover","run","run-discovered","rerun-failed","rerun-case","manual-start","browser-checkpoint","checkpoint","stop","import","compare","annotate")){"Unsupported coverage request. Reopen the tool."}
                 val result=(engine ?: error("Connect to a workspace first.")).request("POST","/api/tests/coverage",body);reply(id,result,null)
             }else if(link != null){
                 val revealed = workspace.navigateCoverage(event.getJSONObject("location"),state,

@@ -158,7 +158,10 @@ coverage result also offers **Run this test with coverage** on a retained
 case. Select cases in that results list to run them together with coverage.
 The selection follows the retained run and survives filtering and paging
 within it. The engine validates each identity against current saved source
-and applies the same exact selection rules as failed-only replay.
+and applies the same exact selection rules as failed-only replay. The same
+controls can run cases directly from a current discovery listing when its
+runner supplies exact identities. Hickory verifies the listing fingerprint
+against a fresh observation before it prepares coverage.
 
 For VSTest with Coverlet, open the coverage panel from a saved .NET project,
 solution, or solution filter, or enter its manifest path.
