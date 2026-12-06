@@ -341,8 +341,12 @@ fn cargo_membership_edit_matches_cargo_and_preserves_projects() {
 fn cargo_manifest_command(root: &Path, path: &Path, source: &str, arguments: &[&str]) -> anyhow::Result<ManifestCommand> {
     let cwd = cargo_workspace_directory(root, path, source)?;
     let path = path.to_str().ok_or_else(|| anyhow::anyhow!("The Cargo manifest path is not UTF-8"))?;
+    // Keep suite output readable. Compile and Analyze need the primary spans
+    // emitted in Cargo's structured diagnostic records.
+    let message_format = if arguments.first() == Some(&"test") { "--message-format=short" }
+        else { "--message-format=json,json-diagnostic-short" };
     let argv = std::iter::once("cargo").chain(arguments.iter().copied())
-        .chain(["--manifest-path", path, "--message-format=short", "--color=never"])
+        .chain(["--manifest-path", path, message_format, "--color=never"])
         .map(str::to_owned).collect();
     Ok(ManifestCommand { cwd, argv, env: Vec::new(), input: None })
 }
@@ -408,7 +412,7 @@ fn cargo_test_and_analysis_bind_workspace_and_package_scopes() {
         let mut arguments = vec!["cargo", "clippy", "--all-targets"];
         if manifest == workspace { arguments.push("--workspace"); }
         let path = root.join(manifest);
-        arguments.extend(["--manifest-path", path.to_str().unwrap(), "--message-format=short", "--color=never"]);
+        arguments.extend(["--manifest-path", path.to_str().unwrap(), "--message-format=json,json-diagnostic-short", "--color=never"]);
         assert_eq!(analyze.argv, arguments);
         assert_eq!(analyze.cwd, root);
     }
@@ -445,19 +449,64 @@ fn cargo_pack_targets_only_the_saved_workspace_package() {
 }
 
 fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
-    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "reason")]
+    enum CargoMessage {
+        #[serde(rename = "compiler-message")]
+        Compiler { message: CompilerMessage },
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CompilerMessage {
+        level: String,
+        code: Option<CompilerCode>,
+        message: String,
+        spans: Vec<CompilerSpan>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CompilerCode {
+        code: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CompilerSpan {
+        file_name: String,
+        line_start: u32,
+        column_start: u32,
+        line_end: u32,
+        column_end: u32,
+        is_primary: bool,
+    }
+
+    static SHORT: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (error|warning)(?:\[([^\]]+)\])?: (.+)$").unwrap()
     });
     let mut rows = std::collections::BTreeSet::new();
     // Cargo's progress line can end with a carriage return just before a lint.
-    for record in output.split(['\r', '\n']).filter_map(|line| ROW.captures(line)) {
-        let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
-        rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
-            severity: record[4].into(), code: record.get(5).map_or("", |code| code.as_str()).into(),
-            message: record[6].into(),
-        });
-        if rows.len() == 512 { break; }
+    for line in output.split(['\r', '\n']) {
+        if let Ok(CargoMessage::Compiler { message }) = serde_json::from_str(line) {
+            if !matches!(message.level.as_str(), "error" | "warning") { continue; }
+            let code = message.code.as_ref().map_or("", |code| code.code.as_str());
+            for span in message.spans.into_iter().filter(|span| span.is_primary) {
+                if span.line_start == 0 || span.column_start == 0 { continue; }
+                rows.insert(BuildDiagnostic {
+                    path: span.file_name, line: span.line_start, column: span.column_start,
+                    column_unit: BuildColumnUnit::UnicodeScalar,
+                    end: Some(BuildDiagnosticEnd::Position { line: span.line_end, column: span.column_end }),
+                    severity: message.level.clone(), code: code.into(), message: message.message.clone(),
+                });
+                if rows.len() == 512 { return rows.into_iter().collect(); }
+            }
+        } else if let Some(record) = SHORT.captures(line) {
+            let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+            rows.insert(BuildDiagnostic {
+                path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
+                severity: record[4].into(), code: record.get(5).map_or("", |code| code.as_str()).into(),
+                message: record[6].into(),
+            });
+            if rows.len() == 512 { break; }
+        }
     }
     rows.into_iter().collect()
 }
@@ -786,13 +835,17 @@ mod cargo_package_tests {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join(manifest), format!("[package]\nname = '{member}'\nversion = '0.1.0'\n")).unwrap();
         }
-        assert!(!crate::has_project_members(Path::new("pyproject.toml")));
+        assert!(!super::PLUGIN.interfaces.iter().any(|interface| match interface {
+            crate::Interface::ProjectMembers { matches_name, extensions, .. } =>
+                matches_name("pyproject.toml") || extensions.contains(&"toml"),
+            _ => false,
+        }));
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.members, ["crates/app/Cargo.toml"]);
         assert!(!root.join("Cargo.lock").exists());
         let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
         assert_eq!(command.cwd, root);
-        assert_eq!(&command.argv[4..], ["--message-format=short", "--color=never"]);
+        assert_eq!(&command.argv[4..], ["--message-format=json,json-diagnostic-short", "--color=never"]);
         let member = Path::new("crates/app/Cargo.toml");
         let reading = crate::project_membership(&root, member).unwrap();
         assert_eq!(reading.members, ["crates/app/Cargo.toml"]);
@@ -880,10 +933,11 @@ warning: not updating lockfile due to dry run
         let output = std::process::Command::new(env!("CARGO")).args(&command.argv[1..]).arg("--offline")
             .current_dir(command.cwd).output().unwrap();
         assert!(!output.status.success());
-        let output = String::from_utf8(output.stderr).unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
         let diagnostics = crate::project_build_diagnostics(manifest, &output).unwrap();
         assert!(diagnostics.iter().any(|row| row.path == "crates/app/src/main.rs"
-            && row.code == "E0425" && row.line == 1 && row.column == 25), "{output}");
+            && row.code == "E0425" && row.line == 1 && row.column == 25
+            && row.end == Some(crate::BuildDiagnosticEnd::Position { line: 1, column: 32 })), "{output}");
     }
 
     #[test]
