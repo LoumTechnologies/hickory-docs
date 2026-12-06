@@ -2237,11 +2237,24 @@ fn gradle_catalog_packages(source: &str) -> anyhow::Result<Vec<ProjectPackage>> 
 
 To retarget an alias that already uses a shared version, replace only the
 `ref` value. The package identity, other consumers and both shared
-declarations stay intact. A literal version request still directs the user
-to the shared declaration, and converting a literal or rich constraint to a
-reference remains a direct catalog edit.
+declarations stay intact. To adopt a shared version, change the local
+literal into a reference table or expand a shorthand library coordinate
+into a module and reference. A literal version request on a linked alias
+still directs the user to the shared declaration. Rich constraints are
+edited directly in TOML.
 
 <storycode:copy id="gradle-catalog-alias-version">
+fn gradle_catalog_literal_edit(
+    text: &str, span: std::ops::Range<usize>, value: &str,
+) -> anyhow::Result<(std::ops::Range<usize>, String)> {
+    let replacement = if text[span.clone()].starts_with('\'') && !value.contains('\'') {
+        format!("'{value}'")
+    } else {
+        serde_json::to_string(value)?
+    };
+    Ok((span, replacement))
+}
+
 fn gradle_catalog_alias_version_edit(
     document: &toml_edit::Document<&str>, section: &str, alias: &str, version: &str,
     shared_alias: Option<&str>,
@@ -2252,8 +2265,8 @@ fn gradle_catalog_alias_version_edit(
     let local_version = entry.as_table_like().and_then(|table| table.get("version"));
     let reference = local_version.and_then(toml_edit::Item::as_table_like)
         .and_then(|table| table.get("ref"));
-    let (item, replacement) = if let Some(shared_alias) = shared_alias {
-        let item = reference.context("Add a shared version reference directly in the catalog")?;
+    let span = |item: &toml_edit::Item| item.span().context("The Gradle version has no source position");
+    let (item, replacement) = if let (Some(shared_alias), Some(item)) = (shared_alias, reference) {
         let current = item.as_str().context("This alias has no literal shared version reference")?;
         ensure!(gradle_catalog_alias(current) != gradle_catalog_alias(shared_alias),
             "This alias already uses that shared version");
@@ -2266,7 +2279,12 @@ fn gradle_catalog_alias_version_edit(
         ensure!(!group.is_empty() && !artifact.is_empty() && !current.is_empty()
             && parts.next().is_none() && !current.contains("!!") && !version.contains(':'),
             "Edit this library coordinate directly in the catalog");
-        (entry, format!("{group}:{artifact}:{version}"))
+        let module = format!("{group}:{artifact}");
+        if shared_alias.is_some() {
+            let replacement = gradle_new_alias_value(section, &module, version, shared_alias)?;
+            return Ok((span(entry)?, replacement));
+        }
+        (entry, format!("{module}:{version}"))
     } else {
         let item = local_version.context("This alias has no local version to update")?;
         if let Some(reference) = reference.and_then(toml_edit::Item::as_str) {
@@ -2274,10 +2292,13 @@ fn gradle_catalog_alias_version_edit(
         }
         ensure!(item.as_str().is_some_and(|current| !current.contains("!!")),
             "Edit this rich version constraint directly in the catalog");
+        if let Some(shared_alias) = shared_alias {
+            let alias = serde_json::to_string(shared_alias)?;
+            return Ok((span(item)?, format!("{{ ref = {alias} }}")));
+        }
         (item, version.to_owned())
     };
-    let span = item.span().context("The Gradle version has no source position")?;
-    Ok((span, replacement))
+    gradle_catalog_literal_edit(document.raw(), span(item)?, &replacement)
 }
 
 </storycode:copy>
@@ -2423,12 +2444,6 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     } else {
         None
     };
-    let literal = |span: std::ops::Range<usize>, value: &str| -> anyhow::Result<_> {
-        let replacement = if text[span.clone()].starts_with('\'') && !value.contains('\'') {
-            format!("'{value}'")
-        } else { serde_json::to_string(value)? };
-        Ok((span, replacement))
-    };
     let (range, replacement) = if let Some(identity) = identity {
         ensure!(matches!(section, "libraries" | "plugins"), "A package identity belongs to a library or plugin alias");
         let value = gradle_new_alias_value(section, identity, version, shared_alias)?;
@@ -2436,12 +2451,11 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     } else if section != "versions" {
         ensure!(entry.is_some(),
             "For a new alias, enter libraries.alias=group:artifact or plugins.alias=plugin.id as the package ID");
-        let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version, shared_alias)?;
-        literal(span, &replacement)?
+        gradle_catalog_alias_version_edit(&document, section, alias, version, shared_alias)?
     } else if let Some((_, item)) = entry {
         ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
         let span = item.span().context("The Gradle version has no source position")?;
-        literal(span, version)?
+        gradle_catalog_literal_edit(text, span, version)?
     } else {
         insert_gradle_catalog_entry(text, table, section, alias, &serde_json::to_string(version)?)?
     };
@@ -2571,6 +2585,25 @@ fn gradle_catalog_reviews_new_aliases_that_reference_saved_shared_versions() {
         .to_string().contains("versions.missing"));
     assert!(edit_gradle_catalog_version(&root, manifest, &library,
         &PackageEdit::Remove { name: "versions.core-api".into() }).is_err());
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_reviews_conversion_of_local_versions_to_shared_references() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[versions]\r\nshared = '2.0'\r\n[libraries]\r\ncore = 'example:core:1.0' # keep\r\n[plugins]\r\ntool = { id = 'example.tool', version = '1.0' } # keep\r\nrich = { id = 'example.rich', version = { strictly = '1.0' } }\r\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let link = |name: &str| project_package_edit(&root, manifest, &reading.manifest_hash,
+        &PackageEdit::Set { name: name.into(), version: "@versions.shared".into() });
+    assert_eq!(link("libraries.core").unwrap().1,
+        source.replace("'example:core:1.0'", "{ module = \"example:core\", version.ref = \"shared\" }"));
+    assert_eq!(link("plugins.tool").unwrap().1,
+        source.replace("version = '1.0'", "version = { ref = \"shared\" }"));
+    assert!(link("plugins.rich").is_err());
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
 </storycode:copy>
