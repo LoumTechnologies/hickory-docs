@@ -493,14 +493,14 @@ private enum class ProfileCaptureKind(val title: String) {
 
 private const val PROFILE_COMPARISON_PAGE_SIZE = 100
 
-internal data class ProfileScopeChoice(val run: String, val index: Int, val name: String)
+internal data class ProfileScopeChoice(val run: String, val index: Int, val name: String, val heapSnapshot: Boolean = false)
 
 internal suspend fun Engine.compareProfileScopes(
     left: ProfileScopeChoice, right: ProfileScopeChoice, offset: Int = 0, limit: Int = PROFILE_COMPARISON_PAGE_SIZE,
 ): JSONObject {
     require(left.run != right.run && left.index >= 0 && right.index >= 0 && offset >= 0)
     val result = request("POST", "/api/performance", JSONObject()
-        .put("action", "compare").put("id", left.run).put("other", right.run)
+        .put("action", if (left.heapSnapshot) "compare-heap" else "compare").put("id", left.run).put("other", right.run)
         .put("thread", left.index).put("right_thread", right.index)
         .put("offset", offset).put("limit", limit))
     check(result.optString("left") == left.run && result.optString("right") == right.run &&
@@ -566,8 +566,10 @@ private fun ProfileComparisonView(
                 item { Text("First scope: ${first.name} · ${first.run.take(8)}") }
                 if (otherId == null) {
                     val candidates = history.filter { run ->
+                        val summary = run.optJSONObject("report")
                         run.optString("id") != first.run &&
-                            run.optJSONObject("report")?.optJSONArray("threads")?.length()?.let { it > 0 } == true
+                            (!first.heapSnapshot || summary?.optString("format") == "dotnet-heapstat") &&
+                            summary?.optJSONArray("threads")?.length()?.let { it > 0 } == true
                     }
                     item { Text(if (candidates.isEmpty()) "No other measured runs. Refresh profiles to check for new captures." else "Choose the second run") }
                     items(candidates) { run ->
@@ -604,7 +606,10 @@ private fun ProfileComparisonView(
                     val rows = compared.optJSONArray("rows").objects()
                     item {
                         Text("${compared.getString("left_source_state")} → ${compared.getString("right_source_state")}")
-                        Text(if (compared.getBoolean("same_sources")) "Same source revision" else "Different source revisions")
+                        if (compared.optString("measurement") == "heap-snapshot") Text("Same process instance")
+                        else if (!compared.isNull("same_sources")) {
+                            Text(if (compared.getBoolean("same_sources")) "Same source revision" else "Different source revisions")
+                        }
                         Text(compared.getString("scope"))
                         if (rows.isNotEmpty()) Text("Showing ${shown.offset + 1}–${shown.offset + rows.size} of ${compared.getInt("total")}")
                     }
@@ -613,7 +618,8 @@ private fun ProfileComparisonView(
                             Text(row.getJSONObject("frame").getString("name"))
                             val left = row.optJSONObject("left")?.quantity("self_weight") ?: "unavailable"
                             val right = row.optJSONObject("right")?.quantity("self_weight") ?: "unavailable"
-                            Text("Self cost (${compared.getString("unit")}): $left → $right · change ${row.quantity("self_delta")}")
+                            val label = if (compared.optString("measurement") == "heap-snapshot") "Change" else "Self cost"
+                            Text("$label (${compared.getString("unit")}): $left → $right · change ${row.quantity("self_delta")}")
                         }
                     }
                     item {
@@ -930,7 +936,8 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                     }
                     TextButton(onClick = {
                         navigation++
-                        compareScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))
+                        compareScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"),
+                            heapSnapshot = selected.optJSONObject("report")?.optString("format") == "dotnet-heapstat")
                     }) { Text("Compare with another run") }
                     Text("Measured weight ${scope.quantity("measured_weight")} · ${scope.quantity("interval_start")}–${scope.quantity("interval_end")} ${scope.optString("interval_unit")}")
                     if (scopes.size > 1) Row {

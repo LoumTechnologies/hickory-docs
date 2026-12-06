@@ -69,7 +69,7 @@ import XCTest
                  {"frame":{"name":"removed"},"left":{"self_weight":0.0},"right":null,"self_delta":null}]}
         """
         let result = try JSONDecoder().decode(PerformanceComparison.self, from: Data(wire.utf8))
-        XCTAssertFalse(result.same_sources)
+        XCTAssertEqual(result.same_sources, false)
         XCTAssertEqual(result.rows[0].self_delta, -0.5)
         XCTAssertEqual(result.rows[1].left?.self_weight, 0)
         XCTAssertNil(result.rows[1].right)

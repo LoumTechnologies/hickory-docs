@@ -34,6 +34,14 @@ garbage collection in the target and finishes after collecting the snapshot.
 Inspect estimated bytes and object counts by type, or open the original
 statistics table. Source identity stays unknown for an external app.
 
+For a before-and-after heap comparison, take two snapshots of the same
+running process. Select the first snapshot, choose **Compare snapshots** in
+the browser or **Compare with another run** in the native panel, then select
+the second snapshot and the same metric. The engine checks the observed
+process instance and collector version. Types missing from either snapshot
+have unavailable changes. Capture a new baseline if an earlier snapshot
+lacks the process identity needed for comparison.
+
 ## Profile a running Go service
 
 In the browser, open **Running services** in the performance panel. On Apple

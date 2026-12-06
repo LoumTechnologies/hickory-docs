@@ -156,7 +156,7 @@ interface ProfileComparison {
   right_scope: string;
   left_source_state: string;
   right_source_state: string;
-  same_sources: boolean;
+  same_sources: boolean | null;
   unit: string;
   scope: string;
   rows: { frame: ProfileFrame; left: ProfileRow | null; right: ProfileRow | null; self_delta: number | null }[];
@@ -533,7 +533,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     if (current() && result.run === id && result.thread === scopeIndex) setCallTree(result);
   });
   const compare = (id: string) => perform(async current => {
-    const result = await profileCall<ProfileComparison>({action:"compare", id, other, thread, right_thread:Number(otherThread)});
+    const result = await profileCall<ProfileComparison>({action: selected?.report?.format === "dotnet-heapstat" ? "compare-heap" : "compare", id, other, thread, right_thread:Number(otherThread)});
     if (current()) setComparison(result);
   });
   const scope = selected?.report?.threads[thread], active = selected && (runs.find(r => r.id === selected.id)?.status ?? selected.status) === "running";
@@ -630,17 +630,17 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
           {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more {heapTable ? "types" : "functions"} ({rows.length - limit})</button>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}
-        <div className="coverage-controls"><label>Compare recorded workload<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>Compare profile costs</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
+        <div className="coverage-controls"><label>{heapTable ? "Compare heap snapshots" : "Compare recorded workload"}<select disabled={pending} value={other} onChange={e => { setOther(e.target.value); setOtherThread(""); setComparison(null); }}><option value="">Choose run</option>{runs.filter(r => r.id !== selected.id && r.report?.threads.length && (!heapTable || r.report.format === "dotnet-heapstat")).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.labels.join(", ")}</option>)}</select></label>{other && <label>Scope in second run<select disabled={pending} value={otherThread} onChange={e => { setOtherThread(e.target.value); setComparison(null); }}><option value="">Choose scope</option>{otherScopes.map((scope, index) => <option key={index} value={index}>{scope.name} · {scope.unit}</option>)}</select></label>}<button className="btn" disabled={pending || !other || otherThread === ""} title={pending ? "An operation is already in progress." : !other ? "Choose a second profile to compare." : otherThread === "" ? "Choose a scope in the second run." : undefined} onClick={() => { void compare(selected.id); }}>{heapTable ? "Compare snapshots" : "Compare profile costs"}</button></div>{comparison && comparison.left === selected.id && comparison.right === other && (
           <details open>
             <summary>Profile comparison</summary>
-            <p>{comparison.left_scope} ({comparison.left_source_state}) → {comparison.right_scope} ({comparison.right_source_state}). {comparison.same_sources ? "Same source revision." : "Different source revisions."}</p>
-            <table aria-label="Compared function costs">
-              <thead><tr><th>Function</th><th>First self ({comparison.unit})</th><th>Second self ({comparison.unit})</th><th>Change ({comparison.unit})</th></tr></thead>
+            <p>{comparison.left_scope} ({comparison.left_source_state}) → {comparison.right_scope} ({comparison.right_source_state}). {heapTable ? "Same process instance." : comparison.same_sources ? "Same source revision." : "Different source revisions."}</p>
+            <table aria-label={heapTable ? "Compared object types" : "Compared function costs"}>
+              <thead><tr><th>{heapTable ? "Object type" : "Function"}</th><th>{heapTable ? "First" : "First self"} ({comparison.unit})</th><th>{heapTable ? "Second" : "Second self"} ({comparison.unit})</th><th>Change ({comparison.unit})</th></tr></thead>
               <tbody>{comparison.rows.map(({ frame, left, right, self_delta }, index) => (
                 <tr key={index}><td>{frame.name}{frame.file && ` · ${frame.file}:${frame.line ?? "?"}`}</td><td>{left?.self_weight.toPrecision(5) ?? "Unavailable"}</td><td>{right?.self_weight.toPrecision(5) ?? "Unavailable"}</td><td>{self_delta?.toPrecision(5) ?? "Unavailable"}</td></tr>
               ))}</tbody>
             </table>
-            {comparison.total > comparison.rows.length && <p>Showing {comparison.rows.length} of {comparison.total} functions.</p>}
+            {comparison.total > comparison.rows.length && <p>Showing {comparison.rows.length} of {comparison.total} {heapTable ? "types" : "functions"}.</p>}
             <p>{comparison.scope}</p>
           </details>
         )}

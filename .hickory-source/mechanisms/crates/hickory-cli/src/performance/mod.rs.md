@@ -392,7 +392,7 @@ fn dispatch_saved(root: &Path, request: Request) -> Result<Value> {
             store::save(root, &record)?;
             store::view(root, &record.id, request.include_raw.unwrap_or(true))
         }
-        "compare" => compare(root, &request),
+        "compare" | "compare-heap" => compare(root, &request),
         _ => bail!("Unknown profiling action"),
     }
 }
@@ -428,6 +428,11 @@ fn locations(root: &Path, request: &Request) -> Result<Value> {
 <a id="f-c3240f2cd787-compare"></a>
 ### `compare`
 
+Heap comparison uses two completed snapshots from the same observed process.
+Its fingerprint includes the boot, PID namespace, PID and start time. The
+existing workload comparison keeps requiring original source identity. Both
+paths match collector, configuration and scope before calculating row changes.
+
 An explicit right scope lets the caller compare threads whose collector labels
 contain process-local IDs. Check collector configuration and metric semantics
 even when the caller deliberately chooses different labels.
@@ -443,10 +448,24 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
         !a.source_changed && !b.source_changed,
         "Sources changed during collection"
     );
-    ensure!(
-        !a.identity.source_hashes.is_empty() && !b.identity.source_hashes.is_empty(),
-        "Original source identity required"
-    );
+    let heap = request.action == "compare-heap";
+    if heap {
+        let captured_heap = |run: &Record| {
+            run.mode == "process-profile" && run.status == "completed"
+                && run.report.as_ref().is_some_and(|report| report.format == "dotnet-heapstat")
+        };
+        ensure!(captured_heap(&a) && captured_heap(&b), "Choose two completed managed heap captures");
+        let instance = a.environment["process_instance"].as_str().filter(|identity| !identity.is_empty());
+        ensure!(
+            instance.is_some() && instance == b.environment["process_instance"].as_str(),
+            "Heap comparison requires two captures of the same process instance"
+        );
+    } else {
+        ensure!(
+            !a.identity.source_hashes.is_empty() && !b.identity.source_hashes.is_empty(),
+            "Original source identity required"
+        );
+    }
     ensure!(
         a.identity.collector == b.identity.collector
             && a.identity.version == b.identity.version
@@ -515,9 +534,17 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
     let limit = request.limit.unwrap_or(100).clamp(1, 500);
     ensure!(offset <= total, "Comparison offset exceeds rows");
     let rows: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
-    Ok(
-        json!({"left":a.id,"right":b.id,"left_source_state":store::source_state(root,&a),"right_source_state":store::source_state(root,&b),"same_sources":a.identity.source_hashes==b.identity.source_hashes,"left_scope":left.name,"right_scope":right.name,"unit":left.unit,"rows":rows,"total":total,"next":(offset+limit<total).then_some(offset+limit),"scope":"Recorded workload comparison; changes in input/environment, profiler overhead and sampling noise can affect cost. A missing function is unavailable, not zero."}),
-    )
+    let (measurement, scope) = if heap {
+        ("heap-snapshot", "Managed heap snapshots from the same process instance. Byte changes use the collector's estimated sizes. Types absent from either report have unavailable changes.")
+    } else {
+        ("workload", "Recorded workload comparison; changes in input/environment, profiler overhead and sampling noise can affect cost. A missing function is unavailable, not zero.")
+    };
+    Ok(json!({
+        "left":a.id,"right":b.id,"left_source_state":store::source_state(root,&a),"right_source_state":store::source_state(root,&b),
+        "same_sources":(!heap).then(|| a.identity.source_hashes==b.identity.source_hashes),
+        "left_scope":left.name,"right_scope":right.name,"unit":left.unit,"rows":rows,"total":total,
+        "next":(offset+limit<total).then_some(offset+limit),"measurement":measurement,"scope":scope
+    }))
 }
 </storycode:copy>
 <a id="f-c3240f2cd787-catalogue"></a>
@@ -525,7 +552,7 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
 
 <storycode:copy id="f-c3240f2cd787-catalogue">
 pub fn catalogue() -> Value {
-    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. Use endpoint-providers to list local service profiling modes, then endpoint-start with language, profile, and a loopback HTTP origin. Seconds applies to timed modes. Stop cancels an active endpoint session by run ID. Use endpoint-capture for a single request that waits for the result. Use attach-providers to list runtime providers, profile IDs, and missing tools. List local processes with attach-targets and pass a selected PID and start_time to attach. The optional profile selects a provider mode. Stop ends recording without stopping that external app. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Get accepts include_raw=false to omit large raw evidence from a run view. Use evidence to retrieve its original report and collector output. Import Chrome CPU, Speedscope, cProfile JSON, processed Firefox, JDK Flight Recorder JSON, or pprof (base64 of the original gzip profile). Inspect bounded per-scope rows, source mappings, sample weights and measured intervals. Use call-tree for caller-specific paths in V8, Speedscope, processed Firefox, JDK Flight Recorder and pprof profiles; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","evidence","locations","call-tree","inspect","capture-python","import","browser-start","endpoint-providers","endpoint-start","endpoint-capture","attach-providers","attach-targets","attach","run","stop","compare"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"language":{"type":"string"},"process":{"type":"object","required":["language","pid","start_time"],"properties":{"language":{"type":"string"},"pid":{"type":"integer","minimum":1},"start_time":{"type":"string"}}},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json","pprof"]},"raw":{"type":"string"},"include_raw":{"type":"boolean"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"configuration":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
+    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. Use endpoint-providers to list local service profiling modes, then endpoint-start with language, profile, and a loopback HTTP origin. Seconds applies to timed modes. Stop cancels an active endpoint session by run ID. Use endpoint-capture for a single request that waits for the result. Use attach-providers to list runtime providers, profile IDs, and missing tools. List local processes with attach-targets and pass a selected PID and start_time to attach. The optional profile selects a provider mode. Stop ends recording without stopping that external app. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Get accepts include_raw=false to omit large raw evidence from a run view. Use evidence to retrieve its original report and collector output. Import Chrome CPU, Speedscope, cProfile JSON, processed Firefox, JDK Flight Recorder JSON, or pprof (base64 of the original gzip profile). Inspect bounded per-scope rows, source mappings, sample weights and measured intervals. Use call-tree for caller-specific paths in V8, Speedscope, processed Firefox, JDK Flight Recorder and pprof profiles; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples. Use compare-heap for completed managed heap snapshots with matching process and metric identities.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","evidence","locations","call-tree","inspect","capture-python","import","browser-start","endpoint-providers","endpoint-start","endpoint-capture","attach-providers","attach-targets","attach","run","stop","compare","compare-heap"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"language":{"type":"string"},"process":{"type":"object","required":["language","pid","start_time"],"properties":{"language":{"type":"string"},"pid":{"type":"integer","minimum":1},"start_time":{"type":"string"}}},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json","pprof"]},"raw":{"type":"string"},"include_raw":{"type":"boolean"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"configuration":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
 }
 </storycode:copy>
 

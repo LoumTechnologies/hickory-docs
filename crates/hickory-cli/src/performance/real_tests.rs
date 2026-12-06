@@ -961,7 +961,7 @@ class External
 #[ignore = "requires .NET 10 and dotnet-gcdump; snapshots an existing .NET process"]
 async fn dotnet_heap_snapshot_keeps_type_sizes_and_process_alive() {
     use std::time::Duration;
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -972,14 +972,17 @@ async fn dotnet_heap_snapshot_keeps_type_sizes_and_process_alive() {
 "#).unwrap();
     std::fs::write(external.path().join("Program.cs"), r#"
 using System;
-using System.Threading;
 class RetainedPayload { public readonly byte[] Value = new byte[4096]; }
 class Program {
     static readonly RetainedPayload[] Retained = new RetainedPayload[256];
+    static readonly RetainedPayload[] Added = new RetainedPayload[128];
     static void Main() {
         for (int i = 0; i < Retained.Length; i++) Retained[i] = new RetainedPayload();
         Console.WriteLine("ready");
-        Thread.Sleep(Timeout.Infinite);
+        Console.ReadLine();
+        for (int i = 0; i < Added.Length; i++) Added[i] = new RetainedPayload();
+        Console.WriteLine("grown");
+        Console.ReadLine();
     }
 }
 "#).unwrap();
@@ -989,7 +992,7 @@ class Program {
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
     let mut app = tokio::process::Command::new("dotnet")
         .arg(external.path().join("bin/Release/net10.0/Heap.dll"))
-        .stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        .stdout(std::process::Stdio::piped()).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
     let pid = app.id().unwrap();
     let mut lines = tokio::io::BufReader::new(app.stdout.take().unwrap()).lines();
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())
@@ -1001,9 +1004,10 @@ class Program {
     assert_eq!(snapshot["missing_tools"], json!([]));
     let targets = dispatch(&root, req(json!({"action":"attach-targets","language":"csharp"}))).await.unwrap();
     let target = targets["processes"].as_array().unwrap().iter().find(|item| item["pid"] == pid).unwrap();
-    let running = dispatch(&root, req(json!({"action":"attach","profile":"gc-heap","process":{
+    let capture = || req(json!({"action":"attach","profile":"gc-heap","process":{
         "language":"csharp","pid":pid,"start_time":target["start_time"]
-    }}))).await.unwrap();
+    }}));
+    let running = dispatch(&root, capture()).await.unwrap();
     let run = finished(&root, running["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "completed", "error={} output={}", run["error"], run["output"]);
     assert_eq!(run["source_state"], "unknown");
@@ -1021,6 +1025,23 @@ class Program {
         }), "{scope}");
     }
     assert!(report["raw"].as_str().unwrap().contains("Object Bytes"));
+    let mut input = app.stdin.take().unwrap();
+    input.write_all(b"grow\n").await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+        .await.unwrap().unwrap().as_deref(), Some("grown"));
+    let after = dispatch(&root, capture()).await.unwrap();
+    let after = finished(&root, after["id"].as_str().unwrap()).await;
+    assert_eq!(after["status"], "completed", "{}", after["error"]);
+    for (thread, expected) in [(0, 3072.), (1, 128.)] {
+        let comparison = dispatch(&root, req(json!({
+            "action":"compare-heap","id":run["id"],"other":after["id"],"thread":thread
+        }))).await.unwrap();
+        assert_eq!(comparison["measurement"], "heap-snapshot");
+        assert!(comparison["same_sources"].is_null());
+        let row = comparison["rows"].as_array().unwrap().iter().find(|row|
+            row["frame"]["name"].as_str().unwrap().starts_with("RetainedPayload  [")).unwrap();
+        assert_eq!(row["self_delta"], expected);
+    }
     assert!(app.try_wait().unwrap().is_none());
 }
 

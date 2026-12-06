@@ -589,6 +589,17 @@ fn check_process(target: &ProcessTarget) -> Result<hick_plugins::RunningProcess>
     }).context("The selected process exited or changed. Refresh the running processes.")
 }
 
+#[cfg(target_os = "linux")]
+fn process_instance(process: &hick_plugins::RunningProcess) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let namespace = std::fs::read_link(format!("/proc/{}/ns/pid", process.pid)).ok()?;
+    let boot = boot.trim();
+    if boot.is_empty() { return None; }
+    let identity = format!("{boot}:{namespace:?}:{}:{}", process.pid, process.start_time);
+    Some(hex::encode(Sha256::digest(identity.as_bytes())))
+}
+
 pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> Result<Plan> {
     let target = request.process.as_ref().context("Choose a running process")?;
     let process = check_process(target)?;
@@ -649,6 +660,10 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
     };
     run.environment["profile"] = json!(recipe.id);
     run.identity.scope = format!("process:{}:{}:{}", target.language, pid, process.start_time);
+    #[cfg(target_os = "linux")]
+    if let Some(instance) = process_instance(&process) {
+        run.environment["process_instance"] = json!(instance);
+    }
     run.environment["process"] = json!(process);
     let report_path = relative(root, &report);
     Ok(Plan {

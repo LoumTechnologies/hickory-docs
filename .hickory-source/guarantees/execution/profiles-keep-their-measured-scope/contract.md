@@ -201,20 +201,36 @@ it("shows managed heap rows as object types and switches between bytes and count
     { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow] },
     { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }] },
   ] } };
+  const after = { ...heap, id: "b".repeat(32) };
+  vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action } = body as { action: string };
     if (action === "inspect") return { profiles: {} } as never;
     if (action === "attach-providers") return { providers: [] } as never;
-    if (action === "list") return { runs: [heap] } as never;
+    if (action === "list") return { runs: [heap, after] } as never;
+    if (action === "compare-heap") return {
+      left: heap.id, right: after.id, left_scope: "Objects by type", right_scope: "Objects by type",
+      left_source_state: "unknown", right_source_state: "unknown", same_sources: null,
+      total: 1, rows: [{ frame: typeRow.frame, left: { self_weight: 16 }, right: { self_weight: 24 }, self_delta: 8 }],
+      unit: "objects", scope: "Managed heap snapshots",
+    } as never;
     return heap as never;
   });
   render(<PerformancePanel close={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: /manual-browser.*completed/ }));
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(heap.id) }));
   expect(await screen.findByRole("columnheader", { name: "Object type" })).toBeTruthy();
   expect(screen.getByRole("cell", { name: "Sample.Buffer [App.dll]" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Stack observations" })).toBeNull();
   fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
   expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Compare heap snapshots"), { target: { value: after.id } });
+  fireEvent.change(screen.getByLabelText("Scope in second run"), { target: { value: "1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Compare snapshots" }));
+  expect(await screen.findByRole("table", { name: "Compared object types" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: /^8(?:\.0+)?$/ })).toBeTruthy();
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare-heap", id: heap.id, other: after.id, thread: 1, right_thread: 1,
+  }));
 });
 it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
   let current = {
@@ -1065,6 +1081,45 @@ async fn before_after_comparisons_preserve_revision_changes_and_missing_rows() {
 ### `unsafe_paths_and_remote_debugger_endpoints_are_refused`
 
 <storycode:copy id="f-0ac04607554d-unsafe_paths_and_remote_debugger_endpoints_are_refused">
+#[tokio::test]
+async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
+    let (_temp, root) = project();
+    let mut a = fresh(&root, &root, &req(json!({"action":"attach"})), "process-profile").unwrap();
+    a.identity.collector = "dotnet-gcdump".into();
+    a.identity.version = "test".into();
+    a.identity.configuration = "external process sampling (gc-heap)".into();
+    a.identity.scope = "process:csharp:42:start".into();
+    a.environment["process_instance"] = json!("fixture-process");
+    a.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  2  Common\n3  1  Before").unwrap());
+    a.status = "completed".into();
+    store::save(&root, &a).unwrap();
+    let mut after = a.clone();
+    after.id = "a".repeat(32);
+    after.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  7  Common\n2  1  After").unwrap());
+    store::save(&root, &after).unwrap();
+    let request = |action, left, right| req(json!({
+        "action":action, "id":a.id, "other":"a".repeat(32), "thread":left, "right_thread":right
+    }));
+    let heap = dispatch(&root, request("compare-heap", 0, 0)).await.unwrap();
+    assert_eq!(heap["rows"][0]["frame"]["name"], "Common");
+    assert_eq!(heap["rows"][0]["self_delta"], 20.);
+    assert!(heap["rows"].as_array().unwrap()[1..].iter().all(|row| row["self_delta"].is_null()));
+    assert!(dispatch(&root, request("compare", 0, 0)).await.is_err());
+    assert!(dispatch(&root, request("compare-heap", 0, 1)).await.is_err());
+    for (mode, status, instance) in [
+        ("process-profile", "completed", json!("another-process")),
+        ("process-profile", "completed", Value::Null),
+        ("import", "completed", json!("fixture-process")),
+        ("process-profile", "partial", json!("fixture-process")),
+    ] {
+        after.mode = mode.into();
+        after.status = status.into();
+        after.environment["process_instance"] = instance;
+        store::save(&root, &after).unwrap();
+        assert!(dispatch(&root, request("compare-heap", 0, 0)).await.is_err());
+    }
+}
+
 #[tokio::test]
 async fn unsafe_paths_and_remote_debugger_endpoints_are_refused() {
     let (_t, root) = project();

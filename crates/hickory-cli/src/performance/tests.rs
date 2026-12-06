@@ -172,6 +172,45 @@ async fn before_after_comparisons_preserve_revision_changes_and_missing_rows() {
     );
 }
 #[tokio::test]
+async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
+    let (_temp, root) = project();
+    let mut a = fresh(&root, &root, &req(json!({"action":"attach"})), "process-profile").unwrap();
+    a.identity.collector = "dotnet-gcdump".into();
+    a.identity.version = "test".into();
+    a.identity.configuration = "external process sampling (gc-heap)".into();
+    a.identity.scope = "process:csharp:42:start".into();
+    a.environment["process_instance"] = json!("fixture-process");
+    a.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  2  Common\n3  1  Before").unwrap());
+    a.status = "completed".into();
+    store::save(&root, &a).unwrap();
+    let mut after = a.clone();
+    after.id = "a".repeat(32);
+    after.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  7  Common\n2  1  After").unwrap());
+    store::save(&root, &after).unwrap();
+    let request = |action, left, right| req(json!({
+        "action":action, "id":a.id, "other":"a".repeat(32), "thread":left, "right_thread":right
+    }));
+    let heap = dispatch(&root, request("compare-heap", 0, 0)).await.unwrap();
+    assert_eq!(heap["rows"][0]["frame"]["name"], "Common");
+    assert_eq!(heap["rows"][0]["self_delta"], 20.);
+    assert!(heap["rows"].as_array().unwrap()[1..].iter().all(|row| row["self_delta"].is_null()));
+    assert!(dispatch(&root, request("compare", 0, 0)).await.is_err());
+    assert!(dispatch(&root, request("compare-heap", 0, 1)).await.is_err());
+    for (mode, status, instance) in [
+        ("process-profile", "completed", json!("another-process")),
+        ("process-profile", "completed", Value::Null),
+        ("import", "completed", json!("fixture-process")),
+        ("process-profile", "partial", json!("fixture-process")),
+    ] {
+        after.mode = mode.into();
+        after.status = status.into();
+        after.environment["process_instance"] = instance;
+        store::save(&root, &after).unwrap();
+        assert!(dispatch(&root, request("compare-heap", 0, 0)).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn unsafe_paths_and_remote_debugger_endpoints_are_refused() {
     let (_t, root) = project();
     assert!(

@@ -134,20 +134,36 @@ it("shows managed heap rows as object types and switches between bytes and count
     { ...run.report.threads[0], name: "Estimated bytes by type", unit: "bytes", rows: [typeRow] },
     { ...run.report.threads[0], name: "Objects by type", unit: "objects", rows: [{ ...typeRow, self_weight: 16 }] },
   ] } };
+  const after = { ...heap, id: "b".repeat(32) };
+  vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action } = body as { action: string };
     if (action === "inspect") return { profiles: {} } as never;
     if (action === "attach-providers") return { providers: [] } as never;
-    if (action === "list") return { runs: [heap] } as never;
+    if (action === "list") return { runs: [heap, after] } as never;
+    if (action === "compare-heap") return {
+      left: heap.id, right: after.id, left_scope: "Objects by type", right_scope: "Objects by type",
+      left_source_state: "unknown", right_source_state: "unknown", same_sources: null,
+      total: 1, rows: [{ frame: typeRow.frame, left: { self_weight: 16 }, right: { self_weight: 24 }, self_delta: 8 }],
+      unit: "objects", scope: "Managed heap snapshots",
+    } as never;
     return heap as never;
   });
   render(<PerformancePanel close={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: /manual-browser.*completed/ }));
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(heap.id) }));
   expect(await screen.findByRole("columnheader", { name: "Object type" })).toBeTruthy();
   expect(screen.getByRole("cell", { name: "Sample.Buffer [App.dll]" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Stack observations" })).toBeNull();
   fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
   expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Compare heap snapshots"), { target: { value: after.id } });
+  fireEvent.change(screen.getByLabelText("Scope in second run"), { target: { value: "1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Compare snapshots" }));
+  expect(await screen.findByRole("table", { name: "Compared object types" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: /^8(?:\.0+)?$/ })).toBeTruthy();
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare-heap", id: heap.id, other: after.id, thread: 1, right_thread: 1,
+  }));
 });
 it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
   let current = {

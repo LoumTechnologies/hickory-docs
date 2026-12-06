@@ -150,6 +150,7 @@ struct PerformanceScopeChoice: Hashable {
     let id: String
     let index: Int
     let name: String
+    var heapSnapshot = false
 }
 
 struct PerformanceComparison: Decodable {
@@ -165,7 +166,8 @@ struct PerformanceComparison: Decodable {
     let right: String
     let left_source_state: String
     let right_source_state: String
-    let same_sources: Bool
+    let same_sources: Bool?
+    let measurement: String?
     let left_scope: String
     let right_scope: String
     let unit: String
@@ -180,7 +182,7 @@ struct PerformanceComparison: Decodable {
         guard !exactUTF8(first.id, second.id), first.index >= 0, second.index >= 0, offset >= 0 else {
             throw EngineError(message: "Choose two distinct runs and their measured scopes.")
         }
-        return ["action": "compare", "id": first.id, "other": second.id,
+        return ["action": first.heapSnapshot ? "compare-heap" : "compare", "id": first.id, "other": second.id,
                 "thread": first.index, "right_thread": second.index, "offset": offset, "limit": pageSize]
     }
 }
@@ -658,7 +660,8 @@ private enum PerformanceCaptureKind { case project, service, process }
     }
 
     private var candidates: [RetainedPerformanceRun] {
-        runs.filter { $0.id != first.id && $0.report?.threads.isEmpty == false }
+        runs.filter { $0.id != first.id && $0.report?.threads.isEmpty == false &&
+            (!first.heapSnapshot || $0.report?.format == "dotnet-heapstat") }
     }
 
     var body: some View {
@@ -736,7 +739,11 @@ private enum PerformanceCaptureKind { case project, service, process }
 
     @ViewBuilder private func resultContent(_ result: PerformanceComparison, page: Page) -> some View {
         Text("\(result.left_scope) (\(result.left_source_state)) → \(result.right_scope) (\(result.right_source_state))")
-        Text(result.same_sources ? "Same source revision" : "Different source revisions")
+        if result.measurement == "heap-snapshot" {
+            Text("Same process instance")
+        } else if let sameSources = result.same_sources {
+            Text(sameSources ? "Same source revision" : "Different source revisions")
+        }
         Text(result.scope).font(.caption)
         if !result.rows.isEmpty {
             Text("Showing \(page.offset + 1)–\(page.offset + result.rows.count) of \(result.total)")
@@ -753,7 +760,8 @@ private enum PerformanceCaptureKind { case project, service, process }
             let row = result.rows[index]
             VStack(alignment: .leading) {
                 Text(row.frame.name)
-                Text("Self cost (\(result.unit)): \(cost(row.left?.self_weight)) → \(cost(row.right?.self_weight)) · change \(cost(row.self_delta))")
+                let label = result.measurement == "heap-snapshot" ? "Change" : "Self cost"
+                Text("\(label) (\(result.unit)): \(cost(row.left?.self_weight)) → \(cost(row.right?.self_weight)) · change \(cost(row.self_delta))")
                     .font(.caption)
             }
         }
@@ -1033,7 +1041,8 @@ private enum PerformanceCaptureKind { case project, service, process }
             }
             Button("Compare with another run") {
                 reveal = UUID()
-                comparison = .init(id: run.id, index: scopeIndex, name: scope.name)
+                comparison = .init(id: run.id, index: scopeIndex, name: scope.name,
+                    heapSnapshot: run.report?.format == "dotnet-heapstat")
             }
             Text("\(scope.measured_weight) \(scope.unit) · \(scope.aggregation)")
             Text("\(scope.interval_start)–\(scope.interval_end) \(scope.interval_unit)").font(.caption)
