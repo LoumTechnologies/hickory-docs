@@ -123,6 +123,13 @@ for reports saved before the tree existed. The same parser supplies weights
 to each exact caller path. At the size or depth cap, retain the measured
 inclusive weight of admitted ancestors without inventing self cost.
 
+JDK Flight Recorder supplies execution stacks newest frame first. Reverse each
+stack for caller paths and group samples by Java thread ID, preserving threads
+with identical display names. A sample contributes one observation to its
+thread, and the interval counts those observations. JVM descriptors distinguish
+overloads. The export has line numbers but no verified workspace file identity,
+so preserve method symbols for declaration search without creating source anchors.
+
 <storycode:copy id="f-412a741fe5c5-parse">
 /// Sparse, flat call paths preserve recursion and independent callers.
 #[derive(Default, Serialize)]
@@ -212,7 +219,7 @@ pub fn member_query(symbol: &str) -> Option<&str> {
 }
 
 pub fn supports_call_tree(format: &str) -> bool {
-    matches!(format, "chrome-cpu" | "speedscope" | "firefox")
+    matches!(format, "chrome-cpu" | "speedscope" | "firefox" | "jfr-json")
 }
 
 pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
@@ -232,6 +239,9 @@ pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
             let threads = firefox::parse(&input, Some((scope, &mut tree)))?;
             ensure!(scope < threads.len(), "Profile scope index unavailable");
         }
+        "jfr-json" => {
+            jfr(&input, Some((scope, &mut tree)))?;
+        }
         _ => bail!("This report does not provide call paths"),
     }
     Ok(tree)
@@ -244,6 +254,10 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value), None)?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
         "speedscope" => (speedscope::parse(&value, None)?,vec!["Per-thread/profile weights; inclusive costs overlap; call counts unavailable".into()]),
         "firefox" => (firefox::parse(&value, None)?,vec!["Processed/symbolicated Firefox profiles; native addresses without source metadata stay unresolved".into()]),
+        "jfr-json" => (jfr(&value, None)?, vec![
+            "JDK execution samples only. Each recorded Java stack counts once".into(),
+            "Export and recording depth can limit caller paths. JVM symbols carry no verified source locations".into(),
+        ]),
         "cprofile-json" => (cprofile(&value)?,vec!["Deterministic function aggregates include instrumentation overhead; cumulative costs overlap".into()]),
         _ => bail!("Unsupported profile format: {format}"),
     };
@@ -255,6 +269,72 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         limitations,
     })
 }
+fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
+    let events = input["recording"]["events"].as_array().context("Missing JFR events")?;
+    let mut scopes: Vec<Thread> = Vec::new();
+    let mut indices = BTreeMap::new();
+    let mut rows = Vec::new();
+
+    for event in events.iter().filter(|event| event["type"] == "jdk.ExecutionSample") {
+        let values = &event["values"];
+        let thread = &values["sampledThread"];
+        let id = thread["javaThreadId"].as_u64().filter(|id| *id > 0)
+            .context("JFR execution sample is missing a Java thread ID")?;
+        let trace = &values["stackTrace"];
+        let frames = trace["frames"].as_array().context("JFR execution sample is missing its stack")?;
+        ensure!(!frames.is_empty(), "JFR execution sample has an empty stack");
+        let index = *indices.entry(id).or_insert_with(|| {
+            let index = scopes.len();
+            let name = thread["javaName"].as_str().filter(|name| !name.is_empty())
+                .or_else(|| thread["osName"].as_str()).unwrap_or("Java thread");
+            scopes.push(Thread {
+                name: format!("{name} (Java thread {id})"),
+                unit: "samples".into(),
+                aggregation: "jfr-execution-samples".into(),
+                interval_unit: "samples".into(),
+                clock: "thread-sample-index".into(),
+                interval_start: 0.,
+                interval_end: 0.,
+                measured_weight: 0.,
+                rows: Vec::new(),
+            });
+            rows.push(BTreeMap::new());
+            index
+        });
+        let stack = frames.iter().rev().map(|frame| {
+            let method = &frame["method"];
+            let class = method["type"]["name"].as_str().context("Missing JFR frame class")?;
+            let name = method["name"].as_str().context("Missing JFR frame method")?;
+            let descriptor = method["descriptor"].as_str().context("Missing JFR method descriptor")?;
+            Ok(Frame {
+                name: format!("{}.{name}{descriptor}", class.replace('/', ".")),
+                file: None,
+                line: None,
+                column: None,
+                script_id: None,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+
+        add(&mut rows[index], &stack, 1., true);
+        if let Some((selected, tree)) = &mut tree {
+            if *selected == index {
+                tree.add(&stack, 1.)?;
+                tree.truncated |= trace["truncated"] == true;
+            }
+        }
+        scopes[index].measured_weight += 1.;
+        scopes[index].interval_end += 1.;
+    }
+
+    if let Some((selected, _)) = tree {
+        ensure!(selected < scopes.len(), "Profile scope index unavailable");
+    }
+    for (scope, rows) in scopes.iter_mut().zip(rows) {
+        scope.rows = rows.into_values().collect();
+    }
+    Ok(scopes)
+}
+
 #[cfg(test)]
 mod call_tree_tests {
     use super::*;
@@ -266,6 +346,44 @@ mod call_tree_tests {
         assert_eq!(member_query("hot"), None);
         assert_eq!(member_query("file:12"), None);
         assert_eq!(member_query("App.<generated>"), None);
+    }
+
+    #[test]
+    fn jfr_keeps_same_named_threads_and_overloaded_methods_separate() {
+        let frame = |name: &str, descriptor: &str| serde_json::json!({
+            "method": {"type": {"name": "demo/Work"}, "name": name, "descriptor": descriptor},
+            "lineNumber": 12,
+        });
+        let sample = |id: u64, descriptor: &str, truncated: bool| serde_json::json!({
+            "type": "jdk.ExecutionSample",
+            "values": {
+                "sampledThread": {"javaThreadId": id, "javaName": "worker"},
+                "stackTrace": {"truncated": truncated, "frames": [
+                    frame("run", descriptor), frame("dispatch", "()V")
+                ]}
+            }
+        });
+        let raw = serde_json::json!({"recording": {"events": [
+            sample(3, "()V", false), sample(4, "()V", false), sample(3, "(I)V", true),
+            {"type": "jdk.NativeMethodSample"}
+        ]}}).to_string();
+        let report = parse("jfr-json", &raw).unwrap();
+        assert_eq!(report.threads.len(), 2);
+        assert_ne!(report.threads[0].name, report.threads[1].name);
+        assert_eq!(report.threads[0].measured_weight, 2.);
+        assert_eq!(report.threads[1].measured_weight, 1.);
+        assert_eq!(report.threads[0].unit, "samples");
+        assert_eq!(report.threads[0].rows.len(), 3);
+        assert!(report.threads[0].rows.iter().all(|row| row.frame.line.is_none() && row.total_calls.is_none()));
+        let tree = call_tree("jfr-json", &raw, 0).unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.nodes[0].name, "demo.Work.dispatch()V");
+        assert_eq!(tree.nodes[0].inclusive_weight, 2.);
+        assert_eq!(tree.nodes[1].parent, Some(0));
+        assert_eq!(tree.nodes[1].self_weight, 1.);
+        assert_eq!(tree.nodes[1].member_query.as_deref(), Some("run"));
+        assert!(call_tree("jfr-json", &raw, 2).is_err());
+        assert!(parse("jfr-json", r#"{"recording":{"events":[]}}"#).is_err());
     }
 
     #[test]

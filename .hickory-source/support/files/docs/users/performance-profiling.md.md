@@ -24,6 +24,20 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Inspect a Java Flight Recorder recording
+
+Export Java execution samples with the JDK's [`jfr print` command](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html).
+
+```sh
+jfr print --json --events jdk.ExecutionSample --stack-depth 128 recording.jfr > profile.json
+```
+
+Under **Import a profile**, choose **jfr-json** and select `profile.json`.
+Choose a Java thread to inspect function weights or open **Call tree** to follow
+callers. Weights count recorded samples. The export can omit deeper callers, so
+a displayed root may be partway down a stack. Use method names to search
+workspace declarations. The recording does not establish source file identity.
+
 ## Profile a browser interaction
 
 1. Start Chrome with a separate profile and a loopback debugging port:
