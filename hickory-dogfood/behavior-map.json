@@ -64133,7 +64133,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "a5df2c10e309798d1545f057751db7cb34c04d56f526ce4439bfdb0928b0db45",
+      "sha256": "a7bf4812c94aa7884e112fe837734d786f86b8b378082ec0c4fcab2ed5b352c7",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader"
@@ -64144,7 +64144,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "6300e89ce11af796aa47ab9353eaab655a94e9e8471c269f48024f2864654834",
+      "sha256": "809fbb9cdabd343ea7837bc675651a8ab0c4742edcaf8a71102bad772eaf6556",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader-witness"

@@ -174,10 +174,153 @@ private fun NativeProfileCapture(
     if (notice.isNotEmpty()) Text(notice)
 }
 
+private const val PROFILE_COMPARISON_PAGE_SIZE = 100
+
+internal data class ProfileScopeChoice(val run: String, val index: Int, val name: String)
+
+internal suspend fun Engine.compareProfileScopes(
+    left: ProfileScopeChoice, right: ProfileScopeChoice, offset: Int = 0, limit: Int = PROFILE_COMPARISON_PAGE_SIZE,
+): JSONObject {
+    require(left.run != right.run && left.index >= 0 && right.index >= 0 && offset >= 0)
+    val result = request("POST", "/api/performance", JSONObject()
+        .put("action", "compare").put("id", left.run).put("other", right.run)
+        .put("thread", left.index).put("right_thread", right.index)
+        .put("offset", offset).put("limit", limit))
+    check(result.optString("left") == left.run && result.optString("right") == right.run &&
+        result.optString("left_scope") == left.name && result.optString("right_scope") == right.name) {
+        "The engine returned a different comparison. Refresh the retained runs."
+    }
+    return result
+}
+
+private data class ProfileComparisonPage(
+    val right: ProfileScopeChoice, val offset: Int = 0, val request: java.util.UUID = java.util.UUID.randomUUID(),
+)
+
+@Composable
+private fun ProfileComparisonView(
+    engine: Engine, first: ProfileScopeChoice, history: List<JSONObject>,
+    current: () -> Boolean, close: () -> Unit,
+) {
+    var otherId by remember { mutableStateOf<String?>(null) }
+    var options by remember(otherId) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var selectedIndex by remember(otherId) { mutableStateOf<Int?>(null) }
+    var page by remember(otherId) { mutableStateOf<ProfileComparisonPage?>(null) }
+    var result by remember(otherId) { mutableStateOf<Pair<ProfileComparisonPage, JSONObject>?>(null) }
+    var notice by remember(otherId) { mutableStateOf("") }
+
+    LaunchedEffect(otherId) {
+        val id = otherId ?: return@LaunchedEffect
+        notice = "Reading the second profile…"
+        try {
+            val reply = engine.request("POST", "/api/performance", JSONObject().put("action", "get").put("id", id))
+            if (current() && otherId == id) {
+                check(reply.optString("id") == id) { "The engine returned a different profile." }
+                options = reply.optJSONObject("report")?.optJSONArray("threads").objects()
+                notice = if (options.isEmpty()) "No measured scopes in the second profile." else ""
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (current() && otherId == id) notice = failure.message ?: "Could not read the second profile."
+        }
+    }
+    LaunchedEffect(page) {
+        val requested = page ?: return@LaunchedEffect
+        result = null
+        notice = "Comparing profiles…"
+        try {
+            val reply = engine.compareProfileScopes(first, requested.right, requested.offset)
+            if (current() && page == requested && otherId == requested.right.run) {
+                result = requested to reply
+                notice = ""
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (current() && page == requested && otherId == requested.right.run)
+                notice = failure.message ?: "Could not compare the selected scopes."
+        }
+    }
+
+    AlertDialog(onDismissRequest = close, title = { Text("Compare performance profiles") }, text = {
+        key(otherId, page?.offset) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
+                item { Text("First scope: ${first.name} · ${first.run.take(8)}") }
+                if (otherId == null) {
+                    val candidates = history.filter { run ->
+                        run.optString("id") != first.run &&
+                            run.optJSONObject("report")?.optJSONArray("threads")?.length()?.let { it > 0 } == true
+                    }
+                    item { Text(if (candidates.isEmpty()) "No other measured runs. Refresh profiles to check for new captures." else "Choose the second run") }
+                    items(candidates) { run ->
+                        TextButton(onClick = { otherId = run.getString("id") }) {
+                            val collector = run.optJSONObject("identity")?.optString("collector").orEmpty()
+                            Text("$collector · ${run.optString("source_state")} · ${run.optString("id").take(8)}")
+                        }
+                    }
+                } else {
+                    item { TextButton(onClick = { otherId = null }) { Text("Choose a different run") } }
+                    items(options.size) { index ->
+                        Row {
+                            RadioButton(selectedIndex == index, onClick = {
+                                selectedIndex = index
+                                page = null
+                                result = null
+                                notice = ""
+                            })
+                            Text(options[index].optString("name"), Modifier.padding(top = 12.dp))
+                        }
+                    }
+                    val index = selectedIndex
+                    val id = otherId
+                    if (id != null && index != null) item {
+                        TextButton(onClick = {
+                            page = ProfileComparisonPage(ProfileScopeChoice(id, index, options[index].getString("name")))
+                        }) { Text("Compare scope costs") }
+                    }
+                }
+                if (notice.isNotEmpty()) item { Text(notice) }
+                val shown = page
+                val compared = result?.takeIf { it.first == shown }?.second
+                if (compared != null && shown != null) {
+                    val rows = compared.optJSONArray("rows").objects()
+                    item {
+                        Text("${compared.getString("left_source_state")} → ${compared.getString("right_source_state")}")
+                        Text(if (compared.getBoolean("same_sources")) "Same source revision" else "Different source revisions")
+                        Text(compared.getString("scope"))
+                        if (rows.isNotEmpty()) Text("Showing ${shown.offset + 1}–${shown.offset + rows.size} of ${compared.getInt("total")}")
+                    }
+                    items(rows) { row ->
+                        Column(Modifier.padding(vertical = 4.dp)) {
+                            Text(row.getJSONObject("frame").getString("name"))
+                            val left = row.optJSONObject("left")?.quantity("self_weight") ?: "unavailable"
+                            val right = row.optJSONObject("right")?.quantity("self_weight") ?: "unavailable"
+                            Text("Self cost (${compared.getString("unit")}): $left → $right · change ${row.quantity("self_delta")}")
+                        }
+                    }
+                    item {
+                        Row {
+                            TextButton(enabled = shown.offset > 0,
+                                onClick = { page = shown.copy(offset = (shown.offset - PROFILE_COMPARISON_PAGE_SIZE).coerceAtLeast(0)) }
+                            ) { Text("Previous page") }
+                            val next = compared.opt("next") as? Number
+                            TextButton(enabled = next != null,
+                                onClick = { next?.let { page = shown.copy(offset = it.toInt()) } }
+                            ) { Text("Next page") }
+                        }
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Back to profile") } })
+}
+
 @Composable
 internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close: () -> Unit) {
     val jobs = rememberCoroutineScope()
     var capturing by remember(engine) { mutableStateOf(false) }
+    var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selection by remember(engine) { mutableStateOf<String?>(null) }
     var report by remember(engine) { mutableStateOf<JSONObject?>(null) }
@@ -249,6 +392,13 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
         }, confirmButton = { TextButton(onClick = back) { Text("Back to profiles") } })
         return
     }
+    val comparing = compareScope
+    if (comparing != null) {
+        ProfileComparisonView(engine, comparing, history, { current() && compareScope == comparing }) {
+            compareScope = null
+        }
+        return
+    }
     AlertDialog(onDismissRequest = close, title = { Text("Performance profiles") }, text = {
         key(selection) { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
             if (selection == null) {
@@ -307,6 +457,10 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, close
                 item {
                     Text(scope.optString("name"), style = MaterialTheme.typography.titleSmall)
                     Text("Scope ${scopeIndex + 1} of ${scopes.size} · ${scope.optString("unit")} · ${scope.optString("aggregation")}")
+                    TextButton(onClick = {
+                        navigation++
+                        compareScope = ProfileScopeChoice(selected.getString("id"), scopeIndex, scope.getString("name"))
+                    }) { Text("Compare with another run") }
                     Text("Measured weight ${scope.quantity("measured_weight")} · ${scope.quantity("interval_start")}–${scope.quantity("interval_end")} ${scope.optString("interval_unit")}")
                     if (scopes.size > 1) Row {
                         TextButton(enabled = scopeIndex > 0, onClick = { navigation++; scopeIndex-- }) { Text("Previous scope") }

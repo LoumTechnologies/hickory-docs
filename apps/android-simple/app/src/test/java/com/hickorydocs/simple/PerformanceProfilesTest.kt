@@ -1,6 +1,7 @@
 package com.hickorydocs.simple
 
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -63,6 +64,47 @@ class PerformanceProfilesTest {
         assertTrue(partial.getJSONObject("environment").getBoolean("stop_requested"))
         assertTrue(partial.getJSONObject("report").getJSONArray("threads").length() > 0)
         assertEquals("current", partial.getString("source_state"))
+    }
+
+    @Test fun comparesRetainedScopesThroughRealEngine() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_PROFILE_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val root = java.io.File(System.getenv("HICKORY_ANDROID_PROFILE_WORKSPACE")
+            ?: error("A disposable workload directory is required for comparison"))
+        val hashes = JSONObject()
+        listOf("App.csproj", "Program.cs", "Workload.md").forEach { name ->
+            hashes.put(name, debugHash(root.resolve(name).readText()))
+        }
+        suspend fun saved(scope: String, hotCost: Double, extra: String): String {
+            fun measurement(name: String, cost: Double) = JSONObject()
+                .put("name", name).put("file", "Program.cs").put("line", 1)
+                .put("self_seconds", cost).put("cumulative_seconds", cost)
+                .put("total_calls", 1).put("primitive_calls", 1)
+            val raw = JSONObject().put("elapsed_seconds", 2).put("scope", scope)
+                .put("functions", JSONArray().put(measurement("hot", hotCost)).put(measurement(extra, 0.2)))
+            val identity = JSONObject().put("collector", "comparison-fixture").put("version", "1")
+                .put("scope", "").put("configuration", "same workload").put("source_hashes", hashes)
+            return engine.request("POST", "/api/performance", JSONObject()
+                .put("action", "import").put("format", "cprofile-json")
+                .put("raw", raw.toString()).put("identity", identity)).getString("id")
+        }
+        val first = ProfileScopeChoice(saved("original thread", 0.75, "removed"), 0, "original thread")
+        val second = ProfileScopeChoice(saved("different thread label", 0.25, "added"), 0, "different thread label")
+        val comparison = engine.compareProfileScopes(first, second, limit = 1)
+        assertTrue(comparison.getBoolean("same_sources"))
+        assertEquals(3, comparison.getInt("total"))
+        val largest = comparison.getJSONArray("rows").getJSONObject(0)
+        assertEquals("hot", largest.getJSONObject("frame").getString("name"))
+        assertEquals(-0.5, largest.getDouble("self_delta"), 0.0001)
+        val remaining = engine.compareProfileScopes(first, second, offset = comparison.getInt("next"))
+            .getJSONArray("rows")
+        assertEquals(2, remaining.length())
+        for (index in 0 until remaining.length()) {
+            val row = remaining.getJSONObject(index)
+            assertTrue(row.isNull("self_delta"))
+            assertTrue(row.isNull("left") xor row.isNull("right"))
+        }
     }
 
     @Test fun mappedProfileRevealsOnlyMatchingAuthorText() = runBlocking {
