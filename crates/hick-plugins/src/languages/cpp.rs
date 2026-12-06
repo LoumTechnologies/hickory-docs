@@ -120,11 +120,22 @@ fn cmake_analyze_configurations(_: &str, source: &str) -> anyhow::Result<Vec<Pro
     cmake_workflow_configurations(source, ProjectBuildOperation::Analyze)
 }
 
-fn cmake_configures_clang_tidy(preset: &CMakeConfigurePreset) -> bool {
-    !preset.hidden && ["CMAKE_C_CLANG_TIDY", "CMAKE_CXX_CLANG_TIDY"].iter().any(|key| {
-        let value = &preset.cache_variables[*key];
-        value.as_str().or_else(|| value.get("value").and_then(serde_json::Value::as_str))
-            .is_some_and(|command| !command.split(';').next().unwrap_or_default().trim().is_empty())
+fn cmake_cache_string<'a>(preset: &'a CMakeConfigurePreset, key: &str) -> Option<&'a str> {
+    let value = &preset.cache_variables[key];
+    value.as_str().or_else(|| value.get("value").and_then(serde_json::Value::as_str))
+}
+
+fn cmake_configures_analysis(preset: &CMakeConfigurePreset) -> bool {
+    if preset.hidden { return false; }
+    let clang_tidy = ["CMAKE_C_CLANG_TIDY", "CMAKE_CXX_CLANG_TIDY"].into_iter()
+        .filter_map(|key| cmake_cache_string(preset, key))
+        .any(|command| !command.split(';').next().unwrap_or_default().trim().is_empty());
+    clang_tidy || cmake_cache_string(preset, "CMAKE_C_FLAGS").is_some_and(|flags| {
+        // Admit literal flags only. A quoted or expanded string can contain
+        // an analyzer-looking token inside an unrelated argument.
+        !flags.contains(['\'', '"', '\\', '$', ';', '`'])
+            && flags.split_ascii_whitespace().rev()
+                .find(|flag| matches!(*flag, "-fanalyzer" | "-fno-analyzer")) == Some("-fanalyzer")
     })
 }
 
@@ -132,8 +143,8 @@ fn cmake_workflow_configurations(source: &str, operation: ProjectBuildOperation)
     let presets: CMakePresets = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
     let mut choices = Vec::new();
     anyhow::ensure!(presets.workflows.len() <= 512, "Too many CMake workflow presets");
-    let tidy_presets: std::collections::BTreeSet<_> = presets.configure.iter()
-        .filter(|preset| cmake_configures_clang_tidy(preset)).map(|preset| preset.name.as_str()).collect();
+    let analysis_presets: std::collections::BTreeSet<_> = presets.configure.iter()
+        .filter(|preset| cmake_configures_analysis(preset)).map(|preset| preset.name.as_str()).collect();
     let mut names = std::collections::BTreeSet::new();
     for workflow in presets.workflows {
         anyhow::ensure!(names.insert(workflow.name.clone()), "Duplicate CMake workflow preset");
@@ -143,7 +154,7 @@ fn cmake_workflow_configurations(source: &str, operation: ProjectBuildOperation)
         let admitted = match operation {
             ProjectBuildOperation::Build | ProjectBuildOperation::Analyze => {
                 steps.iter().all(|step| step.kind == "build")
-                    && (operation == ProjectBuildOperation::Build || tidy_presets.contains(configure.name.as_str()))
+                    && (operation == ProjectBuildOperation::Build || analysis_presets.contains(configure.name.as_str()))
             }
             ProjectBuildOperation::Pack | ProjectBuildOperation::Test => {
                 last.kind == if operation == ProjectBuildOperation::Pack { "package" } else { "test" }
@@ -499,6 +510,28 @@ mod tests {
         std::fs::write(root.join(manifest), source.replace("clang-tidy", "")).unwrap();
         assert!(!project_membership(&root, manifest).unwrap().can_analyze);
         assert!(analyze(choices.first()).is_err());
+    }
+
+    #[test]
+    fn cmake_analysis_offers_only_literal_enabled_gcc_workflows() {
+        let mut configuration = serde_json::json!({"version":6,"configurePresets":[],"workflowPresets":[]});
+        for (name, flags, hidden) in [
+            ("plain", "-Wall", false),
+            ("analyzer", "-O0 -fanalyzer", false),
+            ("disabled", "-fanalyzer -fno-analyzer", false),
+            ("quoted", "-DNOTE=\"flag -fanalyzer here\"", false),
+            ("hidden", "-fanalyzer", true),
+        ] {
+            configuration["configurePresets"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": name, "hidden": hidden,
+                "cacheVariables": {"CMAKE_C_FLAGS":{"type":"STRING","value":flags}}
+            }));
+            configuration["workflowPresets"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": name, "steps":[{"type":"configure","name":name},{"type":"build","name":name}]
+            }));
+        }
+        let choices = cmake_analyze_configurations("json", &configuration.to_string()).unwrap();
+        assert_eq!(choices.iter().map(|choice| choice.configuration.as_str()).collect::<Vec<_>>(), ["analyzer"]);
     }
 
     #[test]
