@@ -38,7 +38,12 @@ pub static PLUGIN: Plugin = Plugin {
                     operation: ProjectBuildOperation::Test,
                     configurations: None,
                     available: |_| true,
-                    command: cargo_manifest_test,
+                    command: |root, path, source, _| cargo_workspace_command(root, path, source, &["test", "--no-fail-fast"]),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, path, source, _| cargo_workspace_command(root, path, source, &["clippy", "--all-targets"]),
                 }],
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
@@ -342,11 +347,11 @@ fn cargo_manifest_command(root: &Path, path: &Path, source: &str, arguments: &[&
     Ok(ManifestCommand { cwd, argv, env: Vec::new() })
 }
 
-fn cargo_manifest_test(
-    root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+fn cargo_workspace_command(
+    root: &Path, path: &Path, source: &str, arguments: &[&str],
 ) -> anyhow::Result<ManifestCommand> {
     let manifest: toml::Value = toml::from_str(source)?;
-    let mut arguments = vec!["test", "--no-fail-fast"];
+    let mut arguments = arguments.to_vec();
     if manifest.get("workspace").is_some() {
         arguments.push("--workspace");
     }
@@ -378,7 +383,7 @@ fn cargo_literal_package(manifest: &toml::Value) -> Option<&str> {
 
 #[cfg(test)]
 #[test]
-fn cargo_test_binds_workspace_and_package_scopes() {
+fn cargo_test_and_analysis_bind_workspace_and_package_scopes() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let workspace = Path::new("Cargo.toml");
@@ -398,11 +403,20 @@ fn cargo_test_binds_workspace_and_package_scopes() {
         assert_eq!(&command.argv[..2], ["cargo", "test"]);
         assert_eq!(&command.argv[2..2 + flags.len()], flags);
         assert!(command.argv.windows(2).any(|args| args == ["--manifest-path", root.join(manifest).to_str().unwrap()]));
+        assert!(reading.can_analyze);
+        let analyze = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
+        let mut arguments = vec!["cargo", "clippy", "--all-targets"];
+        if manifest == workspace { arguments.push("--workspace"); }
+        let path = root.join(manifest);
+        arguments.extend(["--manifest-path", path.to_str().unwrap(), "--message-format=short", "--color=never"]);
+        assert_eq!(analyze.argv, arguments);
+        assert_eq!(analyze.cwd, root);
     }
 
     let reading = project_membership(&root, workspace).unwrap();
     std::fs::remove_file(root.join(member)).unwrap();
     assert!(project_members_build_operation(&root, workspace, &reading.manifest_hash, None, ProjectBuildOperation::Test).is_err());
+    assert!(project_members_build_operation(&root, workspace, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).is_err());
     std::fs::write(root.join(workspace), "[workspace]\nmembers = []\n").unwrap();
     assert!(!project_membership(&root, workspace).unwrap().can_test);
 }
@@ -435,7 +449,8 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (error|warning)(?:\[([^\]]+)\])?: (.+)$").unwrap()
     });
     let mut rows = std::collections::BTreeSet::new();
-    for record in output.lines().filter_map(|line| ROW.captures(line)) {
+    // Cargo's progress line can end with a carriage return just before a lint.
+    for record in output.split(['\r', '\n']).filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
             path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
@@ -445,6 +460,16 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if rows.len() == 512 { break; }
     }
     rows.into_iter().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_analysis_diagnostics_read_lints_after_terminal_progress() {
+    let output = "    Building [>      ] 1/5\rpeer tools/tests/quality.rs:2:39: warning: unneeded return statement\r\n";
+    let rows = project_build_diagnostics(Path::new("Cargo.toml"), output).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), ("peer tools/tests/quality.rs", 2, 39));
+    assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
 }
 
 fn cargo_dependencies(_: &std::path::Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {

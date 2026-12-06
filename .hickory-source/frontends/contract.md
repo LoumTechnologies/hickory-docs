@@ -317,7 +317,9 @@ Cargo reports the package and verification result in the terminal and writes
 the archive to its package output directory. Pack can use saved changes
 that have yet to be committed. **Test** on a workspace manifest runs every
 member, even when the default build selects fewer packages. Opening Test
-on a member manifest runs that package’s suite.
+on a member manifest runs that package’s suite. **Analyze** runs Clippy on
+all targets in the chosen workspace or package. Positioned lint messages
+appear in Problems.
 Go offers Build, Rebuild and Test in Projects on `go.work` and `go.mod`. A workfile
 build compiles the declared modules. Projects can add and remove saved modules
 through draft review on go.work. Add raises the workspace's Go version when a
