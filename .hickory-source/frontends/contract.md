@@ -255,9 +255,10 @@ output and records a stopped run. A stopped automated run supplies no
 completed test results or coverage. Manual Stop still allows the configured
 instrumentation to export its final report.
 
-A failed .NET coverage result can open the test's own stack frame when VSTest
-reports an absolute source location captured by the run. If that source was
-generated and has a matching saved author, the link opens the authored line.
+A failed .NET coverage result can open the first TRX stack frame that
+resolves to saved workspace source, including a helper called by the test.
+When discovery has verified the test declaration, the report links to it
+separately. Generated locations open in their matching saved author.
 
 The coverage panel can list and run the saved tests in one Go package.
 Named groups select literal top-level test names. The retained report pairs

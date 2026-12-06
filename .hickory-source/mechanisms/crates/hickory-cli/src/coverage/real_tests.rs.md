@@ -1529,7 +1529,10 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
     std::fs::write(root.join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
     std::fs::create_dir(root.join("Product")).unwrap();
     std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
-    std::fs::write(root.join("Product/Product.cs"), "public static class Product\n{\n    public static int Select(bool first)\n    {\n        if (first)\n            return 1;\n        return 2;\n    }\n}\n").unwrap();
+    let product = "public static class Product\n{\n    public static int Select(bool first)\n    {\n        if (first)\n            return 1;\n        throw new System.InvalidOperationException(\"unexpected input\");\n    }\n}\n";
+    std::fs::write(root.join("Product/Product.cs"), product).unwrap();
+    let product_author = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Product\n<h:file path=\"Product/Product.cs\">\n{product}</h:file>\n</h:doc>\n");
+    std::fs::write(root.join("Product.md"), product_author).unwrap();
     std::fs::write(root.join("Tests.csproj"), r#"<Project Sdk="MSTest.Sdk/4.5.3"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit><MicrosoftTestingExtensionsCodeCoverageVersion>18.4.1</MicrosoftTestingExtensionsCodeCoverageVersion></PropertyGroup><ItemGroup><Compile Remove="Product/**/*.cs"/><ProjectReference Include="Product/Product.csproj"/></ItemGroup></Project>"#).unwrap();
     let source = "using Microsoft.VisualStudio.TestTools.UnitTesting;\n[TestClass] public class Passing {\n[TestMethod]\n[DataRow(1)]\n[DataRow(2)]\npublic void Check(int value) => Assert.AreEqual(1, Product.Select(value > 0));\n}\n[TestClass] public class Failing {\n[TestMethod]\n[DataRow(1)]\n[DataRow(2)]\npublic void Check(int value) => Assert.AreEqual(1, Product.Select(value < 0));\n}\n";
     std::fs::write(root.join("Cases.cs"), source).unwrap();
@@ -1573,9 +1576,17 @@ async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
         .map(|test| test["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(failed_ids, expected_failures);
     assert!(failed_ids.contains(failing["id"].as_str().unwrap()));
+    let archived_failure = full_cases.iter().find(|test| test["id"] == failing["id"]).unwrap();
+    assert_eq!(archived_failure["path"], "Cases.cs");
+    assert_eq!(archived_failure["line"], 9);
+    assert_eq!(archived_failure["failure_location"], json!({"path":"Product/Product.cs","line":7}), "{archived_failure}");
+    assert_eq!(full["mappings"]["Product/Product.cs"]["7"], json!({"path":"Product.md","line":10}));
     let from_history = dispatch(&root, req(json!({"action":"rerun-failed","id":full["id"]}))).await.unwrap();
     let from_history = finished(&root, from_history["id"].as_str().unwrap()).await;
     assert_eq!(from_history["status"], "failed", "{from_history}");
+    assert!(from_history["tests"].as_array().unwrap().iter().all(|test| {
+        test["line"] == 9 && test["path"] == "Cases.cs" && test["failure_location"] == archived_failure["failure_location"]
+    }), "{from_history}");
     assert_eq!(from_history["tests"].as_array().unwrap().iter().map(|test| test["id"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>(), expected_failures);
     let replay_lines = &from_history["evidence"]["report"]["files"]["Product/Product.cs"]["lines"];

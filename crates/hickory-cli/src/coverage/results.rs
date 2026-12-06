@@ -671,16 +671,38 @@ fn pytest_failure_location(trace: &str) -> Option<TestFailureLocation> {
     })
 }
 
+fn dotnet_frame_location(frame: &str) -> Option<(&str, u32)> {
+    let (_, location) = frame.trim().strip_prefix("at ")?.split_once(") in ")?;
+    let (path, line) = location.rsplit_once(":line ")?;
+    let line = line.parse().ok()?;
+    (line > 0 && Path::new(path).is_absolute()).then_some((path, line))
+}
+
 fn vstest_failure_location(result: roxmltree::Node<'_, '_>, method: &str) -> Option<(String, u32)> {
     let trace = result.descendants().find(|node| node.has_tag_name("StackTrace")
         && node.parent().is_some_and(|parent| parent.has_tag_name("ErrorInfo")))?.text()?;
     trace.lines().find_map(|frame| {
-        let frame = frame.trim().strip_prefix("at ")?.strip_prefix(method)?.strip_prefix('(')?;
-        let (_, location) = frame.split_once(") in ")?;
-        let (path, line) = location.rsplit_once(":line ")?;
-        let line = line.parse().ok()?;
-        (line > 0 && Path::new(path).is_absolute()).then(|| (path.into(), line))
+        frame.trim().strip_prefix("at ")?.strip_prefix(method)?.strip_prefix('(')?;
+        dotnet_frame_location(frame).map(|(path, line)| (path.into(), line))
     })
+}
+
+// The test's own frame can identify its source file. The first saved
+// workspace frame can instead point to the assertion or a called helper.
+pub(super) fn bind_dotnet_failure_locations(
+    root: &Path, project: &Path, saved: &BTreeMap<String, String>, tests: &mut [TestResult],
+) {
+    for test in tests.iter_mut().filter(|test| test.status == "failed") {
+        test.failure_location = test.output.lines().find_map(|frame| {
+            let (file, line) = dotnet_frame_location(frame)?;
+            let file = Path::new(file);
+            if !matches!(file.extension().and_then(|extension| extension.to_str()), Some("cs" | "fs" | "vb")) {
+                return None;
+            }
+            let path = discovery::source_path(root, project, file)?;
+            saved.contains_key(&path).then_some(TestFailureLocation { path, line })
+        });
+    }
 }
 
 pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> Result<Value> {

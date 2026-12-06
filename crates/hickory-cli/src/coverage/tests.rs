@@ -196,8 +196,24 @@ fn test_comparison_pairs_only_measured_passing_durations() {
 }
 #[test]
 fn csharp_trx_and_rust_results_keep_runner_test_identities() {
-    let raw = r#"<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="abc"><TestMethod className="App.Tests, App" name="Rejects"/></UnitTest></TestDefinitions><Results><UnitTestResult testId="abc" outcome="Failed" duration="00:00:01.2500000"><Output><ErrorInfo><Message>wrong error</Message></ErrorInfo></Output></UnitTestResult></Results></TestRun>"#;
-    let tests = results::parse("csharp", raw, "", &Config::default(), Path::new(".")).unwrap();
+    let (_temp, root) = project();
+    let outside = tempfile::Builder::new().suffix(".cs").tempfile().unwrap();
+    let product = root.join("Product helper.cs");
+    let declaration = root.join("Tests.cs");
+    std::fs::write(&product, "saved product\n").unwrap();
+    std::fs::write(&declaration, "saved test\n").unwrap();
+    let raw = format!(r#"<TestRun><TestDefinitions><UnitTest id="abc"><TestMethod className="App.Tests, App" name="Rejects"/></UnitTest></TestDefinitions>
+        <Results><UnitTestResult testId="abc" outcome="Failed" duration="00:00:01.2500000"><Output><ErrorInfo><Message>wrong error</Message><StackTrace>
+        at Runner.Invoke() in {}:line 7
+        at App.Product.Check() in {}:line 1
+        at App.Tests.Rejects() in {}:line 1
+        </StackTrace></ErrorInfo></Output></UnitTestResult></Results></TestRun>"#,
+        outside.path().display(), product.display(), declaration.display());
+    let mut tests = results::parse("csharp", &raw, "", &Config::default(), &root).unwrap();
+    let saved = store::snapshot(&root).unwrap();
+    results::bind_dotnet_failure_locations(&root, &root, &saved, &mut tests);
+    assert_eq!(json!(tests[0].failure_location), json!({"path":"Product helper.cs","line":1}));
+    assert_eq!(tests[0].path.as_deref(), declaration.to_str());
     assert_eq!(tests[0].id, "App.Tests.Rejects");
     assert_eq!(tests[0].status, "failed");
     assert_eq!(tests[0].duration_ms, Some(1250));

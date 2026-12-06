@@ -286,8 +286,10 @@ async fn resolve_mtp_suite_cases(
     discovery::source_paths(root, project, &mut native);
     for (case, previous) in native.iter_mut().zip(observed) {
         case.labels = previous.labels.clone();
+        case.failure_location = previous.failure_location.clone();
         let selected = &roster[&case.id];
-        if !case.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path))
+        if (selected.path.is_some() && selected.line.is_some())
+            || !case.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path))
             || case.line.is_none()
         {
             case.path = selected.path.clone();
@@ -454,6 +456,8 @@ async fn collect(
             results::bind_js_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
         } else if record.identity.collector == "go-coverprofile" {
             results::bind_go_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
+        } else if vstest {
+            results::bind_dotnet_failure_locations(root, project, &record.identity.source_hashes, &mut tests);
         }
         for test in &mut tests {
             test.failure_location = test.failure_location.take()
@@ -483,10 +487,10 @@ async fn collect(
             ensure!(actual.len() == record.tests.len() && actual == *expected
                 && record.tests.iter().all(|case| matches!(case.status.as_str(), "passed" | "failed" | "skipped")),
                 "Exact collector results differ from the selected cases; partial observed results are retained");
-            // Keep a collector's failure location. Otherwise, carry forward the
-            // exact declaration from discovery for navigation and source mapping.
+            // Preserve the failure location alongside the declaration. A TRX
+            // test frame is a fallback when discovery could not locate it.
             for case in &mut record.tests {
-                if (case.path.is_none() || case.line.is_none())
+                if (vstest || case.path.is_none() || case.line.is_none())
                     && let Some((path, line)) = plan.selected_declarations.get(&case.id)
                 {
                     case.path = Some(path.clone());

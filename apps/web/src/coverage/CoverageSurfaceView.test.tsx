@@ -274,7 +274,7 @@ it("opens and compares the original replay report outside the recent history lis
   expect((screen.getByLabelText("Compare with") as HTMLSelectElement).value).toBe("");
   expect(screen.queryByText(/Replayed 2 cases/)).toBeNull();
 });
-it.each([["python","failure"], ["go","test diagnostic"]])(
+it.each([["python","failure"], ["go","test diagnostic"], ["csharp","failure"]])(
   "opens the authored %s failure separately from the test declaration", async (language, description) => {
   const run = {...record("a"),status:"failed",language};
   run.tests = [{id:"test_failure",status:"failed",output:"helper.py:2: AssertionError",
