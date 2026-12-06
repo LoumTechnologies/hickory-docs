@@ -516,9 +516,14 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                     command: |root, manifest, source, _| node_test_suite(root, manifest, source),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                        configuration: "Package vulnerabilities".into(), platform: "npm".into(), framework: None,
+                    }])),
                     available: |_| true,
-                    command: |root, manifest, _, _| eslint_analyze(root, manifest),
+                    command: |root, manifest, source, choice| match choice {
+                        Some(_) => npm_audit(root, manifest, source),
+                        None => eslint_analyze(root, manifest),
+                    },
                 }],
                 diagnostics: eslint_diagnostics,
                 source_extensions: &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"],
@@ -720,6 +725,27 @@ fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
 fn npm_check_updates(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<ManifestCommand>>
 {
+    npm_scoped_command(root, manifest, source, "outdated")
+}
+
+fn npm_audit(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+
+    let mut plan = npm_scoped_command(root, manifest, source, "audit")?
+        .context("The selected package does not use npm")?;
+    let (lock, _) = npm_locked_packages(root, manifest, source)?
+        .context("Create a matching package-lock.json before running npm audit")?;
+    anyhow::ensure!(lock == plan.cwd.join("package-lock.json") &&
+        !plan.cwd.join("npm-shrinkwrap.json").try_exists()?,
+        "npm audit requires an unshadowed package-lock.json at the selected npm project root");
+    plan.argv.extend(["--package-lock=true", "--package-lock-only", "--include=dev",
+        "--include=optional", "--include=peer"].map(str::to_owned));
+    Ok(plan)
+}
+
+fn npm_scoped_command(root: &Path, manifest: &Path, source: &str, subcommand: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
     use anyhow::Context;
     use hick_project_env::{Provider, providers::node};
     let directory = manifest.parent().context("Missing npm package directory")?;
@@ -741,11 +767,11 @@ fn npm_check_updates(root: &Path, manifest: &Path, source: &str)
     for folder in [&cwd, directory] {
         for entry in ["package-lock.json", "npm-shrinkwrap.json", "node_modules"] {
             anyhow::ensure!(!folder.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
-                "npm update checks cannot use a linked {entry}");
+                "npm package checks cannot use a linked {entry}");
         }
     }
     let prefix = cwd.to_str().context("The npm project directory is not UTF-8")?;
-    let mut argv = ["npm", "outdated", "--prefix", prefix, "--global=false", "--ignore-scripts"]
+    let mut argv = ["npm", subcommand, "--prefix", prefix, "--global=false", "--ignore-scripts"]
         .map(str::to_owned).to_vec();
     if let Some(workspace) = workspace {
         argv.extend(["--workspace", workspace, "--include-workspace-root=false"].map(str::to_owned));
@@ -998,6 +1024,34 @@ mod npm_package_tests {
         assert_eq!((input.flag, input.filename), ("--format", "hickory-eslint.cjs"));
         std::fs::write(root.join(manifest), "{ }").unwrap();
         assert!(analyze().is_err());
+    }
+
+    #[test]
+    fn npm_audit_binds_the_locked_workspace_member() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("packages/with spaces/package.json");
+        let member = root.join(manifest.parent().unwrap());
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"workspaces":["packages/*"]}"#).unwrap();
+        std::fs::write(root.join(manifest), r#"{"name":"member","dependencies":{"example":"1.0.0"}}"#).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+            .find(|choice| choice.configuration == "Package vulnerabilities").unwrap();
+        let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(choice), ProjectBuildOperation::Analyze);
+        assert!(plan().is_err());
+        let lock = r#"{"lockfileVersion":3,"packages":{"":{},"packages/with spaces":{"name":"member",
+            "dependencies":{"example":"1.0.0"}},"node_modules/example":{"version":"1.0.0"}}}"#;
+        std::fs::write(root.join("package-lock.json"), lock).unwrap();
+        let result = plan().unwrap();
+        assert_eq!(result.cwd, root);
+        assert_eq!(result.argv, ["npm", "audit", "--prefix", root.to_str().unwrap(), "--global=false",
+            "--ignore-scripts", "--workspace", member.to_str().unwrap(), "--include-workspace-root=false",
+            "--package-lock=true", "--package-lock-only", "--include=dev", "--include=optional", "--include=peer"]);
+        assert_eq!(std::fs::read_to_string(root.join("package-lock.json")).unwrap(), lock);
+        std::fs::write(root.join("npm-shrinkwrap.json"), "{}").unwrap();
+        assert!(plan().is_err());
     }
 
     #[test]

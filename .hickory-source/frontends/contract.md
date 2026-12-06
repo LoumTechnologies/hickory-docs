@@ -715,11 +715,15 @@ declared test script through npm, pnpm, Yarn or Bun. A declared workspace
 member uses its own script, and a root can define a script that delegates to
 its members. The terminal shows the package manager’s output.
 
-**Analyze** on `package.json` runs the installed ESLint in the selected
+**Analyze** on `package.json` defaults to running the installed ESLint in the selected
 package with its saved configuration. It can use an ESLint installation
 hoisted to a workspace ancestor. Analyze disables fixes and links
 positioned findings to the saved source in Problems. When ESLint reports both endpoints and the saved source
 matches, Problems selects the full span.
+**Package vulnerabilities** queries the configured npm registry for
+advisories using the selected package's matching package-lock. A workspace
+member's check is scoped to that member. The report appears in Terminal
+without installing packages or changing the lockfile.
 
 **Pack** in the `package.json` Projects popover writes a local npm tarball for
 the saved package name and version. For an npm workspace member, the terminal
