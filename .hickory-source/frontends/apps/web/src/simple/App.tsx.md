@@ -126,7 +126,7 @@ import { documentUri } from "../lsp/documentUri";
 import { utf16ToPosition } from "../lsp/positions";
 import { editorForBuffer } from "./Document";
 import { TooltipLayer } from "../components/TooltipLayer";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import buildStamp from "virtual:hickory-dev-build";
 import {EditorRecoveryModel} from "./EditorRecovery";
 import {captureEditorRecovery,editorRecoveryLease,restoreEditorRecovery} from "./EditorRecoveryAdapter";
@@ -1911,6 +1911,13 @@ selecting their evidence. A review writes to history with the prompt anchor
 and the latest event the reader saw. A pending read or write cannot replace
 the view after the reader switches prompts or changes the source.
 
+Keep the Specification Coverage reading in one floating inspector. A status-bar
+click opens the file-wide reading. A gutter click opens the selected passage
+beside the source line, using the existing overflow trigger when the icon came
+from its grid. Include the passage's verification evidence even when another
+metric supplies the current inline marks. A click from an obsolete source
+revision cannot move the reading to a different document.
+
 <ui:copy id="dev-browser-status-view">
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
@@ -1931,12 +1938,12 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidenc
   const reading = useRecordedAuthorship(path, buffer.text, buffer.hash);
   const { graph, notice, refresh } = useSpecificationCoverage(buffer, mountedPath, current, publishCoverage);
   const projection = useMemo(() => projectCoverage(graph, metric), [graph, metric]);
-  const [inspectAt, setInspectAt] = useState<{ id: string }>();
+  const [inspectAt, setInspectAt] = useState<PassageInspection>();
   const passages = useMemo(() => projection.passages.filter(row => row.anchor.path === path && graph?.passage_sources?.[path] === graph?.source_sha256),
     [projection, path, graph]);
   return <div className="pane-with-status">
     <Document buffer={buffer} current={current} authorship={reading} specificationPassages={passages}
-      inspectSpecification={id => setInspectAt({ id })} />
+      inspectSpecification={(id, anchor) => setInspectAt({ id, anchor, revision: buffer.sourceRevision })} />
     <footer className="pane-status document-pane-status" aria-label="Document status">
       <EditorStatus buffer={buffer} />
       <AuthorshipLegend source={buffer.text} reading={reading} />
@@ -2241,6 +2248,8 @@ function useSpecificationCoverage(buffer: Buffer, path: string | null, current: 
   };
 }
 
+type PassageInspection = { id: string; anchor: HTMLElement; revision: Buffer["sourceRevision"] };
+
 function SpecificationCoverageInspection({ buffer, path, current, navigate, sendDecision, graph, notice, refresh,
   metric, selectMetric, passages, visited, visit, inspectAt }: {
   buffer: Buffer; path: string | null; current: () => boolean;
@@ -2248,14 +2257,16 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   sendDecision?: (change: DecisionCommand) => Promise<void>;
   graph?: CoverageGraph; notice: string; refresh: () => Promise<void>;
   metric: CoverageMeasure; selectMetric: (metric: CoverageMeasure) => void;
-  passages: CoveragePassage[]; visited: string; visit: (id: string) => void; inspectAt?: { id: string };
+  passages: CoveragePassage[]; visited: string; visit: (id: string) => void; inspectAt?: PassageInspection;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLElement>(null);
   const ticket = useRef(0);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const revision = buffer.sourceRevision;
   const [actionNotice, setNotice] = useState("");
   const [selection, setSelection] = useState("");
+  const [openedPassage, setOpenedPassage] = useState("");
   const [page, setPage] = useState(0);
   const active = (request: number) => ticket.current === request && current() && !buffer.dirty
     && buffer.sourceRevision === revision && popover.current?.matches(":popover-open") === true;
@@ -2264,36 +2275,49 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     const surface = popover.current;
     if (!surface) return;
     function restoreFocus() {
-      if (!surface?.matches(":popover-open") && document.activeElement === document.body && current()) trigger.current?.focus();
+      if (!surface?.matches(":popover-open") && document.activeElement === document.body && current()) focusOrigin();
     }
     surface.addEventListener("toggle", restoreFocus);
     return () => surface.removeEventListener("toggle", restoreFocus);
   }, [current]);
 
+  function focusOrigin() {
+    const origin = returnFocus.current;
+    (origin?.isConnected && origin.tabIndex >= 0 ? origin : trigger.current)?.focus({ preventScroll: true });
+  }
+
   function close() {
     ticket.current++;
     popover.current?.hidePopover();
-    trigger.current?.focus();
+    focusOrigin();
     requestAnimationFrame(() => {
-      if (current() && !popover.current?.matches(":popover-open")) trigger.current?.focus();
+      if (current() && !popover.current?.matches(":popover-open")) focusOrigin();
     });
   }
-  function inspect(id = "") {
-    const anchor = trigger.current, surface = popover.current;
-    if (!anchor || !surface || path === null || !current()) return;
+  function inspect(passage?: PassageInspection) {
+    const anchor = passage?.anchor ?? trigger.current;
+    const surface = popover.current;
+    if (!anchor?.isConnected || !surface || path === null || !current()
+      || (passage && passage.revision !== buffer.sourceRevision)) return;
     const bounds = anchor.getBoundingClientRect();
+    const below = !!passage && window.innerHeight - bounds.bottom > bounds.top;
+    const space = below ? window.innerHeight - bounds.bottom : bounds.top;
     ticket.current++;
-    surface.style.bottom = `${window.innerHeight - bounds.top + 4}px`;
+    returnFocus.current = anchor;
+    surface.style.top = below ? `${bounds.bottom + 4}px` : "auto";
+    surface.style.bottom = below ? "auto" : `${window.innerHeight - bounds.top + 4}px`;
     surface.style.right = `${Math.max(8, window.innerWidth - bounds.right)}px`;
+    surface.style.maxHeight = `${Math.max(0, space - 12)}px`;
     surface.showPopover();
-    surface.focus();
+    surface.focus({ preventScroll: true });
     setNotice("");
-    setSelection(id);
+    setSelection(passage?.id ?? "");
+    setOpenedPassage(passage?.id ?? "");
     setPage(0);
   }
   const inspectLatest = useRef(inspect);
   inspectLatest.current = inspect;
-  useEffect(() => { if (inspectAt) inspectLatest.current(inspectAt.id); }, [inspectAt]);
+  useLayoutEffect(() => { if (inspectAt) inspectLatest.current(inspectAt); }, [inspectAt]);
 
   async function openAnchor(anchor: CoverageAnchor | null, key?: string) {
     const requestId = ticket.current;
@@ -2382,7 +2406,7 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
           {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
             decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
-          {metric === "verification" && verification && <section aria-label="Verification evidence">
+          {(metric === "verification" || openedPassage === selection) && verification && <section aria-label="Verification evidence">
             <p>{verification.status.replaceAll("-", " ")}</p>
             {verification.checks.map(check => {
               const test = nodes.get(check.test);

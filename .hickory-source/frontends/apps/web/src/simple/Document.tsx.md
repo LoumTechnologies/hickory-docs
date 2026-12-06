@@ -447,7 +447,7 @@ function locateSpecificationMarks(view: EditorView, passages: readonly Specifica
 
 function WorkspaceDocument({ buffer, current, renderTools, authorship, specificationPassages, inspectSpecification }: {
   buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode; authorship?: RecordedAuthorship;
-  specificationPassages?: readonly SpecificationPassage[]; inspectSpecification?: (id: string) => void;
+  specificationPassages?: readonly SpecificationPassage[]; inspectSpecification?: (id: string, anchor: HTMLElement) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [csvGrid, setCsvGrid] = useState<CsvGridModules | null>(null);
@@ -794,8 +794,16 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
         at: view.state.doc.line(mark.first).from,
         glyph: mark.status === "uncovered" ? "!" : mark.status === "unknown" ? "?" : "✓",
         label: `Inspect specification evidence, ${mark.status}, line ${mark.first}`,
-        run: () => {
-          if (!buffer.dirty && current?.() && view.state.field(specificationField) === specificationMarks) inspectSpecification(mark.id);
+        run: (icon?: HTMLElement) => {
+          if (!icon || buffer.dirty || !current?.() || view.state.field(specificationField) !== specificationMarks) return;
+          const row = icon.closest<HTMLElement>(".cm-debug-rail__group");
+          const offset = row?.dataset.sourceOffset;
+          const overflow = offset && row?.parentElement?.querySelector<HTMLElement>(
+            `.cm-gutter-more[data-source-offset="${offset}"]`,
+          );
+          // The overflow grid can hide the chosen icon before React receives its click.
+          const fromOverflow = overflow && (icon.tabIndex < 0 || overflow.getAttribute("aria-expanded") === "true");
+          inspectSpecification(mark.id, fromOverflow ? overflow : icon);
         },
       });
     }
