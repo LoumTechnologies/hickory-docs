@@ -33,6 +33,11 @@ for positioned Go messages handles vet findings, with file paths resolved
 from the saved manifest’s directory and UTF-8 columns verified against the
 saved source.
 
+Go's vulnerability scanner starts from a module directory. A workspace run
+starts in its first saved module, selects the saved workfile explicitly, and
+passes one package pattern per member. A standalone check disables workspace
+discovery. Problems links reported call traces using Go's byte columns.
+
 <storycode:copy id="f-9b16480d1289-PLUGIN">
 use super::{dap, dap_install, lsp};
 use crate::*;
@@ -161,11 +166,18 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| go_project_command(root, path, source, &["test", "-count=1"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
-                        configuration: "Formatting".into(), platform: "gofmt".into(), framework: None,
-                    }])),
+                    configurations: Some(|_, _| Ok(vec![
+                        ProjectBuildConfiguration {
+                            configuration: "Formatting".into(), platform: "gofmt".into(), framework: None,
+                        },
+                        ProjectBuildConfiguration {
+                            configuration: "Package vulnerabilities".into(),
+                            platform: "govulncheck".into(), framework: None,
+                        },
+                    ])),
                     available: |_| true,
                     command: |root, path, source, selection| match selection {
+                        Some(choice) if choice.platform == "govulncheck" => go_vulnerability_check(root, path, source),
                         Some(_) => go_format_check(root, path, source),
                         None => go_project_command(root, path, source, &["vet"]),
                     },
@@ -887,6 +899,30 @@ fn go_project_command(root: &Path, path: &Path, source: &str, arguments: &[&str]
     Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())], input: None })
 }
 
+fn go_vulnerability_check(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Go manifest directory")?;
+    let mut argv = vec!["govulncheck".to_owned()];
+    let (cwd, workfile) = if is_go_workspace(manifest) {
+        let members = go_workspace_manifests(root, directory, go_workspace_members(source)?)?;
+        // govulncheck requires a go.mod in the working directory. The saved
+        // workfile and absolute package patterns still cover all its members.
+        let cwd = members.first().and_then(|module| module.parent()).context("The Go workspace has no modules")?;
+        for member in &members {
+            let pattern = member.parent().context("Missing Go module directory")?.join("...");
+            argv.push(pattern.to_str().context("The Go package pattern is not UTF-8")?.to_owned());
+        }
+        (cwd.to_owned(), manifest.to_str().context("The Go workspace path is not UTF-8")?)
+    } else {
+        argv.push("./...".into());
+        (directory.to_owned(), "off")
+    };
+    Ok(ManifestCommand {
+        cwd, argv, input: None,
+        env: vec![("GOWORK".into(), workfile.into()), ("GOFLAGS".into(), "-mod=readonly".into())],
+    })
+}
+
 fn go_format_check(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let cwd = manifest.parent().context("Missing Go manifest directory")?;
@@ -950,13 +986,33 @@ fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?\.go):(\d+):(\d+): (.+)$").unwrap()
     });
+    static ADVISORY: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^Vulnerability #\d+: (GO-\d{4}-\d+)$").unwrap()
+    });
     let mut rows = gofmt_diagnostics(output).take(512).collect::<std::collections::BTreeSet<_>>();
     if rows.len() >= 512 { return rows.into_iter().collect(); }
-    for record in output.lines().filter_map(|line| ROW.captures(line)) {
+    let mut advisory = None;
+    for line in output.lines() {
+        if let Some(header) = ADVISORY.captures(line.trim()) {
+            advisory = header.get(1).map(|id| id.as_str());
+            continue;
+        }
+        let trace = advisory.and_then(|id| {
+            let (number, location) = line.trim_start().strip_prefix('#')?.split_once(": ")?;
+            (!number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()))
+                .then_some((location, id))
+        });
+        let (line, code, severity) = if let Some((location, id)) = trace {
+            (location, id, "warning")
+        } else {
+            (line, "", "error")
+        };
+        let Some(record) = ROW.captures(line) else { continue };
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        if line == 0 || column == 0 { continue; }
         rows.insert(BuildDiagnostic {
             path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf8Byte, end: None,
-            severity: "error".into(), code: String::new(), message: record[4].into(),
+            severity: severity.into(), code: code.into(), message: record[4].into(),
         });
         if rows.len() == 512 { break; }
     }
@@ -1137,6 +1193,41 @@ mod go_package_tests {
         let rows = project_build_diagnostics(workfile, &output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line, &*rows[0].code), (go_file.to_str().unwrap(), 3, "gofmt"));
+    }
+
+    #[test]
+    fn govulncheck_binds_workspace_scope_and_links_positioned_calls() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workfile = Path::new("go.work");
+        let app = root.join("app with spaces");
+        let peer = root.join("peer");
+        for module in [&app, &peer] {
+            std::fs::create_dir(module).unwrap();
+            std::fs::write(module.join("go.mod"), "module example.test/member\ngo 1.24.0\n").unwrap();
+        }
+        std::fs::write(root.join(workfile), "go 1.24.0\nuse (\n\"./app with spaces\"\n./peer\n)\n").unwrap();
+        for manifest in [workfile, Path::new("app with spaces/go.mod")] {
+            let reading = project_membership(&root, manifest).unwrap();
+            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                .find(|choice| choice.platform == "govulncheck").unwrap();
+            let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(choice), ProjectBuildOperation::Analyze).unwrap();
+            assert_eq!(plan.cwd, app);
+            if manifest == workfile {
+                assert_eq!(plan.argv, ["govulncheck", app.join("...").to_str().unwrap(), peer.join("...").to_str().unwrap()]);
+                assert_eq!(plan.env[0].1, root.join(workfile).to_str().unwrap());
+            } else {
+                assert_eq!(plan.argv, ["govulncheck", "./..."]);
+                assert_eq!(plan.env[0].1, "off");
+            }
+            assert_eq!(plan.env[1].1, "-mod=readonly");
+        }
+        let output = "Vulnerability #1: GO-2021-0113\n    Example traces found:\n      #1: with spaces.go:3:28: app.main calls language.Parse\n";
+        let rows = project_build_diagnostics(workfile, output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), ("with spaces.go", 3, 28));
+        assert_eq!((&*rows[0].severity, &*rows[0].code, rows[0].column_unit), ("warning", "GO-2021-0113", BuildColumnUnit::Utf8Byte));
     }
 
     #[test]

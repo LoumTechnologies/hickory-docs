@@ -349,6 +349,11 @@ The **Formatting** choice runs gofmt in diff mode on saved module sources,
 skipping vendored files and nested modules outside the selection. Problems
 links each formatting hunk to its first changed saved line. The terminal
 shows the proposed diff.
+**Package vulnerabilities** uses an installed govulncheck to scan the
+selected standalone module or the saved workfile's modules. The terminal
+reports advisory details, and positioned call traces link from Problems to
+saved source. Dependency selection runs in Go's readonly module mode.
+Go may record checksums needed to load the dependency graph.
 TypeScript and JavaScript offer Build, Clean and Rebuild in Projects through
 `tsconfig.json`, `jsconfig.json` and their named variants. The actions check
 project references inside the workspace and use the installed TypeScript
