@@ -287,7 +287,12 @@ async fn collect(
         let documents = if vstest { trx_results.iter().map(String::as_str).collect() } else { vec![raw.as_str()] };
         let mut cases = Vec::new();
         for document in documents {
-            match results::parse(&record.language, document, &record.output, &record.metadata, project) {
+            let result = if mtp {
+                results::parse_mtp(document, &record.output, &record.metadata, project)
+            } else {
+                results::parse(&record.language, document, &record.output, &record.metadata, project)
+            };
+            match result {
                 Ok(tests) => cases.extend(tests),
                 Err(error) => record.error = Some(format!("Test result import incomplete: {error:#}")),
             }

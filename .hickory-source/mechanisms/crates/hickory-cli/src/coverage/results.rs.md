@@ -651,6 +651,16 @@ pub(super) fn parse(
     metadata: &Config,
     project: &Path,
 ) -> Result<Vec<TestResult>> {
+    parse_native(language, raw, output, metadata, project, false)
+}
+
+pub(super) fn parse_mtp(raw: &str, output: &str, metadata: &Config, project: &Path) -> Result<Vec<TestResult>> {
+    parse_native("csharp", raw, output, metadata, project, true)
+}
+
+fn parse_native(
+    language: &str, raw: &str, output: &str, metadata: &Config, project: &Path, mtp: bool,
+) -> Result<Vec<TestResult>> {
     if language == "rust" {
         return Ok(output
             .lines()
@@ -772,6 +782,12 @@ pub(super) fn parse(
                         line,
                         metadata,
                     );
+                    if mtp && let Some(method) = method
+                        && method.attribute("adapterTypeName").is_some_and(|name| name.starts_with("executor://MSTest.Sdk/"))
+                        && let Some(name) = n.attribute("testName").filter(|name| method.attribute("name") == Some(*name))
+                    {
+                        case.runner_name = Some(name.to_owned());
+                    }
                     case.duration_ms = n.attribute("duration").and_then(trx_duration);
                     case
                 })

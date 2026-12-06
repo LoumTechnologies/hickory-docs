@@ -1107,8 +1107,19 @@ async fn microsoft_testing_platform_solution_coverage_retains_native_module_resu
     let coverage = &run["evidence"]["report"]["files"]["Product/Product.cs"];
     assert_eq!(coverage["lines"]["6"], 1, "{run}");
     assert_eq!(coverage["lines"]["7"], 1, "{run}");
-    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
-    assert!(replay.to_string().contains("does not yet support exact failed-only replay"), "{replay:#}");
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "failed", "{replay}");
+    let tests = replay["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1, "{replay}");
+    assert_eq!(tests[0]["id"], "BCase.BCheck");
+    assert_eq!(tests[0]["runner_name"], "BCheck");
+    let coverage = &replay["evidence"]["report"]["files"]["Product/Product.cs"];
+    assert_eq!(coverage["lines"]["6"], 0, "{replay}");
+    assert_eq!(coverage["lines"]["7"], 1, "{replay}");
+    std::fs::write(root.join("A/Changed.txt"), "Saved inputs changed").unwrap();
+    let error = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
+    assert!(error.to_string().contains("requires unchanged saved source"), "{error:#}");
 }
 
 #[tokio::test]

@@ -36,6 +36,9 @@ pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
+ if previous.identity.collector == "mtp-codecoverage" {
+     return prepare_mtp(root, project, current, previous, &scope).await;
+ }
  if uses_minitest_coverage(&current.language) {
      let plan = commands::minitest_failed_only(root, project, current, previous)?;
      scope.check(root).map_err(anyhow::Error::msg)?;
@@ -84,6 +87,64 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
   captured.context("Current runner cases did not stabilize against saved source; refresh and retry")?
  };
  scope.check(root).map_err(anyhow::Error::msg)?;ensure!(snapshot(root)?==current.identity.source_hashes,"Saved source changed after failed-case selection; refresh and retry");Ok(result)
+}
+// MSTest TRX gives names usable in an exact native filter, whereas MTP's
+// listing only gives display names. Require unchanged saved source and a
+// unique display name in the full roster before verifying the filtered list.
+async fn prepare_mtp(
+    root: &Path, project: &Path, current: &mut Record, previous: &Record,
+    scope: &crate::serve::resource_inputs::RootIdentity,
+) -> Result<commands::Plan> {
+    ensure!(current.identity.source_hashes == previous.identity.source_hashes,
+        "Microsoft Testing Platform replay requires unchanged saved source");
+    let manifest = current.manifest.as_deref().context("Replay requires a saved .NET manifest")?;
+    ensure!(previous.manifest.as_deref() == Some(manifest), "The original test manifest changed");
+    let (_, native) = validate_dotnet_manifest(root, manifest, &current.identity.source_hashes)?;
+    ensure!(uses_mtp_runner(&native), "The original Microsoft Testing Platform runner changed");
+
+    let mut wanted = std::collections::BTreeSet::new();
+    let mut displays = std::collections::BTreeSet::new();
+    for failure in previous.tests.iter().filter(|test| test.status == "failed") {
+        let display = failure.runner_name.as_deref().context("Replay requires a retained plain MSTest case")?;
+        ensure!(failure.id.rsplit_once('.').is_some_and(|(_, method)| method == display)
+            && failure.id.split('.').all(|part| {
+                let mut bytes = part.bytes();
+                bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            }) && previous.tests.iter().filter(|case| case.id == failure.id).count() == 1,
+            "A failed MSTest case has no unique exact filter identity");
+        ensure!(wanted.insert(failure.id.clone()) && displays.insert(display),
+            "The failed MSTest cases have ambiguous display names");
+    }
+    ensure!(!wanted.is_empty() && wanted.len() <= 128, "Replay requires one to 128 plain MSTest failures");
+    let names: Vec<String> = wanted.iter().cloned().collect();
+    ensure!(commands::vstest_filter(&names).len() <= 32_768, "MSTest filter exceeds its size limit");
+    let all = discovery::inspect_scoped(root, project, &current.language, Some(manifest), scope).await?;
+    let filtered = discovery::inspect_filtered_vstest(root, project, &current.language, Some(manifest), &names, scope).await?;
+    let observed = |listing: &Value| -> Result<Vec<TestResult>> {
+        ensure!(listing["source_state"] == "current" && listing["manifest"] == manifest
+            && listing["workspace_id"].as_str() == current.workspace_id.as_deref()
+            && serde_json::from_value::<BTreeMap<String, String>>(listing["source_hashes"].clone())? == current.identity.source_hashes,
+            "Saved source changed during MSTest replay discovery");
+        Ok(serde_json::from_value(listing["tests"].clone())?)
+    };
+    let all = observed(&all)?;
+    ensure!(displays.iter().all(|display| all.iter().filter(|case| case.id == *display).count() == 1),
+        "A replay candidate has an ambiguous MSTest display name");
+    let filtered = observed(&filtered)?;
+    let actual = filtered.iter().map(|case| case.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    ensure!(filtered.len() == displays.len() && actual == displays,
+        "MSTest did not list exactly the retained failed cases");
+    scope.check(root).map_err(anyhow::Error::msg)?;
+    ensure!(snapshot(root)? == current.identity.source_hashes, "Saved source changed after MSTest replay selection");
+
+    let mut plan = commands::automated(root, project, current, &[])?;
+    ensure!(current.identity.collector == "mtp-codecoverage", "Microsoft Testing Platform runner changed");
+    plan.argv.extend(["--filter".into(), commands::vstest_filter(&names), "--ignore-exit-code".into(), "8".into()]);
+    plan.expected_case_ids = Some(wanted);
+    current.argv = plan.argv.clone();
+    current.notes = format!("Failed-only MSTest rerun of {}. Original evidence is retained independently.", previous.id);
+    Ok(plan)
 }
 // Retained Go failures can replay after a save when the current package
 // still binds each name to the same declaration file.

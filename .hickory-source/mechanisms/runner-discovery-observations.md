@@ -201,13 +201,16 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
     let (mut tests, output, kind) = if mtp {
-        ensure!(selectors.is_none(), "Microsoft Testing Platform discovery does not verify exact case filters");
         if vstest_locations == VstestLocations::Only {
             (Vec::new(), String::new(), "runner")
         } else {
             let artifacts = commands::PrivateArtifacts::new()?;
             let mut command = native.context("Missing Microsoft Testing Platform command")?;
             command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
+            if let Some(selectors) = selectors {
+                command.extend(["--filter".into(), commands::vstest_filter(selectors),
+                    "--ignore-exit-code".into(), "8".into()]);
+            }
             let output = runner::execute_held(&command, project, None, Some(&held), Some(artifacts.path())).await?;
             ensure!(output.code == Some(0), "Microsoft Testing Platform discovery failed: {}", output.text);
             artifacts.check()?;

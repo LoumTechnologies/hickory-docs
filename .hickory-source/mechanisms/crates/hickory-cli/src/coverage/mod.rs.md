@@ -539,8 +539,6 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 "Manual sessions have no failed test identities"
             );
             ensure!(previous.status == "failed", "Select a finished failed test run to replay");
-            ensure!(previous.identity.collector != "mtp-codecoverage",
-                "Microsoft Testing Platform coverage does not yet support exact failed-only replay");
             ensure!(
                 !previous.source_changed_during_run,
                 "Saved source changed during the original run. Run the current tests before replaying failures."
