@@ -491,9 +491,14 @@ fn local_profile_origin(input: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-pub(super) async fn capture_endpoint(request: &Request, run: &mut Record) -> Result<()> {
+pub(super) struct EndpointPlan {
+    url: reqwest::Url,
+    recipe: &'static hick_plugins::EndpointProfiler,
+    seconds: u64,
+}
+
+pub(super) fn plan_endpoint(request: &Request, run: &mut Record) -> Result<EndpointPlan> {
     use hick_plugins::{Interface, InterfaceKind, registry};
-    use std::time::Duration;
     let language = request.language.as_deref().context("Choose a service profiler")?;
     let Some(Interface::EndpointProfiling { profiles, .. }) =
         registry().interface(language, InterfaceKind::EndpointProfiling)
@@ -511,6 +516,16 @@ pub(super) async fn capture_endpoint(request: &Request, run: &mut Record) -> Res
         ensure!((1..=30).contains(&seconds), "Choose a capture duration from 1 to 30 seconds");
         url.query_pairs_mut().append_pair("seconds", &seconds.to_string());
     }
+    run.identity.collector = recipe.collector.into();
+    run.identity.configuration = recipe.id.into();
+    run.identity.scope = format!("endpoint:{origin}{}", recipe.path);
+    run.environment["profile"] = json!(recipe.id);
+    Ok(EndpointPlan { url, recipe, seconds })
+}
+
+pub(super) async fn capture_endpoint(plan: EndpointPlan, run: &mut Record) -> Result<()> {
+    use std::time::Duration;
+    let EndpointPlan { url, recipe, seconds } = plan;
     let mut response = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -529,10 +544,6 @@ pub(super) async fn capture_endpoint(request: &Request, run: &mut Record) -> Res
     ensure!(report.threads.iter().any(|scope| scope.aggregation == recipe.aggregation),
         "The profiling handler did not return the selected measurement");
     run.report = Some(report);
-    run.identity.collector = recipe.collector.into();
-    run.identity.configuration = recipe.id.into();
-    run.identity.scope = format!("endpoint:{origin}{}", recipe.path);
-    run.environment["profile"] = json!(recipe.id);
     run.status = "completed".into();
     Ok(())
 }
@@ -654,20 +665,45 @@ pub(super) fn plan_attach(root: &Path, request: &Request, run: &mut Record) -> R
 }
 
 pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan) -> Result<()> {
+    let id = run.id.clone();
+    spawn_profile(root.clone(), &id, move |stop| async move {
+        let result = collect(&root, &project, &mut run, plan, stop).await;
+        (run, result)
+    });
+    Ok(())
+}
+
+pub(super) fn start_endpoint(root: PathBuf, mut run: Record, plan: EndpointPlan) {
+    let id = run.id.clone();
+    spawn_profile(root, &id, move |mut stop| async move {
+        let result = tokio::select! {
+            biased;
+            _ = &mut stop => {
+                run.status = "cancelled".into();
+                run.environment["stop_requested"] = json!(true);
+                Ok(())
+            }
+            result = capture_endpoint(plan, &mut run) => result,
+        };
+        (run, result)
+    });
+}
+
+fn spawn_profile<F>(root: PathBuf, id: &str, work: impl FnOnce(oneshot::Receiver<()>) -> F)
+where
+    F: std::future::Future<Output = (Record, Result<()>)> + Send + 'static,
+{
+    let session = key(&root, id);
     let (tx, rx) = oneshot::channel();
-    sessions()
-        .lock()
-        .unwrap()
-        .insert(key(&root, &run.id), Some(tx));
+    sessions().lock().unwrap().insert(session.clone(), Some(tx));
+    let task = work(rx);
     tokio::spawn(async move {
-        let result = collect(&root, &project, &mut run, plan, rx).await;
-        let session = key(&root, &run.id);
+        let (mut run, result) = task.await;
         if let Err(error) = tokio::task::spawn_blocking(move || store::finish(&root, &mut run, result)).await {
             log::error!("Could not finish profile: {error}");
         }
         sessions().lock().unwrap().remove(&session);
     });
-    Ok(())
 }
 fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profile::Report> {
     use std::io::Read;

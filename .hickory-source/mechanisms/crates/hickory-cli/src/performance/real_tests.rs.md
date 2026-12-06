@@ -534,8 +534,9 @@ method. A collector warning about damaged stacks must produce a partial report.
 
 The service witness starts actual Go profiling handlers on an ephemeral
 loopback port. It verifies the heap scope, preserves original bytes, and leaves
-source identity unknown. A separate response fixture checks the CPU request
-duration and the recorded interval.
+source identity unknown. Separate HTTP fixtures check the CPU request duration,
+the measured interval, and the cancelled history item when Hickory closes a
+request before the service sends a response.
 
 The Java attach witness starts a JVM that already records a baseline. It selects
 the JVM through the provider and process APIs, checks that the stopped profile
@@ -678,26 +679,72 @@ async fn service_cpu_profile_requests_duration_and_saves_measured_interval() {
     let bytes = encoder.finish().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (finish_response, wait_for_release) = tokio::sync::oneshot::channel();
     let responder = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio::io::BufReader::new(socket);
         let mut request = String::new();
         socket.read_line(&mut request).await.unwrap();
         assert_eq!(request, "GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\n");
+        wait_for_release.await.unwrap();
         let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
         socket.write_all(headers.as_bytes()).await.unwrap();
         socket.write_all(&bytes).await.unwrap();
     });
     let root = tempfile::tempdir().unwrap();
-    let run = dispatch(root.path(), req(json!({
-        "action":"endpoint-capture", "language":"go", "profile":"cpu", "url":origin, "seconds":1
+    let running = dispatch(root.path(), req(json!({
+        "action":"endpoint-start", "language":"go", "profile":"cpu", "url":origin, "seconds":1
     }))).await.unwrap();
+    let id = running["id"].as_str().unwrap();
+    assert_eq!(running["status"], "running");
+    assert_eq!(store::list(root.path()).unwrap()["runs"][0]["id"], id);
+    finish_response.send(()).unwrap();
     responder.await.unwrap();
+    let run = finished(root.path(), id).await;
+    assert_eq!(run["source_changed"], false);
     assert_eq!(run["status"], "completed");
     assert_eq!(run["source_state"], "unknown");
     assert_eq!(run["report"]["threads"][0]["aggregation"], "pprof:cpu");
     assert_eq!(run["report"]["threads"][0]["unit"], "seconds");
     assert_eq!(run["report"]["threads"][0]["interval_end"], 1.0);
+}
+
+#[tokio::test]
+async fn stopping_service_capture_closes_request_and_records_no_measurements() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (entered, received) = tokio::sync::oneshot::channel();
+    let responder = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio::io::BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).await.unwrap();
+        assert_eq!(request, "GET /debug/pprof/profile?seconds=30 HTTP/1.1\r\n");
+        entered.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut Vec::new()))
+            .await.expect("cancellation left the HTTP connection open").unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let started = dispatch(root.path(), req(json!({
+        "action":"endpoint-start", "language":"go", "profile":"cpu", "url":origin, "seconds":30
+    }))).await.unwrap();
+    assert_eq!(started["status"], "running");
+    let id = started["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+
+    let stop = dispatch(root.path(), req(json!({"action":"stop","id":id}))).await.unwrap();
+    assert_eq!(stop["status"], "stopping");
+    responder.await.unwrap();
+    let run = finished(root.path(), id).await;
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["environment"]["stop_requested"], true);
+    assert_eq!(run["source_changed"], false);
+    assert_eq!(run["source_state"], "unknown");
+    assert!(run["report"].is_null());
+    assert!(run["error"].is_null());
 }
 
 #[tokio::test]

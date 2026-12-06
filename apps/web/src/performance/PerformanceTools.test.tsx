@@ -128,10 +128,11 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
-it("captures a service profile using the provider's local endpoint and duration", async () => {
+it("starts a timed service capture, stops its run, and can take a heap snapshot", async () => {
+  let current = { ...run, mode: "endpoint-profile" };
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
-    const { action } = body as { action: string };
+    const { action, profile } = body as { action: string; profile?: string };
     if (action === "inspect") return { profiles: {} } as never;
     if (action === "endpoint-providers") return { providers: [
       { language: "go", label: "Go pprof", profiles: [
@@ -139,8 +140,13 @@ it("captures a service profile using the provider's local endpoint and duration"
         { id: "heap", label: "Heap snapshot", timed: false },
       ] },
     ] } as never;
-    if (action === "list") return { runs: [] } as never;
-    return run as never;
+    if (action === "list") return { runs: [current] } as never;
+    if (action === "endpoint-start") current = { ...current, status: profile === "cpu" ? "running" : "completed" };
+    if (action === "stop") {
+      current = { ...current, status: "cancelled" };
+      return { id: current.id, status: "stopping" } as never;
+    }
+    return current as never;
   });
   render(<PerformancePanel close={() => {}} />);
   fireEvent.click(screen.getByText("Running services"));
@@ -149,12 +155,18 @@ it("captures a service profile using the provider's local endpoint and duration"
   fireEvent.change(screen.getByLabelText("Sampling seconds"), { target: { value: "7" } });
   fireEvent.click(screen.getByRole("button", { name: "Capture service profile" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
-    expect.objectContaining({ action: "endpoint-capture", language: "go", profile: "cpu", url: "http://127.0.0.1:6060", seconds: 7 })));
+    expect.objectContaining({ action: "endpoint-start", language: "go", profile: "cpu", url: "http://127.0.0.1:6060", seconds: 7 })));
+  const stop = await screen.findByRole("button", { name: "Stop service capture" }) as HTMLButtonElement;
+  await waitFor(() => expect(stop.disabled).toBe(false));
+  fireEvent.click(stop);
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "stop", id: run.id })));
+  await waitFor(() => expect((profile as HTMLSelectElement).disabled).toBe(false));
   fireEvent.change(profile, { target: { value: "heap" } });
   expect(screen.queryByLabelText("Sampling seconds")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Capture service profile" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
-    expect.objectContaining({ action: "endpoint-capture", profile: "heap", seconds: undefined })));
+    expect.objectContaining({ action: "endpoint-start", profile: "heap", seconds: undefined })));
 });
 it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
   "attaches to the observed %s process identity and stops by run ID", async (runtime, language, profile) => {

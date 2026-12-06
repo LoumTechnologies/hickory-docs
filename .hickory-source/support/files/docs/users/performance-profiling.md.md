@@ -46,7 +46,9 @@ service's existing loopback pprof listener, such as `http://127.0.0.1:6060`.
 Choose **CPU samples** with a duration between 1 and 30 seconds or
 **Heap snapshot** for the service's current pprof heap report. Hickory stores
 the original report with the captured stacks. Source identity stays unknown
-for a separately running service.
+for a separately running service. Use **Stop service capture** during a timed
+capture to close the request while the service stays running. History shows the
+cancelled capture without a measurements report.
 
 ## Profile a .NET test project
 
