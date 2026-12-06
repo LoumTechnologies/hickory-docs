@@ -237,6 +237,7 @@ if __name__ == "__main__":
 <book:copy id="ci-pr-preview-rows">
 order-101
 order-102
+order-104
 </book:copy>
 
 <book:file path="ci/checks/pr-preview.json"><book:paste select="#ci-pr-preview-check"/></book:file>
