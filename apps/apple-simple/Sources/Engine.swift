@@ -211,7 +211,7 @@ struct NativeBuildReport: Decodable {
 }
 
 enum NativeProjectOperation: String, CaseIterable {
-    case build, rebuild, clean, publish, pack
+    case build, rebuild, clean, publish, pack, test
 }
 
 struct NativeProjectMembership: Decodable {
@@ -240,6 +240,8 @@ struct NativeProjectMembership: Decodable {
     let can_publish: Bool?
     let can_pack: Bool?
     let pack_configurations: [Configuration]?
+    let can_test: Bool?
+    let test_configurations: [Configuration]?
 
     func supports(_ operation: NativeProjectOperation) -> Bool {
         guard buildHash != nil else { return false }
@@ -249,12 +251,13 @@ struct NativeProjectMembership: Decodable {
         case .clean: return can_clean == true
         case .publish: return can_publish == true
         case .pack: return can_pack == true
+        case .test: return can_test == true
         }
     }
 
     var editHash: String? { can_edit_members == true ? guardedHash : nil }
     var buildHash: String? {
-        [can_build, can_rebuild, can_clean, can_publish, can_pack].contains(true) ? guardedHash : nil
+        [can_build, can_rebuild, can_clean, can_publish, can_pack, can_test].contains(true) ? guardedHash : nil
     }
 
     private var guardedHash: String? {
@@ -273,7 +276,12 @@ struct NativeProjectMembership: Decodable {
         }
         if operation != .build { body["operation"] = operation.rawValue }
         if let selection {
-            let choices = operation == .pack ? pack_configurations ?? configurations : configurations
+            let actionConfigurations: [Configuration]? = switch operation {
+            case .pack: pack_configurations
+            case .test: test_configurations
+            default: nil
+            }
+            let choices = actionConfigurations ?? configurations
             guard choices?.contains(selection) == true else {
                 throw EngineError(message: "Choose a saved solution configuration.")
             }

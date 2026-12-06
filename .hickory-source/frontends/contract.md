@@ -451,7 +451,10 @@ CMake exposes Projects and Build on `CMakePresets.json` and
 workflow using CMake 3.25 or newer. Default selects the first eligible
 workflow. **Pack** lists the saved workflows that end in a package step
 in its own picker. It runs the chosen CMake workflow, including any declared
-build or test steps before packaging. A manifest can offer Pack on its own. Compiler messages with absolute paths appear in Problems, with
+build or test steps before packaging. **Test** has its own picker for saved
+workflows that end in a test step. It can configure, build and run CTest in
+one action. The terminal shows the CTest output. A manifest can offer Test
+or Pack independently of Build. Compiler messages with absolute paths appear in Problems, with
 precise locations on verified printable ASCII lines.
 A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing

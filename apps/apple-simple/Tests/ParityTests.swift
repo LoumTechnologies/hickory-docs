@@ -57,7 +57,7 @@ final class ParityTests: XCTestCase {
     func testStandaloneBuildRequestKeepsTheInspectedFramework() throws {
         let hash = String(repeating: "a", count: 64)
         let wire = Data("""
-        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"pack_configurations":[{"configuration":"archive","platform":"Workflow"}],"members":["App.csproj"],
+        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"can_rebuild":true,"can_clean":true,"can_publish":true,"can_pack":true,"can_test":true,"test_configurations":[{"configuration":"verify","platform":"Workflow"}],"pack_configurations":[{"configuration":"archive","platform":"Workflow"}],"members":["App.csproj"],
          "configurations":[{"configuration":"Release","platform":"AnyCPU","framework":"net10.0"}]}
         """.utf8)
         let reading = try JSONDecoder().decode(NativeProjectMembership.self, from: wire)
@@ -73,6 +73,11 @@ final class ParityTests: XCTestCase {
         let pack = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: archive, operation: .pack)
         XCTAssertEqual((pack["configuration"] as? [String: String])?["configuration"], "archive")
         XCTAssertThrowsError(try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: selection, operation: .pack))
+        let verify = try XCTUnwrap(reading.test_configurations?.first)
+        let test = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: verify, operation: .test)
+        XCTAssertEqual(test["operation"] as? String, "test")
+        XCTAssertEqual((test["configuration"] as? [String: String])?["configuration"], "verify")
+        XCTAssertThrowsError(try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: archive, operation: .test))
         XCTAssertEqual((publish["configuration"] as? [String: String])?["framework"], "net10.0")
         XCTAssertEqual((clean["configuration"] as? [String: String])?["framework"], "net10.0")
         XCTAssertEqual(body["configuration"] as? [String: String],

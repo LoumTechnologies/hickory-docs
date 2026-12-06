@@ -192,6 +192,7 @@ enum class NativeProjectOperation(val wire: String, val label: String) {
     CLEAN("clean", "Clean"),
     PUBLISH("publish", "Publish"),
     PACK("pack", "Pack"),
+    TEST("test", "Test"),
 }
 
 data class NativeProjectMembership(
@@ -205,6 +206,8 @@ data class NativeProjectMembership(
     val canPack: Boolean = false,
     val canBuild: Boolean = true,
     val packConfigurations: List<NativeBuildConfiguration>? = null,
+    val canTest: Boolean = false,
+    val testConfigurations: List<NativeBuildConfiguration>? = null,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> canBuild
@@ -212,6 +215,7 @@ data class NativeProjectMembership(
         NativeProjectOperation.CLEAN -> canClean
         NativeProjectOperation.PUBLISH -> canPublish
         NativeProjectOperation.PACK -> canPack
+        NativeProjectOperation.TEST -> canTest
     }
 }
 
@@ -450,10 +454,11 @@ class Engine(address: String) {
         }
         val configurations = readConfigurations("configurations").orEmpty()
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
-            hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack").any { wire.opt(it) == true } },
+            hash.takeIf { listOf("can_build", "can_rebuild", "can_clean", "can_publish", "can_pack", "can_test").any { wire.opt(it) == true } },
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
-            wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"))
+            wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"),
+            wire.opt("can_test") == true, readConfigurations("test_configurations"))
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,
@@ -471,7 +476,11 @@ class Engine(address: String) {
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
                                     configuration: NativeBuildConfiguration?, operation: NativeProjectOperation = NativeProjectOperation.BUILD): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
-        val choices = if (operation == NativeProjectOperation.PACK) reading.packConfigurations ?: reading.configurations else reading.configurations
+        val choices = when (operation) {
+            NativeProjectOperation.PACK -> reading.packConfigurations
+            NativeProjectOperation.TEST -> reading.testConfigurations
+            else -> null
+        } ?: reading.configurations
         check(configuration == null || configuration in choices) { "Choose a saved project configuration." }
         val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
         check(reading.supports(operation)) { "${operation.label} is unavailable for this saved manifest." }

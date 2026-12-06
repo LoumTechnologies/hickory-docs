@@ -2151,6 +2151,7 @@ private struct FileProjectReading: View {
     @State private var failure: String?
     @State private var selection: NativeProjectMembership.Configuration?
     @State private var packSelection: NativeProjectMembership.Configuration?
+    @State private var testSelection: NativeProjectMembership.Configuration?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -2203,13 +2204,21 @@ private struct FileProjectReading: View {
                     if let choices = reading.pack_configurations, !choices.isEmpty {
                         Picker("Pack configuration", selection: $packSelection) {
                             Text("Default").tag(nil as NativeProjectMembership.Configuration?)
+                            if let choices = reading.test_configurations, !choices.isEmpty {
+                        Picker("Test configuration", selection: $testSelection) {
+                            Text("Default").tag(nil as NativeProjectMembership.Configuration?)
                             ForEach(choices, id: \.self) { choice in Text(choice.label).tag(Optional(choice)) }
                         }
                         .disabled(building)
                     }
                     ForEach(NativeProjectOperation.allCases.filter { reading.supports($0) }, id: \.self) { operation in
                         Button(operation.rawValue.capitalized) {
-                            build(reading, operation == .pack && reading.pack_configurations != nil ? packSelection : selection, operation)
+                            let configuration: NativeProjectMembership.Configuration? = switch operation {
+                            case .pack where reading.pack_configurations != nil: packSelection
+                            case .test where reading.test_configurations != nil: testSelection
+                            default: selection
+                            }
+                            build(reading, configuration, operation)
                         }
                             .disabled(building || attempted || !saved || pendingEdit != nil)
                     }
@@ -2233,6 +2242,7 @@ private struct FileProjectReading: View {
             failure = nil
             selection = nil
             packSelection = nil
+            testSelection = nil
             guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
             let epoch = workspace.sourceNavigationEpoch
             func current() -> Bool {

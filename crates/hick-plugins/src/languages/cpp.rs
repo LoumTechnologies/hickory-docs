@@ -22,11 +22,16 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(cmake_project_build),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: Some(cmake_pack_configurations),
                     available: |source| cmake_pack_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
                     command: cmake_project_pack,
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Test,
+                    configurations: Some(cmake_test_configurations),
+                    available: |source| cmake_test_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
+                    command: cmake_project_test,
                 }],
                 diagnostics: cmake_build_diagnostics,
                 source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
@@ -81,16 +86,18 @@ struct CMakeWorkflowStep {
 }
 
 fn cmake_build_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
-    cmake_workflow_configurations(source, false)
+    cmake_workflow_configurations(source, ProjectBuildOperation::Build)
 }
 
 fn cmake_pack_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
-    cmake_workflow_configurations(source, true)
+    cmake_workflow_configurations(source, ProjectBuildOperation::Pack)
 }
 
-// Expose separate choices for Build and Pack. CMake owns execution of the
-// complete declared workflow, including any test step before its package step.
-fn cmake_workflow_configurations(source: &str, pack: bool) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+fn cmake_test_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    cmake_workflow_configurations(source, ProjectBuildOperation::Test)
+}
+
+fn cmake_workflow_configurations(source: &str, operation: ProjectBuildOperation) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     let presets: CMakePresets = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
     let mut choices = Vec::new();
     anyhow::ensure!(presets.workflows.len() <= 512, "Too many CMake workflow presets");
@@ -99,11 +106,14 @@ fn cmake_workflow_configurations(source: &str, pack: bool) -> anyhow::Result<Vec
         anyhow::ensure!(names.insert(workflow.name.clone()), "Duplicate CMake workflow preset");
         let [configure, steps @ ..] = workflow.steps.as_slice() else { continue };
         if presets.version < 6 || configure.kind != "configure" || steps.is_empty() { continue; }
-        let admitted = if pack {
-            steps.last().is_some_and(|step| step.kind == "package")
-                && steps[..steps.len() - 1].iter().all(|step| matches!(step.kind.as_str(), "build" | "test"))
-        } else {
-            steps.iter().all(|step| step.kind == "build")
+        let Some((last, preceding)) = steps.split_last() else { continue };
+        let admitted = match operation {
+            ProjectBuildOperation::Build => steps.iter().all(|step| step.kind == "build"),
+            ProjectBuildOperation::Pack | ProjectBuildOperation::Test => {
+                last.kind == if operation == ProjectBuildOperation::Pack { "package" } else { "test" }
+                    && preceding.iter().all(|step| matches!(step.kind.as_str(), "build" | "test"))
+            }
+            _ => false,
         };
         if !admitted { continue; }
         anyhow::ensure!(!workflow.name.is_empty() && !workflow.name.starts_with('-')
@@ -124,6 +134,13 @@ fn cmake_project_pack(
     _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
 ) -> anyhow::Result<ManifestCommand> {
     let configurations = cmake_pack_configurations("json", source)?;
+    cmake_workflow_command(manifest, selection, &configurations)
+}
+
+fn cmake_project_test(
+    _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    let configurations = cmake_test_configurations("json", source)?;
     cmake_workflow_command(manifest, selection, &configurations)
 }
 
@@ -194,6 +211,31 @@ mod tests {
         assert_eq!(release.argv, ["cmake", "--workflow", "--preset", "release"]);
         std::fs::write(root.join(manifest), format!("{PRESETS}\n")).unwrap();
         assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn cmake_tests_can_run_without_a_separate_build_workflow() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("CMakeUserPresets.json");
+        let source = r#"{"version":6,"workflowPresets":[
+            {"name":"verify","steps":[{"type":"configure","name":"c"},{"type":"build","name":"b"},{"type":"test","name":"t"}]},
+            {"name":"smoke","steps":[{"type":"configure","name":"c"},{"type":"test","name":"t"}]},
+            {"name":"bundle","steps":[{"type":"configure","name":"c"},{"type":"test","name":"t"},{"type":"package","name":"p"}]},
+            {"name":"wrong order","steps":[{"type":"configure","name":"c"},{"type":"package","name":"p"},{"type":"test","name":"t"}]}
+        ]}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("CMakeLists.txt"), "").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test && reading.can_pack && !reading.can_build);
+        let choices = reading.test_configurations.as_ref().unwrap();
+        assert_eq!(choices.iter().map(|choice| choice.configuration.as_str()).collect::<Vec<_>>(), ["verify", "smoke"]);
+        let test = |choice| project_members_build_operation(&root, manifest, &reading.manifest_hash, choice, ProjectBuildOperation::Test);
+        assert_eq!(test(None).unwrap().argv, ["cmake", "--workflow", "--preset", "verify"]);
+        assert_eq!(test(choices.get(1)).unwrap().argv, ["cmake", "--workflow", "--preset", "smoke"]);
+        assert!(test(reading.pack_configurations.as_ref().unwrap().first()).is_err());
+        std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
+        assert!(test(choices.first()).is_err());
     }
 
     #[test]

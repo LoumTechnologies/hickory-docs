@@ -40,7 +40,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|_, manifest, source, _| php_syntax_check(manifest, source)),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[],
+                additional_commands: &[],
                 diagnostics: php_syntax_diagnostics,
                 source_extensions: &["php"],
             }),

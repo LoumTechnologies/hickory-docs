@@ -65,7 +65,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|root, manifest, _, _| python_syntax_check(root, manifest)),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: python_has_build_backend,

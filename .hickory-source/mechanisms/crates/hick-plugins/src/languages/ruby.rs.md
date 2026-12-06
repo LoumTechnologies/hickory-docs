@@ -53,7 +53,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|_, manifest, _, _| ruby_syntax_check(manifest)),
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[],
+                additional_commands: &[],
                 diagnostics: ruby_syntax_diagnostics,
                 source_extensions: &["rb"],
             }),
@@ -111,7 +111,7 @@ pub static RUBYGEMS_ARTIFACTS: Plugin = Plugin {
                 command: None,
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: |_| true,

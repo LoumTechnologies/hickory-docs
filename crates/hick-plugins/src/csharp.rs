@@ -43,8 +43,8 @@ pub static PLUGIN: Plugin = Plugin {
                 clean: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Clean)
                 }),
-                artifact_commands: &[
-                    ProjectArtifactCommand {
+                additional_commands: &[
+                    AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Publish,
                         configurations: None,
                         available: |_| true,
@@ -52,7 +52,7 @@ pub static PLUGIN: Plugin = Plugin {
                             build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Publish)
                         },
                     },
-                    ProjectArtifactCommand {
+                    AdditionalProjectCommand {
                         operation: ProjectBuildOperation::Pack,
                         configurations: None,
                         available: |_| true,
@@ -1095,6 +1095,7 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
         ProjectBuildOperation::Clean => &["dotnet", "clean", "--nologo"],
         ProjectBuildOperation::Publish => &["dotnet", "publish", "--nologo"],
         ProjectBuildOperation::Pack => &["dotnet", "pack", "--nologo"],
+        ProjectBuildOperation::Test => anyhow::bail!("Use the .NET test runner for project tests"),
     };
     let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {

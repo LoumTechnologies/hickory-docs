@@ -42,7 +42,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(cargo_manifest_build),
                 rebuild: None,
                 clean: Some(cargo_manifest_clean),
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: |source| toml::from_str::<toml::Value>(source)

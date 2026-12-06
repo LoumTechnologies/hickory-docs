@@ -143,7 +143,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|root, path, source, _| go_project_build(root, path, source, false)),
                 rebuild: Some(|root, path, source, _| go_project_build(root, path, source, true)),
                 clean: None,
-                artifact_commands: &[],
+                additional_commands: &[],
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
             }),

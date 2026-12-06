@@ -93,7 +93,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Clean)),
-                artifact_commands: &[],
+                additional_commands: &[],
                 diagnostics: typescript_build_diagnostics,
                 source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
             }),
@@ -447,7 +447,7 @@ fn typescript_project_command(
         ProjectBuildOperation::Build => {}
         ProjectBuildOperation::Rebuild => argv.push("--force".into()),
         ProjectBuildOperation::Clean => argv.push("--clean".into()),
-        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack => anyhow::bail!("TypeScript artifact commands are unavailable through project builds"),
+        ProjectBuildOperation::Publish | ProjectBuildOperation::Pack | ProjectBuildOperation::Test => anyhow::bail!("TypeScript artifact commands are unavailable through project builds"),
     }
     Ok((cwd.to_owned(), argv).into())
 }
@@ -508,7 +508,7 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                 command: None,
                 rebuild: None,
                 clean: None,
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: npm_can_pack,

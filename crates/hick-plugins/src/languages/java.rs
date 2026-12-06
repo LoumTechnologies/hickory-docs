@@ -103,7 +103,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: |_| true,
@@ -185,7 +185,7 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build)),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
-                artifact_commands: &[ProjectArtifactCommand {
+                additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Pack,
                     configurations: None,
                     available: |_| true,
@@ -320,6 +320,7 @@ fn maven_project_command(root: &Path, config: &Path, source: &str, operation: Pr
         // Stop at packaging so subsequent install and deploy phases are not selected.
         ProjectBuildOperation::Pack => &["package"],
         ProjectBuildOperation::Publish => anyhow::bail!("Maven Publish is unavailable through project builds"),
+        ProjectBuildOperation::Test => anyhow::bail!("Use the Maven test runner for project tests"),
     };
     argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
     Ok((cwd.to_owned(), argv).into())
@@ -859,6 +860,7 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         ProjectBuildOperation::Clean => argv.push("clean".into()),
         ProjectBuildOperation::Pack => argv.push("assemble".into()),
         ProjectBuildOperation::Publish => anyhow::bail!("Gradle Publish is unavailable through project builds"),
+        ProjectBuildOperation::Test => anyhow::bail!("Use the Gradle test runner for project tests"),
         ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
     }
     Ok((directory.to_owned(), argv).into())
