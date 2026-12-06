@@ -161,6 +161,11 @@ Each explicit operation receives a ticket. A newer selection or command retires 
           const hashes = Object.entries(value.source_hashes);
           if (hashes.length !== Object.keys(located.source_hashes).length
             || hashes.some(([file,hash]) => located.source_hashes[file] !== hash)) return;
+          if (located.case_selection === "mtp-uid" && located.can_run_cases && located.tests.length === value.tests.length) {
+            setDiscovery(located);
+            setDiscovered(located.tests);
+            return;
+          }
           const counts = new Map<string, number>();
           for (const test of value.tests) counts.set(test.id, (counts.get(test.id) ?? 0) + 1);
           const locations = new Map(located.tests.map(test => [test.id, test]));
@@ -228,7 +233,7 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const runSelected = (selection: {case_id: string} | {case_ids: string[]}) => {
     if (liveDiscovery) {
       return act("run-discovered", {...selection, discovery_fingerprint: liveDiscovery.fingerprint,
-        source_locations: !dotnetLanguages.includes(liveDiscovery.language)});
+        source_locations: liveDiscovery.case_selection === "mtp-uid" || !dotnetLanguages.includes(liveDiscovery.language)});
     }
     return act("rerun-case", selection);
   };
@@ -260,7 +265,8 @@ Measurement rows, source ownership and reported results remain separate. Use the
     if (visibleCaseStatus && test.status !== visibleCaseStatus) return [];
     const fields = [test.runner_name, test.id, test.path, test.status, ...test.labels];
     const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
-    return matches ? [{test, key: `${test.id}:${index}`}] : [];
+    const rowName = selected ? test.id : test.runner_name ?? test.id;
+    return matches ? [{test, key: `${rowName}:${index}`}] : [];
   });
   const hasTestDurations = results.some(test => test.duration_ms != null);
   if (slowestFirst && hasTestDurations) {

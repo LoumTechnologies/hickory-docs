@@ -673,7 +673,7 @@ pub(super) fn parse(
     metadata: &Config,
     project: &Path,
 ) -> Result<Vec<TestResult>> {
-    parse_native(language, raw, output, metadata, project, false)
+    parse_native(language, raw, output, metadata, project, false, false)
 }
 
 /// Busted listings carry declarations while execution reports must carry outcomes.
@@ -698,12 +698,22 @@ pub(super) fn structured_cases(raw: &str, metadata: &Config, discovery: bool) ->
     }).collect()
 }
 
-pub(super) fn parse_mtp(raw: &str, output: &str, metadata: &Config, project: &Path) -> Result<Vec<TestResult>> {
-    parse_native("csharp", raw, output, metadata, project, true)
+pub(super) fn mtp_case_id(uid: &str) -> Option<String> {
+    let valid = uid.len() == 36 && uid.bytes().enumerate().all(|(index, byte)| {
+        if [8, 13, 18, 23].contains(&index) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+    });
+    valid.then(|| format!("mtp-uid:{}", uid.to_ascii_lowercase()))
+}
+
+pub(super) fn parse_mtp(
+    raw: &str, output: &str, metadata: &Config, project: &Path, uid_selection: bool,
+) -> Result<Vec<TestResult>> {
+    parse_native("csharp", raw, output, metadata, project, true, uid_selection)
 }
 
 fn parse_native(
     language: &str, raw: &str, output: &str, metadata: &Config, project: &Path, mtp: bool,
+    uid_selection: bool,
 ) -> Result<Vec<TestResult>> {
     if language == "rust" {
         return Ok(output
@@ -772,7 +782,7 @@ fn parse_native(
                     ))
                 })
                 .collect();
-            return Ok(doc
+            return doc
                 .descendants()
                 .filter(|n| n.has_tag_name("UnitTestResult"))
                 .map(|n| {
@@ -802,8 +812,13 @@ fn parse_native(
                     } else {
                         (None, None)
                     };
+                    let result_id = if uid_selection {
+                        n.attribute("testId").and_then(mtp_case_id).context("Exact MTP result is missing its test GUID")?
+                    } else {
+                        id
+                    };
                     let mut case = test(
-                        id,
+                        result_id,
                         status,
                         n.descendants()
                             .filter_map(|c| c.text())
@@ -813,16 +828,18 @@ fn parse_native(
                         line,
                         metadata,
                     );
-                    if mtp && let Some(method) = method
+                    if uid_selection {
+                        case.runner_name = n.attribute("testName").map(str::to_owned);
+                    } else if mtp && let Some(method) = method
                         && method.attribute("adapterTypeName").is_some_and(|name| name.starts_with("executor://MSTest.Sdk/"))
                         && let Some(name) = n.attribute("testName").filter(|name| method.attribute("name") == Some(*name))
                     {
                         case.runner_name = Some(name.to_owned());
                     }
                     case.duration_ms = n.attribute("duration").and_then(trx_duration);
-                    case
+                    Ok(case)
                 })
-                .collect());
+                .collect();
         }
         return Ok(doc
             .descendants()

@@ -154,6 +154,40 @@ it.each([false, true])("shows .NET names before source and guards the later snap
   expect(screen.queryByText(/Not.In.Original/)).toBeNull();
   expect(Boolean(screen.queryByRole("button",{name:"Open source line 7"}))).toBe(!changed);
 });
+it("enables exact MTP selection without closing an open case", async () => {
+  const run = record("a");
+  const initial: CoverageDiscovery = {
+    version:1, tests:[{id:"Check",status:"discovered",output:"",path:null,line:null,labels:[]}],
+    output:"",metadata:run.metadata,project:".",language:"csharp",discovery:"runner",
+    source_hashes:{"Cases.cs":"a".repeat(64)},source_state:"current",source_changed_during_discovery:false,
+    source_frozen:false,workspace_id:"root",fingerprint:"names",can_run_cases:false,
+  };
+  const pending = deferred<CoverageDiscovery>();
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[]};
+    if (body.action === "discover") return initial;
+    if (body.action === "discover-source") return pending.promise;
+    return run;
+  });
+  render(<CoveragePanel close={() => {}} client={surface} initialLanguage="csharp" />);
+  fireEvent.click(screen.getByRole("button",{name:"Discover runner cases"}));
+  const summary = await screen.findByText(/discovered · Check/);
+  const row = summary.closest("details")!;
+  row.open = true;
+  expect(screen.queryByRole("button",{name:"Run this test with coverage"})).toBeNull();
+  const id = "mtp-uid:12a6eb8f-8a67-85ac-b61e-d8cae5c12a79";
+  await act(async () => {
+    pending.resolve({...initial, tests:[{...initial.tests[0],id,runner_name:"Check",path:"Cases.cs",line:3}],
+      can_run_cases:true,case_selection:"mtp-uid",fingerprint:"guids"});
+    await pending.promise;
+  });
+  expect(screen.getByText(/discovered · Check/).closest("details")).toBe(row);
+  expect(row.open).toBe(true);
+  fireEvent.click(screen.getByRole("button",{name:"Run this test with coverage"}));
+  await waitFor(() => expect(surface.call).toHaveBeenCalledWith(expect.objectContaining({
+    action:"run-discovered",case_id:id,source_locations:true,discovery_fingerprint:"guids",
+  })));
+});
 it("a newer selected run retires an older response and editor-selection effect",async()=>{
   const first=record("a"),second=record("b"),held=deferred<CoverageRun>();
   const surface=client(async body=>body.action==="list"?{runs:[first,second]}:body.id===first.id?held.promise:second);

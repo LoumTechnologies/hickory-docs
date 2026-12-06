@@ -206,18 +206,20 @@ Explicit .NET manifests can also use Microsoft Testing Platform when
 `global.json` selects it and the project provides Microsoft's coverage
 and TRX extensions. Discovery shows the platform's display names. Coverage
 runs use its Cobertura reports and retain TRX outcomes across test modules.
-Failed-only replay supports plain MSTest cases whose retained names match
-a fresh exact native filter under unchanged saved source. Other MTP
-adapters and ambiguous case identities require a fresh run.
+Failed-only replay from a name-based run supports plain MSTest cases whose
+retained names match a fresh exact native filter under unchanged saved source.
 
 On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored
 declarations. Cases that share a native identity across solution members
 remain unlocated.
-Microsoft Testing Platform can also supply source locations when its built
-test modules support JSON discovery. Hickory links names that occur once
-across the verified listing and point into the saved workspace snapshot.
-The panel displays the native case listing while source locations load.
+Microsoft Testing Platform can supply source locations and exact case
+selection when its built test modules support JSON discovery and report
+distinct case GUIDs. Coverage runs filter by those GUIDs and verify the
+returned TRX case set. Multiple cases can share a display name. Locations
+must point into the saved workspace snapshot. When GUIDs are ambiguous,
+Hickory can still link unique display names to their source.
+The panel displays the native case listing while structured discovery loads.
 Unsupported layouts retain the native case listing.
 
 A failed .NET coverage result can open the test's own stack frame when VSTest

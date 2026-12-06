@@ -341,7 +341,9 @@ async fn collect(
         let mut cases = Vec::new();
         for document in documents {
             let result = if mtp {
-                results::parse_mtp(document, &record.output, &record.metadata, project)
+                let uid_selection = plan.expected_case_ids.as_ref()
+                    .is_some_and(|ids| ids.iter().all(|id| id.starts_with("mtp-uid:")));
+                results::parse_mtp(document, &record.output, &record.metadata, project, uid_selection)
             } else {
                 results::parse(&record.language, document, &record.output, &record.metadata, project)
             };

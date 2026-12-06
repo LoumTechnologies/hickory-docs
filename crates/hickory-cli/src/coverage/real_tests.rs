@@ -1340,6 +1340,53 @@ async fn microsoft_testing_platform_solution_coverage_retains_native_module_resu
     assert!(error.to_string().contains("requires unchanged saved source"), "{error:#}");
 }
 
+// Two test classes deliberately use the same method name. The discovered
+// GUID for the passing declaration must select just that body, and a later
+// saved change must invalidate the observation before launching it again.
+#[tokio::test]
+#[ignore = "requires .NET 10, MSTest SDK 4.5.3, and Microsoft coverage extensions"]
+async fn microsoft_testing_platform_runs_discovered_guid_with_coverage() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
+    std::fs::create_dir(root.join("Product")).unwrap();
+    std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Product/Product.cs"), "public static class Product\n{\n    public static int Select(bool first)\n    {\n        if (first)\n            return 1;\n        return 2;\n    }\n}\n").unwrap();
+    std::fs::write(root.join("Tests.csproj"), r#"<Project Sdk="MSTest.Sdk/4.5.3"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit><MicrosoftTestingExtensionsCodeCoverageVersion>18.4.1</MicrosoftTestingExtensionsCodeCoverageVersion></PropertyGroup><ItemGroup><Compile Remove="Product/**/*.cs"/><ProjectReference Include="Product/Product.csproj"/></ItemGroup></Project>"#).unwrap();
+    let source = "using Microsoft.VisualStudio.TestTools.UnitTesting;\n[TestClass] public class Passing {\n[TestMethod] public void Check() => Assert.AreEqual(1, Product.Select(true));\n}\n[TestClass] public class Failing {\n[TestMethod] public void Check() => Assert.AreEqual(1, Product.Select(false));\n}\n";
+    std::fs::write(root.join("Cases.cs"), source).unwrap();
+    let quick = dispatch(&root, req(json!({"action":"discover","language":"csharp","path":"Tests.csproj","source_locations":false}))).await.unwrap();
+    assert_eq!(quick["can_run_cases"], false);
+    assert!(quick["tests"].as_array().unwrap().iter().all(|test| test["id"] == "Check"));
+    let observed = dispatch(&root, req(json!({"action":"discover-source","language":"csharp","path":"Tests.csproj"}))).await.unwrap();
+    assert_eq!(observed["case_selection"], "mtp-uid", "{observed}");
+    let cases = observed["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "{observed}");
+    assert!(cases.iter().all(|test| test["runner_name"] == "Check"));
+    let passing = cases.iter().find(|test| test["line"] == 3).unwrap();
+    let failing = cases.iter().find(|test| test["line"] == 6).unwrap();
+    assert_ne!(passing["id"], failing["id"]);
+    let request = json!({"action":"run-discovered","language":"csharp","path":"Tests.csproj",
+        "discovery_fingerprint":observed["fingerprint"],"case_id":passing["id"]});
+    let started = dispatch(&root, req(request.clone())).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["tests"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["tests"][0]["id"], passing["id"]);
+    let report = &run["evidence"]["report"];
+    assert_eq!(report["format"], "cobertura");
+    assert_eq!(report["files"]["Product/Product.cs"]["lines"]["6"], 1, "{run}");
+    assert_eq!(report["files"]["Product/Product.cs"]["lines"]["7"], 0, "{run}");
+    let replayed = dispatch(&root, req(json!({"action":"rerun-case","id":run["id"],"case_id":passing["id"]}))).await.unwrap();
+    let replay = finished(&root, replayed["id"].as_str().unwrap()).await;
+    assert_eq!(replay["status"], "completed", "{replay}");
+    assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
+    assert_eq!(replay["tests"][0]["id"], passing["id"]);
+    std::fs::write(root.join("Cases.cs"), format!("// edited\n{source}")).unwrap();
+    let error = dispatch(&root, req(request)).await.unwrap_err();
+    assert!(error.to_string().contains("Saved test discovery changed"), "{error:#}");
+}
+
 #[tokio::test]
 #[ignore = "requires .NET SDK, xUnit, and Coverlet"]
 async fn shared_vstest_coverage_maps_fsharp_and_vb_to_literate_source() {

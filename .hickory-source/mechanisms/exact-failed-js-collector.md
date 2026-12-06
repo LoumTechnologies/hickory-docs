@@ -195,6 +195,8 @@ fn native_provider(language: &str, project: &Path) -> Result<&'static str> {
     })
 }
 
+// Microsoft Testing Platform accepts native test GUIDs. Preserve that identity
+// through both selection and TRX validation, including duplicate display names.
 // Clients select case identities from a fingerprinted listing. Reproduce
 // that observation before giving the exact adapters a source-bound roster.
 pub(super) async fn prepare_discovered(
@@ -208,6 +210,11 @@ pub(super) async fn prepare_discovered(
         && observation["workspace_id"].as_str() == current.workspace_id.as_deref()
         && sources == current.identity.source_hashes, "Saved test discovery changed. Discover the current cases and try again.");
     ensure!(observation["can_run_cases"] == true, "This runner listing does not provide exact case identities");
+    if observation["case_selection"] == "mtp-uid" {
+        let cases: Vec<TestResult> = serde_json::from_value(observation["tests"].clone())?;
+        let wanted = requested_cases(request, &cases, |case| case.status == "discovered")?;
+        return prepare_mtp_uids(root, project, current, &wanted, &cases);
+    }
     let mut previous = current.clone();
     previous.identity.collector = native_provider(&current.language, project)?.into();
     previous.tests = serde_json::from_value(observation["tests"].clone())?;
@@ -232,6 +239,17 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
  if previous.identity.collector == "mtp-codecoverage" {
+     if wanted.iter().all(|id| id.starts_with("mtp-uid:")) {
+         ensure!(!previous.source_changed_during_run && previous.identity.source_hashes == current.identity.source_hashes,
+             "Saved source changed since this Microsoft Testing Platform run. Discover current cases and try again.");
+         let observation = discovery::inspect(root, project, &current.language, current.manifest.as_deref(), true).await?;
+         ensure!(observation["case_selection"] == "mtp-uid" && observation["source_state"] == "current"
+             && observation["workspace_id"].as_str() == current.workspace_id.as_deref()
+             && serde_json::from_value::<BTreeMap<String, String>>(observation["source_hashes"].clone())? == current.identity.source_hashes,
+             "Current Microsoft Testing Platform case identities are unavailable");
+         let cases = serde_json::from_value::<Vec<TestResult>>(observation["tests"].clone())?;
+         return prepare_mtp_uids(root, project, current, wanted, &cases);
+     }
      return prepare_mtp(root, project, current, previous, wanted, &scope).await;
  }
  if uses_minitest_coverage(&current.language) {
@@ -287,6 +305,31 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
 // MSTest TRX gives names usable in an exact native filter, whereas MTP's
 // listing only gives display names. Require unchanged saved source and a
 // unique display name in the full roster before verifying the filtered list.
+fn prepare_mtp_uids(
+    root: &Path, project: &Path, current: &mut Record, wanted: &BTreeSet<String>, cases: &[TestResult],
+) -> Result<commands::Plan> {
+    ensure!(!wanted.is_empty() && wanted.len() <= 128, "Select one to 128 Microsoft Testing Platform cases");
+    let mut uids = Vec::new();
+    for id in wanted {
+        let uid = id.strip_prefix("mtp-uid:").context("Missing Microsoft Testing Platform test GUID")?;
+        ensure!(results::mtp_case_id(uid).as_ref() == Some(id)
+            && cases.iter().filter(|case| &case.id == id).count() == 1,
+            "A selected Microsoft Testing Platform case is no longer uniquely discoverable");
+        uids.push(uid.to_owned());
+    }
+    ensure!(crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok() == current.workspace_id
+        && snapshot(root)? == current.identity.source_hashes, "Saved source changed after Microsoft Testing Platform selection");
+    let mut plan = commands::automated(root, project, current, &[])?;
+    ensure!(current.identity.collector == "mtp-codecoverage", "Microsoft Testing Platform runner changed");
+    plan.argv.push("--filter-uid".into());
+    plan.argv.extend(uids);
+    plan.argv.extend(["--ignore-exit-code".into(), "8".into()]);
+    plan.expected_case_ids = Some(wanted.clone());
+    current.argv = plan.argv.clone();
+    current.notes = "Coverage for selected Microsoft Testing Platform cases from verified saved discovery.".into();
+    Ok(plan)
+}
+
 async fn prepare_mtp(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
     requested: &BTreeSet<String>,

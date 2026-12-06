@@ -22,9 +22,11 @@ failed-only run can start.
 Microsoft Testing Platform can return source coordinates when a built test
 module supports JSON discovery. Use the SDK listing to find modules, check that
 each is an ordinary assembly in a selected project's build directory, and
-accept locations only for names that are unique across the listing and point
-into the saved source snapshot. The initial roster stays usable on older
-runners and whenever a location cannot be verified.
+reconcile the native and SDK rosters by name and multiplicity. When each
+JSON case has a distinct GUID, retain the GUID and the source location from
+the same record, even when display names repeat. A location must point into
+the saved source snapshot. Without distinct GUIDs, a location can still
+attach to a unique name in the initial roster.
 
 <ui:copy id="runner-discovery-observation-0">
 //! Observe a runner listing against saved source before and after it executes.
@@ -180,7 +182,7 @@ async fn bind_mtp_locations(
     root: &Path, project: &Path, held: &std::fs::File, artifacts: &Path,
     members: &[String], output: &str, saved: &BTreeMap<String, String>,
     scope: &crate::serve::resource_inputs::RootIdentity, tests: &mut [TestResult],
-) -> Result<()> {
+) -> Result<bool> {
     let modules = output.lines().filter_map(|row| {
         let (count, tail) = row.trim().strip_prefix("Discovered ")?
             .split_once(" tests in assembly - ")?;
@@ -191,7 +193,7 @@ async fn bind_mtp_locations(
     if modules.is_empty() || modules.len() > 64
         || modules.values().try_fold(0usize, |sum, count| sum.checked_add(*count)) != Some(tests.len())
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut locations = BTreeMap::new();
     let mut roster = BTreeMap::new();
@@ -199,6 +201,8 @@ async fn bind_mtp_locations(
         *roster.entry(test.id.clone()).or_insert(0usize) += 1;
     }
     let mut reported = BTreeMap::new();
+    let mut native = BTreeMap::<String, std::collections::VecDeque<TestResult>>::new();
+    let mut ids = std::collections::BTreeSet::new();
     for (module, expected) in modules {
         if module.extension().and_then(|extension| extension.to_str()) != Some("dll")
             || !members.iter().any(|member| {
@@ -207,20 +211,33 @@ async fn bind_mtp_locations(
             || module.canonicalize().ok().as_deref() != Some(module)
             || !module.is_file()
         {
-            return Ok(());
+            return Ok(false);
         }
         scope.check(root).map_err(anyhow::Error::msg)?;
         let argv = ["dotnet", module.to_str().context("Test assembly path is not UTF-8")?,
             "--list-tests", "json", "--no-banner"].map(str::to_owned);
         let report = runner::execute_report_held(&argv, project, Some(held), Some(artifacts)).await?;
-        let Some(raw) = report.report_stdout.filter(|_| report.code == Some(0)) else { return Ok(()); };
-        let Ok(document) = serde_json::from_str::<Value>(&raw) else { return Ok(()); };
+        let Some(raw) = report.report_stdout.filter(|_| report.code == Some(0)) else { return Ok(false); };
+        let Ok(document) = serde_json::from_str::<Value>(&raw) else { return Ok(false); };
         let Some(cases) = document["tests"].as_array().filter(|cases| {
             document["schemaVersion"].as_u64() == Some(1) && cases.len() == expected
-        }) else { return Ok(()); };
+        }) else { return Ok(false); };
         for case in cases {
-            let Some(name) = case["displayName"].as_str() else { return Ok(()); };
+            let Some(name) = case["displayName"].as_str() else { return Ok(false); };
             *reported.entry(name.to_owned()).or_insert(0usize) += 1;
+            let mut test = TestResult {
+                id: case["uid"].as_str().and_then(results::mtp_case_id).unwrap_or_default(),
+                runner_name: Some(name.to_owned()),
+                duration_ms: None,
+                status: "discovered".into(),
+                output: String::new(),
+                path: None,
+                line: None,
+                labels: Vec::new(),
+            };
+            if !test.id.is_empty() {
+                ids.insert(test.id.clone());
+            }
             let location = &case["location"];
             if let (Some(file), Some(line)) = (location["file"].as_str(), location["lineStart"].as_u64())
                 && let Ok(line) = u32::try_from(line)
@@ -233,13 +250,26 @@ async fn bind_mtp_locations(
                 && let Some(path) = path.to_str()
             {
                 locations.insert(name.to_owned(), (path.to_owned(), line));
+                test.path = Some(path.to_owned());
+                test.line = Some(line);
             }
+            native.entry(name.to_owned()).or_default().push_back(test);
         }
     }
-    if reported == roster {
-        attach_vstest_source(tests, &locations);
+    if reported != roster {
+        return Ok(false);
     }
-    Ok(())
+    if ids.len() == tests.len() && !ids.is_empty() {
+        for test in tests {
+            let mut identified = native.get_mut(&test.id).and_then(|cases| cases.pop_front())
+                .context("Structured test roster changed during reconciliation")?;
+            identified.labels = std::mem::take(&mut test.labels);
+            *test = identified;
+        }
+        return Ok(true);
+    }
+    attach_vstest_source(tests, &locations);
+    Ok(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +305,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         .map(|(inventory, plan)| commands::GoCoverageScope::checked(root, project, inventory, plan, &before))
         .transpose()?;
     let mut go_files = None;
+    let mut mtp_uid = false;
     let (mut tests, output, kind) = if mtp {
         let artifacts = commands::PrivateArtifacts::new()?;
         let (inventory, plan) = native.as_ref().context("Missing Microsoft Testing Platform command")?;
@@ -291,14 +322,15 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         if vstest_locations != VstestLocations::Skip {
             let selected_project = [manifest.context("Missing test project manifest")?.to_owned()];
             let members = if plan.argv[2] == "--project" { &selected_project[..] } else { &inventory.members };
-            if let Err(error) = bind_mtp_locations(root, project, &held, artifacts.path(),
+            match bind_mtp_locations(root, project, &held, artifacts.path(),
                 members, &output.text, &before, scope, &mut tests).await
             {
-                tracing::debug!(%error, "Microsoft Testing Platform declaration links unavailable");
+                Ok(exact) => mtp_uid = exact,
+                Err(error) => tracing::debug!(%error, "Microsoft Testing Platform declaration links unavailable"),
             }
             artifacts.check()?;
         }
-        if vstest_locations == VstestLocations::Only {
+        if vstest_locations == VstestLocations::Only && !mtp_uid {
             tests.retain(|test| test.path.is_some() && test.line.is_some());
         }
         (tests, output.text, "runner")
@@ -428,7 +460,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         &json!({"version":1,"workspace":workspace,"project":project,"manifest":manifest,"language":language,"sources":before,"tests":identities}),
     )?);
     Ok(
-        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"manifest":manifest,"language":language,"discovery":kind,"can_run_cases":!mtp,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
+        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"manifest":manifest,"language":language,"discovery":kind,"can_run_cases":!mtp||mtp_uid,"case_selection":mtp_uid.then_some("mtp-uid"),"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
     )
 }
 </ui:copy>
