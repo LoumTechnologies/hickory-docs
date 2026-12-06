@@ -11,7 +11,8 @@
     private var accepting = false
     private(set) var offers: [NativeCompletion] = []
     private(set) var selected = 0
-    private var hint: String?
+    private(set) var hint: String?
+    private(set) var signature: NativeParameterHint?
     private var offering = false
     private var showingSignature = false
     private var host: NSHostingView<AnyView>?
@@ -84,6 +85,7 @@
         showingSignature = false
         offers = []
         hint = nil
+        signature = nil
         host?.removeFromSuperview()
         if cancelAcceptance { buffer?.language?.cancelCompletion() }
     }
@@ -123,7 +125,7 @@
             CharacterSet.alphanumerics.contains($0) || CharacterSet.nonBaseCharacters.contains($0) || "_.(,) ".unicodeScalars.contains($0)
         })
         guard modifiers.subtracting(.shift).isEmpty, deleting || inserts,
-              !buffer.sourceRevision.isRetained, !buffer.readOnly, buffer.selection.length == 0,
+              !buffer.readOnly, buffer.selection.length == 0,
               buffer.multiRanges.count < 2,
               offering || showingSignature || value == "." || value == "(" else {
             dismiss()
@@ -146,9 +148,8 @@
             guard caret < edit.selection.location else { dismiss(); return }
         } else {
             let span = NSRange(location: edit.selection.location, length: edit.text.utf16.count)
-            let source = buffer.text as NSString
-            guard caret == NSMaxRange(span), caret <= source.length,
-                  source.substring(with: span) == edit.text else {
+            guard caret == NSMaxRange(span),
+                  input?.attributedSubstring(forProposedRange: span, actualRange: nil)?.string == edit.text else {
                 dismiss()
                 return
             }
@@ -156,7 +157,8 @@
         switch (edit.deleting, edit.text) {
         case (false, "."): complete(explicit: false, trigger: ".")
         case (false, "("): signatureHelp(explicit: false)
-        case (false, ")"): dismiss()
+        case (false, ")"):
+            if showingSignature { signatureHelp(explicit: false) } else { dismiss() }
         case (false, ",") where showingSignature: signatureHelp(explicit: false)
         case (false, ", "), (false, ","), (false, " "):
             if showingSignature { signatureHelp(explicit: false) } else { dismiss() }
@@ -207,7 +209,8 @@
             guard let self, self.request == ticket, self.focused, buffer.language === language,
                   buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection else { return }
             if result == nil && !explicit { self.dismiss(); return }
-            self.hint = result ?? "No parameter hints here"
+            self.signature = result
+            self.hint = result == nil ? "No parameter hints here" : nil
             self.render()
         }
     }
@@ -248,8 +251,11 @@
         let choose: (Int) -> Void = { [weak self] in self?.accept($0) }
         host.rootView = AnyView(
             VStack(alignment: .leading, spacing: 0) {
-                if let hint {
-                    Text(hint).font(.callout).lineLimit(showingSignature ? 3 : 2)
+                if let signature {
+                    Text(signatureText(signature)).font(.system(.callout, design: .monospaced)).lineLimit(3)
+                        .padding(7).frame(maxWidth: .infinity, alignment: .leading)
+                } else if let hint {
+                    Text(hint).font(.callout).lineLimit(2)
                         .padding(7).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 ForEach(rows, id: \.offset) { row in
@@ -280,15 +286,26 @@
         host.isHidden = false
     }
 
+    private func signatureText(_ signature: NativeParameterHint) -> AttributedString {
+        guard let active = signature.active else { return AttributedString(signature.label) }
+        var text = AttributedString(signature.label[..<active.lowerBound])
+        var parameter = AttributedString(signature.label[active])
+        parameter.font = .system(.callout, design: .monospaced).bold()
+        text += parameter
+        text += AttributedString(signature.label[active.upperBound...])
+        return text
+    }
+
     private func popupFrame() -> CGRect? {
         guard let input, let scroll, let window = input.window, focused, let buffer else { return nil }
         let rect = input.firstRect(forCharacterRange: buffer.selection, actualRange: nil)
         guard rect.height > 0 else { return nil }
         let caret = scroll.convert(window.convertFromScreen(rect), from: nil)
         let viewport = scroll.convert(scroll.contentView.bounds, from: scroll.contentView)
-        let size = CGSize(width: 326, height: hint == nil ? CGFloat(min(8, offers.count) * 24 + 6) : (showingSignature ? 64 : 44))
+        let height = showingSignature ? 64 : hint == nil ? CGFloat(min(8, offers.count) * 24 + 6) : 44
+        let size = CGSize(width: 326, height: height)
         return macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: scroll.isFlipped,
-                                  minimum: hint == nil ? 30 : size.height)
+                                  minimum: offers.isEmpty ? height : 30)
     }
 }
 

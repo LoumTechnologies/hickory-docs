@@ -1166,32 +1166,37 @@ struct NativeDependencyReading: Equatable {
         func message(_ value: String) {
             if atCaret { caretCompletionMessage = value } else { status = value }
         }
-        sync()
-        let source = buffer.text, selection = buffer.selection, connectionEpoch = epoch
+        let selection = buffer.selection, connectionEpoch = epoch
         let revision = buffer.sourceEditIdentity, selectionRevision = buffer.selectionIdentity, id = UUID()
+        completionID = id
+        let snapshot = buffer.sourceRevision
+        let source = await completionSource(snapshot)
         func current() -> Bool {
             self.buffer === buffer && buffer.language === self && !buffer.readOnly && !buffer.resourceDeleted
                 && exactUTF8(languageURI(buffer.file.path), uri) && exactUTF8(buffer.text, source)
                 && buffer.sourceEditIdentity == revision && buffer.selectionIdentity == selectionRevision
                 && buffer.selection == selection && epoch == connectionEpoch && completionID == id
         }
-        completionID = id
+        guard current(), !Task.isCancelled else { return nil }
+        sync()
         let waiting = "Updating completions; showing last received results…"
         message(waiting)
         do {
-            // The bridge prepares virtual files asynchronously after full-text sync.
-            // Keep the popup responsive while typing settles; never use an obsolete position.
-            try await Task.sleep(for: .milliseconds(350))
-            guard current(), !Task.isCancelled else { return nil }
             var params: [String:Any] = ["textDocument": ["uri": uri],
                 "position": languagePosition(source, selection.location),
                 "transform_program_versions": supportedSnippetTransformPrograms]
             if let trigger { params["context"] = ["triggerKind": 2, "triggerCharacter": trigger] }
             let result: Any
-            if let fetch {
-                result = try await fetch(params)
+            if atCaret && fetch == nil {
+                result = try await readCaretCompletion(params, source: source, current: current)
             } else {
-                result = try await request("hick/completion", params)
+                try await Task.sleep(for: .milliseconds(atCaret ? 65 : 350))
+                guard current(), !Task.isCancelled else { return nil }
+                if let fetch {
+                    result = try await fetch(params)
+                } else {
+                    result = try await request("hick/completion", params)
+                }
             }
             guard current(), !Task.isCancelled else { return nil }
             if result is NSNull {
@@ -1230,21 +1235,68 @@ struct NativeDependencyReading: Equatable {
         }
     }
     private(set) var caretCompletionMessage = ""
-    func caretSignature() async -> String? {
+
+    // An early query can race the bridge's asynchronous preparation. Reject
+    // offers from the previous draft and retry once on the current one.
+    private func readCaretCompletion(_ params: [String: Any], source: String,
+                                     current: () -> Bool) async throws -> Any {
+        var lastError: Error?
+        var sourceHash: String?
+        for delay in [65, 230] {
+            try await Task.sleep(for: .milliseconds(delay))
+            guard current() else { throw CancellationError() }
+            do {
+                let result = try await request("hick/completion", params)
+                guard current(), !Task.isCancelled else { throw CancellationError() }
+                if result is NSNull { lastError = nil; continue }
+                if let first = completionItems(result).first {
+                    if sourceHash == nil {
+                        sourceHash = await Task.detached(priority: .userInitiated) { "sha256:" + nativeSourceHash(source) }.value
+                    }
+                    guard current(), !Task.isCancelled else { throw CancellationError() }
+                    guard let sourceHash, completionRevision(first, hash: sourceHash) != nil else {
+                        lastError = nil
+                        continue
+                    }
+                }
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
+        return NSNull()
+    }
+
+    private func completionSource(_ snapshot: ExactSourceText) async -> String {
+        guard snapshot.isRetained else { return snapshot.text }
+        return await Task.detached(priority: .userInitiated) { snapshot.text }.value
+    }
+
+    func caretSignature() async -> NativeParameterHint? {
         guard let buffer else { return nil }
-        sync()
-        let source = buffer.text, epoch = self.epoch
+        let epoch = self.epoch, position = buffer.selection.location
         let revision = buffer.sourceEditIdentity, selection = buffer.selectionIdentity
-        let params: [String: Any] = ["textDocument": ["uri": uri],
-                                     "position": languagePosition(source, buffer.selection.location)]
+        let source = await completionSource(buffer.sourceRevision)
+        func current() -> Bool {
+            !Task.isCancelled && self.epoch == epoch && buffer.language === self
+                && buffer.sourceEditIdentity == revision && buffer.selectionIdentity == selection
+        }
+        guard current() else { return nil }
+        sync()
+        let params: [String: Any] = ["textDocument": ["uri": uri], "position": languagePosition(source, position)]
         do {
-            let raw = try await request("textDocument/signatureHelp", params) as? [String: Any]
-            guard !Task.isCancelled, self.epoch == epoch, buffer.language === self,
-                  buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection,
-                  let signatures = raw?["signatures"] as? [[String: Any]], !signatures.isEmpty else { return nil }
-            let active = raw?["activeSignature"] as? Int ?? 0
-            return signatures[signatures.indices.contains(active) ? active : 0]["label"] as? String
-        } catch { return nil }
+            for delay in [65, 230] {
+                try await Task.sleep(for: .milliseconds(delay))
+                guard current() else { return nil }
+                let raw = try await request("textDocument/signatureHelp", params) as? [String: Any]
+                guard current() else { return nil }
+                if let raw, let hint = NativeParameterHint(raw) { return hint }
+            }
+        } catch {}
+        return nil
     }
     var completionNotice=""
     private var acceptingCompletion=UUID()
@@ -1447,6 +1499,33 @@ struct NativeDependencyReading: Equatable {
     }
 
 }
+struct NativeParameterHint {
+    let label: String
+    let active: Range<String.Index>?
+
+    init?(_ reply: [String: Any]) {
+        guard let signatures = reply["signatures"] as? [[String: Any]], !signatures.isEmpty else { return nil }
+        let index = sourceChangeInteger(reply["activeSignature"]) ?? 0
+        let signature = signatures[signatures.indices.contains(index) ? index : 0]
+        guard let label = signature["label"] as? String, !label.isEmpty else { return nil }
+        self.label = label
+        let parameter = sourceChangeInteger(signature["activeParameter"]) ?? sourceChangeInteger(reply["activeParameter"]) ?? 0
+        guard let parameters = signature["parameters"] as? [[String: Any]], parameters.indices.contains(parameter) else {
+            active = nil
+            return
+        }
+        if let text = parameters[parameter]["label"] as? String, !text.isEmpty {
+            active = label.range(of: text)
+        } else if let offsets = parameters[parameter]["label"] as? [Any], offsets.count == 2,
+                  let start = sourceChangeInteger(offsets[0]), let end = sourceChangeInteger(offsets[1]),
+                  start >= 0, end > start, end <= label.utf16.count {
+            active = Range(NSRange(location: start, length: end - start), in: label)
+        } else {
+            active = nil
+        }
+    }
+}
+
 func nativeDebugURI(_ path:String)->String {path.hasPrefix("hick://") ? path:languageURI(path)}
 struct DebugLine: Equatable { var line: Int; var y: Double; var height: Double }
 enum NativeDebugAttach: Decodable {

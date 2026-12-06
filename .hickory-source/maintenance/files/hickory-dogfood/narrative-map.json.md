@@ -14,6 +14,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "mac-caret-live-python-tests",
+      "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
+      "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",
+      "symbol": "Replay Python playground completions in a mounted Mac editor",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "mac-keymap-tests",
       "output": "apps/apple-simple/Tests/WorkspaceCommandsTests.swift",
       "page": ".hickory-source/frontends/workspace-commands-apple-tests.md",

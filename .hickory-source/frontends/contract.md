@@ -5491,16 +5491,25 @@ in the Python playground requests members for the draft at the caret.
 narrow results, use Up or Down to choose, Enter or Tab to apply and Escape to
 close. Focus and the source viewport stay in the editor. Typing an opening
 parenthesis or invoking **Show Parameter Hints** displays the signature in its
-own popup. **Language tools** continues to expose document inspection.
+own popup with the current parameter highlighted when the provider identifies
+it. **Language tools** continues to expose document inspection.
 
 The [Mac caret popup](apps/apple-simple/Sources/NativeEditor.swift.md#offer-language-suggestions-at-the-mac-caret)
 uses the same source-bound completion and acceptance mechanisms on both Mac
 editor surfaces. Its requests and edit authority expire with their source,
-selection and provider identities. A mounted AppKit witness verifies typed
+selection and provider identities. The caret query tries early and checks
+the returned source hash before publishing a row. A reply from an earlier
+draft can prompt a retry while its replacement is prepared.
+
+A mounted AppKit witness verifies typed
 and explicit requests, current-caret filtering, keyboard navigation, focus
 and viewport retention with controlled replies. Existing AppKit and Rust
-acceptance witnesses cover guarded edits and undo. These checks do not
-establish physical keyboard or assistive-technology acceptance.
+acceptance witnesses cover guarded edits and undo. The mounted replay with
+genuine basedpyright types at line 24 of the Python playground, applies
+`price_cents` through Tab, undoes that completion and finds the active
+constructor argument in the parameter popup. The saved file stays
+byte-identical. Physical keyboard and assistive-technology acceptance
+remain unverified.
 
 ## Retained completion provider context
 
