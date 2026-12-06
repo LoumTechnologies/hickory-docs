@@ -52,6 +52,7 @@ const coverageRunners = [...new Set(Object.keys(LANGUAGE_CAPABILITIES)
   .filter(language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"))
   .map(coverageLanguage))];
 const casesPerPage = 100;
+const maxSelectedCases = 128;
 const dotnetLanguages = ["csharp", "fsharp", "vb"];
 
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
@@ -217,6 +218,17 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const canRunOne = (test: CoverageRun["tests"][number]) => replayStable &&
     ["completed", "failed"].includes(selected.status) && ["passed", "failed", "skipped"].includes(test.status) &&
     selected.tests.filter(caseResult => caseResult.id === test.id).length === 1 && canReplayCase(test);
+  const [caseSelection, setCaseSelection] = useState<{runId?: string; ids: string[]}>({ids: []});
+  const selectedCaseIds = caseSelection.runId === selected?.id ? caseSelection.ids : [];
+  const toggleCase = (id: string, checked: boolean) => {
+    setCaseSelection(previous => {
+      const ids = previous.runId === selected?.id ? previous.ids : [];
+      return {runId: selected?.id, ids: checked
+        ? [...new Set([...ids, id])].slice(0, maxSelectedCases)
+        : ids.filter(value => value !== id)};
+    });
+  };
+  useEffect(() => setCaseSelection({ids: []}), [selected?.id]);
   const active = selected && ["running", "collecting"].includes(runs.find(r => r.id === (selected.parent ?? selected.id))?.status ?? selected.status);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
@@ -381,6 +393,12 @@ The .NET panel renders the native names first and attaches later source location
         {selected.mode === "manual" && <div className="coverage-controls"><label>Manual workflow verdict<select value={verdict} onChange={e => setVerdict(e.target.value)}>{["passed", "failed", "partial", "blocked", "untested"].map(v => <option key={v}>{v}</option>)}</select></label><label>Observation / prerequisites<textarea value={notes} onChange={e => setNotes(e.target.value)} /></label><button className="btn" disabled={pending || !!active} title={pending ? "An operation is already in progress." : !!active ? "Stop active coverage collection before recording a verdict." : undefined} onClick={() => { void act("annotate", { verdict, notes }); }}>Record manual verdict</button><p>Recorded verdict: {selected.manual_verdict ?? "none"}</p></div>}
       </>}
       <details open><summary>Test discovery and results ({results.length})</summary>
+        {selectedCaseIds.length > 0 && <div className="coverage-controls">
+          <button type="button" disabled={pending} onClick={() => { void act("rerun-case", {case_ids: selectedCaseIds}); }}>
+            Run selected tests with coverage ({selectedCaseIds.length})
+          </button>
+          <button type="button" disabled={pending} onClick={() => setCaseSelection({ids: []})}>Clear selection</button>
+        </div>}
         {!selected&&discovered.length>0&&<p>{discovery?`${discovery.discovery==="source"?"Saved declarations":"Runner listing"} from ${discovery.project||"."} · ${discovery.source_state} saved source. Files were not frozen.`:"Unversioned runner listing. Exact source positions unavailable."}</p>}
         {!selected && sourceLookup === ticket.current && discovered.length > 0 &&
           <p role="status">Finding test source locations…</p>}
@@ -407,7 +425,12 @@ The .NET panel renders the native names first and attaches later source location
             onClick={() => setCasePage(visibleCasePage + 1)}>Next test cases</button>
         </div> : (caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
-        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void act("rerun-case", {case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{canRunOne(test) && <input type="checkbox"
+          aria-label={`Select ${test.runner_name || test.id}${test.path ? ` · ${test.path}` : ""}`}
+          checked={selectedCaseIds.includes(test.id)}
+          disabled={pending || selectedCaseIds.length >= maxSelectedCases && !selectedCaseIds.includes(test.id)}
+          onClick={event => event.stopPropagation()}
+          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void act("rerun-case", {case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

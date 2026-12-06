@@ -155,7 +155,9 @@ Pytest coverage results carry the runner's declaration file and line, with
 a link into the saved author when the test is generated from Markdown. A
 failed-only replay captures a new location against the current saved files. A completed
 coverage result also offers **Run this test with coverage** on a retained
-case. The engine validates that case’s identity against current saved source
+case. Select cases in that results list to run them together with coverage.
+The selection follows the retained run and survives filtering and paging
+within it. The engine validates each identity against current saved source
 and applies the same exact selection rules as failed-only replay.
 
 For VSTest with Coverlet, open the coverage panel from a saved .NET project,

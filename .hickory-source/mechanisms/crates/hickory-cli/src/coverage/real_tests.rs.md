@@ -369,6 +369,19 @@ async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_dir
     let again = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(again["status"], "completed", "{again}");
     assert_eq!(again["tests"][0]["id"], selected["id"]);
+
+    let failure = run["tests"].as_array().unwrap().iter()
+        .find(|case| case["path"] == "first/app_test.go").unwrap();
+    let chosen = json!([selected["id"], failure["id"]]);
+    let multiple = |case_ids: Value| dispatch(&root, req(json!({"action":"rerun-case","id":id,"case_ids":case_ids})));
+    assert!(multiple(json!([selected["id"], selected["id"]])).await.unwrap_err().to_string().contains("must be unique"));
+    let started = multiple(chosen).await.unwrap();
+    let set_run = finished(&root, started["id"].as_str().unwrap()).await;
+    let ids = set_run["tests"].as_array().unwrap().iter().filter_map(|case| case["id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids, [selected["id"].as_str().unwrap(), failure["id"].as_str().unwrap()].into_iter().collect());
+    let files = set_run["evidence"]["report"]["files"].as_object().unwrap();
+    assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "passing/app.go"]);
 }
 
 #[tokio::test]
