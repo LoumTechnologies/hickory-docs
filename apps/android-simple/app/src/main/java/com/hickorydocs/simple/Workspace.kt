@@ -502,6 +502,14 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         fun ownsRequest() = current() && ownsBuild(owner) && editorCurrent()
         if (!ownsRequest() || !foreground() || !cleanBuildDestination(report.path)) return false
         val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return false
+        report.generatedLocation?.let { output ->
+            val generated = findFileNode(output.path, rootFiles)?.takeUnless { it.dir } ?: return false
+            if (!cleanBuildDestination(output.path) || output.sourceHash == null) return false
+            val text = owner.engine.file(generated).content
+            val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(text) }
+            if (!ownsRequest() || !foreground() || hash != output.sourceHash ||
+                !cleanBuildDestination(output.path, text)) return false
+        }
         if (report.path !in cache) {
             val source = owner.engine.file(file).content
             val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(source) }

@@ -678,6 +678,15 @@ struct StartupSourceObservation {
         }
         guard problem.hasLocationProof, ownsRequest(), foreground(), cleanBuildDestination(problem.path),
               let file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else { return false }
+        if let output = problem.generated_location {
+            guard let hash = output.source_hash, cleanBuildDestination(output.path),
+                  let generated = workspaceFile(output.path), !generated.dir,
+                  exactUTF8(generated.path, output.path) else { return false }
+            let saved = try await owner.engine.file(generated)
+            let digest = await Task.detached { nativeSourceHash(saved.content) }.value
+            guard ownsRequest(), foreground(), exactUTF8(saved.path, output.path),
+                  digest == hash, cleanBuildDestination(output.path, expectedSource: saved.content) else { return false }
+        }
         let key = NativeSourceKey(problem.path)
         if cache[key] == nil {
             let saved = try await owner.engine.file(file)

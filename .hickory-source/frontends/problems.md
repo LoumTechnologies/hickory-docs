@@ -16,7 +16,9 @@ reported coordinates and the engine checks each path against the workspace.
 The build binds coordinates only when the saved source matches snapshots
 taken before and after its terminal output. Navigation rechecks those bytes
 against the destination. Each row also offers file navigation when the
-coordinate cannot be applied.
+coordinate cannot be applied. A mapped jump requires the generated file and
+its Markdown source to match the report. The browser also displays the
+compiler’s generated location so readers can identify the file it checked.
 Next and Previous use one file-and-position order for provider and compiler
 reports. A keyboard or menu request verifies saved compiler source as needed
 and skips unusable locations. Each request yields when a newer navigation or
@@ -53,14 +55,17 @@ export interface BuildProblemsInput {
   manifest: string;
   terminal: string;
 }
-interface BuildDiagnostic {
+interface BuildLocation {
   path: string;
   line: number;
   column: number;
+  source_hash?: string | null;
+}
+interface BuildDiagnostic extends BuildLocation {
   severity: string;
   code: string;
   message: string;
-  source_hash?: string | null;
+  generated_location?: BuildLocation;
 }
 
 const BuildProblems = createContext<{
@@ -190,23 +195,30 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
       && (expected === undefined || buffer.text === expected));
   }
 
-  async function openBuild(
-    row: BuildDiagnostic, navigation: ReturnType<typeof beginNavigation>,
-    cache: Map<string, ReturnType<typeof readBuildSource>> = new Map(),
-  ) {
-    if (!build || build.workspace_id !== buffers.workspaceId || !row.source_hash
-        || !navigation.current() || !navigation.origin() || !cleanBuildDestination(row.path)) return false;
+  async function verifiedBuildSource(row: BuildLocation, cache: Map<string, ReturnType<typeof readBuildSource>>) {
+    if (!row.source_hash || !cleanBuildDestination(row.path)) return null;
     let pending = cache.get(row.path);
     if (!pending) {
       const file = findFile(row.path);
-      if (!file || file.dir) return false;
+      if (!file || file.dir) return null;
       pending = readBuildSource(file);
       cache.set(row.path, pending);
     }
     const {saved, hash} = await pending;
-    if (!navigation.current() || !navigation.origin() || saved.path !== row.path || hash !== row.source_hash
-        || !cleanBuildDestination(row.path, saved.content)
-        || !validProblemPosition(saved.content.split("\n"), {line: row.line - 1, character: row.column - 1})) return false;
+    if (saved.path !== row.path || hash !== row.source_hash || !cleanBuildDestination(row.path, saved.content)
+        || !validProblemPosition(saved.content.split("\n"), {line: row.line - 1, character: row.column - 1})) return null;
+    return saved;
+  }
+
+  async function openBuild(
+    row: BuildDiagnostic, navigation: ReturnType<typeof beginNavigation>,
+    cache: Map<string, ReturnType<typeof readBuildSource>> = new Map(),
+  ) {
+    if (!build || build.workspace_id !== buffers.workspaceId || !navigation.current() || !navigation.origin()) return false;
+    if (row.generated_location && !await verifiedBuildSource(row.generated_location, cache)) return false;
+    if (!navigation.current() || !navigation.origin()) return false;
+    const saved = await verifiedBuildSource(row, cache);
+    if (!saved || !navigation.current() || !navigation.origin()) return false;
     const revealed = await revealBuildProblem(row.path, row.line, row.column - 1, saved.content, navigation.current, navigation.editorCurrent);
     if (revealed && navigation.current()) {
       navigation.admit();
@@ -274,7 +286,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
     };
     window.addEventListener(NEXT_PROBLEM, move); return () => window.removeEventListener(NEXT_PROBLEM, move);
   });
-  const matchingBuild = buildRows.filter(row => `${row.path} ${row.code} ${row.message}`.toLowerCase().includes(query.toLowerCase()));
+  const matchingBuild = buildRows.filter(row => `${row.path} ${row.generated_location?.path ?? ""} ${row.code} ${row.message}`.toLowerCase().includes(query.toLowerCase()));
   const count = problems.length + buildRows.length;
   return <><button type="button" onClick={() => { if (visible) close(); else setVisible(true); }} aria-label={`Problems: ${count} reported`}>Problems ({count})</button>{visible && createPortal(
     <div ref={panel} tabIndex={-1} className="simple-workspace-problems" role="dialog" aria-label="Workspace Problems" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close(); } }}>
@@ -303,6 +315,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
           <button type="button" onClick={() => { openLocation(row.path, 1); setVisible(false); }}>
             Open {row.path}
           </button>
+          {row.generated_location && <div>Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}</div>}
           <div>{row.line}:{row.column} · {row.severity} {row.code} · {row.message}</div>
         </div>)}
       </details>}

@@ -170,9 +170,12 @@ data class NativeProjectMembership(
     }
 }
 
+data class NativeBuildOutput(val path: String, val sourceHash: String?)
+
 data class NativeBuildDiagnostic(
     val path: String, val line: Int, val column: Int, val severity: String,
     val code: String, val message: String, val sourceHash: String?,
+    val generatedLocation: NativeBuildOutput? = null,
 )
 
 data class NativeBuildReport(val diagnostics: List<NativeBuildDiagnostic>, val done: Boolean)
@@ -439,7 +442,10 @@ class Engine(address: String) {
             val diagnostics = wire.getJSONArray("diagnostics").objects().map {
                 val hash = it.optional("source_hash")?.takeIf { done && it.matches(Regex("[a-f0-9]{64}")) }
                 NativeBuildDiagnostic(it.getString("path"), it.getInt("line"), it.getInt("column"),
-                    it.getString("severity"), it.getString("code"), it.getString("message"), hash)
+                    it.getString("severity"), it.getString("code"), it.getString("message"), hash,
+                    it.optJSONObject("generated_location")?.let { output ->
+                        NativeBuildOutput(output.getString("path"), output.optional("source_hash"))
+                    })
             }
             NativeBuildReport(diagnostics, done)
         }

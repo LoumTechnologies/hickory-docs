@@ -528,9 +528,11 @@ Build diagnostics for generated files can open the authored Markdown line
 when the saved generated file and its unique source match the build snapshot.
 The report retains the compiler's generated location. If the authored mapping
 is stale or ambiguous when the report is assembled, the report keeps the
-verified generated location. Navigation checks the destination again before
-jumping. Chromium verified both the authored jump and an ordinary PHP jump in
-the same report.
+verified generated location. Navigation checks the destination and, for mapped
+reports, the generated file again before jumping. The browser shows the
+compiler’s original coordinates and can filter by generated file name. Chromium
+verified the authored jump, an ordinary PHP jump in the same report, and that
+changing the generated file makes the authored jump unavailable.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a

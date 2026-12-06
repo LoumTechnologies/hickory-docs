@@ -151,6 +151,11 @@ struct NativePackageEdit: Decodable {
     }
 }
 
+struct NativeBuildOutput: Decodable, Sendable {
+    let path: String
+    let source_hash: String?
+}
+
 struct NativeBuildDiagnostic: Decodable, Sendable {
     let path: String
     let line: Int
@@ -159,6 +164,8 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
     let code: String
     let message: String
     let source_hash: String?
+
+    var generated_location: NativeBuildOutput? = nil
 
     var hasLocationProof: Bool { source_hash != nil && line > 0 && column > 0 }
     var title: String { "\(path):\(line):\(column) · \(severity) \(code) · \(message)" }
