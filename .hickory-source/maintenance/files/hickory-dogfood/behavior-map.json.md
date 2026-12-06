@@ -59334,6 +59334,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "cv-release-provider-tests"
       ]
     },
+    "examples/continuous-verification-paired-study.md": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/paired-study.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "example",
+      "construction": "entry",
+      "sha256": "443d04ab5898c7d0efb4386be1dc0ee93cfecd484afe94eb5861777883779eb3"
+    },
     "ci/policy.json": {
       "source": ".hickory-source/ci.md"
     },
