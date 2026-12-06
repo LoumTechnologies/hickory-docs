@@ -116,6 +116,15 @@ async fn browser_ui_workload_maps_samples_to_original_typescript_and_literate_so
     assert!(hot["total_calls"].is_null());
     let line = hot["frame"]["line"].as_u64().unwrap().to_string();
     assert_eq!(run["mappings"]["app.ts"][&line]["path"], "app.md");
+    let tree = dispatch(&root, req(json!({"action":"call-tree","id":run["id"],"thread":0})))
+        .await
+        .unwrap();
+    assert!(tree["tree"]["nodes"].as_array().unwrap().iter().any(|node| {
+        node["name"] == "hot"
+            && node["source"]["path"] == "app.md"
+            && node["source"]["line"] == run["mappings"]["app.ts"][&line]["line"]
+    }));
+    assert!(run.get("frame_sources").is_none());
     assert!(
         run["sources"]["app.md"]
             .as_str()

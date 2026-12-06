@@ -75,6 +75,7 @@ pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
             }
         }
     }
+    record.frame_sources.clear();
     let mut value = json!(record);
     value["source_state"] = json!(state);
     value["call_tree_available"] = json!(record.report.as_ref()

@@ -83,19 +83,25 @@ saved author bytes when a generated function maps to a document. If the
 editor holds different text, the workspace can open the file without using
 the recorded line. The optional call tree reads paths for the selected run
 and scope, keeping its caller-specific weights separate from the function
-totals. For a qualified symbol without usable coordinates, offer
+totals. A verified node location uses the same captured-text reveal as a
+function row. For a qualified symbol without usable coordinates, offer
 a separate member search. It starts from the trailing identifier and lets
 the workspace provider present source-current candidates for the user.
 
 <storycode:copy id="f-1b2de125f849-PerformancePanel">
+interface CallSource { path: string; line: number }
 interface ProfileCallTree {
   run: string;
   thread: number;
   unit: string;
-  tree: { nodes: { parent: number | null; name: string; self_weight: number; inclusive_weight: number }[]; truncated: boolean };
+  tree: { nodes: { parent: number | null; name: string; self_weight: number; inclusive_weight: number; source?: CallSource }[]; truncated: boolean };
 }
 
-function CallTreeReading({ value, close }: { value: ProfileCallTree; close: () => void }) {
+function CallTreeReading({ value, close, openSource }: {
+  value: ProfileCallTree;
+  close: () => void;
+  openSource: (source: CallSource) => void;
+}) {
   const [path, setPath] = useState<number[]>([]);
   const [limit, setLimit] = useState(100);
   const follow = (next: number[]) => { setPath(next); setLimit(100); };
@@ -115,11 +121,17 @@ function CallTreeReading({ value, close }: { value: ProfileCallTree; close: () =
     {value.tree.truncated && <p>The call tree reached its path or depth limit. Some branches are omitted.</p>}
     {branches.length === 0 ? <p>No recorded child paths.</p> : <table aria-label="Call path costs">
       <thead><tr><th>Function</th><th>Self ({value.unit})</th><th>Inclusive ({value.unit})</th></tr></thead>
-      <tbody>{branches.slice(0, limit).map(({ node, index }) => <tr key={index}>
-        <td>{parents.has(index) ? <button type="button" className="coverage-link"
-          onClick={() => follow([...path, index])}>{node.name}</button> : node.name}</td>
-        <td>{node.self_weight.toPrecision(5)}</td><td>{node.inclusive_weight.toPrecision(5)}</td>
-      </tr>)}</tbody>
+      <tbody>{branches.slice(0, limit).map(({ node, index }) => {
+        const source = node.source;
+        return <tr key={index}>
+          <td>{parents.has(index) ? <button type="button" className="coverage-link"
+            onClick={() => follow([...path, index])}>{node.name}</button> : node.name}
+            {source && <button type="button" className="coverage-link"
+              aria-label={`Open source for ${node.name}`} onClick={() => openSource(source)}>Open source</button>}
+          </td>
+          <td>{node.self_weight.toPrecision(5)}</td><td>{node.inclusive_weight.toPrecision(5)}</td>
+        </tr>;
+      })}</tbody>
     </table>}
     {branches.length > limit && <button type="button" className="btn"
       onClick={() => setLimit(count => count + 100)}>Show more call paths ({branches.length - limit})</button>}
@@ -172,6 +184,14 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     return () => { live.current = false; operation.current++; historyRequest.current++; };
   }, []);
   const closePanel = () => { operation.current++; wanted.current = null; close(); };
+  const revealCaptured = (target: CallSource, source: string) => {
+    if (!Number.isInteger(target.line) || target.line < 1 || target.line > source.split("\n").length) {
+      setError("The recorded function line is outside its captured source.");
+      return;
+    }
+    closePanel();
+    openLocation(target.path, target.line, undefined, true, source);
+  };
   const [path, setPath] = useState(initialPath), [labels, setLabels] = useState(""), [runs, setRuns] = useState<PerformanceRun[]>([]), [selected, setSelected] = useState<PerformanceRun | null>(null), [thread, setThread] = useState(0);
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState(""), [profile, setProfile] = useState(""), [program, setProgram] = useState("");
   const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [raw, setRaw] = useState(""), [identity, setIdentity] = useState("");
@@ -296,7 +316,13 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
           {scope && <p>Measured weight: {scope.measured_weight.toPrecision(5)} {scope.unit} · interval {scope.interval_start}–{scope.interval_end} {scope.interval_unit} ({scope.clock}) · {scope.aggregation}. {scope.rows.length === 0 ? "No function samples/aggregates; no zero-cost conclusion is supported." : ""}</p>}
           {scope && selected.call_tree_available &&
             (callTree?.run === selected.id && callTree.thread === thread
-              ? <CallTreeReading key={`${selected.id}:${thread}`} value={callTree} close={() => setCallTree(null)} />
+              ? <CallTreeReading key={`${selected.id}:${thread}`} value={callTree} close={() => setCallTree(null)}
+                openSource={location => {
+                  const source = selected.sources[location.path];
+                  if (!selected.source_changed && typeof source === "string" && selected.identity.source_hashes[location.path]) {
+                    revealCaptured(location, source);
+                  }
+                }} />
               : <button type="button" className="btn" disabled={pending}
                 onClick={() => { void showCallTree(selected.id, thread); }}>Show call tree</button>)}
           <label>Filter functions or source<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} /></label>
@@ -307,13 +333,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
               <td><button className="coverage-link" disabled={!target}
                 title={!target ? "This frame has no captured source location." : undefined}
                 onClick={() => {
-                  if (!target) return;
-                  if (target.line > target.source.split("\n").length) {
-                    setError("The recorded function line is outside its captured source.");
-                    return;
-                  }
-                  closePanel();
-                  openLocation(target.path, target.line, undefined, true, target.source);
+                  if (target) revealCaptured(target, target.source);
                 }}>{row.frame.name} · {row.frame.file ?? "native/unresolved"}:{row.frame.line ?? "unknown"}
                 {target?.mapped ? " → document" : target ? "" : " · unresolved source"}</button>
                 {query && searchMember && <button type="button" className="coverage-link"

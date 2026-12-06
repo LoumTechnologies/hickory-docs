@@ -56,7 +56,8 @@ declaration. Reopen the same panel through Search Everywhere and confirm that
 the retained function row preserves the caret after a draft edit.
 Use `--profile-call-tree` to import an owned Speedscope recording with a
 sampled scope and an evented scope. It exercises two callers of the same
-function, a recursive call, and independent self and inclusive weights.
+function, a recursive call, and independent self and inclusive weights. It
+also follows a verified call-tree link and checks a stale draft refusal.
 Use `--profile-firefox-tree` to inspect separate native sample and allocation
 threads from a processed Firefox recording. A missing stack must contribute
 nothing to the displayed caller paths. Use
@@ -690,6 +691,9 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
     output_dir = "dist" if source_map == "dist" else "src"
     assert argv[-2].endswith(f"/{output_dir}/app {{run}}.js"), argv
     assert argv[-1] == "heavy {run}", argv
+    sources = driver.act("performance-tree-sources", id=report["id"], name="hot")
+    expected = {"path": "src/app {run}.js", "line": 1} if source_map == "mismatched" else {"path": path, "line": 3}
+    assert expected in sources, sources
     if source_map == "mismatched":
         driver.act("performance-hotspot", path="src/app {run}.js", hotspot=hotspot)
         assert driver.act("editor-position", path="src/app {run}.js")["head"] == 0
@@ -713,7 +717,7 @@ def check_node_profile(driver, fixture, root, path, source, size, source_map):
         print("PASS: only the measured dist entry and map participate in source freshness")
 
 
-def check_call_tree(driver, root, path, size, firefox):
+def check_call_tree(driver, fixture, root, path, source, size, firefox):
     identity = {
         "collector": "recorded-fixture", "version": "1", "configuration": "scope tree",
         "scope": ".", "source_hashes": {
@@ -722,7 +726,8 @@ def check_call_tree(driver, root, path, size, firefox):
         },
     }
     report = {
-        "shared": {"frames": [{"name": name} for name in ("first", "other", "hot")]},
+        "shared": {"frames": [{"name": "first"}, {"name": "other"},
+                              {"name": "hot", "file": "app.py", "line": 1}]},
         "profiles": [
             {"type": "sampled", "name": "samples", "unit": "seconds", "startValue": 0,
              "endValue": 12, "samples": [[0, 2, 2], [0, 2], [1, 2]], "weights": [2, 3, 7]},
@@ -747,6 +752,17 @@ def check_call_tree(driver, root, path, size, firefox):
     driver.act("performance-import", report=json.dumps(report), identity=identity,
                format="firefox" if firefox else "speedscope")
     driver.act("performance-call-tree", firefox=firefox)
+    if not firefox:
+        driver.act("performance-tree-source")
+        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("def hot"))
+        driver.act("append", path=path, text="\n# unsaved draft\n")
+        draft = driver.act("construction-source", path=path)
+        driver.act("editor-position", path=path, anchor=0, head=0)
+        driver.act("performance-open")
+        driver.act("performance-tree-source", retained=True, stale=True)
+        assert driver.act("editor-position", path=path)["head"] == 0
+        assert driver.act("construction-source", path=path) == draft
+        assert (root/path).read_text() == source
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("editor-size", path=path) == size
     if firefox:
@@ -868,7 +884,7 @@ def main():
                 check_dotnet_profile(driver, root, path, source, size)
                 return
             if profile_tree:
-                check_call_tree(driver, root, path, size, firefox_tree)
+                check_call_tree(driver, fixture, root, path, source, size, firefox_tree)
                 return
             if profile_source:
                 check_profile_source(driver, fixture, root, path, source, size, live_profile)

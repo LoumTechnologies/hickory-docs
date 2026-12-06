@@ -107,7 +107,9 @@ In a V8, Speedscope, or processed Firefox report, choose a measured scope and se
 tree**. Open a function to inspect its children under that caller. Self cost
 belongs to that path's leaf samples or intervals. Inclusive cost includes time
 in its descendants. The same function can appear under multiple callers or
-repeat within a recursive path. Function-only aggregates remain available in
+repeat within a recursive path. **Open source** appears beside a node when its
+recorded frame has a verified source location. An edited draft keeps its caret
+when the captured source differs. Function-only aggregates remain available in
 the function table.
 
 ## C#, Rust and existing profiler reports

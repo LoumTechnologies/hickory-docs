@@ -1589,16 +1589,49 @@ try {
           await expect(tree.getByRole("row", { name: "first 0.0000 5.0000", exact: true })).toBeVisible();
           await expect(tree.getByRole("row", { name: "other 0.0000 7.0000", exact: true })).toBeVisible();
           await tree.getByRole("button", { name: "first", exact: true }).click();
-          await expect(tree.getByRole("row", { name: "hot 3.0000 5.0000", exact: true })).toBeVisible();
+          await expect(tree.getByRole("row", { name: /^hot(?: Open source for hot)? 3\.0000 5\.0000$/ })).toBeVisible();
           await tree.getByRole("button", { name: "hot", exact: true }).click();
-          await expect(tree.getByRole("row", { name: "hot 2.0000 2.0000", exact: true })).toBeVisible();
+          await expect(tree.getByRole("row", { name: /^hot(?: Open source for hot)? 2\.0000 2\.0000$/ })).toBeVisible();
 
           await panel.getByRole("combobox", { name: /Measured thread/ }).selectOption("1");
           await expect(tree).toHaveCount(0);
           await panel.getByRole("button", { name: "Show call tree", exact: true }).click();
           await expect(tree.getByRole("row", { name: "other 1.0000 3.0000", exact: true })).toBeVisible();
           await tree.getByRole("button", { name: "other", exact: true }).click();
-          await expect(tree.getByRole("row", { name: "hot 2.0000 2.0000", exact: true })).toBeVisible();
+          await expect(tree.getByRole("row", { name: /^hot(?: Open source for hot)? 2\.0000 2\.0000$/ })).toBeVisible();
+          break;
+        }
+        case "performance-tree-sources": {
+          value = await page.evaluate(async ({ id, name }) => {
+            const response = await fetch("/api/performance", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "call-tree", id, thread: 0 }),
+            });
+            if (!response.ok) throw Error(await response.text());
+            return (await response.json()).tree.nodes.filter(node => node.name === name).map(node => node.source ?? null);
+          }, { id: request.id, name: request.name });
+          break;
+        }
+        case "performance-tree-source": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          if (request.retained) {
+            await panel.getByRole("navigation", { name: "Profile run history" })
+              .getByRole("button", { name: /import · completed/ }).click();
+          }
+          const scope = panel.getByRole("combobox", { name: /Measured thread/ });
+          await scope.selectOption("0");
+          await panel.getByRole("button", { name: "Show call tree", exact: true }).click();
+          const tree = panel.getByRole("region", { name: "Profile call tree", exact: true });
+          await tree.getByRole("button", { name: "first", exact: true }).click();
+          await tree.getByRole("button", { name: "Open source for hot", exact: true }).click();
+          await panel.waitFor({ state: "detached" });
+          if (request.stale) {
+            const view = page.locator("summary").filter({ hasText: /^View$/ });
+            await view.click();
+            await page.getByRole("status", { name: "Workspace status", exact: true })
+              .getByText("Source changed. Refresh the query before navigating.", { exact: true }).waitFor();
+            await view.click();
+          }
           break;
         }
         case "performance-inspect-project": {

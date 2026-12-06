@@ -61,9 +61,23 @@ struct CallNode {
     name: String,
     self_weight: f64,
     inclusive_weight: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<CallSource>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallSource {
+    pub path: String,
+    pub line: u32,
 }
 
 impl CallTree {
+    pub fn bind_sources(&mut self, mut resolve: impl FnMut(&Frame) -> Option<CallSource>) {
+        for ((_, frame), &index) in &self.by_path {
+            self.nodes[index].source = resolve(frame);
+        }
+    }
+
     fn add(&mut self, stack: &[Frame], weight: f64) -> Result<()> {
         const MAX_NODES: usize = 8_192;
         const MAX_DEPTH: usize = 256;
@@ -88,6 +102,7 @@ impl CallTree {
                     name: frame.name.chars().take(256).collect(),
                     self_weight: 0.,
                     inclusive_weight: 0.,
+                    source: None,
                 });
                 index
             };

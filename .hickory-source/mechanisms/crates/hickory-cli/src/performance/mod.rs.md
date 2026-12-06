@@ -122,6 +122,8 @@ pub struct Record {
     pub source_changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_source_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    frame_sources: BTreeMap<String, hick_profile::CallSource>,
     pub environment: Value,
 }
 </storycode:copy>
@@ -231,6 +233,7 @@ fn fresh(root: &Path, project: &Path, request: &Request, mode: &str) -> Result<R
         error: None,
         source_changed: false,
         additional_source_paths: Vec::new(),
+        frame_sources: BTreeMap::new(),
         environment: json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH}),
     })
 }
@@ -252,7 +255,8 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 let run = store::load(&root, &id)?;
                 let report = run.report.as_ref().context("Profile unavailable; no call paths recorded")?;
                 let scope = report.threads.get(thread).context("Profile scope index unavailable")?;
-                let tree = hick_profile::call_tree(&report.format, &report.raw, thread)?;
+                let mut tree = hick_profile::call_tree(&report.format, &report.raw, thread)?;
+                resolve::bind_tree_sources(&run, scope, &mut tree);
                 Ok(json!({"run": run.id, "thread": thread, "unit": scope.unit, "tree": tree}))
             }).await?
         }

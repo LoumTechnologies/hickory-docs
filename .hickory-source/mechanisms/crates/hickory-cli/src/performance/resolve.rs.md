@@ -133,6 +133,12 @@ entry and any local package map sidecar even if the directory is ignored.
 Only the declared files join the run identity, so other build output stays
 outside the comparison and freshness checks.
 
+Save a bounded link when source binding changes a raw frame's path or line.
+The tree reparses the original stack paths, so use the complete raw frame
+identity to recover its verified source. A retained pre-link profile can
+still link a frame that exactly matches a retained function row and has
+captured source. Function names alone never establish a location.
+
 <storycode:copy id="f-78c84925a5fb-bind">
 const SAVED_MAP_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -209,6 +215,47 @@ fn saved_entry_map(root: &Path, identity: &Identity, entry: &Path) -> Option<(so
     Some((map, base))
 }
 
+fn frame_key(frame: &Frame) -> Option<String> {
+    Some(hash(&serde_json::to_vec(frame).ok()?))
+}
+
+fn remember_frame_source(
+    sources: &mut BTreeMap<String, hick_profile::CallSource>,
+    recorded: &Frame,
+    resolved: &Frame,
+) {
+    if (recorded.file == resolved.file && recorded.line == resolved.line) || sources.len() >= 20_000 {
+        return;
+    }
+    if let (Some(key), Some(path), Some(line)) = (frame_key(recorded), &resolved.file, resolved.line) {
+        sources.insert(key, hick_profile::CallSource { path: path.clone(), line });
+    }
+}
+
+pub(super) fn bind_tree_sources(
+    run: &Record, scope: &hick_profile::Thread, tree: &mut hick_profile::CallTree,
+) {
+    if run.source_changed { return; }
+    let unchanged: std::collections::BTreeSet<_> = scope.rows.iter().map(|row| &row.frame).collect();
+    tree.bind_sources(|frame| {
+        let source = match frame_key(frame).and_then(|key| run.frame_sources.get(&key)) {
+            Some(source) => source.clone(),
+            None if unchanged.contains(frame) => hick_profile::CallSource {
+                path: frame.file.clone()?, line: frame.line?,
+            },
+            None => return None,
+        };
+        let target = run.mappings.get(&source.path).and_then(|lines| lines.get(&source.line));
+        let (path, line) = if let Some(target) = target {
+            (target["path"].as_str()?, u32::try_from(target["line"].as_u64()?).ok()?)
+        } else {
+            (source.path.as_str(), source.line)
+        };
+        (line > 0 && run.sources.contains_key(path) && run.identity.source_hashes.contains_key(path))
+            .then(|| hick_profile::CallSource { path: path.into(), line })
+    });
+}
+
 pub(super) fn map_saved_entry(root: &Path, run: &mut Record, entry: &Path) {
     let Some((map, base)) = saved_entry_map(root, &run.identity, entry) else { return };
     let Some(report) = &mut run.report else { return };
@@ -218,6 +265,7 @@ pub(super) fn map_saved_entry(root: &Path, run: &mut Record, entry: &Path) {
         if paths.len() == 1 && paths[0] == entry
             && let Some(frame) = mapped_frame(root, &run.identity, &row.frame, &map, &base)
         {
+            remember_frame_source(&mut run.frame_sources, &row.frame, &frame);
             row.frame = frame;
         }
     }
@@ -250,6 +298,7 @@ pub(super) fn bind(
                         })
                 };
                 if let Some(frame) = resolved {
+                    remember_frame_source(&mut run.frame_sources, &row.frame, &frame);
                     row.frame = frame;
                 }
                 if let (Some(file), Some(line)) = (&row.frame.file, row.frame.line)
