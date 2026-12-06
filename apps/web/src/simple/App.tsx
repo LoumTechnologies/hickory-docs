@@ -1423,7 +1423,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "pack" | "test" | "restore" | "resolve" | "check-updates" | "update-report") {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "publish" | "pack" | "test" | "restore" | "resolve" | "check-updates" | "update-report", repeatTest?: string) {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
@@ -1463,7 +1463,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
         manifest: file.path,
         workspace_id: actions.workspace,
         manifest_hash: result.manifest_hash,
-        ...(projectCommand && selected !== "" ? {configuration: configurations?.[Number(selected)]} : {}),
+        ...(projectCommand && repeatTest == null && selected !== "" ? {configuration: configurations?.[Number(selected)]} : {}),
+        ...(repeatTest != null ? {repeat_test: repeatTest} : {}),
         ...(projectCommand && action !== "build" ? {operation: action} : {}),
       });
       if (current()) {
@@ -1631,6 +1632,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         panel.current?.hidePopover();
         showTerminalRequest(result.last_test.terminal, result.last_test.title);
       }}>{result.last_test.exit_code == null ? "Last test terminal" : `Last test terminal · exit ${result.last_test.exit_code}`}</button>}
+      {result.can_test && result.last_test?.exit_code != null && <button type="button"
+        disabled={restoring || !actions.saved(file.path)}
+        onClick={() => void startManifestCommand(result, "test", result.last_test?.terminal)}>Rerun last test</button>}
       {(result.can_build || result.can_rebuild || result.can_clean || result.can_publish || result.can_pack || result.can_test) && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>

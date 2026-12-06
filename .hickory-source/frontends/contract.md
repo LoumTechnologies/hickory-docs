@@ -298,6 +298,9 @@ The Projects popover can reopen the last test terminal retained by the
 current engine for the same workspace, manifest path and saved manifest
 revision. It shows the process exit code when available. The receipt
 describes the earlier process, with test verdicts left to the runner output.
+**Rerun last test** starts a fresh suite using the completed run’s selected
+configuration. The engine rejects superseded receipts and checks the saved
+manifest and provider selection again before starting.
 
 Cargo uses the same Projects and Build actions on `Cargo.toml`. Inspection
 reads the authored members and expands their patterns without invoking Cargo.

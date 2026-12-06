@@ -276,7 +276,7 @@ struct NativeProjectMembership: Decodable {
         return manifest_hash
     }
 
-    func buildRequest(manifest: String, workspace: String, selection: Configuration?, operation: NativeProjectOperation = .build) throws -> [String: Any] {
+    func buildRequest(manifest: String, workspace: String, selection: Configuration?, operation: NativeProjectOperation = .build, repeatTest: String? = nil) throws -> [String: Any] {
         guard exactUTF8(workspace_id, workspace), let buildHash else {
             throw EngineError(message: "The saved solution or workspace changed. Reopen Projects.")
         }
@@ -285,6 +285,7 @@ struct NativeProjectMembership: Decodable {
             throw EngineError(message: "\(operation.rawValue.capitalized) is unavailable for this saved manifest.")
         }
         if operation != .build { body["operation"] = operation.rawValue }
+        if let repeatTest { body["repeat_test"] = repeatTest }
         if let selection {
             let actionConfigurations: [Configuration]? = switch operation {
             case .pack: pack_configurations
@@ -520,8 +521,9 @@ struct Engine {
     }
 
     func buildProjectMembers(_ path: String, workspace: String, reading: NativeProjectMembership,
-                             configuration: NativeProjectMembership.Configuration?, operation: NativeProjectOperation = .build) async throws -> String {
-        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration, operation: operation)
+                             configuration: NativeProjectMembership.Configuration?, operation: NativeProjectOperation = .build,
+                             repeatTest: String? = nil) async throws -> String {
+        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration, operation: operation, repeatTest: repeatTest)
         let terminal: TerminalOpened = try await request("POST", "/api/project-members/build", body: body)
         guard terminal.id.utf8.count == 37,
               terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {

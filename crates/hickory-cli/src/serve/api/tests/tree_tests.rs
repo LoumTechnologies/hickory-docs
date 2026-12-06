@@ -81,14 +81,14 @@ fn project_output_replacement_cannot_overlap_compilation() {
     let workspace = "workspace";
     store.remember(BuildRun {
         terminal: "build".into(), manifest: "A.csproj".into(), workspace_id: workspace.into(),
-        operation: ProjectBuildOperation::Build, manifest_hash: String::new(), sources: Some(Arc::new(HashMap::new())),
+        operation: ProjectBuildOperation::Build, manifest_hash: String::new(), test_configuration: None, sources: Some(Arc::new(HashMap::new())),
     });
     assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Clean, |id| id == "build"));
     assert!(!store.operation_conflicts(workspace, ProjectBuildOperation::Build, |_| true));
     assert!(!store.operation_conflicts("other", ProjectBuildOperation::Clean, |_| true));
     store.remember(BuildRun {
         terminal: "clean".into(), manifest: "B.csproj".into(), workspace_id: workspace.into(),
-        operation: ProjectBuildOperation::Clean, manifest_hash: String::new(), sources: None,
+        operation: ProjectBuildOperation::Clean, manifest_hash: String::new(), test_configuration: None, sources: None,
     });
     assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Build, |id| id == "clean"));
     assert!(!store.operation_conflicts(workspace, ProjectBuildOperation::Build, |_| false));
@@ -101,7 +101,7 @@ fn project_output_replacement_cannot_overlap_compilation() {
     };
     store.remember(BuildRun {
         terminal: rebuild.terminal.clone(), manifest: rebuild.manifest.clone(),
-        workspace_id: rebuild.workspace_id.clone(), operation: ProjectBuildOperation::Rebuild, manifest_hash: String::new(),
+        workspace_id: rebuild.workspace_id.clone(), operation: ProjectBuildOperation::Rebuild, manifest_hash: String::new(), test_configuration: None,
         sources: Some(Arc::new(HashMap::new())),
     });
     assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Build, |id| id == "rebuild"));
@@ -116,13 +116,13 @@ fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
     };
     store.remember(BuildRun {
         terminal: query.terminal.clone(), manifest: query.manifest.clone(),
-        workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, manifest_hash: String::new(), sources: Some(Arc::new(HashMap::new())),
+        workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, manifest_hash: String::new(), test_configuration: None, sources: Some(Arc::new(HashMap::new())),
     });
     assert!(store.find(&query).unwrap().sources.is_some());
     for id in 0..8 {
         store.remember(BuildRun {
             terminal: format!("registered-{id}"), manifest: query.manifest.clone(),
-            workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, manifest_hash: String::new(), sources: Some(Arc::new(HashMap::new())),
+            workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, manifest_hash: String::new(), test_configuration: None, sources: Some(Arc::new(HashMap::new())),
         });
     }
     assert!(store.find(&query).unwrap().sources.is_none());
@@ -149,9 +149,14 @@ fn project_test_receipt_matches_the_saved_manifest_and_workspace() {
         store.remember(BuildRun {
             terminal: terminal.into(), workspace_id: workspace.into(), manifest: manifest.into(),
             manifest_hash: manifest_hash.into(), operation, sources: None,
+            test_configuration: (terminal == "latest").then(|| hick_plugins::ProjectBuildConfiguration {
+                configuration: "Release".into(), platform: "Workflow".into(), framework: None,
+            }),
         });
     }
-    assert_eq!(store.latest_test("open", "app/Cargo.toml", "saved").unwrap().terminal, "latest");
+    let latest = store.latest_test("open", "app/Cargo.toml", "saved").unwrap();
+    assert_eq!(latest.terminal, "latest");
+    assert_eq!(latest.test_configuration.as_ref().unwrap().configuration, "Release");
     assert!(store.latest_test("open", "app/Cargo.toml", "updated").is_none());
     assert!(store.latest_test("open", "missing/Cargo.toml", "saved").is_none());
 }

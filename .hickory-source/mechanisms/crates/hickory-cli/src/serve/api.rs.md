@@ -1133,6 +1133,7 @@ pub struct SolutionBuildRequest {
     workspace_id: String,
     manifest_hash: String,
     configuration: Option<hick_plugins::ProjectBuildConfiguration>,
+    repeat_test: Option<String>,
     #[serde(default)]
     operation: ProjectBuildOperation,
 }
@@ -1148,6 +1149,7 @@ struct BuildRun {
     workspace_id: String,
     operation: ProjectBuildOperation,
     manifest_hash: String,
+    test_configuration: Option<hick_plugins::ProjectBuildConfiguration>,
     sources: Option<Arc<HashMap<String, BuildSourceStamp>>>,
 }
 
@@ -1268,6 +1270,9 @@ pub async fn build_project_members(
     State(state): State<LocalState>,
     Json(request): Json<SolutionBuildRequest>,
 ) -> ApiResult<Json<Value>> {
+    if request.repeat_test.is_some() && (request.operation != ProjectBuildOperation::Test || request.configuration.is_some()) {
+        return Err(ApiError::bad_request("Rerun Test uses the previous terminal's configuration."));
+    }
     let guard = GuardedManifestCommand {
         manifest: request.manifest, workspace_id: request.workspace_id, manifest_hash: request.manifest_hash,
     };
@@ -1284,9 +1289,6 @@ pub async fn build_project_members(
         ProjectBuildOperation::Publish => "Publish",
         ProjectBuildOperation::Pack => "Pack",
         ProjectBuildOperation::Test => "Test",
-    };
-    let plan = |root: &std::path::Path, manifest: &std::path::Path, hash: &str| {
-        hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)
     };
     let sources = if request.operation == ProjectBuildOperation::Clean {
         None
@@ -1309,9 +1311,27 @@ pub async fn build_project_members(
     if store.operation_conflicts(&workspace_id, request.operation, |id| terminals.get(id).is_some_and(|terminal| !terminal.output_done())) {
         return Err(ApiError::conflict("These project actions can share build outputs. Wait for the current project command to finish."));
     }
+    let configuration = if let Some(terminal_id) = request.repeat_test.as_deref() {
+        let previous = store.latest_test(&workspace_id, &manifest, &manifest_hash)
+            .filter(|run| run.terminal == terminal_id)
+            .ok_or_else(|| ApiError::conflict("The last test run changed. Reopen Projects before rerunning."))?;
+        if !terminals.get(terminal_id).is_some_and(|session| session.exit_code().is_some()) {
+            return Err(ApiError::conflict("The last test run has no finished process to rerun."));
+        }
+        previous.test_configuration.clone()
+    } else {
+        request.configuration
+    };
+    let plan = |root: &std::path::Path, manifest: &std::path::Path, hash: &str| {
+        hick_plugins::project_members_build_operation(root, manifest, hash, configuration.as_ref(), request.operation)
+    };
     let result = start_manifest_command(state, guard, title, plan)?;
     if let Some(id) = result.0["id"].as_str() {
-        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, operation: request.operation, manifest_hash, sources });
+        store.remember(BuildRun {
+            terminal: id.into(), manifest, workspace_id, operation: request.operation, manifest_hash,
+            test_configuration: if request.operation == ProjectBuildOperation::Test { configuration } else { None },
+            sources,
+        });
     }
     Ok(result)
 }

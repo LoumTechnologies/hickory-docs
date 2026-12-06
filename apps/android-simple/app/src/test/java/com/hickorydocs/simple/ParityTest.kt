@@ -337,6 +337,11 @@ class ParityTest {
             val test = posts.remove()
             assertEquals("test", test.getString("operation"))
             assertEquals("verify", test.getJSONObject("configuration").getString("configuration"))
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null,
+                NativeProjectOperation.TEST, reading.lastTest?.id))
+            val rerun = posts.remove()
+            assertEquals("prior-test", rerun.getString("repeat_test"))
+            assertTrue(!rerun.has("configuration"))
             assertTrue(runCatching {
                 engine.buildProjectMembers(manifest, workspace, reading.copy(canPublish = false), selected,
                     operation = NativeProjectOperation.PUBLISH)

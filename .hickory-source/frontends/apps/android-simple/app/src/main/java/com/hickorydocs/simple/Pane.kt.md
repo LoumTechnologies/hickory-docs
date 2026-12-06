@@ -2949,6 +2949,35 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
         workspace.sourceNavigationEpoch == epoch
     fun saved() = workspace.buffers[node.path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
 
+    fun launchProjectCommand(result: NativeProjectMembership, configuration: NativeBuildConfiguration?,
+                             operation: NativeProjectOperation, repeatTest: String? = null) {
+        if (engine == null || identity == null || building || attempted || pendingEdit != null || !current() || !saved()) return
+        building = true
+        attempted = true
+        failure = null
+        scope.launch {
+            try {
+                if (!current() || !saved()) return@launch
+                val id = engine.buildProjectMembers(node.path, identity, result, configuration, operation, repeatTest)
+                if (current()) {
+                    workspace.terminal.id = id
+                    workspace.terminal.error = ""
+                    if (operation != NativeProjectOperation.CLEAN) {
+                        workspace.watchBuild(engine, identity, node.path, id)
+                    }
+                    workspace.show("terminal")
+                    close()
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (current()) failure = error.message ?: "Could not start the project command."
+            } finally {
+                building = false
+            }
+        }
+    }
+
     LaunchedEffect(engine, identity, epoch, node.path, visible) {
         if (!open() || engine == null || identity == null) return@LaunchedEffect
         try {
@@ -3085,37 +3114,19 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                         }
                         NativeProjectOperation.entries.filter(result::supports).forEach { operation ->
                             TextButton(enabled = !building && !attempted && pendingEdit == null && saved(), onClick = {
-                                if (building || attempted || pendingEdit != null || !saved()) return@TextButton
-                                building = true
-                                attempted = true
-                                failure = null
                                 val configuration = when {
                                     operation == NativeProjectOperation.PACK && result.packConfigurations != null -> packSelection
                                     operation == NativeProjectOperation.TEST && result.testConfigurations != null -> testSelection
                                     else -> selection
                                 }
-                                scope.launch {
-                                    try {
-                                        if (!current() || !saved()) return@launch
-                                        val id = engine.buildProjectMembers(node.path, identity, result, configuration, operation)
-                                        if (current()) {
-                                            workspace.terminal.id = id
-                                            workspace.terminal.error = ""
-                                            if (operation != NativeProjectOperation.CLEAN) {
-                                                workspace.watchBuild(engine, identity, node.path, id)
-                                            }
-                                            workspace.show("terminal")
-                                            close()
-                                        }
-                                    } catch (error: kotlinx.coroutines.CancellationException) {
-                                        throw error
-                                    } catch (error: Exception) {
-                                        if (current()) failure = error.message ?: "Could not confirm solution build."
-                                    } finally {
-                                        building = false
-                                    }
-                                }
+                                launchProjectCommand(result, configuration, operation)
                             }) { Text(operation.label) }
+                        }
+                        result.lastTest?.takeIf { result.canTest && it.exitCode != null }?.let { test ->
+                            TextButton(enabled = !building && !attempted && pendingEdit == null && saved(),
+                                onClick = { launchProjectCommand(result, null, NativeProjectOperation.TEST, test.id) }) {
+                                Text("Rerun last test")
+                            }
                         }
                         if (building) Text("Starting…", fontSize = 12.sp)
                         if (!saved()) Text("Save the manifest before building.", fontSize = 12.sp)

@@ -2239,7 +2239,8 @@ private struct FileProjectsButton: View {
             }
     }
 
-    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?, _ operation: NativeProjectOperation) {
+    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?,
+                                   _ operation: NativeProjectOperation, _ repeatTest: String?) {
         guard !building, !attempted, saved, let engine = workspace.engine,
               let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
         let epoch = workspace.sourceNavigationEpoch
@@ -2255,7 +2256,7 @@ private struct FileProjectsButton: View {
             guard current(), saved else { return }
             do {
                 let id = try await engine.buildProjectMembers(node.path, workspace: identity, reading: reading,
-                                                              configuration: selection, operation: operation)
+                                                              configuration: selection, operation: operation, repeatTest: repeatTest)
                 guard current() else { return }
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
@@ -2290,7 +2291,7 @@ private struct FileProjectReading: View {
     let building: Bool
     let attempted: Bool
     let buildError: String?
-    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?, NativeProjectOperation) -> Void
+    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?, NativeProjectOperation, String?) -> Void
     let close: () -> Void
     @State private var reading: NativeProjectMembership?
     @State private var failure: String?
@@ -2376,8 +2377,12 @@ private struct FileProjectReading: View {
                             case .test where reading.test_configurations != nil: testSelection
                             default: selection
                             }
-                            build(reading, configuration, operation)
+                            build(reading, configuration, operation, nil)
                         }
+                            .disabled(building || attempted || !saved || pendingEdit != nil)
+                    }
+                    if reading.supports(.test), let test = reading.last_test, test.exit_code != nil {
+                        Button("Rerun last test") { build(reading, nil, .test, test.terminal) }
                             .disabled(building || attempted || !saved || pendingEdit != nil)
                     }
                     if building { ProgressView("Starting…") }

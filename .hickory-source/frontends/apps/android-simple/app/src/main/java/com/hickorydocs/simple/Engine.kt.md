@@ -481,7 +481,8 @@ class Engine(address: String) {
     }
 
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
-                                    configuration: NativeBuildConfiguration?, operation: NativeProjectOperation = NativeProjectOperation.BUILD): String {
+                                    configuration: NativeBuildConfiguration?, operation: NativeProjectOperation = NativeProjectOperation.BUILD,
+                                    repeatTest: String? = null): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
         val choices = when (operation) {
             NativeProjectOperation.PACK -> reading.packConfigurations
@@ -493,6 +494,7 @@ class Engine(address: String) {
         check(reading.supports(operation)) { "${operation.label} is unavailable for this saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
         if (operation != NativeProjectOperation.BUILD) body.put("operation", operation.wire)
+        if (repeatTest != null) body.put("repeat_test", repeatTest)
         if (configuration != null) body.put("configuration", JSONObject()
             .put("configuration", configuration.configuration).put("platform", configuration.platform)
             .put("framework", configuration.framework))
