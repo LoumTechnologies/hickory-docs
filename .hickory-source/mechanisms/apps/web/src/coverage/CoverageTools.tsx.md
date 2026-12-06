@@ -25,7 +25,7 @@ import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { coverageCall } from "./client";
 import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
-import type { CoverageComparison, CoverageDiscovery, CoverageRun } from "./types";
+import type { CoverageComparison, CoverageDiscovery, CoverageRun, CoverageTestComparison } from "./types";
 import {coverageSourceNavigation,coverageLanguage,type CoverageSurfaceClient} from "./CoverageSurface";
 import { selectCoverage } from "./selection";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
@@ -70,7 +70,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [caseStatus, setCaseStatus] = useState("");
   const [casePage, setCasePage] = useState(0);
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
-  const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | null>(null);
+  const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | CoverageTestComparison | null>(null);
   const [format, setFormat] = useState("lcov"), [report, setReport] = useState(""), [identity, setIdentity] = useState("");
   const [verdict, setVerdict] = useState("partial"), [notes, setNotes] = useState("");
   const [limit, setLimit] = useState(100);
@@ -136,7 +136,7 @@ Each explicit operation receives a ticket. A newer selection or command retires 
   const comparisonBasis=useRef("");comparisonBasis.current=JSON.stringify([selected?.id,other,metric]);
   const compare=async()=>{
     const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);
-    try {const value=await coverageCall<CoverageComparison>({action:"compare",id:selected?.id,other,metric});if(current(id)&&basis===comparisonBasis.current)setComparison(value);}
+    try {const value=await coverageCall<CoverageComparison | CoverageTestComparison>({action:"compare",id:selected?.id,other,metric});if(current(id)&&basis===comparisonBasis.current)setComparison(value);}
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
 </storycode:copy>
@@ -250,8 +250,14 @@ Retain run/checkpoint history, measurement denominators, branch-data limits, raw
         <button className="btn" onClick={() => {ticket.current++;setPending(false);selectedId.current=null;selectCoverage(null);}}>Clear editor coverage</button>
         <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void choose(selected.id); }}>Reload selected run</button>
         {selected.evidence ? <p><strong>{rows.filter(r => r.count > 0).length} / {rows.length} {selected.identity.collector==="go-coverprofile"?"block-start lines reached":"executable lines covered"}</strong>. {files.some(([, f]) => f.branches !== null) ? `${files.reduce((n, [, f]) => n + (f.branches?.filter(b => b.covered).length ?? 0), 0)} / ${files.reduce((n, [, f]) => n + (f.branches?.length ?? 0), 0)} identified branches covered in files with branch data.` : "Identified branch coverage unavailable; provider aggregates, if any, remain in the raw report."}</p> : <p>Coverage unavailable. This is not zero coverage.</p>}
-        <div className="coverage-controls"><label>Compare with<select value={other} onChange={e => {setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select value={metric} onChange={e => {setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose a second compatible group." : undefined} onClick={() => { void compare(); }}>Compare compatible groups</button></div>
-        {comparison && <div role="status"><p>{selected.source_state !== "current" || runs.find(r => r.id === other)?.source_state !== "current" ? "Historical comparison of compatible recorded sources. " : ""}{comparison.denominator} measured {metric} locations: {comparison.shared.length} shared, {comparison.left_only.length} only selected, {comparison.right_only.length} only other, {comparison.missed.length} missed by both.</p>{(["shared", "left_only", "right_only", "missed"] as const).map(key => <details key={key}><summary>{key.replaceAll("_", " ")} ({comparison[key].length})</summary><pre>{comparison[key].join("\n")}</pre></details>)}</div>}
+        <div className="coverage-controls"><label>Compare with<select value={other} onChange={e => {setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select value={metric} onChange={e => {setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
+        {comparison && "kind" in comparison ? <div role="status">
+          <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
+            {!comparison.same_source && " The runs used different saved sources."}</p>
+          {comparison.changes.length > 0 && <details open><summary>Test outcome differences</summary>
+            <pre>{comparison.changes.map(change => `${change.name} · Other: ${change.other ?? "unobserved"} → Selected: ${change.selected ?? "unobserved"}`).join("\n")}</pre>
+          </details>}
+        </div> : comparison && <div role="status"><p>{selected.source_state !== "current" || runs.find(r => r.id === other)?.source_state !== "current" ? "Historical comparison of compatible recorded sources. " : ""}{comparison.denominator} measured {metric} locations: {comparison.shared.length} shared, {comparison.left_only.length} only selected, {comparison.right_only.length} only other, {comparison.missed.length} missed by both.</p>{(["shared", "left_only", "right_only", "missed"] as const).map(key => <details key={key}><summary>{key.replaceAll("_", " ")} ({comparison[key].length})</summary><pre>{comparison[key].join("\n")}</pre></details>)}</div>}
         <label>Filter executable locations<input value={filter} onChange={e => { setFilter(e.target.value); setLimit(100); }} placeholder="file, covered, uncovered" /></label>
         <table><thead><tr><th>Source / document</th><th>Line</th><th>Count</th><th>State</th></tr></thead><tbody>{filtered.slice(0, limit).map(row => <tr key={`${row.file}:${row.line}`}><td><button className="coverage-link" onClick={() => navigate(row.file, row.line)}>{row.file}{selected.mappings[row.file]?.[row.line] ? " → document" : ""}</button></td><td>{row.line}</td><td>{row.countsAvailable ? row.count : "unavailable"}</td><td>{row.count ? "covered" : "uncovered executable"}</td></tr>)}</tbody></table>
         {filtered.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more ({filtered.length - limit})</button>}

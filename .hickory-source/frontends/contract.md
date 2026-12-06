@@ -85,6 +85,10 @@ whole listing. Large lists render one page at a time after filtering the
 whole listing. Failed-only replay
 uses the whole selected run.
 
+Test outcome comparison pairs unique native case identities from the same
+saved project and runner version. It can compare different saved revisions
+and reports a case missing on one side as unobserved.
+
 A stable discovery listing can link any provider's reported test location to
 its unique saved Markdown author. Competing authors leave the link on the
 generated file.

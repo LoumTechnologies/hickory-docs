@@ -668,6 +668,15 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
     assert_eq!(rerun["status"], "completed", "{rerun}");
     assert_eq!(rerun["tests"].as_array().unwrap().len(), 1);
     assert_eq!(rerun["tests"][0]["id"], "test_app.py::test_rejection");
+    let comparison = dispatch(&root, req(json!({
+        "action":"compare","metric":"tests","id":rerun["id"],"other":failed["id"]
+    }))).await.unwrap();
+    assert_eq!(comparison["same_source"], false);
+    let changes = comparison["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|row| row["id"] == "test_app.py::test_rejection"
+        && row["selected"] == "passed" && row["other"] == "failed"), "{comparison}");
+    assert!(changes.iter().any(|row| row["id"] == "test_app.py::test_positive"
+        && row["selected"].is_null() && row["other"] == "passed"), "{comparison}");
     assert_eq!(rerun["tests"][0]["line"], 5, "{rerun}");
     assert_eq!(rerun["mappings"]["test_app.py"]["5"], json!({"path":"Tests.md","line":8}));
     assert_eq!(

@@ -61,7 +61,7 @@ it("keeps changed or unversioned runner listings readable without positional aut
 <ui:file path="apps/web/src/coverage/CoverageSurface.ts"><ui:paste select="#coverage-surface-navigation"/></ui:file>
 These view witnesses inject the product's own surface adapter to control reply ordering. They prove that a newer selection or a closed surface cannot reinstall old editor coverage, that pending history reads coalesce, and that fresh discovery replaces old result rows. A host navigation refusal keeps the report readable. They do not simulate or certify a third-party test runner.
 
-A large-run witness verifies that only one page renders and that search can find cases from any page. A case filter witness checks the retained status counts and combines exact status with text. It hides all rows and checks that replay still uses the selected run ID.
+A comparison witness labels outcomes missing from one run as unobserved, even across saved revisions. A large-run witness verifies that only one page renders and that search can find cases from any page. A case filter witness checks the retained status counts and combines exact status with text. It hides all rows and checks that replay still uses the selected run ID.
 
 The replay witness compares two historical failures. The stable original can
 be replayed after a later save, while source that changed during the original
@@ -137,6 +137,26 @@ it.each([false, true])("admits historical failures only from stable runs (change
   await screen.findByText(/failed · test_app.py::test_case/);
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
+});
+it("shows test recovery and unobserved cases across saved revisions", async () => {
+  const selected = record("a"), other = record("b");
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[selected, other]};
+    if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,changes:[
+      {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
+      {id:"absent",name:"Other test",selected:null,other:"passed"},
+    ]};
+    return selected;
+  });
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
+  fireEvent.change(await screen.findByLabelText("Compare with"),{target:{value:other.id}});
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"tests"}});
+  fireEvent.click(screen.getByRole("button",{name:"Compare test outcomes"}));
+  expect(await screen.findByText(/The runs used different saved sources/)).toBeTruthy();
+  expect(screen.getByText(/Fixed test · Other: failed → Selected: passed/)).toBeTruthy();
+  expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
+  expect(surface.call).toHaveBeenCalledWith({action:"compare",id:selected.id,other:other.id,metric:"tests"});
 });
 it("pages large runs and searches across the whole case list", async () => {
   const run = record("a");

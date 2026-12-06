@@ -238,6 +238,11 @@ the next declared test. Keep fixture failures as diagnostic rows without a
 source case identity. Check the declared case ordinals independently and
 require a complete plan when setup did not fail.
 
+Test outcomes can be compared across saved edits using unique native case
+identities in the same workspace, project and runner version. A case seen
+in only one run has an unobserved outcome on the other side. Coverage
+comparison keeps its stricter same-source requirement.
+
 VSTest reports failures through TRX. Open the frame belonging to the failed
 test method, skipping assertion helpers and exception messages. Use the
 existing workspace and snapshot checks before exposing a source location.
@@ -452,6 +457,46 @@ fn vstest_failure_location(result: roxmltree::Node<'_, '_>, method: &str) -> Opt
         let line = line.parse().ok()?;
         (line > 0 && Path::new(path).is_absolute()).then(|| (path.into(), line))
     })
+}
+
+pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> Result<Value> {
+    let workspace = crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
+    ensure!(selected.project == other.project && selected.language == other.language
+        && !selected.identity.collector.is_empty()
+        && selected.identity.collector == other.identity.collector
+        && selected.identity.version == other.identity.version,
+        "Test comparison requires the same project and runner version");
+    fn cases<'a>(run: &'a Record, workspace: &str) -> Result<BTreeMap<&'a str, &'a TestResult>> {
+        ensure!(run.workspace_identity_kind.as_deref() == Some("physical-root-v1")
+            && run.workspace_id.as_deref() == Some(workspace), "Original test run workspace is unavailable");
+        ensure!(run.mode == "automated" && matches!(run.status.as_str(), "completed" | "failed")
+            && !run.tests.is_empty(), "Test comparison requires finished automated runs with case results");
+        let mut unique = BTreeMap::new();
+        for test in &run.tests {
+            ensure!(!test.id.is_empty() && unique.insert(test.id.as_str(), test).is_none(),
+                "Test comparison requires unique native case identities");
+        }
+        Ok(unique)
+    }
+    let left = cases(selected, &workspace)?;
+    let right = cases(other, &workspace)?;
+    let ids = left.keys().chain(right.keys()).copied().collect::<std::collections::BTreeSet<_>>();
+    let mut unchanged = 0;
+    let mut changes = Vec::new();
+    for id in ids {
+        let selected_case = left.get(id).copied();
+        let other_case = right.get(id).copied();
+        let selected_status = selected_case.map(|test| &test.status);
+        let other_status = other_case.map(|test| &test.status);
+        if selected_status == other_status {
+            unchanged += 1;
+            continue;
+        }
+        let name = selected_case.or(other_case).and_then(|test| test.runner_name.as_deref()).unwrap_or(id);
+        changes.push(json!({"id":id,"name":name,"selected":selected_status,"other":other_status}));
+    }
+    Ok(json!({"kind":"tests","unchanged":unchanged,"changes":changes,
+        "same_source":selected.identity.source_hashes == other.identity.source_hashes}))
 }
 
 pub(super) fn parse(

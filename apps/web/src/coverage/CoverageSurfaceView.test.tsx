@@ -64,6 +64,26 @@ it.each([false, true])("admits historical failures only from stable runs (change
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
 });
+it("shows test recovery and unobserved cases across saved revisions", async () => {
+  const selected = record("a"), other = record("b");
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[selected, other]};
+    if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,changes:[
+      {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
+      {id:"absent",name:"Other test",selected:null,other:"passed"},
+    ]};
+    return selected;
+  });
+  render(<CoveragePanel close={() => {}} client={surface} />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
+  fireEvent.change(await screen.findByLabelText("Compare with"),{target:{value:other.id}});
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"tests"}});
+  fireEvent.click(screen.getByRole("button",{name:"Compare test outcomes"}));
+  expect(await screen.findByText(/The runs used different saved sources/)).toBeTruthy();
+  expect(screen.getByText(/Fixed test · Other: failed → Selected: passed/)).toBeTruthy();
+  expect(screen.getByText(/Other test · Other: passed → Selected: unobserved/)).toBeTruthy();
+  expect(surface.call).toHaveBeenCalledWith({action:"compare",id:selected.id,other:other.id,metric:"tests"});
+});
 it("pages large runs and searches across the whole case list", async () => {
   const run = record("a");
   run.tests = Array.from({length: 225}, (_, index) => ({

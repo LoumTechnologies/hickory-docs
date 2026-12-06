@@ -43,6 +43,10 @@ export interface CoverageRun {
 
 <storycode:copy id="f-f19aeadf1793-CoverageComparison">
 export interface CoverageComparison { shared: string[]; left_only: string[]; right_only: string[]; missed: string[]; denominator: number }
+export interface CoverageTestComparison {
+  kind: "tests"; unchanged: number; same_source: boolean;
+  changes: {id: string; name: string; selected: string | null; other: string | null}[];
+}
 </storycode:copy>
 
 ### Assemble `apps/web/src/coverage/types.ts`
