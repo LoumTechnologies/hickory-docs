@@ -214,7 +214,7 @@ fn python_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestComman
         .transpose().map_err(|_| anyhow::anyhow!("The Ruff executable path must be UTF-8"))?
         .unwrap_or_else(|| "ruff".into());
     let mut argv = vec![executable];
-    argv.extend(["check", "--no-fix", "--no-cache", "--output-format=concise", "."].map(str::to_owned));
+    argv.extend(["check", "--no-fix", "--no-cache", "--output-format=json-lines", "."].map(str::to_owned));
     Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("NO_COLOR".into(), "1".into())], input: None })
 }
 
@@ -297,19 +297,42 @@ fn python_syntax_path(path: &Path) -> bool {
 }
 
 fn python_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
-    static RUFF: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z][A-Z0-9]*[0-9]+|invalid-syntax):? (.+)$").unwrap()
-    });
-    let lint_rows = output.lines().filter_map(|row| {
-        let record = RUFF.captures(row)?;
-        let path = &record[1];
-        let (line, column) = (record[2].parse().ok()?, record[3].parse().ok()?);
-        if !python_syntax_path(Path::new(path)) || line == 0 || column == 0 { return None; }
-        let code = &record[4];
+    #[derive(serde::Deserialize)]
+    struct Position {
+        row: u32,
+        column: u32,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RuffDiagnostic {
+        filename: String,
+        code: Option<String>,
+        severity: Option<String>,
+        location: Position,
+        end_location: Option<Position>,
+        message: String,
+    }
+
+    let lint_rows = output.lines().filter_map(|line| {
+        let report: RuffDiagnostic = serde_json::from_str(line).ok()?;
+        let Position { row: line, column } = report.location;
+        if !python_syntax_path(Path::new(&report.filename)) || line == 0 || column == 0 { return None; }
+        // Older Ruff releases leave the rule code null for syntax errors
+        // and omit severity altogether.
+        let code = report.code.unwrap_or_else(|| "invalid-syntax".into());
+        let severity = match report.severity.as_deref() {
+            Some("error") => "error",
+            Some("warning") => "warning",
+            Some("info") => "info",
+            _ if code == "invalid-syntax" => "error",
+            _ => "warning",
+        };
+        let end = report.end_location.map(|position| BuildDiagnosticEnd::Position {
+            line: position.row, column: position.column,
+        });
         Some(BuildDiagnostic {
-            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar, end: None,
-            severity: if code == "invalid-syntax" { "error" } else { "warning" }.into(),
-            code: code.into(), message: record[5].into(),
+            path: report.filename, line, column, column_unit: BuildColumnUnit::UnicodeScalar, end,
+            severity: severity.into(), code, message: report.message,
         })
     });
     python_syntax_diagnostics(output).into_iter().chain(lint_rows).take(512).collect()
@@ -340,12 +363,18 @@ fn python_project_analyze_uses_ruff_without_fixes_and_parses_positions() {
     assert!(reading.can_analyze);
     let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
     assert_eq!(plan.cwd, root);
-    assert_eq!(plan.argv, ["ruff", "check", "--no-fix", "--no-cache", "--output-format=concise", "."]);
-    let rows = project_build_diagnostics(manifest,
-        "with spaces.py:1:19: F821 Undefined name `missing`\nFound 1 error.").unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(plan.argv, ["ruff", "check", "--no-fix", "--no-cache", "--output-format=json-lines", "."]);
+    let rows = project_build_diagnostics(manifest, concat!(
+        r#"{"filename":"with spaces.py","code":"F821","location":{"row":1,"column":19},"end_location":{"row":1,"column":26},"message":"Undefined name","severity":"error"}"#,
+        "\n",
+        r#"{"filename":"syntax.py","code":null,"location":{"row":2,"column":1},"end_location":{"row":2,"column":1},"message":"SyntaxError: unexpected EOF"}"#,
+        "\nunrelated terminal output",
+    )).unwrap();
+    assert_eq!(rows.len(), 2);
     assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), ("with spaces.py", 19, "F821"));
     assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
+    assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 1, column: 26 }));
+    assert_eq!((&*rows[1].code, &*rows[1].severity), ("invalid-syntax", "error"));
 }
 
 #[cfg(test)]

@@ -697,7 +697,8 @@ characters. An error in generated Python can also open its authored Markdown.
 
 **Analyze** on `pyproject.toml` runs Ruff with the project’s configuration,
 using the project environment’s executable when available. It disables
-automatic fixes and reports positioned findings in Problems.
+automatic fixes and reports findings with verified source selections in
+Problems when Ruff supplies a valid range.
 
 **Test** on `pyproject.toml`, `pytest.ini`, or `.pytest.ini` runs pytest
 from the selected project directory. It uses the configured uv interpreter
