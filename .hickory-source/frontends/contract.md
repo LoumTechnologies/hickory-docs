@@ -151,6 +151,10 @@ manifest chooses the .NET runner and keeps the requested test scope even
 in a folder with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same
 manifest and requires a fresh run if its saved text changed.
+When several test projects return complete VSTest and Coverlet results,
+the run retains every test result and uses hits from any report for line
+reachability. On files measured by multiple reports, execution counts and
+combined branch totals are unknown. The original reports remain available.
 
 On Unix engine hosts, .NET coverage discovery can link uniquely located
 VSTest cases in a single-target project or solution to their authored

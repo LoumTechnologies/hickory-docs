@@ -344,45 +344,47 @@ async fn collect(
         ensure!(output.code == Some(0), "Collector export failed");
     }
     if let Some(artifacts)=&plan.artifacts{artifacts.check()?;}
-    let mut trx_result=None;
+    let vstest = uses_vstest_coverlet(&record.language) && record.mode == "automated";
+    let mut trx_results = Vec::new();
     if record.mode == "automated" {
-        let result_path = if uses_vstest_coverlet(&record.language) {
-            find_report(plan.report.parent().unwrap(), "results")?.unwrap_or(plan.result.clone())
+        let raw = if vstest {
+            let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
+            trx_results = read_vstest_results(artifacts)?;
+            String::new()
+        } else if let Some(artifacts) = &plan.artifacts {
+            artifacts.read(&plan.result, 16 * 1024 * 1024).unwrap_or_default()
         } else {
-            plan.result.clone()
+            std::fs::read_to_string(&plan.result).unwrap_or_default()
         };
-        let raw = if let Some(artifacts)=&plan.artifacts{artifacts.read(&result_path,16*1024*1024).unwrap_or_default()}else{std::fs::read_to_string(&result_path).unwrap_or_default()};
-        match results::parse(
-            &record.language,
-            &raw,
-            &record.output,
-            &record.metadata,
-            project,
-        ) {
-            Ok(mut tests) => {
-                discovery::source_paths(root, project, &mut tests);
-                if uses_vstest_coverlet(&record.language) || uses_phpunit(&record.language) || uses_minitest_coverage(&record.language) {
-                    for test in &mut tests {
-                        if !test.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path)) {
-                            test.path = None;
-                            test.line = None;
-                        }
-                    }
-                }
-                if uses_bats_kcov(&record.language) {
-                    results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
-                }
-                if let Some(metadata) = &go_files
-                    && scope.check(root).is_ok()
-                    && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, &mut tests)
-                {
-                    tracing::debug!(%error, "Go test declaration links unavailable");
-                }
-                exact::qualify(&record.identity.collector,&mut tests);
-                record.tests = tests;
+        let documents = if vstest { trx_results.iter().map(String::as_str).collect() } else { vec![raw.as_str()] };
+        let mut cases = Vec::new();
+        for document in documents {
+            match results::parse(&record.language, document, &record.output, &record.metadata, project) {
+                Ok(tests) => cases.extend(tests),
+                Err(error) => record.error = Some(format!("Test result import incomplete: {error:#}")),
             }
-            Err(e) => record.error = Some(format!("Test result import incomplete: {e:#}")),
         }
+        let mut tests = cases;
+        discovery::source_paths(root, project, &mut tests);
+        if uses_vstest_coverlet(&record.language) || uses_phpunit(&record.language) || uses_minitest_coverage(&record.language) {
+            for test in &mut tests {
+                if !test.path.as_ref().is_some_and(|path| record.identity.source_hashes.contains_key(path)) {
+                    test.path = None;
+                    test.line = None;
+                }
+            }
+        }
+        if uses_bats_kcov(&record.language) {
+            results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
+        }
+        if let Some(metadata) = &go_files
+            && scope.check(root).is_ok()
+            && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, &mut tests)
+        {
+            tracing::debug!(%error, "Go test declaration links unavailable");
+        }
+        exact::qualify(&record.identity.collector,&mut tests);
+        record.tests = tests;
         if let Some(expected) = &plan.expected_case_ids {
             let actual = record.tests.iter().map(|case| case.id.clone()).collect::<std::collections::BTreeSet<_>>();
             ensure!(actual.len() == record.tests.len() && actual == *expected
@@ -390,44 +392,51 @@ async fn collect(
                 "Exact collector results differ from the selected cases; partial observed results are retained");
         }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}
-        if uses_vstest_coverlet(&record.language){trx_result=Some(raw); }
     }
-    let report = if uses_vstest_coverlet(&record.language) && record.mode == "automated" {
-        let all = find_reports(plan.report.parent().unwrap(), "coverage.cobertura.xml")?;
-        let copies=vstest_logger_copies(plan.report.parent().unwrap(),trx_result.as_deref().context("Native TRX attachment metadata required")?)?;
-        let paths=all.into_iter().filter(|path|!copies.contains(path)).collect::<Vec<_>>();
-        ensure!(
-            paths.len() == 1,
-            "Expected one target's Coverlet report, found {}. Select one project/framework or import reports separately",
-            paths.len()
-        );
-        paths[0].clone()
-    } else if uses_bats_kcov(&record.language) && record.mode == "automated" {
-        // Kcov also exposes a convenience symlink for its report. Read the
-        // one physical collector report through the held artifact directory.
-        let paths = find_reports(&plan.report, "cobertura.xml")?;
-        ensure!(paths.len() == 1, "Expected one physical Kcov report, found {}", paths.len());
-        paths[0].clone()
-    } else {
-        plan.report
+    let bind_report = |raw: &str| -> Result<Evidence> {
+        if scope.check(root).is_err() {
+            Ok(Evidence {
+                identity: record.identity.clone(), report: parse_collector_report(record, &plan.format, raw)?,
+                labels: record.labels.clone(), tests: record.tests.iter().map(|test| test.id.clone()).collect(),
+                attribution: "group".into(),
+            })
+        } else {
+            evidence(root, record, &plan.format, raw, "group", record.labels.clone())
+        }
     };
-    let report = if let Some(dir)=artifact_path {
-        let canonical=report.canonicalize().context("Collector did not write coverage; install/configure its coverage plugin")?;
-        ensure!(canonical.starts_with(dir.canonicalize()?),"Collector report escaped private artifacts");report
-    } else {scope.check(root).map_err(anyhow::Error::msg)?;safe_path(root,&store::relative(root,&report))?};
-    ensure!(
-        std::fs::metadata(&report)?.len() <= 16 * 1024 * 1024,
-        "Coverage report exceeds 16 MiB"
-    );
-    let raw = if let Some(artifacts)=&plan.artifacts{artifacts.read(&report,16*1024*1024)?}else{std::fs::read_to_string(report)?};
-    record.evidence = Some(if scope.check(root).is_err() {Evidence{identity:record.identity.clone(),report:parse_collector_report(record,&plan.format,&raw)?,labels:record.labels.clone(),tests:record.tests.iter().map(|test|test.id.clone()).collect(),attribution:"group".into()}} else {evidence(
-        root,
-        record,
-        &plan.format,
-        &raw,
-        "group",
-        record.labels.clone(),
-    )?});
+    record.evidence = Some(if vstest {
+        ensure!(record.error.is_none(), "VSTest returned incomplete test results");
+        let artifacts = plan.artifacts.as_ref().context("VSTest requires private collector artifacts")?;
+        let reports = vstest_report_paths(artifacts.path(), &trx_results)?;
+        let mut total = 0;
+        let mut measured = Vec::new();
+        for report in reports {
+            let raw = artifacts.read(&report, 16 * 1024 * 1024)?;
+            total += raw.len();
+            ensure!(total <= 32 * 1024 * 1024, "Combined Coverlet reports exceed 32 MiB");
+            measured.push(bind_report(&raw)?);
+        }
+        merge_vstest_evidence(measured)?
+    } else {
+        let report = if uses_bats_kcov(&record.language) && record.mode == "automated" {
+            // Kcov also exposes a convenience symlink for its report. Read the
+            // one physical collector report through the held artifact directory.
+            let paths = find_reports(&plan.report, "cobertura.xml")?;
+            ensure!(paths.len() == 1, "Expected one physical Kcov report, found {}", paths.len());
+            paths[0].clone()
+        } else {
+            plan.report.clone()
+        };
+        let raw = if let Some(artifacts) = &plan.artifacts {
+            artifacts.read(&report, 16 * 1024 * 1024)?
+        } else {
+            scope.check(root).map_err(anyhow::Error::msg)?;
+            let report = safe_path(root, &store::relative(root, &report))?;
+            ensure!(std::fs::metadata(&report)?.len() <= 16 * 1024 * 1024, "Coverage report exceeds 16 MiB");
+            std::fs::read_to_string(report)?
+        };
+        bind_report(&raw)?
+    });
     if scope.check(root).is_ok() {record.mappings = super::mapping::capture(root, record)?;} else {record.source_changed_during_run=true;record.mappings.clear();}
     record.status = if record.mode == "manual" || (output.code == Some(0) && !record.tests.iter().any(|test| test.status == "failed")) {
         "completed"
@@ -462,7 +471,10 @@ fn find_reports(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
 fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<PathBuf>>{
  let document=roxmltree::Document::parse(trx)?;let mut copies=std::collections::BTreeSet::new();let deployments=document.descendants().filter(|node|node.has_tag_name("Deployment")).filter_map(|node|node.attribute("runDeploymentRoot")).collect::<Vec<_>>();ensure!(deployments.len()<=1,"Unknown native TRX deployment scope");let Some(deployment)=deployments.first() else{return Ok(copies)};
  let relative=|value:&str|->Result<PathBuf>{let path=Path::new(value);ensure!(!value.is_empty()&&!path.is_absolute()&&path.components().all(|part|matches!(part,std::path::Component::Normal(_))),"Unsafe native TRX attachment path");Ok(path.to_path_buf())};let base=root.join(relative(deployment)?).join("In");
- for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|uri.to_ascii_lowercase().contains("coverletcodecoverage"))){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().is_some_and(|name|name=="coverage.cobertura.xml"){copies.insert(base.join(path));}}}}
+ for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|uri.to_ascii_lowercase().contains("coverletcodecoverage"))){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+    name == "coverage.cobertura.xml" || name.strip_prefix("coverage.cobertura[").and_then(|tail| tail.strip_suffix("].xml"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+ }) { copies.insert(base.join(path)); }}}}
  Ok(copies)
 }
 #[cfg(test)]mod csharp_copy_tests{
@@ -471,20 +483,93 @@ fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<
  #[test]fn native_attachment_metadata_cannot_escape_private_parent(){for path in ["../foreign/coverage.cobertura.xml","/foreign/coverage.cobertura.xml"]{let trx=format!(r#"<TestRun><Deployment runDeploymentRoot="run"/><Collector uri="CoverletCodeCoverage"><A href="{path}"/></Collector></TestRun>"#);assert!(vstest_logger_copies(Path::new("/private-artifacts"),&trx).is_err());}}
 }
 </storycode:copy>
-<a id="f-6da46651825b-find_report"></a>
-### `find_report`
+### Bind VSTest results to the original coverage reports
+
+Use separate native TRX files so a second test project cannot overwrite the
+first project’s cases. Require their declared attachments to account for
+the measured physical reports and discard logger copies. When two reports
+measure the same source file, a hit in either report proves line reachability.
+The instrumentation may overlap, so preserve native counters and branch
+totals only where a single report measured the file.
 
 <storycode:copy id="f-6da46651825b-find_report">
-fn find_report(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
-    Ok(find_reports(dir, name)?.into_iter().next())
+fn read_vstest_results(artifacts: &commands::PrivateArtifacts) -> Result<Vec<String>> {
+    artifacts.check()?;
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(artifacts.path())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| name.starts_with("hickory_") && name.ends_with(".trx")) {
+            paths.push(entry.path());
+            ensure!(paths.len() <= 128, "Too many VSTest result files");
+        }
+    }
+    ensure!(!paths.is_empty(), "VSTest did not produce any TRX results");
+    paths.sort();
+    let mut total = 0;
+    paths.into_iter().map(|path| {
+        let raw = artifacts.read(&path, 16 * 1024 * 1024)?;
+        total += raw.len();
+        ensure!(total <= 32 * 1024 * 1024, "Combined VSTest results exceed 32 MiB");
+        Ok(raw)
+    }).collect()
+}
+
+fn vstest_report_paths(root: &Path, trx_results: &[String]) -> Result<Vec<PathBuf>> {
+    let mut copies = std::collections::BTreeSet::new();
+    for trx in trx_results {
+        let attachments = vstest_logger_copies(root, trx)?;
+        ensure!(attachments.len() == 1, "Expected one declared Coverlet attachment per VSTest result");
+        copies.extend(attachments);
+    }
+    let mut originals = find_reports(root, "coverage.cobertura.xml")?;
+    originals.retain(|path| !copies.contains(path));
+    ensure!(copies.len() == trx_results.len() && originals.len() == copies.len(),
+        "Native VSTest results and original Coverlet reports do not agree");
+    originals.sort();
+    Ok(originals)
+}
+
+// For overlapping files a hit in any project proves line reachability.
+// Repeated sources can share assembly instrumentation, so neither summed
+// counters nor combined provider branch totals would be authoritative.
+fn merge_vstest_evidence(measured: Vec<Evidence>) -> Result<Evidence> {
+    let mut reports = measured.into_iter();
+    let mut combined = reports.next().context("No measured Coverlet report")?;
+    if reports.len() == 0 { return Ok(combined); }
+    let mut raw = vec![std::mem::take(&mut combined.report.raw)];
+    for evidence in reports {
+        raw.push(evidence.report.raw);
+        for (path, coverage) in evidence.report.files {
+            use std::collections::btree_map::Entry;
+            match combined.report.files.entry(path) {
+                Entry::Vacant(entry) => { entry.insert(coverage); }
+                Entry::Occupied(mut entry) => {
+                    let merged = entry.get_mut();
+                    for count in merged.lines.values_mut() { *count = u64::from(*count > 0); }
+                    for (line, count) in coverage.lines {
+                        let hit = merged.lines.entry(line).or_default();
+                        *hit |= u64::from(count > 0);
+                    }
+                    merged.line_counts = false;
+                    merged.branches = None;
+                    merged.branch_totals.clear();
+                    merged.excluded.retain(|line| coverage.excluded.contains(line));
+                }
+            }
+        }
+    }
+    combined.report.raw = serde_json::to_string(&raw)?;
+    combined.report.format = "cobertura-bundle".into();
+    Ok(combined)
 }
 
 </storycode:copy>
 <a id="f-6da46651825b-browser_checkpoint"></a>
 ### `browser_checkpoint`
 
-Read Istanbul counters from a user's existing Chromium tab. No page mutation.
-The caller supplies a loopback CDP endpoint, never an arbitrary remote URL.
+Read Istanbul counters from a user's existing Chromium tab without changing
+the page. The caller supplies a loopback CDP endpoint.
 
 <storycode:copy id="f-6da46651825b-browser_checkpoint">
 /// Read Istanbul counters from a user's existing Chromium tab. No page mutation.

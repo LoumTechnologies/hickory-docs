@@ -1029,6 +1029,41 @@ async fn solution_filter_coverage_preserves_scope_in_discovery_collection_and_re
 }
 
 #[tokio::test]
+#[ignore = "requires pinned .NET SDK, xUnit, and Coverlet"]
+async fn solution_coverage_combines_line_reachability_across_test_projects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let test_project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include="../Product/Product.csproj"/><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/><PackageReference Include="coverlet.collector" Version="6.0.4"/></ItemGroup></Project>"#;
+    for (name, argument, result) in [("A", 1, 1), ("B", -1, -1)] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join(format!("{name}.csproj")), test_project).unwrap();
+        std::fs::write(root.join(name).join("Case.cs"),
+            format!("using Xunit; public class {name}Case {{ [Fact] public void Check() => Assert.Equal({result}, Product.Value({argument})); }}")).unwrap();
+    }
+    std::fs::create_dir(root.join("Product")).unwrap();
+    std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Product/Product.cs"),
+        "public static class Product\n{\n    public static int Value(int x)\n    {\n        if (x > 0)\n            return 1;\n        return -1;\n    }\n}\n").unwrap();
+    std::fs::write(root.join("All.slnx"), r#"<Solution><Project Path="A/A.csproj"/><Project Path="B/B.csproj"/><Project Path="Product/Product.csproj"/></Solution>"#).unwrap();
+    let started = dispatch(&root, req(json!({"action":"run","path":"All.slnx","language":"csharp"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    let names: std::collections::BTreeSet<_> = run["tests"].as_array().unwrap().iter()
+        .map(|test| test["id"].as_str().unwrap()).collect();
+    assert_eq!(names, std::collections::BTreeSet::from(["ACase.Check", "BCase.Check"]));
+    let report = &run["evidence"]["report"];
+    assert_eq!(report["format"], "cobertura-bundle");
+    let raw: Vec<String> = serde_json::from_str(report["raw"].as_str().unwrap()).unwrap();
+    assert_eq!(raw.len(), 2);
+    let code = &report["files"]["Product/Product.cs"];
+    assert_eq!(code["lines"]["6"], 1);
+    assert_eq!(code["lines"]["7"], 1);
+    assert_eq!(code["line_counts"], false);
+    assert!(code["branches"].is_null());
+    assert!(code["branch_totals"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
 #[ignore = "requires .NET SDK, xUnit, and Coverlet"]
 async fn shared_vstest_coverage_maps_fsharp_and_vb_to_literate_source() {
     let fixtures = [

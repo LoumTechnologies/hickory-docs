@@ -315,7 +315,7 @@ pub(super) fn automated(
                 "--results-directory",
                 &artifacts.to_string_lossy(),
                 "--logger",
-                &format!("trx;LogFileName={result_arg}"),
+                "trx;LogFilePrefix=hickory",
             ]),
             "cobertura",
             "coverlet",
