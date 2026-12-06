@@ -55,6 +55,11 @@ const casesPerPage = 100;
 const maxSelectedCases = 128;
 const dotnetLanguages = ["csharp", "fsharp", "vb"];
 
+function distinctFailure(test: CoverageRun["tests"][number] | undefined) {
+  const failure = test?.failure_location;
+  return test && failure && (failure.path !== test.path || failure.line !== test.line) ? failure : undefined;
+}
+
 type OutcomeFilter = "all" | "failures" | "recoveries" | "other";
 function outcomeChange(change: CoverageTestComparison["changes"][number]): Exclude<OutcomeFilter,"all"> {
   if (change.other === "passed" && change.selected === "failed") return "failures";
@@ -358,13 +363,15 @@ Measurement rows, source ownership and reported results remain separate. Use the
   };
   const canReplayNewFailures = newFailures.length > 0 && newFailures.length <= maxSelectedCases
     && newFailures.every(change => canReplayNewFailure(change.id));
-  const navigateOtherCase = (caseId: string) => {
+  const failureLabel = selected?.language === "go" ? "diagnostic" : "failure";
+  const navigateOtherCase = (caseId: string, kind: "source" | "failure" = "source") => {
     const basis = comparisonBasis.current;
     return reveal(async () => {
       const run = await coverageCall<CoverageRun>({action:"get", id:other});
       const test = run.tests.find(test => test.id === caseId);
-      if (run.id !== other || !test?.path) throw new Error("Source for this test is unavailable in the other run.");
-      return coverageSourceNavigation(run, test.path, test.line);
+      const location = kind === "failure" ? distinctFailure(test) : test;
+      if (run.id !== other || !location?.path) throw new Error("The requested test location is unavailable in the other run.");
+      return coverageSourceNavigation(run, location.path, location.line);
     }, () => comparisonBasis.current === basis);
   };
 </storycode:copy>
@@ -475,6 +482,7 @@ The .NET panel renders the native names first and attaches later source location
             {visibleDifferences.length === 0 && <p role="status">No test outcomes match this filter.</p>}
             <ul>{visibleDifferences.slice(0, differenceLimit).map(change => {
               const test = comparedCases?.get(change.id);
+              const failure = distinctFailure(test);
               return <li key={change.id}>
                 <span>{change.name} · Other: {change.other ?? "unobserved"} → Selected: {change.selected ?? "unobserved"}</span>
                 {test?.path && <button className="coverage-link" disabled={pending}
@@ -483,6 +491,12 @@ The .NET panel renders the native names first and attaches later source location
                 {change.other_has_source && <button className="coverage-link" disabled={pending}
                   aria-label={`Open other source for ${change.name}`}
                   onClick={() => { void navigateOtherCase(change.id); }}>Open other source</button>}
+                {failure && <button className="coverage-link" type="button" disabled={pending}
+                  aria-label={`Open selected ${failureLabel} for ${change.name}`}
+                  onClick={() => { void navigate(failure.path, failure.line); }}>Open selected {failureLabel}</button>}
+                {change.other_has_failure_location && <button className="coverage-link" type="button" disabled={pending}
+                  aria-label={`Open other ${failureLabel} for ${change.name}`}
+                  onClick={() => { void navigateOtherCase(change.id, "failure"); }}>Open other {failureLabel}</button>}
                 {outcomeChange(change) === "failures" && canReplayNewFailure(change.id) &&
                   <button className="btn" type="button" disabled={pending}
                     aria-label={`Rerun new failure ${change.name} with coverage`}
@@ -550,14 +564,14 @@ The .NET panel renders the native names first and attaches later source location
           <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
         {shownCases.map(({test,key})=>{
           const location = test.path ? coverageSourceNavigation(selected,test.path,test.line,discovery) : null;
-          const failure = test.failure_location;
+          const failure = distinctFailure(test);
           const failurePosition = failure ? coverageSourceNavigation(selected,failure.path,failure.line) : null;
           return <details key={key}><summary>{canRunOne(test) && <input type="checkbox"
           aria-label={`Select ${test.runner_name || test.id}${test.path ? ` · ${test.path}` : ""}`}
           checked={selectedCaseIds.includes(test.id)}
           disabled={pending || selectedCaseIds.length >= maxSelectedCases && !selectedCaseIds.includes(test.id)}
           onClick={event => event.stopPropagation()}
-          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}{failure && (failure.path !== test.path || failure.line !== test.line) && <button className="coverage-link" type="button" onClick={() => { void navigate(failure.path,failure.line); }}>
+          onChange={event => toggleCase(test.id, event.target.checked)} />}{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{canRunOne(test)&&<button type="button" disabled={pending} onClick={()=>{void runSelected({case_id:test.id});}}>Run this test with coverage</button>}{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}{failure && <button className="coverage-link" type="button" onClick={() => { void navigate(failure.path,failure.line); }}>
           {failurePosition?.line ? `Open ${selected?.language === "go" ? "test diagnostic" : "failure"} line ${failurePosition.line}`
             : selected?.language === "go" ? "Open test diagnostic file" : "Open failure file"}
         </button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>

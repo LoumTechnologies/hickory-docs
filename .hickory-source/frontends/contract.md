@@ -150,8 +150,8 @@ selection separately. A selected case with no recorded outcome stays
 unobserved.
 Comparisons can span saved revisions and report a case
 missing on one side as unobserved. A changed case can
-open its captured source from either run when that run has a location. Each
-link uses the corresponding run's saved source hash. Timing comparison
+open its captured declaration or failure location from either run.
+Each link uses the corresponding run's saved source hash and author mapping. Timing comparison
 shows the largest elapsed differences first for cases that passed with
 reported timings in both runs.
 

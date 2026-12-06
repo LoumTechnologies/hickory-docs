@@ -770,7 +770,12 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
         }
         let name = selected_case.or(other_case).and_then(|test| test.runner_name.as_deref()).unwrap_or(id);
         changes.push(json!({"id":id,"name":name,"selected":selected_status,"other":other_status,
-            "other_has_source":other_case.is_some_and(|test| test.path.is_some())}));
+            "other_has_source":other_case.is_some_and(|test| test.path.is_some()),
+            "other_has_failure_location":other_case.is_some_and(|test| {
+                test.failure_location.as_ref().is_some_and(|location| {
+                    test.path.as_deref() != Some(&location.path) || test.line != Some(location.line)
+                })
+            })}));
     }
     timings.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(right.1)));
     let timings = timings.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>();

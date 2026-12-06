@@ -1219,7 +1219,8 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
     assert_eq!(comparison["same_source"], false);
     let changes = comparison["changes"].as_array().unwrap();
     assert!(changes.iter().any(|row| row["id"] == "test_app.py::test_rejection"
-        && row["selected"] == "passed" && row["other"] == "failed"), "{comparison}");
+        && row["selected"] == "passed" && row["other"] == "failed"
+        && row["other_has_failure_location"] == true), "{comparison}");
     assert_eq!(comparison["outside_selection"], 1, "{comparison}");
     assert_eq!(changes.len(), 1, "{comparison}");
     assert_eq!(rerun["tests"][0]["line"], 5, "{rerun}");

@@ -16,7 +16,7 @@ export interface CoverageComparison { shared: string[]; left_only: string[]; rig
 export interface CoverageTestComparison {
   kind: "tests"; unchanged: number; same_source: boolean; outside_selection?: number;
   timings?: { measured: number; changes: {id: string; name: string; selected_ms: number; other_ms: number}[] };
-  changes: {id: string; name: string; selected: string | null; other: string | null; other_has_source?: boolean}[];
+  changes: {id: string; name: string; selected: string | null; other: string | null; other_has_source?: boolean; other_has_failure_location?: boolean}[];
 }
 export interface CoverageDiscovery {
   version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;manifest?:string|null;language:string;discovery:"runner"|"source";can_run_cases?:boolean;case_selection?:"mtp-uid"|null;

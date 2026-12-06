@@ -297,17 +297,26 @@ it.each([["python","failure"], ["go","test diagnostic"], ["csharp","failure"]])(
 });
 it("shows test recovery and unobserved cases across saved revisions", async () => {
   const selected = record("a"), other = record("b");
-  selected.tests = [{id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]}];
-  selected.mappings = {"app.py":{1:{path:"Tests.md",line:7}}};
+  selected.tests = [
+    {id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]},
+    {id:"regression",status:"failed",output:"",path:null,line:null,labels:[],failure_location:{path:"helper.py",line:3}},
+  ];
+  selected.mappings = {"app.py":{1:{path:"Tests.md",line:7}},"helper.py":{3:{path:"Helpers.md",line:9}}};
   selected.identity.source_hashes["Tests.md"] = "b".repeat(64);
-  other.tests = [{id:"absent",status:"passed",output:"",path:"app.py",line:2,labels:[]}];
+  selected.identity.source_hashes["Helpers.md"] = "d".repeat(64);
+  other.tests = [
+    {id:"absent",status:"passed",output:"",path:"app.py",line:2,labels:[]},
+    {id:"fixed",status:"failed",output:"",path:null,line:null,labels:[],failure_location:{path:"helper.py",line:3}},
+  ];
+  other.mappings = {"helper.py":{3:{path:"Helpers.md",line:8}}};
+  other.identity.source_hashes["Helpers.md"] = "e".repeat(64);
   other.identity.source_hashes["app.py"] = "c".repeat(64);
   let delayed: Promise<CoverageRun> | undefined;
   const surface = client(async body => {
     if (body.action === "list") return {runs:[selected, other]};
     if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,
       timings:{measured:1,changes:[{id:"timed",name:"Timed test",selected_ms:145,other_ms:25}]},changes:[
-      {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
+      {id:"fixed",name:"Fixed test",selected:"passed",other:"failed",other_has_failure_location:true},
       {id:"absent",name:"Other test",selected:null,other:"passed",other_has_source:true},
       {id:"regression",name:"Regression test",selected:"failed",other:"passed"},
       {id:"not-compared",name:"Previously skipped test",selected:"failed",other:"skipped"},
@@ -351,10 +360,20 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
     expect.objectContaining({path:"app.py",line:2,sourceHash:"c".repeat(64),runId:other.id}),
     expect.any(Function),
   ));
+  fireEvent.click(screen.getByRole("button",{name:"Open selected failure for Regression test"}));
+  await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({path:"Helpers.md",line:9,sourceHash:"d".repeat(64),runId:selected.id}),
+    expect.any(Function),
+  ));
+  fireEvent.click(screen.getByRole("button",{name:"Open other failure for Fixed test"}));
+  await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({path:"Helpers.md",line:8,sourceHash:"e".repeat(64),runId:other.id}),
+    expect.any(Function),
+  ));
   const held = deferred<CoverageRun>();
   delayed = held.promise;
   surface.navigate.mockClear();
-  fireEvent.click(screen.getByRole("button",{name:"Open other source for Other test"}));
+  fireEvent.click(screen.getByRole("button",{name:"Open other failure for Fixed test"}));
   fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"line"}});
   fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"tests"}});
   await act(async () => { held.resolve(other); await held.promise; });
