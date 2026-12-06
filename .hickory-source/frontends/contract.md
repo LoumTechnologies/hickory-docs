@@ -178,10 +178,11 @@ in conventional Gradle or Maven test source sets offer saved-source Run by
 method filter or owning project. Gradle subprojects use their own test task
 from the identified root. Maven uses the nearest owning POM and Surefire
 without traversing sibling modules.
-On Unix, a selected method in a saved Maven project can use Test Debug with
-the installed Java adapter. Surefire runs the selected method in a suspended
-fork on loopback, and the debugger rechecks the saved source and POM before
-attaching. Stop releases the owned Maven run.
+On Unix, a selected method in a saved Maven or Gradle project can use Test
+Debug with the installed Java adapter. The build tool suspends the selected
+test JVM on loopback. The debugger checks the saved source and owning build
+files before attaching. Gradle uses an isolated init script and an owned
+single-use daemon for its selected test task. Stop releases the owned run.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

@@ -50,12 +50,15 @@ pub(crate) struct TestLaunch {
 
 Plain tests run in their source-side project. Compiler outputs are materialized only in an owned scratch runtime. Keep compiler origin roots independent from the chosen observed author, use the provider module launch, and recheck every saved contributor after adapter preparation. The existing registry retains Stop, scope and cleanup authority.
 
-A selected Maven method uses the existing Surefire filter in a forked JVM.
+A selected JVM method uses its existing Surefire or Gradle filter in a forked JVM.
+Gradle receives an isolated init script for the selected Test task and uses a
+single-use daemon. If that daemon starts its own Unix group, the engine checks
+its parent against the owned Gradle client before accepting or stopping it.
 The JDWP callback supplies the dynamic loopback port through a private
 handoff file. The engine verifies the callback's JVM still belongs to the
 owned Maven process group, then rechecks the selected POM and saved sources
 before configuring breakpoints. The retained debugger owns the Maven group
-and the Java adapter host until Stop or cleanup.
+or Gradle runner and the Java adapter host until Stop or cleanup.
 
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
@@ -96,9 +99,9 @@ pub(crate) async fn start_test_with_sources(
     )
     .map_err(anyhow::Error::msg)?;
     #[cfg(unix)]
-    if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::MavenJvm { .. })) {
-        anyhow::ensure!(scratch.is_none(), "Maven test Debug requires a saved physical project");
-        return start_maven_jvm_test(registry, &launch, plan, Arc::new(mapping), sources, on_build).await;
+    if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. })) {
+        anyhow::ensure!(scratch.is_none(), "JVM test Debug requires a saved physical project");
+        return start_jvm_test(registry, &launch, plan, Arc::new(mapping), sources, on_build).await;
     }
     // Discover against the source-side project environment, including a
     // generated target whose host path does not exist. Language selection
@@ -214,7 +217,7 @@ pub(crate) async fn start_test_with_sources(
     registry.register(session, scratch, statuses).await
 }
 #[cfg(unix)]
-async fn start_maven_jvm_test(
+async fn start_jvm_test(
     registry: &Registry,
     launch: &TestLaunch,
     plan: hick_plugins::testing::TestDebugCommand,
@@ -223,8 +226,8 @@ async fn start_maven_jvm_test(
     on_build: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
     use hick_plugins::testing::TestDebugPreparation;
-    let Some(TestDebugPreparation::MavenJvm { command, source_root, .. }) = plan.preparation else {
-        anyhow::bail!("Missing Maven JVM test preparation");
+    let Some(TestDebugPreparation::Jvm { driver, command, source_root }) = plan.preparation else {
+        anyhow::bail!("Missing JVM test preparation");
     };
     let current = || -> Result<()> {
         require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
@@ -241,8 +244,8 @@ async fn start_maven_jvm_test(
         &plan.program, &plan.cwd, &launch.workspace, &source_root, on_build,
     ).await?;
     current()?;
-    on_build(BuildOutput::Note("Starting the selected Surefire method in a suspended JVM".into()));
-    let (port, mut runner) = MavenJvmRunner::start(command, on_build).await?;
+    on_build(BuildOutput::Note(format!("Starting the selected {} test in a suspended JVM", plan.framework)));
+    let (port, mut runner) = JvmTestRunner::start(command, driver, on_build).await?;
     current()?;
     runner.check_host()?;
     let runtime = Launch {
@@ -260,23 +263,37 @@ async fn start_maven_jvm_test(
 }
 
 #[cfg(unix)]
-struct MavenJvmRunner {
+struct JvmTestRunner {
     process: TestProcess,
     host: u32,
     output: tokio::task::JoinHandle<()>,
+    gradle_daemon_record: Option<PathBuf>,
     _handoff: tempfile::TempDir,
 }
 #[cfg(unix)]
-impl Drop for MavenJvmRunner {
-    fn drop(&mut self) { self.output.abort(); }
+impl Drop for JvmTestRunner {
+    fn drop(&mut self) {
+        self.output.abort();
+        if let Some(record) = &self.gradle_daemon_record
+            && let Ok(group) = owned_gradle_group(record, self.process.pid)
+            && group != self.process.pid as i32
+        {
+            // A single-use Gradle daemon starts a separate session. Keep
+            // the client alive while verifying the daemon's parent and
+            // removing its test worker group.
+            unsafe { libc::kill(-group, libc::SIGKILL); }
+        }
+    }
 }
 
 #[cfg(unix)]
-impl MavenJvmRunner {
+impl JvmTestRunner {
     async fn start(
         command: hick_plugins::testing::TestCommand,
+        driver: hick_plugins::testing::JvmTestDriver,
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(std::num::NonZeroU16, Self)> {
+        use hick_plugins::testing::JvmTestDriver;
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let handoff = tempfile::tempdir()?;
@@ -293,18 +310,33 @@ mv "$0.tmp" "$0.record"
 "#)?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
         let record = helper.with_extension("record");
-        let option = format!(
-            "-Dmaven.surefire.debug=-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0,launch={helper_path}"
+        let agent = format!(
+            "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0,launch={helper_path}"
         );
-        let (program, arguments) = command.argv.split_first().context("Missing Maven test command")?;
-        let mut child = tokio::process::Command::new(program).args(arguments).arg(option)
+        let (extra, gradle_daemon_record) = match driver {
+            JvmTestDriver::Maven { .. } => (vec![format!("-Dmaven.surefire.debug={agent}")], None),
+            JvmTestDriver::Gradle { task, .. } => {
+                let daemon = handoff.path().join("gradle.pid");
+                let init = write_gradle_test_debug_init(handoff.path())?;
+                let options = vec![
+                    "--no-daemon".into(), "--no-configuration-cache".into(),
+                    "--init-script".into(), init.to_str().context("Non-UTF-8 Gradle init script path")?.into(),
+                    format!("-Dhickory.testDebug.task={task}"),
+                    format!("-Dhickory.testDebug.agent={agent}"),
+                    format!("-Dhickory.testDebug.daemon={}", daemon.display()),
+                ];
+                (options, Some(daemon))
+            }
+        };
+        let (program, arguments) = command.argv.split_first().context("Missing JVM test command")?;
+        let mut child = tokio::process::Command::new(program).args(extra).args(arguments)
             .current_dir(command.cwd)
             .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped()).kill_on_drop(true).process_group(0)
-            .spawn().context("Starting the selected Maven test")?;
-        let pid = child.id().context("Missing Maven runner process ID")?;
-        let mut stdout = BufReader::new(child.stdout.take().context("Missing Surefire output")?);
-        let mut process = TestProcess { child, pid };
+            .spawn().context("Starting the selected JVM test")?;
+        let pid = child.id().context("Missing test runner process ID")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("Missing JVM test runner output")?);
+        let process = TestProcess { child, pid };
         let (sender, mut lines) = tokio::sync::mpsc::channel(64);
         let output = tokio::spawn(async move {
             let mut line = Vec::new();
@@ -316,39 +348,85 @@ mv "$0.tmp" "$0.record"
                 }
             }
         });
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let mut runner = Self { process, host: 0, output, gradle_daemon_record, _handoff: handoff };
+        let (host, port) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
                 while let Ok(line) = lines.try_recv() { on_build(BuildOutput::Out(line)); }
                 match std::fs::read_to_string(&record) {
-                    Ok(text) => return parse_maven_jdwp_record(&text),
+                    Ok(text) => return parse_jdwp_record(&text),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                anyhow::ensure!(process.child.try_wait()?.is_none(), "Surefire ended without starting a suspended JVM");
+                anyhow::ensure!(runner.process.child.try_wait()?.is_none(), "The test runner ended before starting a suspended JVM");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-        }).await.context("Surefire did not start a suspended test JVM in time").and_then(|value| value);
-        let (host, port) = match admitted {
-            Ok(pair) => pair,
-            Err(error) => { output.abort(); return Err(error); }
-        };
-        let mut runner = Self { process, host, output, _handoff: handoff };
+        }).await.context("The test runner did not start a suspended JVM in time")??;
+        runner.host = host;
         runner.check_host()?;
         Ok((port, runner))
     }
 
     fn check_host(&mut self) -> Result<()> {
         let host = i32::try_from(self.host).context("JVM process ID is out of range")?;
-        let group = i32::try_from(self.process.pid).context("Maven process group is out of range")?;
-        anyhow::ensure!(host > 0 && host != group && self.process.child.try_wait()?.is_none()
-            && unsafe { libc::getpgid(host) } == group,
-            "The test JVM is not a live member of the owned Maven process group");
+        anyhow::ensure!(self.process.child.try_wait()?.is_none(), "The JVM test runner is no longer live");
+        let group = match &self.gradle_daemon_record {
+            Some(record) => owned_gradle_group(record, self.process.pid)?,
+            None => i32::try_from(self.process.pid).context("Maven process group is out of range")?,
+        };
+        anyhow::ensure!(host > 0 && host != group && unsafe { libc::getpgid(host) } == group,
+            "The test JVM is not a live member of the owned test process group");
         Ok(())
     }
 }
 
 #[cfg(unix)]
-fn parse_maven_jdwp_record(text: &str) -> Result<(u32, std::num::NonZeroU16)> {
+fn write_gradle_test_debug_init(directory: &Path) -> Result<PathBuf> {
+    let path = directory.join("test-debug.gradle");
+    std::fs::write(&path, r#"
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+def daemon = new File(System.getProperty('hickory.testDebug.daemon')).toPath()
+def temp = Files.createTempFile(daemon.parent, 'daemon-', '.tmp')
+Files.writeString(temp, Long.toString(ProcessHandle.current().pid()))
+Files.move(temp, daemon, StandardCopyOption.ATOMIC_MOVE)
+
+gradle.projectsEvaluated {
+    def target = gradle.rootProject.tasks.getByPath(System.getProperty('hickory.testDebug.task'))
+    if (!(target instanceof org.gradle.api.tasks.testing.Test)) {
+        throw new GradleException('The selected task is not a Gradle Test task')
+    }
+    target.outputs.upToDateWhen { false }
+    target.outputs.doNotCacheIf('Hickory Test Debug') { true }
+    target.debug = false
+    target.maxParallelForks = 1
+    target.forkEvery = 0
+    target.jvmArgs(System.getProperty('hickory.testDebug.agent'))
+}
+"#)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn owned_gradle_group(record: &Path, client: u32) -> Result<i32> {
+    let daemon: i32 = std::fs::read_to_string(record)?.trim().parse()?;
+    let client = i32::try_from(client)?;
+    anyhow::ensure!(daemon > 1 && unsafe { libc::getpgid(daemon) } == daemon,
+        "Gradle did not identify an active process group");
+    if daemon != client {
+        // The single-use launcher daemon may create its own Unix session.
+        // Check the OS parent, not just a PID written by the init script.
+        let result = std::process::Command::new("ps")
+            .args(["-p", &daemon.to_string(), "-o", "ppid="]).output()?;
+        let parent = std::str::from_utf8(&result.stdout)?.trim().parse::<i32>()?;
+        anyhow::ensure!(result.status.success() && parent == client,
+            "The Gradle daemon is not a child of the owned test runner");
+    }
+    Ok(daemon)
+}
+
+#[cfg(unix)]
+fn parse_jdwp_record(text: &str) -> Result<(u32, std::num::NonZeroU16)> {
     let mut fields = text.lines();
     let host = fields.next().context("Missing JVM process ID")?.parse()?;
     anyhow::ensure!(fields.next() == Some("dt_socket"), "Unexpected JVM transport");
@@ -637,22 +715,43 @@ mod owned_runner_witness {
 
     #[test]
     fn maven_jdwp_handoff_requires_exact_worker_coordinates() {
-        let (pid, port) = parse_maven_jdwp_record("321\ndt_socket\n54217\n").unwrap();
+        let (pid, port) = parse_jdwp_record("321\ndt_socket\n54217\n").unwrap();
         assert_eq!((pid, port.get()), (321, 54217));
-        assert!(parse_maven_jdwp_record("321\ndt_socket\n0\n").is_err());
-        assert!(parse_maven_jdwp_record("321\ndt_shmem\n54217\n").is_err());
-        assert!(parse_maven_jdwp_record("321\ndt_socket\n54217\nextra\n").is_err());
+        assert!(parse_jdwp_record("321\ndt_socket\n0\n").is_err());
+        assert!(parse_jdwp_record("321\ndt_shmem\n54217\n").is_err());
+        assert!(parse_jdwp_record("321\ndt_socket\n54217\nextra\n").is_err());
     }
 
     #[tokio::test]
     #[ignore = "requires the Java debug adapter, Maven, and an installed JUnit fixture"]
     async fn live_maven_junit_debug_stops_at_the_saved_method() {
         let workspace = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
-        maven_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen").await;
-        maven_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen").await;
+        jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "maven-surefire").await;
+        jvm_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "maven-surefire").await;
     }
 
-    async fn maven_junit_stop(workspace: &Path, path: &str, selected: &str) {
+    #[tokio::test]
+    async fn gradle_daemon_group_requires_the_owned_runner_as_parent() {
+        let handoff = tempfile::tempdir().unwrap();
+        let record = handoff.path().join("gradle.pid");
+        let mut daemon = tokio::process::Command::new("sleep").arg("20")
+            .kill_on_drop(true).process_group(0).spawn().unwrap();
+        let pid = daemon.id().unwrap();
+        std::fs::write(&record, pid.to_string()).unwrap();
+        assert_eq!(owned_gradle_group(&record, std::process::id()).unwrap(), pid as i32);
+        assert!(owned_gradle_group(&record, 1).unwrap_err().to_string().contains("not a child"));
+        daemon.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Java debug adapter, Gradle, and a saved JUnit fixture"]
+    async fn live_gradle_junit_debug_stops_at_the_saved_method() {
+        let workspace = PathBuf::from(std::env::var_os("HICK_GRADLE_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        jvm_junit_stop(&workspace, "app/src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "gradle").await;
+        jvm_junit_stop(&workspace, "app/src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "gradle").await;
+    }
+
+    async fn jvm_junit_stop(workspace: &Path, path: &str, selected: &str, framework: &str) {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
         let document = workspace.join(path);
         let source = std::fs::read_to_string(&document).unwrap();
@@ -668,7 +767,11 @@ mod owned_runner_witness {
         };
         let admitted = crate::serve::test_debug::admit(workspace, &request).unwrap();
         assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
-        assert_eq!(admitted.plan.framework, "maven-surefire");
+        assert_eq!(admitted.plan.framework, framework);
+        if framework == "gradle" {
+            assert!(admitted.launch.expected_sources.contains_key("settings.gradle"));
+            assert!(admitted.launch.expected_sources.contains_key("app/build.gradle"));
+        }
         let sources = [hick_dap::SourceBreakpoints {
             source: String::new(), source_hash: None, document,
             breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],

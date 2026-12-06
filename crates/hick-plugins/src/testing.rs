@@ -84,8 +84,14 @@ pub type DebugPlanner = fn(&Path, &Path, &str,Option<&Path>) -> Result<TestDebug
 pub enum TestDebugPreparation {
     RustCargo { filter: String },
     DotnetVSTest { project: PathBuf },
-    MavenJvm { pom: PathBuf, command: TestCommand, source_root: PathBuf },
+    Jvm { driver: JvmTestDriver, command: TestCommand, source_root: PathBuf },
 }
+#[derive(Debug)]
+pub enum JvmTestDriver {
+    Maven { pom: PathBuf },
+    Gradle { settings: PathBuf, script: PathBuf, task: String },
+}
+
 /// Read-only typed preparation; only the debugger registry executes it.
 #[derive(Debug)]
 pub struct TestDebugCommand {

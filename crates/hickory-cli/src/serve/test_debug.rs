@@ -157,16 +157,23 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
     let mut runtime_manifest = constructed_manifest.as_ref()
         .and_then(|result| result.as_ref().ok()).cloned();
     if scan.debug_state.is_some() && provider.as_ref().is_ok_and(|plan| {
-        matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::MavenJvm { .. }))
+        matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. }))
     }) {
-        return Err(ApiError::unprocessable("Maven test Debug currently requires a saved physical project"));
+        return Err(ApiError::unprocessable("JVM test Debug currently requires a saved physical project"));
     }
     if constructed_manifest.is_none() && let Ok(plan) = &provider {
-        use hick_plugins::testing::TestDebugPreparation;
+        use hick_plugins::testing::{JvmTestDriver, TestDebugPreparation};
         let manifest = match &plan.preparation {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
-            Some(TestDebugPreparation::MavenJvm { pom, .. }) => Some((pom.clone(), true)),
+            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom }, .. }) => Some((pom.clone(), true)),
+            Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Gradle { settings, script, .. }, .. }) => {
+                for path in [settings, script] {
+                    let (relative, hash) = saved_test_manifest(&root, path, &request.analysis.sources)?;
+                    runtime_sources.insert(relative, hash);
+                }
+                None
+            }
             None => None,
         };
         if let Some((path, rust)) = manifest {

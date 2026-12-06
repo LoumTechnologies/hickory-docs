@@ -514,39 +514,46 @@ fn jvm_test_debug(
 
 fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestDebugCommand> {
     use anyhow::{Context, ensure};
-    ensure!(cfg!(unix), "Maven test debugging currently requires a Unix runner");
-    ensure!(!name.is_empty(), "Choose a JUnit method filter to debug with Maven");
-    let JvmTestOwner::Maven(pom) = jvm_test_owner(root, file)? else {
-        anyhow::bail!("Gradle test Debug is unavailable; the source test can still Run");
-    };
-    let mut command = plan_jvm_test(root, file, name)?;
+    use crate::testing::JvmTestDriver;
+    ensure!(cfg!(unix), "JVM test debugging currently requires a Unix runner");
+    ensure!(!name.is_empty(), "Choose a JUnit method filter to debug");
+    let (mut command, driver) = plan_jvm_test(root, file, name)?;
     let cwd = command.cwd.clone();
-    let source_root = cwd.join(match file.extension().and_then(|extension| extension.to_str()) {
+    let (module, title, framework) = match &driver {
+        JvmTestDriver::Maven { pom } => {
+            command.argv.extend(["-DforkCount=1".into(), "-DreuseForks=true".into()]);
+            (pom, format!("Debug Maven test: {name}"), "maven-surefire")
+        }
+        JvmTestDriver::Gradle { script, .. } => {
+            (script, format!("Debug Gradle test: {name}"), "gradle")
+        }
+    };
+    let module = module.parent().context("Missing JVM test project directory")?;
+    let source_root = module.join(match file.extension().and_then(|extension| extension.to_str()) {
         Some("java") => "src/test/java",
         Some("kt") => "src/test/kotlin",
         _ => anyhow::bail!("Choose a Java or Kotlin test file"),
     });
     ensure!(file.strip_prefix(&source_root).is_ok(), "The test source is outside its JVM test source set");
-    command.argv.extend([
-        "-DforkCount=1".into(),
-        "-DreuseForks=true".into(),
-    ]);
     Ok(crate::testing::TestDebugCommand {
-        title: format!("Debug Maven test: {name}"),
+        title,
         cwd,
         program: file.canonicalize().context("The saved JVM test source is unavailable")?,
         launch: serde_json::json!({}),
-        framework: "maven-surefire",
-        preparation: Some(crate::testing::TestDebugPreparation::MavenJvm { pom, command, source_root }),
+        framework,
+        preparation: Some(crate::testing::TestDebugPreparation::Jvm { driver, command, source_root }),
     })
 }
 
 fn jvm_test_command(root: &Path, file: &Path, name: &str) -> Result<crate::testing::TestCommand, String> {
-    plan_jvm_test(root, file, name).map_err(|error| format!("{error:#}"))
+    plan_jvm_test(root, file, name).map(|(command, _)| command).map_err(|error| format!("{error:#}"))
 }
 
-fn plan_jvm_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+fn plan_jvm_test(root: &Path, file: &Path, name: &str)
+    -> anyhow::Result<(crate::testing::TestCommand, crate::testing::JvmTestDriver)>
+{
     use anyhow::{Context, ensure};
+    use crate::testing::JvmTestDriver;
     let source_path = file.strip_prefix(root)?;
     let (_, source) = crate::read_project_manifest(root, source_path)?;
     let (language, source_set) = match file.extension().and_then(|extension| extension.to_str()) {
@@ -568,7 +575,7 @@ fn plan_jvm_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::
     ensure!(file.strip_prefix(directory)?.starts_with(source_set),
         "Choose a test in the owning project's {source_set} source set");
     match owner {
-        JvmTestOwner::Maven(pom) => plan_maven_test(root, &pom, name),
+        JvmTestOwner::Maven(pom) => Ok((plan_maven_test(root, &pom, name)?, JvmTestDriver::Maven { pom })),
         JvmTestOwner::Gradle(script) => plan_gradle_test(root, &script, name),
     }
 }
@@ -613,7 +620,9 @@ fn plan_maven_test(root: &Path, pom: &Path, name: &str) -> anyhow::Result<crate:
     Ok(crate::testing::TestCommand { title, cwd, argv })
 }
 
-fn plan_gradle_test(root: &Path, script: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+fn plan_gradle_test(root: &Path, script: &Path, name: &str)
+    -> anyhow::Result<(crate::testing::TestCommand, crate::testing::JvmTestDriver)>
+{
     use anyhow::{Context, ensure};
     crate::read_project_manifest(root, script)?;
     let module = script.parent().context("Missing Gradle project directory")?;
@@ -634,10 +643,11 @@ fn plan_gradle_test(root: &Path, script: &Path, name: &str) -> anyhow::Result<cr
         let path = relative.to_str().context("Non-UTF-8 Gradle project path")?;
         format!(":{}:test", path.replace('/', ":"))
     };
-    argv.push(task);
+    argv.push(task.clone());
     if !name.is_empty() { argv.extend(["--tests".into(), name.into()]); }
     let title = if name.is_empty() { "Gradle project tests".into() } else { format!("Gradle test: {name}") };
-    Ok(crate::testing::TestCommand { title, cwd: directory.to_owned(), argv })
+    let command = crate::testing::TestCommand { title, cwd: directory.to_owned(), argv };
+    Ok((command, crate::testing::JvmTestDriver::Gradle { settings, script: script.to_owned(), task }))
 }
 
 fn gradle_command_prefix(directory: &Path) -> anyhow::Result<Vec<String>> {
