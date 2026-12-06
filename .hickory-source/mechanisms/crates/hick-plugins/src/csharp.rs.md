@@ -68,6 +68,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: package_references,
             read_restore: |path| (!is_central_package_file(path)).then_some(restored_packages),
             restore_command: package_restore_command,
+            resolve_command: None,
             check_updates: Some(package_updates_command),
             update_report: Some(PackageUpdateReportProvider {
                 command: package_update_report_command,

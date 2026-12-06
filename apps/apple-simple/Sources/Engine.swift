@@ -18,11 +18,13 @@ struct FileNode: Codable, Identifiable {
 // distinguishes otherwise identical Cargo packages in the same lockfile.
 enum NativePackageCommand: String, CaseIterable {
     case restore
+    case resolve
     case checkUpdates = "check-updates"
 
     var title: String {
         switch self {
         case .restore: return "Restore packages"
+        case .resolve: return "Resolve packages"
         case .checkUpdates: return "Check for package updates"
         }
     }
@@ -90,6 +92,7 @@ struct NativePackageReading: Decodable {
     let restore: Restore?
     let manifest_hash: String?
     let can_restore: Bool?
+    let can_resolve: Bool?
     let can_check_updates: Bool?
     let can_read_updates: Bool?
     let shared_versions: String?
@@ -106,6 +109,7 @@ struct NativePackageReading: Decodable {
     func commandHash(_ action: NativePackageCommand) -> String? {
         switch action {
         case .restore: return restoreHash
+        case .resolve: return can_resolve == true ? checkedManifestHash : nil
         case .checkUpdates: return can_check_updates == true ? checkedManifestHash : nil
         }
     }

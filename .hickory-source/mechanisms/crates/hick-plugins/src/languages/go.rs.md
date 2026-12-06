@@ -152,6 +152,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: go_packages,
             read_restore: |_| Some(go_vendored_packages),
             restore_command: go_download,
+            resolve_command: None,
             check_updates: Some(go_check_updates),
             update_report: Some(PackageUpdateReportProvider {
                 command: go_update_report_command,

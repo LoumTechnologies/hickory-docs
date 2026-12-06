@@ -65,6 +65,7 @@ data class NativePackageDependency(val name: String, val requirement: String?, v
 
 enum class NativePackageCommand(val route: String, val title: String) {
     RESTORE("restore", "Restore packages"),
+    RESOLVE("resolve", "Resolve packages"),
     CHECK_UPDATES("check-updates", "Check for package updates"),
 }
 
@@ -85,6 +86,7 @@ data class NativePackageReading(
     val restoreSource: String?,
     val restoreNotice: String?,
     val restoreHash: String?,
+    val resolveHash: String?,
     val editHash: String?,
     val updatesHash: String?,
     val updateReportHash: String?,
@@ -92,6 +94,7 @@ data class NativePackageReading(
 ) {
     fun commandHash(action: NativePackageCommand): String? = when (action) {
         NativePackageCommand.RESTORE -> restoreHash
+        NativePackageCommand.RESOLVE -> resolveHash
         NativePackageCommand.CHECK_UPDATES -> updatesHash
     }
 }
@@ -129,6 +132,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
     val manifestHash = wire.optional("manifest_hash")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
     return NativePackageReading(declared, restored, requiredBy, source, notice,
         manifestHash.takeIf { wire.opt("can_restore") == true },
+        manifestHash.takeIf { wire.opt("can_resolve") == true },
         manifestHash.takeIf { wire.opt("can_edit") == true },
         manifestHash.takeIf { wire.opt("can_check_updates") == true },
         manifestHash.takeIf { wire.opt("can_read_updates") == true }, wire.optional("shared_versions"))

@@ -1225,6 +1225,7 @@ type ProjectReading = {
   restore?: RestoreReading | null;
   manifest_hash?: string;
   can_restore?: boolean;
+  can_resolve?: boolean;
   can_check_updates?: boolean;
   can_read_updates?: boolean;
   can_build?: boolean;
@@ -1412,12 +1413,13 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "restore" | "check-updates" | "update-report") {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "restore" | "resolve" | "check-updates" | "update-report") {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
       || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)
       || (action === "clean" && !result.can_clean)
+      || (action === "resolve" && !result.can_resolve)
       || (action === "check-updates" && !result.can_check_updates)
       || (action === "update-report" && !result.can_read_updates)) return;
     restorePending.current = true;
@@ -1437,7 +1439,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         }
         return;
       }
-      const projectCommand = action !== "restore" && action !== "check-updates";
+      const projectCommand = action === "build" || action === "rebuild" || action === "clean";
       const route = projectCommand ? "/api/project-members/build" : `/api/project-packages/${action}`;
       const terminal = await request<{ id: string; title: string }>("POST", route, {
         manifest: file.path,
@@ -1543,6 +1545,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_restore && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the project before restoring packages"}
           onClick={() => void startManifestCommand(result, "restore")}>Restore packages</button>}
+        {result.can_resolve && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? "Update the lockfile and installed packages from saved requirements" : "Save the project before resolving packages"}
+          onClick={() => void startManifestCommand(result, "resolve")}>Resolve packages</button>}
         {result.can_check_updates && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the project before checking for updates"}
           onClick={() => void startManifestCommand(result, "check-updates")}>{result.can_read_updates ? "Check in Terminal" : "Check for package updates"}</button>}

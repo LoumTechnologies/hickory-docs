@@ -277,6 +277,7 @@ pub struct ProjectPackageInventory {
     pub restore: Option<PackageRestoreReading>,
     pub manifest_hash: String,
     pub can_restore: bool,
+    pub can_resolve: bool,
     pub can_check_updates: bool,
     pub can_read_updates: bool,
     pub can_edit: bool,
@@ -378,6 +379,7 @@ pub enum Interface {
         read: fn(&Path, &str) -> anyhow::Result<Vec<ProjectPackage>>,
         read_restore: fn(&Path) -> Option<PackageRestoreReader>,
         restore_command: PackageRestoreCommand,
+        resolve_command: Option<PackageRestoreCommand>,
         check_updates: Option<PackageRestoreCommand>,
         update_report: Option<PackageUpdateReportProvider>,
         shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
@@ -983,7 +985,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
     let (relative, source) = read_project_manifest(&root, manifest)?;
     let extension = manifest_extension(&relative);
     let mut readers = project_package_readers(&relative);
-    let Some(Interface::ProjectPackages { read, read_restore, restore_command, check_updates, update_report, shared_versions, edit, .. }) = readers.next() else {
+    let Some(Interface::ProjectPackages { read, read_restore, restore_command, resolve_command, check_updates, update_report, shared_versions, edit, .. }) = readers.next() else {
         anyhow::bail!("No package declaration reader for .{extension}");
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package declarations");
@@ -1005,6 +1007,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
         restore,
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_restore,
+        can_resolve: resolve_command.is_some_and(|plan| matches!(plan(&root, &path, &source), Ok(Some(_)))),
         can_check_updates: check_updates.is_some_and(|plan| matches!(plan(&root, &path, &source), Ok(Some(_)))),
         can_read_updates: update_report.is_some_and(|report| matches!((report.command)(&root, &path, &source), Ok(Some(_)))),
         can_edit: edit(&path).is_some(),
@@ -1046,7 +1049,16 @@ pub fn project_package_restore(
     manifest: &Path,
     expected_hash: &str,
 ) -> anyhow::Result<ManifestCommand> {
-    project_package_command(root, manifest, expected_hash, |restore, _| Some(restore))
+    project_package_command(root, manifest, expected_hash, |restore, _, _| Some(restore))
+}
+
+/// Plan an explicit resolution against the same saved manifest checked for Restore.
+pub fn project_package_resolve(
+    root: &Path,
+    manifest: &Path,
+    expected_hash: &str,
+) -> anyhow::Result<ManifestCommand> {
+    project_package_command(root, manifest, expected_hash, |_, resolve, _| resolve)
 }
 
 pub fn project_package_check_updates(
@@ -1054,7 +1066,7 @@ pub fn project_package_check_updates(
     manifest: &Path,
     expected_hash: &str,
 ) -> anyhow::Result<ManifestCommand> {
-    project_package_command(root, manifest, expected_hash, |_, check_updates| check_updates)
+    project_package_command(root, manifest, expected_hash, |_, _, check_updates| check_updates)
 }
 
 pub fn project_package_update_report(
@@ -1063,7 +1075,7 @@ pub fn project_package_update_report(
     let Some(Interface::ProjectPackages { update_report: Some(provider), .. }) = project_package_readers(manifest).next() else {
         anyhow::bail!("This project does not supply a structured package update report");
     };
-    let command = project_package_command(root, manifest, expected_hash, |_, _| Some(provider.command))?;
+    let command = project_package_command(root, manifest, expected_hash, |_, _, _| Some(provider.command))?;
     Ok((command, *provider))
 }
 
@@ -1168,7 +1180,9 @@ fn project_package_command(
     root: &Path,
     manifest: &Path,
     expected_hash: &str,
-    select: impl FnOnce(PackageRestoreCommand, Option<PackageRestoreCommand>) -> Option<PackageRestoreCommand>,
+    select: impl FnOnce(
+        PackageRestoreCommand, Option<PackageRestoreCommand>, Option<PackageRestoreCommand>,
+    ) -> Option<PackageRestoreCommand>,
 ) -> anyhow::Result<ManifestCommand> {
     use sha2::{Digest, Sha256};
     let root = root.canonicalize()?;
@@ -1179,13 +1193,13 @@ fn project_package_command(
     );
     let extension = manifest_extension(&relative);
     let mut readers = project_package_readers(&relative);
-    let Some(Interface::ProjectPackages { restore_command, check_updates, .. }) = readers.next() else {
+    let Some(Interface::ProjectPackages { restore_command, resolve_command, check_updates, .. }) = readers.next() else {
         anyhow::bail!("No package command is available for .{extension}");
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package commands");
     let path = root.join(&relative);
     let unavailable = || anyhow::anyhow!("This project does not support the selected package command");
-    let plan = select(*restore_command, *check_updates).ok_or_else(unavailable)?;
+    let plan = select(*restore_command, *resolve_command, *check_updates).ok_or_else(unavailable)?;
     let command = plan(&root, &path, &source)?.ok_or_else(unavailable)?;
     let cwd = &command.cwd;
     anyhow::ensure!(cwd.starts_with(&root) && cwd.is_dir() && cwd.canonicalize()? == *cwd && !command.argv.is_empty(),

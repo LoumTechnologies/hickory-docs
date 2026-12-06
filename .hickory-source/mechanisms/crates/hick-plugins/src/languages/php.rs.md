@@ -32,6 +32,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: composer_packages,
             read_restore: |_| Some(composer_installed),
             restore_command: composer_install,
+            resolve_command: Some(composer_resolve),
             check_updates: Some(composer_check_updates),
             update_report: Some(PackageUpdateReportProvider {
                 command: composer_update_report,
@@ -157,8 +158,11 @@ fn composer_installed(
 The shared package action verifies the saved manifest hash before calling the
 provider. Bind Composer to that manifest and to project-local output paths so
 inherited overrides do not change the target. Reject linked output components.
-The explicit Restore action can create a lockfile when the project has none.
-Run without Composer scripts or plugins.
+Restore installs from the existing lockfile or creates one when absent.
+Resolve packages explicitly synchronizes the saved requirements with the
+lockfile and vendor directory. Ask Composer for minimal changes and run both
+actions without scripts or plugins. Composer still applies its own settings,
+including automatic constraint bumping if configured.
 
 <storycode:copy id="composer-install">
 
@@ -234,6 +238,10 @@ Only a concrete release version can seed the requirement edit.
 
 fn composer_install(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
     composer_command(manifest, source, &["install"], false)
+}
+
+fn composer_resolve(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    composer_command(manifest, source, &["update", "--minimal-changes"], false)
 }
 
 fn composer_check_updates(_: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
@@ -381,6 +389,10 @@ mod tests {
         let initial = project_packages(&root, manifest).unwrap();
         assert!(matches!(initial.restore, Some(PackageRestoreReading::Missing)));
         assert!(!initial.can_read_updates && !initial.can_check_updates);
+        assert!(initial.can_resolve);
+        let resolution = project_package_resolve(&root, manifest, &initial.manifest_hash).unwrap();
+        assert_eq!(resolution.argv, ["composer", "update", "--minimal-changes", "--no-interaction", "--no-scripts", "--no-plugins"]);
+        assert!(project_package_resolve(&root, manifest, "stale").is_err());
         assert_eq!(initial.packages[1].conditions, ["require-dev"]);
         let command = project_package_restore(&root, manifest, &initial.manifest_hash).unwrap();
         assert_eq!(command.cwd, project);

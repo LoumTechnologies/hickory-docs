@@ -491,6 +491,10 @@ and lockfile stayed untouched, then saved and restored the offline dependency.
 installation. Chromium showed a newer release from a local Composer repository
 and reviewed its exact version against the saved requirement. Saving the source
 draft changed the constraint while the lockfile stayed at the installed version.
+**Resolve packages** starts a separate terminal action on the checked saved
+manifest. Composer resolves with minimal changes and installs the result.
+Chromium used this action after saving the reviewed constraint and confirmed
+the new release in both the lockfile and installed inventory.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
