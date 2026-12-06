@@ -53,9 +53,9 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
   let mut captured=None;
   for _ in 0..3{
    scope.check(root).map_err(anyhow::Error::msg)?;
-   let observation=discovery::inspect_scoped(root,project,&current.language,&scope).await?;
+   let observation=discovery::inspect_scoped(root,project,&current.language,current.manifest.as_deref(),&scope).await?;
    scope.check(root).map_err(anyhow::Error::msg)?;
-   ensure!(observation["version"]==1&&observation["workspace_id"].as_str()==current.workspace_id.as_deref()&&observation["project"]==current.project&&observation["language"]==current.language,"Fresh runner discovery belongs to another selection scope");
+   ensure!(observation["version"]==1&&observation["workspace_id"].as_str()==current.workspace_id.as_deref()&&observation["project"]==current.project&&observation["manifest"].as_str()==current.manifest.as_deref()&&observation["language"]==current.language,"Fresh runner discovery belongs to another selection scope");
    if observation["source_state"]!="current"{continue;}
    let sources:BTreeMap<String,String>=serde_json::from_value(observation["source_hashes"].clone())?;
    let metadata=config(project)?;if snapshot(root)?!=sources{continue;}
@@ -64,15 +64,15 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
     let names = phpunit_selection(root,project,&sources,&selection)?;
     let filtered = discovery::inspect_filtered_phpunit(root,project,&current.language,&names,&scope).await?;
     scope.check(root).map_err(anyhow::Error::msg)?;
-    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
+    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["manifest"].as_str()==current.manifest.as_deref()&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
     if filtered["source_state"]!="current"||serde_json::from_value::<BTreeMap<String,String>>(filtered["source_hashes"].clone())?!=sources{continue;}
     let matches:Vec<TestResult>=serde_json::from_value(filtered["tests"].clone())?;
     let ids=matches.iter().map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();
     ensure!(ids.len()==matches.len()&&ids==selection.wanted,"PHPUnit's native filter did not select exactly the failed cases");
    }
    if uses_vstest_coverlet(&current.language){
-    let filtered=discovery::inspect_filtered_vstest(root,project,&current.language,&selection.wanted.iter().cloned().collect::<Vec<_>>(),&scope).await?;scope.check(root).map_err(anyhow::Error::msg)?;
-    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
+    let filtered=discovery::inspect_filtered_vstest(root,project,&current.language,current.manifest.as_deref(),&selection.wanted.iter().cloned().collect::<Vec<_>>(),&scope).await?;scope.check(root).map_err(anyhow::Error::msg)?;
+    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["manifest"].as_str()==current.manifest.as_deref()&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
     if filtered["source_state"]!="current"||serde_json::from_value::<BTreeMap<String,String>>(filtered["source_hashes"].clone())?!=sources{continue;}
     let matches:Vec<TestResult>=serde_json::from_value(filtered["tests"].clone())?;let ids=matches.iter().map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();ensure!(ids.len()==matches.len()&&ids==selection.wanted,"Native .NET filter cannot express these exact failed identities without additional cases; run the current suite instead");
    }

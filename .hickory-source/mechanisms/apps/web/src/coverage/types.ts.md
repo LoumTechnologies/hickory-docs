@@ -27,7 +27,7 @@ export interface CoverageIdentity { collector: string; version: string; configur
 
 <storycode:copy id="f-f19aeadf1793-CoverageRun">
 export interface CoverageRun {
-  id: string; mode: string; status: string; started_ms: number; project: string; language: string;
+  id: string; mode: string; status: string; started_ms: number; project: string; manifest?: string; language: string;
   labels: string[]; group: string | null; source_state: "current" | "historical" | "unknown";
   identity: CoverageIdentity; argv: string[]; output: string; error: string | null; exit_code: number | null;
   tests: { id: string; runner_name?: string | null; duration_ms?: number; status: string; output: string; path: string | null; line: number | null; labels: string[] }[];

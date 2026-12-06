@@ -1,7 +1,7 @@
 export interface CoverageFile { line_counts: boolean; branch_totals: Record<string, [number, number]>; lines: Record<string, number>; branches: { id: string; line: number; count: number | null; covered: boolean }[] | null; excluded: number[] }
 export interface CoverageIdentity { collector: string; version: string; configuration: string; scope: string; source_hashes: Record<string, string> }
 export interface CoverageRun {
-  id: string; mode: string; status: string; started_ms: number; project: string; language: string;
+  id: string; mode: string; status: string; started_ms: number; project: string; manifest?: string; language: string;
   labels: string[]; group: string | null; source_state: "current" | "historical" | "unknown";
   identity: CoverageIdentity; argv: string[]; output: string; error: string | null; exit_code: number | null;
   tests: { id: string; runner_name?: string | null; duration_ms?: number; status: string; output: string; path: string | null; line: number | null; labels: string[] }[];

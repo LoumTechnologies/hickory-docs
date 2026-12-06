@@ -39,7 +39,7 @@ pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]
 }
 #[cfg(unix)]
 async fn vstest_source_locations(
-    project: &Path, files: &BTreeMap<String, String>, root: &Path,
+    project: &Path, manifest: Option<&str>, files: &BTreeMap<String, String>, root: &Path,
     scope: &crate::serve::resource_inputs::RootIdentity,
     artifacts: &mut commands::PrivateArtifacts,
 ) -> Result<BTreeMap<String, (String, u32)>> {
@@ -49,17 +49,21 @@ async fn vstest_source_locations(
     fn is_solution(path: &str) -> bool {
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("sln" | "slnx"))
     }
-    let names = files.keys().filter(|path| root.join(path).parent() == Some(project));
-    let solutions = names.clone().filter(|path| is_solution(path)).collect::<Vec<_>>();
-    let projects = names.filter(|path| is_project(path)).collect::<Vec<_>>();
-    let manifests = match (solutions.as_slice(), projects.as_slice()) {
-        ([], [project]) => vec![(*project).clone()],
-        ([solution], _) => {
-            let inventory = hick_plugins::project_membership(root, Path::new(solution))?;
-            ensure!(files.get(solution.as_str()) == Some(&inventory.manifest_hash), "Saved solution membership changed");
-            inventory.members
+    let manifests = if let Some(manifest) = manifest {
+        validate_solution_filter(root, manifest, files)?.members
+    } else {
+        let names = files.keys().filter(|path| root.join(path).parent() == Some(project));
+        let solutions = names.clone().filter(|path| is_solution(path)).collect::<Vec<_>>();
+        let projects = names.filter(|path| is_project(path)).collect::<Vec<_>>();
+        match (solutions.as_slice(), projects.as_slice()) {
+            ([], [project]) => vec![(*project).clone()],
+            ([solution], _) => {
+                let inventory = hick_plugins::project_membership(root, Path::new(solution))?;
+                ensure!(files.get(solution.as_str()) == Some(&inventory.manifest_hash), "Saved solution membership changed");
+                inventory.members
+            }
+            _ => return Ok(BTreeMap::new()),
         }
-        _ => return Ok(BTreeMap::new()),
     };
     let mut locations = BTreeMap::new();
     let mut helpers = crate::test_debug_sessions::VstestHelpers::new();
@@ -118,36 +122,39 @@ fn attach_vstest_source(tests: &mut [TestResult], locations: &BTreeMap<String, (
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VstestLocations { Skip, Include, Only }
 
-pub(super) async fn inspect_vstest_locations(root: &Path, project: &Path, language: &str) -> Result<Value> {
+pub(super) async fn inspect_vstest_locations(root: &Path, project: &Path, language: &str, manifest: Option<&str>) -> Result<Value> {
     ensure!(uses_vstest_coverlet(language), "Source-only discovery requires a .NET runner");
     let scope = crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, &scope, None, VstestLocations::Only).await
+    observe(root, project, language, manifest, &scope, None, VstestLocations::Only).await
 }
 
-pub(super) async fn inspect(root: &Path, project: &Path, language: &str, source_locations: bool) -> Result<Value> {
+pub(super) async fn inspect(root: &Path, project: &Path, language: &str, manifest: Option<&str>, source_locations: bool) -> Result<Value> {
     let scope=crate::serve::resource_inputs::RootIdentity::bind(root);
-    observe(root, project, language, &scope, None, if source_locations { VstestLocations::Include } else { VstestLocations::Skip }).await
+    observe(root, project, language, manifest, &scope, None, if source_locations { VstestLocations::Include } else { VstestLocations::Skip }).await
 }
-pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None,VstestLocations::Skip).await}
-pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors),VstestLocations::Skip).await}
+pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,None,VstestLocations::Skip).await}
+pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,manifest:Option<&str>,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,manifest,scope,Some(selectors),VstestLocations::Skip).await}
 pub(super) async fn inspect_filtered_phpunit(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{
     ensure!(uses_phpunit(language), "Filtered PHPUnit discovery requires a PHP project");
-    observe(root,project,language,scope,Some(selectors),VstestLocations::Skip).await
+    observe(root,project,language,None,scope,Some(selectors),VstestLocations::Skip).await
 }
-async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations)->Result<Value>{
+async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>,vstest_locations:VstestLocations)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
     let held=std::fs::File::open(project)?;
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
     let before = snapshot(root)?;
+    if let Some(manifest) = manifest {
+        validate_solution_filter(root, manifest, &before)?;
+    }
     scope.check(root).map_err(anyhow::Error::msg)?;
     let mut go_files = None;
     let (mut tests, output, kind) = if vstest_locations == VstestLocations::Only {
         #[cfg(unix)]
         {
             let mut artifacts = commands::PrivateArtifacts::new()?;
-            let locations = vstest_source_locations(project, &before, root, scope, &mut artifacts).await?;
+            let locations = vstest_source_locations(project, manifest, &before, root, scope, &mut artifacts).await?;
             let tests = locations.into_iter().map(|(id, (path, line))| TestResult {
                 id, runner_name:None, duration_ms:None, status:"discovered".into(),
                 output:String::new(), path:Some(path), line:Some(line), labels:vec![],
@@ -176,6 +183,9 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
     } else {
         let mut command = commands::discovery(project, language)?;
+        if let Some(manifest) = manifest {
+            command.insert(2, root.join(manifest).to_str().context("Solution filter path must be UTF-8")?.into());
+        }
         if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
         #[allow(unused_mut)]
         let mut artifacts=commands::PrivateArtifacts::new()?;
@@ -191,7 +201,7 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         let mut tests = results::discover(language, &output.text, &metadata);
         #[cfg(unix)]
         if vstest_locations == VstestLocations::Include && uses_vstest_coverlet(language) && !tests.is_empty() {
-            match vstest_source_locations(project, &before, root, scope, &mut artifacts).await {
+            match vstest_source_locations(project, manifest, &before, root, scope, &mut artifacts).await {
                 Ok(locations) => attach_vstest_source(&mut tests, &locations),
                 Err(error) => tracing::debug!(%error, "Structured VSTest source locations unavailable"),
             }
@@ -233,10 +243,10 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     }
     let project = store::relative(root, project);
     let fingerprint = hash(&serde_json::to_vec(
-        &json!({"version":1,"workspace":workspace,"project":project,"language":language,"sources":before,"tests":tests.iter().map(|test|(&test.id,&test.path,&test.line)).collect::<Vec<_>>()}),
+        &json!({"version":1,"workspace":workspace,"project":project,"manifest":manifest,"language":language,"sources":before,"tests":tests.iter().map(|test|(&test.id,&test.path,&test.line)).collect::<Vec<_>>()}),
     )?);
     Ok(
-        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
+        json!({"version":1,"tests":tests,"output":output,"metadata":metadata,"project":project,"manifest":manifest,"language":language,"discovery":kind,"source_hashes":before,"source_state":state,"source_changed_during_discovery":!original||before!=after,"source_frozen":false,"mappings":mappings,"workspace_id":workspace,"fingerprint":fingerprint}),
     )
 }
 #[cfg(test)]
@@ -278,14 +288,14 @@ mod tests {
         );
         std::fs::write(root.join("tests.bats"), tests).unwrap();
         std::fs::write(root.join("Tests.md"), &author).unwrap();
-        let listing = inspect(&root, &root, "bats", true).await.unwrap();
+        let listing = inspect(&root, &root, "bats", None, true).await.unwrap();
         assert_eq!(listing["discovery"], "source");
         assert_eq!(listing["tests"][0]["runner_name"], "choice");
         assert_eq!(listing["tests"][0]["path"], "tests.bats");
         assert_eq!(listing["mappings"]["tests.bats"]["1"], json!({"path":"Tests.md","line":4}));
 
         std::fs::write(root.join("Other.md"), format!("# Other author\n{author}")).unwrap();
-        let shared = inspect(&root, &root, "bats", true).await.unwrap();
+        let shared = inspect(&root, &root, "bats", None, true).await.unwrap();
         assert_eq!(shared["tests"], listing["tests"]);
         assert!(shared["mappings"]["tests.bats"]["1"].is_null());
     }

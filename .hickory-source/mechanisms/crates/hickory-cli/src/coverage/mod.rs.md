@@ -185,6 +185,8 @@ pub struct Record {
     pub status: String,
     pub started_ms: u128,
     pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
     pub language: String,
     pub group: Option<String>,
     pub metadata: Config,
@@ -255,6 +257,30 @@ fn config(project: &Path) -> Result<Config> {
 ### `project`
 
 <storycode:copy id="f-670d7c0cde38-project">
+// Keep explicit filter scope separate from the directory used to execute
+// tools and resolve relative source paths. Directory requests keep their
+// existing runner selection.
+fn solution_filter(request: &Request) -> Option<&str> {
+    (uses_vstest_coverlet(&request.language)
+        && Path::new(&request.path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("slnf")))
+        .then_some(request.path.as_str())
+}
+
+fn validate_solution_filter(
+    root: &Path, manifest: &str, sources: &BTreeMap<String, String>,
+) -> Result<hick_plugins::ProjectMembership> {
+    let path = safe_path(root, manifest)?;
+    ensure!(path == root.join(manifest) && path.is_file() && store::relative(root, &path) == manifest,
+        "Choose an ordinary saved solution filter by its workspace-relative path");
+    let inventory = hick_plugins::project_membership(root, Path::new(manifest))?;
+    ensure!(sources.get(manifest) == Some(&inventory.manifest_hash), "The saved solution filter changed or is outside the source snapshot");
+    let plan = hick_plugins::project_members_build_operation(root, Path::new(manifest), &inventory.manifest_hash,
+        None, hick_plugins::ProjectBuildOperation::Test)?;
+    ensure!(!plan.argv.iter().any(|argument| argument == "--solution"),
+        "Coverage for solution filters requires VSTest with Coverlet");
+    Ok(inventory)
+}
+
 fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     let p = safe_path(
         root,
@@ -266,6 +292,12 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     )?;
     if p.is_dir() {
         return Ok(p);
+    }
+    if solution_filter(request).is_some() {
+        ensure!(p == root.join(&request.path) && p.is_file(), "Choose an ordinary saved solution filter");
+        ensure!(matches!(request.action.as_str(), "inspect" | "discover" | "discover-source" | "run"),
+            "This action does not accept a solution filter");
+        return Ok(p.parent().context("Missing solution filter directory")?.to_owned());
     }
     if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover" | "run") {
         return Ok(p.ancestors().skip(1).take_while(|directory| directory.starts_with(root))
@@ -324,7 +356,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover" => {
             let project = project(&root, &request)?;
-            discovery::inspect(&root, &project, &request.language, request.source_locations.unwrap_or(true)).await
+            discovery::inspect(&root, &project, &request.language, solution_filter(&request), request.source_locations.unwrap_or(true)).await
         }
         "run" | "manual-start" => {
             let project = project(&root, &request)?;
@@ -450,7 +482,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         }
         "discover-source" => {
             let project = project(&root, &request)?;
-            discovery::inspect_vstest_locations(&root, &project, &request.language).await
+            discovery::inspect_vstest_locations(&root, &project, &request.language, solution_filter(&request)).await
         }
         "compare" => {
             let a = store::load(&root, id(&request)?)?;
@@ -522,9 +554,15 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 &Request {
                     language: previous.language.clone(),
                     action: "run".into(),
+                    path: previous.manifest.clone().unwrap_or_default(),
                     ..Default::default()
                 },
             )?;
+            if let Some(manifest) = previous.manifest.as_deref() {
+                ensure!(record.manifest.as_deref() == Some(manifest)
+                    && previous.identity.source_hashes.get(manifest) == record.identity.source_hashes.get(manifest),
+                    "The saved solution filter changed. Run the current tests before replaying failures.");
+            }
             let plan = exact::prepare(&root, &project, &mut record, &previous).await?;
             store::save(&root, &record)?;
             runner::start(root.clone(), project, record.clone(), plan)?;

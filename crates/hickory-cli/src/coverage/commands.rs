@@ -211,7 +211,7 @@ pub(super) fn automated(
     let result = artifacts.join("results");
     let report_arg = report.to_string_lossy().into_owned();
     let result_arg = result.to_string_lossy().into_owned();
-    let (mut argv, format, collector, version) = match record.language.as_str() {
+    let (mut argv, format, collector, mut version) = match record.language.as_str() {
         "go" => {
             let mut argv = strings(&["go", "test", "-json", "-overlay=", "-count=1", "-covermode=set"]);
             argv.push(format!("-coverprofile={report_arg}"));
@@ -338,6 +338,13 @@ pub(super) fn automated(
                 ]);
             }
         }
+    }
+    if let Some(manifest) = record.manifest.as_deref() {
+        validate_solution_filter(root, manifest, &record.identity.source_hashes)?;
+        let path = root.join(manifest);
+        let path = path.to_str().context("Solution filter path must be UTF-8")?;
+        argv.insert(2, path.to_owned());
+        version.insert(2, path.to_owned());
     }
     record.argv = argv.clone();
     record.identity.collector = collector.into();

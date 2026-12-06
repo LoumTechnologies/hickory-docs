@@ -897,6 +897,55 @@ async fn real_csharp_new_harness_ambiguity_refuses_before_any_rerun_bodies(){
 }
 
 #[tokio::test]
+#[ignore = "requires pinned .NET SDK, xUnit, and Coverlet"]
+async fn solution_filter_coverage_preserves_scope_in_discovery_collection_and_replay() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    for directory in ["Filters", "Selected", "Excluded", "Product"] {
+        std::fs::create_dir(root.join(directory)).unwrap();
+    }
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/><PackageReference Include="coverlet.collector" Version="6.0.4"/></ItemGroup></Project>"#;
+    for name in ["Selected", "Excluded"] {
+        let source = if name == "Selected" {
+            project.replace("</Project>", r#"<ItemGroup><ProjectReference Include="../Product/Product.csproj"/></ItemGroup></Project>"#)
+        } else {
+            project.to_owned()
+        };
+        std::fs::write(root.join(name).join(format!("{name}.csproj")), source).unwrap();
+    }
+    std::fs::write(root.join("Product/Product.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Product/Product.cs"), "public static class Product { public static int Value(int x) => x > 0 ? 1 : -1; }").unwrap();
+    std::fs::write(root.join("Selected/Case.cs"), "using Xunit; public class Case { [Fact] public void Pass() => Assert.Equal(1, Product.Value(1)); [Fact] public void Fail() => Assert.Equal(1, Product.Value(-1)); }").unwrap();
+    std::fs::write(root.join("Excluded/Case.cs"), "using Xunit; public class Case { [Fact] public void Fail() => throw new System.Exception(); }").unwrap();
+    std::fs::write(root.join("All.slnx"), r#"<Solution><Project Path="Selected/Selected.csproj"/><Project Path="Excluded/Excluded.csproj"/><Project Path="Product/Product.csproj"/></Solution>"#).unwrap();
+    let manifest = "Filters/Selected.slnf";
+    let filter = r#"{"solution":{"path":"../All.slnx","projects":["Selected/Selected.csproj"]}}"#;
+    std::fs::write(root.join(manifest), filter).unwrap();
+
+    let listed = dispatch(&root, req(json!({"action":"discover","path":manifest,"language":"csharp","source_locations":false}))).await.unwrap();
+    assert_eq!(listed["manifest"], manifest);
+    assert_eq!(listed["tests"].as_array().unwrap().len(), 2, "{listed}");
+    let started = dispatch(&root, req(json!({"action":"run","path":manifest,"language":"csharp"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["manifest"], manifest);
+    assert_eq!(run["identity"]["scope"], manifest);
+    assert!(run["evidence"]["report"]["files"].get("Product/Product.cs").is_some(), "{run}");
+
+    let started = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+    let replay = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(replay["manifest"], manifest);
+    assert_eq!(replay["status"], "failed", "{replay}");
+    assert_eq!(replay["tests"].as_array().unwrap().len(), 1, "{replay}");
+    assert!(!root.join("Excluded/bin").exists());
+
+    std::fs::write(root.join(manifest), filter.replace("Selected/Selected", "Excluded/Excluded")).unwrap();
+    let error = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap_err();
+    assert!(error.to_string().contains("solution filter changed"), "{error:#}");
+    assert!(!root.join("Excluded/bin").exists());
+}
+
+#[tokio::test]
 #[ignore = "requires .NET SDK, xUnit, and Coverlet"]
 async fn shared_vstest_coverage_maps_fsharp_and_vb_to_literate_source() {
     let fixtures = [

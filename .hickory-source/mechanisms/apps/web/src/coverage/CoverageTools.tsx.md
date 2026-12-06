@@ -112,7 +112,7 @@ Each explicit operation receives a ticket. A newer selection or command retires 
   const choose=useCallback(async(id:string)=>{
     retireNavigation?.();
     const request=++ticket.current;setPending(true);setError("");
-    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setCasePage(0);setSelected(run);selectedId.current=run.id;setPath(run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
+    try {const run=await coverageCall<CoverageRun>({action:"get",id});if(current(request)){setCasePage(0);setSelected(run);selectedId.current=run.id;setPath(run.manifest||run.project||".");setLanguage(coverageLanguage(run.language));setGroup(run.group??"");setConfig(run.metadata);setNotes(run.notes);selectCoverage(run);setComparison(null);}}
     catch(error){if(current(request))setError(String(error));}finally{if(current(request))setPending(false);}
   },[coverageCall,selectCoverage,retireNavigation,current]);
   useEffect(()=>{if(initialSelectedId&&initialSelectedId!==selectedId.current)void choose(initialSelectedId);},[initialSelectedId,choose]);
