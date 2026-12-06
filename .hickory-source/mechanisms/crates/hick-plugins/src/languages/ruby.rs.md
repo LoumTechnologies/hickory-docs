@@ -13,6 +13,11 @@ Related contracts: [Use the adapter’s transport and the current measured langu
 <a id="f-17056a3abebc-PLUGIN"></a>
 ### `PLUGIN`
 
+The Minitest provider runs the selected saved Ruby file. Re-read that file
+before planning so the filter must still identify one declared method.
+Minitest accepts the class-qualified name as a literal argument, which
+keeps a method with the same name in another class outside the selection.
+
 <storycode:copy id="f-17056a3abebc-PLUGIN">
 use super::lsp;
 use crate::*;
@@ -27,6 +32,12 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &[],
             extensions: &[("rb", "ruby", crate::routing::Highlight::Editor)],
         },
+        Interface::TestRunner {
+            debug: None,
+            plan: minitest_command,
+            detect: Some(testing::candidates::ruby),
+            scope: testing::Scope::File,
+        },
         Interface::Lsp {
             candidates: lsp::C_RUBY,
             project_dirs: &[],
@@ -34,6 +45,54 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+fn minitest_command(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    name: &str,
+) -> Result<testing::TestCommand, String> {
+    let (relative, source) = read_project_manifest(root, file).map_err(|error| error.to_string())?;
+    let candidates = testing::candidates::ruby("ruby", &source)?;
+    if !candidates.syntax_complete || candidates.candidates.is_empty() {
+        return Err("Choose a saved Ruby file with explicit Minitest test methods and complete syntax.".into());
+    }
+    if !name.is_empty() && candidates.candidates.iter()
+        .filter(|case| case.name_filter.as_deref() == Some(name)).count() != 1
+    {
+        return Err("Choose one unambiguous class-qualified Minitest method.".into());
+    }
+    let cwd = testing::nearest(root, file, "Gemfile").unwrap_or_else(|| root.to_owned());
+    let mut argv = if cwd.join("Gemfile").is_file() {
+        vec!["bundle".into(), "exec".into(), "ruby".into()]
+    } else {
+        vec!["ruby".into()]
+    };
+    argv.extend(["-Itest".into(), "--".into(), file.to_str().ok_or("Ruby test path is not UTF-8")?.into()]);
+    if !name.is_empty() {
+        argv.extend(["--name".into(), name.into()]);
+    }
+    let relative = relative.to_string_lossy();
+    let target = if name.is_empty() { relative.as_ref() } else { name };
+    Ok(testing::TestCommand { title: format!("Minitest: {target}"), cwd, argv })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minitest_qualifies_names_and_refuses_ambiguous_methods() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("test_sample.rb");
+        let selected = "class Chosen < Minitest::Test\n  def test_same; end\nend\n";
+        let neighbor = "class Neighbor < Minitest::Test\n  def test_same; end\nend\n";
+        std::fs::write(&file, format!("{selected}{neighbor}")).unwrap();
+        let plan = minitest_command(&root, &file, "Chosen#test_same").unwrap();
+        assert_eq!(&plan.argv[plan.argv.len() - 2..], ["--name", "Chosen#test_same"]);
+        assert!(minitest_command(&root, &file, "test_same").is_err());
+        std::fs::write(&file, format!("{selected}{neighbor}{selected}")).unwrap();
+        assert!(minitest_command(&root, &file, "Chosen#test_same").is_err());
+    }
+}
 </storycode:copy>
 
 ### Assemble `crates/hick-plugins/src/languages/ruby.rs`

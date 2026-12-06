@@ -70,9 +70,38 @@ class Checks {{
     (root/path).write_text(source)
     return path,source
 
+def prepare_minitest(root):
+    sentinel = json.dumps(str(root / "ruby-sibling-ran.txt"))
+    source = (
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Minitest filter witness\n'
+        '<h:file path="test/witness_test.rb">\n'
+        'require "minitest/autorun"\n'
+        'module Example\n'
+        '  class Chosen < Minitest::Test\n'
+        '    def test_shared\n'
+        '      puts "CHOSEN_MINITEST_RAN"\n'
+        '      assert_equal 4, 2 + 2\n'
+        '    end\n'
+        '  end\n'
+        '  class Other < Minitest::Test\n'
+        '    def test_shared\n'
+        f'      File.write({sentinel}, "unexpected sibling execution")\n'
+        '      flunk "wrong class ran"\n'
+        '    end\n'
+        '  end\n'
+        'end\n</h:file>\n</h:doc>\n'
+    )
+    path = "RubyTests.md"
+    (root / path).write_text(source)
+    generated = root / "test/witness_test.rb"
+    generated.parent.mkdir()
+    generated.write_text(source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0])
+    return path, source
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    minitest="--minitest" in sys.argv
     maven="--maven-kotlin" in sys.argv
     kotlin=maven or "--gradle-kotlin" in sys.argv
     project=None
@@ -93,6 +122,8 @@ def main():
             assert (venv/"bin/python").is_file(),"Prepare the explicit debugpy/pytest fixture environment first"
             (root/".venv").symlink_to(venv,target_is_directory=True)
             path="test_doc.md" if captured else "test_choice.py";source=(root/path).read_text()
+        elif minitest:
+            path,source=prepare_minitest(root)
         else:
             (root/"Cargo.toml").write_text('[package]\nname="test_ui_witness"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
             source="#[test] fn ui_source_witness() { assert_eq!(2 + 2, 4); }\n#[test] fn ui_extra_witness() { assert!(true); }\n"
@@ -105,6 +136,30 @@ def main():
             backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html")
+            if minitest:
+                driver.act("open",path=path);driver.act("remember-editor",path=path)
+                size=driver.act("editor-size",path=path)
+                name="Example::Chosen#test_shared"
+                gutter=driver.act("source-tests-gutter",name=name)
+                assert gutter["before"]==gutter["after"],gutter
+                driver.act("source-tests-run")
+                deadline=time.monotonic()+30
+                while time.monotonic()<deadline:
+                    result=driver.act("source-tests-refresh-run")["text"]
+                    if "CHOSEN_MINITEST_RAN" in result and "1 runs, 1 assertions, 0 failures" in result:
+                        break
+                    time.sleep(.2)
+                else:
+                    raise AssertionError(result)
+                assert not (root/"ruby-sibling-ran.txt").exists()
+                expected = source.split('<h:file path="test/witness_test.rb">\n',1)[1].split("</h:file>",1)[0]
+                assert (root/"test/witness_test.rb").read_text()==expected
+                driver.act("source-tests-close")
+                assert driver.act("editor-is-retained",path=path)
+                assert driver.act("editor-size",path=path)==size
+                assert (root/path).read_text()==source
+                print("PASS authored Ruby Minitest: exact class filter, retained editor and saved source")
+                return
             if debug:
                 try:
                     debug_flow(driver,root,path,source,fixture,

@@ -232,6 +232,14 @@ The same fixture runner selects a mounted AppKit test on macOS. It checks the
 authored breakpoint, a scoped Watch, Continue and the retained Maven exit.
 It also checks editor and undo-manager identity and restores the fixture’s
 original saved bytes. The macOS runtime replay is pending.
+Ruby source-test Run recognizes explicit methods in Minitest subclasses.
+A class-qualified filter binds a selected method even when another class
+uses the same method name. The [Chromium replay](test-source-browser-witness.md)
+runs one method from the Markdown source gutter against its published Ruby
+file. It checks the Minitest result, editor identity, both saved sources
+and the unselected class’s sentinel. The receipt covers source Run and
+leaves Ruby Test Debug and structured case discovery open.
+
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

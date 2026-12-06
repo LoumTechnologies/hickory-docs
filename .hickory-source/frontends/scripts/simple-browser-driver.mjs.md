@@ -1501,8 +1501,10 @@ try {
           const panel=page.getByRole("dialog",{name:"Source tests",exact:true});value={text:await panel.innerText(),runEnabled:await panel.getByRole("button",{name:"Run name filter",exact:true}).first().isEnabled()};break;
         }
         case "source-tests-run": {
-          const panel=page.getByRole("dialog",{name:"Source tests",exact:true});await panel.getByRole("button",{name:"Run name filter",exact:true}).first().click();
-          await page.waitForFunction(()=>{const panel=document.querySelector('.simple-source-tests');return panel && [...panel.querySelectorAll('button')].some(button=>button.textContent==='Run name filter'&&!button.disabled) && !!panel.querySelector('[role="status"]')?.textContent;});
+          const panel=page.getByRole("dialog",{name:"Source tests",exact:true});
+          const count=Number(/Retained test runs \((\d+)\)/.exec(await panel.innerText())?.[1]??0);
+          await panel.getByRole("button",{name:"Run name filter",exact:true}).first().click();
+          await panel.getByText(`Retained test runs (${count+1})`,{exact:true}).waitFor();
           value={text:await panel.innerText()};break;
         }
         case "source-tests-debug": {

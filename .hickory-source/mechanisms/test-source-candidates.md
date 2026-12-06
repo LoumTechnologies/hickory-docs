@@ -116,7 +116,10 @@ fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateS
     };
     let grammar = grammar(language)
         .ok_or_else(|| format!("No source grammar for {language}. Use runner discovery."))?;
-    let tree = parse_candidate_tree(source, &grammar)?;
+    scan_grammar(source, &grammar, extract)
+}
+fn scan_grammar(source: &str, grammar: &tree_sitter::Language, extract: Extractor) -> Result<CandidateScan, String> {
+    let tree = parse_candidate_tree(source, grammar)?;
     let complete = !tree.root_node().has_error();
     let mut stack = vec![tree.root_node()];
     let mut found = vec![];
@@ -160,7 +163,57 @@ fn named(node: Node<'_>, source: &str) -> Option<Found> {
 
 Python function declarations must start with test_. Walking real syntax excludes strings and comments. Declarations nested inside another function are not static module/class candidates. Decorators and class methods remain source declarations; explicit runner discovery decides which cases the project actually collects.
 
+Ruby uses the same bounded tree walk for explicit Minitest subclasses.
+A method gets its class-qualified filter from lexical class and module
+declarations. Dynamic registration and executable namespace expressions
+do not supply a source name filter.
+
 <ui:copy id="test-source-python-candidates">
+pub fn ruby(_language: &str, source: &str) -> Result<CandidateScan, String> {
+    scan_grammar(source, &tree_sitter_ruby::LANGUAGE.into(), |node, source| {
+        if node.kind() != "method" {
+            return None;
+        }
+        let body = node.parent().filter(|parent| parent.kind() == "body_statement")?;
+        let class = body.parent().filter(|parent| parent.kind() == "class")?;
+        let superclass = class.child_by_field_name("superclass")?.named_child(0)?;
+        if !matches!(text(superclass, source)?, "Minitest::Test" | "::Minitest::Test") {
+            return None;
+        }
+        let mut item = named(node, source)?;
+        if !item.name.starts_with("test_")
+            || !item.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return None;
+        }
+        let mut namespaces = vec![text(class.child_by_field_name("name")?, source)?];
+        let mut owner = class.parent()?;
+        while owner.kind() == "body_statement" {
+            let enclosing = owner.parent()?;
+            if !matches!(enclosing.kind(), "class" | "module") { return None; }
+            let constant = enclosing.child_by_field_name("name")?.kind() == "constant";
+            if !constant { return None; }
+            namespaces.push(text(enclosing.child_by_field_name("name")?, source)?);
+            owner = enclosing.parent()?;
+        }
+        if owner.kind() != "program" || (namespaces.len() > 1 && namespaces[0].contains("::")) {
+            return None;
+        }
+        namespaces.reverse();
+        let class_name = namespaces.join("::");
+        let class_name = class_name.strip_prefix("::").unwrap_or(&class_name);
+        if !class_name.split("::").all(|part| {
+            part.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        }) {
+            return None;
+        }
+        item.name = format!("{class_name}#{}", item.name);
+        item.filter = Some(item.name.clone());
+        Some(item)
+    })
+}
+
 pub fn python(language: &str, source: &str) -> Result<CandidateScan, String> {
     syntax(language, source, |node, source| {
         if node.kind() != "function_definition" {
