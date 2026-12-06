@@ -555,7 +555,7 @@ pub(super) fn parse(
                     file,
                     n.attribute("line")
                         .and_then(|l| l.parse::<u32>().ok())
-                        .map(|l| l + 1),
+                        .and_then(|line| line.checked_add(1)),
                     metadata,
                 )
             })

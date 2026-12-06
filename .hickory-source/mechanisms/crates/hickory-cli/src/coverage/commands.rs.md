@@ -225,6 +225,10 @@ pub(super) fn plan(
 <a id="f-024ef726fd84-automated"></a>
 ### `automated`
 
+The private pytest report uses the xUnit format that includes its collected
+file and zero-based declaration line. This lets the retained result reach
+the saved test declaration even when the workspace uses pytest's defaults.
+
 <storycode:copy id="f-024ef726fd84-automated">
 pub(super) fn automated(
     root: &Path,
@@ -275,6 +279,7 @@ pub(super) fn automated(
                 "--cov-branch".into(),
                 "-o".into(),format!("cache_dir={}",artifacts.join("pytest-cache").display()),
                 format!("--cov-report=json:{report_arg}"),
+                "-o".into(), "junit_family=xunit1".into(),
                 format!("--junitxml={result_arg}"),
             ],
             "coverage-py",

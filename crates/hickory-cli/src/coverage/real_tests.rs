@@ -563,7 +563,14 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
     )
     .unwrap();
     let tests = "from app import classify\ndef test_positive():\n    assert classify(1) == 'positive'\ndef test_rejection():\n    assert classify(-1) == 'WRONG'\n";
-    std::fs::write(root.join("test_app.py"), tests).unwrap();
+    let write_tests = |tests: &str| {
+        std::fs::write(root.join("test_app.py"), tests).unwrap();
+        let author = format!(
+            "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Tests\n<h:file path=\"test_app.py\">\n{tests}</h:file>\n</h:doc>\n"
+        );
+        std::fs::write(root.join("Tests.md"), author).unwrap();
+    };
+    write_tests(tests);
     let started = dispatch(
         &root,
         req(json!({"action":"run","path":".","language":"python"})),
@@ -582,11 +589,13 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
             .count(),
         1
     );
-    std::fs::write(
-        root.join("test_app.py"),
-        tests.replace("'WRONG'", "'negative'"),
-    )
-    .unwrap();
+    let failed_case = failed["tests"].as_array().unwrap().iter()
+        .find(|test| test["status"] == "failed").unwrap();
+    assert_eq!(failed_case["path"], "test_app.py", "{failed_case}");
+    assert_eq!(failed_case["line"], 4, "{failed_case}");
+    assert_eq!(failed["mappings"]["test_app.py"]["4"], json!({"path":"Tests.md","line":7}));
+    write_tests(&tests.replace("def test_rejection", "\ndef test_rejection")
+        .replace("'WRONG'", "'negative'"));
     let started = dispatch(
         &root,
         req(json!({"action":"rerun-failed","id":failed["id"]})),
@@ -597,6 +606,8 @@ async fn real_failed_test_keeps_coverage_and_reruns_only_the_failure() {
     assert_eq!(rerun["status"], "completed", "{rerun}");
     assert_eq!(rerun["tests"].as_array().unwrap().len(), 1);
     assert_eq!(rerun["tests"][0]["id"], "test_app.py::test_rejection");
+    assert_eq!(rerun["tests"][0]["line"], 5, "{rerun}");
+    assert_eq!(rerun["mappings"]["test_app.py"]["5"], json!({"path":"Tests.md","line":8}));
     assert_eq!(
         store::view(&root, failed["id"].as_str().unwrap()).unwrap()["source_state"],
         "historical"

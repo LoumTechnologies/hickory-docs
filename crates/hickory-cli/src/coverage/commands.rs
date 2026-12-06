@@ -227,6 +227,7 @@ pub(super) fn automated(
                 "--cov-branch".into(),
                 "-o".into(),format!("cache_dir={}",artifacts.join("pytest-cache").display()),
                 format!("--cov-report=json:{report_arg}"),
+                "-o".into(), "junit_family=xunit1".into(),
                 format!("--junitxml={result_arg}"),
             ],
             "coverage-py",

@@ -79,6 +79,10 @@ source. Results from a run during which the source changed stay readable.
 A later save can still be replayed when the provider verifies the failed cases
 against current source.
 
+Pytest coverage results carry the runner's declaration file and line, with
+a link into the saved author when the test is generated from Markdown. A
+failed-only replay captures a new location against the current saved files.
+
 A failed .NET coverage result can open the test's own stack frame when VSTest
 reports an absolute source location captured by the run. If that source was
 generated and has a matching saved author, the link opens the authored line.
