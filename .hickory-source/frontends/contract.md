@@ -374,8 +374,10 @@ and shows Maven’s results in the terminal.
 The Packages popover on pom.xml reads direct and managed dependencies
 authored in the POM and its profiles. **Restore packages** resolves
 dependencies and prints Maven's effective tree for the selected reactor.
-**Check for package updates** runs the Versions Maven Plugin in Terminal.
-Both commands use the saved POM and Maven wrapper when present.
+**Check for package updates** shows available versions for the selected
+POM's effective dependencies and dependency management. **Check in Terminal**
+runs the Versions Maven Plugin across the selected reactor. These commands
+use the saved POM and Maven wrapper when present.
 **Analyze** is available when the saved POM declares Maven Checkstyle.
 The Analyze picker offers Maven's default command-line configuration and
 literal execution IDs for the `check` goal declared in that POM. Selecting an

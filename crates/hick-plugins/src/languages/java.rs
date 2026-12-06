@@ -136,7 +136,15 @@ pub static PLUGIN: Plugin = Plugin {
             check_updates: Some(|root, manifest, source| maven_package_command(root, manifest, source, &[
                 "org.codehaus.mojo:versions-maven-plugin:display-dependency-updates",
             ])),
-            update_report: None,
+            update_report: Some(PackageUpdateReportProvider {
+                command: maven_update_report_command,
+                parse: read_maven_updates,
+                updates_exit_code: None,
+                report_on_stderr: false,
+                fold_name: None,
+                can_review: None,
+                can_review_shared: None,
+            }),
             shared_versions: None,
             edit: |_| None,
         },
@@ -1750,4 +1758,112 @@ fn maven_packages_keep_authored_scopes_and_launch_read_only_reports() {
     let check = project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
     assert_eq!(check.argv.last().unwrap(), "org.codehaus.mojo:versions-maven-plugin:display-dependency-updates");
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+fn maven_update_report_command(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    maven_package_command(root, manifest, source, &[
+        "--non-recursive", "--no-transfer-progress",
+        "-DprocessPluginDependencies=false", "-DprocessPluginDependenciesInPluginManagement=false",
+        "-DprocessDependencyManagementTransitive=false", "-Dversions.logOutput=true",
+        "-Dversions.outputLineWidth=256", "-Dversions.showNewestPerSegment=false", "-Dverbose=false",
+        "org.codehaus.mojo:versions-maven-plugin:2.26.0:display-dependency-updates",
+    ])
+}
+
+fn read_maven_updates(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    use anyhow::{Context, ensure};
+    static ANSI: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap()
+    });
+    let output = std::str::from_utf8(bytes)?;
+    let clean = ANSI.replace_all(output, "");
+    let mut seen_goal = false;
+    let mut complete = false;
+    let mut scope = None;
+    let mut wrapped = None;
+    let mut updates = Vec::new();
+    for line in clean.lines().filter_map(|row| row.strip_prefix("[INFO]").map(str::trim)) {
+        if line.starts_with("---") && line.contains(":display-dependency-updates (default-cli) @ ") {
+            ensure!(!seen_goal, "Maven reported dependency updates for more than one project");
+            seen_goal = true;
+            continue;
+        }
+        if !seen_goal { continue; }
+        if line == "BUILD SUCCESS" {
+            complete = true;
+            break;
+        }
+        if let Some(section) = line.strip_prefix("The following dependencies in ")
+            .and_then(|line| line.strip_suffix(" have newer versions:"))
+        {
+            ensure!(wrapped.is_none(), "Incomplete Maven dependency update row");
+            scope = match section {
+                "Dependencies" => Some("Dependencies"),
+                "Dependency Management" => Some("Dependency management"),
+                _ => None,
+            };
+            continue;
+        }
+        if line.is_empty() {
+            ensure!(wrapped.is_none(), "Incomplete Maven dependency update row");
+            scope = None;
+            continue;
+        }
+        let Some(target) = scope else { continue };
+        let (name, versions) = if let Some(name) = wrapped.take() {
+            (name, line)
+        } else {
+            let (name, rest) = line.split_once(char::is_whitespace).context("Invalid Maven dependency update row")?;
+            let (group, artifact) = name.split_once(':').context("Invalid Maven package identity")?;
+            let valid = |part: &str| !part.is_empty() && part.len() <= 255 &&
+                part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
+            ensure!(valid(group) && valid(artifact), "Invalid Maven package identity");
+            let rest = rest.trim_start();
+            if rest == "..." {
+                wrapped = Some(name);
+                continue;
+            }
+            (name, rest.trim_start_matches('.').trim_start())
+        };
+        let (current, latest) = versions.split_once(" -> ").context("Missing Maven dependency version comparison")?;
+        let valid_version = |version: &str| !version.is_empty() && version.len() <= 512 &&
+            !version.chars().any(char::is_control);
+        ensure!(valid_version(current) && valid_version(latest), "Invalid Maven version comparison");
+        updates.push(PackageUpdate {
+            name: name.into(), resolved: current.into(), latest: latest.into(), target: target.into(),
+            case_sensitive_name: true, transitive: false, review_name: None, review_manifest: None,
+        });
+        ensure!(updates.len() <= 10_000, "Too many Maven package updates");
+    }
+    ensure!(complete && wrapped.is_none(), "Maven did not return a complete dependency update report");
+    Ok(updates)
+}
+
+#[cfg(test)]
+#[test]
+fn maven_inline_updates_keep_scopes_and_reject_incomplete_reports() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("pom.xml");
+    std::fs::write(root.join(manifest), "<project><artifactId>app</artifactId></project>").unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let (plan, provider) = project_package_update_report(&root, manifest, &reading.manifest_hash).unwrap();
+    assert!(plan.argv.iter().any(|arg| arg == "--non-recursive"));
+    assert_eq!(plan.cwd, root);
+    let report = br#"[INFO] --- versions:2.26.0:display-dependency-updates (default-cli) @ app ---
+[INFO] The following dependencies in Dependencies have newer versions:
+[INFO]   example:direct ............................. 1.0.Final -> 1.1.Final
+[INFO]
+[INFO] The following dependencies in Dependency Management have newer versions:
+[INFO]   example:bom ...
+[INFO]                                                     2.0 -> 3.0
+[INFO]
+[INFO] BUILD SUCCESS
+"#;
+    let rows = (provider.parse)(manifest, &root, report).unwrap();
+    assert_eq!((&*rows[0].name, &*rows[0].resolved, &*rows[0].latest), ("example:direct", "1.0.Final", "1.1.Final"));
+    assert_eq!((&*rows[1].target, &*rows[1].latest), ("Dependency management", "3.0"));
+    assert!((provider.parse)(manifest, &root, b"[INFO] BUILD SUCCESS\n").is_err());
+    assert!((provider.parse)(manifest, &root, &report[..report.len()-20]).is_err());
 }
