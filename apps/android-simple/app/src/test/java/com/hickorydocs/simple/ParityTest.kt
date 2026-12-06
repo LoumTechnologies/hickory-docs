@@ -2877,10 +2877,25 @@ class NativeDebugTest {
             debug.stop();await("Literal-path session stopped"){!debug.active}
         }finally{if(debug.active)debug.stop();debug.close()}
     }
+    @Test(timeout=120000) fun liveSourceAdjacentPytestDebugPreservesEditorAndRetainsSelection() =
+        liveSourceAdjacentTestDebug(
+            System.getenv("HICKORY_NATIVE_TEST_DEBUG_ORIGIN"),
+            System.getenv("HICKORY_NATIVE_TEST_DEBUG_INPUT") ?: "test_choice.py",
+            "TestChoice::test_selected", "selected_value", "41", 0,
+        )
+
+    @Test(timeout=120000) fun liveAuthoredKotlinTestDebugEvaluatesWatch() =
+        liveSourceAdjacentTestDebug(
+            System.getenv("HICKORY_NATIVE_KOTLIN_DEBUG_ORIGIN"),
+            "guides/Tests.md", "witness.Checks.chosen", "selected_value + 1", "42", 1, testOnly = true,
+        )
+
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-    @Test(timeout=120000) fun liveSourceAdjacentPytestDebugPreservesEditorAndRetainsSelection()=kotlinx.coroutines.runBlocking {
-        val origin=System.getenv("HICKORY_NATIVE_TEST_DEBUG_ORIGIN");org.junit.Assume.assumeNotNull(origin)
-        val path=System.getenv("HICKORY_NATIVE_TEST_DEBUG_INPUT") ?: "test_choice.py"
+    private fun liveSourceAdjacentTestDebug(
+        origin: String?, path: String, filter: String, expression: String, expected: String, exit: Int,
+        testOnly: Boolean = false,
+    ) = kotlinx.coroutines.runBlocking {
+        org.junit.Assume.assumeNotNull(origin)
         val engine=Engine(origin!!);val workspace=Workspace(this);workspace.engine=engine
         val tree=engine.files().second
         fun find(nodes:List<FileNode>):FileNode? {for(node in nodes){if(node.path==path)return node;find(node.children)?.let{return it}};return null}
@@ -2897,21 +2912,28 @@ class NativeDebugTest {
         try {
             assertFalse("The fixture input must be writable, not another construction's generated output",buffer.readOnly)
             state.edit{append("# earlier native edit\n")};assertTrue(buffer.text.endsWith("# earlier native edit\n"));state.undoState.undo();assertEquals(loaded.content,buffer.text);assertTrue(state.undoState.canRedo)
-            buffer.readTestSources();await("indexed selected source-test gutter"){buffer.sourceTestRows().any{it.second.name=="test_selected"}}
-            val row=buffer.sourceTestRows().single{it.second.name=="test_selected"};buffer.inspectTests!!.invoke(row.first)
+            buffer.readTestSources();await("indexed selected source-test gutter"){buffer.sourceTestRows().any{it.second.nameFilter==filter}}
+            val row=buffer.sourceTestRows().single{it.second.nameFilter==filter};buffer.inspectTests!!.invoke(row.first)
             val model=workspace.testSources;await("source-test gutter opens floating observation"){model.observation!=null&&workspace.showTests}
             val facts=model.observation?.second ?: error(model.notice)
-            val selected=facts.candidates.single{it.name=="test_selected"};assertEquals("TestChoice::test_selected",selected.nameFilter)
-            val line=buffer.text.lines().indexOfFirst{"# source-test-breakpoint" in it};check(line>=0)
+            val selected=facts.candidates.single{it.nameFilter==filter}
+            val line=buffer.text.lines().indexOfFirst{"source-test-breakpoint" in it};check(line>=0)
+            val markup=computeInlineMarkup(buffer.text,path)
+            assertNotNull("The native source gutter must offer a breakpoint on the authored line",markup.debug.code[line])
+            if(testOnly)assertTrue(markup.debug.launch.isEmpty())
             buffer.state.edit{selection=androidx.compose.ui.text.TextRange(1,3)};val selection=buffer.state.selection;val scroll=buffer.sourceScroll.value
             debug.toggle(buffer,line);model.debug(selected,TestSourceSelection.NAME_FILTER,workspace)
             await("selected saved test pause"){debug.status in listOf("paused","failed")};assertEquals(debug.message,"paused",debug.status)
             assertEquals(1,model.debugRuns.size);assertEquals(facts.fingerprint,model.debugRuns.single().fingerprint);assertEquals(facts.sourceHashes,model.debugRuns.single().contributors)
-            debug.evaluate("selected_value");await("selected test evaluation"){debug.values["selected_value"]!=null};assertEquals("41",debug.values["selected_value"])
+            assertEquals(line,debug.line(path))
+            debug.evaluate(expression,watch=true)
+            await("selected test watch"){debug.values[expression]!=null}
+            assertEquals(expected,debug.values[expression])
+            assertTrue(expression in debug.watches)
             workspace.showTests=false
             debug.step("continue");await("selected test process completion"){!debug.active}
             assertEquals(debug.message,"finished",debug.status);assertEquals("finished",model.debugRuns.single().state)
-            assertEquals(0,model.debugRuns.single().exit)
+            assertEquals(exit,model.debugRuns.single().exit)
             // Check after actual completion, so this cannot pass merely because
             // a stopped test never reached its accidentally included sibling.
             val files=engine.request("GET","/api/files").toString();assertFalse(files.contains("sibling-ran.txt"))

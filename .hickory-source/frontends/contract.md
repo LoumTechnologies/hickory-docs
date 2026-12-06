@@ -211,6 +211,11 @@ derive breakpoint eligibility from the provider’s test debugger capability
 and reserve standalone launch for the standalone adapter capability. A
 focused Android test checks the Kotlin body breakpoint in a plain file and
 in a Markdown file block, and checks standalone launch for F#.
+The [Android controller replay](scripts/test-native-debug.py.md) launches the
+selected Maven test from the authored source gutter against the real engine.
+It pauses on that line, evaluates `selected_value + 1` to `42` through Watch
+and retains exit code 1 after Continue. It also checks the saved Markdown,
+untouched sibling sentinel, editor identity, selection, scroll and redo state.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
