@@ -9,6 +9,11 @@ Selected records are read back by identity through the engine. A latest-selectio
 
 A renderer and every selected report stay bound to their original engine session. Source navigation also retains the reader lifetime, the originating editor interaction, and the exact destination editor and edit intent across loading and hashing. A newer tab choice retires the opening while the destination bytes can still enter the cache. Closing the reader, swapping the engine or returning edited text to equal bytes cannot authorize a delayed position. A report closes after its current position is revealed or its explicitly unbound file opens.
 
+A Projects launch passes the selected manifest to the embedded panel as its
+initial path. The previous run remains available in history and cannot
+redirect that launch. Dismissal clears the target so the ordinary workspace
+command can use the focused editor again.
+
 <ui:copy id="simple-coverage-apple">
 import SwiftUI
 import WebKit
@@ -22,6 +27,7 @@ func coverageEngineMatches(_ current:Engine?,_ original:Engine?)->Bool {
 @MainActor @Observable final class SimpleCoverageState {
     let identity=UUID().uuidString
     var selected:String?;var notice=""
+    var projectPath: String?
     let digests=SourceDigests()
     private var record:CoverageProjectionRecord?
     private var projected:[String:[CoverageProjectedLine]]=[:]
@@ -95,8 +101,15 @@ extension DocumentBuffer {
     var allowedURL:URL?;var mounted=true;var ready=false;var active:Set<Int>=[]
     init(_ workspace:Workspace){self.workspace=workspace;state=workspace.coverage;engine=workspace.engine}
     var current:Bool {mounted && workspace.coverage === state && coverageEngineMatches(workspace.engine,engine)}
-    func display(){guard ready,current else{return};let buffer=workspace.currentBuffer
-        send("update",["workspace":state.identity,"path":buffer?.file.path as Any? ?? NSNull(),"language":buffer?.file.language ?? "unsupported","selectedId":state.selected as Any? ?? NSNull()])
+    func display() {
+        guard ready, current else { return }
+        let buffer = workspace.currentBuffer
+        let project = state.projectPath
+        let path = project ?? buffer?.file.path
+        let language = project == nil ? buffer?.file.language ?? "unsupported" : "unsupported"
+        let selected = project == nil ? state.selected : nil
+        send("update", ["workspace": state.identity, "path": path as Any? ?? NSNull(),
+                        "language": language, "selectedId": selected as Any? ?? NSNull()])
     }
     func send(_ method:String,_ value:Any){guard current,let data=try? JSONSerialization.data(withJSONObject:value,options:[.fragmentsAllowed]),let json=String(data:data,encoding:.utf8) else{return};view?.evaluateJavaScript("globalThis.hickoryCoverage?."+method+"("+json+")",completionHandler:nil)}
     func reply(_ id:Int,_ result:Any,_ error:String?){guard current,let data=try? JSONSerialization.data(withJSONObject:[id,result,error as Any? ?? NSNull()]),let json=String(data:data,encoding:.utf8) else{return};view?.evaluateJavaScript("globalThis.hickoryCoverage?.reply(..."+json+")",completionHandler:nil)}

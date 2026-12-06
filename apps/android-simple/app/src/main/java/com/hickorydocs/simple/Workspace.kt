@@ -401,7 +401,10 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     var showCoverage: Boolean
         get() = coverageVisible
         set(value) {
-            if (!value && coverageVisible) coverage.retireSourceLink()
+            if (!value) {
+                if (coverageVisible) coverage.retireSourceLink()
+                coverage.projectPath = null
+            }
             coverageVisible = value
         }
     private var testsVisible by mutableStateOf(false)

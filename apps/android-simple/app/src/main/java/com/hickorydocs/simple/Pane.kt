@@ -2864,6 +2864,15 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                             Text(test.exitCode?.let { "Last test terminal · exit $it" } ?: "Last test terminal")
                         }
                     }
+                    if (result.canTest && node.path.substringAfterLast('.', "").lowercase()
+                            in setOf("csproj", "fsproj", "vbproj", "sln", "slnx", "slnf")) {
+                        TextButton(enabled = !building && saved(), onClick = {
+                            if (!current() || !saved()) return@TextButton
+                            close()
+                            workspace.coverage.projectPath = node.path
+                            workspace.showCoverage = true
+                        }) { Text("Tests and coverage") }
+                    }
                     if (result.buildHash != null && identity != null && engine != null) {
                         if (result.configurations.isNotEmpty()) {
                             TextButton(enabled = !building, onClick = { chooseConfiguration = !chooseConfiguration }) {

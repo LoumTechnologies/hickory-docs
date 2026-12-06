@@ -557,7 +557,10 @@ struct StartupSourceObservation {
     var sourceWorkspaceID:String?
     var testSources=TestSourcesModel()
     var performanceRequest: PerformancePanelRequest?
-    var coverage=SimpleCoverageState();var showCoverage=false
+    var coverage=SimpleCoverageState()
+    var showCoverage = false {
+        didSet { if !showCoverage { coverage.projectPath = nil } }
+    }
     var showTests = false {
         didSet {
             if oldValue != showTests { testSourcesPresentation = UUID() }

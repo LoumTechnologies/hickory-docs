@@ -2347,6 +2347,16 @@ private struct FileProjectReading: View {
                         close()
                     }
                 }
+                if reading.supports(.test),
+                   ["csproj", "fsproj", "vbproj", "sln", "slnx", "slnf"].contains(URL(fileURLWithPath: node.path).pathExtension.lowercased()) {
+                    Button("Tests and coverage") {
+                        guard saved, exactUTF8(workspace.sourceWorkspaceID, reading.workspace_id) else { return }
+                        close()
+                        workspace.coverage.projectPath = node.path
+                        workspace.showCoverage = true
+                    }
+                    .disabled(building || !saved)
+                }
                 if reading.buildHash != nil {
                     if let configurations = reading.configurations, !configurations.isEmpty {
                         Picker("Build configuration", selection: $selection) {

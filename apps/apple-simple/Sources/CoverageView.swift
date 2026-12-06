@@ -10,6 +10,7 @@ func coverageEngineMatches(_ current:Engine?,_ original:Engine?)->Bool {
 @MainActor @Observable final class SimpleCoverageState {
     let identity=UUID().uuidString
     var selected:String?;var notice=""
+    var projectPath: String?
     let digests=SourceDigests()
     private var record:CoverageProjectionRecord?
     private var projected:[String:[CoverageProjectedLine]]=[:]
@@ -83,8 +84,15 @@ extension DocumentBuffer {
     var allowedURL:URL?;var mounted=true;var ready=false;var active:Set<Int>=[]
     init(_ workspace:Workspace){self.workspace=workspace;state=workspace.coverage;engine=workspace.engine}
     var current:Bool {mounted && workspace.coverage === state && coverageEngineMatches(workspace.engine,engine)}
-    func display(){guard ready,current else{return};let buffer=workspace.currentBuffer
-        send("update",["workspace":state.identity,"path":buffer?.file.path as Any? ?? NSNull(),"language":buffer?.file.language ?? "unsupported","selectedId":state.selected as Any? ?? NSNull()])
+    func display() {
+        guard ready, current else { return }
+        let buffer = workspace.currentBuffer
+        let project = state.projectPath
+        let path = project ?? buffer?.file.path
+        let language = project == nil ? buffer?.file.language ?? "unsupported" : "unsupported"
+        let selected = project == nil ? state.selected : nil
+        send("update", ["workspace": state.identity, "path": path as Any? ?? NSNull(),
+                        "language": language, "selectedId": selected as Any? ?? NSNull()])
     }
     func send(_ method:String,_ value:Any){guard current,let data=try? JSONSerialization.data(withJSONObject:value,options:[.fragmentsAllowed]),let json=String(data:data,encoding:.utf8) else{return};view?.evaluateJavaScript("globalThis.hickoryCoverage?."+method+"("+json+")",completionHandler:nil)}
     func reply(_ id:Int,_ result:Any,_ error:String?){guard current,let data=try? JSONSerialization.data(withJSONObject:[id,result,error as Any? ?? NSNull()]),let json=String(data:data,encoding:.utf8) else{return};view?.evaluateJavaScript("globalThis.hickoryCoverage?.reply(..."+json+")",completionHandler:nil)}

@@ -7,6 +7,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONObject
 class SimpleCoverageState {
+ internal var projectPath by mutableStateOf<String?>(null)
  val identity=java.util.UUID.randomUUID().toString();var selected by mutableStateOf<String?>(null);var notice by mutableStateOf("")
  private var record by mutableStateOf<JSONObject?>(null);private var projected by mutableStateOf<Map<String,List<CoverageProjectedLine>>>(emptyMap());private var ticket=java.util.UUID.randomUUID()
  private var sourceLink = 0L
@@ -87,9 +88,16 @@ internal class NativeCoverageController(val workspace:Workspace,val scope:Corout
 private class CoverageWebController(val workspace:Workspace,val scope:CoroutineScope) {
     var view:android.webkit.WebView?=null
     val bridge=NativeCoverageController(workspace,scope,{view!=null},{id,result,error->val args=org.json.JSONArray().put(id).put(result).put(error ?: JSONObject.NULL);view?.evaluateJavascript("globalThis.hickoryCoverage?.reply(...$args)",null)},{display()})
-    fun display(){if(!bridge.current||!bridge.ready)return;val buffer=workspace.currentBuffer
-        val value=JSONObject().put("workspace",bridge.state.identity).put("path",buffer?.file?.path ?: JSONObject.NULL).put("language",buffer?.file?.language ?: "unsupported").put("selectedId",bridge.state.selected ?: JSONObject.NULL)
-        view?.evaluateJavascript("globalThis.hickoryCoverage?.update($value)",null)
+    fun display() {
+        if (!bridge.current || !bridge.ready) return
+        val buffer = workspace.currentBuffer
+        val project = bridge.state.projectPath
+        val path = project ?: buffer?.file?.path
+        val language = if (project == null) buffer?.file?.language ?: "unsupported" else "unsupported"
+        val selected = if (project == null) bridge.state.selected else null
+        val value = JSONObject().put("workspace", bridge.state.identity).put("path", path ?: JSONObject.NULL)
+            .put("language", language).put("selectedId", selected ?: JSONObject.NULL)
+        view?.evaluateJavascript("globalThis.hickoryCoverage?.update($value)", null)
     }
     @android.webkit.JavascriptInterface fun postMessage(json:String){if(json.length>4_000_000)return;view?.post{runCatching{bridge.receive(JSONObject(json))}}}
 }
