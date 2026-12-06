@@ -2150,13 +2150,62 @@ fn remove_gradle_catalog_entry(
     Ok(revised)
 }
 
+fn insert_gradle_catalog_entry(
+    text: &str, table: Option<&toml_edit::Item>, section: &str, alias: &str, value: &str,
+) -> anyhow::Result<(std::ops::Range<usize>, String)> {
+    use anyhow::{Context, ensure};
+    let normalized = gradle_catalog_alias(alias);
+    ensure!(alias.len() >= 2 && alias.as_bytes()[0].is_ascii_lowercase()
+        && normalized.split('.').all(|part| !part.is_empty()), "Enter a valid Gradle catalog alias");
+    let alias_parts = normalized.split('.');
+    ensure!(!alias_parts.clone().any(|part| matches!(part, "class" | "extensions" | "convention"))
+        && (section != "libraries" || !matches!(alias_parts.clone().next(), Some("versions" | "bundles" | "plugins"))),
+        "Choose an alias that Gradle does not reserve");
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let key = serde_json::to_string(alias)?;
+    let line = format!("{key} = {value}{newline}");
+    let Some(table) = table else {
+        let gap = if text.is_empty() || text.ends_with('\n') { "" } else { newline };
+        let separator = if text.is_empty() { "" } else { newline };
+        return Ok((text.len()..text.len(), format!("{gap}{separator}[{section}]{newline}{line}")));
+    };
+    let table = table.as_table().context("Add the alias directly to its catalog table")?;
+    ensure!(!table.iter().any(|(key, _)| gradle_catalog_alias(key) == normalized),
+        "This catalog already declares an equivalent alias");
+    let start = table.span().context("The catalog table has no source position")?.start;
+    ensure!(text[start..].starts_with(&format!("[{section}]")), "Add the alias directly to its catalog table");
+    Ok(match text[start..].find('\n') {
+        Some(offset) => (start + offset + 1..start + offset + 1, line),
+        None => (text.len()..text.len(), format!("{newline}{line}")),
+    })
+}
+
+fn gradle_new_alias_value(section: &str, identity: &str, version: &str) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let valid_part = |part: &str| !part.is_empty()
+        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
+    let value = serde_json::to_string(version)?;
+    if section == "libraries" {
+        let (group, artifact) = identity.split_once(':').context("Enter a library identity as group:artifact")?;
+        ensure!(valid_part(group) && valid_part(artifact), "Enter a library identity as group:artifact");
+        let module = serde_json::to_string(identity)?;
+        Ok(format!("{{ module = {module}, version = {value} }}"))
+    } else {
+        ensure!(valid_part(identity) && identity.split('.').all(|part| !part.is_empty()),
+            "Enter a Gradle plugin ID");
+        let id = serde_json::to_string(identity)?;
+        Ok(format!("{{ id = {id}, version = {value} }}"))
+    }
+}
+
 fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
     use anyhow::{Context, ensure};
     let (name, version) = match change {
         PackageEdit::Set { name, version } => (name, Some(version.as_str())),
         PackageEdit::Remove { name } => (name, None),
     };
-    let (section, alias) = name.split_once('.')
+    let (target, identity) = name.split_once('=').map_or((name.as_str(), None), |(target, identity)| (target, Some(identity)));
+    let (section, alias) = target.split_once('.')
         .filter(|(section, _)| matches!(*section, "versions" | "libraries" | "plugins" | "bundles"))
         .context("Choose a catalog row using its section and alias")?;
     ensure!(!alias.is_empty() && alias.len() <= 255 && alias.bytes().all(|byte|
@@ -2167,52 +2216,39 @@ fn edit_gradle_catalog_version(_: &Path, _: &Path, source: &str, change: &Packag
     let document = toml_edit::Document::parse(text)?;
     let prefix = &source[..source.len() - text.len()];
     let Some(version) = version else {
+        ensure!(identity.is_none(), "Remove the existing alias by its section and name");
         let revised = remove_gradle_catalog_entry(text, &document, section, alias)?;
         return Ok(format!("{prefix}{revised}"));
     };
     ensure!(section != "bundles", "A bundle does not declare a version");
-    let table = document.get("versions");
+    let table = document.get(section);
     let entry = table.and_then(toml_edit::Item::as_table_like).and_then(|table| table.get_key_value(alias));
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let literal = |span: std::ops::Range<usize>, value: &str| -> anyhow::Result<_> {
         let replacement = if text[span.clone()].starts_with('\'') && !value.contains('\'') {
             format!("'{value}'")
         } else { serde_json::to_string(value)? };
         Ok((span, replacement))
     };
-    let (range, replacement) = if section != "versions" {
+    let (range, replacement) = if let Some(identity) = identity {
+        ensure!(matches!(section, "libraries" | "plugins"), "A package identity belongs to a library or plugin alias");
+        let value = gradle_new_alias_value(section, identity, version)?;
+        insert_gradle_catalog_entry(text, table, section, alias, &value)?
+    } else if section != "versions" {
+        ensure!(entry.is_some(),
+            "For a new alias, enter libraries.alias=group:artifact or plugins.alias=plugin.id as the package ID");
         let (span, replacement) = gradle_catalog_alias_version_edit(&document, section, alias, version)?;
         literal(span, &replacement)?
+    } else if let Some((_, item)) = entry {
+        ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
+        let span = item.span().context("The Gradle version has no source position")?;
+        literal(span, version)?
     } else {
-        match entry {
-            Some((_, item)) => {
-                ensure!(item.as_str().is_some_and(|current| !current.contains("!!")), "Edit this rich version constraint in the catalog");
-                let span = item.span().context("The Gradle version has no source position")?;
-                literal(span, version)?
-            }
-            None => {
-                let key = serde_json::to_string(alias)?;
-                let value = serde_json::to_string(version)?;
-                let line = format!("{key} = {value}{newline}");
-                if let Some(table) = table {
-                    let start = table.as_table().and_then(toml_edit::Table::span)
-                        .context("Add this version directly to its catalog table")?.start;
-                    ensure!(text[start..].starts_with("[versions]"), "Add this version directly to its catalog table");
-                    match text[start..].find('\n') {
-                        Some(offset) => (start + offset + 1..start + offset + 1, line),
-                        None => (text.len()..text.len(), format!("{newline}{line}")),
-                    }
-                } else {
-                    let gap = if text.ends_with('\n') { "" } else { newline };
-                    (text.len()..text.len(), format!("{gap}{newline}[versions]{newline}{line}"))
-                }
-            }
-        }
+        insert_gradle_catalog_entry(text, table, section, alias, &serde_json::to_string(version)?)?
     };
     let mut revised = text.to_owned();
     revised.replace_range(range, &replacement);
     let rows = gradle_catalog_packages(&revised)?;
-    let changed = rows.iter().find(|row| row.name == *name);
+    let changed = rows.iter().find(|row| row.name == target);
     ensure!(changed.and_then(|row| row.requirement.as_deref()) == Some(version),
         "The catalog edit did not change the selected version");
     Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
@@ -2280,5 +2316,26 @@ fn gradle_catalog_removal_protects_bundle_members_and_preserves_other_rows() {
         &PackageEdit::Remove { name: "libraries.core-api".into() }).unwrap();
     assert_eq!(without_library, source.replace("main = ['core_api']\r\n", "")
         .replace("core-api = 'example:core:1.0'\r\n", ""));
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+}
+
+#[cfg(test)]
+#[test]
+fn gradle_catalog_reviews_new_aliases_with_explicit_package_identities() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("libs.versions.toml");
+    let source = "[libraries] # keep\r\ncore-api = 'example:core:1.0'\r\n";
+    std::fs::write(root.join(manifest), source).unwrap();
+    let reading = project_packages(&root, manifest).unwrap();
+    let add = |name: &str| project_package_edit(&root, manifest, &reading.manifest_hash,
+        &PackageEdit::Set { name: name.into(), version: "2.0".into() });
+    assert_eq!(add("libraries.extra=example:extra").unwrap().1,
+        source.replace("[libraries] # keep\r\n", "[libraries] # keep\r\n\"extra\" = { module = \"example:extra\", version = \"2.0\" }\r\n"));
+    assert_eq!(add("plugins.tool=example.tool").unwrap().1,
+        format!("{source}\r\n[plugins]\r\n\"tool\" = {{ id = \"example.tool\", version = \"2.0\" }}\r\n"));
+    assert!(add("libraries.core_api=example:other").is_err());
+    assert!(add("libraries.versions-extra=example:extra").is_err());
+    assert!(add("libraries.extra=example:extra:classifier").is_err());
     assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
 }
