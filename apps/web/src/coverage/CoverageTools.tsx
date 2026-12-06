@@ -103,10 +103,10 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   };
   const inputRevision = useRef(0);
   const inputs=useRef("");inputs.current=JSON.stringify([path,language,inputRevision.current]);
-  const install=(run:CoverageRun)=>{setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
+  const install=(run:CoverageRun)=>{setComparison(null);setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
   const act=async(action:string,extra:Record<string,unknown>={})=>{
     retireNavigation?.();
-    const id=++ticket.current;setPending(true);setError("");setComparison(null);
+    const id=++ticket.current;setPending(true);setError("");
     try {
       const controlRun = selected?.mode === "manual" && ["checkpoint","browser-checkpoint"].includes(action)
         ? selected.parent ?? selected.id : selected?.id;
@@ -299,6 +299,15 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   for (const change of outcomeDifferences) outcomeCounts[outcomeChange(change)]++;
   const visibleDifferences = outcomeFilter === "all" ? outcomeDifferences
     : outcomeDifferences.filter(change => outcomeChange(change) === outcomeFilter);
+  // Reuse retained-case admission for comparison actions. Cases present only
+  // in the other run and preexisting failures never enter this selection.
+  const newFailures = outcomeDifferences.filter(change => outcomeChange(change) === "failures");
+  const canReplayNewFailure = (id: string) => {
+    const test = comparedCases?.get(id);
+    return test?.status === "failed" && canRunOne(test);
+  };
+  const canReplayNewFailures = newFailures.length > 0 && newFailures.length <= maxSelectedCases
+    && newFailures.every(change => canReplayNewFailure(change.id));
   const navigateOtherCase = (caseId: string) => {
     const basis = comparisonBasis.current;
     return reveal(async () => {
@@ -378,6 +387,13 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
               <option value="recoveries">Now passing ({outcomeCounts.recoveries})</option>
               <option value="other">Other changes ({outcomeCounts.other})</option>
             </select></label>
+            {outcomeFilter !== "recoveries" && outcomeFilter !== "other" && newFailures.length > 1 &&
+              <button className="btn" type="button" disabled={pending || !canReplayNewFailures}
+                title={newFailures.length > maxSelectedCases ? `Select up to ${maxSelectedCases} cases at a time.`
+                  : !canReplayNewFailures ? "At least one failure has no exact replayable identity in the selected run." : undefined}
+                onClick={() => { void runSelected({case_ids:newFailures.map(change => change.id)}); }}>
+                Rerun all new failures with coverage
+              </button>}
             {visibleDifferences.length === 0 && <p role="status">No test outcomes match this filter.</p>}
             <ul>{visibleDifferences.slice(0, differenceLimit).map(change => {
               const test = comparedCases?.get(change.id);
@@ -389,6 +405,10 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
                 {change.other_has_source && <button className="coverage-link" disabled={pending}
                   aria-label={`Open other source for ${change.name}`}
                   onClick={() => { void navigateOtherCase(change.id); }}>Open other source</button>}
+                {outcomeChange(change) === "failures" && canReplayNewFailure(change.id) &&
+                  <button className="btn" type="button" disabled={pending}
+                    aria-label={`Rerun new failure ${change.name} with coverage`}
+                    onClick={() => { void runSelected({case_id:change.id}); }}>Rerun with coverage</button>}
               </li>;
             })}</ul>
             {visibleDifferences.length > differenceLimit && <button className="btn"

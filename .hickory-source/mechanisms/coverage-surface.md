@@ -277,6 +277,51 @@ it.each([false, true])("admits historical failures only from stable runs (change
   const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
   expect(replay.disabled).toBe(changed);
 });
+it.each([false,true])("reruns only new comparison failures from the selected report (stale=%s)", async stale => {
+  const selected = {...record("a"),status:"failed",source_changed_during_run:stale};
+  const other = record("b"), replay = {...record("c"),status:"running"};
+  const row = (id:string) => ({id,status:"failed",output:"",path:"app.py",line:1,labels:[]});
+  selected.tests = [row("first"),row("second"),row("existing"),row("unobserved")];
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:[selected,other]};
+    if (body.action === "compare") return {kind:"tests",same_source:true,unchanged:1,changes:[
+      {id:"first",name:"First",selected:"failed",other:"passed"},
+      {id:"second",name:"Second",selected:"failed",other:"passed"},
+      {id:"unobserved",name:"Unobserved",selected:"failed",other:null},
+    ]};
+    if (body.action === "rerun-case") {
+      if (body.case_id) throw Error("Exact saved case could not be revalidated");
+      return replay;
+    }
+    return body.id === replay.id ? replay : selected;
+  });
+  render(<CoveragePanel close={() => {}} client={surface}/>);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
+  fireEvent.change(await screen.findByLabelText("Compare with"),{target:{value:other.id}});
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"tests"}});
+  fireEvent.click(screen.getByRole("button",{name:"Compare test outcomes"}));
+  const batch = await screen.findByRole("button",{name:"Rerun all new failures with coverage"}) as HTMLButtonElement;
+  expect(batch.disabled).toBe(stale);
+  expect(screen.queryByRole("button",{name:"Rerun new failure Unobserved with coverage"})).toBeNull();
+  const first = screen.queryByRole("button",{name:"Rerun new failure First with coverage"});
+  if (stale) {
+    expect(first).toBeNull();
+    return;
+  }
+  expect(first).toBeTruthy();
+  fireEvent.click(first!);
+  await screen.findByText(/Exact saved case could not be revalidated/);
+  expect(screen.getByText(/First · Other: passed → Selected: failed/)).toBeTruthy();
+  expect(surface.call).toHaveBeenCalledWith(expect.objectContaining({
+    action:"rerun-case",id:selected.id,case_id:"first",
+  }));
+  fireEvent.click(batch);
+  await screen.findByText(replay.id,{selector:"code"});
+  expect(surface.call).toHaveBeenCalledWith(expect.objectContaining({
+    action:"rerun-case",id:selected.id,case_ids:["first","second"],
+  }));
+  expect(screen.queryByText(/First · Other: passed → Selected: failed/)).toBeNull();
+});
 it("shows test recovery and unobserved cases across saved revisions", async () => {
   const selected = record("a"), other = record("b");
   selected.tests = [{id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]}];

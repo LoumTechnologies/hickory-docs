@@ -140,8 +140,10 @@ first sorts the full filtered list before paging and puts missing times last.
 Test outcome comparison pairs unique native case identities from the same
 saved test scope and runner version. Separate manifests in one directory
 have separate scopes. The panel can filter passed-to-failed cases, recovered
-cases and other changes. It can compare different saved revisions and
-reports a case missing on one side as unobserved. A changed case can
+cases and other changes. The panel can rerun one new failure or batch all of
+them when each passes the saved-source checks. A refused rerun leaves the
+comparison visible. Comparisons can span saved revisions and report a case
+missing on one side as unobserved. A changed case can
 open its captured source from either run when that run has a location. Each
 link uses the corresponding run's saved source hash. Timing comparison
 shows the largest elapsed differences first for cases that passed with
