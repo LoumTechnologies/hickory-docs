@@ -31,6 +31,7 @@ pub(crate) struct TestLaunch {
     pub workspace: PathBuf,
     pub workspace_id: String,
     pub runtime_manifest: Option<(String, String)>,
+    pub target_framework: Option<String>,
     pub target_line: u32,
     pub target_character: u32,
     pub target_hash: String,
@@ -216,7 +217,7 @@ pub(crate) async fn start_test_with_sources(
         }
         on_build(BuildOutput::Note("Building the selected VSTest project".into()));
         Some(prepare_dotnet_runner(
-            project, &program, launch.target_line, &launch.filter, &launch.target_hash,
+            project, &program, launch.target_line, &launch.filter, &launch.target_hash, launch.target_framework.as_deref(),
             scratch.as_ref().unwrap().path(),
         ).await?)
     } else {
@@ -811,7 +812,7 @@ pub(crate) async fn prepare_vstest_run(launch: TestLaunch) -> Result<PreparedVst
     };
     let scratch = match scratch { Some(directory) => directory, None => tempfile::tempdir()? };
     let mut argv = prepare_dotnet_argv(
-        project, &program, launch.target_line, &launch.filter, &launch.target_hash, scratch.path(),
+        project, &program, launch.target_line, &launch.filter, &launch.target_hash, launch.target_framework.as_deref(), scratch.path(),
     ).await?;
     argv.push("--run".into());
     crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
@@ -846,9 +847,10 @@ async fn prepare_dotnet_runner(
     line: u32,
     method: &str,
     expected_hash: &str,
+    framework: Option<&str>,
     scratch: &Path,
 ) -> Result<PendingRunner> {
-    let argv = prepare_dotnet_argv(project, source, line, method, expected_hash, scratch).await?;
+    let argv = prepare_dotnet_argv(project, source, line, method, expected_hash, framework, scratch).await?;
     let mut runner = tokio::process::Command::new(&argv[0]);
     runner.args(&argv[1..]).current_dir(project.parent().context(".NET project directory unavailable")?)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
@@ -996,10 +998,12 @@ async fn prepare_dotnet_argv(
     line: u32,
     method: &str,
     expected_hash: &str,
+    framework: Option<&str>,
     scratch: &Path,
 ) -> Result<Vec<String>> {
     let cwd = project.parent().context(".NET project directory unavailable")?;
-    let mut argv = prepare_vstest_assembly(project, scratch, &mut VstestHelpers::new(), |argv| async move {
+    let options = VstestBuildOptions { framework, configuration: None };
+    let mut argv = prepare_vstest_assembly_for(project, scratch, &mut VstestHelpers::new(), options, |argv| async move {
         let mut command = tokio::process::Command::new(&argv[0]);
         command.args(&argv[1..]).current_dir(cwd)
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
@@ -1600,7 +1604,7 @@ mod owned_runner_witness {
         let digest = crate::serve::source_tests::digest(&code);
         let scratch = tempfile::tempdir().unwrap();
         let argv = prepare_dotnet_argv(
-            &workspace.join("Probe.csproj"), &source, 5, "Selected", &digest, scratch.path(),
+            &workspace.join("Probe.csproj"), &source, 5, "Selected", &digest, None, scratch.path(),
         ).await.unwrap();
         let output = tokio::process::Command::new(&argv[0])
             .args(&argv[1..5]).arg("--list").current_dir(&workspace).output().await.unwrap();
@@ -1709,7 +1713,7 @@ mod owned_runner_witness {
         };
         let scan = source_tests::scan(root.path(), &analysis).unwrap();
         let candidate = scan.candidates.iter().find(|case| case.name == "Selected").unwrap();
-        let request = RunRequest {
+        let mut request = RunRequest {
             version: 1,
             input: RunInput::Saved {},
             analysis,
@@ -1717,7 +1721,14 @@ mod owned_runner_witness {
             candidate_id: candidate.id.clone(),
             selection: Selection::NameFilter {},
         };
-        let admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+        let mut admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+        if let Some(choices) = admitted.plan.framework_choices.take() {
+            assert!(!admitted.plan.available);
+            assert!(choices.values.contains(&"net10.0".into()));
+            request.input = RunInput::SavedFramework { framework: "net10.0".into(), manifest_hash: choices.manifest_hash };
+            admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+            assert_eq!(admitted.binding.target_framework.as_deref(), Some("net10.0"));
+        }
         assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         let sources = [hick_dap::SourceBreakpoints {

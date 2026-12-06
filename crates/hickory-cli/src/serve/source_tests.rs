@@ -517,10 +517,11 @@ pub struct RunRequest {
     pub candidate_id: String,
     pub selection: Selection,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunInput {
     Saved {},
+    SavedFramework { framework: String, manifest_hash: String },
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -565,6 +566,7 @@ pub async fn run(
     }
     match request.input {
         RunInput::Saved {} => {}
+        RunInput::SavedFramework { .. } => return Err(ApiError::unprocessable("A framework selection is supported only by Test Debug")),
     }
     let root_lease=state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
     let root = state.index.root().to_path_buf();

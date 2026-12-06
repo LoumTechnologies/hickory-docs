@@ -31,6 +31,8 @@ pub struct Binding {
     pub checked_sources: BTreeMap<String, String>,
     pub language: String,
     pub framework: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_framework: Option<String>,
 }
 #[derive(Serialize)]
 pub struct Plan {
@@ -50,8 +52,17 @@ pub struct Plan {
     pub source_hash: String,
     pub language: String,
     pub framework: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_framework: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framework_choices: Option<FrameworkChoices>,
     pub name: String,
     pub notices: Vec<String>,
+}
+#[derive(Serialize)]
+pub struct FrameworkChoices {
+    pub values: Vec<String>,
+    pub manifest_hash: String,
 }
 pub(crate) struct Admission {
     pub plan: Plan,
@@ -138,6 +149,13 @@ pub(crate) fn captured_test_input_hash(
     state: &hick_lsp::document::HickDocumentState,
     path: &str,
 ) -> Result<String, String> {
+    Ok(source_tests::digest(&captured_test_input(state, path)?))
+}
+
+fn captured_test_input<'a>(
+    state: &'a hick_lsp::document::HickDocumentState,
+    path: &str,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let bytes = if let Some(tree) = &state.selected_project {
         let file = tree.get(path).ok_or("Constructed test input disappeared")?;
         if file.kind != hick_lang::EntryKind::File {
@@ -152,7 +170,7 @@ pub(crate) fn captured_test_input_hash(
     if bytes.len() > 1_048_576 {
         return Err("Constructed test input exceeds the debug preparation budget".into());
     }
-    Ok(source_tests::digest(&bytes))
+    Ok(bytes)
 }
 
 pub(super) fn saved_test_manifest(
@@ -259,8 +277,55 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
             }
         }
     }
+    // Planning reads the declarations without executing MSBuild. Bind the
+    // user's follow-up selection to those exact saved or captured project bytes.
+    let mut framework_choices = None;
+    let mut target_framework = None;
+    if let Ok(plan) = &provider
+        && let Some(hick_plugins::testing::TestDebugPreparation::DotnetVSTest { project }) = &plan.preparation
+    {
+        let (bytes, hash) = if let Some((state, _)) = &scan.debug_state {
+            let (path, hash) = runtime_manifest.as_ref()
+                .ok_or_else(|| ApiError::unprocessable("Missing captured VSTest project"))?;
+            (captured_test_input(state, path).map_err(ApiError::unprocessable)?, hash.clone())
+        } else {
+            let (path, hash) = saved_test_manifest(&root, project, &request.analysis.sources)?;
+            let bytes = std::fs::read(project).map_err(|error| ApiError::unprocessable(error.to_string()))?;
+            if source_tests::digest(&bytes) != hash {
+                return Err(ApiError::conflict("The test project changed while reading its frameworks"));
+            }
+            if runtime_sources.get(&path) != Some(&hash) {
+                return Err(ApiError::conflict("The test project changed during admission"));
+            }
+            (std::borrow::Cow::Owned(bytes), hash)
+        };
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ApiError::unprocessable("The VSTest project must be UTF-8"))?;
+        let values = hick_plugins::declared_dotnet_launch_frameworks(text);
+        match &request.input {
+            source_tests::RunInput::SavedFramework { framework, manifest_hash }
+                if manifest_hash == &hash && values.contains(framework) =>
+            {
+                target_framework = Some(framework.clone());
+            }
+            source_tests::RunInput::SavedFramework { .. } => {
+                return Err(ApiError::conflict("The selected framework or its test project changed. Reopen Test Debug."));
+            }
+            source_tests::RunInput::Saved {} if values.len() > 1 => {
+                framework_choices = Some(FrameworkChoices { values, manifest_hash: hash });
+            }
+            source_tests::RunInput::Saved {} => {}
+        }
+    } else if matches!(request.input, source_tests::RunInput::SavedFramework { .. }) {
+        return Err(ApiError::unprocessable("This test provider does not accept a target framework"));
+    }
     let (available, framework, name, reason) = match provider {
-        Ok(value) => (true, value.framework.to_owned(), value.title, None),
+        Ok(value) => (
+            framework_choices.is_none(),
+            value.framework.to_owned(),
+            value.title,
+            framework_choices.as_ref().map(|_| "Choose a target framework before debugging this test.".into()),
+        ),
         Err(message) => (
             false,
             "unavailable".into(),
@@ -280,6 +345,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         checked_sources,
         language: candidate.language.clone(),
         framework: framework.clone(),
+        target_framework: target_framework.clone(),
     };
     let mut notices = scan.notices;
     notices.push("Saved contributors are checked at admission, not proof of every runtime dependency. Debugger exit is a process outcome, not a collected test verdict.".into());
@@ -299,12 +365,15 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         source_hash: binding.input_hash.clone(),
         language: binding.language.clone(),
         framework,
+        target_framework: target_framework.clone(),
+        framework_choices,
         name,
         notices,
     };
     let launch = crate::test_debug_sessions::TestLaunch {
         workspace_id:scan.workspace_id.clone(),
         runtime_manifest,
+        target_framework,
         target_line:candidate.target.line,
         target_character:candidate.target.character,
         target_hash:candidate.target.hash.clone(),
@@ -373,6 +442,51 @@ mod tests {
             candidate_id: scan.candidates[0].id.clone(),
             selection,
         }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn vstest_framework_choice_is_bound_to_the_saved_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let manifest = root.join("Tests.csproj");
+        let project = "<Project><PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup></Project>";
+        std::fs::write(&manifest, project).unwrap();
+        let mut intent = request(&root, "Tests.cs", "using Xunit; class Tests { [Fact] public void Selected() {} }", Selection::NameFilter {});
+        let first = admit(&root, &intent).unwrap();
+        assert!(!first.plan.available);
+        let choices = first.plan.framework_choices.unwrap();
+        assert_eq!(choices.values, ["net8.0", "net10.0"]);
+        intent.input = source_tests::RunInput::SavedFramework { framework: "net10.0".into(), manifest_hash: choices.manifest_hash };
+        let chosen = admit(&root, &intent).unwrap();
+        assert!(chosen.plan.available);
+        assert_eq!(chosen.binding.target_framework.as_deref(), Some("net10.0"));
+        assert_eq!(chosen.launch.target_framework.as_deref(), Some("net10.0"));
+        std::fs::write(&manifest, format!("{project}\n")).unwrap();
+        assert!(admit(&root, &intent).is_err());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn vstest_framework_choice_reads_the_authored_manifest_without_materializing() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"<h:doc xmlns:h="http://www.hickorydocs.com/1.0">
+<h:file path="Tests.csproj">
+<Project><PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup></Project>
+</h:file>
+<h:file path="Tests.cs">
+using Xunit;
+class Tests { [Fact] public void Selected() {} }
+</h:file>
+</h:doc>
+"#;
+        let mut intent = request(dir.path(), "Tests.md", text, Selection::NameFilter {});
+        let first = admit(dir.path(), &intent).unwrap();
+        assert!(!first.plan.available);
+        let choices = first.plan.framework_choices.unwrap();
+        intent.input = source_tests::RunInput::SavedFramework { framework: "net10.0".into(), manifest_hash: choices.manifest_hash };
+        let chosen = admit(dir.path(), &intent).unwrap();
+        assert!(chosen.plan.available);
+        assert_eq!(chosen.launch.target_framework.as_deref(), Some("net10.0"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
     fn dedicated_wire_refuses_ordinary_profile_fields_before_effects() {

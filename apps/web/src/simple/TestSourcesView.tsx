@@ -9,7 +9,7 @@ import type { Buffers } from "./buffers";
 import {request as engineRequest} from "../api/client";
 import {api} from "../api/client";
 import type {SourceTestScan,SourceTestCandidate,TestSourcePoint,SourceTestRunResult} from "../api/testSources";
-import {candidatePoint,sourceTestRun,testSourceCurrent,sourceTestDebugChoice,prepareSourceTestDebug,parseSourceTestDebugJson,type PreparedSourceTestDebug,type SourceTestDebugProcess,type TestSourceSnapshot} from "./TestSources";
+import {candidatePoint,sourceTestRun,testSourceCurrent,sourceTestDebugChoice,sourceTestFrameworkChoices,selectTestFramework,prepareSourceTestDebug,parseSourceTestDebugJson,type PreparedSourceTestDebug,type SourceTestDebugProcess,type TestSourceSnapshot} from "./TestSources";
 type Run={id:string;name:string;scope:string;state:string;exit:number|null;output:string;sourceHash:string;fingerprint:string;contributors:Record<string,string>};
 export function TestSourcesView({visible,close,current,navigate,terminal,buffers,inspection,inspectDebugger}:{inspection:SourceTestInspection|null;buffers:Buffers;visible:boolean;close:()=>void;current:(entry:string)=>TestSourceSnapshot|null;navigate:(point:TestSourcePoint)=>Promise<void>;terminal:(id:string)=>void;inspectDebugger:(owner:Buffer)=>void}) {
   const [entry,setEntry]=useState(""),[query,setQuery]=useState(""),[page,setPage]=useState(0);
@@ -19,10 +19,11 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
   const [runs,setRuns]=useState<Run[]>([]),[selected,setSelected]=useState<string|null>(null);
   type DebugRow={key:string;owner:Buffer;host:string;record:SourceTestDebugProcess};
   const [debugs,setDebugs]=useState<DebugRow[]>([]),[selectedDebug,setSelectedDebug]=useState<string|null>(null);
+  const [frameworkPicker,setFrameworkPicker]=useState<{name:string;values:readonly string[];choose:(value:string)=>void}|null>(null);
   const debugTicket=useRef(0),debugOperation=useRef<number|null>(null),debugAbort=useRef<(()=>void)|null>(null),shown=useRef(visible);shown.current=visible;
   const ownerObservation=useRef(new Map<string,Buffer>()),observed=useRef(observation);observed.current=observation;
   const hostRevision=useSyncExternalStore(subscribePlainDebugSessions,plainDebugSessionsSnapshot,plainDebugSessionsSnapshot);
-  function invalidateDebug(){debugTicket.current++;debugAbort.current?.();debugAbort.current=null;if(debugOperation.current!==null){debugOperation.current=null;busy.current=false;setRunning(false);}}
+  function invalidateDebug(){setFrameworkPicker(null);debugTicket.current++;debugAbort.current?.();debugAbort.current=null;if(debugOperation.current!==null){debugOperation.current=null;busy.current=false;setRunning(false);}}
   function dismiss(){invalidateDebug();close();}
   useEffect(()=>{if(!visible)invalidateDebug();},[visible]);
   useEffect(()=>()=>{debugAbort.current?.();debugTicket.current++;},[]);
@@ -80,9 +81,21 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
     const currentChoice=()=>{const now=latest.current(sourceEntry);return shown.current&&id===debugTicket.current&&observed.current===held&&!!now&&testSourceCurrent(held.snapshot,held.facts,now)&&buffers.workspace===namespace&&!!namespace&&buffers.values.get(file.path)===owner&&owner.file===file&&owner.sourceRevision===sourceRevision&&owner.text===source&&!owner.dirty&&!owner.saving&&!owner.resourceDeleted&&Object.keys(held.facts.source_hashes).every(path=>{const before=owners.get(path),after=buffers.values.get(path);return before===after&&(!after||!after.dirty&&!after.saving&&!after.resourceDeleted);})&&(!editor||editorForBuffer(owner)===editor&&editor.view.state.doc===document&&editor.view.state.selection.eq(selectionState!)&&editor.interaction===interaction);};
     try{
       if(!currentChoice())throw Error('Saved test source, contributors, editor interaction or namespace changed. Refresh candidates before Debug.');
-      const choice=sourceTestDebugChoice(held.snapshot,held.facts,snapshot,candidate.id,selection),host=readPlainDebugBuffer(owner);if(!host?.debug.startSourceTest)throw Error('The source debugger is still attaching or does not implement Test Debug. No launch was sent.');
+      let choice=sourceTestDebugChoice(held.snapshot,held.facts,snapshot,candidate.id,selection);const host=readPlainDebugBuffer(owner);if(!host?.debug.startSourceTest)throw Error('The source debugger is still attaching or does not implement Test Debug. No launch was sent.');
       if(host.debug.isActive?.())throw Error('This source editor already owns an active debugger. Stop it before another Test Debug choice.');
-      const plan=await engineRequest<unknown>('POST','/api/tests/debug-plan',choice.request,false,parseSourceTestDebugJson);if(!currentChoice())throw Error('Test Debug choice retired while reading its provider plan. No Start was sent.');
+      let plan=await engineRequest<unknown>('POST','/api/tests/debug-plan',choice.request,false,parseSourceTestDebugJson);if(!currentChoice())throw Error('Test Debug choice retired while reading its provider plan. No Start was sent.');
+      const choices=sourceTestFrameworkChoices(choice,plan);
+      if(choices){
+        const framework=await new Promise<string>((resolve,reject)=>{
+          debugAbort.current=()=>reject(Error('Test Debug framework selection cancelled.'));
+          setFrameworkPicker({name:candidate.name,values:choices.values,choose:resolve});
+        });
+        if(id===debugTicket.current){setFrameworkPicker(null);debugAbort.current=null;}
+        if(!currentChoice())throw Error('Test Debug choice retired before framework selection. Refresh candidates.');
+        choice=selectTestFramework(choice,choices,framework);
+        plan=await engineRequest<unknown>('POST','/api/tests/debug-plan',choice.request,false,parseSourceTestDebugJson);
+        if(!currentChoice())throw Error('Test Debug choice retired while reading the selected framework.');
+      }
       const prepared:PreparedSourceTestDebug=prepareSourceTestDebug(choice,plan);debugAbort.current=()=>host.debug.cancelSourceTestStart?.(prepared);
       const record=await host.debug.startSourceTest(prepared,currentChoice);
       // Adoption already checked visibility and ownership. Closing immediately
@@ -114,6 +127,11 @@ export function TestSourcesView({visible,close,current,navigate,terminal,buffers
     {observation&&<p>{valid?"Source observation":"Stale observation — refresh before running"} · {observation.facts.scope} · {observation.facts.syntax_complete?"parsed":"partial syntax"}</p>}
     {now?.executionCurrent===false&&<p role="status">Save this current owned source before Run or Debug. Deleted, saving and unsaved editors remain readable but cannot authorize execution.</p>}
     {notice&&<p role="status">{notice}</p>}
+    {frameworkPicker&&<div role="group" aria-label="Test Debug target framework">
+      <strong>Debug {frameworkPicker.name} using</strong>
+      {frameworkPicker.values.map(value=><button key={value} disabled={!valid||!debugSourceReady} onClick={()=>frameworkPicker.choose(value)}>{value}</button>)}
+      <button onClick={invalidateDebug}>Cancel framework selection</button>
+    </div>}
     {observation&&<p>{[...observation.facts.notices,...observation.facts.unsupported_languages.map(item=>`No source detector: ${item}`),...observation.facts.unclassified_outputs.map(item=>`Unclassified output: ${item}`)].join(" · ")}</p>}
     <input aria-label="Filter source tests" value={query} onChange={event=>{invalidateDebug();setQuery(event.target.value);setPage(0);}}/>
     {candidates.slice(index*100,(index+1)*100).map(item=><div key={item.id}><strong>{item.name}</strong> · {item.confidence}<p>{item.target.path}:{item.target.line}</p><button disabled={!valid} title={!valid ? "This candidate is stale. Refresh candidates from current source." : undefined} onClick={()=>{void navigate(candidatePoint(item)).catch(error=>setNotice(String(error)));}}>{item.source?"Open authored source":"Open runtime source"} {candidatePoint(item).line}</button><button disabled={!valid||now?.executionCurrent===false||running||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void run(item,"name_filter");}}>Run name filter</button><button disabled={!valid||now?.executionCurrent===false||running} title={!valid ? "This candidate is stale. Refresh candidates from current source." : now?.executionCurrent===false ? "Save the current source before running tests." : running ? "A test run is in progress." : undefined} onClick={()=>{void run(item,"containing_scope");}}>Run {item.run_scope.replaceAll("_"," ")} scope</button><button disabled={!valid||running||!debugSourceReady||debugActive||item.name_filter===null||item.confidence==='dynamic'} title={!valid ? "This candidate is stale. Refresh candidates from current source." : running ? "A test run is in progress." : !debugSourceReady ? "Save the source so the debugger can bind to it." : debugActive ? "Stop the current debugger session first." : item.name_filter===null ? "This candidate has no exact name filter. Run its containing scope." : item.confidence==='dynamic' ? "This candidate has a dynamic name. Run its containing scope." : undefined} onClick={()=>{void debug(item,'name_filter');}}>Debug name filter</button>{["csharp", "fsharp", "vb"].includes(item.language) && <button
