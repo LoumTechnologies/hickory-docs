@@ -52,6 +52,11 @@ file, name and declaration-line tuples during Busted registration. A real
 collector test used two files with crossed passing and failing cases and
 retained exactly the two failures with fresh LuaCov evidence.
 
+The Android controller replay used the real Busted/LuaCov engine through the
+coverage bridge. It verified retained run history, the exact failure declaration,
+mapped authoring navigation and refusal after a draft edit. Native text state,
+selection, scroll and saved fixture bytes were preserved.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

@@ -164,6 +164,120 @@ class CoverageBindingTest {
   }finally{w.buffers.values.forEach{it.language?.close()};w.coverage.stop();w.sourceTestIndex?.stop();scope.cancel();dispatcher.close()}
  }
 
+ @Test(timeout = 90000)
+ fun liveBustedCollectorKeepsMappedCoverageAndRejectsChangedDrafts() = runBlocking {
+  val origin = System.getenv("HICKORY_COLLECTOR_ORIGIN")
+  org.junit.Assume.assumeNotNull(origin)
+  val root = java.io.File(System.getenv("HICKORY_COLLECTOR_WORKSPACE") ?: error("Owned collector workspace required"))
+  check(root.resolve(".hickory-collector-fixture").readText() == "owned-lua-collector-v1\n")
+  val dispatcher = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+  val scope = CoroutineScope(SupervisorJob() + dispatcher)
+  val workspace = Workspace(scope)
+  val engine = Engine(origin!!)
+  workspace.engine = engine
+  workspace.rootFiles = engine.files().second
+  try {
+   val product = workspace.loadBuffer(workspace.rootFiles.single { it.path == "Product.md" })
+   workspace.show(sourceTab(product.file.path))
+   workspace.showCoverage = true
+   val editor = product.state
+   val scroll = product.sourceScroll
+   val original = product.text
+   val state = workspace.coverage
+   val replies = java.util.concurrent.ConcurrentHashMap<Int, CompletableDeferred<Any>>()
+   var sequence = 0
+   val bridge = NativeCoverageController(workspace, scope, { true }, { id, value, error ->
+    replies.remove(id)?.let { reply ->
+     if (error == null) reply.complete(value) else reply.completeExceptionally(IllegalStateException(error))
+    }
+   }, {})
+
+   suspend fun call(kind: String, payload: JSONObject): Any {
+    val id = ++sequence
+    val reply = CompletableDeferred<Any>()
+    replies[id] = reply
+    val key = if (kind == "api") "body" else "location"
+    withContext(dispatcher) {
+     bridge.receive(JSONObject().put("kind", kind).put("id", id).put("workspace", state.identity).put(key, payload))
+    }
+    return withTimeout(30000) { reply.await() }
+   }
+   suspend fun api(action: String, id: String? = null): JSONObject {
+    val body = JSONObject().put("action", action).put("language", "lua").put("path", ".")
+    if (id != null) body.put("id", id)
+    if (action == "run") body.put("group", "selected")
+    return call("api", body) as JSONObject
+   }
+   suspend fun finished(id: String): JSONObject = withTimeout(30000) {
+    var run = api("get", id)
+    while (run.getString("status") == "running") {
+     delay(50)
+     run = api("get", id)
+    }
+    run
+   }
+
+   val discovered = api("discover").getJSONArray("tests")
+   assertEquals(2, discovered.length())
+   val initial = finished(api("run").getString("id"))
+   assertEquals(initial.toString(), "failed", initial.getString("status"))
+   val rerun = finished(api("rerun-failed", initial.getString("id")).getString("id"))
+   assertEquals(rerun.toString(), "failed", rerun.getString("status"))
+   assertNotEquals(initial.getString("id"), rerun.getString("id"))
+   assertEquals(2, api("list").getJSONArray("runs").length())
+   assertEquals(1, rerun.getJSONArray("tests").length())
+   val failure = rerun.getJSONArray("tests").getJSONObject(0)
+   assertEquals(initial.getJSONArray("tests").getJSONObject(0).getString("id"), failure.getString("id"))
+   assertEquals("Suite selected [1]+", failure.getString("runner_name"))
+   assertTrue(rerun.getJSONObject("evidence").getJSONObject("report").getJSONObject("files").has("app.lua"))
+
+   val runId = rerun.getString("id")
+   withContext(dispatcher) {
+    bridge.receive(JSONObject().put("kind", "select").put("workspace", state.identity).put("id", runId))
+   }
+   withTimeout(10000) { while (product.coverageRows().isEmpty()) delay(20) }
+   val hashes = rerun.getJSONObject("identity").getJSONObject("source_hashes")
+   fun location(path: String, line: Int) = JSONObject().put("runId", runId)
+    .put("path", path).put("line", line).put("sourceHash", hashes.getString(path))
+   val testPath = failure.getString("path")
+   assertEquals(true, call("navigate", location(testPath, failure.getInt("line"))))
+   val test = workspace.buffers.getValue(testPath)
+   assertEquals(test.text.indexOf("  it(\"selected"), test.state.selection.start)
+
+   withContext(dispatcher) { workspace.showCoverage = true }
+   val mapped = rerun.getJSONObject("mappings").getJSONObject("app.lua").getJSONObject("3")
+   assertEquals(product.file.path, mapped.getString("path"))
+   val coveredLine = location(product.file.path, mapped.getInt("line"))
+   assertEquals(true, call("navigate", coveredLine))
+   assertEquals(original.indexOf("    return 1"), editor.selection.start)
+   assertSame(editor, product.state)
+   assertSame(scroll, product.sourceScroll)
+
+   withContext(dispatcher) {
+    val heading = product.text.indexOf("Lua product")
+    product.applySourceEdits(listOf(NativeSourceEdit(heading, heading, "Draft ")), product.text)
+    workspace.showCoverage = true
+   }
+   val draft = product.text
+   val selection = editor.selection
+   assertTrue(product.coverageRows().isEmpty())
+   val stale = runCatching { call("navigate", coveredLine) }
+   assertTrue(stale.exceptionOrNull()?.message.orEmpty().contains("Source changed"))
+   assertTrue(workspace.showCoverage)
+   assertEquals(draft, product.text)
+   assertEquals(selection, editor.selection)
+   assertSame(editor, product.state)
+   assertSame(scroll, product.sourceScroll)
+   assertEquals(original, root.resolve("Product.md").readText())
+  } finally {
+   workspace.buffers.values.forEach { it.language?.close() }
+   workspace.coverage.stop()
+   workspace.sourceTestIndex?.stop()
+   scope.cancel()
+   dispatcher.close()
+  }
+ }
+
  @Test fun navigationRetiresClosedForeignAndEqualByteReplies()=runBlocking {
   for(mode in listOf("closed","engine","owner","undo","selection","fraction","boolean","success","unbound")){
    val w=Workspace(this);val engine=Engine("http://127.0.0.1:1");val path="literal %?#.py";val f=FileNode(path,path,false,emptyList(),null,null);val source="first\nsecond\n";val b=DocumentBuffer(f,FileText(source,"base"));w.engine=engine;w.buffers[path]=b;w.show(sourceTab(path));w.showCoverage=true;b.state.edit{selection=androidx.compose.ui.text.TextRange(2)}
