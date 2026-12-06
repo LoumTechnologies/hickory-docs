@@ -347,8 +347,10 @@ reactor's package phase, including the earlier lifecycle phases and any
 tests configured there. Test runs the selected reactor through the test phase
 and shows Maven’s results in the terminal.
 **Analyze** is available when the saved POM declares Maven Checkstyle.
-It runs Checkstyle across the selected reactor and presents positioned
-findings in Problems. Columns on lines containing tabs remain unverified.
+The Analyze picker offers Maven's default command-line configuration and
+literal execution IDs for the `check` goal declared in that POM. Selecting an
+execution runs the goal with its execution-specific rules across the selected
+reactor and presents positioned findings in Problems. Columns on lines containing tabs remain unverified.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
 Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild,

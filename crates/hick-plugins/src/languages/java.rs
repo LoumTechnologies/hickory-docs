@@ -115,9 +115,9 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Test),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(maven_checkstyle_configurations),
                     available: maven_declares_checkstyle,
-                    command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Analyze),
+                    command: maven_checkstyle_command,
                 }],
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
@@ -318,20 +318,57 @@ fn edit_maven_modules(
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
 }
 
+fn maven_checkstyle_plugins<'doc, 'input: 'doc>(
+    project: roxmltree::Node<'doc, 'input>,
+) -> impl Iterator<Item = roxmltree::Node<'doc, 'input>> {
+    maven_children(project, "build")
+        .flat_map(|build| std::iter::once(build).chain(maven_children(build, "pluginManagement")))
+        .flat_map(|section| maven_children(section, "plugins"))
+        .flat_map(|plugins| maven_children(plugins, "plugin"))
+        .filter(|plugin| {
+            let artifact = maven_children(*plugin, "artifactId").next()
+                .and_then(|node| node.text()).map(str::trim);
+            let group = maven_children(*plugin, "groupId").next()
+                .and_then(|node| node.text()).map(str::trim);
+            artifact == Some("maven-checkstyle-plugin") && matches!(group, None | Some("org.apache.maven.plugins"))
+        })
+}
+
 fn maven_declares_checkstyle(source: &str) -> bool {
-    let Ok(document) = maven_document(source) else { return false };
-    maven_children(document.root_element(), "build").any(|build| {
-        std::iter::once(build).chain(maven_children(build, "pluginManagement"))
-            .flat_map(|section| maven_children(section, "plugins"))
-            .flat_map(|plugins| maven_children(plugins, "plugin"))
-            .any(|plugin| {
-                let artifact = maven_children(plugin, "artifactId").next()
-                    .and_then(|node| node.text()).map(str::trim);
-                let group = maven_children(plugin, "groupId").next()
-                    .and_then(|node| node.text()).map(str::trim);
-                artifact == Some("maven-checkstyle-plugin") && matches!(group, None | Some("org.apache.maven.plugins"))
-            })
-    })
+    maven_document(source).is_ok_and(|document| maven_checkstyle_plugins(document.root_element()).next().is_some())
+}
+
+fn maven_checkstyle_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let document = maven_document(source)?;
+    let executions = maven_checkstyle_plugins(document.root_element())
+        .flat_map(|plugin| maven_children(plugin, "executions"))
+        .flat_map(|executions| maven_children(executions, "execution"))
+        .filter(|execution| {
+            maven_children(*execution, "goals").flat_map(|goals| maven_children(goals, "goal"))
+                .any(|goal| goal.text().is_some_and(|text| text.trim() == "check"))
+        })
+        .map(|execution| maven_children(execution, "id").next()
+            .and_then(|id| id.text()).map_or("default", str::trim))
+        .filter(|id| !id.is_empty() && *id != "default-cli"
+            && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(executions.into_iter()
+        .map(|id| ProjectBuildConfiguration {
+            configuration: id.into(), platform: "Checkstyle".into(), framework: None,
+        }).collect())
+}
+
+fn maven_checkstyle_command(
+    root: &Path, config: &Path, source: &str, choice: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    let mut plan = maven_project_command(root, config, source, ProjectBuildOperation::Analyze)?;
+    if let Some(choice) = choice {
+        use anyhow::Context;
+        let goal = plan.argv.last_mut().context("Missing Maven Checkstyle goal")?;
+        goal.push('@');
+        goal.push_str(&choice.configuration);
+    }
+    Ok(plan)
 }
 
 fn maven_project_command(root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation)
@@ -1077,6 +1114,32 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (file.to_str().unwrap(), 59, "NeedBraces"));
         assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalarWithoutTabs);
+    }
+
+    #[test]
+    fn maven_analysis_selects_only_saved_checkstyle_executions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("pom.xml");
+        let source = r#"<project><build><plugins><plugin>
+            <artifactId>maven-checkstyle-plugin</artifactId><executions>
+                <execution><id>strict-rules</id><goals><goal>check</goal></goals></execution>
+                <execution><id>report-only</id><goals><goal>checkstyle</goal></goals></execution>
+                <execution><id>${dynamic}</id><goals><goal>check</goal></goals></execution>
+            </executions></plugin></plugins></build></project>"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        let choices = reading.analyze_configurations.unwrap();
+        let names: Vec<_> = choices.iter().map(|choice| choice.configuration.as_str()).collect();
+        assert_eq!(names, ["strict-rules"]);
+        let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(&choices[0]), ProjectBuildOperation::Analyze).unwrap();
+        assert_eq!(plan.argv.last().unwrap(), "org.apache.maven.plugins:maven-checkstyle-plugin:check@strict-rules");
+        let forged = ProjectBuildConfiguration {
+            configuration: "report-only".into(), ..choices[0].clone()
+        };
+        assert!(project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(&forged), ProjectBuildOperation::Analyze).is_err());
     }
 
     #[test]
