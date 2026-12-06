@@ -29,6 +29,9 @@ when paging and uses a fresh identity when a new filter is submitted.
 A heap type row offers graph analysis when the run has a retained .gcdump.
 The engine verifies the recording. Keep requests attached to their rows and
 discard replies when the row closes, changes mode, or loses its report.
+Filter and sort the current scope without changing type names or weights.
+Use the original row index as the lazy list key so filtering keeps details
+attached to the type that requested them.
 
 Read caller paths on demand when the engine advertises them for the report. Drill into one
 branch at a time and use the recorded weights for that path. Closing the
@@ -697,6 +700,21 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
 
+internal enum class HeapOrder(val label: String) {
+    Largest("Largest first"), Smallest("Smallest first"), Name("Object type"),
+}
+
+internal fun heapRowIndices(rows: List<JSONObject>, filter: String, order: HeapOrder): List<Int> {
+    fun name(index: Int) = rows[index].getJSONObject("frame").getString("name")
+    val query = filter.trim()
+    val matching = rows.indices.filter { query.isEmpty() || name(it).contains(query, ignoreCase = true) }
+    return when (order) {
+        HeapOrder.Largest -> matching
+        HeapOrder.Smallest -> matching.sortedBy { rows[it].getDouble("self_weight") }
+        HeapOrder.Name -> matching.sortedBy { name(it).lowercase() }
+    }
+}
+
 internal enum class HeapDetail(val action: String, val label: String) {
     Paths("heap-paths", "Paths to GC roots"),
     Retained("heap-retained-size", "Retained size"),
@@ -867,6 +885,9 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selection by remember(engine) { mutableStateOf<String?>(null) }
+    var heapQuery by remember(engine, selection) { mutableStateOf("") }
+    var heapOrder by remember(engine, selection) { mutableStateOf(HeapOrder.Largest) }
+    var heapSortMenu by remember(engine, selection) { mutableStateOf(false) }
     var report by remember(engine) { mutableStateOf<JSONObject?>(null) }
     var scopeIndex by remember(engine) { mutableIntStateOf(0) }
     var refresh by remember(engine) { mutableIntStateOf(0) }
@@ -922,6 +943,11 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     val selected = report?.takeIf { it.optString("id") == selection }
     val scopes = selected?.optJSONObject("report")?.optJSONArray("threads").objects()
     val scope = scopes.getOrNull(scopeIndex)
+    val heap = selected?.optJSONObject("report")?.optString("format") == "dotnet-heapstat"
+    val rows = remember(scope) { scope?.optJSONArray("rows").objects() }
+    val visible = remember(rows, heap, heapQuery, heapOrder) {
+        if (heap) heapRowIndices(rows, heapQuery, heapOrder) else rows.indices.toList()
+    }
     val captureKind = capture
     if (captureKind != null) {
         val back = { capture = null }
@@ -1044,7 +1070,24 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                         TextButton(enabled = scopeIndex < scopes.lastIndex, onClick = { navigation++; scopeIndex++ }) { Text("Next scope") }
                     }
                 }
-                items(scope.optJSONArray("rows").objects()) { row ->
+                if (heap) item {
+                    OutlinedTextField(heapQuery, { heapQuery = it }, singleLine = true,
+                        label = { Text("Filter object types") })
+                    Box {
+                        TextButton(onClick = { heapSortMenu = true }) { Text("Sort object types · ${heapOrder.label}") }
+                        DropdownMenu(heapSortMenu, onDismissRequest = { heapSortMenu = false }) {
+                            HeapOrder.entries.forEach { order ->
+                                DropdownMenuItem(text = { Text(order.label) }, onClick = {
+                                    heapOrder = order
+                                    heapSortMenu = false
+                                })
+                            }
+                        }
+                    }
+                    if (visible.isEmpty() && rows.isNotEmpty()) Text("No matching object types.")
+                }
+                items(visible, key = { "profile-row:$scopeIndex:$it" }) { index ->
+                    val row = rows[index]
                     val frame = row.optJSONObject("frame") ?: return@items
                     val target = remember(selected, frame) { profileSource(selected, frame) }
                     Column(Modifier.padding(vertical = 4.dp)) {
@@ -1311,6 +1354,16 @@ class PerformanceProfilesTest {
             assertTrue(row.isNull("self_delta"))
             assertTrue(row.isNull("left") xor row.isNull("right"))
         }
+    }
+
+    @Test fun filtersAndSortsHeapRowsWithoutChangingTheirIdentity() {
+        fun row(name: String, weight: Int) = JSONObject().put("frame", JSONObject().put("name", name))
+            .put("self_weight", weight)
+        val rows = listOf(row("Z.Buffer", 100), row("SomethingElse", 10), row("A.Buffer", 3))
+        assertEquals(listOf(0, 2), heapRowIndices(rows, " BUFFER ", HeapOrder.Largest))
+        assertEquals(listOf(2, 0), heapRowIndices(rows, "buffer", HeapOrder.Smallest))
+        assertEquals(listOf(2, 1, 0), heapRowIndices(rows, "", HeapOrder.Name))
+        assertTrue(heapRowIndices(rows, "absent", HeapOrder.Name).isEmpty())
     }
 
     @Test(timeout = 90000) fun inspectsRecordedManagedHeapThroughRealEngine() = runBlocking {

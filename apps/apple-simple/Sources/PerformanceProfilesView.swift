@@ -952,6 +952,8 @@ private struct HeapDetailResult: Decodable {
     @State private var selection: String?
     @State private var report: RetainedPerformanceRun?
     @State private var scopeIndex = 0
+    @State private var heapQuery = ""
+    @State private var heapOrder = HeapOrder.largest
     @State private var revision = UUID()
     @State private var reveal = UUID()
     @State private var historyNotice = "Reading profiles…"
@@ -962,6 +964,25 @@ private struct HeapDetailResult: Decodable {
         self.engine = engine
         self.request = request
         _captureForm = State(initialValue: request.project == nil ? nil : UUID())
+    }
+
+    private enum HeapOrder: String, CaseIterable {
+        case largest = "Largest first"
+        case smallest = "Smallest first"
+        case name = "Object type"
+    }
+
+    private func heapIndices(_ rows: [RetainedPerformanceRun.Row]) -> [Int] {
+        let query = heapQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let indices = rows.indices.filter { query.isEmpty || rows[$0].frame.name.range(of: query, options: .caseInsensitive) != nil }
+        switch heapOrder {
+        case .largest:
+            return indices
+        case .smallest:
+            return indices.sorted { rows[$0].self_weight < rows[$1].self_weight }
+        case .name:
+            return indices.sorted { rows[$0].frame.name.localizedStandardCompare(rows[$1].frame.name) == .orderedAscending }
+        }
     }
 
     private struct ReadKey: Equatable {
@@ -995,6 +1016,8 @@ private struct HeapDetailResult: Decodable {
         report = nil
         reportNotice = ""
         scopeIndex = 0
+        heapQuery = ""
+        heapOrder = .largest
         stopping = false
         selection = id
     }
@@ -1142,7 +1165,16 @@ private struct HeapDetailResult: Decodable {
             }
             Text("\(scope.measured_weight) \(scope.unit) · \(scope.aggregation)")
             Text("\(scope.interval_start)–\(scope.interval_end) \(scope.interval_unit)").font(.caption)
-            ForEach(scope.rows.indices, id: \.self) { index in
+            let heap = run.report?.format == "dotnet-heapstat"
+            let visible = heap ? heapIndices(scope.rows) : Array(scope.rows.indices)
+            if heap {
+                TextField("Filter object types", text: $heapQuery)
+                Picker("Sort object types", selection: $heapOrder) {
+                    ForEach(HeapOrder.allCases, id: \.self) { order in Text(order.rawValue).tag(order) }
+                }
+                if visible.isEmpty && !scope.rows.isEmpty { Text("No matching object types.") }
+            }
+            ForEach(visible, id: \.self) { index in
                 let row = scope.rows[index]
                 VStack(alignment: .leading) {
                     Text(row.frame.name)

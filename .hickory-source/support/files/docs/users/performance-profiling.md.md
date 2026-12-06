@@ -50,8 +50,10 @@ on a new .NET heap or Java Flight Recorder capture and choose **Download origina
 `.gcdump` or `.jfr` file. The download is checked against the recorded
 size and digest.
 
-In a browser heap report, choose **Object type** or the measurement column
-heading to sort the table. Choose the heading again to reverse the order.
+Use **Filter object types** to find a type regardless of letter case. In the
+browser, choose **Object type** or the measurement column heading to sort the
+table, and choose it again to reverse the order. On Apple and Android, use
+**Sort object types** in the same report.
 
 To inspect why an object type remains live, select **Paths to GC roots** beside
 the type in a heap report that has its original `.gcdump`. On Apple and

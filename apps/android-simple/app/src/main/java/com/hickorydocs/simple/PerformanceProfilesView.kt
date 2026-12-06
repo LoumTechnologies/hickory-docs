@@ -652,6 +652,21 @@ internal suspend fun Engine.readProfileCallTree(scope: ProfileScopeChoice): Reta
     return RetainedProfileCallTree(reply.getString("unit"), tree.getBoolean("truncated"), nodes)
 }
 
+internal enum class HeapOrder(val label: String) {
+    Largest("Largest first"), Smallest("Smallest first"), Name("Object type"),
+}
+
+internal fun heapRowIndices(rows: List<JSONObject>, filter: String, order: HeapOrder): List<Int> {
+    fun name(index: Int) = rows[index].getJSONObject("frame").getString("name")
+    val query = filter.trim()
+    val matching = rows.indices.filter { query.isEmpty() || name(it).contains(query, ignoreCase = true) }
+    return when (order) {
+        HeapOrder.Largest -> matching
+        HeapOrder.Smallest -> matching.sortedBy { rows[it].getDouble("self_weight") }
+        HeapOrder.Name -> matching.sortedBy { name(it).lowercase() }
+    }
+}
+
 internal enum class HeapDetail(val action: String, val label: String) {
     Paths("heap-paths", "Paths to GC roots"),
     Retained("heap-retained-size", "Retained size"),
@@ -822,6 +837,9 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     var compareScope by remember(engine) { mutableStateOf<ProfileScopeChoice?>(null) }
     var history by remember(engine) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selection by remember(engine) { mutableStateOf<String?>(null) }
+    var heapQuery by remember(engine, selection) { mutableStateOf("") }
+    var heapOrder by remember(engine, selection) { mutableStateOf(HeapOrder.Largest) }
+    var heapSortMenu by remember(engine, selection) { mutableStateOf(false) }
     var report by remember(engine) { mutableStateOf<JSONObject?>(null) }
     var scopeIndex by remember(engine) { mutableIntStateOf(0) }
     var refresh by remember(engine) { mutableIntStateOf(0) }
@@ -877,6 +895,11 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
     val selected = report?.takeIf { it.optString("id") == selection }
     val scopes = selected?.optJSONObject("report")?.optJSONArray("threads").objects()
     val scope = scopes.getOrNull(scopeIndex)
+    val heap = selected?.optJSONObject("report")?.optString("format") == "dotnet-heapstat"
+    val rows = remember(scope) { scope?.optJSONArray("rows").objects() }
+    val visible = remember(rows, heap, heapQuery, heapOrder) {
+        if (heap) heapRowIndices(rows, heapQuery, heapOrder) else rows.indices.toList()
+    }
     val captureKind = capture
     if (captureKind != null) {
         val back = { capture = null }
@@ -999,7 +1022,24 @@ internal fun PerformanceProfilesView(workspace: Workspace, engine: Engine, reque
                         TextButton(enabled = scopeIndex < scopes.lastIndex, onClick = { navigation++; scopeIndex++ }) { Text("Next scope") }
                     }
                 }
-                items(scope.optJSONArray("rows").objects()) { row ->
+                if (heap) item {
+                    OutlinedTextField(heapQuery, { heapQuery = it }, singleLine = true,
+                        label = { Text("Filter object types") })
+                    Box {
+                        TextButton(onClick = { heapSortMenu = true }) { Text("Sort object types · ${heapOrder.label}") }
+                        DropdownMenu(heapSortMenu, onDismissRequest = { heapSortMenu = false }) {
+                            HeapOrder.entries.forEach { order ->
+                                DropdownMenuItem(text = { Text(order.label) }, onClick = {
+                                    heapOrder = order
+                                    heapSortMenu = false
+                                })
+                            }
+                        }
+                    }
+                    if (visible.isEmpty() && rows.isNotEmpty()) Text("No matching object types.")
+                }
+                items(visible, key = { "profile-row:$scopeIndex:$it" }) { index ->
+                    val row = rows[index]
                     val frame = row.optJSONObject("frame") ?: return@items
                     val target = remember(selected, frame) { profileSource(selected, frame) }
                     Column(Modifier.padding(vertical = 4.dp)) {

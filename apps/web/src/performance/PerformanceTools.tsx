@@ -585,7 +585,10 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   }, [completedRun, pending]);
   const heapTable = selected?.report?.format === "dotnet-heapstat";
   const rows = useMemo(() => {
-    const filtered = scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [];
+    const query = heapTable ? filter.trim().toLowerCase() : filter;
+    const filtered = scope?.rows.filter(r => heapTable
+      ? r.frame.name.toLowerCase().includes(query)
+      : `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(query)) ?? [];
     if (heapTable && heapSort) {
       const direction = heapSort.descending ? -1 : 1;
       filtered.sort((a, b) => direction * (heapSort.key === "type"
@@ -689,6 +692,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
               <td>{row.samples ?? "unavailable"}</td><td>{row.total_calls ?? "unavailable"} / {row.primitive_calls ?? "unavailable"}</td>
             </tr>;
           })}</tbody></table>
+          {heapTable && !rows.length && !!filter.trim() && <p>No matching object types.</p>}
           {rows.length > limit && <button className="btn" onClick={() => setLimit(n => n + 100)}>Show more {heapTable ? "types" : "functions"} ({rows.length - limit})</button>}
           {heapPaths?.run === selected.id && <section aria-label="Paths to GC roots">
             <h4>{heapPaths.type}</h4>

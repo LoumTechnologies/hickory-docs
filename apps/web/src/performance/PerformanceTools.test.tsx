@@ -211,7 +211,13 @@ it("shows managed heap rows as object types and switches between bytes and count
   expect(await screen.findByRole("columnheader", { name: "Object type" })).toBeTruthy();
   expect(screen.getByRole("cell", { name: /Sample\.Buffer \[App\.dll\]/ })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Stack observations" })).toBeNull();
+  const typeFilter = screen.getByLabelText("Filter object types");
+  fireEvent.change(typeFilter, { target: { value: " BUFFER " } });
+  expect(screen.queryByRole("cell", { name: /Alpha.Tiny/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Paths to GC roots for Sample.Buffer [App.dll]" }));
+  fireEvent.change(typeFilter, { target: { value: "absent" } });
+  expect(screen.getByText("No matching object types.")).toBeTruthy();
+  fireEvent.change(typeFilter, { target: { value: "" } });
   expect(await screen.findByText("[.NET Roots] → Sample.Buffer [App.dll]")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Hide root paths" }));
   fireEvent.click(screen.getByRole("button", { name: "Retained size for Sample.Buffer [App.dll]" }));

@@ -208,6 +208,16 @@ class PerformanceProfilesTest {
         }
     }
 
+    @Test fun filtersAndSortsHeapRowsWithoutChangingTheirIdentity() {
+        fun row(name: String, weight: Int) = JSONObject().put("frame", JSONObject().put("name", name))
+            .put("self_weight", weight)
+        val rows = listOf(row("Z.Buffer", 100), row("SomethingElse", 10), row("A.Buffer", 3))
+        assertEquals(listOf(0, 2), heapRowIndices(rows, " BUFFER ", HeapOrder.Largest))
+        assertEquals(listOf(2, 0), heapRowIndices(rows, "buffer", HeapOrder.Smallest))
+        assertEquals(listOf(2, 1, 0), heapRowIndices(rows, "", HeapOrder.Name))
+        assertTrue(heapRowIndices(rows, "absent", HeapOrder.Name).isEmpty())
+    }
+
     @Test(timeout = 90000) fun inspectsRecordedManagedHeapThroughRealEngine() = runBlocking {
         val origin = System.getenv("HICKORY_ANDROID_HEAP_ORIGIN")
         val run = System.getenv("HICKORY_ANDROID_HEAP_RUN")
