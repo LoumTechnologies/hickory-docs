@@ -21,6 +21,11 @@ regular expressions. Continue to advance the offset by each full UTF-16
 row, including its CR when present, so skipped recognizers cannot move a
 later markup span.
 
+Named source blocks and plain files use the provider registry’s extension
+table. A table entry permits a breakpoint. Its value indicates whether the
+same language also offers standalone launch. Keep recorded fence launch
+rules separate because those fences have no named workspace file.
+
 The syntax lexer still recognizes whole tokens and comments. Classify
 punctuation and numbers from their first UTF-16 unit. An identifier needs a
 String for keyword lookup only when its first unit and length match a
@@ -500,10 +505,10 @@ struct InlineDebugContext: Sendable {
 func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
     var result = InlineDebugContext()
     guard source.utf16.count <= 200_000 else { return result }
-    let supported = ["py", "js", "ts", "jsx", "tsx", "rs", "go", "c", "cpp", "java", "cs"]
+    func debugCapability(_ path: String) -> Bool? { nativeDebugExtensions[(path as NSString).pathExtension.lowercased()] }
     let rows = source.components(separatedBy: "\n")
-    if supported.contains((path as NSString).pathExtension.lowercased()) {
-        result.launch[0] = path
+    if let standalone = debugCapability(path) {
+        if standalone { result.launch[0] = path }
         for (index, row) in rows.enumerated() where !row.trimmingCharacters(in: .whitespaces).isEmpty { result.code[index] = path }
         return result
     }
@@ -576,8 +581,8 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
             oldLines = 0; newLines = 0; target = nil; patchLines = []
             if mode == "file", let match = pathHint.firstMatch(in: declaration, range: NSRange(location: 0, length: declaration.utf16.count)) {
                 let path = (declaration as NSString).substring(with: match.range(at: 1))
-                target = supported.contains((path as NSString).pathExtension.lowercased()) ? path : nil
-                result.launch[index] = target
+                target = debugCapability(path) == nil ? nil : path
+                if debugCapability(path) == true { result.launch[index] = path }
             }
             continue
         }
@@ -595,8 +600,8 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
             } else if row.hasPrefix("+++ ") {
                 let raw = String(row.dropFirst(4)).components(separatedBy: "\t")[0]
                 let path = raw.hasPrefix("b/") ? String(raw.dropFirst(2)) : raw
-                target = supported.contains((path as NSString).pathExtension.lowercased()) ? path : nil
-                if mode == "patch" { result.launch[index] = target }
+                target = debugCapability(path) == nil ? nil : path
+                if mode == "patch", debugCapability(path) == true { result.launch[index] = path }
             } else if let match = hunk.firstMatch(in: row, range: NSRange(location: 0, length: text.length)) {
                 oldLines = match.range(at: 1).location == NSNotFound ? 1 : Int(text.substring(with: match.range(at: 1))) ?? 0
                 newLines = match.range(at: 2).location == NSNotFound ? 1 : Int(text.substring(with: match.range(at: 2))) ?? 0
@@ -1394,10 +1399,11 @@ fun recordedFenceDebugContext(source: String): InlineDebugContext {
 }
 fun inlineDebugContext(source: String, path: String): InlineDebugContext {
     if (source.length > 200_000) return InlineDebugContext()
-    val supported = listOf("py", "js", "ts", "jsx", "tsx", "rs", "go", "c", "cpp", "java", "cs")
+    fun debugCapability(path: String) = nativeDebugExtensions[path.substringAfterLast('.', "").lowercase()]
     val rows = source.split('\n'); val code = mutableMapOf<Int, String>(); val launch = mutableMapOf<Int, String>()
-    if (path.substringAfterLast('.').lowercase() in supported) {
-        launch[0] = path
+    val standalone = debugCapability(path)
+    if (standalone != null) {
+        if (standalone) launch[0] = path
         rows.forEachIndexed { index, row -> if (row.isNotBlank()) code[index] = path }
         return InlineDebugContext(code, launch)
     }
@@ -1436,8 +1442,8 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
             oldLines = 0; newLines = 0; target = null
             if (mode == "file") {
                 val path = pathHint.find(declaration)?.groupValues?.get(1)
-                target = path?.takeIf { it.substringAfterLast('.').lowercase() in supported }
-                target?.let { launch[index] = it }
+                target = path?.takeIf { debugCapability(it) != null }
+                if (path != null && debugCapability(path) == true) launch[index] = path
             }
             continue
         }
@@ -1452,8 +1458,8 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
                 }
             } else if (row.startsWith("+++ ")) {
                 val path = row.drop(4).substringBefore('\t').removePrefix("b/")
-                target = path.takeIf { it.substringAfterLast('.').lowercase() in supported }
-                target?.let { launch[index] = it }
+                target = path.takeIf { debugCapability(it) != null }
+                if (debugCapability(path) == true) launch[index] = path
             } else hunk.find(row)?.let { match -> oldLines = match.groupValues[1].ifEmpty { "1" }.toIntOrNull() ?: 0; newLines = match.groupValues[2].ifEmpty { "1" }.toIntOrNull() ?: 0 }
         }
     }
@@ -2697,5 +2703,73 @@ async function load() {
 </ui:copy>
 
 <ui:file path="apps/web/src/simple/RichInline.tsx"><ui:paste select="#simple-inline-browser-owners"/></ui:file>
+
+## Provider data for native breakpoint and launch affordances
+
+The language emitter copies the declared extension routes into both native
+builds. Keeping the data available at startup lets the editors annotate their
+current source snapshots without waiting for an engine request.
+
+<ui:copy id="simple-native-debug-extensions-swift">
+// Generated by emit-languages from the language providers.
+let nativeDebugExtensions: [String: Bool] = [
+    "rs": true,
+    "py": true,
+    "js": true,
+    "mjs": true,
+    "cjs": true,
+    "ts": true,
+    "jsx": true,
+    "tsx": true,
+    "go": true,
+    "c": true,
+    "cpp": true,
+    "cc": true,
+    "cxx": true,
+    "h": true,
+    "hpp": true,
+    "java": true,
+    "kt": false,
+    "kts": false,
+    "fs": true,
+    "fsx": true,
+    "vb": true,
+    "cs": true,
+]
+</ui:copy>
+
+<ui:file path="apps/apple-simple/Sources/NativeDebugExtensions.swift"><ui:paste select="#simple-native-debug-extensions-swift"/></ui:file>
+
+<ui:copy id="simple-native-debug-extensions-kt">
+// Generated by emit-languages from the language providers.
+package com.hickorydocs.simple
+
+internal val nativeDebugExtensions = mapOf(
+    "rs" to true,
+    "py" to true,
+    "js" to true,
+    "mjs" to true,
+    "cjs" to true,
+    "ts" to true,
+    "jsx" to true,
+    "tsx" to true,
+    "go" to true,
+    "c" to true,
+    "cpp" to true,
+    "cc" to true,
+    "cxx" to true,
+    "h" to true,
+    "hpp" to true,
+    "java" to true,
+    "kt" to false,
+    "kts" to false,
+    "fs" to true,
+    "fsx" to true,
+    "vb" to true,
+    "cs" to true,
+)
+</ui:copy>
+
+<ui:file path="apps/android-simple/app/src/main/java/com/hickorydocs/simple/NativeDebugExtensions.kt"><ui:paste select="#simple-native-debug-extensions-kt"/></ui:file>
 
 </ui:doc>

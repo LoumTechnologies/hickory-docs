@@ -62633,6 +62633,28 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "simple-lsp-lock"
       ]
     },
+    "apps/apple-simple/Sources/NativeDebugExtensions.swift": {
+      "source": ".hickory-source/frontends/inline-editing.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "96e3a57c080902e3aa389dace55faf57d5572202e3d07300e1dcd59cece5fb09",
+      "construction": "fragments",
+      "fragments": [
+        "simple-native-debug-extensions-swift"
+      ]
+    },
+    "apps/android-simple/app/src/main/java/com/hickorydocs/simple/NativeDebugExtensions.kt": {
+      "source": ".hickory-source/frontends/inline-editing.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "9fe3388ec9ddf4bc00aaa8c659d73b09cfc69ca91bfef57df0c351f7f7ddc47c",
+      "construction": "fragments",
+      "fragments": [
+        "simple-native-debug-extensions-kt"
+      ]
+    },
     "apps/apple-simple/Sources/InlineMarkup.swift": {
       "source": ".hickory-source/frontends/inline-editing.md",
       "owner": "simple-frontends",

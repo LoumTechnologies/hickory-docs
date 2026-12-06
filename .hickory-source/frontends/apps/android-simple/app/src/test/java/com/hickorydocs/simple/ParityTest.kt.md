@@ -2302,6 +2302,18 @@ the saved source and catalog fingerprint to the terminal route.
 
 <ui:copy id="simple-android-debug-witnesses">
 class NativeDebugTest {
+    @Test fun testOnlyProviderOffersBreakpointsWithoutStandaloneLaunch() {
+        val code = "val answer = 42"
+        for ((path, source, line) in listOf(
+            Triple("Checks.KT", code, 0),
+            Triple("Tests.md", "<h:file path=\"src/test/kotlin/Checks.kt\">\n$code\n</h:file>", 1),
+        )) {
+            val context = inlineDebugContext(source, path)
+            assertEquals(setOf(line), context.code.keys)
+            assertTrue(context.launch.isEmpty())
+        }
+        assertEquals("main.fs", inlineDebugContext("let answer = 42", "main.fs").launch[0])
+    }
     private fun file() = FileNode("main.py", "main.py", false, emptyList(), null, null)
     @Test fun directRunUsesTheMatchingSavedApplicationWithoutStartingTheDebugger() = kotlinx.coroutines.runBlocking {
         val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)

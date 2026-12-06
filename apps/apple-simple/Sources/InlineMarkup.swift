@@ -370,10 +370,10 @@ struct InlineDebugContext: Sendable {
 func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
     var result = InlineDebugContext()
     guard source.utf16.count <= 200_000 else { return result }
-    let supported = ["py", "js", "ts", "jsx", "tsx", "rs", "go", "c", "cpp", "java", "cs"]
+    func debugCapability(_ path: String) -> Bool? { nativeDebugExtensions[(path as NSString).pathExtension.lowercased()] }
     let rows = source.components(separatedBy: "\n")
-    if supported.contains((path as NSString).pathExtension.lowercased()) {
-        result.launch[0] = path
+    if let standalone = debugCapability(path) {
+        if standalone { result.launch[0] = path }
         for (index, row) in rows.enumerated() where !row.trimmingCharacters(in: .whitespaces).isEmpty { result.code[index] = path }
         return result
     }
@@ -446,8 +446,8 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
             oldLines = 0; newLines = 0; target = nil; patchLines = []
             if mode == "file", let match = pathHint.firstMatch(in: declaration, range: NSRange(location: 0, length: declaration.utf16.count)) {
                 let path = (declaration as NSString).substring(with: match.range(at: 1))
-                target = supported.contains((path as NSString).pathExtension.lowercased()) ? path : nil
-                result.launch[index] = target
+                target = debugCapability(path) == nil ? nil : path
+                if debugCapability(path) == true { result.launch[index] = path }
             }
             continue
         }
@@ -465,8 +465,8 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
             } else if row.hasPrefix("+++ ") {
                 let raw = String(row.dropFirst(4)).components(separatedBy: "\t")[0]
                 let path = raw.hasPrefix("b/") ? String(raw.dropFirst(2)) : raw
-                target = supported.contains((path as NSString).pathExtension.lowercased()) ? path : nil
-                if mode == "patch" { result.launch[index] = target }
+                target = debugCapability(path) == nil ? nil : path
+                if mode == "patch", debugCapability(path) == true { result.launch[index] = path }
             } else if let match = hunk.firstMatch(in: row, range: NSRange(location: 0, length: text.length)) {
                 oldLines = match.range(at: 1).location == NSNotFound ? 1 : Int(text.substring(with: match.range(at: 1))) ?? 0
                 newLines = match.range(at: 2).location == NSNotFound ? 1 : Int(text.substring(with: match.range(at: 2))) ?? 0

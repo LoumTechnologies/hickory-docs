@@ -206,9 +206,11 @@ at the exact authored breakpoint. It also checks the runner’s failure output
 before completion and the retained nonzero process exit. The Maven variant
 evaluates `selected_value + 1` to `42` at the authored stop, then verifies
 Surefire's failure output and exit code 1. Both runners leave the sibling
-test unrun and the saved Markdown unchanged. Browser breakpoint support
-comes from the provider’s test debugger capability even when the provider
-offers no standalone launch.
+test unrun and the saved Markdown unchanged. Browser, Android and Apple
+derive breakpoint eligibility from the provider’s test debugger capability
+and reserve standalone launch for the standalone adapter capability. A
+focused Android test checks the Kotlin body breakpoint in a plain file and
+in a Markdown file block, and checks standalone launch for F#.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

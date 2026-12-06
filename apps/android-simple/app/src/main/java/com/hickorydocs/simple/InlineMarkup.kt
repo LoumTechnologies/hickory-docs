@@ -308,10 +308,11 @@ fun recordedFenceDebugContext(source: String): InlineDebugContext {
 }
 fun inlineDebugContext(source: String, path: String): InlineDebugContext {
     if (source.length > 200_000) return InlineDebugContext()
-    val supported = listOf("py", "js", "ts", "jsx", "tsx", "rs", "go", "c", "cpp", "java", "cs")
+    fun debugCapability(path: String) = nativeDebugExtensions[path.substringAfterLast('.', "").lowercase()]
     val rows = source.split('\n'); val code = mutableMapOf<Int, String>(); val launch = mutableMapOf<Int, String>()
-    if (path.substringAfterLast('.').lowercase() in supported) {
-        launch[0] = path
+    val standalone = debugCapability(path)
+    if (standalone != null) {
+        if (standalone) launch[0] = path
         rows.forEachIndexed { index, row -> if (row.isNotBlank()) code[index] = path }
         return InlineDebugContext(code, launch)
     }
@@ -350,8 +351,8 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
             oldLines = 0; newLines = 0; target = null
             if (mode == "file") {
                 val path = pathHint.find(declaration)?.groupValues?.get(1)
-                target = path?.takeIf { it.substringAfterLast('.').lowercase() in supported }
-                target?.let { launch[index] = it }
+                target = path?.takeIf { debugCapability(it) != null }
+                if (path != null && debugCapability(path) == true) launch[index] = path
             }
             continue
         }
@@ -366,8 +367,8 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
                 }
             } else if (row.startsWith("+++ ")) {
                 val path = row.drop(4).substringBefore('\t').removePrefix("b/")
-                target = path.takeIf { it.substringAfterLast('.').lowercase() in supported }
-                target?.let { launch[index] = it }
+                target = path.takeIf { debugCapability(it) != null }
+                if (debugCapability(path) == true) launch[index] = path
             } else hunk.find(row)?.let { match -> oldLines = match.groupValues[1].ifEmpty { "1" }.toIntOrNull() ?: 0; newLines = match.groupValues[2].ifEmpty { "1" }.toIntOrNull() ?: 0 }
         }
     }

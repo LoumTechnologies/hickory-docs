@@ -914,6 +914,19 @@ final class ParityTests: XCTestCase {
         }
     }
 
+    func testTestOnlyProviderOffersBreakpointsWithoutStandaloneLaunch() {
+        let code = "val answer = 42"
+        for (path, source, line) in [
+            ("Checks.KT", code, 0),
+            ("Tests.md", "<h:file path=\"src/test/kotlin/Checks.kt\">\n\(code)\n</h:file>", 1),
+        ] {
+            let context = inlineDebugContext(source, path: path)
+            XCTAssertEqual(Set(context.code.keys), Set([line]))
+            XCTAssertTrue(context.launch.isEmpty)
+        }
+        XCTAssertEqual(inlineDebugContext("let answer = 42", path: "main.fs").launch[0], "main.fs")
+    }
+
     @MainActor func testWorkbookBreakpointIsVisibleBeforeDebuggerLaunch() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

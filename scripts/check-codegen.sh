@@ -10,7 +10,7 @@
 #
 # Three things are generated:
 #
-# 1. The web app's language table, emitted from `hick-lsp`'s routing table.
+# 1. The web and native language tables, emitted from `hick-lsp`'s routing table.
 #    It exists because the two were once written down separately and drifted
 #    apart in BOTH directions at once — nineteen file extensions' worth —
 #    which made `hick lang` report languages as highlighted that opened as
@@ -68,24 +68,31 @@ tmp="$(mktemp)"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmp" "$tmpdir"' EXIT
 
-if $write; then
-  cargo run -q -p hick-lsp --bin emit-languages > "$tmp"
-  build_wasm "$tmpdir"
-  mkdir -p "$(dirname "$langs")" "$wasm_dir"
-  cp "$tmp" "$langs"
-  cp "$tmpdir"/* "$wasm_dir/"
-  echo "wrote $langs"
-  echo "wrote $wasm_dir"
-  exit 0
-fi
-
 status=0
 
-cargo run -q -p hick-lsp --bin emit-languages > "$tmp"
-if ! diff -u "$langs" "$tmp"; then
-  echo >&2
-  echo "$langs is stale. Run \`just codegen\` and commit the result." >&2
-  status=1
+language_table() {
+  local destination="$1"
+  shift
+  cargo run --locked -q -p hick-lsp --bin emit-languages -- "$@" > "$tmp"
+  if $write; then
+    cp "$tmp" "$destination"
+    echo "wrote $destination"
+  elif ! diff -u "$destination" "$tmp"; then
+    echo "$destination is stale. Run just codegen and commit the result." >&2
+    status=1
+  fi
+}
+
+language_table "$langs"
+language_table apps/apple-simple/Sources/NativeDebugExtensions.swift --swift-debug
+language_table apps/android-simple/app/src/main/java/com/hickorydocs/simple/NativeDebugExtensions.kt --kotlin-debug
+
+if $write; then
+  build_wasm "$tmpdir"
+  mkdir -p "$wasm_dir"
+  cp "$tmpdir"/* "$wasm_dir/"
+  echo "wrote $wasm_dir"
+  exit 0
 fi
 
 build_wasm "$tmpdir"
