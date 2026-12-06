@@ -51,6 +51,63 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+// A gemspec owns a local package command independently of the Gemfile's
+// syntax build. RubyGems evaluates the selected saved specification only
+// after Pack starts, and reports its filename in the terminal.
+pub static RUBYGEMS_ARTIFACTS: Plugin = Plugin {
+    id: "rubygems-artifacts",
+    languages: &[],
+    interfaces: &[
+        Interface::ProjectMembers {
+            extensions: &["gemspec"],
+            matches_name: |_| false,
+            read: |_, _, _| Ok(Vec::new()),
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: None,
+                rebuild: None,
+                clean: None,
+                artifact_commands: &[ProjectArtifactCommand {
+                    operation: ProjectBuildOperation::Pack,
+                    available: |_| true,
+                    command: |_, path, _, _| gemspec_pack(path),
+                }],
+                diagnostics: gemspec_pack_diagnostics,
+                source_extensions: &["gemspec"],
+            }),
+            edit: None,
+        },
+    ],
+};
+
+fn gemspec_pack(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing gemspec directory")?;
+    let file = manifest.file_name().and_then(|name| name.to_str()).context("The gemspec name must be UTF-8")?;
+    // RubyGems expects the gemspec before the options. The explicit relative
+    // path keeps a leading dash in its name from becoming an option.
+    let argv = vec!["gem".into(), "build".into(), format!("./{file}"), "--norc".into()];
+    Ok((directory.to_owned(), argv).into())
+}
+
+fn gemspec_pack_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    output.lines().filter_map(|row| {
+        let reported = row.strip_prefix("Invalid gemspec in [")?;
+        let (manifest, detail) = reported.split_once("]: ")?;
+        let manifest = manifest.strip_prefix("./").unwrap_or(manifest);
+        let (path, error) = detail.split_once(": syntax error")?;
+        let (path, line) = path.rsplit_once(':')?;
+        let path = path.strip_prefix("./").unwrap_or(path);
+        if path != manifest || !path.ends_with(".gemspec") { return None; }
+        let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+        Some(BuildDiagnostic {
+            path: path.to_owned(), line, column: 1, column_unit: BuildColumnUnit::Utf8Byte,
+            severity: "error".to_owned(), code: "SyntaxError".to_owned(), message: format!("syntax error{error}"),
+        })
+    }).take(512).collect()
+}
+
 const RUBY_SYNTAX_DRIVER: &str = r#"
 require 'rbconfig'
 ok = true
@@ -158,6 +215,27 @@ fn minitest_debug(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemspec_pack_binds_one_saved_specification() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let nested = root.join("gems");
+        std::fs::create_dir(&nested).unwrap();
+        let manifest = Path::new("gems/-with spaces.gemspec");
+        std::fs::write(root.join(manifest), "raise 'do not evaluate during inspection'").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_pack && !reading.can_build);
+        let pack = |hash: &str| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Pack);
+        let command = pack(&reading.manifest_hash).unwrap();
+        assert_eq!(command.cwd, nested);
+        assert_eq!(command.argv, ["gem", "build", "./-with spaces.gemspec", "--norc"]);
+        std::fs::write(root.join(manifest), "changed").unwrap();
+        assert!(pack(&reading.manifest_hash).is_err());
+        let rows = gemspec_pack_diagnostics("Invalid gemspec in [./-with spaces.gemspec]: ./-with spaces.gemspec:2: syntax errors found");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line), ("-with spaces.gemspec", 2));
+    }
 
     #[test]
     fn ruby_syntax_build_scopes_paths_and_reads_compiler_locations() {

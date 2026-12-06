@@ -436,6 +436,11 @@ list uses full Minitest names such as `AnswerTest#test_failed`. Read the
 project groups in the test panel before choosing one. Every selector must
 resolve to a unique saved declaration and loaded method before the run.
 
+**Pack** on a saved `.gemspec` runs RubyGems for that specification
+and writes a local `.gem` next to it. Inspection does not evaluate the
+gemspec. RubyGems evaluates it when Pack starts and reports the archive in
+the terminal. Verified gemspec syntax errors can also open in Problems.
+
 The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
 syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
 Syntax errors use the shared Problems view and can open either their authored

@@ -62,6 +62,7 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &java::PLUGIN,
     &java::GRADLE_PLUGIN,
     &ruby::PLUGIN,
+    &ruby::RUBYGEMS_ARTIFACTS,
     &php::PLUGIN,
     &kotlin::PLUGIN,
     &swift::PLUGIN,
