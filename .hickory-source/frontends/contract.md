@@ -492,6 +492,8 @@ or Pack independently of Build. Compiler messages with absolute paths appear in 
 precise locations on verified printable ASCII lines. When a configured Clang
 build emits explicit diagnostic ranges, the engine verifies the byte columns
 against saved source. Problems selects the unique range containing the caret.
+CMake builds configured to emit GCC SARIF to the terminal also supply verified
+ranges to Problems when the report identifies an absolute source location.
 A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing
 an emoji remained readable with its precise jump unavailable.

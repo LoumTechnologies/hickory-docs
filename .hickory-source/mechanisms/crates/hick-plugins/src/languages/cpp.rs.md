@@ -24,6 +24,9 @@ files even when the compiler's working directory is the build tree. When
 Clang emits explicit byte ranges, use the unique range containing its
 caret. Other ranges can describe surrounding operands and remain context.
 The engine verifies the byte offsets before selecting a source span.
+GCC's opt-in SARIF reports carry absolute source locations and a column
+convention. Decode complete reports amid CMake's terminal output. The
+shared engine verifies their coordinates in the saved source before reveal.
 
 Analyze offers workflows whose configure preset directly sets C or C++
 clang-tidy in the same saved file. Its picker stays independent of Build,
@@ -236,7 +239,8 @@ fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?):(\d+):(\d+):(?:((?:\{\d+:\d+-\d+:\d+\})+):)? (fatal error|error|warning): *(.*)$").unwrap()
     });
-    let mut rows = std::collections::BTreeSet::new();
+    let mut rows = gcc_sarif_diagnostics(output);
+    if rows.len() == 512 { return rows.into_iter().collect(); }
     let cleaned = ANSI.replace_all(output, "");
     let mut lines = cleaned.lines().peekable();
     while let Some(line) = lines.next() {
@@ -277,6 +281,122 @@ fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         if rows.len() == 512 { break; }
     }
     rows.into_iter().collect()
+}
+
+fn gcc_sarif_diagnostics(output: &str) -> std::collections::BTreeSet<BuildDiagnostic> {
+    #[derive(serde::Deserialize)]
+    struct Log {
+        version: String,
+        runs: Vec<Run>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Run {
+        column_kind: Option<String>,
+        #[serde(default)]
+        results: Vec<Finding>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Finding {
+        level: Option<String>,
+        rule_id: Option<String>,
+        message: Message,
+        #[serde(default)]
+        locations: Vec<Location>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Message {
+        text: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Location {
+        physical_location: Option<PhysicalLocation>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PhysicalLocation {
+        artifact_location: Artifact,
+        region: Option<Region>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Artifact {
+        uri: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Region {
+        start_line: u32,
+        start_column: Option<u32>,
+        end_line: Option<u32>,
+        end_column: Option<u32>,
+    }
+
+    let mut rows = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        let candidate = &output[offset..];
+        offset += line.len();
+        if !line.trim_start().starts_with("{\"$schema\"") || !line.contains("sarif-schema") {
+            continue;
+        }
+        // Read a complete compact or pretty-printed log, stopping before
+        // CMake's next terminal line or the next compiler invocation.
+        let Some(Ok(log)) = serde_json::Deserializer::from_str(candidate).into_iter::<Log>().next()
+            else { continue };
+        if log.version != "2.1.0" { continue; }
+        for run in log.runs {
+            let column_unit = match run.column_kind.as_deref() {
+                None | Some("utf16CodeUnits") => BuildColumnUnit::Utf16,
+                Some("unicodeCodePoints") => BuildColumnUnit::UnicodeScalar,
+                _ => continue,
+            };
+            for finding in run.results {
+                let severity = match finding.level.as_deref() {
+                    Some("error") => "error",
+                    None | Some("warning") => "warning",
+                    Some("note") => "info",
+                    _ => continue,
+                };
+                let Some(message) = finding.message.text else { continue };
+                let code = finding.rule_id.unwrap_or_default();
+                for location in finding.locations.into_iter().filter_map(|row| row.physical_location) {
+                    let Some(region) = location.region else { continue };
+                    let Some(path) = location.artifact_location.uri.as_deref().and_then(sarif_source_path)
+                        else { continue };
+                    let column = region.start_column.unwrap_or(1);
+                    if region.start_line == 0 || column == 0 { continue; }
+                    let end = region.start_column.zip(region.end_column).map(|(_, column)| {
+                        BuildDiagnosticEnd::Position { line: region.end_line.unwrap_or(region.start_line), column }
+                    });
+                    rows.insert(BuildDiagnostic {
+                        path, line: region.start_line, column, column_unit, end,
+                        severity: severity.into(), code: code.clone(), message: message.clone(),
+                    });
+                    if rows.len() == 512 { return rows; }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn sarif_source_path(path: &str) -> Option<String> {
+    if Path::new(path).is_absolute() { return Some(path.to_owned()); }
+    let uri = url::Url::parse(path).ok()?;
+    if uri.scheme() != "file" || uri.query().is_some() || uri.fragment().is_some()
+        || uri.host_str().is_some_and(|host| host != "localhost") {
+        return None;
+    }
+    uri.to_file_path().ok()?.into_os_string().into_string().ok()
 }
 
 fn clang_primary_range(ranges: &str, caret: (u32, u32)) -> ((u32, u32), Option<BuildDiagnosticEnd>) {
@@ -416,6 +536,32 @@ mod tests {
         std::fs::write(root.join(manifest), source.replace("clang-tidy", "")).unwrap();
         assert!(!project_membership(&root, manifest).unwrap().can_analyze);
         assert!(analyze(choices.first()).is_err());
+    }
+
+    #[test]
+    fn cmake_build_reads_gcc_sarif_amid_terminal_lines() {
+        let source = std::env::current_dir().unwrap().join("with spaces/main.cpp");
+        let log = serde_json::json!({
+            "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{"results": [{
+                "ruleId": "-Wshadow", "level": "warning", "message": {"text": "declaration shadows a local"},
+                "locations": [
+                    {"physicalLocation":{"artifactLocation":{"uri":source},
+                        "region":{"startLine":2,"startColumn":46,"endColumn":53}}},
+                    {"physicalLocation":{"artifactLocation":{"uri":"https://example.com/main.cpp"},
+                        "region":{"startLine":1,"startColumn":1}}}
+                ]
+            }]}]
+        });
+        let pretty = serde_json::to_string_pretty(&log).unwrap().replacen("{\n  ", "{", 1);
+        let output = format!("Building project\n{pretty}\n{log}\nBuild completed");
+        let rows = project_build_diagnostics(Path::new("CMakePresets.json"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, source.to_str().unwrap());
+        assert_eq!((rows[0].line, rows[0].column, &*rows[0].code), (2, 46, "-Wshadow"));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf16);
+        assert_eq!(rows[0].end, Some(BuildDiagnosticEnd::Position { line: 2, column: 53 }));
     }
 
     #[test]
