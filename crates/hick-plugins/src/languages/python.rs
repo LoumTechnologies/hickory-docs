@@ -48,8 +48,13 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: None,
                     available: python_has_build_backend,
                     command: |_, manifest, _, _| python_pack(manifest),
-                }, PYTEST_SUITE],
-                diagnostics: python_syntax_diagnostics,
+                }, PYTEST_SUITE, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, manifest, _, _| python_analyze(root, manifest),
+                }],
+                diagnostics: python_project_diagnostics,
                 source_extensions: &["py", "pyi"],
             }),
             edit: None,
@@ -198,6 +203,21 @@ fn project_python(root: &Path, directory: &Path) -> anyhow::Result<String> {
     }
 }
 
+fn python_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Python project directory")?;
+    let local = hick_project_env::python_interpreter(cwd, root).and_then(|python| {
+        let executable = python.parent()?.join(if cfg!(windows) { "ruff.exe" } else { "ruff" });
+        executable.is_file().then_some(executable)
+    });
+    let executable = local.map(|path| path.into_os_string().into_string())
+        .transpose().map_err(|_| anyhow::anyhow!("The Ruff executable path must be UTF-8"))?
+        .unwrap_or_else(|| "ruff".into());
+    let mut argv = vec![executable];
+    argv.extend(["check", "--no-fix", "--no-cache", "--output-format=concise", "."].map(str::to_owned));
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("NO_COLOR".into(), "1".into())] })
+}
+
 const PYTEST_SUITE: AdditionalProjectCommand = AdditionalProjectCommand {
     operation: ProjectBuildOperation::Test,
     configurations: None,
@@ -276,6 +296,25 @@ fn python_syntax_path(path: &Path) -> bool {
     matches!(path.extension().and_then(|extension| extension.to_str()), Some("py" | "pyi"))
 }
 
+fn python_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static RUFF: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z][A-Z0-9]*[0-9]+|invalid-syntax):? (.+)$").unwrap()
+    });
+    let lint_rows = output.lines().filter_map(|row| {
+        let record = RUFF.captures(row)?;
+        let path = &record[1];
+        let (line, column) = (record[2].parse().ok()?, record[3].parse().ok()?);
+        if !python_syntax_path(Path::new(path)) || line == 0 || column == 0 { return None; }
+        let code = &record[4];
+        Some(BuildDiagnostic {
+            path: path.into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
+            severity: if code == "invalid-syntax" { "error" } else { "warning" }.into(),
+            code: code.into(), message: record[5].into(),
+        })
+    });
+    python_syntax_diagnostics(output).into_iter().chain(lint_rows).take(512).collect()
+}
+
 fn python_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     output.lines().filter_map(|row| {
         let record = row.trim().strip_prefix("Python syntax: ")?;
@@ -288,6 +327,25 @@ fn python_syntax_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
             severity: "error".to_owned(), code, message,
         })
     }).take(512).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn python_project_analyze_uses_ruff_without_fixes_and_parses_positions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let manifest = Path::new("pyproject.toml");
+    std::fs::write(root.join(manifest), "[tool.ruff]\nfix = true\n").unwrap();
+    let reading = project_membership(&root, manifest).unwrap();
+    assert!(reading.can_analyze);
+    let plan = project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze).unwrap();
+    assert_eq!(plan.cwd, root);
+    assert_eq!(plan.argv, ["ruff", "check", "--no-fix", "--no-cache", "--output-format=concise", "."]);
+    let rows = project_build_diagnostics(manifest,
+        "with spaces.py:1:19: F821 Undefined name `missing`\nFound 1 error.").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), ("with spaces.py", 19, "F821"));
+    assert_eq!(rows[0].column_unit, BuildColumnUnit::UnicodeScalar);
 }
 
 #[cfg(test)]

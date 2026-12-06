@@ -660,6 +660,10 @@ and leaves the project tree alone. Problems shows syntax errors with verified
 editor columns, including when a line contains supplementary Unicode
 characters. An error in generated Python can also open its authored Markdown.
 
+**Analyze** on `pyproject.toml` runs Ruff with the project’s configuration,
+using the project environment’s executable when available. It disables
+automatic fixes and reports positioned findings in Problems.
+
 **Test** on `pyproject.toml`, `pytest.ini`, or `.pytest.ini` runs pytest
 from the selected project directory. It uses the configured uv interpreter
 when available and passes the selected INI configuration explicitly.
