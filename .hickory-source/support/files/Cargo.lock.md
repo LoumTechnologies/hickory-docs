@@ -3480,6 +3480,9 @@ name = "hick-profile"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "prost",
  "serde",
  "serde_json",
 ]

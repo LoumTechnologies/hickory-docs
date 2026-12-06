@@ -15,6 +15,65 @@ async fn finished(root: &Path, id: &str) -> Value {
     panic!("Profile witness timed out")
 }
 #[tokio::test]
+#[ignore = "requires Go 1.24 with its compiler test fixtures"]
+async fn go_pprof_import_retains_cpu_and_heap_metric_call_paths() {
+    use base64::Engine;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("hot_test.go"), r#"
+package workload
+
+import "testing"
+
+var held [][]byte
+
+//go:noinline
+func retain() {
+    for i := 0; i < 64; i++ { held = append(held, make([]byte, 1<<16)) }
+}
+
+func TestHot(t *testing.T) { retain() }
+"#).unwrap();
+    let go_root = tokio::process::Command::new("go").args(["env", "GOROOT"]).output().await.unwrap();
+    assert!(go_root.status.success());
+    let cpu = Path::new(std::str::from_utf8(&go_root.stdout).unwrap().trim())
+        .join("src/cmd/compile/internal/test/testdata/pgo/inline/inline_hot.pprof");
+    let result = tokio::process::Command::new("go")
+        .current_dir(&root)
+        .args(["test", "-memprofile=heap.pprof", "hot_test.go"])
+        .output().await.unwrap();
+    assert!(result.status.success(), "{} {}", String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr));
+
+    for (file, metric, unit, symbol) in [
+        (cpu, "cpu", "seconds", ".NS"),
+        (root.join("heap.pprof"), "inuse_space", "bytes", ".retain"),
+    ] {
+        let raw = base64::engine::general_purpose::STANDARD.encode(std::fs::read(file).unwrap());
+        let run = dispatch(&root, req(json!({
+            "action":"import", "format":"pprof", "raw":raw, "include_raw":false
+        }))).await.unwrap();
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["source_state"], "unknown");
+        assert_eq!(run["report"]["raw"], "");
+        let scopes = run["report"]["threads"].as_array().unwrap();
+        let (thread, scope) = scopes.iter().enumerate().find(|(_, item)| item["name"] == metric).unwrap();
+        assert!(scopes.len() > 1);
+        assert_eq!(scope["unit"], unit);
+        let tree = dispatch(&root, req(json!({
+            "action":"call-tree", "id":run["id"], "thread":thread
+        }))).await.unwrap();
+        assert!(tree["tree"]["nodes"].as_array().unwrap().iter().any(|node| {
+            node["name"].as_str().unwrap().ends_with(symbol)
+                && node["parent"].is_number() && node["self_weight"].as_f64().unwrap() > 0.
+                && node.get("source").is_none()
+        }));
+        let evidence = dispatch(&root, req(json!({"action":"evidence","id":run["id"]}))).await.unwrap();
+        assert_eq!(evidence["raw"], raw);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires java, javac, jar and jfr from JDK 21 on PATH"]
 async fn java_profiles_capture_source_and_packaged_thread_paths() {
     let temp = tempfile::Builder::new().prefix("java profile, ").tempdir().unwrap();

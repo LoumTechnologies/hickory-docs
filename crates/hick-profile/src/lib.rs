@@ -136,13 +136,17 @@ pub fn member_query(symbol: &str) -> Option<&str> {
 }
 
 pub fn supports_call_tree(format: &str) -> bool {
-    matches!(format, "chrome-cpu" | "speedscope" | "firefox" | "jfr-json")
+    matches!(format, "chrome-cpu" | "speedscope" | "firefox" | "jfr-json" | "pprof")
 }
 
 pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
     ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
-    let input: Value = serde_json::from_str(raw)?;
     let mut tree = CallTree::default();
+    if format == "pprof" {
+        pprof::parse(raw, Some((scope, &mut tree)))?;
+        return Ok(tree);
+    }
+    let input: Value = serde_json::from_str(raw)?;
     match format {
         "chrome-cpu" => {
             ensure!(scope == 0, "Profile scope index unavailable");
@@ -166,6 +170,17 @@ pub fn call_tree(format: &str, raw: &str, scope: usize) -> Result<CallTree> {
 
 pub fn parse(format: &str, raw: &str) -> Result<Report> {
     ensure!(raw.len() <= 32 * 1024 * 1024, "Profile exceeds 32 MiB");
+    if format == "pprof" {
+        return Ok(Report {
+            format: format.into(),
+            threads: pprof::parse(raw, None)?,
+            raw: raw.into(),
+            limitations: vec![
+                "Each scope is one recorded metric across all stacks. Label and thread subdivisions remain in the original pprof file".into(),
+                "Weights retain the profile's aggregate measurements and sampling estimates. Call counts are unavailable".into(),
+            ],
+        });
+    }
     let value: Value = serde_json::from_str(raw)?;
     let (threads,limitations)=match format {
         "chrome-cpu" => (chrome::parse(value.get("profile").unwrap_or(&value), None)?,vec!["CPU sampling weights; call counts unavailable; native/unmapped functions retained".into()]),
@@ -186,6 +201,229 @@ pub fn parse(format: &str, raw: &str) -> Result<Report> {
         limitations,
     })
 }
+mod pprof {
+    use super::*;
+    use base64::Engine;
+    use prost::Message;
+    use std::io::Read;
+
+    // The field numbers are from google/pprof's profile.proto.
+    // Omitted protobuf fields are retained in the original report.
+    #[derive(Message)]
+    struct Profile {
+        #[prost(message, repeated, tag = "1")]
+        metrics: Vec<Metric>,
+        #[prost(message, repeated, tag = "2")]
+        samples: Vec<Sample>,
+        #[prost(message, repeated, tag = "4")]
+        locations: Vec<Location>,
+        #[prost(message, repeated, tag = "5")]
+        functions: Vec<Function>,
+        #[prost(string, repeated, tag = "6")]
+        strings: Vec<String>,
+        #[prost(int64, tag = "10")]
+        duration_nanos: i64,
+    }
+
+    #[derive(Message)]
+    struct Metric {
+        #[prost(int64, tag = "1")]
+        name: i64,
+        #[prost(int64, tag = "2")]
+        unit: i64,
+    }
+
+    #[derive(Message)]
+    struct Sample {
+        #[prost(uint64, repeated, tag = "1")]
+        locations: Vec<u64>,
+        #[prost(int64, repeated, tag = "2")]
+        values: Vec<i64>,
+    }
+
+    #[derive(Message)]
+    struct Location {
+        #[prost(uint64, tag = "1")]
+        id: u64,
+        #[prost(uint64, tag = "2")]
+        mapping_id: u64,
+        #[prost(uint64, tag = "3")]
+        address: u64,
+        #[prost(message, repeated, tag = "4")]
+        lines: Vec<Line>,
+    }
+
+    #[derive(Message)]
+    struct Line {
+        #[prost(uint64, tag = "1")]
+        function_id: u64,
+        #[prost(int64, tag = "2")]
+        line: i64,
+        #[prost(int64, tag = "3")]
+        column: i64,
+    }
+
+    #[derive(Message)]
+    struct Function {
+        #[prost(uint64, tag = "1")]
+        id: u64,
+        #[prost(int64, tag = "2")]
+        name: i64,
+        #[prost(int64, tag = "3")]
+        system_name: i64,
+        #[prost(int64, tag = "4")]
+        file: i64,
+        #[prost(int64, tag = "5")]
+        start_line: i64,
+    }
+
+    impl Profile {
+        fn string(&self, index: i64) -> Result<&str> {
+            usize::try_from(index).ok()
+                .and_then(|index| self.strings.get(index))
+                .map(String::as_str).context("Invalid pprof string index")
+        }
+
+        fn frames(&self) -> Result<BTreeMap<u64, Vec<Frame>>> {
+            let mut functions = BTreeMap::new();
+            for function in &self.functions {
+                ensure!(function.id != 0 && functions.insert(function.id, function).is_none(),
+                    "Invalid or repeated pprof function ID");
+            }
+
+            let mut frames = BTreeMap::new();
+            let mut index_bytes = 0;
+            for location in &self.locations {
+                let mut stack = Vec::new();
+                ensure!(location.lines.len() <= 256, "Too many inline frames in pprof location");
+                for line in location.lines.iter().rev() {
+                    let function = functions.get(&line.function_id).context("Missing pprof function")?;
+                    let name = self.string(function.name)?;
+                    let name = if name.is_empty() { self.string(function.system_name)? } else { name };
+                    let file = self.string(function.file)?;
+                    ensure!(name.len() <= 4096 && file.len() <= 4096, "pprof symbol or file path exceeds 4 KiB");
+                    stack.push(Frame {
+                        name: if name.is_empty() { unresolved(location) } else { name.into() },
+                        file: (!file.is_empty()).then(|| file.to_owned()),
+                        line: positive_position(function.start_line).or_else(|| positive_position(line.line)),
+                        column: positive_position(line.column),
+                        script_id: None,
+                    });
+                }
+                if stack.is_empty() {
+                    stack.push(unmapped(unresolved(location)));
+                }
+                index_bytes += stack.iter().map(|frame| {
+                    std::mem::size_of::<Frame>() + frame.name.len() + frame.file.as_ref().map_or(0, String::len)
+                }).sum::<usize>();
+                ensure!(index_bytes <= 32 * 1024 * 1024, "Expanded pprof frame index exceeds 32 MiB");
+                ensure!(location.id != 0 && frames.insert(location.id, stack).is_none(),
+                    "Invalid or repeated pprof location ID");
+            }
+            Ok(frames)
+        }
+    }
+
+    fn positive_position(value: i64) -> Option<u32> {
+        u32::try_from(value).ok().filter(|n| *n > 0)
+    }
+
+    fn unresolved(location: &Location) -> String {
+        if location.address == 0 {
+            format!("Unresolved location {}", location.id)
+        } else {
+            format!("Address 0x{:x} (mapping {})", location.address, location.mapping_id)
+        }
+    }
+
+    fn unmapped(name: String) -> Frame {
+        Frame { name, file: None, line: None, column: None, script_id: None }
+    }
+
+    pub(super) fn parse(raw: &str, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
+        const MAX_PROTO_BYTES: u64 = 32 * 1024 * 1024;
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(raw).context("pprof payload must be base64")?;
+        let mut proto = Vec::new();
+        flate2::read::MultiGzDecoder::new(compressed.as_slice())
+            .take(MAX_PROTO_BYTES + 1).read_to_end(&mut proto).context("Invalid gzip pprof file")?;
+        ensure!(proto.len() as u64 <= MAX_PROTO_BYTES, "Expanded pprof exceeds 32 MiB");
+        let profile = Profile::decode(proto.as_slice()).context("Invalid pprof protobuf")?;
+        ensure!(profile.strings.first().is_some_and(String::is_empty), "Missing pprof string table");
+        ensure!(!profile.samples.is_empty() && (1..=16).contains(&profile.metrics.len()),
+            "pprof requires samples and between 1 and 16 measured metrics");
+        if let Some((scope, _)) = &tree {
+            ensure!(*scope < profile.metrics.len(), "Profile scope index unavailable");
+        }
+
+        let frames = profile.frames()?;
+        let mut scopes = Vec::new();
+        let mut scales = Vec::new();
+        let mut rows = Vec::new();
+        for metric in &profile.metrics {
+            let name = profile.string(metric.name)?;
+            let unit_name = profile.string(metric.unit)?;
+            ensure!(!name.is_empty() && !unit_name.is_empty(), "Missing pprof metric name or unit");
+            let (unit_name, scale) = unit(unit_name).unwrap_or((unit_name, 1.));
+            let (interval_unit, clock, interval_end) = if profile.duration_nanos > 0 {
+                ("seconds", "recording-duration", profile.duration_nanos as f64 * 1e-9)
+            } else {
+                ("stack records", "stack-record-index", profile.samples.len() as f64)
+            };
+            scopes.push(Thread {
+                name: name.into(),
+                unit: unit_name.into(),
+                aggregation: format!("pprof:{name}"),
+                interval_unit: interval_unit.into(),
+                clock: clock.into(),
+                interval_start: 0.,
+                interval_end,
+                measured_weight: 0.,
+                rows: Vec::new(),
+            });
+            scales.push(scale);
+            rows.push(BTreeMap::new());
+        }
+
+        let mut total_rows = 0;
+        for sample in &profile.samples {
+            ensure!(sample.values.len() == scopes.len(), "Incorrect pprof sample value count");
+            ensure!(sample.values.iter().all(|weight| *weight >= 0), "Signed pprof differences are unsupported");
+            let mut stack = Vec::new();
+            for id in sample.locations.iter().rev() {
+                let location = frames.get(id).context("Missing pprof location")?;
+                ensure!(stack.len() + location.len() <= 256, "pprof stack exceeds 256 frames");
+                stack.extend_from_slice(location);
+            }
+            if stack.is_empty() {
+                stack.push(unmapped("[pprof stack unavailable]".into()));
+            }
+            if let Some((selected, tree)) = &mut tree {
+                let weight = sample.values[*selected] as f64 * scales[*selected];
+                if weight > 0. {
+                    tree.add(&stack, weight)?;
+                    tree.truncated |= sample.locations.is_empty();
+                }
+            } else {
+                for (index, &weight) in sample.values.iter().enumerate() {
+                    let weight = weight as f64 * scales[index];
+                    if weight > 0. {
+                        let previous_rows = rows[index].len();
+                        add(&mut rows[index], &stack, weight, false);
+                        total_rows += rows[index].len() - previous_rows;
+                        ensure!(total_rows <= 32_768, "pprof has too many distinct function rows");
+                        scopes[index].measured_weight += weight;
+                    }
+                }
+            }
+        }
+        for (scope, rows) in scopes.iter_mut().zip(rows) {
+            scope.rows = rows.into_values().collect();
+        }
+        Ok(scopes)
+    }
+}
+
 fn jfr(input: &Value, mut tree: Option<(usize, &mut CallTree)>) -> Result<Vec<Thread>> {
     let events = input["recording"]["events"].as_array().context("Missing JFR events")?;
     let mut scopes: Vec<Thread> = Vec::new();

@@ -13,6 +13,21 @@ The hotspot shows self cost, inclusive cost, stack observations and available ca
 counts. These are function aggregates anchored at source locations. They are not
 per-line timings. Inclusive costs overlap; sampling observations are not calls.
 
+## Inspect Go CPU or heap profiles
+
+Collect a pprof profile using Go's [`runtime/pprof`](https://pkg.go.dev/runtime/pprof)
+package or a test run.
+
+```sh
+go test -cpuprofile cpu.pprof -memprofile heap.pprof
+```
+
+Under **Import a profile**, choose **pprof** and select the original file.
+Each recorded metric has its own scope. A Go CPU profile can expose observation
+counts and CPU time. A Go heap profile can expose estimated allocation and
+in-use object and byte counts. Select a scope for function weights and
+**Call tree**. Hickory keeps the original recording, including any labels.
+
 ## Record a saved Java program
 
 With `java` and `jfr` from the same JDK on your PATH, enter the saved Java

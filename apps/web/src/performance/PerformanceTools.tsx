@@ -121,6 +121,24 @@ function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
 // Extract the final identifier of recognizable qualified function names.
 // Search results are workspace declarations, never coordinates from the trace.
 
+function readProfileFile(file: File, format: string): Promise<string> {
+  const binary = format === "pprof";
+  const maxMiB = binary ? 24 : 32;
+  if (file.size > maxMiB * 1024 * 1024) {
+    return Promise.reject(new Error(`Profile file exceeds ${maxMiB} MiB`));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error("Cannot read profile file"));
+    reader.onload = () => {
+      const result = String(reader.result);
+      resolve(binary ? result.slice(result.indexOf(",") + 1) : result);
+    };
+    if (binary) reader.readAsDataURL(file);
+    else reader.readAsText(file);
+  });
+}
+
 function ProfileEvidence({ run }: { run: PerformanceRun }) {
   const [open, setOpen] = useState(false);
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
@@ -142,7 +160,9 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   return <>
     <pre>{JSON.stringify({ environment: run.environment, identity: run.identity }, null, 2)}</pre>
     {error ? <p role="status">{error}</p> : result
-      ? <><pre>{result.output}</pre><pre>{result.raw}</pre></>
+      ? <><pre>{result.output}</pre>{run.report?.format === "pprof" && result.raw
+        ? <a className="coverage-link" download="profile.pprof" href={`data:application/gzip;base64,${result.raw}`}>Download original profile</a>
+        : <pre>{result.raw}</pre>}</>
       : <p role="status">Loading original evidence…</p>}
   </>;
 }
@@ -172,7 +192,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   };
   const [path, setPath] = useState(initialPath), [labels, setLabels] = useState(""), [runs, setRuns] = useState<PerformanceRun[]>([]), [selected, setSelected] = useState<PerformanceRun | null>(null), [thread, setThread] = useState(0);
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState(""), [profile, setProfile] = useState(""), [program, setProgram] = useState("");
-  const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [raw, setRaw] = useState(""), [identity, setIdentity] = useState("");
+  const [error, setError] = useState(""), [pending, setPending] = useState(false), [format, setFormat] = useState("chrome-cpu"), [importFile, setImportFile] = useState<File | null>(null), [identity, setIdentity] = useState("");
   const [filter, setFilter] = useState(""), [limit, setLimit] = useState(100), [other, setOther] = useState(""), [comparison, setComparison] = useState<ProfileComparison | null>(null);
   const [otherThread, setOtherThread] = useState("");
   const [callTree, setCallTree] = useState<ProfileCallTree | null>(null);
@@ -237,14 +257,16 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     inlineEnabled.current = true;
     return perform(current => load(id, current));
   };
-  const act = (action: string, extra: Record<string, unknown> = {}) => perform(async current => {
+  const act = (action: string, extra: Record<string, unknown> | (() => Promise<Record<string, unknown>>) = {}) => perform(async current => {
     if (action !== "stop") {
       wanted.current = null;
       inlineEnabled.current = true;
     }
     try {
+      const fields = typeof extra === "function" ? await extra() : extra;
+      if (!current()) return;
       const result = await profileCall<PerformanceRun>({ action, path, ...(selected ? { id: selected.id } : {}),
-        labels: labels.split(",").map(label => label.trim()).filter(Boolean), include_raw: false, ...extra });
+        labels: labels.split(",").map(label => label.trim()).filter(Boolean), include_raw: false, ...fields });
       if (current() && result.id && result.status !== "stopping") await load(result.id, current);
       if (live.current) await refresh();
     } finally {
@@ -288,7 +310,14 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
         {configurations.map(option => <option key={option}>{option}</option>)}
       </select>
     </label>}{acceptsArguments && <label>Application arguments (one per line)<textarea value={argumentsText} onChange={e => setArgumentsText(e.target.value)} /></label>}<button className="btn" disabled={pending || !profile} title={pending ? "An operation is already in progress." : !profile ? "Choose a profiler profile." : undefined} onClick={() => { void act("run", { profile, configuration: configurations.includes(configuration) ? configuration : undefined, arguments: acceptsArguments && argumentsText ? argumentsText.split(/\r?\n/) : [] }); }}>Run profiler profile</button><button className="btn" disabled={pending || !active || selected?.mode !== "native-profile"} onClick={() => { void act("stop"); }}>Stop native collection</button></div><p>Discovered .NET profiles build and sample the selected app using dotnet-trace on PATH. You can also define a collector in .hick-profile.json. Collectors run with local permissions. Use Stop to end collection early.</p>{activeInspection?.error && <p className="error" role="status">{activeInspection.error}</p>}</details>
-    <details><summary>Import a profile</summary><div className="coverage-controls"><label>Format<select value={format} onChange={e => setFormat(e.target.value)}>{["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json"].map(f => <option key={f}>{f}</option>)}</select></label><label>Profile file<input type="file" accept=".json,.cpuprofile" onChange={e => { const file = e.target.files?.[0]; if (file) void file.text().then(setRaw); }} /></label><label>Original identity JSON (optional)<textarea value={identity} onChange={e => setIdentity(e.target.value)} /></label><button className="btn" disabled={pending || !raw} title={pending ? "An operation is already in progress." : !raw ? "Enter a profile to import." : undefined} onClick={() => { try { void act("import", { format, raw, ...(identity ? { identity: JSON.parse(identity) as unknown } : {}) }); } catch (e) { setError(String(e)); } }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>
+    <details><summary>Import a profile</summary><div className="coverage-controls"><label>Format<select value={format} onChange={e => setFormat(e.target.value)}>{["chrome-cpu", "speedscope", "cprofile-json", "firefox", "jfr-json", "pprof"].map(f => <option key={f}>{f}</option>)}</select></label><label>Profile file<input type="file" accept={format === "pprof" ? ".pprof,.prof,.out,.pb,.pb.gz,.gz" : ".json,.cpuprofile"} onChange={e => setImportFile(e.target.files?.[0] ?? null)} /></label><label>Original identity JSON (optional)<textarea value={identity} onChange={e => setIdentity(e.target.value)} /></label><button className="btn" disabled={pending || !importFile} title={pending ? "An operation is already in progress." : !importFile ? "Choose a profile file." : undefined} onClick={() => {
+      const file = importFile;
+      if (!file) return;
+      void act("import", async () => ({
+        format, raw: await readProfileFile(file, format),
+        ...(identity ? { identity: JSON.parse(identity) as unknown } : {}),
+      }));
+    }}>Import profile</button></div><p>Without original source hashes the profile stays unknown and cannot decorate current source. Native/unmapped frames remain inspectable.</p></details>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="coverage-columns"><nav aria-label="Profile run history"><h3>Profile runs</h3><button className="btn" onClick={() => { void refresh(); }}>Refresh profiles</button>{runs.filter(r => !labels || labels.split(",").some(label => r.labels.includes(label.trim()))).map(r => <button className="coverage-run" key={r.id} aria-pressed={r.id === selected?.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.labels.join(", ")}<br /><small>{r.id}</small></button>)}</nav><main>
       {selected && <><h3>{selected.identity.collector} · {selected.status} · {selected.source_state} source</h3><p>Run {selected.id} · version {selected.identity.version} · scope {selected.identity.scope || "."}</p>{selected.error && <p className="error" role="alert">{selected.error}</p>}

@@ -67,6 +67,31 @@ it("loads original evidence only on disclosure and keeps it scoped to the select
   await act(async () => { release({ raw: "old evidence", output: "" }); await oldEvidence; });
   expect(screen.queryByText("old evidence")).toBeNull();
 });
+it("sends a pprof upload as reversible binary evidence", async () => {
+  const recording = { ...run, report: { ...run.report, format: "pprof" } };
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "list") return { runs: [] } as never;
+    if (action === "evidence") return { raw: "H4sA/w==", output: "" } as never;
+    return recording as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.change(screen.getByLabelText("Format"), { target: { value: "pprof" } });
+  const bytes = new Uint8Array([0x1f, 0x8b, 0x00, 0xff]);
+  const file = new File([bytes], "cpu.pprof");
+  fireEvent.change(screen.getByLabelText("Profile file"), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: "Import profile" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "import", format: "pprof", raw: "H4sA/w==" })));
+  const disclosure = await screen.findByText("Environment, source identity and original evidence");
+  const details = disclosure.closest("details")!;
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  const download = (await screen.findByRole("link", { name: "Download original profile" })) as HTMLAnchorElement;
+  expect(download.href).toBe("data:application/gzip;base64,H4sA/w==");
+});
 it.each([false, true])("carries the captured author into hotspot navigation (changed=%s)", async changed => {
   const author = "# Workload\nbody\n";
   const frame = {...run.report.threads[0].rows[0].frame,file:"app.py",line:1};
