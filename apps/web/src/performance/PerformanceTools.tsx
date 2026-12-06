@@ -278,6 +278,73 @@ function ProcessSampling({ busy, active, attach, stop }: {
   </details>;
 }
 
+interface ServiceProfile { id: string; label: string; timed: boolean }
+interface ServiceProvider { language: string; label: string; profiles: ServiceProfile[] }
+
+function ServiceSampling({ busy, capture }: {
+  busy: boolean;
+  capture: (fields: { language: string; profile: string; url: string; seconds?: number }) => Promise<void>;
+}) {
+  const [providers, setProviders] = useState<ServiceProvider[]>([]);
+  const [language, setLanguage] = useState("");
+  const [profile, setProfile] = useState("");
+  const [url, setUrl] = useState("");
+  const [seconds, setSeconds] = useState(5);
+  const [notice, setNotice] = useState("");
+  const [opened, setOpened] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const provider = providers.find(item => item.language === language);
+  const recipe = provider?.profiles.find(item => item.id === profile);
+
+  useEffect(() => {
+    if (!opened) return;
+    let current = true;
+    void profileCall<{ providers: ServiceProvider[] }>({ action: "endpoint-providers" })
+      .then(data => {
+        if (!current) return;
+        const available = data.providers ?? [];
+        setProviders(available);
+        setLanguage(available[0]?.language ?? "");
+        setProfile(available[0]?.profiles[0]?.id ?? "");
+        if (!available.length) setNotice("Service profiles are unavailable on this host.");
+      })
+      .catch(error => { if (current) setNotice(String(error)); });
+    return () => { current = false; };
+  }, [opened]);
+
+  return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
+    <summary>Running services</summary>
+    <div className="coverage-controls">
+      {providers.length > 1 && <label>Service runtime<select value={language} disabled={busy} onChange={event => {
+        const next = providers.find(item => item.language === event.target.value);
+        setLanguage(event.target.value);
+        setProfile(next?.profiles[0]?.id ?? "");
+      }}>
+        {providers.map(item => <option key={item.language} value={item.language}>{item.label}</option>)}
+      </select></label>}
+      <label>Local profiling address<input type="url" value={url} disabled={busy}
+        placeholder="http://127.0.0.1:6060" onChange={event => setUrl(event.target.value)} /></label>
+      <label>{provider ? `${provider.label} profile` : "Service profile"}<select value={profile} disabled={busy || !provider}
+        onChange={event => setProfile(event.target.value)}>
+        {provider?.profiles.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select></label>
+      {recipe?.timed && <label>Sampling seconds<input type="number" min={1} max={30} value={seconds}
+        disabled={busy} onChange={event => setSeconds(Number(event.target.value))} /></label>}
+      <button type="button" className="btn"
+        disabled={busy || !recipe || !url.trim() || (recipe.timed && (!Number.isInteger(seconds) || seconds < 1 || seconds > 30))}
+        onClick={() => {
+          setCapturing(true);
+          void capture({ language, profile, url: url.trim(), seconds: recipe?.timed ? seconds : undefined })
+            .finally(() => setCapturing(false));
+        }}>
+        Capture service profile
+      </button>
+    </div>
+    {capturing && <p role="status">Capturing service profile…</p>}
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}
+
 export interface SourceTestProfileChoice {
   name: string;
   path: string;
@@ -441,6 +508,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
         process: { language, pid: process.pid, start_time: process.start_time },
       }); }}
       stop={() => { void act("stop"); }} />}
+    {!sourceTest && <ServiceSampling busy={pending} capture={fields => act("endpoint-capture", fields)} />}
     <details open={sourceTest ? true : undefined}><summary>{sourceTest ? "Test sampling" : "Saved Python and native apps or test workloads"}</summary><div className="coverage-controls">{!sourceTest && <><label>Generated Python entry (optional)<input value={program} onChange={e => setProgram(e.target.value)} /></label><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void act("capture-python", { program: program || undefined, seconds: 10 }); }}>Profile saved Python confined</button></>}<label>Native collector profile<input value={profile} onChange={e => { setProfile(e.target.value); setArgumentsText(""); setConfiguration(""); }} list="performance-profiles" /><datalist id="performance-profiles">{Object.keys(activeInspection?.profiles ?? {}).map(p => <option value={p} key={p} />)}</datalist></label>{configurations.length > 0 && <label>Profiling build configuration
       <select value={configuration} onChange={e => setConfiguration(e.target.value)}>
         <option value="">Project build default</option>

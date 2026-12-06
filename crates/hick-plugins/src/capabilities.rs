@@ -43,6 +43,7 @@ impl Interface {
             | Self::Dap { .. }
             | Self::ProcessAttach { .. }
             | Self::ProcessProfiling { .. }
+            | Self::EndpointProfiling { .. }
             | Self::Formula(_)
             | Self::Indexer { .. }
             | Self::RuntimeObservation { .. }

@@ -467,6 +467,76 @@ fn process_tool_host() -> hick_project_env::host::Host {
     }
 }
 
+pub(super) fn endpoint_providers() -> Value {
+    use hick_plugins::{Interface, InterfaceKind, registry};
+    let providers: Vec<_> = registry().languages(InterfaceKind::EndpointProfiling).filter_map(|language| {
+        let Interface::EndpointProfiling { label, profiles } =
+            registry().interface(language, InterfaceKind::EndpointProfiling)? else { return None };
+        let profiles: Vec<_> = profiles.iter().map(|recipe| {
+            json!({"id":recipe.id,"label":recipe.label,"timed":recipe.timed})
+        }).collect();
+        Some(json!({"language":language,"label":label,"profiles":profiles}))
+    }).collect();
+    json!({"providers":providers})
+}
+
+fn local_profile_origin(input: &str) -> Result<reqwest::Url> {
+    use reqwest::Url;
+    let url = Url::parse(input).context("Use a loopback HTTP origin such as http://127.0.0.1:6060")?;
+    ensure!(url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+        && url.username().is_empty() && url.password().is_none()
+        && url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+        "Use a loopback HTTP origin such as http://127.0.0.1:6060");
+    Ok(url)
+}
+
+pub(super) async fn capture_endpoint(request: &Request, run: &mut Record) -> Result<()> {
+    use hick_plugins::{Interface, InterfaceKind, registry};
+    use std::time::Duration;
+    let language = request.language.as_deref().context("Choose a service profiler")?;
+    let Some(Interface::EndpointProfiling { profiles, .. }) =
+        registry().interface(language, InterfaceKind::EndpointProfiling)
+    else { bail!("Service profiling is unavailable for that language"); };
+    let id = request.profile.as_deref().context("Choose a service profile")?;
+    let recipe = profiles.iter().find(|recipe| recipe.id == id).context("Unknown service profile")?;
+    let origin = local_profile_origin(request.url.as_deref().context("Enter a loopback HTTP origin")?)?;
+    let mut url = origin.clone();
+    url.set_path(recipe.path);
+    let seconds = if recipe.timed { request.seconds.unwrap_or(5) } else {
+        ensure!(request.seconds.is_none(), "This profile captures a snapshot");
+        0
+    };
+    if recipe.timed {
+        ensure!((1..=30).contains(&seconds), "Choose a capture duration from 1 to 30 seconds");
+        url.query_pairs_mut().append_pair("seconds", &seconds.to_string());
+    }
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(seconds + 5))
+        .build()?.get(url).send().await.context("Could not reach the local profiling handler")?;
+    ensure!(response.status().is_success(), "The local profiling handler returned HTTP {}", response.status().as_u16());
+    const LIMIT: usize = 24 * 1024 * 1024;
+    ensure!(response.content_length().is_none_or(|size| size <= LIMIT as u64), "Service profile exceeds 24 MiB");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= LIMIT, "Service profile exceeds 24 MiB");
+        bytes.extend_from_slice(&chunk);
+    }
+    let format = recipe.format;
+    let report = tokio::task::spawn_blocking(move || parse_profile_bytes(format, bytes)).await??;
+    ensure!(report.threads.iter().any(|scope| scope.aggregation == recipe.aggregation),
+        "The profiling handler did not return the selected measurement");
+    run.report = Some(report);
+    run.identity.collector = recipe.collector.into();
+    run.identity.configuration = recipe.id.into();
+    run.identity.scope = format!("endpoint:{origin}{}", recipe.path);
+    run.environment["profile"] = json!(recipe.id);
+    run.status = "completed".into();
+    Ok(())
+}
+
 pub(super) fn process_providers() -> Value {
     let host = process_tool_host();
     let mut providers = std::collections::BTreeMap::new();
@@ -600,7 +670,6 @@ pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan
     Ok(())
 }
 fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profile::Report> {
-    use base64::Engine;
     use std::io::Read;
     let path = safe_path(root, &relative(root, report)).context("Collector did not produce a profile report")?;
     ensure!(path.is_file(), "Profile report must be a regular file");
@@ -608,6 +677,11 @@ fn parse_artifact(root: &Path, report: &Path, format: &str) -> Result<hick_profi
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "Profile report exceeds {} MiB", limit / (1024 * 1024));
+    parse_profile_bytes(format, bytes)
+}
+
+fn parse_profile_bytes(format: &str, bytes: Vec<u8>) -> Result<hick_profile::Report> {
+    use base64::Engine;
     let raw = if format == "pprof" {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     } else {

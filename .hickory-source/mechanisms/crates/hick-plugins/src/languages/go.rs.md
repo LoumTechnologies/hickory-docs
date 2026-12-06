@@ -47,6 +47,29 @@ pub static PLUGIN: Plugin = Plugin {
     languages: &["go"],
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
+        Interface::EndpointProfiling {
+            label: "Go pprof",
+            profiles: &[
+                EndpointProfiler {
+                    id: "cpu",
+                    label: "CPU samples",
+                    collector: "Go HTTP pprof",
+                    path: "/debug/pprof/profile",
+                    format: "pprof",
+                    aggregation: "pprof:cpu",
+                    timed: true,
+                },
+                EndpointProfiler {
+                    id: "heap",
+                    label: "Heap snapshot",
+                    collector: "Go HTTP pprof",
+                    path: "/debug/pprof/heap",
+                    format: "pprof",
+                    aggregation: "pprof:inuse_space",
+                    timed: false,
+                },
+            ],
+        },
         Interface::ProjectProfiling(&[
             GO_TEST_HEAP,
             ProjectProfiler {

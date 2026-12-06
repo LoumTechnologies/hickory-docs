@@ -128,6 +128,34 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
+it("captures a service profile using the provider's local endpoint and duration", async () => {
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "endpoint-providers") return { providers: [
+      { language: "go", label: "Go pprof", profiles: [
+        { id: "cpu", label: "CPU samples", timed: true },
+        { id: "heap", label: "Heap snapshot", timed: false },
+      ] },
+    ] } as never;
+    if (action === "list") return { runs: [] } as never;
+    return run as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(screen.getByText("Running services"));
+  const profile = await screen.findByLabelText("Go pprof profile");
+  fireEvent.change(screen.getByLabelText("Local profiling address"), { target: { value: "http://127.0.0.1:6060" } });
+  fireEvent.change(screen.getByLabelText("Sampling seconds"), { target: { value: "7" } });
+  fireEvent.click(screen.getByRole("button", { name: "Capture service profile" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "endpoint-capture", language: "go", profile: "cpu", url: "http://127.0.0.1:6060", seconds: 7 })));
+  fireEvent.change(profile, { target: { value: "heap" } });
+  expect(screen.queryByLabelText("Sampling seconds")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Capture service profile" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance",
+    expect.objectContaining({ action: "endpoint-capture", profile: "heap", seconds: undefined })));
+});
 it.each([[".NET", "csharp", "cpu"], ["Java", "java", "allocation"]])(
   "attaches to the observed %s process identity and stops by run ID", async (runtime, language, profile) => {
   const running = { ...run, status: "running", mode: "process-profile" };

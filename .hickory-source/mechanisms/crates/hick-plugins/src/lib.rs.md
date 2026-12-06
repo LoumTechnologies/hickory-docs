@@ -167,6 +167,7 @@ pub enum InterfaceKind {
     Dap,
     ProcessAttach,
     ProcessProfiling,
+    EndpointProfiling,
     Build,
     TestRunner,
     CodeModel,
@@ -413,6 +414,10 @@ pub enum Interface {
         pid_argument: &'static str,
         discover: Option<ProcessDiscovery>,
     },
+    EndpointProfiling {
+        label: &'static str,
+        profiles: &'static [EndpointProfiler],
+    },
     ProcessProfiling {
         label: &'static str,
         discover: Option<ProcessDiscovery>,
@@ -496,6 +501,7 @@ impl Interface {
             Self::Dap { .. } => InterfaceKind::Dap,
             Self::ProcessAttach { .. } => InterfaceKind::ProcessAttach,
             Self::ProcessProfiling { .. } => InterfaceKind::ProcessProfiling,
+            Self::EndpointProfiling { .. } => InterfaceKind::EndpointProfiling,
             Self::Build { .. } => InterfaceKind::Build,
             Self::TestRunner { .. } => InterfaceKind::TestRunner,
             Self::CodeModel { .. } => InterfaceKind::CodeModel,
@@ -1474,6 +1480,19 @@ pub struct RunningProcess {
     pub pid: std::num::NonZeroU32,
     pub name: String,
     pub start_time: String,
+}
+
+/// An explicit read from a fixed profiling handler on a local service.
+/// The host constructs the URL, constrains the request, and owns report storage.
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointProfiler {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub collector: &'static str,
+    pub path: &'static str,
+    pub format: &'static str,
+    pub aggregation: &'static str,
+    pub timed: bool,
 }
 
 pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>>;

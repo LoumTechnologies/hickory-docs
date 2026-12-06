@@ -39,6 +39,15 @@ Use **Stop process recording** after exercising the app. The app keeps running,
 and other JVM recordings continue independently. The profile carries the process
 identity and sampled stacks. Source identity stays unknown for an external app.
 
+## Profile a running Go service
+
+Open **Running services** in the performance panel. Enter the origin of your
+service's existing loopback pprof listener, such as `http://127.0.0.1:6060`.
+Choose **CPU samples** with a duration between 1 and 30 seconds or
+**Heap snapshot** for the service's current pprof heap report. Hickory stores
+the original report with the captured stacks. Source identity stays unknown
+for a separately running service.
+
 ## Profile a .NET test project
 
 On Linux and macOS, select a VSTest project and choose **.NET test sampling**.

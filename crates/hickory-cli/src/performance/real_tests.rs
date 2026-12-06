@@ -573,6 +573,134 @@ public class Work {
 
 }
 
+#[tokio::test]
+async fn service_cpu_profile_requests_duration_and_saves_measured_interval() {
+    use std::io::Write;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    // A pprof protobuf with a cpu/nanoseconds sample type and a one-second duration.
+    let proto = [
+        0x0a, 4, 8, 1, 16, 2, 0x32, 0, 0x32, 3, b'c', b'p', b'u',
+        0x32, 11, b'n', b'a', b'n', b'o', b's', b'e', b'c', b'o', b'n', b'd', b's',
+        0x50, 0x80, 0x94, 0xeb, 0xdc, 3,
+    ];
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&proto).unwrap();
+    let bytes = encoder.finish().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let responder = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio::io::BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).await.unwrap();
+        assert_eq!(request, "GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\n");
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(&bytes).await.unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let run = dispatch(root.path(), req(json!({
+        "action":"endpoint-capture", "language":"go", "profile":"cpu", "url":origin, "seconds":1
+    }))).await.unwrap();
+    responder.await.unwrap();
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["source_state"], "unknown");
+    assert_eq!(run["report"]["threads"][0]["aggregation"], "pprof:cpu");
+    assert_eq!(run["report"]["threads"][0]["unit"], "seconds");
+    assert_eq!(run["report"]["threads"][0]["interval_end"], 1.0);
+}
+
+#[tokio::test]
+#[ignore = "requires Go; profiles a local service with genuine pprof handlers"]
+async fn go_service_profile_captures_heap_from_live_endpoint() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let file = root.join("service.go");
+    std::fs::write(&file, r#"
+package main
+import (
+    "fmt"
+    "log"
+    "net"
+    "net/http"
+    _ "net/http/pprof"
+    "runtime"
+)
+var retained []byte
+//go:noinline
+func allocate() []byte { return make([]byte, 8<<20) }
+func main() {
+    listener, err := net.Listen("tcp4", "127.0.0.1:0")
+    if err != nil { log.Fatal(err) }
+    fmt.Println("http://" + listener.Addr().String())
+    http.HandleFunc("/retain", func(w http.ResponseWriter, r *http.Request) {
+        retained = allocate()
+        runtime.GC()
+        w.WriteHeader(http.StatusNoContent)
+    })
+    log.Fatal(http.Serve(listener, nil))
+}
+"#).unwrap();
+    let program = root.join(if cfg!(windows) { "profile-service.exe" } else { "profile-service" });
+    let build = tokio::process::Command::new("go")
+        .args(["build", "-o"]).arg(&program).arg(&file)
+        .env("GOWORK", "off").output().await.unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let mut service = tokio::process::Command::new(program)
+        .stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let mut lines = tokio::io::BufReader::new(service.stdout.take().unwrap()).lines();
+    let origin = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await.unwrap().unwrap().unwrap();
+
+    let providers = dispatch(&root, req(json!({"action":"endpoint-providers"}))).await.unwrap();
+    assert!(providers["providers"].as_array().unwrap().iter().any(|provider|
+        provider["language"] == "go" && provider["profiles"].as_array().unwrap().len() == 2));
+    for invalid in ["http://192.0.2.1:6060", "http://localhost:6060", "http://127.0.0.1:6060/file"] {
+        let result = dispatch(&root, req(json!({
+            "action":"endpoint-capture", "language":"go", "profile":"heap", "url":invalid
+        }))).await;
+        assert!(result.unwrap_err().to_string().contains("loopback HTTP origin"));
+    }
+    let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_origin = format!("http://{}", redirect.local_addr().unwrap());
+    let destination = format!("{origin}/debug/pprof/heap");
+    let responder = tokio::spawn(async move {
+        let (mut socket, _) = redirect.accept().await.unwrap();
+        let mut request = [0; 1024];
+        socket.read(&mut request).await.unwrap();
+        socket.write_all(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+    });
+    let redirected = dispatch(&root, req(json!({
+        "action":"endpoint-capture", "language":"go", "profile":"heap", "url":redirect_origin
+    }))).await.unwrap_err();
+    assert!(redirected.to_string().contains("HTTP 302"));
+    responder.await.unwrap();
+    assert_eq!(store::list(&root).unwrap()["total"], 0);
+    let response = reqwest::Client::builder().no_proxy().build().unwrap()
+        .get(format!("{origin}/retain")).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    let run = dispatch(&root, req(json!({
+        "action":"endpoint-capture", "language":"go", "profile":"heap", "url":origin
+    }))).await.unwrap();
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["source_state"], "unknown");
+    assert!(run["mappings"].as_object().unwrap().is_empty());
+    let report = &run["report"];
+    assert!(report["raw"].as_str().is_some_and(|raw| !raw.is_empty()));
+    let scopes = report["threads"].as_array().unwrap();
+    assert!(scopes.iter().any(|scope| scope["aggregation"] == "pprof:inuse_space"
+        && scope["unit"] == "bytes" && scope["rows"].as_array().unwrap().iter().any(|row|
+            row["frame"]["name"] == "main.allocate" && row["inclusive_weight"].as_f64().unwrap() > 0.)));
+    assert!(service.try_wait().unwrap().is_none());
+    assert_eq!(store::list(&root).unwrap()["total"], 1);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires JDK java, jcmd and jfr; samples a running JVM"]
