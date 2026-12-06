@@ -1399,12 +1399,12 @@ async fn settle(
         }
         Ok(None) => {
             *live.thread_id.lock().await = None;
-            // A build runner can still be reporting after its worker exits.
-            live.wait_for_runner_output().await;
+            // The owned harness can still be reporting after its worker exits.
+            let exit_code = live.finished_exit_code().await;
             registry.reap(session).await;
             vec![Response::Finished {
                 session: session.to_string(),
-                exit_code: live.session.exit().and_then(|exit| exit.code),
+                exit_code,
             }]
         }
         Err(error) => vec![Response::Failed {

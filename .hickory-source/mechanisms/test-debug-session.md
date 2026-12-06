@@ -66,8 +66,9 @@ adapter host until Stop or cleanup. The live Gradle witness also sends a
 different saved script with the same task and checks that the worker never
 suspends and the refusal reaches debugger output.
 After attachment the runner's two stream readers keep feeding the session.
-The live Maven and Gradle witnesses continue from the selected method and
-look for the build summary that normally arrives after the worker exits.
+The live Maven and Gradle witnesses continue from passing and failing
+methods and check the build summary and runner's process exit. A worker
+can exit cleanly while the build tool reports a failed assertion.
 
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
@@ -281,7 +282,8 @@ async fn start_jvm_test(
 
 #[cfg(unix)]
 struct JvmTestRunner {
-    process: TestProcess,
+    process: Arc<std::sync::Mutex<TestProcess>>,
+    pid: u32,
     host: u32,
     output: tokio::task::JoinHandle<()>,
     transcript: crate::debug_sessions::RunnerOutput,
@@ -292,10 +294,10 @@ struct JvmTestRunner {
 impl Drop for JvmTestRunner {
     fn drop(&mut self) {
         self.output.abort();
-        self.transcript.finish();
+        self.transcript.finish(None);
         if let Some(record) = &self.gradle_daemon_record
-            && let Ok(group) = owned_gradle_group(record, self.process.pid)
-            && group != self.process.pid as i32
+            && let Ok(group) = owned_gradle_group(record, self.pid)
+            && group != self.pid as i32
         {
             // A single-use Gradle daemon starts a separate session. Keep
             // the client alive while verifying the daemon's parent and
@@ -357,7 +359,8 @@ mv "$0.tmp" "$0.record"
         let pid = child.id().context("Missing test runner process ID")?;
         let mut stdout = BufReader::new(child.stdout.take().context("Missing JVM test runner output")?);
         let mut stderr = BufReader::new(child.stderr.take().context("Missing JVM test runner error output")?);
-        let process = TestProcess { child, pid };
+        let process = Arc::new(std::sync::Mutex::new(TestProcess { child, pid }));
+        let observed = process.clone();
         let transcript = crate::debug_sessions::RunnerOutput::default();
         let captured = transcript.clone();
         let output = tokio::spawn(async move {
@@ -382,9 +385,22 @@ mv "$0.tmp" "$0.record"
                 forward(&mut stdout, &captured, BuildOutput::Out),
                 forward(&mut stderr, &captured, BuildOutput::Err),
             );
-            captured.finish();
+            loop {
+                let status = observed.lock().unwrap().child.try_wait();
+                match status {
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    Ok(Some(status)) => {
+                        captured.finish(status.code().map(i64::from));
+                        break;
+                    }
+                    Err(_) => {
+                        captured.finish(None);
+                        break;
+                    }
+                }
+            }
         });
-        let mut runner = Self { process, host: 0, output, transcript, gradle_daemon_record, _handoff: handoff };
+        let mut runner = Self { process, pid, host: 0, output, transcript, gradle_daemon_record, _handoff: handoff };
         let (host, port) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
                 for row in runner.transcript.take() { on_build(row); }
@@ -393,7 +409,7 @@ mv "$0.tmp" "$0.record"
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                if runner.process.child.try_wait()?.is_some() {
+                if runner.process.lock().unwrap().child.try_wait()?.is_some() {
                     // The pipe readers can still have final diagnostics after the child exits.
                     runner.transcript.wait(std::time::Duration::from_millis(250)).await;
                     for row in runner.transcript.take() { on_build(row); }
@@ -409,10 +425,10 @@ mv "$0.tmp" "$0.record"
 
     fn check_host(&mut self) -> Result<()> {
         let host = i32::try_from(self.host).context("JVM process ID is out of range")?;
-        anyhow::ensure!(self.process.child.try_wait()?.is_none(), "The JVM test runner is no longer live");
+        anyhow::ensure!(self.process.lock().unwrap().child.try_wait()?.is_none(), "The JVM test runner is no longer live");
         let group = match &self.gradle_daemon_record {
-            Some(record) => owned_gradle_group(record, self.process.pid)?,
-            None => i32::try_from(self.process.pid).context("Maven process group is out of range")?,
+            Some(record) => owned_gradle_group(record, self.pid)?,
+            None => i32::try_from(self.pid).context("Maven process group is out of range")?,
         };
         anyhow::ensure!(host > 0 && host != group && unsafe { libc::getpgid(host) } == group,
             "The test JVM is not a live member of the owned test process group");
@@ -772,8 +788,9 @@ mod owned_runner_witness {
     #[ignore = "requires the Java debug adapter, Maven, and an installed JUnit fixture"]
     async fn live_maven_junit_debug_stops_at_the_saved_method() {
         let workspace = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
-        jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "maven-surefire").await;
-        jvm_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "maven-surefire").await;
+        jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "maven-surefire", true).await;
+        jvm_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "maven-surefire", true).await;
+        jvm_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.rejected", "maven-surefire", false).await;
     }
 
     #[tokio::test]
@@ -793,8 +810,9 @@ mod owned_runner_witness {
     #[ignore = "requires the Java debug adapter, Gradle, and a saved JUnit fixture"]
     async fn live_gradle_junit_debug_stops_at_the_saved_method() {
         let workspace = PathBuf::from(std::env::var_os("HICK_GRADLE_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
-        jvm_junit_stop(&workspace, "app/src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "gradle").await;
-        jvm_junit_stop(&workspace, "app/src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "gradle").await;
+        jvm_junit_stop(&workspace, "app/src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen", "gradle", true).await;
+        jvm_junit_stop(&workspace, "app/src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen", "gradle", true).await;
+        jvm_junit_stop(&workspace, "app/src/test/java/witness/JavaChecks.java", "witness.JavaChecks.rejected", "gradle", false).await;
 
         let source = workspace.join("app/src/test/java/witness/JavaChecks.java");
         let plan = hick_plugins::testing::test_debug_command(&workspace, &source, "witness.JavaChecks.chosen", "java").unwrap();
@@ -811,11 +829,12 @@ mod owned_runner_witness {
         assert!(diagnostics.iter().any(|line| line.contains("build file changed after Hickory selected it")), "{diagnostics:?}");
     }
 
-    async fn jvm_junit_stop(workspace: &Path, path: &str, selected: &str, framework: &str) {
+    async fn jvm_junit_stop(workspace: &Path, path: &str, selected: &str, framework: &str, success: bool) {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
         let document = workspace.join(path);
         let source = std::fs::read_to_string(&document).unwrap();
-        let line = source.lines().position(|line| line.contains("marker =")).unwrap() as u32 + 1;
+        let marker = if success { "marker =" } else { "failureMarker =" };
+        let line = source.lines().position(|line| line.contains(marker)).unwrap() as u32 + 1;
         let analysis = Request {
             path: path.into(), source, project_entry: None, sources: BTreeMap::new(), capture: false,
         };
@@ -861,9 +880,13 @@ mod owned_runner_witness {
         )).await.unwrap();
         assert!(matches!(result.as_slice(), [
             Response::RunOutput { session, events },
-            Response::Finished { session: finished, .. },
-        ] if session == &id && finished == &id && events.iter().any(|row|
-            row["category"] == "stdout" && row["text"].as_str().is_some_and(|line| line.contains("BUILD SUCCESS"))
+            Response::Finished { session: finished, exit_code: Some(code) },
+        ] if session == &id && finished == &id && (*code == 0) == success && events.iter().any(|row|
+            row["text"].as_str().is_some_and(|line| if success {
+                line.contains("BUILD SUCCESS")
+            } else {
+                line.contains("BUILD FAILURE") || line.contains("BUILD FAILED")
+            })
         )), "{}", serde_json::to_string(&result).unwrap());
         assert!(live.take_runner_output().is_empty(), "runner rows are delivered once");
         assert!(registry.is_empty().await);

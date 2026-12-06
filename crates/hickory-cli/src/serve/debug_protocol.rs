@@ -502,7 +502,7 @@ pub enum Response {
     /// session to run again.
     Finished {
         session: String,
-        /// The debuggee's exit code, when the adapter reported one.
+        /// Observed exit code from the owned harness, or from the adapter for ordinary debugging.
         exit_code: Option<i64>,
     },
     Ended {

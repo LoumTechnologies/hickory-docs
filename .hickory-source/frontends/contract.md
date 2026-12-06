@@ -189,7 +189,8 @@ single-use daemon for its selected test task. The init script checks that the
 evaluated task belongs to the admitted build script before configuring a
 suspended worker. The debugger transcript includes bounded runner output for
 the selected Maven or Gradle test, including final build messages that arrive
-shortly after the JVM exits. Stop releases the owned run.
+shortly after the JVM exits. The process receipt uses the Maven or Gradle
+runner's exit code when observed. Stop releases the owned run.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

@@ -248,7 +248,7 @@ export type DebugEvent =
        */
       event: "finished";
       session: string;
-      /** The debuggee's exit code, when the adapter reported one. */
+      /** Observed exit code from the owned harness or ordinary debugger. */
       exit_code?: number | null;
     }
   | { event: "ended"; session: string }

@@ -68,13 +68,18 @@ pub struct PublishedValues {
 #[derive(Clone)]
 pub struct RunnerOutput {
     rows: Arc<std::sync::Mutex<std::collections::VecDeque<BuildOutput>>>,
-    finished: Arc<tokio::sync::watch::Sender<bool>>,
+    completion: Arc<tokio::sync::watch::Sender<RunnerCompletion>>,
+}
+#[derive(Clone, Copy)]
+enum RunnerCompletion {
+    Pending,
+    Finished(Option<i64>),
 }
 impl Default for RunnerOutput {
     fn default() -> Self {
         Self {
             rows: Arc::default(),
-            finished: Arc::new(tokio::sync::watch::channel(false).0),
+            completion: Arc::new(tokio::sync::watch::channel(RunnerCompletion::Pending).0),
         }
     }
 }
@@ -91,13 +96,25 @@ impl RunnerOutput {
         self.rows.lock().unwrap().drain(..).collect()
     }
 
-    pub fn finish(&self) {
-        self.finished.send_replace(true);
+    pub fn finish(&self, exit_code: Option<i64>) {
+        self.completion.send_if_modified(|state| {
+            if matches!(state, RunnerCompletion::Pending) {
+                *state = RunnerCompletion::Finished(exit_code);
+                true
+            } else {
+                false
+            }
+        });
     }
 
-    pub async fn wait(&self, limit: Duration) {
-        let mut signal = self.finished.subscribe();
-        let _ = tokio::time::timeout(limit, signal.wait_for(|finished| *finished)).await;
+    pub async fn wait(&self, limit: Duration) -> Option<i64> {
+        let mut signal = self.completion.subscribe();
+        let finished = signal.wait_for(|state| matches!(state, RunnerCompletion::Finished(_)));
+        let state = *tokio::time::timeout(limit, finished).await.ok()?.ok()?;
+        match state {
+            RunnerCompletion::Finished(code) => code,
+            RunnerCompletion::Pending => None,
+        }
     }
 }
 
@@ -134,9 +151,10 @@ impl Live {
         self.runner_output.as_ref().map_or_else(Vec::new, RunnerOutput::take)
     }
 
-    pub async fn wait_for_runner_output(&self) {
-        if let Some(output) = &self.runner_output {
-            output.wait(Duration::from_secs(3)).await;
+    pub async fn finished_exit_code(&self) -> Option<i64> {
+        match &self.runner_output {
+            Some(output) => output.wait(Duration::from_secs(3)).await,
+            None => self.session.exit().and_then(|exit| exit.code),
         }
     }
 
