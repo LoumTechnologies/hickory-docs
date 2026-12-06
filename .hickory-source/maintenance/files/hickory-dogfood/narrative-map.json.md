@@ -14,6 +14,41 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "protected-export-worker",
+      "output": "scripts/protected-export-runner.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "symbol": "protected-export-worker",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "protected-export-decision",
+      "output": "crates/hick-observe/examples/protected_export_gate.rs",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "symbol": "protected-export-decision",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "protected-export-candidate",
+      "output": "ci/protected-export.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "symbol": "protected-export-candidate",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "protected-export-workflow",
+      "output": ".github/workflows/protected-export-gate.yml",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "symbol": "protected-export-workflow",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "protected-export-tests",
+      "output": "scripts/test-protected-export.py",
+      "page": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "symbol": "protected-export-tests",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "ci-pr-preview-check",
       "output": "ci/checks/pr-preview.json",
       "page": ".hickory-source/ci.md",

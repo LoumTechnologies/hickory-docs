@@ -9,6 +9,10 @@ Find the expected outcome and its falsifier before using a passing result as evi
 
 <book:include file="continuous-verification/contract.md" />
 
+- [Require an independent receiver for an export](continuous-verification/protected-export.md)
+
+<book:include file="continuous-verification/protected-export.md" />
+
 - [Run explicitly selected literate CI checks](literate-ci/contract.md) — experimental repository-local runner.
 
 - [A Drift Report Names What Differs](a-drift-report-names-what-differs/contract.md) — retained-requirement.

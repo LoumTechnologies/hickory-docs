@@ -60,6 +60,7 @@ on:
     paths:
       - .github/workflows/literate-ci.yml
       - ci/pr-export-rows.txt
+      - ci/protected-export.py
       - ci/checks/pr-preview.json
       - ci/pr-policy.json
       - ci/pr-preview.json

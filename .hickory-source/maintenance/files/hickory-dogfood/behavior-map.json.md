@@ -59263,6 +59263,56 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "ci-pr-preview-rows"
       ]
     },
+    "scripts/protected-export-runner.py": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "protected-export-worker"
+      ]
+    },
+    "crates/hick-observe/examples/protected_export_gate.rs": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "protected-export-decision"
+      ]
+    },
+    "ci/protected-export.py": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "protected-export-candidate"
+      ]
+    },
+    ".github/workflows/protected-export-gate.yml": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "protected-export-workflow"
+      ]
+    },
+    "scripts/test-protected-export.py": {
+      "source": ".hickory-source/guarantees/verification/continuous-verification/protected-export.md",
+      "owner": "verification/continuous-verification",
+      "used_by": [],
+      "role": "test",
+      "construction": "fragments",
+      "fragments": [
+        "protected-export-tests"
+      ]
+    },
     "ci/policy.json": {
       "source": ".hickory-source/ci.md"
     },
