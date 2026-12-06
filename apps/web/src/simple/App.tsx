@@ -1389,6 +1389,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   const [packageName, setPackageName] = useState("");
   const [memberPath, setMemberPath] = useState("");
   const [packageVersion, setPackageVersion] = useState("");
+  const packageVersionInput = useRef<HTMLInputElement>(null);
   const [planning, setPlanning] = useState(false);
   const [buildChoice, setBuildChoice] = useState("");
   const [packChoice, setPackChoice] = useState("");
@@ -1491,6 +1492,18 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
+  function selectPackage(name: string) {
+    const input = packageVersionInput.current;
+    const editor = input?.closest("details");
+    if (!actions.current() || !input || !editor) return;
+    if (packageName !== name) {
+      setPackageName(name);
+      setPackageVersion("");
+    }
+    editor.open = true;
+    input.focus();
+  }
+
   async function reviewPackage(result: ProjectReading, kind: "set" | "remove",
     update?: {name: string; version: string; manifest?: PackageReviewManifest}) {
     const target = update?.manifest ? actions.find(update.manifest.path) : file;
@@ -1559,7 +1572,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {packages.length === 0 ? <p>No package references declared in this file.</p>
           : <><p>Declared package references</p><ul>{packages.map((item, index) =>
             <li key={index}>
-              <strong>{item.name}</strong>{item.requirement && <> {item.requirement}</>}
+              {result.can_edit ? <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
+                aria-label={`Edit ${item.name}`} onClick={() => selectPackage(item.name)}>{item.name}</button>
+                : <strong>{item.name}</strong>}{item.requirement && <> {item.requirement}</>}
               {item.conditions.map((condition, conditionIndex) => <div key={conditionIndex}>{condition}</div>)}
             </li>)}</ul></>}
         {result.shared_versions && <button type="button" disabled={!shared || shared.dir}
@@ -1600,7 +1615,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_edit && <details>
           <summary>Edit package references</summary>
           <label>Package ID <input value={packageName} onChange={event => setPackageName(event.target.value)} disabled={planning} /></label>
-          <label>Version <input value={packageVersion} onChange={event => setPackageVersion(event.target.value)} disabled={planning} /></label>
+          <label>Version <input ref={packageVersionInput} value={packageVersion} onChange={event => setPackageVersion(event.target.value)} disabled={planning} /></label>
           <button type="button" disabled={planning || restoring || !actions.saved(file.path) || !packageName.trim() || !packageVersion.trim()}
             onClick={() => void reviewPackage(result, "set")}>Review add or update</button>
           <button type="button" disabled={planning || restoring || !actions.saved(file.path) || !packageName.trim()}

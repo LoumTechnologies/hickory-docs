@@ -652,6 +652,11 @@ an update to one of its requirements.
 
 
 
+In the browser, select an editable package by name to open the existing
+edit form with its package ID filled in. Choosing another package clears
+the previous version input so it cannot carry over to the new target.
+Review still uses the saved manifest hash and the source-draft preview.
+
 The package popover can prepare an add, version change, or removal for an
 unambiguous direct declaration. The provider returns a manifest proposal
 against the saved fingerprint, and the workspace change preview applies it
