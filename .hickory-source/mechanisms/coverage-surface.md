@@ -57,6 +57,10 @@ it("keeps changed or unversioned runner listings readable without positional aut
 <ui:file path="apps/web/src/coverage/CoverageSurface.ts"><ui:paste select="#coverage-surface-navigation"/></ui:file>
 These view witnesses inject the product's own surface adapter to control reply ordering. They prove that a newer selection or a closed surface cannot reinstall old editor coverage, that pending history reads coalesce, and that fresh discovery replaces old result rows. A host navigation refusal keeps the report readable. They do not simulate or certify a third-party test runner.
 
+The replay witness compares two historical failures. The stable original can
+be replayed after a later save, while source that changed during the original
+execution leaves the failure readable and the replay control disabled.
+
 The Kotlin witness opens the shared panel from an Android unit test. Its
 configuration request uses the workspace directory, and runner actions
 remain disabled. The native embedding uses the same control path.
@@ -114,6 +118,19 @@ it("closing retires late selection and deduplicates pending history reads",async
   await act(async()=>{history.resolve({runs:[run]});await history.promise;});
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));view.unmount();
   await act(async()=>{held.resolve(run);await held.promise;});expect(surface.select).not.toHaveBeenCalled();
+});
+it.each([false, true])("admits historical failures only from stable runs (changed=%s)", async changed => {
+  const run = record("a");
+  run.status = "failed";
+  run.source_state = "historical";
+  run.source_changed_during_run = changed;
+  run.tests = [{id:"test_app.py::test_case",status:"failed",output:"original failure",path:"test_app.py",line:1,labels:[]}];
+  const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
+  render(<CoveragePanel close={() => {}} client={surface} initialLanguage="python" />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  await screen.findByText(/failed · test_app.py::test_case/);
+  const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
+  expect(replay.disabled).toBe(changed);
 });
 it("new discovery replaces old result rows and routes navigation through the host guard",async()=>{
   const run=record("a");run.tests=[{id:"old_case",status:"failed",output:"old failure",path:"app.py",line:1,labels:[]}];

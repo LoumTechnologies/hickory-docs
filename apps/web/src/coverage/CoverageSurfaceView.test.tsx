@@ -51,6 +51,19 @@ it("closing retires late selection and deduplicates pending history reads",async
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));view.unmount();
   await act(async()=>{held.resolve(run);await held.promise;});expect(surface.select).not.toHaveBeenCalled();
 });
+it.each([false, true])("admits historical failures only from stable runs (changed=%s)", async changed => {
+  const run = record("a");
+  run.status = "failed";
+  run.source_state = "historical";
+  run.source_changed_during_run = changed;
+  run.tests = [{id:"test_app.py::test_case",status:"failed",output:"original failure",path:"test_app.py",line:1,labels:[]}];
+  const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
+  render(<CoveragePanel close={() => {}} client={surface} initialLanguage="python" />);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
+  await screen.findByText(/failed · test_app.py::test_case/);
+  const replay = screen.getByRole("button",{name:"Rerun failed tests from selected run"}) as HTMLButtonElement;
+  expect(replay.disabled).toBe(changed);
+});
 it("new discovery replaces old result rows and routes navigation through the host guard",async()=>{
   const run=record("a");run.tests=[{id:"old_case",status:"failed",output:"old failure",path:"app.py",line:1,labels:[]}];
   const discovery:CoverageDiscovery={version:1,tests:[{id:"new_case",status:"discovered",output:"",path:"app.py",line:2,labels:[]}],output:"new_case",metadata:run.metadata,project:".",language:"python",discovery:"runner",source_hashes:{"app.py":"a".repeat(64)},source_state:"current",source_changed_during_discovery:false,source_frozen:false,workspace_id:"root",fingerprint:"listing"};

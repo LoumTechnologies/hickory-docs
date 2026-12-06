@@ -353,6 +353,11 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 previous.mode == "automated",
                 "Manual sessions have no failed test identities"
             );
+            ensure!(previous.status == "failed", "Select a finished failed test run to replay");
+            ensure!(
+                !previous.source_changed_during_run,
+                "Saved source changed during the original run. Run the current tests before replaying failures."
+            );
             let project = safe_path(
                 &root,
                 if previous.project.is_empty() {

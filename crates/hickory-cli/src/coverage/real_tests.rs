@@ -4,6 +4,35 @@ use super::*;
 fn req(v: Value) -> Request {
     serde_json::from_value(v).unwrap()
 }
+#[tokio::test]
+async fn unstable_failed_run_is_readable_but_cannot_authorize_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = "test_app.py";
+    std::fs::write(root.join(path), "def test_case(): assert False\n").unwrap();
+    let mut previous = store::new_record(&root, &root,
+        &req(json!({"action":"run","language":"python"}))).unwrap();
+    previous.identity.collector = "pytest-cov".into();
+    previous.status = "failed".into();
+    previous.source_changed_during_run = true;
+    previous.tests.push(TestResult {
+        id: format!("{path}::test_case"),
+        runner_name: None,
+        status: "failed".into(),
+        output: "original failure".into(),
+        path: Some(path.into()),
+        line: Some(1),
+        labels: vec![],
+    });
+    store::save(&root, &previous).unwrap();
+
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":previous.id}))).await;
+    assert!(replay.unwrap_err().to_string().contains("Saved source changed during the original run"));
+    let history = dispatch(&root, req(json!({"action":"list"}))).await.unwrap();
+    assert_eq!(history["runs"].as_array().unwrap().len(), 1, "{history}");
+    let retained = dispatch(&root, req(json!({"action":"get","id":previous.id}))).await.unwrap();
+    assert_eq!(retained["tests"][0]["output"], "original failure");
+}
 async fn finished(root: &Path, id: &str) -> Value {
     for _ in 0..1800 {
         let v = dispatch(root, req(json!({"action":"get","id":id})))

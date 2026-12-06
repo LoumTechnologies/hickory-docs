@@ -283,6 +283,11 @@ fn id(request: &Request) -> Result<&str> {
 <a id="f-670d7c0cde38-dispatch"></a>
 ### `dispatch`
 
+A failed-only selection needs a completed failure observed against one saved
+snapshot. A later save can be reconciled by the runner's current discovery,
+but a change during the original execution leaves the original case set
+uncertain. Refuse that replay before asking any provider to discover or run.
+
 <storycode:copy id="f-670d7c0cde38-dispatch">
 /// An engine's original physical root remains authoritative across API requests.
 /// A newly created directory at the same spelling cannot authorize collector work.
@@ -483,6 +488,11 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             ensure!(
                 previous.mode == "automated",
                 "Manual sessions have no failed test identities"
+            );
+            ensure!(previous.status == "failed", "Select a finished failed test run to replay");
+            ensure!(
+                !previous.source_changed_during_run,
+                "Saved source changed during the original run. Run the current tests before replaying failures."
             );
             let project = safe_path(
                 &root,

@@ -208,9 +208,8 @@ async fn prepare_go(
     root: &Path, project: &Path, current: &mut Record, previous: &Record,
     scope: &crate::serve::resource_inputs::RootIdentity,
 ) -> Result<commands::Plan> {
-    ensure!(previous.identity.collector == "go-coverprofile" && previous.status == "failed"
-        && !previous.source_changed_during_run,
-        "Go failed-only replay requires an observed failure on a stable saved package");
+    ensure!(previous.identity.collector == "go-coverprofile",
+        "Failed run did not use the Go coverage collector");
     let package = results::go_package(&previous.output)?;
     let sources_changed = previous.identity.source_hashes != current.identity.source_hashes;
     let mut names = BTreeMap::new();

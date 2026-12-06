@@ -22,6 +22,43 @@ fn req(v: Value) -> Request {
     serde_json::from_value(v).unwrap()
 }
 </storycode:copy>
+
+A retained pytest failure can still be inspected when source changed during
+its execution. Requesting a rerun must refuse before provider discovery or
+writing a successor record. Use a stored record so the check needs no Python
+toolchain.
+
+<storycode:copy id="unstable-failed-run-refusal">
+#[tokio::test]
+async fn unstable_failed_run_is_readable_but_cannot_authorize_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = "test_app.py";
+    std::fs::write(root.join(path), "def test_case(): assert False\n").unwrap();
+    let mut previous = store::new_record(&root, &root,
+        &req(json!({"action":"run","language":"python"}))).unwrap();
+    previous.identity.collector = "pytest-cov".into();
+    previous.status = "failed".into();
+    previous.source_changed_during_run = true;
+    previous.tests.push(TestResult {
+        id: format!("{path}::test_case"),
+        runner_name: None,
+        status: "failed".into(),
+        output: "original failure".into(),
+        path: Some(path.into()),
+        line: Some(1),
+        labels: vec![],
+    });
+    store::save(&root, &previous).unwrap();
+
+    let replay = dispatch(&root, req(json!({"action":"rerun-failed","id":previous.id}))).await;
+    assert!(replay.unwrap_err().to_string().contains("Saved source changed during the original run"));
+    let history = dispatch(&root, req(json!({"action":"list"}))).await.unwrap();
+    assert_eq!(history["runs"].as_array().unwrap().len(), 1, "{history}");
+    let retained = dispatch(&root, req(json!({"action":"get","id":previous.id}))).await.unwrap();
+    assert_eq!(retained["tests"][0]["output"], "original failure");
+}
+</storycode:copy>
 <a id="f-19d841a0c554-finished"></a>
 ### `finished`
 
@@ -814,6 +851,6 @@ The opt-in `real_csharp_discovery_failed_coverage_and_failed_only_rerun` is the 
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/src/coverage/real_tests.rs"><storycode:paste select="#f-19d841a0c554-req"/><storycode:paste select="#f-19d841a0c554-finished"/><storycode:paste select="#f-19d841a0c554-real_collectors_retain_automated_results_and_coverage"/><storycode:paste select="#f-19d841a0c554-real_manual_browser_collects_only_paths_exercised_after_start"/><storycode:paste select="#f-19d841a0c554-real_manual_python_process_flushes_coverage_on_stop"/><storycode:paste select="#f-19d841a0c554-real_failed_test_keeps_coverage_and_reruns_only_the_failure"/><storycode:paste select="#collector-owned-root-witness"/></storycode:file>
+<storycode:file path="crates/hickory-cli/src/coverage/real_tests.rs"><storycode:paste select="#f-19d841a0c554-req"/><storycode:paste select="#unstable-failed-run-refusal"/><storycode:paste select="#f-19d841a0c554-finished"/><storycode:paste select="#f-19d841a0c554-real_collectors_retain_automated_results_and_coverage"/><storycode:paste select="#f-19d841a0c554-real_manual_browser_collects_only_paths_exercised_after_start"/><storycode:paste select="#f-19d841a0c554-real_manual_python_process_flushes_coverage_on_stop"/><storycode:paste select="#f-19d841a0c554-real_failed_test_keeps_coverage_and_reruns_only_the_failure"/><storycode:paste select="#collector-owned-root-witness"/></storycode:file>
 
 </storycode:doc>

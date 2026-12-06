@@ -74,6 +74,11 @@ preserving the editor geometry and saved text. The failed-only action uses
 native Bats counts to verify the file and name selection before running. It
 refuses a combined filter that would select additional cases.
 
+Failed-only replay requires an original failure observed against stable saved
+source. Results from a run during which the source changed stay readable.
+A later save can still be replayed when the provider verifies the failed cases
+against current source.
+
 The coverage panel can list and run the saved tests in one Go package.
 Named groups select literal top-level test names. The retained report pairs
 native test outcomes with block-start reachability and keeps the full Go
