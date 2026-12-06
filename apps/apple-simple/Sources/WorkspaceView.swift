@@ -2191,6 +2191,15 @@ private struct FileProjectReading: View {
                     if let editError { Text(editError).font(.caption) }
                     if !saved { Text("Save the manifest before editing membership.").font(.caption) }
                 }
+                if let test = reading.last_test {
+                    Button(test.label) {
+                        guard exactUTF8(workspace.sourceWorkspaceID, reading.workspace_id) else { return }
+                        workspace.terminal.id = test.terminal
+                        workspace.terminal.error = ""
+                        workspace.showUtility(.terminal)
+                        close()
+                    }
+                }
                 if reading.buildHash != nil {
                     if let configurations = reading.configurations, !configurations.isEmpty {
                         Picker("Build configuration", selection: $selection) {
@@ -2204,7 +2213,11 @@ private struct FileProjectReading: View {
                     if let choices = reading.pack_configurations, !choices.isEmpty {
                         Picker("Pack configuration", selection: $packSelection) {
                             Text("Default").tag(nil as NativeProjectMembership.Configuration?)
-                            if let choices = reading.test_configurations, !choices.isEmpty {
+                            ForEach(choices, id: \.self) { choice in Text(choice.label).tag(Optional(choice)) }
+                        }
+                        .disabled(building)
+                    }
+                    if let choices = reading.test_configurations, !choices.isEmpty {
                         Picker("Test configuration", selection: $testSelection) {
                             Text("Default").tag(nil as NativeProjectMembership.Configuration?)
                             ForEach(choices, id: \.self) { choice in Text(choice.label).tag(Optional(choice)) }

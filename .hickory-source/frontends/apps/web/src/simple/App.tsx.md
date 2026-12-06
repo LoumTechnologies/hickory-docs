@@ -1349,6 +1349,7 @@ type ProjectReading = {
   can_publish?: boolean;
   can_pack?: boolean;
   can_test?: boolean;
+  last_test?: { terminal: string; title: string; exit_code: number | null } | null;
   test_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   pack_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   can_edit_members?: boolean;
@@ -1740,6 +1741,11 @@ function ProjectFileReading({ file, kind, actions, open }: {
         <button type="button" disabled={editingDisabled || !candidate || candidate.dir || members.includes(candidatePath)}
           onClick={() => void reviewMember(result, candidatePath, "add")}>Review add project</button>
       </div>}
+      {result.last_test && <button type="button" onClick={() => {
+        if (!result.last_test || !actions.current()) return;
+        panel.current?.hidePopover();
+        showTerminalRequest(result.last_test.terminal, result.last_test.title);
+      }}>{result.last_test.exit_code == null ? "Last test terminal" : `Last test terminal · exit ${result.last_test.exit_code}`}</button>}
       {(result.can_build || result.can_rebuild || result.can_clean || result.can_publish || result.can_pack || result.can_test) && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>

@@ -294,6 +294,11 @@ language and build reports.
 Apple and Android add one right-gutter action per line with completed build diagnostics
 bound to the current clean editor source. The action opens Problems using the
 same gutter stack and overflow as test, debugger and coverage actions.
+The Projects popover can reopen the last test terminal retained by the
+current engine for the same workspace, manifest path and saved manifest
+revision. It shows the process exit code when available. The receipt
+describes the earlier process, with test verdicts left to the runner output.
+
 Cargo uses the same Projects and Build actions on `Cargo.toml`. Inspection
 reads the authored members and expands their patterns without invoking Cargo.
 The workspace manifest offers guarded review to add or remove a package.

@@ -3036,6 +3036,17 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                         if (pendingEdit != null) Text("Preparing review…", fontSize = 12.sp)
                         if (!saved()) Text("Save the manifest before editing membership.", fontSize = 12.sp)
                     }
+                    result.lastTest?.let { test ->
+                        TextButton(onClick = {
+                            if (!current()) return@TextButton
+                            workspace.terminal.id = test.id
+                            workspace.terminal.error = ""
+                            workspace.show("terminal")
+                            close()
+                        }) {
+                            Text(test.exitCode?.let { "Last test terminal · exit $it" } ?: "Last test terminal")
+                        }
+                    }
                     if (result.buildHash != null && identity != null && engine != null) {
                         if (result.configurations.isNotEmpty()) {
                             TextButton(enabled = !building, onClick = { chooseConfiguration = !chooseConfiguration }) {

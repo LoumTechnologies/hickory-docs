@@ -922,9 +922,17 @@ pub async fn project_members(
     State(state): State<LocalState>,
     Query(query): Query<ProjectManifestQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (workspace, reading) = inspect_project_manifest(state, query, hick_plugins::project_membership).await?;
+    let manifest = query.manifest.clone();
+    let (workspace, reading) = inspect_project_manifest(state.clone(), query, hick_plugins::project_membership).await?;
+    let terminal_id = state.build_sources.lock().expect("build source lock")
+        .latest_test(&workspace, &manifest, &reading.manifest_hash).map(|run| run.terminal.clone());
+    let last_test = terminal_id.and_then(|id| {
+        let session = state.terminals.get(&id)?;
+        Some(json!({"terminal": id, "title": session.spec.title, "exit_code": session.exit_code()}))
+    });
     Ok(Json(json!({
         "workspace_id": workspace, "members": reading.members,
+        "last_test": last_test,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
         "configurations": reading.configurations, "can_rebuild": reading.can_rebuild, "can_clean": reading.can_clean,
         "can_test": reading.can_test, "test_configurations": reading.test_configurations,
@@ -1139,6 +1147,7 @@ struct BuildRun {
     manifest: String,
     workspace_id: String,
     operation: ProjectBuildOperation,
+    manifest_hash: String,
     sources: Option<Arc<HashMap<String, BuildSourceStamp>>>,
 }
 
@@ -1163,6 +1172,13 @@ impl BuildSources {
                 && (operation != ProjectBuildOperation::Build || run.operation != ProjectBuildOperation::Build)
                 && running(&run.terminal)
         })
+    }
+
+    // This is a process receipt. Matching the manifest identifies the command
+    // context but does not establish that the tested sources remain current.
+    fn latest_test(&self, workspace: &str, manifest: &str, hash: &str) -> Option<&BuildRun> {
+        self.runs.iter().rev().find(|run| run.operation == ProjectBuildOperation::Test
+            && run.workspace_id == workspace && run.manifest == manifest && run.manifest_hash == hash)
     }
 
     fn find(&self, query: &BuildDiagnosticQuery) -> Option<&BuildRun> {
@@ -1284,6 +1300,7 @@ pub async fn build_project_members(
     let store = state.build_sources.clone();
     let terminals = state.terminals.clone();
     let manifest = guard.manifest.clone();
+    let manifest_hash = guard.manifest_hash.clone();
     let workspace_id = guard.workspace_id.clone();
     let mut store = store.lock().expect("build source lock");
     store.runs.retain(|run| terminals.get(&run.terminal).is_some());
@@ -1294,7 +1311,7 @@ pub async fn build_project_members(
     }
     let result = start_manifest_command(state, guard, title, plan)?;
     if let Some(id) = result.0["id"].as_str() {
-        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, operation: request.operation, sources });
+        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, operation: request.operation, manifest_hash, sources });
     }
     Ok(result)
 }

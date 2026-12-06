@@ -215,6 +215,15 @@ enum NativeProjectOperation: String, CaseIterable {
 }
 
 struct NativeProjectMembership: Decodable {
+    struct TestTerminal: Decodable {
+        let terminal: String
+        let exit_code: Int?
+
+        var label: String {
+            exit_code.map { "Last test terminal · exit \($0)" } ?? "Last test terminal"
+        }
+    }
+
     struct Configuration: Codable, Hashable {
         let configuration: String
         let platform: String
@@ -242,6 +251,7 @@ struct NativeProjectMembership: Decodable {
     let pack_configurations: [Configuration]?
     let can_test: Bool?
     let test_configurations: [Configuration]?
+    let last_test: TestTerminal?
 
     func supports(_ operation: NativeProjectOperation) -> Bool {
         guard buildHash != nil else { return false }
