@@ -329,6 +329,41 @@ fn lua_string(value: &str) -> String {
     quoted
 }
 
+// Use Busted's native event handler. Assertion traces can point into a
+// helper, so carry the declaration trace from the test element itself.
+const BUSTED_REPORTER: &str = r#"
+local busted = require 'busted'
+local json = require 'dkjson'
+return function()
+  local handler = require 'busted.outputHandlers.base'()
+  busted.subscribe({'suite', 'end'}, function()
+    local cases = {}
+    local function record(rows, status)
+      for _, row in ipairs(rows) do
+        local element = row.element
+        if element.descriptor == 'it' or element.descriptor == 'pending' then
+          local trace = element.trace or {}
+          local source = trace.source
+          cases[#cases + 1] = {
+            name = row.name, status = status, message = row.message,
+            path = source and source:match('^@(.+)$'), line = trace.currentline,
+          }
+        end
+      end
+    end
+    record(handler.successes, 'passed')
+    record(handler.pendings, 'skipped')
+    record(handler.failures, 'failed')
+    record(handler.errors, 'failed')
+    local file = assert(io.open(result_path, 'wb'))
+    assert(file:write(json.encode({version = 1, cases = cases})))
+    assert(file:close())
+    return nil, true
+  end)
+  return handler
+end
+"#;
+
 fn busted_luacov(
     root: &Path,
     project: &Path,
@@ -337,11 +372,12 @@ fn busted_luacov(
     private: PrivateArtifacts,
 ) -> Result<Plan> {
     let report = private.path().join("coverage.lcov");
-    let result = private.path().join("results.xml");
+    let result = private.path().join("results.json");
     let stats = private.path().join("luacov.stats");
     let config = private.path().join("luacov.lua");
+    let reporter = private.path().join("busted-reporter.lua");
     let result_arg = result.to_str().context("Busted result path must be UTF-8")?;
-    ensure!(!result_arg.contains(','), "Busted cannot write a result path containing commas");
+    std::fs::write(&reporter, format!("local result_path = {}\n{BUSTED_REPORTER}", lua_string(result_arg)))?;
     let mut includes = std::collections::BTreeSet::new();
     for source in record.identity.source_hashes.keys().filter(|name| name.ends_with(".lua")) {
         let absolute = root.join(source);
@@ -367,7 +403,7 @@ fn busted_luacov(
     let mut argv = strings(&[
         "busted", "--ignore-lua", "--coverage", "--coverage-config-file",
         config.to_str().context("LuaCov config path must be UTF-8")?,
-        "--output", "junit", "-Xoutput", result_arg,
+        "--output", reporter.to_str().context("Busted reporter path must be UTF-8")?, "--repeat", "1",
     ]);
     for name in selectors {
         argv.extend(["--filter".into(), hick_plugins::testing::lua_literal_pattern(name)]);

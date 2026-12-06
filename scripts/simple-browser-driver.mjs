@@ -1439,6 +1439,15 @@ try {
           expect(await dialog.getByRole("button", { name: "Rerun failed tests from selected run", exact: true }).isDisabled()).toBe(true);
           value = await dialog.locator("main").innerText(); break;
         }
+        case "coverage-case-source": {
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          const row = dialog.locator("summary").filter({ hasText: request.test });
+          await row.click();
+          await row.locator("..").getByRole("button", { name: `Open source line ${request.line}`, exact: true }).click();
+          await dialog.waitFor({ state: "detached" });
+          await editor(request.path).waitFor();
+          break;
+        }
         case "coverage-import": {
           const dialog=page.getByRole("dialog",{name:"Tests and code coverage",exact:true});await dialog.locator("summary").filter({hasText:"Import a standard report"}).click();await dialog.getByLabel("Report contents",{exact:true}).fill(request.report);await dialog.getByLabel("Original identity JSON (optional)",{exact:true}).fill(JSON.stringify(request.identity));await dialog.getByRole("button",{name:"Import report",exact:true}).click();await dialog.getByText(/executable lines covered/,{exact:false}).waitFor();value=await dialog.innerText();break;
         }

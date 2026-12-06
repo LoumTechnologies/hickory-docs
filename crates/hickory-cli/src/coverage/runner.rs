@@ -232,20 +232,7 @@ async fn collect(
             project,
         ) {
             Ok(mut tests) => {
-                for test in &mut tests {
-                    if let Some(path) = &test.path {
-                        let file = if Path::new(path).is_absolute() {
-                            PathBuf::from(path)
-                        } else {
-                            project.join(path)
-                        };
-                        test.path = file
-                            .canonicalize()
-                            .ok()
-                            .filter(|p| p.starts_with(root))
-                            .map(|p| store::relative(root, &p));
-                    }
-                }
+                discovery::source_paths(root, project, &mut tests);
                 exact::qualify(&record.identity.collector,&mut tests);
                 record.tests = tests;
             }

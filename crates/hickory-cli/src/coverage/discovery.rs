@@ -16,7 +16,7 @@ fn source_state(
         "current"
     }
 }
-fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]) {
+pub(super) fn source_paths(root: &Path, project: &Path, tests: &mut [TestResult]) {
     for test in tests {
         let Some(path) = test.path.take() else {
             test.line = None;
@@ -62,7 +62,13 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     let after = if original{snapshot(root)?}else{BTreeMap::new()};
     let mut tests = results::discover(language, &output.text, &metadata);
     if original{source_paths(root, project, &mut tests);}else{for test in &mut tests{test.path=None;test.line=None;}}
-    if let Ok(provider)=commands::js_runner(project){exact::qualify(provider,&mut tests);}
+    if uses_busted_luacov(language) {
+        exact::qualify("busted-luacov", &mut tests);
+    } else if matches!(language, "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact")
+        && let Ok(provider) = commands::js_runner(project)
+    {
+        exact::qualify(provider, &mut tests);
+    }
     let state = if original{source_state(&before, &after)}else{"historical"};
     let project = store::relative(root, project);
     let fingerprint = hash(&serde_json::to_vec(

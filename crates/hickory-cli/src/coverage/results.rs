@@ -168,27 +168,18 @@ pub(super) fn parse(
             .collect());
     }
     if uses_busted_luacov(language) {
-        let doc = roxmltree::Document::parse(raw)?;
-        ensure!(doc.root_element().has_tag_name("testsuites"), "Invalid Busted JUnit report");
-        return Ok(doc.descendants().filter(|node| node.has_tag_name("testcase")).filter_map(|node| {
-            let name = node.attribute("name")?;
-            let class = node.attribute("classname").unwrap_or("");
-            let finding = node.children().find(|child| {
-                child.has_tag_name("failure") || child.has_tag_name("error") || child.has_tag_name("pending") || child.has_tag_name("skipped")
-            });
-            let status = match finding.map(|child| child.tag_name().name()) {
-                Some("failure" | "error") => "failed",
-                Some(_) => "skipped",
-                None => "passed",
-            };
-            let id = format!("{class}::{name}");
-            let output = finding.and_then(|child| child.text()).unwrap_or("").into();
-            // Busted's classname is lossy (e.g. dots become underscores).
-            // Only a real file attribute can bind this case to a source.
-            let path = node.attribute("file").map(str::to_string);
-            let line = path.as_ref().and_then(|_| node.attribute("line")?.parse().ok());
-            Some(test(id, status, output, path, line, metadata))
-        }).collect());
+        let value: Value = serde_json::from_str(raw)?;
+        ensure!(value["version"] == 1, "Unsupported Busted result artifact");
+        let cases = value["cases"].as_array().context("Missing Busted case results")?;
+        return cases.iter().map(|row| {
+            let name = row["name"].as_str().context("Missing Busted case name")?;
+            let status = row["status"].as_str().filter(|status| matches!(*status, "passed" | "failed" | "skipped"))
+                .context("Unknown Busted case outcome")?;
+            let path = row["path"].as_str().map(str::to_owned);
+            let line = row["line"].as_u64().and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0);
+            let output = row["message"].as_str().unwrap_or_default().into();
+            Ok(test(name.into(), status, output, path, line, metadata))
+        }).collect();
     }
     if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;

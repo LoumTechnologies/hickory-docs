@@ -150,13 +150,19 @@ end)
 "#).unwrap();
     std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["Suite selected [1]+"]}}}"#).unwrap();
     let discovered = dispatch(&root, req(json!({"action":"discover","path":".","language":"lua"}))).await.unwrap();
-    assert!(discovered["tests"].as_array().unwrap().iter().any(|case| case["id"] == "Suite selected [1]+"), "{discovered}");
+    let selected = discovered["tests"].as_array().unwrap().iter()
+        .find(|case| case["runner_name"] == "Suite selected [1]+").unwrap();
+    assert_eq!(selected["path"], "spec/choice_spec.lua");
+    assert!(selected["id"].as_str().unwrap().starts_with("busted-v1:"));
     let run = dispatch(&root, req(json!({"action":"run","path":".","language":"lua","group":"selected"}))).await.unwrap();
     let end = finished(&root, run["id"].as_str().unwrap()).await;
     assert_eq!(end["status"], "failed", "{end}");
     assert_eq!(end["tests"].as_array().unwrap().len(), 1, "{end}");
     assert_eq!(end["tests"][0]["status"], "failed");
-    assert!(end["tests"][0]["id"].as_str().unwrap().ends_with("::Suite selected [1]+"));
+    assert_eq!(end["tests"][0]["id"], selected["id"], "{end}");
+    assert_eq!(end["tests"][0]["runner_name"], "Suite selected [1]+");
+    assert_eq!(end["tests"][0]["path"], "spec/choice_spec.lua");
+    assert_eq!(end["tests"][0]["line"], selected["line"]);
     let files = end["evidence"]["report"]["files"].as_object().unwrap();
     assert!(files["app.lua"]["lines"]["3"].as_u64().unwrap() > 0, "{end}");
     assert_eq!(files["app.lua"]["lines"]["5"], 0, "{end}");

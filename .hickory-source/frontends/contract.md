@@ -43,6 +43,10 @@ jumped from a covered row to the exact saved authoring line through an alternate
 namespace prefix. Editing the document draft retired its gutter marks and
 blocked the stale jump while retaining the editor, caret and saved source.
 
+Busted result links use the runner's original declaration path and line. The
+coverage collector and runner discovery assign the same identity from the file
+and qualified name, preserving names that coincide in different files.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

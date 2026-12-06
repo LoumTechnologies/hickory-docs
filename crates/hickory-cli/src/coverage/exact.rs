@@ -2,8 +2,18 @@
 use super::*;
 use sha2::{Digest,Sha256};
 pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
- if !["jest","vitest"].contains(&provider){return;}
- for test in tests {let name=test.runner_name.get_or_insert_with(||test.id.clone()).clone();if let Some(path)=&test.path{let tuple=serde_json::to_vec(&("js-case-v1",provider,path,&name)).unwrap();test.id=format!("js-v1:{:x}",Sha256::digest(tuple));}}
+ let (schema, prefix) = match provider {
+     "jest" | "vitest" => ("js-case-v1", "js-v1"),
+     "busted-luacov" => ("busted-case-v1", "busted-v1"),
+     _ => return,
+ };
+ for test in tests {
+     let name = test.runner_name.get_or_insert_with(|| test.id.clone());
+     if let Some(path) = &test.path {
+         let tuple = serde_json::to_vec(&(schema, provider, path, name.as_str())).unwrap();
+         test.id = format!("{prefix}:{:x}", Sha256::digest(tuple));
+     }
+ }
 }
 /// Current native cases are selection inputs, never rewritten historical evidence.
 #[derive(Debug)]

@@ -33,6 +33,14 @@ def check_lua(driver, fixture, root, path, source, size):
     assert "busted-luacov" in result and "executable lines covered" in result, result
     assert "failed ·" in result and "Suite selected [1]+" in result, result
     assert "BUSTED_UNSELECTED_TEST" not in result and "Suite sibling" not in result, result
+    spec_path = "spec/choice_spec.lua"
+    spec_source = (root/spec_path).read_text()
+    declaration = '  it("selected [1]+",'
+    line = spec_source[:spec_source.index(declaration)].count("\n") + 1
+    driver.act("coverage-case-source", path=spec_path, line=line, test="failed · Suite selected [1]+")
+    fixture.eventually(lambda: driver.act("editor-position", path=spec_path)["head"], spec_source.index(declaration))
+    driver.act("file-command", command="Open File", path=path)
+    driver.act("coverage-open")
     driver.act("coverage-source", path="app.lua → document", line=3)
     fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("    return 1"))
     fixture.eventually(lambda: driver.act("coverage-marks") > 0, True)
@@ -53,7 +61,7 @@ def check_lua(driver, fixture, root, path, source, size):
     assert (root/path).read_text() == source
     for name in ["luacov.stats.out", "luacov.report.out", "results.xml", "coverage.lcov"]:
         assert not (root/name).exists()
-    print("PASS: rendered Busted coverage, mapped Markdown navigation and stale draft refusal")
+    print("PASS: rendered Busted case links, mapped Markdown coverage and stale draft refusal")
 
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
