@@ -48,6 +48,16 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let mappings: [String: [String: Mapping]]
     let error: String?
 
+    var stopLabel: String? {
+        guard status == "running" else { return nil }
+        switch mode {
+        case "native-profile": return "Stop collection"
+        case "endpoint-profile": return "Stop service capture"
+        case "process-profile": return "Stop process recording"
+        default: return nil
+        }
+    }
+
     var preferredScope: Int {
         guard let index = environment?.preferred_scope, report?.threads.indices.contains(index) == true else { return 0 }
         return index
@@ -1133,12 +1143,7 @@ private struct HeapDetailResult: Decodable {
         Text("\(run.status) · \(run.source_state) source").font(.subheadline)
         if run.environment?.stop_requested == true { Text("Collection stopped early.") }
         if let error = run.error { Text(error) }
-        if run.mode == "native-profile" || run.mode == "endpoint-profile" || run.mode == "process-profile", run.status == "running" {
-            let label = switch run.mode {
-            case "endpoint-profile": "Stop service capture"
-            case "process-profile": "Stop process recording"
-            default: "Stop collection"
-            }
+        if let label = run.stopLabel {
             Button(stopping ? "Stopping…" : label) {
                 stop(run.id)
             }.disabled(stopping)
@@ -1207,14 +1212,16 @@ private struct HeapDetailResult: Decodable {
 
     private func stop(_ id: String) {
         guard current, selection == id, !stopping,
-              report?.id == id, report?.mode == "native-profile", report?.status == "running" else { return }
+              report?.id == id, report?.stopLabel != nil else { return }
         stopping = true
         Task {
             do { try await engine.stopPerformanceCapture(id: id) }
             catch {
-                if current, selection == id, report?.status == "running" {
+                if current, selection == id {
                     stopping = false
-                    reportNotice = error.localizedDescription
+                    if report?.id == id, report?.stopLabel != nil {
+                        reportNotice = error.localizedDescription
+                    }
                 }
             }
         }

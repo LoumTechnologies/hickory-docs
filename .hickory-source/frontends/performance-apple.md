@@ -19,7 +19,10 @@ provider list when opening that form and send an address and, for a timed mode,
 a sampling duration. Open the preferred measurement when the report arrives.
 The process picker uses the engine's runtime and tool list. Send the selected
 process ID and its observed start time with the attach request, then use the
-returned run to poll or stop the recording.
+returned run to poll or stop the recording. The visible Stop action and its
+handler use the same running-report eligibility, including project, service and
+process captures. Show a stop failure only while that run remains selected
+and stoppable.
 
 A comparison starts from the displayed scope and asks for a second retained
 run and scope. The explicit indices let the engine compare captures with
@@ -97,6 +100,16 @@ struct RetainedPerformanceRun: Decodable, Identifiable {
     let sources: [String: String]
     let mappings: [String: [String: Mapping]]
     let error: String?
+
+    var stopLabel: String? {
+        guard status == "running" else { return nil }
+        switch mode {
+        case "native-profile": return "Stop collection"
+        case "endpoint-profile": return "Stop service capture"
+        case "process-profile": return "Stop process recording"
+        default: return nil
+        }
+    }
 
     var preferredScope: Int {
         guard let index = environment?.preferred_scope, report?.threads.indices.contains(index) == true else { return 0 }
@@ -1183,12 +1196,7 @@ private struct HeapDetailResult: Decodable {
         Text("\(run.status) · \(run.source_state) source").font(.subheadline)
         if run.environment?.stop_requested == true { Text("Collection stopped early.") }
         if let error = run.error { Text(error) }
-        if run.mode == "native-profile" || run.mode == "endpoint-profile" || run.mode == "process-profile", run.status == "running" {
-            let label = switch run.mode {
-            case "endpoint-profile": "Stop service capture"
-            case "process-profile": "Stop process recording"
-            default: "Stop collection"
-            }
+        if let label = run.stopLabel {
             Button(stopping ? "Stopping…" : label) {
                 stop(run.id)
             }.disabled(stopping)
@@ -1257,14 +1265,16 @@ private struct HeapDetailResult: Decodable {
 
     private func stop(_ id: String) {
         guard current, selection == id, !stopping,
-              report?.id == id, report?.mode == "native-profile", report?.status == "running" else { return }
+              report?.id == id, report?.stopLabel != nil else { return }
         stopping = true
         Task {
             do { try await engine.stopPerformanceCapture(id: id) }
             catch {
-                if current, selection == id, report?.status == "running" {
+                if current, selection == id {
                     stopping = false
-                    reportNotice = error.localizedDescription
+                    if report?.id == id, report?.stopLabel != nil {
+                        reportNotice = error.localizedDescription
+                    }
                 }
             }
         }
@@ -1309,6 +1319,22 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testStopAvailableForRunningProjectServiceAndProcessReports() throws {
+        func report(_ mode: String, _ status: String) throws -> RetainedPerformanceRun {
+            let wire = """
+            {"id":"run","mode":"\(mode)","status":"\(status)","source_state":"unknown","source_changed":false,
+             "identity":{"collector":"example","source_hashes":{}},"sources":{},"mappings":{}}
+            """
+            return try JSONDecoder().decode(RetainedPerformanceRun.self, from: Data(wire.utf8))
+        }
+        XCTAssertEqual(try report("native-profile", "running").stopLabel, "Stop collection")
+        XCTAssertEqual(try report("endpoint-profile", "running").stopLabel, "Stop service capture")
+        XCTAssertEqual(try report("process-profile", "running").stopLabel, "Stop process recording")
+        XCTAssertNil(try report("process-profile", "completed").stopLabel)
+        XCTAssertNil(try report("endpoint-profile", "partial").stopLabel)
+        XCTAssertNil(try report("import", "running").stopLabel)
+    }
+
     func testProcessProfileUsesObservedProcessIdentity() throws {
         let source = """
         {"language":"java","label":"Java","profiles":[{"id":"cpu","label":"CPU samples","missing_tools":["jcmd"]},{"id":"allocation","label":"Allocation samples","missing_tools":[]}]}

@@ -2,6 +2,22 @@ import XCTest
 @testable import HickorySimple
 
 @MainActor final class PerformanceProfilesTests: XCTestCase {
+    func testStopAvailableForRunningProjectServiceAndProcessReports() throws {
+        func report(_ mode: String, _ status: String) throws -> RetainedPerformanceRun {
+            let wire = """
+            {"id":"run","mode":"\(mode)","status":"\(status)","source_state":"unknown","source_changed":false,
+             "identity":{"collector":"example","source_hashes":{}},"sources":{},"mappings":{}}
+            """
+            return try JSONDecoder().decode(RetainedPerformanceRun.self, from: Data(wire.utf8))
+        }
+        XCTAssertEqual(try report("native-profile", "running").stopLabel, "Stop collection")
+        XCTAssertEqual(try report("endpoint-profile", "running").stopLabel, "Stop service capture")
+        XCTAssertEqual(try report("process-profile", "running").stopLabel, "Stop process recording")
+        XCTAssertNil(try report("process-profile", "completed").stopLabel)
+        XCTAssertNil(try report("endpoint-profile", "partial").stopLabel)
+        XCTAssertNil(try report("import", "running").stopLabel)
+    }
+
     func testProcessProfileUsesObservedProcessIdentity() throws {
         let source = """
         {"language":"java","label":"Java","profiles":[{"id":"cpu","label":"CPU samples","missing_tools":["jcmd"]},{"id":"allocation","label":"Allocation samples","missing_tools":[]}]}
