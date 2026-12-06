@@ -115,6 +115,11 @@ For an existing Node package, open Performance profiles from its
 JavaScript file declared in `main` and passes application arguments one per
 line. The entry must resolve inside the package. It can be an existing built
 JavaScript output. Run any required build before starting the capture.
+For a saved Node entry compiled from TypeScript, include original source contents
+in the map. Hickory can read an embedded map or a captured local map. The saved
+JavaScript, map, and original TypeScript must match their captured evidence.
+When the map cannot prove a TypeScript location, the report keeps the JavaScript
+frame.
 
 For a built .NET application, a collector profile can launch:
 

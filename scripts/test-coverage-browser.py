@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -530,7 +531,7 @@ def check_dotnet_profile(driver, root, path, source, size):
     print("PASS: C# project profiling preserves argument boundaries, Release selection, and editor state")
 
 
-def prepare_node_profile(root):
+def prepare_node_profile(root, source_map):
     path = "Workload.md"
     entry = "src/app {run}.js"
     code = """function hot() {
@@ -542,11 +543,33 @@ if (process.argv.length !== 3 || process.argv[2] !== "heavy {run}") process.exit
 const end = Date.now() + 700;
 while (Date.now() < end) hot();
 """
-    source = f'# Node workload\n<hick:file path="{entry}">\n{code}</hick:file>\n'
+    authored = entry
+    (root/"src").mkdir()
+    if source_map:
+        authored = entry.removesuffix(".js") + ".ts"
+        code = code.replace("hot() {", "hot(): number {", 1)
+        (root/authored).write_text(code)
+        subprocess.run(["node", "-e", """
+const fs = require('node:fs'), path = require('node:path'), ts = require(process.argv[1]);
+const [source, output, mode] = process.argv.slice(2);
+const embedded = mode === 'inline';
+const result = ts.transpileModule(fs.readFileSync(source, 'utf8'), {
+  fileName: path.basename(source),
+  compilerOptions: { target: ts.ScriptTarget.ES2022, inlineSources: true,
+    sourceMap: !embedded, inlineSourceMap: embedded },
+});
+fs.writeFileSync(output, result.outputText);
+if (result.sourceMapText) fs.writeFileSync(output + '.map', result.sourceMapText);
+""", str(ROOT/"apps/web/node_modules/typescript/lib/typescript.js"),
+            str(root/authored), str(root/entry), source_map], check=True)
+        if source_map == "mismatched":
+            code += "// Saved after compiling the source map.\n"
+            (root/authored).write_text(code)
+    else:
+        (root/entry).write_text(code)
+    source = f'# Node workload\n<hick:file path="{authored}">\n{code}</hick:file>\n'
     (root/path).write_text(source)
     (root/"package.json").write_text(json.dumps({"private": True, "main": f"./{entry}"}))
-    (root/"src").mkdir()
-    (root/entry).write_text(code)
     recipes = {"traversal": f"../{entry}", "linked": "entry.js"}
     for folder, candidate in recipes.items():
         package = root/folder
@@ -556,20 +579,29 @@ while (Date.now() < end) hot();
     return path, source
 
 
-def check_node_profile(driver, fixture, root, path, source, size):
+def check_node_profile(driver, fixture, root, path, source, size, source_map):
     for folder in ("traversal", "linked"):
         assert driver.act("performance-inspect-project", path=f"{folder}/package.json") == {}
     driver.act("performance-open", project="package.json")
-    report = driver.act("performance-capture-node")
+    mapped = source_map and source_map != "mismatched"
+    language = "ts" if mapped else "js"
+    author_link = "" if source_map == "mismatched" else " → document"
+    hotspot = f"hot · src/app {{run}}.{language}:1{author_link}"
+    report = driver.act("performance-capture-node", hotspot=hotspot)
     argv = report["environment"]["launch"]["argv"]
     assert argv[-2].endswith("/src/app {run}.js"), argv
     assert argv[-1] == "heavy {run}", argv
-    driver.act("performance-hotspot", path=path, hotspot="hot · src/app {run}.js:1 → document")
-    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("function hot"))
-    assert driver.act("editor-is-retained", path=path)
-    assert driver.act("editor-size", path=path) == size
+    if source_map == "mismatched":
+        driver.act("performance-hotspot", path="src/app {run}.js", hotspot=hotspot)
+        assert driver.act("editor-position", path="src/app {run}.js")["head"] == 0
+        print("PASS: mismatched TypeScript map retains the captured generated JavaScript location")
+    else:
+        driver.act("performance-hotspot", path=path, hotspot=hotspot)
+        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], source.index("function hot"))
+        assert driver.act("editor-is-retained", path=path)
+        assert driver.act("editor-size", path=path) == size
+        print(f"PASS: Node.js {source_map or 'JavaScript'} sampling opens the measured authored function")
     assert (root/path).read_text() == source
-    print("PASS: discovered Node.js sampling preserves literal entry and arguments and opens authored source")
 
 
 def prepare_profile_source(root, live):
@@ -635,12 +667,14 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
-        node_profile = "--profile-node" in sys.argv
+        node_map = next((mode for mode in ("inline", "external", "mismatched")
+                         if f"--profile-node-{mode}" in sys.argv), None)
+        node_profile = node_map is not None or "--profile-node" in sys.argv
         dotnet_profile = "--profile-dotnet" in sys.argv
         live_profile = "--profile-python" in sys.argv
         profile_source = live_profile or "--profile-source" in sys.argv
         if node_profile:
-            path, source = prepare_node_profile(root)
+            path, source = prepare_node_profile(root, node_map)
         elif dotnet_profile:
             path, source = prepare_dotnet_profile(root)
         elif profile_source:
@@ -675,7 +709,7 @@ def main():
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
             if node_profile:
-                check_node_profile(driver, fixture, root, path, source, size)
+                check_node_profile(driver, fixture, root, path, source, size, node_map)
                 return
             if dotnet_profile:
                 check_dotnet_profile(driver, root, path, source, size)

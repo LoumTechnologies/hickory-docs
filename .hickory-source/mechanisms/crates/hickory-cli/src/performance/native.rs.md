@@ -390,6 +390,7 @@ async fn collect(
         run.identity.version = output.text.trim().into();
     }
     let mut cwd = project;
+    let mut saved_entry = None;
     if let Some(launch) = &plan.profile.launch {
         cwd = launch.manifest.parent().context("Profiling project has no directory")?;
         let argument = match &launch.program {
@@ -409,8 +410,12 @@ async fn collect(
                 }?;
                 artifact_argument(&artifact)?
             }
-            ProjectProgram::SavedEntry(entry) => resolve_saved_entry(root, cwd, entry)?
-                .to_str().context("Profiling entry must be UTF-8")?.to_owned(),
+            ProjectProgram::SavedEntry(entry) => {
+                let path = resolve_saved_entry(root, cwd, entry)?;
+                let argument = path.to_str().context("Profiling entry must be UTF-8")?.to_owned();
+                saved_entry = Some(path);
+                argument
+            }
         };
         plan.profile.argv.push(argument);
         plan.profile.argv.extend(plan.arguments);
@@ -441,6 +446,9 @@ async fn collect(
     );
     let raw = std::fs::read_to_string(path)?;
     run.report = Some(hick_profile::parse(&plan.profile.format, &raw)?);
+    if plan.profile.format == "chrome-cpu" && let Some(entry) = &saved_entry {
+        resolve::map_saved_entry(root, run, entry);
+    }
     resolve::bind(root, run, None)?;
     run.status = if code == Some(0) && !output.stop_requested {
         "completed"

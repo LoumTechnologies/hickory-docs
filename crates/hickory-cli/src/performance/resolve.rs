@@ -43,6 +43,31 @@ fn matched(root: &Path, identity: &Identity, file: &str, content: Option<&str>) 
         .collect();
     (paths.len() == 1).then(|| paths[0].clone())
 }
+fn mapped_frame(
+    root: &Path,
+    identity: &Identity,
+    frame: &Frame,
+    map: &sourcemap::SourceMap,
+    base: &reqwest::Url,
+) -> Option<Frame> {
+    let token = map.lookup_token(
+        frame.line?.checked_sub(1)?,
+        frame.column.unwrap_or(1).saturating_sub(1),
+    )?;
+    let source = token.get_source()?;
+    let content = map.get_source_contents(token.get_src_id())?;
+    let source_url = base.join(source).ok().map(|url| url.to_string());
+    let path = source_url
+        .as_deref()
+        .and_then(|url| matched(root, identity, url, Some(content)))
+        .or_else(|| matched(root, identity, source, Some(content)))?;
+    let mut mapped = frame.clone();
+    mapped.file = Some(path);
+    mapped.line = token.get_src_line().checked_add(1);
+    mapped.column = token.get_src_col().checked_add(1);
+    Some(mapped)
+}
+
 fn browser_frame(
     root: &Path,
     identity: &Identity,
@@ -51,40 +76,64 @@ fn browser_frame(
 ) -> Option<Frame> {
     if let Some(map) = &script.map {
         let map = sourcemap::SourceMap::from_slice(&serde_json::to_vec(map).ok()?).ok()?;
-        let token = map.lookup_token(
-            frame.line?.checked_sub(1)?,
-            frame.column.unwrap_or(1).saturating_sub(1),
-        )?;
-        let source = token.get_source()?;
-        let content = map.get_source_contents(token.get_src_id())?;
-        let base = if script
-            .map_url
-            .as_deref()
-            .is_some_and(|u| !u.starts_with("data:"))
-        {
-            reqwest::Url::parse(&script.url)
-                .ok()?
-                .join(script.map_url.as_deref()?)
-                .ok()?
-        } else {
-            reqwest::Url::parse(&script.url).ok()?
+        let script_url = reqwest::Url::parse(&script.url).ok()?;
+        let base = match script.map_url.as_deref() {
+            Some(map_url) if !map_url.starts_with("data:") => script_url.join(map_url).ok()?,
+            _ => script_url,
         };
-        let source_url = base.join(source).ok().map(|u| u.to_string());
-        let path = source_url
-            .as_deref()
-            .and_then(|p| matched(root, identity, p, Some(content)))
-            .or_else(|| matched(root, identity, source, Some(content)))?;
-        let mut mapped = frame.clone();
-        mapped.file = Some(path);
-        mapped.line = Some(token.get_src_line() + 1);
-        mapped.column = Some(token.get_src_col() + 1);
-        return Some(mapped);
+        return mapped_frame(root, identity, frame, &map, &base);
     }
     let path = matched(root, identity, &script.url, Some(script.source.as_deref()?))?;
     let mut mapped = frame.clone();
     mapped.file = Some(path);
     Some(mapped)
 }
+const SAVED_MAP_LIMIT: u64 = 8 * 1024 * 1024;
+
+fn captured_bytes(root: &Path, identity: &Identity, path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !path.starts_with(root) { return None; }
+    let relative = relative(root, path);
+    let expected = identity.source_hashes.get(&relative)?;
+    let canonical = safe_path(root, &relative).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(canonical).ok()?.take(SAVED_MAP_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= SAVED_MAP_LIMIT && hash(&bytes) == *expected).then_some(bytes)
+}
+
+fn saved_entry_map(root: &Path, identity: &Identity, entry: &Path) -> Option<(sourcemap::SourceMap, reqwest::Url)> {
+    use base64::Engine;
+    let source = String::from_utf8(captured_bytes(root, identity, entry)?).ok()?;
+    let reference = source.lines().rev()
+        .find_map(|line| line.trim().strip_prefix("//# sourceMappingURL="))?.trim();
+    let script_url = reqwest::Url::from_file_path(entry).ok()?;
+    let (raw, base) = if reference.starts_with("data:") {
+        let (metadata, encoded) = reference.split_once(',')?;
+        if !metadata.ends_with(";base64") || encoded.len() as u64 > SAVED_MAP_LIMIT { return None; }
+        (base64::engine::general_purpose::STANDARD.decode(encoded).ok()?, script_url)
+    } else {
+        let url = script_url.join(reference).ok()?;
+        let path = url.to_file_path().ok()?.canonicalize().ok()?;
+        (captured_bytes(root, identity, &path)?, url)
+    };
+    let map = sourcemap::SourceMap::from_slice(&raw).ok()?;
+    Some((map, base))
+}
+
+pub(super) fn map_saved_entry(root: &Path, run: &mut Record, entry: &Path) {
+    let Some((map, base)) = saved_entry_map(root, &run.identity, entry) else { return };
+    let Some(report) = &mut run.report else { return };
+    for row in report.threads.iter_mut().flat_map(|thread| &mut thread.rows) {
+        let Some(file) = &row.frame.file else { continue };
+        let paths = candidates(root, &run.identity.scope, file);
+        if paths.len() == 1 && paths[0] == entry
+            && let Some(frame) = mapped_frame(root, &run.identity, &row.frame, &map, &base)
+        {
+            row.frame = frame;
+        }
+    }
+}
+
 pub(super) fn bind(
     root: &Path,
     run: &mut Record,

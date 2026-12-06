@@ -1594,7 +1594,7 @@ try {
           await expect(terminal).toHaveText("node-v8 · completed · current source");
           await panel.getByLabel("Filter functions or source", { exact: true }).fill("hot");
           const result = panel.getByRole("row").filter({
-            has: page.getByRole("button", { name: "hot · src/app {run}.js:1 → document", exact: true }),
+            has: page.getByRole("button", { name: request.hotspot ?? "hot · src/app {run}.js:1 → document", exact: true }),
           });
           await expect(result.getByRole("cell", { name: "unavailable / unavailable", exact: true })).toBeVisible();
           expect(Number(await result.getByRole("cell").nth(3).innerText())).toBeGreaterThan(0);
