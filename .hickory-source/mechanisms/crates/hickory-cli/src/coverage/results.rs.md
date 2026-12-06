@@ -26,6 +26,7 @@ fn test(
     TestResult {
         id,
         runner_name: None,
+        duration_ms: None,
         status: status.into(),
         output,
         path,
@@ -40,6 +41,28 @@ fn test(
 The .NET CLI indents the actual list beneath its marker. Only each contiguous block supplies test identities; retain every native framework block so duplicate unqualified identities can refuse an exact rerun: the process runner retains stdout and stderr together, so first-use welcome or workload diagnostics can follow a valid list. Those messages remain visible output and must never become runnable test names.
 
 <storycode:copy id="f-60cbf3a3d12c-discover">
+// Preserve reported zero and omit values the shared frontend cannot represent.
+fn milliseconds(value: f64) -> Option<u64> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    (0.0..=MAX_SAFE_INTEGER).contains(&value).then(|| value.round() as u64)
+}
+
+fn seconds_to_milliseconds(value: f64) -> Option<u64> {
+    milliseconds(value * 1000.0)
+}
+
+fn trx_duration(value: &str) -> Option<u64> {
+    let (hours, rest) = value.split_once(':')?;
+    let (minutes, seconds) = rest.split_once(':')?;
+    let (days, hours) = hours.split_once('.').unwrap_or(("0", hours));
+    let days = days.parse::<u32>().ok()?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    let seconds = seconds.parse::<f64>().ok()?;
+    if minutes >= 60 || !(0.0..60.0).contains(&seconds) { return None; }
+    seconds_to_milliseconds(days as f64 * 86400.0 + hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
+}
+
 fn go_events(text: &str) -> impl Iterator<Item = Value> + '_ {
     text.lines().filter_map(|row| serde_json::from_str(row).ok())
 }
@@ -85,6 +108,7 @@ fn go_test_results(text: &str, metadata: &Config) -> Result<Vec<TestResult>> {
             }
             Some(action @ ("pass" | "fail" | "skip")) => {
                 if let Some(index) = active.remove(name) {
+                    tests[index].duration_ms = event["Elapsed"].as_f64().and_then(seconds_to_milliseconds);
                     tests[index].status = match action {
                         "pass" => "passed",
                         "fail" => "failed",
@@ -242,6 +266,11 @@ Test outcomes can be compared across saved edits using unique native case
 identities in the same workspace, project and runner version. A case seen
 in only one run has an unobserved outcome on the other side. Coverage
 comparison keeps its stricter same-source requirement.
+
+Retain per-case elapsed time only when the producer reports it. Go events
+and pytest JUnit use seconds, VSTest emits a TRX time span, and JavaScript
+assertion reports use milliseconds. Keep unknown durations absent and do not
+substitute whole-run timing.
 
 VSTest reports failures through TRX. Open the frame belonging to the failed
 test method, skipping assertion helpers and exception messages. Use the
@@ -597,7 +626,7 @@ pub(super) fn parse(
                     } else {
                         (None, None)
                     };
-                    test(
+                    let mut case = test(
                         id,
                         status,
                         n.descendants()
@@ -607,7 +636,9 @@ pub(super) fn parse(
                         path,
                         line,
                         metadata,
-                    )
+                    );
+                    case.duration_ms = n.attribute("duration").and_then(trx_duration);
+                    case
                 })
                 .collect());
         }
@@ -654,7 +685,7 @@ pub(super) fn parse(
                 } else {
                     "passed"
                 };
-                test(
+                let mut case = test(
                     id,
                     status,
                     n.children()
@@ -666,7 +697,9 @@ pub(super) fn parse(
                         .and_then(|l| l.parse::<u32>().ok())
                         .and_then(|line| line.checked_add(1)),
                     metadata,
-                )
+                );
+                case.duration_ms = n.attribute("time").and_then(|time| time.parse().ok()).and_then(seconds_to_milliseconds);
+                case
             })
             .collect());
     }
@@ -687,7 +720,7 @@ pub(super) fn parse(
                         Some("pending" | "todo" | "skipped" | "disabled") => "skipped",
                         _ => "unknown",
                     };
-                    test(
+                    let mut case = test(
                         a["fullName"]
                             .as_str()
                             .or_else(|| a["title"].as_str())
@@ -706,7 +739,9 @@ pub(super) fn parse(
                         suite["name"].as_str().map(str::to_string),
                         a["location"]["line"].as_u64().map(|l| l as u32),
                         metadata,
-                    )
+                    );
+                    case.duration_ms = a["duration"].as_f64().and_then(milliseconds);
+                    case
                 })
         })
         .collect())

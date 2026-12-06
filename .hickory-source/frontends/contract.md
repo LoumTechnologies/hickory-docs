@@ -85,6 +85,9 @@ whole listing. Large lists render one page at a time after filtering the
 whole listing. Failed-only replay
 uses the whole selected run.
 
+Per-test durations reported by a runner appear on the result rows. Slowest
+first sorts the full filtered list before paging and puts missing times last.
+
 Test outcome comparison pairs unique native case identities from the same
 saved project and runner version. It can compare different saved revisions
 and reports a case missing on one side as unobserved. A changed case can

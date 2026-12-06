@@ -159,6 +159,8 @@ pub struct TestResult {
     pub id: String,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub runner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub status: String,
     pub output: String,
     pub path: Option<String>,

@@ -43,6 +43,7 @@ async fn unstable_failed_run_is_readable_but_cannot_authorize_replay() {
     previous.tests.push(TestResult {
         id: format!("{path}::test_case"),
         runner_name: None,
+        duration_ms: None,
         status: "failed".into(),
         output: "original failure".into(),
         path: Some(path.into()),
@@ -306,6 +307,7 @@ func TestSibling(t *testing.T) {}
     assert_eq!(run["status"], "failed", "{run}");
     assert!(run["error"].is_null(), "{run}");
     let cases = run["tests"].as_array().unwrap();
+    assert!(cases.iter().all(|case| case["duration_ms"].is_u64()), "{run}");
     assert_eq!(cases.iter().map(|case| (&case["runner_name"], &case["status"])).collect::<Vec<_>>(),
         [(&json!("TestChosen"), &json!("failed")), (&json!("TestSibling"), &json!("passed"))]);
     let file = &run["evidence"]["report"]["files"]["app.go"];

@@ -69,6 +69,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const [caseFilter, setCaseFilter] = useState("");
   const [caseStatus, setCaseStatus] = useState("");
   const [casePage, setCasePage] = useState(0);
+  const [slowestFirst, setSlowestFirst] = useState(false);
   const [discovery,setDiscovery]=useState<CoverageDiscovery|null>(null);
   const [other, setOther] = useState(""), [metric, setMetric] = useState("line"), [comparison, setComparison] = useState<CoverageComparison | CoverageTestComparison | null>(null);
   const [differenceLimit, setDifferenceLimit] = useState(casesPerPage);
@@ -177,6 +178,10 @@ Measurement rows, source ownership and reported results remain separate. Use the
     const matches = caseTerms.every(term => fields.some(field => field?.toLowerCase().includes(term)));
     return matches ? [{test, key: `${test.id}:${index}`}] : [];
   });
+  const hasTestDurations = results.some(test => test.duration_ms != null);
+  if (slowestFirst && hasTestDurations) {
+    matchedCases.sort((left, right) => (right.test.duration_ms ?? -1) - (left.test.duration_ms ?? -1));
+  }
   const casePageCount = Math.ceil(matchedCases.length / casesPerPage);
   const visibleCasePage = Math.min(casePage, Math.max(0, casePageCount - 1));
   const firstCaseIndex = visibleCasePage * casesPerPage;
@@ -264,7 +269,7 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
     {error && <p className="error" role="alert">{error}</p>}
 </storycode:copy>
 
-A comparison row opens source from the selected run through the same hash guard as the test listing. Load the other run on demand for its own source and hashes. Retire that request if the comparison changes while it is loading. Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. The status choices report totals for the entire listing. Filter the whole listing before taking the visible page, so a case outside the current page is still searchable. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
+A comparison row opens source from the selected run through the same hash guard as the test listing. Load the other run on demand for its own source and hashes. Retire that request if the comparison changes while it is loading. Retain run/checkpoint history, measurement denominators, branch-data limits, raw output and test failures. Cases with measured durations can be sorted across the whole filtered list, with missing durations last. The status choices report totals for the entire listing. Filter the whole listing before taking the visible page, so a case outside the current page is still searchable. Each status narrows the case text filter by exact outcome and remains a display choice. Replay still uses the full retained failure set, even if the filter hides a failure. Missing provider locations offer a file open. A changed or unversioned listing cannot advertise an exact source position.
 
 <storycode:copy id="coverage-surface-evidence-view">
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
@@ -314,6 +319,11 @@ A comparison row opens source from the selected run through the same hash guard 
           {[...caseStatusCounts].sort(([left], [right]) => left.localeCompare(right)).map(([status, count]) =>
             <option key={status} value={status}>{status} ({count})</option>)}
         </select></label>}
+        {hasTestDurations && <label>Test order<select value={slowestFirst ? "slowest" : "runner"}
+          onChange={event => { setSlowestFirst(event.target.value === "slowest"); setCasePage(0); }}>
+          <option value="runner">Runner order</option>
+          <option value="slowest">Slowest first</option>
+        </select></label>}
         {casePageCount > 1 ? <div className="coverage-controls">
           <button className="btn" disabled={visibleCasePage === 0}
             onClick={() => setCasePage(visibleCasePage - 1)}>Previous test cases</button>
@@ -323,7 +333,7 @@ A comparison row opens source from the selected run through the same hash guard 
             onClick={() => setCasePage(visibleCasePage + 1)}>Next test cases</button>
         </div> : (caseTerms.length > 0 || visibleCaseStatus) && results.length > 0 &&
           <p role="status">{matchedCases.length === 0 ? "No test cases match." : `Showing ${matchedCases.length} of ${results.length} cases.`}</p>}
-        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""} · {test.labels.join(", ")}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
+        {shownCases.map(({test,key})=>{const location=test.path?coverageSourceNavigation(selected,test.path,test.line,discovery):null;return <details key={key}><summary>{test.status} · {test.runner_name==null?test.id:test.runner_name.trim()?test.runner_name:JSON.stringify(test.runner_name)}{test.runner_name!=null&&test.path?` · ${test.path}`:""}{test.duration_ms != null ? ` · ${test.duration_ms} ms` : ""}{test.labels.length > 0 ? ` · ${test.labels.join(", ")}` : ""}</summary>{test.path&&<button className="coverage-link" onClick={()=>{void navigate(test.path!,test.line);}}>{location?.line?`Open source line ${location.line}`:"Open file (position unavailable)"}</button>}<pre>{test.output||"No failure output"}</pre></details>;})}</details>
     </main></div>
   </section></div>;
 }

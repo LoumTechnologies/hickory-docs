@@ -189,6 +189,7 @@ mod tests {
         let row = |path: &str, line| TestResult {
             id: "case".into(),
             runner_name: None,
+            duration_ms: None,
             status: "discovered".into(),
             output: "".into(),
             path: Some(path.into()),

@@ -210,14 +210,21 @@ it("filters cases locally while failed-only replay uses the whole selected run",
   const run = record("a");
   run.status = "failed";
   run.tests = [
-    {id:"first",runner_name:"Reject input",status:"failed",output:"",path:"payments.py",line:1,labels:["smoke"]},
-    {id:"other",runner_name:"Reject empty",status:"failed",output:"",path:"accounts.py",line:1,labels:[]},
+    {id:"first",duration_ms:0,runner_name:"Reject input",status:"failed",output:"",path:"payments.py",line:1,labels:["smoke"]},
+    {id:"other",duration_ms:145,runner_name:"Reject empty",status:"failed",output:"",path:"accounts.py",line:1,labels:[]},
     {id:"passing",runner_name:"Accept input",status:"passed",output:"",path:"payments.py",line:2,labels:["smoke"]},
   ];
   const surface = client(async body => body.action === "list" ? {runs:[run]} : run);
   render(<CoveragePanel close={() => {}} client={surface} />);
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(run.id)}));
   await screen.findByText(/Reject empty/);
+  const order = screen.getByLabelText("Test order");
+  fireEvent.change(order,{target:{value:"slowest"}});
+  expect(screen.getAllByText(/ · (Reject|Accept)/).map(node => node.textContent)).toEqual([
+    "failed · Reject empty · accounts.py · 145 ms",
+    "failed · Reject input · payments.py · 0 ms · smoke",
+    "passed · Accept input · payments.py · smoke",
+  ]);
   const filter = screen.getByRole("searchbox",{name:"Filter test cases"});
   const status = screen.getByRole("combobox",{name:"Test status"});
   expect(screen.getByRole("option",{name:"failed (2)"})).toBeTruthy();

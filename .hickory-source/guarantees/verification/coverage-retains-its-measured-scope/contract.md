@@ -1196,11 +1196,13 @@ fn selectors_are_argv_and_cannot_inject_runner_options() {
 #[test]
 fn python_junit_retains_failure_identity_and_source() {
     let (_temp, root) = project();
-    let raw = r#"<testsuite><testcase classname="app.TestApp" name="test_bad[x]" file="app.py" line="4"><failure>expected rejection</failure></testcase><testcase classname="app" name="test_skip"><skipped>no account</skipped></testcase></testsuite>"#;
+    let raw = r#"<testsuite><testcase classname="app.TestApp" name="test_bad[x]" file="app.py" line="4" time="0.125"><failure>expected rejection</failure></testcase><testcase classname="app" name="test_skip"><skipped>no account</skipped></testcase></testsuite>"#;
     let tests = results::parse("python", raw, "", &Config::default(), &root).unwrap();
     assert_eq!(tests[0].id, "app.py::TestApp::test_bad[x]");
     assert_eq!(tests[0].status, "failed");
     assert_eq!(tests[0].line, Some(5));
+    assert_eq!(tests[0].duration_ms, Some(125));
+    assert_eq!(tests[1].duration_ms, None);
     assert!(tests[0].output.contains("expected rejection"));
     assert_eq!(tests[1].status, "skipped");
 }
@@ -1211,10 +1213,11 @@ fn python_junit_retains_failure_identity_and_source() {
 <storycode:copy id="f-41d8c4218d5b-csharp_trx_and_rust_results_keep_runner_test_identities">
 #[test]
 fn csharp_trx_and_rust_results_keep_runner_test_identities() {
-    let raw = r#"<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="abc"><TestMethod className="App.Tests, App" name="Rejects"/></UnitTest></TestDefinitions><Results><UnitTestResult testId="abc" outcome="Failed"><Output><ErrorInfo><Message>wrong error</Message></ErrorInfo></Output></UnitTestResult></Results></TestRun>"#;
+    let raw = r#"<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><TestDefinitions><UnitTest id="abc"><TestMethod className="App.Tests, App" name="Rejects"/></UnitTest></TestDefinitions><Results><UnitTestResult testId="abc" outcome="Failed" duration="00:00:01.2500000"><Output><ErrorInfo><Message>wrong error</Message></ErrorInfo></Output></UnitTestResult></Results></TestRun>"#;
     let tests = results::parse("csharp", raw, "", &Config::default(), Path::new(".")).unwrap();
     assert_eq!(tests[0].id, "App.Tests.Rejects");
     assert_eq!(tests[0].status, "failed");
+    assert_eq!(tests[0].duration_ms, Some(1250));
     assert!(tests[0].output.contains("wrong error"));
     let tests=results::parse("rust","","test tests::rejects ... FAILED\ntest tests::accepts ... ok\ntest tests::needs_account ... ignored",&Config::default(),Path::new(".")).unwrap();
     assert_eq!(tests.len(), 3);
