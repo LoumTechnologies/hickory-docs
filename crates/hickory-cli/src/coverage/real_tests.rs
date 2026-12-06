@@ -227,14 +227,28 @@ async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
   return 1
 }
 "#).unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    std::fs::write(root.join("other/choice.bats"), r#"@test "positive [branch]" {
+  [ 2 -eq 2 ]
+}
+"#).unwrap();
     std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["positive [branch]"]}}}"#).unwrap();
     let started = dispatch(&root, req(json!({"action":"run","path":".","language":"bats","group":"selected"}))).await.unwrap();
     let run = finished(&root, started["id"].as_str().unwrap()).await;
     assert_eq!(run["status"], "failed", "{run}");
     assert!(run["error"].is_null(), "{run}");
-    assert_eq!(run["tests"].as_array().unwrap().len(), 1, "{run}");
-    assert_eq!(run["tests"][0]["id"], "choice.bats::positive [branch]");
-    assert_eq!(run["tests"][0]["status"], "failed");
+    let tests = run["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2, "{run}");
+    let failure = tests.iter().find(|case| case["path"] == "spec/choice.bats").unwrap();
+    let passing = tests.iter().find(|case| case["path"] == "other/choice.bats").unwrap();
+    assert_ne!(failure["id"], passing["id"]);
+    assert!(failure["id"].as_str().unwrap().starts_with("bats-v1:"));
+    assert_eq!(failure["runner_name"], "positive [branch]");
+    assert_eq!(passing["runner_name"], failure["runner_name"]);
+    assert_eq!(failure["line"], 1);
+    assert_eq!(passing["line"], 1);
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(passing["status"], "passed");
     assert!(!run["output"].as_str().unwrap().contains("UNEXPECTED_BATS_SIBLING"));
     let file = &run["evidence"]["report"]["files"]["app.bash"];
     assert!(file["lines"]["3"].as_u64().unwrap() > 0, "{run}");
@@ -243,7 +257,7 @@ async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
     assert_eq!(run["mappings"]["app.bash"]["3"]["path"], "Product.md");
     assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), authored);
     assert_eq!(std::fs::read_to_string(root.join("app.bash")).unwrap(), app);
-    assert_eq!(snapshot(&root).unwrap().len(), 4, "Collector artifacts must stay private");
+    assert_eq!(snapshot(&root).unwrap().len(), 5, "Collector artifacts must stay private");
 }
 
 #[tokio::test]

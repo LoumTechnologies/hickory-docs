@@ -294,6 +294,9 @@ async fn collect(
         ) {
             Ok(mut tests) => {
                 discovery::source_paths(root, project, &mut tests);
+                if uses_bats_kcov(&record.language) {
+                    results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
+                }
                 exact::qualify(&record.identity.collector,&mut tests);
                 record.tests = tests;
             }

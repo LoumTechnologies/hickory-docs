@@ -64,10 +64,11 @@ punctuation from a Markdown-authored file, excluded the sibling bodies, and
 preserved the saved Bash test and the editor geometry.
 
 With Bats and Kcov installed on the engine host, the coverage panel can run
-saved Bats tests and retain JUnit outcomes alongside Bash line reachability.
-A failing group can still show reached and missed lines. Chromium ran a saved
-group from the panel and followed a reached line into the Markdown authoring
-document, preserving its editor and saved text.
+saved Bats tests and retain outcomes alongside Bash line reachability. A
+failed result links to a unique declaration in the saved test file when the
+file still matches the run snapshot. Chromium followed a failure to its Bats
+declaration and a reached line into its Markdown authoring document,
+preserving the editor geometry and saved text.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 

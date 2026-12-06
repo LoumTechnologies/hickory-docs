@@ -140,6 +140,7 @@ pub(super) fn qualify(provider:&str,tests:&mut[TestResult]) {
  let (schema, prefix) = match provider {
      "jest" | "vitest" => ("js-case-v1", "js-v1"),
      "busted-luacov" => ("busted-case-v1", "busted-v1"),
+     "bats-kcov" => ("bats-case-v1", "bats-v1"),
      _ => return,
  };
  for test in tests {

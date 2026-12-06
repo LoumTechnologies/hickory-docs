@@ -519,6 +519,17 @@ fn bats_kcov(
 ) -> Result<Plan> {
     let report = private.child("kcov")?;
     let results = private.child("bats")?;
+    // The formatter stream preserves full suite paths, while JUnit can
+    // collapse the suites to identical basenames.
+    let formatter = private.path().join("bats-formatter");
+    std::fs::write(&formatter, "#!/bin/sh\nexec cat\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&formatter, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    bail!("Bats coverage collection requires an executable shell formatter");
     let root_arg = root.to_str().context("Kcov workspace path must be UTF-8")?;
     ensure!(!root_arg.contains(','), "Kcov cannot scope coverage to a path containing commas");
     let mut files = Vec::new();
@@ -536,7 +547,8 @@ fn bats_kcov(
     let mut argv = strings(&[
         "kcov", "--bash-dont-parse-binary-dir", &format!("--include-path={root_arg}"),
         report.to_str().context("Kcov report path must be UTF-8")?,
-        "bats", "--tap", "--report-formatter", "junit", "--output",
+        "bats", "--tap", "--report-formatter",
+        formatter.to_str().context("Bats formatter path must be UTF-8")?, "--output",
         results.to_str().context("Bats report path must be UTF-8")?,
     ]);
     if !selectors.is_empty() {
@@ -553,7 +565,7 @@ fn bats_kcov(
         artifacts: Some(private),
         format: "cobertura".into(),
         report,
-        result: results.join("report.xml"),
+        result: results.join("report.log"),
         finish: vec![],
         version: strings(&["kcov", "--version"]),
     })

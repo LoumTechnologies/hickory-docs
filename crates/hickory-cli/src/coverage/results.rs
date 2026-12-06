@@ -133,6 +133,78 @@ fn json_from_output(text: &str) -> Value {
     Value::Null
 }
 
+fn parse_bats(raw: &str, metadata: &Config) -> Result<Vec<TestResult>> {
+    fn numbered(row: &str) -> Option<(usize, &str)> {
+        let (index, name) = row.split_once(' ')?;
+        Some((index.parse().ok()?, name))
+    }
+    let mut rows = raw.lines();
+    let count: usize = rows.next().and_then(|line| line.strip_prefix("1.."))
+        .and_then(|count| count.parse().ok()).context("Missing Bats TAP plan")?;
+    let mut tests: Vec<TestResult> = Vec::new();
+    let mut suite = None;
+    let mut active = None;
+    for row in rows {
+        if let Some(path) = row.strip_prefix("suite ") {
+            ensure!(active.is_none(), "Bats suite changed before its case completed");
+            suite = Some(path);
+        } else if let Some(begin) = row.strip_prefix("begin ") {
+            let (index, name) = numbered(begin).context("Malformed Bats case start")?;
+            ensure!(index == tests.len() + 1 && active.is_none_or(|current| current == name),
+                "Bats case order changed within the formatter stream");
+            active = Some(name);
+        } else if let Some((ok, result)) = row.strip_prefix("ok ").map(|row| (true, row))
+            .or_else(|| row.strip_prefix("not ok ").map(|row| (false, row)))
+        {
+            let (index, output_name) = numbered(result).context("Malformed Bats case result")?;
+            ensure!(index == tests.len() + 1, "Unexpected Bats result order");
+            let declared = active.take();
+            let name = declared.unwrap_or(output_name);
+            let suffix = output_name.strip_prefix(name).context("Mismatched Bats case result")?;
+            ensure!(suffix.is_empty() || suffix.starts_with(" # "), "Mismatched Bats case description");
+            let status = if !ok { "failed" } else if suffix.starts_with(" # skip") { "skipped" } else { "passed" };
+            let file = declared.and(suite).map(str::to_owned);
+            tests.push(test(name.into(), status, String::new(), file, None, metadata));
+        } else if let Some(comment) = row.strip_prefix("# ")
+            && active.is_none()
+            && let Some(last) = tests.last_mut().filter(|case| case.status == "failed")
+        {
+            if !last.output.is_empty() { last.output.push('\n'); }
+            last.output.push_str(comment);
+        }
+    }
+    ensure!(active.is_none() && tests.len() == count, "Incomplete Bats formatter results");
+    Ok(tests)
+}
+
+pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut declarations = BTreeMap::new();
+    for case in tests {
+        let Some(path) = &case.path else { continue; };
+        let names = declarations.entry(path.clone()).or_insert_with(|| {
+            let read = || -> Option<BTreeMap<String, Vec<u32>>> {
+                let file = std::fs::File::open(safe_path(root, path).ok()?).ok()?;
+                let mut source = String::new();
+                file.take(2 * 1024 * 1024 + 1).read_to_string(&mut source).ok()?;
+                let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+                if hashes.get(path) != Some(&hash) { return None; }
+                let facts = hick_plugins::testing::candidates::detect("bats", &source).ok()?;
+                let mut names = BTreeMap::<String, Vec<u32>>::new();
+                for candidate in facts.candidates {
+                    if let Some(name) = candidate.name_filter {
+                        names.entry(name).or_default().push(candidate.line);
+                    }
+                }
+                Some(names)
+            };
+            read().unwrap_or_default()
+        });
+        case.line = names.get(&case.id).filter(|lines| lines.len() == 1).map(|lines| lines[0]);
+    }
+}
+
 pub(super) fn parse(
     language: &str,
     raw: &str,
@@ -182,23 +254,7 @@ pub(super) fn parse(
         }).collect();
     }
     if uses_bats_kcov(language) {
-        let doc = roxmltree::Document::parse(raw)?;
-        ensure!(doc.root_element().has_tag_name("testsuites"), "Invalid Bats JUnit report");
-        return Ok(doc.descendants().filter(|node| node.has_tag_name("testcase")).filter_map(|node| {
-            let name = node.attribute("name")?;
-            let class = node.attribute("classname").unwrap_or("");
-            let finding = node.children().find(|child| {
-                child.has_tag_name("failure") || child.has_tag_name("error") || child.has_tag_name("skipped")
-            });
-            let status = match finding.map(|child| child.tag_name().name()) {
-                Some("failure" | "error") => "failed",
-                Some("skipped") => "skipped",
-                _ => "passed",
-            };
-            let output = finding.and_then(|child| child.text()).unwrap_or("").into();
-            // Class names can be basenames only, so they cannot bind an exact source link.
-            Some(test(format!("{class}::{name}"), status, output, None, None, metadata))
-        }).collect());
+        return parse_bats(raw, metadata);
     }
     if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;

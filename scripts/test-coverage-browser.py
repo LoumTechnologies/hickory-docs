@@ -57,8 +57,12 @@ def check_bats_coverage(driver, fixture, root, path, source, size):
     driver.act("coverage-project-groups", language="bats", group="selected")
     result = driver.act("coverage-run-group", group="selected")
     assert "bats-kcov" in result and "executable lines covered" in result, result
-    assert "failed · choice.bats::positive [branch]" in result, result
+    assert "failed · positive [branch] · spec/choice.bats" in result, result
     assert "UNEXPECTED_BATS_SIBLING" not in result, result
+    driver.act("coverage-case-source", path="spec/choice.bats", line=1, test="failed · positive [branch]")
+    fixture.eventually(lambda: driver.act("editor-position", path="spec/choice.bats")["head"], 0)
+    driver.act("file-command", command="Open File", path=path)
+    driver.act("coverage-open")
     driver.act("coverage-source", path="app.bash → document", line=3)
     offset = source.index("    printf")
     fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
@@ -66,7 +70,7 @@ def check_bats_coverage(driver, fixture, root, path, source, size):
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("editor-size", path=path) == size
     assert (root/path).read_text() == source
-    print("PASS: rendered Bats failed result with Kcov coverage and mapped Bash source")
+    print("PASS: followed a Bats failure to its declaration and Kcov coverage to its Markdown source")
 
 def check_lua(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
