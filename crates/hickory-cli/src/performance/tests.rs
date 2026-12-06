@@ -41,6 +41,7 @@ async fn profile_history_limits_summaries_and_keeps_original_evidence() {
     let raw = report("app.py");
     run.report = Some(hick_profile::parse("cprofile-json", &raw).unwrap());
     run.status = "completed".into();
+    run.output = "Original collector log".into();
     for index in (0..=101).rev() {
         run.id = format!("{index:032x}");
         run.started_ms = index;
@@ -57,6 +58,15 @@ async fn profile_history_limits_summaries_and_keeps_original_evidence() {
     }
     let old = dispatch(&root, req(json!({"action":"get","id":run.id}))).await.unwrap();
     assert_eq!(old["report"]["raw"], raw);
+    let details = dispatch(&root, req(json!({
+        "action":"get", "id":run.id, "include_raw":false
+    }))).await.unwrap();
+    assert_eq!(details["report"]["raw"], "");
+    assert_eq!(details["output"], "");
+    assert_eq!(details["report"]["threads"], old["report"]["threads"]);
+    let evidence = dispatch(&root, req(json!({"action":"evidence","id":run.id}))).await.unwrap();
+    assert_eq!(evidence["raw"], raw);
+    assert_eq!(evidence["output"], run.output);
 }
 #[tokio::test]
 async fn captured_hashes_bind_to_literate_source_and_stale_edits_remain_historical() {

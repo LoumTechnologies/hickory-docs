@@ -70,6 +70,10 @@ const run = { id: "1".repeat(32), mode: "manual-browser", status: "completed", s
 <a id="f-9f4934c1bafd-expression_statement-4"></a>
 ### `expression_statement`
 
+Select two runs while the first evidence request is held. The ordinary details
+load without raw bytes. Opening the disclosure requests only the selected run's
+original evidence, and a late reply from the first run has no visible effect.
+
 <storycode:copy id="f-9f4934c1bafd-expression_statement-4">
 // Guarantee: docs/guarantees/execution/profiles-keep-their-measured-scope.md
 it("keeps a newer profile selected when an older history read finishes late", async () => {
@@ -98,6 +102,37 @@ it("keeps sampled calls unavailable and unresolved native frames visible", async
   expect(await screen.findByText("V8 · completed · historical source")).toBeTruthy();
   expect((screen.getByRole("button", { name: /hot · native\/unresolved/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText("unavailable / unavailable")).toBeTruthy();
+});
+it("loads original evidence only on disclosure and keeps it scoped to the selected run", async () => {
+  const second = { ...run, id: "2".repeat(32) };
+  let release!: (value: { raw: string; output: string }) => void;
+  const oldEvidence = new Promise<{ raw: string; output: string }>(resolve => { release = resolve; });
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action, id } = body as { action: string; id?: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "list") return { runs: [run, second] } as never;
+    if (action === "evidence") return (id === run.id ? await oldEvidence : { raw: "new evidence", output: "" }) as never;
+    return (id === run.id ? run : second) as never;
+  });
+  const disclose = () => {
+    const details = screen.getByText("Environment, source identity and original evidence").closest("details")!;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+  };
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(run.id) }));
+  await screen.findByText("Environment, source identity and original evidence");
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", { action: "get", id: run.id, include_raw: false });
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/performance", { action: "evidence", id: run.id });
+  disclose();
+  await screen.findByText("Loading original evidence…");
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(second.id) }));
+  await waitFor(() => expect(selectedPerformance()?.run.id).toBe(second.id));
+  disclose();
+  await screen.findByText("new evidence");
+  await act(async () => { release({ raw: "old evidence", output: "" }); await oldEvidence; });
+  expect(screen.queryByText("old evidence")).toBeNull();
 });
 </storycode:copy>
 <a id="f-9f4934c1bafd-expression_statement-5"></a>
@@ -697,6 +732,7 @@ async fn profile_history_limits_summaries_and_keeps_original_evidence() {
     let raw = report("app.py");
     run.report = Some(hick_profile::parse("cprofile-json", &raw).unwrap());
     run.status = "completed".into();
+    run.output = "Original collector log".into();
     for index in (0..=101).rev() {
         run.id = format!("{index:032x}");
         run.started_ms = index;
@@ -713,6 +749,15 @@ async fn profile_history_limits_summaries_and_keeps_original_evidence() {
     }
     let old = dispatch(&root, req(json!({"action":"get","id":run.id}))).await.unwrap();
     assert_eq!(old["report"]["raw"], raw);
+    let details = dispatch(&root, req(json!({
+        "action":"get", "id":run.id, "include_raw":false
+    }))).await.unwrap();
+    assert_eq!(details["report"]["raw"], "");
+    assert_eq!(details["output"], "");
+    assert_eq!(details["report"]["threads"], old["report"]["threads"]);
+    let evidence = dispatch(&root, req(json!({"action":"evidence","id":run.id}))).await.unwrap();
+    assert_eq!(evidence["raw"], raw);
+    assert_eq!(evidence["output"], run.output);
 }
 </storycode:copy>
 <a id="f-0ac04607554d-captured_hashes_bind_to_literate_source_and_stale_edits_remain_historical"></a>

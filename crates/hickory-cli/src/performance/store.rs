@@ -62,12 +62,15 @@ pub(super) fn source_state(root: &Path, run: &Record) -> &'static str {
     }
     "current"
 }
-pub(super) fn view(root: &Path, id: &str, full: bool) -> Result<Value> {
+pub(super) fn view(root: &Path, id: &str, include_raw: bool) -> Result<Value> {
     let mut record = load(root, id)?;
-    if !full {
-        clear_evidence(&mut record);
+    if !include_raw {
+        record.output = String::new();
+        if let Some(report) = &mut record.report {
+            report.raw = String::new();
+        }
     }
-    Ok(render(root, record, full))
+    Ok(render(root, record, true))
 }
 
 fn clear_evidence(record: &mut Record) {

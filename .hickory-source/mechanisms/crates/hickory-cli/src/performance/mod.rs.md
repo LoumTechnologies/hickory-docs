@@ -144,6 +144,7 @@ pub struct Request {
     pub configuration: Option<String>,
     pub format: Option<String>,
     pub raw: Option<String>,
+    pub include_raw: Option<bool>,
     pub identity: Option<Identity>,
     #[serde(default)]
     pub labels: Vec<String>,
@@ -267,7 +268,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             }
             .await;
             store::finish(&root, &mut record, result);
-            store::view(&root, &record.id, true)
+            store::view(&root, &record.id, request.include_raw.unwrap_or(true))
         }
         "browser-start" => {
             let project = project(&root, &request)?;
@@ -283,7 +284,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
                 "1000 microsecond sampling interval; one page V8 isolate; function anchors".into();
             store::save(&root, &record)?;
             browser::start(root.clone(), record.clone(), connection)?;
-            store::view(&root, &record.id, true)
+            store::view(&root, &record.id, request.include_raw.unwrap_or(true))
         }
         "run" => {
             let project = project(&root, &request)?;
@@ -291,7 +292,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             let plan = native::plan(&root, &project, &request, &mut record)?;
             store::save(&root, &record)?;
             native::start(root.clone(), project, record.clone(), plan)?;
-            store::view(&root, &record.id, true)
+            store::view(&root, &record.id, request.include_raw.unwrap_or(true))
         }
         "stop" => {
             let run = id(&request)?;
@@ -308,7 +309,11 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
 fn dispatch_saved(root: &Path, request: Request) -> Result<Value> {
     match request.action.as_str() {
         "list" => store::list(root),
-        "get" => store::view(root, id(&request)?, true),
+        "get" => store::view(root, id(&request)?, request.include_raw.unwrap_or(true)),
+        "evidence" => {
+            let run = store::load(root, id(&request)?)?;
+            Ok(json!({"raw": run.report.map(|report| report.raw), "output": run.output}))
+        }
         "locations" => locations(root, &request),
         "call-tree" => {
             let id = id(&request)?;
@@ -342,7 +347,7 @@ fn dispatch_saved(root: &Path, request: Request) -> Result<Value> {
             record.status = "completed".into();
             resolve::bind(root, &mut record, None)?;
             store::save(root, &record)?;
-            store::view(root, &record.id, true)
+            store::view(root, &record.id, request.include_raw.unwrap_or(true))
         }
         "compare" => compare(root, &request),
         _ => bail!("Unknown profiling action"),
@@ -477,7 +482,7 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
 
 <storycode:copy id="f-c3240f2cd787-catalogue">
 pub fn catalogue() -> Value {
-    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Import Chrome CPU, Speedscope, cProfile JSON, processed Firefox or JDK Flight Recorder JSON. Inspect bounded per-scope rows, source mappings, sample weights and measured intervals. Use call-tree for caller-specific paths in V8, Speedscope, processed Firefox and JDK Flight Recorder profiles; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","locations","call-tree","inspect","capture-python","import","browser-start","run","stop","compare"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json"]},"raw":{"type":"string"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"configuration":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
+    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Get accepts include_raw=false to omit large raw evidence from a run view. Use evidence to retrieve its original report and collector output. Import Chrome CPU, Speedscope, cProfile JSON, processed Firefox or JDK Flight Recorder JSON. Inspect bounded per-scope rows, source mappings, sample weights and measured intervals. Use call-tree for caller-specific paths in V8, Speedscope, processed Firefox and JDK Flight Recorder profiles; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","evidence","locations","call-tree","inspect","capture-python","import","browser-start","run","stop","compare"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json"]},"raw":{"type":"string"},"include_raw":{"type":"boolean"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"configuration":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
 }
 </storycode:copy>
 

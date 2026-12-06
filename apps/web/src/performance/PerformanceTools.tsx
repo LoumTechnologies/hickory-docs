@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { request } from "../api/client";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { openLocation } from "../lib/revealLine";
@@ -121,6 +121,32 @@ function profileTarget(run: PerformanceRun, frame: ProfileFrame) {
 // Extract the final identifier of recognizable qualified function names.
 // Search results are workspace declarations, never coordinates from the trace.
 
+function ProfileEvidence({ run }: { run: PerformanceRun }) {
+  const [open, setOpen] = useState(false);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Environment, source identity and original evidence</summary>
+    {open && <OpenProfileEvidence run={run} />}
+  </details>;
+}
+
+function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
+  const [result, setResult] = useState<{ raw: string | null; output: string }>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    void profileCall<{ raw: string | null; output: string }>({ action: "evidence", id: run.id })
+      .then(value => { if (current) setResult(value); })
+      .catch(reason => { if (current) setError(String(reason)); });
+    return () => { current = false; };
+  }, [run.id]);
+  return <>
+    <pre>{JSON.stringify({ environment: run.environment, identity: run.identity }, null, 2)}</pre>
+    {error ? <p role="status">{error}</p> : result
+      ? <><pre>{result.output}</pre><pre>{result.raw}</pre></>
+      : <p role="status">Loading original evidence…</p>}
+  </>;
+}
+
 export function PerformancePanel({ initialPath = ".", close, searchMember }: {
   initialPath?: string;
   close: () => void;
@@ -200,7 +226,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     finally { if (current()) setPending(false); }
   };
   const load = async (id: string, current: () => boolean) => {
-    const run = await profileCall<PerformanceRun>({ action:"get", id });
+    const run = await profileCall<PerformanceRun>({ action:"get", id, include_raw: false });
     if (!current()) return;
     setSelected(run);setThread(0);setCallTree(null);setOther("");setOtherThread("");setComparison(null);
     wanted.current = run.id;
@@ -218,7 +244,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     }
     try {
       const result = await profileCall<PerformanceRun>({ action, path, ...(selected ? { id: selected.id } : {}),
-        labels: labels.split(",").map(label => label.trim()).filter(Boolean), ...extra });
+        labels: labels.split(",").map(label => label.trim()).filter(Boolean), include_raw: false, ...extra });
       if (current() && result.id && result.status !== "stopping") await load(result.id, current);
       if (live.current) await refresh();
     } finally {
@@ -239,14 +265,17 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
     if (pending || !completedRun || wanted.current !== completedRun) return;
     let enrolled = true;
     const current = () => enrolled && live.current && wanted.current === completedRun;
-    void profileCall<PerformanceRun>({ action: "get", id: completedRun }).then(run => {
+    void profileCall<PerformanceRun>({ action: "get", id: completedRun, include_raw: false }).then(run => {
       if (!current()) return;
       setSelected(run);
       if (inlineEnabled.current) selectPerformance(run);
     }).catch(e => { if (current()) setError(String(e)); });
     return () => { enrolled = false; };
   }, [completedRun, pending]);
-  const rows = scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [];
+  const rows = useMemo(
+    () => scope?.rows.filter(r => `${r.frame.name} ${r.frame.file ?? "unresolved"}`.includes(filter)) ?? [],
+    [scope, filter],
+  );
   return <div className="coverage-backdrop"><section className="coverage-panel" role="dialog" aria-modal="true" aria-label="Performance profiles"><header><h2>Performance profiles</h2><button className="btn" onClick={closePanel}>Close</button></header>
     <p>Measure a workload, select a scope, then inspect function hotspots inline in its literate source. Function anchors are not per-line timings. Sampling observations are not calls; inclusive costs overlap.</p>
     <div className="coverage-controls"><label>Project or saved file<input value={path} onChange={e => { setPath(e.target.value); setProfile(""); setArgumentsText(""); setConfiguration(""); setInspection(null); }} /></label><label>Labels<input value={labels} onChange={e => setLabels(e.target.value)} placeholder="happy-path, manual" /></label>
@@ -313,7 +342,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember }: {
             <p>{comparison.scope}</p>
           </details>
         )}
-        <details><summary>Environment, source identity and original evidence</summary><pre>{JSON.stringify({ environment: selected.environment, identity: selected.identity }, null, 2)}</pre><pre>{selected.output}</pre><pre>{selected.report?.raw}</pre></details>
+        <ProfileEvidence key={`${selected.id}:${selected.status}`} run={selected} />
       </>}
     </main></div>
   </section></div>;
