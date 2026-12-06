@@ -125,6 +125,24 @@ fn installer_language(language: &str) -> &str {
 <storycode:copy id="f-a1687642fec0-tests">
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn js_debug_archive_setup_creates_a_commonjs_scope() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
+        let prefix = root.path().join("cache with spaces");
+        let bundle = prefix.join("js-debug");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let recipe = super::INSTALLERS.iter().find(|row| row.language == "typescript").unwrap();
+        let command = recipe.command.replace("{prefix}", &crate::scaffold::shell_quote(prefix.to_str().unwrap()));
+        for _ in 0..2 {
+            assert!(std::process::Command::new("sh").args(["-c", &command]).status().unwrap().success());
+        }
+        let metadata = std::fs::read(bundle.join("package.json")).unwrap();
+        let package: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+        assert_eq!(package["type"], "commonjs");
+    }
+
     #[test]
     fn every_javascript_flavour_resolves_to_a_real_installer() {
         for language in [

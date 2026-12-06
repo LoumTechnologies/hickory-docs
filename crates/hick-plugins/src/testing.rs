@@ -84,7 +84,7 @@ pub type DebugPlanner = fn(&Path, &Path, &str,Option<&Path>) -> Result<TestDebug
 pub enum TestDebugPreparation {
     RustCargo { filter: String },
     GoPackage { manifest: PathBuf, name: String },
-    JestPackage { manifest: PathBuf, spec: serde_json::Value },
+    NodeTestPackage { manifest: PathBuf, spec: serde_json::Value, inspector_worker: bool },
     DotnetVSTest { project: PathBuf },
     Jvm { driver: JvmTestDriver, command: TestCommand, source_root: PathBuf },
 }

@@ -634,6 +634,7 @@ impl Registry {
         &self,
         launch: Launch,
         process_id: std::num::NonZeroU32,
+        inspector_port: Option<std::num::NonZeroU16>,
         runner: impl Send + 'static,
         output: Option<RunnerOutput>,
         mapping: Arc<Mapping>,
@@ -641,9 +642,11 @@ impl Registry {
         scratch: Option<tempfile::TempDir>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
-        let (session, statuses) = Session::attach_to_owned_process(
-            launch, process_id, mapping, &[], sources, self.terminals.clone(),
-        ).await?;
+        let (session, statuses) = if let Some(port) = inspector_port {
+            Session::attach_to_owned_inspector(launch, port, mapping, sources, self.terminals.clone()).await?
+        } else {
+            Session::attach_to_owned_process(launch, process_id, mapping, &[], sources, self.terminals.clone()).await?
+        };
         self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), output, None).await
     }
 
@@ -936,7 +939,7 @@ mod tests {
         let ownership = Arc::new(());
         let live_runner = Arc::downgrade(&ownership);
         let result = registry.attach_runner(
-            launch, std::num::NonZeroU32::new(1).unwrap(), ownership, None, mapping, &[], None,
+            launch, std::num::NonZeroU32::new(1).unwrap(), None, ownership, None, mapping, &[], None,
         ).await;
         assert!(result.is_err());
         assert!(live_runner.upgrade().is_none());

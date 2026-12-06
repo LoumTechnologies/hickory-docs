@@ -1043,6 +1043,7 @@ enum Startup {
     Launch,
     OwnedProcess(std::num::NonZeroU32),
     OwnedJvm,
+    OwnedInspector,
     ExternalAttach,
 }
 
@@ -1080,6 +1081,20 @@ impl Session {
         Self::start_workspace(
             launch, mapping, breakpoints, sources, terminals, Startup::OwnedProcess(process_id),
         ).await
+    }
+
+    pub async fn attach_to_owned_inspector(
+        mut launch: Launch,
+        port: std::num::NonZeroU16,
+        mapping: Arc<Mapping>,
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        launch.extra["request"] = json!("attach");
+        launch.extra["address"] = json!("127.0.0.1");
+        launch.extra["port"] = json!(port.get());
+        launch.extra["continueOnAttach"] = json!(true);
+        Self::start_workspace(launch, mapping, &[], sources, terminals, Startup::OwnedInspector).await
     }
 
     async fn start_workspace(
@@ -1310,7 +1325,7 @@ impl Session {
                 launch_args["processId"] = json!(process_id.get());
                 "attach"
             }
-            Startup::OwnedJvm | Startup::ExternalAttach => "attach",
+            Startup::OwnedJvm | Startup::OwnedInspector | Startup::ExternalAttach => "attach",
         };
         adapter
             .notify(request, launch_args)

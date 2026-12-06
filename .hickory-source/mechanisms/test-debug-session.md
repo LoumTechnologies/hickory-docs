@@ -82,6 +82,12 @@ file and case-sensitive name filter using the same native selection as Run.
 Putting the bootstrap and Jest cache in the private runtime preserves the
 user's project layout.
 
+Vitest runs the selected specification in one Node fork. A private setup
+file opens a loopback inspector on a dynamic port and waits for the debugger
+before user setup and test bodies execute. The engine accepts the handoff
+only while the reported worker belongs to its runner's process group. The
+same runner lifetime delivers output and owns cleanup on Continue or Stop.
+
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
     registry: &Registry,
@@ -130,17 +136,32 @@ pub(crate) async fn start_test_with_sources(
     // remains based on the selected runtime target, not Markdown input.
     let host_target = launch.workspace.join(&launch.target);
     let adapter = hick_dap::adapter_for(&host_target, &launch.workspace)?;
-    if let Some(hick_plugins::testing::TestDebugPreparation::JestPackage { manifest, spec }) = &plan.preparation {
-        anyhow::ensure!(scratch.is_none(), "Jest test Debug requires a saved physical project");
-        let (admitted, hash) = launch.runtime_manifest.as_ref().context("Missing admitted Jest package manifest")?;
+    #[cfg(unix)]
+    let mut node_runner = None;
+    if let Some(hick_plugins::testing::TestDebugPreparation::NodeTestPackage { manifest, spec, inspector_worker }) = &plan.preparation {
+        anyhow::ensure!(scratch.is_none(), "Node test Debug requires a saved physical project");
+        let (admitted, hash) = launch.runtime_manifest.as_ref().context("Missing admitted Node package manifest")?;
         anyhow::ensure!(root.join(admitted) == *manifest && spec["manifest_hash"] == hash.as_str(),
-            "The Jest package manifest changed after admission");
+            "The Node test package manifest changed after admission");
         let runtime = tempfile::tempdir()?;
-        let entry = runtime.path().join("jest-debug.mjs");
+        let entry = runtime.path().join("node-test-debug.mjs");
         std::fs::write(&entry, hick_plugins::testing::JAVASCRIPT_TEST_DRIVER)?;
         let mut spec = spec.clone();
         spec["artifacts"] = serde_json::json!(runtime.path());
-        plan.launch["args"] = serde_json::json!([spec.to_string()]);
+        if *inspector_worker {
+            #[cfg(unix)]
+            {
+                let record = runtime.path().join("vitest-inspector.json");
+                spec["worker_record"] = serde_json::json!(record);
+                let mut command = tokio::process::Command::new("node");
+                command.current_dir(&plan.cwd).arg(&entry).arg(spec.to_string());
+                node_runner = Some(PendingRunner::start(command, Some(&record)).await?);
+            }
+            #[cfg(not(unix))]
+            anyhow::bail!("Vitest worker Debug requires a Unix runner");
+        } else {
+            plan.launch["args"] = serde_json::json!([spec.to_string()]);
+        }
         plan.program = entry;
         scratch = Some(runtime);
     }
@@ -257,7 +278,7 @@ pub(crate) async fn start_test_with_sources(
     };
     let mapping = Arc::new(mapping);
     #[cfg(unix)]
-    if let Some(runner) = dotnet_runner {
+    if let Some(runner) = dotnet_runner.or(node_runner) {
         return runner.attach(registry, runtime, mapping, sources, scratch).await;
     }
     let (session, statuses) = registry.start_runtime(runtime, mapping, &[], sources).await?;
@@ -682,7 +703,7 @@ async fn prepare_dotnet_runner(
     let mut runner = tokio::process::Command::new(&argv[0]);
     runner.args(&argv[1..]).current_dir(project.parent().context(".NET project directory unavailable")?)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
-    PendingRunner::start(runner).await
+    PendingRunner::start(runner, None).await
 }
 
 #[cfg(unix)]
@@ -770,10 +791,11 @@ async fn prepare_dotnet_argv(
 #[cfg(unix)]
 struct PendingRunner {
     host: std::num::NonZeroU32,
+    inspector_port: Option<std::num::NonZeroU16>,
     acknowledgement: tokio::process::ChildStdin,
     child: TestProcess,
-    protocol: tokio::io::BufReader<tokio::process::ChildStdout>,
-    stderr: tokio::task::JoinSet<()>,
+    protocol: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    streams: tokio::task::JoinSet<()>,
     transcript: crate::debug_sessions::RunnerOutput,
 }
 
@@ -804,7 +826,7 @@ fn vstest_output(line: String) -> BuildOutput {
 
 #[cfg(unix)]
 impl PendingRunner {
-    async fn start(mut command: tokio::process::Command) -> Result<Self> {
+    async fn start(mut command: tokio::process::Command, record_path: Option<&Path>) -> Result<Self> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt};
         command
             .stdin(std::process::Stdio::piped())
@@ -815,40 +837,72 @@ impl PendingRunner {
         let mut child = command.spawn().context("Could not start the test runner helper")?;
         let pid = child.id().context("Test runner helper process ID missing")?;
         let acknowledgement = child.stdin.take().context("Test runner input unavailable")?;
-        let mut protocol = tokio::io::BufReader::new(
+        let mut protocol = Some(tokio::io::BufReader::new(
             child.stdout.take().context("Test runner output unavailable")?,
-        );
+        ));
         let mut errors = tokio::io::BufReader::new(
             child.stderr.take().context("Test runner error output unavailable")?,
         );
         let mut child = TestProcess { child, pid };
         let transcript = crate::debug_sessions::RunnerOutput::default();
         let captured = transcript.clone();
-        let mut stderr = tokio::task::JoinSet::new();
-        stderr.spawn(async move {
+        let mut streams = tokio::task::JoinSet::new();
+        streams.spawn(async move {
             forward_runner_output(&mut errors, &captured, BuildOutput::Err).await;
         });
         let mut record = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(40),
-            (&mut protocol).take(1024).read_until(b'\n', &mut record),
-        )
-        .await
-        .context("The test runner did not report an attachable host in time")??;
-        anyhow::ensure!(
-            record.ends_with(b"\n"),
-            "The test runner exited or returned an oversized attach record"
-        );
+        if let Some(path) = record_path {
+            let mut stdout = protocol.take().unwrap();
+            let captured = transcript.clone();
+            streams.spawn(async move {
+                forward_runner_output(&mut stdout, &captured, BuildOutput::Out).await;
+            });
+            record = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                loop {
+                    match std::fs::File::open(path) {
+                        Ok(file) => {
+                            use std::io::Read;
+                            let mut data = Vec::new();
+                            file.take(1025).read_to_end(&mut data)?;
+                            anyhow::ensure!(data.len() <= 1024, "Oversized inspector handoff");
+                            return Ok(data);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    if child.child.try_wait()?.is_some() {
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                            while streams.join_next().await.is_some() {}
+                        }).await;
+                        let output = transcript.take().into_iter().filter_map(|row| match row {
+                            BuildOutput::Out(text) | BuildOutput::Err(text) => Some(text),
+                            _ => None,
+                        }).collect::<Vec<_>>().join("\n");
+                        anyhow::bail!("The test runner exited before opening its worker inspector\n{output}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }).await.context("The test worker did not open its inspector in time")??;
+        } else {
+            let reader = protocol.as_mut().unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(40),
+                reader.take(1024).read_until(b'\n', &mut record),
+            ).await.context("The test runner did not report an attachable host in time")??;
+            anyhow::ensure!(record.ends_with(b"\n"), "The test runner exited or returned an oversized attach record");
+        }
         #[derive(serde::Deserialize)]
         #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
         enum Record {
             Attach {
                 #[serde(rename = "processId")]
                 process_id: std::num::NonZeroU32,
+                port: Option<std::num::NonZeroU16>,
             },
         }
-        let Record::Attach { process_id } = serde_json::from_slice(&record)
+        let Record::Attach { process_id, port } = serde_json::from_slice(&record)
             .context("The test runner returned an invalid attach record")?;
+        anyhow::ensure!(record_path.is_some() == port.is_some(), "Unexpected inspector handoff");
         let host = i32::try_from(process_id.get()).context("Test host process ID out of range")?;
         let group = i32::try_from(pid).context("Test runner process group out of range")?;
         anyhow::ensure!(
@@ -858,8 +912,9 @@ impl PendingRunner {
         );
         Ok(Self {
             host: process_id,
+            inspector_port: port,
             acknowledgement,
-            child, protocol, stderr, transcript,
+            child, protocol, streams, transcript,
         })
     }
 
@@ -872,26 +927,30 @@ impl PendingRunner {
         scratch: Option<tempfile::TempDir>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         use tokio::io::AsyncWriteExt;
-        let Self { host, mut acknowledgement, mut child, mut protocol, mut stderr, transcript } = self;
+        let Self { host, inspector_port, mut acknowledgement, mut child, protocol, mut streams, transcript } = self;
         anyhow::ensure!(
             child.child.try_wait()?.is_none()
                 && unsafe { libc::getpgid(i32::try_from(host.get())?) }
                     == i32::try_from(child.pid)?,
             "The test host left its runner before debugger configuration"
         );
+        if let Some(mut protocol) = protocol {
+            let captured = transcript.clone();
+            streams.spawn(async move {
+                forward_runner_output(&mut protocol, &captured, vstest_output).await;
+            });
+        }
         let captured = transcript.clone();
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
-            let (_, status) = tokio::join!(
-                forward_runner_output(&mut protocol, &captured, vstest_output),
-                child.child.wait(),
-            );
-            let _ = stderr.join_next().await;
+            let (status, ()) = tokio::join!(child.child.wait(), async {
+                while streams.join_next().await.is_some() {}
+            });
             captured.finish(status.ok().and_then(|status| status.code()).map(i64::from));
         });
         let lifetime = RunnerLifetime { _tasks: tasks, transcript: transcript.clone() };
-        let result = registry.attach_runner(launch, host, lifetime, Some(transcript), mapping, sources, scratch).await?;
-        if let Err(error) = acknowledgement.write_all(b"attached\n").await {
+        let result = registry.attach_runner(launch, host, inspector_port, lifetime, Some(transcript), mapping, sources, scratch).await?;
+        if inspector_port.is_none() && let Err(error) = acknowledgement.write_all(b"attached\n").await {
             registry.reap(&result.0).await;
             return Err(error).context("The runner ended before debugger acknowledgement");
         }
@@ -914,11 +973,20 @@ mod owned_runner_witness {
     async fn live_jest_debug_stops_in_the_selected_file_and_keeps_literal_filter() {
         let workspace = PathBuf::from(std::env::var_os("HICK_JEST_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
         for (path, receipt) in [("selected.test.cjs", "selected-ran"), ("selected.test.ts", "typescript-ran")] {
-            jest_test_debug(&workspace, path, receipt).await;
+            node_test_debug(&workspace, path, receipt, "jest").await;
         }
     }
 
-    async fn jest_test_debug(workspace: &Path, path: &str, receipt: &str) {
+    #[tokio::test]
+    #[ignore = "requires a Vitest fixture and the js-debug adapter"]
+    async fn live_vitest_debug_stops_in_the_selected_worker() {
+        let workspace = PathBuf::from(std::env::var_os("HICK_VITEST_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        for (path, receipt) in [("selected.test.mjs", "selected-ran"), ("selected.test.ts", "typescript-ran")] {
+            node_test_debug(&workspace, path, receipt, "vitest").await;
+        }
+    }
+
+    async fn node_test_debug(workspace: &Path, path: &str, receipt: &str, framework: &str) {
         use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
         let document = workspace.join(path);
         let source = std::fs::read_to_string(&document).unwrap();
@@ -932,7 +1000,7 @@ mod owned_runner_witness {
         };
         let admission = crate::serve::test_debug::admit(workspace, &request).unwrap();
         assert!(admission.plan.available, "{:?}", admission.plan.reason);
-        assert_eq!(admission.plan.framework, "jest");
+        assert_eq!(admission.plan.framework, framework);
         assert_eq!(admission.launch.runtime_manifest.as_ref().unwrap().0, "package.json");
         let sources = [hick_dap::SourceBreakpoints {
             source: String::new(), source_hash: None, document,
@@ -947,6 +1015,11 @@ mod owned_runner_witness {
         let result = continue_selected_test(&registry, workspace, &id, &live, stop).await;
         assert!(result.iter().any(|event| matches!(event, crate::serve::debug_bridge::Response::Finished { .. })),
             "{}", serde_json::to_string(&result).unwrap());
+        if framework == "vitest" {
+            assert!(result.iter().any(|event| matches!(event,
+                crate::serve::debug_bridge::Response::Finished { exit_code: Some(0), .. })),
+                "{}", serde_json::to_string(&result).unwrap());
+        }
         assert!(workspace.join(receipt).is_file());
         assert!(!workspace.join("sibling-ran").exists());
         assert!(registry.is_empty().await);
@@ -1142,7 +1215,7 @@ mod owned_runner_witness {
     async fn an_attach_record_cannot_name_the_runner_itself() {
         let mut command = tokio::process::Command::new("sh");
         command.args(["-c", r#"printf '{"kind":"attach","processId":%s}\n' "$$"; read -r line"#]);
-        let result = PendingRunner::start(command).await;
+        let result = PendingRunner::start(command, None).await;
         let error = result.err().expect("self PID refused");
         assert!(error.to_string().contains("own process group"), "{error}");
     }

@@ -25,8 +25,34 @@ async function runNative(file,pattern,directory,coverage){
   assertProject();const child=spawnSync(process.execPath,argv,{cwd:spec.project,encoding:'utf8',maxBuffer:16*1024*1024});process.stdout.write(child.stdout||'');process.stderr.write(child.stderr||'');if(child.error||![0,1].includes(child.status))throw Error('Native Jest process unavailable: '+(child.error||child.status));
  }else if(spec.provider==='vitest'){
   const {createVitest}=await import(pathToFileURL(require.resolve('vitest/node')).href);
-  const ctx=await createVitest('test',{watch:false,run:true,cache:false,reporters:coverage?['json']:['default','json'],outputFile:result,testNamePattern:pattern,coverage:coverage?{enabled:true,reporter:['json'],reportsDirectory:directory,clean:false,cleanOnRerun:false,reportOnFailure:true}:{enabled:false}},{cacheDir:path.join(directory,'vite-cache')});
-  try{await ctx.init();assertProject();const matches=(await ctx.globTestSpecifications()).filter(item=>fs.realpathSync(item.moduleId)===file);if(matches.length!==1)throw Error('Source selection requires one qualified Vitest specification');await ctx.runTestSpecifications(matches,true);}finally{await ctx.close();}
+  const debugging=spec.mode==='debug';
+  const workerOptions=debugging?{pool:'forks',maxWorkers:1,fileParallelism:false,testTimeout:0,inspect:false,inspectBrk:false,sequence:{setupFiles:'list'}}:{};
+  const ctx=await createVitest('test',{...workerOptions,watch:false,run:true,cache:false,reporters:coverage?['json']:['default','json'],outputFile:result,testNamePattern:pattern,coverage:coverage?{enabled:true,reporter:['json'],reportsDirectory:directory,clean:false,cleanOnRerun:false,reportOnFailure:true}:{enabled:false}},{cacheDir:path.join(directory,'vite-cache')});
+  try{
+   await ctx.init();assertProject();
+   const matches=(await ctx.globTestSpecifications()).filter(item=>fs.realpathSync(item.moduleId)===file);
+   if(matches.length!==1)throw Error('Source selection requires one qualified Vitest specification');
+   if(debugging){
+    const config=matches[0].project.config;
+    if(config.browser?.enabled||config.pool!=='forks')throw Error('Vitest Debug requires a Node fork worker');
+    const setup=path.join(directory,'inspect-worker.mjs');
+    const record=JSON.stringify(spec.worker_record);
+    fs.writeFileSync(setup, [
+     "import { open, url, waitForDebugger } from 'node:inspector';",
+     "import { writeFileSync, renameSync } from 'node:fs';",
+     'const record = '+record+';',
+     "open(0, '127.0.0.1');",
+     'const port = Number(new URL(url()).port);',
+     "writeFileSync(record+'.tmp', JSON.stringify({kind:'attach',processId:process.pid,port}), {flag:'wx',mode:0o600});",
+     "renameSync(record+'.tmp', record);",
+     'waitForDebugger();',
+    ].join('\n'),{flag:'wx',mode:0o600});
+    config.setupFiles=[setup,...config.setupFiles];
+    source(file,spec.source_hash);
+    source(path.join(spec.project,'package.json'),spec.manifest_hash);
+   }
+   await ctx.runTestSpecifications(matches,true);
+  }finally{await ctx.close();}
  }else throw Error('Unsupported JavaScript test provider');
  return JSON.parse(fs.readFileSync(result,'utf8'));
 }
@@ -38,6 +64,15 @@ if(spec.mode==='discover'){
  const {createVitest}=await import(pathToFileURL(require.resolve('vitest/node')).href);
  const ctx=await createVitest('test',{watch:false,run:true,cache:false,reporters:['json'],outputFile:result,coverage:{enabled:false}},{cacheDir:path.join(directory,'vite-cache')});
  try{await ctx.init();assertProject();const collected=await ctx.collectTests(await ctx.globTestSpecifications());if(collected.unhandledErrors.length)throw Error('Native Vitest collection failed');await ctx.report('onFinished',ctx.state.getFiles(),collected.unhandledErrors);assertProject();const native=JSON.parse(fs.readFileSync(result,'utf8'));process.stdout.write('HICKORY_NATIVE_DISCOVERY_V1 '+JSON.stringify(native)+'\n');}finally{await ctx.close();}
+}else if(spec.mode==='debug'&&spec.provider==='vitest'){
+ const file=source(spec.file,spec.source_hash);
+ source(path.join(spec.project,'package.json'),spec.manifest_hash);
+ if(typeof spec.pattern!=='string'||!spec.pattern)throw Error('Choose a Vitest test name filter');
+ const native=await runNative(file,spec.pattern,spec.artifacts,false);
+ for(const suite of native.testResults||[])reportedSource(suite,file);
+ if(native.numPassedTests+native.numFailedTests===0&&native.success!==false)throw Error('No Vitest tests executed for the selected file and name filter');
+ process.exitCode=native.success===false||native.numFailedTestSuites>0||native.numFailedTests>0?1:0;
+ assertProject();
 }else if(spec.mode==='debug'){
  const file=source(spec.file,spec.source_hash);
  const manifest=path.join(spec.project,'package.json');

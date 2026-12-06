@@ -162,7 +162,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         .and_then(|result| result.as_ref().ok()).cloned();
     if scan.debug_state.is_some() && provider.as_ref().is_ok_and(|plan| {
         matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::Jvm { .. }
-            | hick_plugins::testing::TestDebugPreparation::JestPackage { .. }))
+            | hick_plugins::testing::TestDebugPreparation::NodeTestPackage { .. }))
     }) {
         return Err(ApiError::unprocessable("This test debugger currently requires a saved physical project"));
     }
@@ -171,7 +171,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         let manifest = match &plan.preparation {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
             Some(TestDebugPreparation::GoPackage { manifest, .. }) => Some((manifest.clone(), true)),
-            Some(TestDebugPreparation::JestPackage { manifest, .. }) => Some((manifest.clone(), true)),
+            Some(TestDebugPreparation::NodeTestPackage { manifest, .. }) => Some((manifest.clone(), true)),
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
             Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom, wrapper_inputs }, .. }) => {
                 for path in wrapper_inputs.iter().flatten() {

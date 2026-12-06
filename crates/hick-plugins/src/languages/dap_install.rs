@@ -17,15 +17,15 @@ pub static TYPESCRIPT: Installer = Installer {
     language: "typescript",
     tool: "curl",
     package: "js-debug",
-    // Nothing to run: an archive install builds its command from the
-    // matching asset below.
+    // Give the unpacked CommonJS bundle its own package boundary. An ESM
+    // workspace would otherwise determine the format of the bundle's .js files.
     //
     // This was `npm install @vscode/js-debug`, which 404s and always
     // has: the package is not published to npm. `hick dap install
     // typescript` therefore failed on every machine, for as long as it
     // existed, while `hick lang` reported JavaScript and TypeScript as
     // having a debugger one command away.
-    command: "",
+    command: r#"if [ ! -e {prefix}/js-debug/package.json ] && [ ! -L {prefix}/js-debug/package.json ]; then (set -C; printf '%s\n' '{"type":"commonjs","private":true}' > {prefix}/js-debug/package.json); fi"#,
     assets: JS_DEBUG,
     reason: "the Node debugger VS Code ships, usable outside it",
 };

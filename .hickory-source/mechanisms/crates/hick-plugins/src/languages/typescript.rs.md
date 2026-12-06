@@ -172,23 +172,22 @@ pub(super) fn test_debug_command(
  use crate::testing::{TestDebugCommand, TestDebugPreparation};
  use sha2::{Digest, Sha256};
  if name.is_empty() {
-     return Err("Choose a Jest test name filter to debug".into());
+     return Err("Choose a test name filter to debug".into());
  }
  let (cwd, rel, mut spec) = native_test_selection(root, file, name)?;
- if spec["provider"] != "jest" {
-     return Err("This test runner has no in-process debugger recipe. Jest is supported.".into());
- }
+ let inspector_worker = spec["provider"] == "vitest";
+ let framework = if inspector_worker { "vitest" } else { "jest" };
  let manifest = cwd.join("package.json");
  let (_, saved) = crate::read_project_manifest(root, &manifest).map_err(|error| format!("{error:#}"))?;
  spec["mode"] = serde_json::json!("debug");
  spec["manifest_hash"] = serde_json::json!(format!("{:x}", Sha256::digest(saved.as_bytes())));
  Ok(TestDebugCommand {
-     title: format!("Debug Jest test name filter: {name} · {rel}"),
+     title: format!("Debug {framework} test name filter: {name} · {rel}"),
      cwd,
      program: file.to_owned(),
      launch: serde_json::json!({"sourceMaps": true, "autoAttachChildProcesses": false}),
-     framework: "jest",
-     preparation: Some(TestDebugPreparation::JestPackage { manifest, spec }),
+     framework,
+     preparation: Some(TestDebugPreparation::NodeTestPackage { manifest, spec, inspector_worker }),
  })
 }
 </storycode:copy>

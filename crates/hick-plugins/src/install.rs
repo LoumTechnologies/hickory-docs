@@ -12,7 +12,7 @@ pub struct Installer {
     pub package: &'static str,
     /// The shell command, with `{prefix}` replaced by the install directory.
     ///
-    /// Empty when this installs from [`Installer::assets`] instead.
+    /// With an archive, an optional setup command runs after verified extraction.
     pub command: &'static str,
     /// Prebuilt archives, one per platform, when the tool is not published
     /// through any package manager.

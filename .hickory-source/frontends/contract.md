@@ -1861,6 +1861,9 @@ In saved JavaScript and TypeScript projects declaring Jest, Test Debug uses
 the project runner in-band, with an exact file and case-sensitive source name
 filter. It uses the same Node debugger and source-map handling as ordinary
 JavaScript debugging.
+Vitest Test Debug uses the same saved-file selection and source mapping. It
+attaches to one Node fork through a private, dynamically allocated loopback
+inspector and retains the runner's transcript and exit status.
 An earlier C# attempt correctly refused a recognized xUnit candidate
 because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target

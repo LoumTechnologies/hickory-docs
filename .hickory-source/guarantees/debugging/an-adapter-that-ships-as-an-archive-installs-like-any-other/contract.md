@@ -299,6 +299,7 @@ pub fn install(catalogue: &Catalogue, root: &Path, language: &str) -> Result<Pat
     std::fs::create_dir_all(&prefix).with_context(|| format!("creating {}", prefix.display()))?;
 
     let command = match asset_for(installer) {
+        Some(asset) if !installer.command.is_empty() => format!("{} && {}", asset_command(asset), installer.command),
         Some(asset) => asset_command(asset),
         None => installer.command.to_string(),
     }
