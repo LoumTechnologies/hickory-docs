@@ -1529,7 +1529,11 @@ try {
           const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
           const row = dialog.locator("summary").filter({ hasText: request.test });
           await row.click();
-          await row.locator("..").getByRole("button", { name: `Open source line ${request.line}`, exact: true }).click();
+          const link = row.locator("..").getByRole("button", {
+            name: request.line === undefined ? /^Open source line \d+$/ : `Open source line ${request.line}`, exact: true,
+          });
+          value = Number((await link.innerText()).split(" ").at(-1));
+          await link.click();
           await dialog.waitFor({ state: "detached" });
           await editor(request.path).waitFor();
           break;

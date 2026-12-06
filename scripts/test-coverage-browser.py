@@ -267,18 +267,74 @@ public class MoreCases {
     return path, source
 
 
-def check_vstest_solution(driver, fixture, root, path, source, size):
-    for name, declaration in [
-        ("App.Positive", "    [Fact] public void Positive()"),
-        ("MoreCases.Additional", "    [Fact] public void Additional()"),
-    ]:
+def prepare_mixed_vstest_solution(root):
+    path = "Tests.md"
+    source = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Mixed solution\n'
+    projects = []
+    fixture_rows = [
+        ("FSharp", "fs", """module FSharpChecks
+open Xunit
+[<Fact>]
+let Chosen () = System.IO.File.AppendAllText(__EVENTS__, "fsharp")
+"""),
+        ("VisualBasic", "vb", """Imports Xunit
+Public Class VisualBasicChecks
+    <Fact>
+    Public Sub Chosen()
+        System.IO.File.AppendAllText(__EVENTS__, "vb")
+    End Sub
+End Class
+"""),
+    ]
+    for name, extension, code in fixture_rows:
+        folder = root/name
+        folder.mkdir()
+        filename = f"Checks.{extension}"
+        text = code.replace("__EVENTS__", json.dumps(str(root/"case-events.log")))
+        (folder/filename).write_text(text)
+        source += f'<h:file path="{name}/{filename}">\n{text}</h:file>\n'
+        manifest = f"{name}.{extension}proj"
+        compile_item = f'<Compile Include="{filename}" />' if extension == "fs" else ""
+        (folder/manifest).write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace></RootNamespace>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    {compile_item}
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.1" />
+  </ItemGroup>
+</Project>
+""")
+        projects.append(f'<Project Path="{name}/{manifest}"/>')
+    source += "</h:doc>\n"
+    (root/path).write_text(source)
+    (root/"Cases.slnx").write_text("<Solution>" + "".join(projects) + "</Solution>")
+    (root/"global.json").write_text('{"sdk":{"version":"10.0.401","rollForward":"disable"}}')
+    return path, source
+
+
+def check_vstest_solution(driver, fixture, root, path, source, size, mixed=False):
+    cases = [
+        ("fsharp", "FSharpChecks.Chosen", "let Chosen ()", 0),
+        ("vb", "VisualBasicChecks.Chosen", "    Public Sub Chosen()", 1),
+    ] if mixed else [
+        ("csharp", "App.Positive", "    [Fact] public void Positive()", 0),
+        ("csharp", "MoreCases.Additional", "    [Fact] public void Additional()", 0),
+    ]
+    for language, name, declaration, body_lines in cases:
         driver.act("coverage-open")
-        listing = driver.act("coverage-discover", language="csharp", test=name)
-        assert "discovered · App.Positive" in listing and "discovered · MoreCases.Additional" in listing, listing
+        listing = driver.act("coverage-discover", language=language, test=name)
+        assert all(f"discovered · {case[1]}" in listing for case in cases), listing
         offset = source.index(declaration)
-        line = source[:offset].count("\n") + 1
-        driver.act("coverage-case-source", path=path, line=line, test=f"discovered · {name}")
-        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+        first_line = source[:offset].count("\n") + 1
+        line = driver.act("coverage-case-source", path=path, test=f"discovered · {name}")
+        assert first_line <= line <= first_line + body_lines, (name, line, first_line)
+        expected = sum(map(len, source.splitlines(keepends=True)[:line - 1]))
+        fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], expected)
         assert driver.act("editor-is-retained", path=path)
         assert driver.act("editor-size", path=path) == size
         assert not (root/"case-events.log").exists(), "Solution discovery ran test bodies"
@@ -435,9 +491,12 @@ def main():
         go = "--go" in sys.argv
         dotnet = "--dotnet" in sys.argv
         dotnet_solution = "--dotnet-solution" in sys.argv
+        dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
         if pytest:
             path, source = prepare_pytest_coverage(root)
+        elif dotnet_mixed:
+            path, source = prepare_mixed_vstest_solution(root)
         elif dotnet_solution:
             path, source = prepare_vstest_solution(root)
         elif dotnet:
@@ -466,8 +525,8 @@ def main():
             if pytest:
                 check_pytest_discovery(driver, fixture, root, path, source, size)
                 return
-            if dotnet_solution:
-                check_vstest_solution(driver, fixture, root, path, source, size)
+            if dotnet_solution or dotnet_mixed:
+                check_vstest_solution(driver, fixture, root, path, source, size, mixed=dotnet_mixed)
                 return
             if dotnet:
                 check_vstest_coverage(driver, fixture, root, path, source, size)
