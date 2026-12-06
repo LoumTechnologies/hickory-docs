@@ -80,7 +80,7 @@ pub static PLUGIN: Plugin = Plugin {
             }),
         },
         Interface::ProjectCoverage {
-            language: |path| match manifest_extension(path) {
+            language: |path, _| match manifest_extension(path) {
                 "sln" | "slnx" | "slnf" | "csproj" => Some("csharp"),
                 "fsproj" => Some("fsharp"),
                 "vbproj" => Some("vb"),

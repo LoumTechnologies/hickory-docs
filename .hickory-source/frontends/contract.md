@@ -149,9 +149,13 @@ For VSTest with Coverlet, open the coverage panel from a saved .NET project,
 solution, or solution filter, or enter its manifest path.
 **Tests and coverage** in Projects opens the panel for that manifest while
 keeping the current editor in place on browser, Apple, and Android.
-The project provider supplies the runner language and the scope. For a Ruby
-`Gemfile`, the action opens coverage for its containing directory. Opening from a manifest chooses the .NET runner and keeps the requested test scope even
-in a folder with multiple projects. A retained run records the manifest
+The project provider supplies the runner language and the scope. Ruby
+`Gemfile` and PHP `composer.json` coverage open the containing directory.
+PHP offers the action when the saved Composer manifest declares PHPUnit and
+its Test action uses PHPUnit directly. Projects with a custom Composer test
+script keep that script's Test action.
+Opening from a .NET manifest keeps the requested test scope even in a folder
+with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same
 manifest and requires a fresh run if its saved text changed.
 When several test projects return complete VSTest and Coverlet results,

@@ -13,7 +13,7 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["Gemfile"],
         },
         Interface::ProjectCoverage {
-            language: |path| (path.file_name().and_then(|name| name.to_str()) == Some("Gemfile")).then_some("ruby"),
+            language: |path, _| (path.file_name().and_then(|name| name.to_str()) == Some("Gemfile")).then_some("ruby"),
             scope: ProjectCoverageScope::Directory,
         },
         Interface::ProjectMembers {

@@ -68,6 +68,10 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ScriptRunner { extensions: &["php"], command: script_command },
         Interface::TestCoverage(CoverageProvider::PhpunitCobertura),
+        Interface::ProjectCoverage {
+            language: phpunit_project_coverage_language,
+            scope: ProjectCoverageScope::Directory,
+        },
         Interface::TestRunner {
             plan: phpunit_command,
             detect: Some(testing::candidates::phpunit),
@@ -230,9 +234,21 @@ fn composer_declares_test_script(saved: &ComposerManifest) -> bool {
         .is_some_and(|scripts| !scripts.is_empty() && scripts.iter().all(nonempty))
 }
 
+fn composer_declares_phpunit(saved: &ComposerManifest) -> bool {
+    saved.require_dev.contains_key("phpunit/phpunit") || saved.require.contains_key("phpunit/phpunit")
+}
+
 fn php_has_test_suite(source: &str) -> bool {
-    serde_json::from_str::<ComposerManifest>(source).is_ok_and(|saved| composer_declares_test_script(&saved)
-        || saved.require_dev.contains_key("phpunit/phpunit") || saved.require.contains_key("phpunit/phpunit"))
+    serde_json::from_str::<ComposerManifest>(source).is_ok_and(|saved|
+        composer_declares_test_script(&saved) || composer_declares_phpunit(&saved))
+}
+
+fn phpunit_project_coverage_language(path: &Path, source: Option<&str>) -> Option<&'static str> {
+    if path.file_name()?.to_str()? != "composer.json" {
+        return None;
+    }
+    let saved: ComposerManifest = serde_json::from_str(source?).ok()?;
+    (composer_declares_phpunit(&saved) && !composer_declares_test_script(&saved)).then_some("php")
 }
 
 fn php_test_suite(manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
@@ -567,6 +583,11 @@ mod tests {
         let launch = |hash: &str| project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Test);
         let reading = project_membership(&root, manifest).unwrap();
         assert!(reading.can_test && launch(&reading.manifest_hash).is_err());
+        assert_eq!(reading.coverage, Some(ProjectCoverageTarget {
+            path: "project with spaces".into(),
+            language: "php",
+        }));
+        assert!(project_coverage_target(manifest, None).is_none());
         std::fs::write(&runner, "<?php").unwrap();
         let phpunit = launch(&reading.manifest_hash).unwrap();
         assert_eq!(phpunit.cwd, cwd);
@@ -577,6 +598,8 @@ mod tests {
         std::fs::write(&file, scripts.to_string()).unwrap();
         assert!(launch(&reading.manifest_hash).is_err());
         let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_test);
+        assert!(reading.coverage.is_none());
         let composer = launch(&reading.manifest_hash).unwrap();
         assert_eq!(composer.cwd, cwd);
         assert_eq!(composer.argv, ["composer", "run-script", "--no-interaction", "--no-plugins", "test"]);

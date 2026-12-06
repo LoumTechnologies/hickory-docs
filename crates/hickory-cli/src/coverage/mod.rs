@@ -141,7 +141,7 @@ fn config(project: &Path) -> Result<Config> {
 // existing runner selection.
 fn dotnet_manifest(request: &Request) -> Option<&str> {
     if !uses_vstest_coverlet(&request.language) { return None; }
-    let target = hick_plugins::project_coverage_target(Path::new(&request.path))?;
+    let target = hick_plugins::project_coverage_target(Path::new(&request.path), None)?;
     (target.path == request.path && uses_vstest_coverlet(target.language)).then_some(request.path.as_str())
 }
 

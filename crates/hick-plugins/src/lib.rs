@@ -241,7 +241,7 @@ pub enum Interface {
         edit: Option<ProjectMembershipEditor>,
     },
     ProjectCoverage {
-        language: fn(&Path) -> Option<&'static str>,
+        language: fn(&Path, Option<&str>) -> Option<&'static str>,
         scope: ProjectCoverageScope,
     },
     ProjectPackages {
@@ -1172,9 +1172,11 @@ pub struct ProjectCoverageTarget {
     pub language: &'static str,
 }
 
-pub fn project_coverage_target(manifest: &Path) -> Option<ProjectCoverageTarget> {
+/// Resolve a coverage route with the saved manifest text when available.
+/// A route that needs to inspect its configuration can decline path-only lookup.
+pub fn project_coverage_target(manifest: &Path, source: Option<&str>) -> Option<ProjectCoverageTarget> {
     let mut providers = project_readers(|entry| match entry {
-        Interface::ProjectCoverage { language, scope } => Some((language(manifest)?, *scope)),
+        Interface::ProjectCoverage { language, scope } => Some((language(manifest, source)?, *scope)),
         _ => None,
     });
     let (language, scope) = providers.next()?;
@@ -1241,7 +1243,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_publish: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Publish, source).is_some()),
         can_pack: pack.is_some(),
         can_test: test.is_some(),
-        coverage: test.and_then(|_| project_coverage_target(relative)),
+        coverage: test.and_then(|_| project_coverage_target(relative, Some(source))),
         can_analyze: analyze.is_some(),
         analyze_configurations: analyze.and_then(|entry| entry.configurations)
             .map(|read| read(root, &path, source)).transpose()?,
