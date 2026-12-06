@@ -447,7 +447,8 @@ pub(super) fn compare_tests(root: &Path, selected: &Record, other: &Record) -> R
             continue;
         }
         let name = selected_case.or(other_case).and_then(|test| test.runner_name.as_deref()).unwrap_or(id);
-        changes.push(json!({"id":id,"name":name,"selected":selected_status,"other":other_status}));
+        changes.push(json!({"id":id,"name":name,"selected":selected_status,"other":other_status,
+            "other_has_source":other_case.is_some_and(|test| test.path.is_some())}));
     }
     Ok(json!({"kind":"tests","unchanged":unchanged,"changes":changes,
         "same_source":selected.identity.source_hashes == other.identity.source_hashes}))

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { coverageCall } from "./client";
 import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
 import type { CoverageComparison, CoverageDiscovery, CoverageRun, CoverageTestComparison } from "./types";
-import {coverageSourceNavigation,coverageLanguage,type CoverageSurfaceClient} from "./CoverageSurface";
+import {coverageSourceNavigation,coverageLanguage,type CoverageSourceNavigation,type CoverageSurfaceClient} from "./CoverageSurface";
 import { selectCoverage } from "./selection";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import "./coverage.css";
@@ -93,7 +93,9 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
     try {const value=await coverageCall<CoverageDiscovery>({action:"discover",path,language});if(current(id)&&inputs.current===basis){setCasePage(0);setDiscovered(value.tests);setConfig(value.metadata);setDiscovery(value.version===1?value:null);setSelected(null);selectedId.current=null;selectCoverage(null);}}
     catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
-  const comparisonBasis=useRef("");comparisonBasis.current=JSON.stringify([selected?.id,other,metric]);
+  const comparisonRevision = useRef(0);
+  const comparisonBasis=useRef("");
+  comparisonBasis.current=JSON.stringify([selected?.id,other,metric,comparisonRevision.current]);
   const compare=async()=>{
     const id=++ticket.current,basis=comparisonBasis.current;setPending(true);setError("");setComparison(null);setDifferenceLimit(casesPerPage);
     try {const value=await coverageCall<CoverageComparison | CoverageTestComparison>({action:"compare",id:selected?.id,other,metric});if(current(id)&&basis===comparisonBasis.current)setComparison(value);}
@@ -135,12 +137,32 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   const shownCases = matchedCases.slice(firstCaseIndex, firstCaseIndex + casesPerPage);
   const comparedCases = comparison && "kind" in comparison
     ? new Map(selected?.tests.map(test => [test.id, test])) : null;
-  const navigate=async(file:string,line:number|null)=>{
-    const id=++ticket.current;setPending(true);setError("");
+  const reveal = async (resolve: () => CoverageSourceNavigation | Promise<CoverageSourceNavigation>,
+    stillSelected = () => true) => {
+    const id = ++ticket.current;
+    const admitted = () => current(id) && stillSelected();
+    setPending(true);setError("");
     try {
-      const revealed=await client.navigate(coverageSourceNavigation(selected,file,line,discovery),()=>current(id));
-      if(revealed!==false&&current(id))closeSurface(true);
-    }catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
+      const location = await resolve();
+      if (!admitted()) return;
+      const revealed = await client.navigate(location, admitted);
+      if (revealed !== false && admitted()) closeSurface(true);
+    } catch (error) {
+      if (admitted()) setError(String(error));
+    } finally {
+      if (current(id)) setPending(false);
+    }
+  };
+  const navigate = (file: string, line: number | null) =>
+    reveal(() => coverageSourceNavigation(selected, file, line, discovery));
+  const navigateOtherCase = (caseId: string) => {
+    const basis = comparisonBasis.current;
+    return reveal(async () => {
+      const run = await coverageCall<CoverageRun>({action:"get", id:other});
+      const test = run.tests.find(test => test.id === caseId);
+      if (run.id !== other || !test?.path) throw new Error("Source for this test is unavailable in the other run.");
+      return coverageSourceNavigation(run, test.path, test.line);
+    }, () => comparisonBasis.current === basis);
   };
   return <div className={`coverage-backdrop${embedded?" coverage-embedded":""}`}><section className="coverage-panel" role="dialog" aria-label="Tests and code coverage" aria-modal={!embedded}>
     <header><h2>Tests &amp; code coverage</h2><button className="btn" onClick={()=>closeSurface()} aria-label="Close coverage">Close</button></header>
@@ -186,7 +208,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
         <button className="btn" onClick={() => {ticket.current++;setPending(false);selectedId.current=null;selectCoverage(null);}}>Clear editor coverage</button>
         <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void choose(selected.id); }}>Reload selected run</button>
         {selected.evidence ? <p><strong>{rows.filter(r => r.count > 0).length} / {rows.length} {selected.identity.collector==="go-coverprofile"?"block-start lines reached":"executable lines covered"}</strong>. {files.some(([, f]) => f.branches !== null) ? `${files.reduce((n, [, f]) => n + (f.branches?.filter(b => b.covered).length ?? 0), 0)} / ${files.reduce((n, [, f]) => n + (f.branches?.length ?? 0), 0)} identified branches covered in files with branch data.` : "Identified branch coverage unavailable; provider aggregates, if any, remain in the raw report."}</p> : <p>Coverage unavailable. This is not zero coverage.</p>}
-        <div className="coverage-controls"><label>Compare with<select aria-label="Compare with" value={other} onChange={e => {setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select aria-label="Metric" value={metric} onChange={e => {setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
+        <div className="coverage-controls"><label>Compare with<select aria-label="Compare with" value={other} onChange={e => {comparisonRevision.current++;setOther(e.target.value);setComparison(null);}}><option value="">Choose another run</option>{runs.filter(r => r.id !== selected.id).map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ")}</option>)}</select></label><label>Metric<select aria-label="Metric" value={metric} onChange={e => {comparisonRevision.current++;setMetric(e.target.value);setComparison(null);}}><option value="line">Line</option><option value="branch">Identified branch</option><option value="tests">Test outcomes</option></select></label><button className="btn" disabled={pending || !other} title={pending ? "An operation is already in progress." : !other ? "Choose another run." : undefined} onClick={() => { void compare(); }}>{metric === "tests" ? "Compare test outcomes" : "Compare compatible groups"}</button></div>
         {comparison && "kind" in comparison ? <div role="status">
           <p>{comparison.changes.length} case differences, {comparison.unchanged} unchanged.
             {!comparison.same_source && " The runs used different saved sources."}</p>
@@ -198,6 +220,9 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
                 {test?.path && <button className="coverage-link" disabled={pending}
                   aria-label={`Open selected source for ${change.name}`}
                   onClick={() => { if (test.path) void navigate(test.path, test.line); }}>Open selected source</button>}
+                {change.other_has_source && <button className="coverage-link" disabled={pending}
+                  aria-label={`Open other source for ${change.name}`}
+                  onClick={() => { void navigateOtherCase(change.id); }}>Open other source</button>}
               </li>;
             })}</ul>
             {comparison.changes.length > differenceLimit && <button className="btn"

@@ -69,13 +69,16 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
   selected.tests = [{id:"fixed",status:"passed",output:"",path:"app.py",line:1,labels:[]}];
   selected.mappings = {"app.py":{1:{path:"Tests.md",line:7}}};
   selected.identity.source_hashes["Tests.md"] = "b".repeat(64);
+  other.tests = [{id:"absent",status:"passed",output:"",path:"app.py",line:2,labels:[]}];
+  other.identity.source_hashes["app.py"] = "c".repeat(64);
+  let delayed: Promise<CoverageRun> | undefined;
   const surface = client(async body => {
     if (body.action === "list") return {runs:[selected, other]};
     if (body.action === "compare") return {kind:"tests",same_source:false,unchanged:1,changes:[
       {id:"fixed",name:"Fixed test",selected:"passed",other:"failed"},
-      {id:"absent",name:"Other test",selected:null,other:"passed"},
+      {id:"absent",name:"Other test",selected:null,other:"passed",other_has_source:true},
     ]};
-    return selected;
+    return body.id === other.id ? delayed ?? other : selected;
   });
   render(<CoveragePanel close={() => {}} client={surface} />);
   fireEvent.click(await screen.findByRole("button",{name:new RegExp(selected.id)}));
@@ -94,6 +97,19 @@ it("shows test recovery and unobserved cases across saved revisions", async () =
     expect.any(Function),
   ));
 
+  fireEvent.click(screen.getByRole("button",{name:"Open other source for Other test"}));
+  await waitFor(() => expect(surface.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({path:"app.py",line:2,sourceHash:"c".repeat(64),runId:other.id}),
+    expect.any(Function),
+  ));
+  const held = deferred<CoverageRun>();
+  delayed = held.promise;
+  surface.navigate.mockClear();
+  fireEvent.click(screen.getByRole("button",{name:"Open other source for Other test"}));
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"line"}});
+  fireEvent.change(screen.getByLabelText("Metric"),{target:{value:"tests"}});
+  await act(async () => { held.resolve(other); await held.promise; });
+  expect(surface.navigate).not.toHaveBeenCalled();
 });
 it("pages large runs and searches across the whole case list", async () => {
   const run = record("a");

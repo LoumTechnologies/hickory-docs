@@ -14,7 +14,7 @@ export interface CoverageRun {
 export interface CoverageComparison { shared: string[]; left_only: string[]; right_only: string[]; missed: string[]; denominator: number }
 export interface CoverageTestComparison {
   kind: "tests"; unchanged: number; same_source: boolean;
-  changes: {id: string; name: string; selected: string | null; other: string | null}[];
+  changes: {id: string; name: string; selected: string | null; other: string | null; other_has_source?: boolean}[];
 }
 export interface CoverageDiscovery {
   version:1;tests:CoverageRun["tests"];output:string;metadata:CoverageRun["metadata"];project:string;language:string;discovery:"runner"|"source";
