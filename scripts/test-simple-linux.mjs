@@ -15,6 +15,9 @@ const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
 const nativeRich = process.argv.includes("--native-rich-only");
+const dotnetProfile = process.argv.includes("--profile-dotnet-only");
+const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
+if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
 if (nativeRich) assert.ok(nativeEditor && !nativeRoom, "Native rich checks require the standalone Rust editor.");
 if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
@@ -29,10 +32,34 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = nativeRich ? "rich.md" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
-const fixture = nativeRich ? Buffer.from(richSource) : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
+const profileSource = [
+  "# Workload", '<hick:file path="app.py">', "def hot():", "    return 1",
+  "for _ in range(3):", "    hot()", "</hick:file>", "",
+].join("\n");
+const managedSource = [
+  "using System;",
+  "class App {",
+  "    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]",
+  "    static double Hot(int n) { double total = 0; for (int i = 0; i < n; i++) total += Math.Sqrt(i); return total; }",
+  "    static void Main(string[] args) {",
+  '        if (args.Length != 1 || args[0] != "heavy {run}") Environment.Exit(42);',
+  "        var time = System.Diagnostics.Stopwatch.StartNew();",
+  "        double total = 0; while (time.ElapsedMilliseconds < 700) total += Hot(10000);",
+  "        Console.WriteLine(total);",
+  "    }",
+  "}", "",
+].join("\n");
+const managedDocument = '# Workload\n<hick:file path="Program.cs">\n' + managedSource + "</hick:file>\n";
+if (dotnetProfile) {
+  await writeFile(join(project, "Program.cs"), managedSource);
+  await writeFile(join(project, "App.csproj"),
+    '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>' +
+    '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>');
+}
+const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource) : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
@@ -429,6 +456,97 @@ async function verifyNativeRoom(page) {
   }
 }
 
+async function verifyQtProfiler(page) {
+  const editor = page.locator('.cm-content[aria-label="Workload.md"]');
+  const position = page.getByLabel("Document status", { exact: true }).getByLabel("Editor position", { exact: true });
+  await expect(editor).toBeVisible();
+  await editor.evaluate(node => { node.dataset.qtProfilerWitness = "retained"; });
+  const bounds = await editor.boundingBox();
+
+  await menu(page, "View", "Performance profiles");
+  const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+  await panel.getByLabel("Project or saved file", { exact: true }).fill(file);
+  await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
+  await panel.getByRole("button", { name: "Profile saved Python confined", exact: true }).click();
+  await expect(panel.getByRole("heading", { name: "cpython-cprofile-v1 · completed · current source", exact: true }))
+    .toBeVisible({ timeout: 30000 });
+  const hotspot = panel.getByRole("button", { name: "hot · Workload.md:3", exact: true });
+  const filter = panel.getByLabel("Filter functions or source", { exact: true });
+  await filter.fill("hot");
+  const row = panel.getByRole("row").filter({ has: page.getByRole("button", { name: "hot · Workload.md:3", exact: true }) });
+  await expect(row.getByRole("cell", { name: "3 / 3", exact: true })).toBeVisible();
+  await hotspot.click();
+  await expect(panel).toHaveCount(0);
+  await expect(position).toHaveText("Ln 3, Col 1");
+  await expect(editor).toHaveAttribute("data-qt-profiler-witness", "retained");
+  assert.equal((await editor.boundingBox()).width, bounds.width);
+
+  await editor.press("Control+End");
+  await page.keyboard.insertText("# draft changed after capture");
+  await expect(editor).toContainText("# draft changed after capture");
+  await editor.press("Control+Home");
+  await expect(position).toHaveText("Ln 1, Col 1");
+  await menu(page, "Edit", "Search Everywhere");
+  const search = page.getByRole("dialog", { name: "Search Everywhere", exact: true });
+  await search.getByRole("combobox", { name: "Search scope", exact: true }).selectOption("action");
+  await search.getByRole("combobox", { name: "Search files, types, members and actions", exact: true })
+    .fill("Performance profiles");
+  await search.getByRole("option").filter({ hasText: "Performance profiles" }).click();
+  await panel.getByRole("navigation", { name: "Profile run history" })
+    .getByRole("button", { name: /confined-python · completed/ }).click();
+  await filter.fill("hot");
+  await hotspot.click();
+  await expect(panel).toHaveCount(0);
+  await page.locator("summary").filter({ hasText: /^View$/ }).click();
+  await expect(page.getByRole("status", { name: "Workspace status", exact: true }))
+    .toContainText("Source changed. Refresh the query before navigating.");
+  await expect(position).toHaveText("Ln 1, Col 1");
+  await expect(editor).toContainText("# draft changed after capture");
+  await expect(editor).toHaveAttribute("data-qt-profiler-witness", "retained");
+  assert.equal(await readFile(source, "utf8"), profileSource);
+  await assert.rejects(access(join(project, "app.py")), { code: "ENOENT" });
+  console.log("PASS: packaged Qt workspace profiles authored Python and protects edited source");
+}
+
+async function verifyQtDotnetProfiler(page) {
+  const editor = page.locator('.cm-content[aria-label="Workload.md"]');
+  await expect(editor).toBeVisible();
+  const identity = await editor.evaluate(node => {
+    node.dataset.qtProfilerWitness = crypto.randomUUID();
+    return node.dataset.qtProfilerWitness;
+  });
+  await page.getByRole("button", { name: "Profile App.csproj", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+  await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
+  await expect(panel.getByLabel("Native collector profile", { exact: true })).toHaveValue(".NET sampling: App.csproj");
+  await panel.getByRole("combobox", { name: /Profiling build configuration/ }).selectOption("Release");
+  await panel.getByLabel("Application arguments (one per line)", { exact: true }).fill("heavy {run}");
+  await panel.getByRole("button", { name: "Run profiler profile", exact: true }).click();
+  await expect(panel.getByRole("heading", { name: "dotnet-trace · completed · current source", exact: true }))
+    .toBeVisible({ timeout: 60_000 });
+  await panel.getByLabel("Filter functions or source", { exact: true }).fill("App.Hot");
+  const scopes = panel.getByRole("combobox", { name: /Measured thread \/ profile scope/ });
+  const frame = panel.getByRole("button", { name: /App\.Hot/ });
+  for (let index = 0; index < await scopes.locator("option").count(); index++) {
+    await scopes.selectOption(String(index));
+    if (await frame.count()) break;
+  }
+  await expect(frame.first()).toBeDisabled();
+  const evidence = panel.locator("details").filter({
+    has: page.getByText("Environment, source identity and original evidence", { exact: true }),
+  });
+  await evidence.locator("summary").click();
+  const data = JSON.parse(await evidence.locator("pre").first().innerText());
+  const argv = data.environment.launch.argv;
+  assert.equal(argv.at(-1), "heavy {run}");
+  assert.match(argv.at(-2), /\/bin\/Release\/net10\.0\/App\.dll$/);
+  await panel.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(editor).toHaveAttribute("data-qt-profiler-witness", identity);
+  assert.equal(await readFile(source, "utf8"), managedDocument);
+  assert.equal(await readFile(join(project, "Program.cs"), "utf8"), managedSource);
+  console.log("PASS: packaged Qt workspace captures a C# Release workload with literal arguments");
+}
+
 async function verifyBrowserEditor(page) {
   const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(file)}]`));
   const tree = page.locator('[aria-label="Files"]');
@@ -522,7 +640,9 @@ try {
     page = await until(() => browser.contexts().flatMap(context => context.pages())
       .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
   }
-  if (nativeRich) await verifyNativeRich(page);
+  if (dotnetProfile) await verifyQtDotnetProfiler(page);
+  else if (profileOnly) await verifyQtProfiler(page);
+  else if (nativeRich) await verifyNativeRich(page);
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);
