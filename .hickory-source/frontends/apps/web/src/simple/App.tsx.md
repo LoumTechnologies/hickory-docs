@@ -1985,6 +1985,7 @@ const specificityFields = [
 ] as const;
 type SpecificityEvidence = Record<typeof specificityFields[number][0], string> & { authority: string };
 type SpecificityChange = { action: "assess"; evidence: SpecificityEvidence } | { action: "challenge"; reason: string };
+type AutomaticSpecificity = { provider: string; model: string; rubric_version: number };
 type SpecificityReading = {
   prompt_text: string;
   head: string | null;
@@ -1992,7 +1993,8 @@ type SpecificityReading = {
   rationale: string;
   challenged: boolean;
   evidence: SpecificityEvidence | null;
-  history: { id: string; change: SpecificityChange }[];
+  automatic?: AutomaticSpecificity | null;
+  history: { id: string; change: SpecificityChange | ({ action: "automatic"; evidence: SpecificityEvidence } & AutomaticSpecificity) }[];
 };
 
 function GoalSpecificityReview({ prompt, label, current, back }: {
@@ -2039,6 +2041,7 @@ function GoalSpecificityReview({ prompt, label, current, back }: {
       <blockquote>{reading.prompt_text}</blockquote>
       <p><strong>{reading.specificity}</strong>{reading.challenged && " · Challenged"}</p>
       <p>{reading.rationale}</p>
+      {reading.automatic && <p>Automatic assessment · {reading.automatic.model}</p>}
       <details>
         <summary>Review specificity evidence</summary>
         <label>Decisions delegated by the prompt
@@ -2065,7 +2068,7 @@ function GoalSpecificityReview({ prompt, label, current, back }: {
       {reading.history.length > 0 && <details>
         <summary>Review history</summary>
         {reading.history.map(({ id, change }) => <p key={id}>{change.action === "challenge"
-          ? change.reason : `Assessment · ${change.evidence.decision}`}</p>)}
+          ? change.reason : `${change.action === "automatic" ? "Automatic assessment" : "Assessment"} · ${change.evidence.decision}`}</p>)}
       </details>}
     </>}
   </div>;

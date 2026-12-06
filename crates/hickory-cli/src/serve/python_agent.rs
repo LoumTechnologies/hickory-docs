@@ -563,6 +563,7 @@ pub(super) async fn run_turn(
     let mut title_request = identity.title_client.zip(
         super::agent::title_metadata_path(&storage, &identity.session, &identity.turn),
     );
+    let mut goal_session = identity.goal_assigned.then(|| identity.session.clone());
     let conversation = crate::python_agent::Conversation {
         private_prediction: false,
         require_private_verification: false,
@@ -599,6 +600,11 @@ pub(super) async fn run_turn(
     };
     // The user event follows durable recording and contains only the message text.
     let mut emit = |event| {
+        if matches!(&event, AgentEvent::UserMessage { .. })
+            && let Some(path) = goal_session.take()
+        {
+            super::reviews::classify_established_goal(state, &path, &identity_turn);
+        }
         if let AgentEvent::UserMessage { text } = &event
             && let Some((client, path)) = title_request.take()
         {

@@ -933,8 +933,13 @@ private struct NativeInstructionInspection: View {
 
 private struct NativeGoalSpecificityReview: View {
     struct Reading: Decodable {
+        struct Automatic: Decodable {
+            let model: String
+        }
+
         struct Event: Decodable, Identifiable {
             struct Change: Decodable {
+                let action: String
                 let reason: String?
                 let evidence: [String: String]?
             }
@@ -946,6 +951,7 @@ private struct NativeGoalSpecificityReview: View {
         let specificity: String
         let rationale: String
         let challenged: Bool
+        let automatic: Automatic?
         let evidence: [String: String]?
         let history: [Event]
     }
@@ -988,6 +994,9 @@ private struct NativeGoalSpecificityReview: View {
                     Text(reading.prompt_text).textSelection(.enabled)
                     Text(reading.specificity + (reading.challenged ? " · Challenged" : "")).font(.headline)
                     Text(reading.rationale)
+                    if let automatic = reading.automatic {
+                        Text("Automatic assessment · \(automatic.model)")
+                    }
                     DisclosureGroup("Review specificity evidence") {
                         DisclosureGroup("Decisions delegated by the prompt") {
                             ForEach(authorities, id: \.0) { key, label in
@@ -1018,7 +1027,8 @@ private struct NativeGoalSpecificityReview: View {
                     if !reading.history.isEmpty {
                         DisclosureGroup("Review history") {
                             ForEach(reading.history) { event in
-                                Text(event.change.reason ?? "Assessment · " + (event.change.evidence?["decision"] ?? ""))
+                                let label = event.change.action == "automatic" ? "Automatic assessment" : "Assessment"
+                                Text(event.change.reason ?? label + " · " + (event.change.evidence?["decision"] ?? ""))
                             }
                         }
                     }

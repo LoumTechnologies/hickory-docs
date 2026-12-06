@@ -127,6 +127,18 @@ impl PromptRef {
         })
     }
 
+    /// Locate the unique established user goal for a newly recorded turn.
+    pub fn established_goal(session: &str, source: &str, turn: &str) -> Option<Self> {
+        let doc = hick_lang::parse(source).ok()?;
+        let mut candidates = session_events(&doc).into_iter()
+            .filter(|tag| tag.name == "user" && tag.get_attribute("turn") == Some(turn));
+        let tag = candidates.next()?;
+        if candidates.next().is_some() || tag.get_attribute("goal") != Some("established") {
+            return None;
+        }
+        Self::from_event(tag, &doc.source, session)
+    }
+
     /// Confirm this reference against the source of its containing session.
     pub fn resolve(&self, source: &str) -> Option<String> {
         let doc = hick_lang::parse(source).ok()?;
@@ -573,6 +585,11 @@ mod tests {
         assert_eq!(writes[4].originating_goal, writes[1].originating_goal);
         assert!(writes[5].originating_goal.is_none());
         let assigned = writes[1].originating_goal.as_ref().unwrap();
+        assert_eq!(PromptRef::established_goal("record.md", session, "explore").as_ref(), Some(assigned));
+        assert!(PromptRef::established_goal("record.md", session, "detail").is_none());
+        assert!(PromptRef::established_goal("record.md", session, "invented").is_none());
+        let duplicate = session.replace("</hick:session>", r#"<hick:user turn="explore">Duplicate.</hick:user></hick:session>"#);
+        assert!(PromptRef::established_goal("record.md", &duplicate, "explore").is_none());
         assert_eq!(assigned.resolve(session).as_deref(), Some("Decide what to build."));
         assert!(assigned.resolve(&session.replace(" goal=\"established\"", "")).is_none());
     }

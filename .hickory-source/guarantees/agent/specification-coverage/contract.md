@@ -31,6 +31,22 @@ discretion, Open-ended for a broad problem with a delegated solution, and
 Exploratory when both problem and solution are delegated. Use Unknown when the
 evidence cannot support a classification.
 
+When **Send as goal** records a new human goal, Hickory starts a background
+assessment by default. A separate, tool-free model request receives the exact
+goal text. It extracts quoted evidence and identifies what the goal decides or
+delegates. Hickory validates the quotes and applies the same rubric used for
+human assessments. A request for a Rider replacement with feature parity
+identifies a behavioral reference. A request for an app to manage time names
+a broad problem and delegates the outcome and solution.
+
+The engine uses the configured API provider by default. Set
+`HICKORY_GOAL_CLASSIFIER` to a provider name to use a dedicated provider or to
+`off` to disable automatic assessment. Set `HICKORY_GOAL_CLASSIFIER_MODEL` to
+choose its model. Without usable provider credentials or valid evidence,
+specificity stays Unknown until a reader records an assessment. The
+automatic record identifies the model and rubric version. A human assessment
+can supersede it.
+
 In **Inspect instructions**, open **Immediate specificity** or
 **Originating goal specificity**. Record the evidence and the decisions the
 prompt delegates. Hickory applies the rubric to the recorded evidence and

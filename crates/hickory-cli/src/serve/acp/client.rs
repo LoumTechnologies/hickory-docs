@@ -245,6 +245,7 @@ impl Client {
         context: &str,
         goal_assigned: bool,
         cancel: Arc<std::sync::atomic::AtomicBool>,
+        assessment: Option<&LocalState>,
     ) -> Result<String> {
         let _operation = self.operation.lock().await;
         self.branch(parent).await?;
@@ -255,7 +256,8 @@ impl Client {
             .clone()
             .context("Connect and sign in to the agent before sending a message.")?;
         let model = self.model();
-        self.record.lock().await.event(SessionEvent::UserTurn {
+        let record = self.record.lock().await;
+        record.event(SessionEvent::UserTurn {
             text: prompt,
             turn,
             parent,
@@ -264,6 +266,10 @@ impl Client {
             provider: &format!("acp:{}", self.agent),
             model: &model,
         })?;
+        if goal_assigned && let Some(state) = assessment {
+            super::super::reviews::classify_established_goal(state, &record.path, turn);
+        }
+        drop(record);
         self.record
             .lock()
             .await

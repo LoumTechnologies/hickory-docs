@@ -548,6 +548,7 @@ pub async fn start_turn(
                 &context,
                 body.goal_assigned,
                 cancel.clone(),
+                Some(&state),
             )
             .await;
         match project_capture {

@@ -2656,6 +2656,9 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         Text(value.getString("prompt_text"))
         Text(value.getString("specificity") + if (value.getBoolean("challenged")) " · Challenged" else "")
         Text(value.getString("rationale"))
+        value.optJSONObject("automatic")?.let { automatic ->
+            Text("Automatic assessment · " + automatic.getString("model"))
+        }
         TextButton(onClick = { form = !form }) { Text("Review specificity evidence") }
         if (form) {
             Text("Decisions delegated by the prompt")
@@ -2690,8 +2693,11 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 val events = value.getJSONArray("history")
                 for (index in 0 until events.length()) {
                     val change = events.getJSONObject(index).getJSONObject("change")
-                    Text(if (change.optString("action") == "challenge") change.getString("reason")
-                        else "Assessment · " + change.getJSONObject("evidence").getString("decision"))
+                    Text(when (change.getString("action")) {
+                        "challenge" -> change.getString("reason")
+                        "automatic" -> "Automatic assessment · " + change.getJSONObject("evidence").getString("decision")
+                        else -> "Assessment · " + change.getJSONObject("evidence").getString("decision")
+                    })
                 }
             }
         }
