@@ -402,6 +402,9 @@ fn saved_test_declarations(language: &str, root: &Path, path: &str, expected: &s
     }
     let facts = hick_plugins::testing::candidates::detect(language, &source).ok()?;
     let mut names = BTreeMap::<String, Vec<u32>>::new();
+    if language == "ruby" && !facts.syntax_complete {
+        return Some(names);
+    }
     for candidate in facts.candidates {
         if let Some(name) = candidate.name_filter {
             names.entry(name).or_default().push(candidate.line);
@@ -497,19 +500,49 @@ pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, Stri
 }
 
 pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
+    let mut tests = discover_saved_declarations("bats", root, hashes, metadata,
+        |path| path.to_str().is_some_and(|name| name.ends_with(".bats")) && path.starts_with(project))?;
+    exact::qualify("bats-kcov", &mut tests);
+    Ok(tests)
+}
+
+pub(super) fn discover_ruby(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
+    let mut tests = discover_saved_declarations("ruby", root, hashes, metadata, |path| {
+        path.extension().is_some_and(|extension| extension == "rb") && path.starts_with(project)
+            && path.ancestors().skip(1).take_while(|directory| *directory != project).all(|directory| {
+                !matches!(directory.file_name().and_then(|name| name.to_str()), Some(".bundle" | "vendor"))
+                    && directory.join("Gemfile").symlink_metadata().is_err()
+            })
+    })?;
+    for declaration in &mut tests {
+        let name = std::mem::take(&mut declaration.id);
+        let path = declaration.path.as_deref().unwrap_or_default();
+        let line = declaration.line.unwrap_or_default();
+        declaration.id = format!("ruby-source:{path}:{line}:{name}");
+        declaration.runner_name = Some(name);
+    }
+    Ok(tests)
+}
+
+// A source listing uses only snapshot-bound declarations. Each language
+// decides which paths belong to the selected project before we read them.
+fn discover_saved_declarations(
+    language: &str, root: &Path, hashes: &BTreeMap<String, String>, metadata: &Config,
+    includes: impl Fn(&Path) -> bool,
+) -> Result<Vec<TestResult>> {
     let mut tests = Vec::new();
-    for (path, hash) in hashes.iter().filter(|(path, _)| path.ends_with(".bats") && root.join(path).starts_with(project)) {
-        let names = saved_test_declarations("bats", root, path, hash)
-            .with_context(|| format!("Cannot read saved Bats declarations in {path}. Refresh the listing and retry."))?;
+    for (path, hash) in hashes.iter().filter(|(path, _)| includes(&root.join(path))) {
+        let names = saved_test_declarations(language, root, path, hash)
+            .with_context(|| format!("Cannot read saved test declarations in {path}. Refresh the listing and retry."))?;
         for (name, lines) in names {
-            ensure!(tests.len().saturating_add(lines.len()) <= 4096, "Bats listing exceeds 4096 cases. Select a smaller project.");
+            ensure!(tests.len().saturating_add(lines.len()) <= 4096,
+                "The source listing exceeds 4096 cases. Select a smaller project.");
             for line in lines {
                 tests.push(test(name.clone(), "discovered", String::new(), Some(path.clone()), Some(line), metadata));
             }
         }
     }
     tests.sort_by(|left, right| (&left.path, left.line).cmp(&(&right.path, right.line)));
-    exact::qualify("bats-kcov", &mut tests);
     Ok(tests)
 }
 

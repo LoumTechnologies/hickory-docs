@@ -8,7 +8,11 @@ Runner discovery can build or import a project and can change files. Capture the
 Bats contributes declarations from saved test files. The same observation
 envelope records their hashes and source state so the editor can verify a
 navigation request. The listing identifies its source so a UI can distinguish
-declared tests from native runner membership.
+declared tests from native runner membership. Ruby uses this path for explicit
+Minitest methods in the selected Gemfile project. Navigation carries the same
+saved hash proof and can follow a unique authored declaration. The fixture
+opens discovery from a production source file and checks that other projects
+and bundled dependencies stay outside the listing.
 
 PHPUnit writes its XML inventory in the held artifact directory. Use the
 test class's file and each method's native ID to match retained JUnit cases.
@@ -213,6 +217,8 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
         ensure!(output.code == Some(0), "PHPUnit discovery failed: {}", output.text);
         let xml = artifacts.read(&report, 8 * 1024 * 1024)?;
         (results::discover_phpunit(&xml, &metadata)?, output.text, "runner")
+    } else if language == "ruby" {
+        (results::discover_ruby(root, project, &before, &metadata)?, String::new(), "source")
     } else if uses_bats_kcov(language) {
         // Bats has no public case-listing output. The declaration scanner
         // reads saved files without loading Bash code or running test bodies.
@@ -293,6 +299,32 @@ reject escaped or unresolved paths.
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn ruby_discovery_lists_saved_declarations_in_the_owning_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        let source = "class RubyCase < Minitest::Test\n  def test_choice\n  end\nend\n";
+        for directory in ["app/nested", "app/vendor", "outside"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(root.join(directory).join("excluded.rb"), source).unwrap();
+        }
+        std::fs::write(project.join("Gemfile"), "raise 'must never run'").unwrap();
+        std::fs::write(project.join("nested/Gemfile"), "").unwrap();
+        std::fs::write(project.join("main.rb"), "raise 'must never run'").unwrap();
+        std::fs::write(project.join("case.rb"), source).unwrap();
+        std::fs::write(project.join("Cases.md"), format!(
+            "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"case.rb\">\n{source}</h:file>\n</h:doc>\n"
+        )).unwrap();
+        let request = serde_json::from_value(json!({"action":"discover","language":"ruby","path":"app/main.rb"})).unwrap();
+        let report = dispatch(&root, request).await.unwrap();
+        assert_eq!(report["project"], "app");
+        assert_eq!(report["discovery"], "source");
+        assert_eq!(report["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(report["tests"][0]["runner_name"], "RubyCase#test_choice");
+        assert_eq!(report["mappings"]["app/case.rb"]["2"], json!({"path":"app/Cases.md","line":4}));
+    }
+
     #[tokio::test]
     async fn bats_discovery_maps_unique_authored_declarations() {
         let temp = tempfile::tempdir().unwrap();

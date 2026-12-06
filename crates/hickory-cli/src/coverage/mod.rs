@@ -146,6 +146,10 @@ fn project(root: &Path, request: &Request) -> Result<PathBuf> {
     if p.is_dir() {
         return Ok(p);
     }
+    if request.language == "ruby" && matches!(request.action.as_str(), "inspect" | "discover") {
+        return Ok(p.ancestors().skip(1).take_while(|directory| directory.starts_with(root))
+            .find(|directory| directory.join("Gemfile").is_file()).unwrap_or(root).to_owned());
+    }
     Ok(
         crate::serve::test_run::test_command(root, &p, "", &request.language)
             .map_err(anyhow::Error::msg)?

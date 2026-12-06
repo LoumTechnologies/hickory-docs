@@ -51,6 +51,7 @@ const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCover
 const coverageRunners = ["python", ...Object.keys(LANGUAGE_CAPABILITIES).filter(
   language => LANGUAGE_CAPABILITIES[language].includes("TestCoverage"),
 ), "typescript", "rust"];
+const discoveryLanguages = [...coverageRunners, "ruby"];
 const casesPerPage = 100;
 
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
@@ -60,7 +61,7 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
   useEffect(()=>{live.current=true;return()=>{live.current=false;ticket.current++;listTicket.current++;listPending.current=null;};},[]);
   const closeSurface=(navigated=false)=>{ticket.current++;close(navigated);};
   const [language, setLanguage] = useState(()=>coverageLanguage(initialLanguage));
-  const [path, setPath] = useState(()=>coverageRunners.includes(language) ? initialPath : ".");
+  const [path, setPath] = useState(()=>discoveryLanguages.includes(language) ? initialPath : ".");
   const [runs, setRuns] = useState<CoverageRun[]>([]), [selected, setSelected] = useState<CoverageRun | null>(null);
   const [group, setGroup] = useState(""), [label, setLabel] = useState(""), [filter, setFilter] = useState("");
   const [url, setUrl] = useState("http://127.0.0.1:9222"), [page, setPage] = useState("");
@@ -180,7 +181,7 @@ Measurement rows, source ownership and reported results remain separate. Use the
 
 <storycode:copy id="coverage-surface-source-projection">
   const supported=coverageRunners.includes(language);
-  const canDiscover = supported;
+  const canDiscover = discoveryLanguages.includes(language);
   const failed = selected?.tests.filter(test => test.status === "failed") ?? [];
   const stableFailure = selected?.mode === "automated" && selected.status === "failed" && selected.source_changed_during_run === false;
   const canRerunGo = selected?.language !== "go" || failed.every(test =>
@@ -261,14 +262,14 @@ scope and points Kotlin developers to their Gradle results.
   return <div className={`coverage-backdrop${embedded?" coverage-embedded":""}`}><section className="coverage-panel" role="dialog" aria-label="Tests and code coverage" aria-modal={!embedded}>
     <header><h2>Tests &amp; code coverage</h2><button className="btn" onClick={()=>closeSurface()} aria-label="Close coverage">Close</button></header>
     <p>Coverage measures executed code. Test results and manual workflow verdicts are separate. Uninstrumented or missing data is unknown. Runner discovery may build or import the saved project; it does not inspect unsaved drafts.</p>
-    {!supported && <p>Use a project directory to read settings or import a coverage report. {language === "kotlin" && "For Kotlin tests, run the appropriate Gradle task and review its test report."}</p>}
+    {!canDiscover && <p>Use a project directory to read settings or import a coverage report. {language === "kotlin" && "For Kotlin tests, run the appropriate Gradle task and review its test report."}</p>}
     <div className="coverage-controls">
-      <label>{supported ? "Project or source file" : "Project directory"}<input value={path} onChange={e => {inputRevision.current++;setPath(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}} /></label>
-      <label>Language<select aria-label="Language" value={language} onChange={e => {inputRevision.current++;setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!supported&&<option value={language}>{language} (collector unavailable)</option>}{coverageRunners.map(s => <option key={s}>{s}</option>)}</select></label>
+      <label>{canDiscover ? "Project or source file" : "Project directory"}<input value={path} onChange={e => {inputRevision.current++;setPath(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}} /></label>
+      <label>Language<select aria-label="Language" value={language} onChange={e => {inputRevision.current++;setLanguage(e.target.value);setConfig(null);setGroup("");setDiscovery(null);setDiscovered([]);}}>{!canDiscover&&<option value={language}>{language} (collector unavailable)</option>}{discoveryLanguages.map(s => <option key={s} value={s}>{s === "ruby" ? "ruby (saved declarations)" : s}</option>)}</select></label>
       <label>Group<select aria-label="Group" value={group} onChange={e => setGroup(e.target.value)}><option value="">All project tests</option>{Object.keys(config?.groups ?? {}).map(g => <option key={g}>{g}</option>)}</select></label>
       <label>Labels / history filter (comma separated)<input value={label} onChange={e => setLabel(e.target.value)} placeholder="happy-path, boundary" /></label>
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
-      <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats discovery reads saved test declarations without running them." : !canDiscover ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void discover(); }}>Discover runner cases</button>
+      <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats discovery reads saved test declarations without running them." : !canDiscover ? "Select a saved project with test discovery." : undefined} onClick={() => { void discover(); }}>{language === "ruby" ? "Discover saved tests" : "Discover runner cases"}</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
       <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.source_changed_during_run ? "Saved source changed during the original run. Run the current tests before replaying failures." : !canRerunGo ? "Go reruns need unique failed cases without subtests. Replaying after edits also needs the retained declaration links." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
     </div>

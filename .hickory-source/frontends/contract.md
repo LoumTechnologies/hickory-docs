@@ -402,7 +402,13 @@ method. Standalone Ruby Debug uses the same process owner and the existing
 launch profiles. The Chromium replay checks a saved Ruby file and a
 Markdown-authored program, including profile arguments and environment,
 the selected source breakpoint, Watch, and retained process exit code 3.
-Structured Ruby case discovery and native runtime acceptance remain open.
+Native Ruby runtime acceptance remains open.
+
+Ruby’s **Discover saved tests** lists explicit Minitest declarations from
+the selected Gemfile project. It can start from a project directory or an
+ordinary Ruby file. Declaration links use saved-source proof and follow a
+unique Markdown source when available. The panel identifies these rows as
+saved declarations and keeps the coverage run control disabled for Ruby.
 
 The Gemfile’s **Build** action checks saved `.rb` files through Ruby’s
 syntax-only mode. It skips nested Gemfile projects and bundled dependencies.
