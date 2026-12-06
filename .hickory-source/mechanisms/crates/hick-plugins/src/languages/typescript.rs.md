@@ -27,6 +27,11 @@ Run the script through the package manager so it sees the package's local
 tools and runner configuration. An npm workspace member needs an explicit
 path selector. A root or standalone package uses its own script.
 
+Analyze runs the installed ESLint from the selected package directory.
+It can find a hoisted installation in an ancestor within the workspace.
+ESLint owns the config and file selection, and its positioned output
+provides source locations for Problems.
+
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
 use super::json::{edit_json_package_requirement, json_object_members, json_object_node, json_object_tree};
@@ -492,7 +497,7 @@ fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage
     Ok(packages)
 }
 
-// Node package manifests register test and artifact actions independently of the
+// Node package manifests register test, analysis and artifact actions independently of the
 // TypeScript compiler project interface.
 pub static NPM_ARTIFACTS: Plugin = Plugin {
     id: "npm-artifacts",
@@ -523,9 +528,14 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
                     configurations: None,
                     available: node_can_run_suite,
                     command: |root, manifest, source, _| node_test_suite(root, manifest, source),
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: None,
+                    available: |_| true,
+                    command: |root, manifest, _, _| eslint_analyze(root, manifest),
                 }],
-                diagnostics: |_| Vec::new(),
-                source_extensions: &[],
+                diagnostics: eslint_diagnostics,
+                source_extensions: &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"],
             }),
         },
     ],
@@ -625,6 +635,55 @@ fn node_test_suite(root: &Path, manifest: &Path, source: &str) -> anyhow::Result
     };
     argv.extend(["run".into(), "test".into()]);
     Ok((cwd, argv).into())
+}
+
+fn eslint_analyze(root: &Path, manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing JavaScript package directory")?;
+    let installed = directory.ancestors().take_while(|candidate| candidate.starts_with(root))
+        .map(|candidate| candidate.join("node_modules/eslint/bin/eslint.js"))
+        .find(|candidate| candidate.symlink_metadata().is_ok())
+        .context("Install the project's ESLint dependency before running Analyze")?;
+    let executable = installed.canonicalize()?;
+    anyhow::ensure!(executable.starts_with(root) && executable.is_file(),
+        "Analyze needs an ESLint installation inside the workspace");
+    let executable = executable.to_str().context("The ESLint executable path must be UTF-8")?;
+    let argv = ["node", executable, "--format", "stylish", "--no-fix", "--no-cache", "."]
+        .map(str::to_owned).to_vec();
+    Ok(ManifestCommand {
+        cwd: directory.to_owned(),
+        argv,
+        env: vec![("FORCE_COLOR".into(), "0".into())],
+    })
+}
+
+fn eslint_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^ +([0-9]+):([0-9]+) +(error|warning) +(.+?)(?: {2,}([@a-zA-Z0-9_./-]+))?$").unwrap()
+    });
+    let mut rows = Vec::new();
+    let mut file = None;
+    for line in output.lines() {
+        if Path::new(line).is_absolute() {
+            file = Some(line);
+            continue;
+        }
+        let Some(record) = ROW.captures(line.trim_end()) else {
+            file = None;
+            continue;
+        };
+        let Some(path) = file else { continue };
+        let (Ok(line), Ok(column)) = (record[1].parse::<u32>(), record[2].parse::<u32>()) else { continue };
+        if line == 0 || column == 0 { continue; }
+        rows.push(BuildDiagnostic {
+            path: path.into(), line, column, column_unit: BuildColumnUnit::Utf16,
+            severity: record[3].into(),
+            code: record.get(5).map_or("", |code| code.as_str()).into(),
+            message: record[4].into(),
+        });
+        if rows.len() == 512 { break; }
+    }
+    rows
 }
 
 fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
@@ -930,6 +989,43 @@ config or a nested reference that leaves the open folder.
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn node_analysis_binds_the_package_and_hoisted_eslint() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("packages/with spaces/package.json");
+        let directory = root.join(manifest.parent().unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(root.join(manifest), "{}").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_analyze && !reading.can_build);
+        let analyze = || project_members_build_operation(&root, manifest, &reading.manifest_hash, None, ProjectBuildOperation::Analyze);
+        assert!(analyze().is_err());
+
+        let executable = root.join("node_modules/eslint/bin/eslint.js");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "").unwrap();
+        let plan = analyze().unwrap();
+        assert_eq!(plan.cwd, directory);
+        assert_eq!(plan.argv, ["node", executable.to_str().unwrap(), "--format", "stylish", "--no-fix", "--no-cache", "."]);
+        std::fs::write(root.join(manifest), "{ }").unwrap();
+        assert!(analyze().is_err());
+    }
+
+    #[test]
+    fn eslint_analysis_reads_stylish_rows_for_their_file() {
+        let base = std::env::current_dir().unwrap();
+        let first = base.join("first file.ts");
+        let second = base.join("another.js");
+        let output = format!("{}\n  1:22  error  Undefined name  @typescript-eslint/example\n\n{}\n  5:3  error  Parsing error: Unexpected token\n\n  3:1  warning  Detached row\n",
+            first.display(), second.display());
+        let rows = project_build_diagnostics(Path::new("package.json"), &output).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((&*rows[0].path, rows[0].column, &*rows[0].code), (first.to_str().unwrap(), 22, "@typescript-eslint/example"));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::Utf16);
+        assert_eq!((&*rows[1].path, &*rows[1].code), (second.to_str().unwrap(), ""));
+    }
 
     #[test]
     fn node_test_uses_the_saved_script_and_workspace_package() {
