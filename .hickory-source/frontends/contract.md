@@ -203,7 +203,10 @@ a sibling test. It also checks the retained editor, geometry and saved
 Markdown throughout the flow. The Kotlin variant runs a deliberately failing
 assertion. It checks the inline local and evaluates its name through Watch
 at the exact authored breakpoint. It also checks the runner’s failure output
-before completion and the retained nonzero process exit. Browser breakpoint support
+before completion and the retained nonzero process exit. The Maven variant
+evaluates `selected_value + 1` to `42` at the authored stop, then verifies
+Surefire's failure output and exit code 1. Both runners leave the sibling
+test unrun and the saved Markdown unchanged. Browser breakpoint support
 comes from the provider’s test debugger capability even when the provider
 offers no standalone launch.
 CMake exposes Projects and Build on `CMakePresets.json` and

@@ -305,22 +305,15 @@ pub async fn prepare_attach(
     let (server, lsp) = start_host(source, project_dir, cache_root, private_workspace, on_output).await?;
     let mut launch = json!({ "hostName": "127.0.0.1", "sourcePaths": [source_root] });
     if source.extension().is_some_and(|extension| extension == "kt") {
-        // JDT cannot infer an evaluation project from a Kotlin class name.
-        // Use the exact source set registered by the successful Gradle import.
         let projects = lsp.request(
             "workspace/executeCommand",
             json!({ "command": "java.project.listSourcePaths", "arguments": [] }),
             COMMAND_TIMEOUT,
         ).await;
-        if let Ok(projects) = projects {
-            let names = projects["data"].as_array().into_iter().flatten().filter_map(|entry| {
-                let path = Path::new(entry["path"].as_str()?);
-                if path != source_root { return None; }
-                entry["projectName"].as_str().filter(|name| !name.is_empty())
-            }).collect::<std::collections::BTreeSet<_>>();
-            if names.len() == 1 {
-                launch["projectName"] = json!(names.into_iter().next());
-            }
+        if let Ok(projects) = projects
+            && let Some(project) = kotlin_test_project(source_root, &projects)
+        {
+            launch["projectName"] = json!(project);
         }
     }
     let port = adapter_port(&lsp).await?;
@@ -330,6 +323,24 @@ pub async fn prepare_attach(
         server,
         _lsp: lsp,
     })
+}
+
+fn kotlin_test_project<'a>(source_root: &Path, projects: &'a Value) -> Option<&'a str> {
+    let rows = projects["data"].as_array()?;
+    let maven_test_root = source_root.with_file_name("java");
+    let project_names = |root: &Path, maven_only: bool| {
+        rows.iter().filter_map(|entry| {
+            if Path::new(entry["path"].as_str()?) != root
+                || (maven_only && entry["projectType"] != "Maven")
+            {
+                return None;
+            }
+            entry["projectName"].as_str().filter(|name| !name.is_empty())
+        }).collect::<std::collections::BTreeSet<_>>()
+    };
+    let direct = project_names(source_root, false);
+    let names = if direct.is_empty() { project_names(&maven_test_root, true) } else { direct };
+    (names.len() == 1).then(|| names.into_iter().next()).flatten()
 }
 
 async fn start_host(
@@ -538,6 +549,24 @@ fn seahash(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kotlin_watch_uses_only_the_selected_maven_test_module() {
+        let root = Path::new("/checkout/app/src/test/kotlin");
+        let mut projects = json!({ "data": [
+            { "path": "/checkout/peer/src/test/java", "projectType": "Maven", "projectName": "peer" },
+            { "path": "/checkout/app/src/test/java", "projectType": "Gradle", "projectName": "other-build" },
+        ] });
+        assert_eq!(kotlin_test_project(root, &projects), None);
+        projects["data"].as_array_mut().unwrap().push(json!({
+            "path": "/checkout/app/src/test/java", "projectType": "Maven", "projectName": "app",
+        }));
+        assert_eq!(kotlin_test_project(root, &projects), Some("app"));
+        projects["data"].as_array_mut().unwrap().push(json!({
+            "path": "/checkout/app/src/test/java", "projectType": "Maven", "projectName": "duplicate",
+        }));
+        assert_eq!(kotlin_test_project(root, &projects), None);
+    }
 
     #[test]
     fn a_workspace_name_is_stable_for_a_directory() {
