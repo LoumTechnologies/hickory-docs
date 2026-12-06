@@ -161,6 +161,7 @@ pub enum InterfaceKind {
     ImportOrganizer,
     Syntax,
     DeclarationFiles,
+    ScriptRunner,
     Structure,
     Lsp,
     Dap,
@@ -391,6 +392,11 @@ pub enum Interface {
     },
     /// File formats that contain declarations but no executable locations.
     DeclarationFiles { extensions: &'static [&'static str] },
+    /// A directly executable file format with a Run command and no DAP launch.
+    ScriptRunner {
+        extensions: &'static [&'static str],
+        command: fn(&Path) -> Vec<String>,
+    },
     Structure {
         languages: &'static [&'static str],
         language: fn(&str) -> &'static str,
@@ -478,6 +484,7 @@ impl Interface {
             Self::ImportOrganizer { .. } => InterfaceKind::ImportOrganizer,
             Self::Syntax { .. } => InterfaceKind::Syntax,
             Self::DeclarationFiles { .. } => InterfaceKind::DeclarationFiles,
+            Self::ScriptRunner { .. } => InterfaceKind::ScriptRunner,
             Self::Structure { .. } => InterfaceKind::Structure,
             Self::Lsp { .. } => InterfaceKind::Lsp,
             Self::Dap { .. } => InterfaceKind::Dap,

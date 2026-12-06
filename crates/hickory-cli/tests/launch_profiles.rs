@@ -29,6 +29,24 @@ fn library_discovery_selects_the_calling_application_without_running_project_cod
 }
 
 #[test]
+fn fsharp_scripts_get_a_run_profile_without_a_project_or_debugger() {
+    let tree = tree(&[
+        ("nested/our script.fsx", "printfn \"hello\""),
+        ("nested/Library.fsi", "module Library"),
+    ]);
+    let profiles = launch_profiles::discover(&tree).unwrap();
+    assert_eq!(profiles.len(), 1);
+    let mut profile = profiles.into_iter().next().unwrap();
+    assert_eq!(profile.definition.program.as_deref(), Some("nested/our script.fsx"));
+    assert_eq!(profile.definition.cwd, "nested");
+    assert!(!profile.can_debug);
+    profile.definition.args = vec!["two words".into(), "".into()];
+    let root = std::path::Path::new("owned workspace");
+    let script = root.join("nested/our script.fsx");
+    assert_eq!(profile.run_argv(root).unwrap(), ["dotnet", "fsi", "--exec", script.to_str().unwrap(), "--", "two words", ""]);
+}
+
+#[test]
 fn java_source_discovery_offers_the_application_and_preserves_run_arguments() {
     let tree = tree(&[
         ("src/Main.java", "class Main { public static\nvoid main (String[] args) {} }"),

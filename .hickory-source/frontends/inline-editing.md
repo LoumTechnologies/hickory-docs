@@ -2736,7 +2736,6 @@ let nativeDebugExtensions: [String: Bool] = [
     "kt": false,
     "kts": false,
     "fs": true,
-    "fsx": true,
     "vb": true,
     "cs": true,
 ]
@@ -2769,7 +2768,6 @@ internal val nativeDebugExtensions = mapOf(
     "kt" to false,
     "kts" to false,
     "fs" to true,
-    "fsx" to true,
     "vb" to true,
     "cs" to true,
 )

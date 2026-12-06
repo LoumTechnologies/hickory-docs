@@ -132,6 +132,26 @@ table rather than listed again, so a language cannot be reported on
 without being routable, or routable without being reported.
 
 <storycode:copy id="f-007f87027669-known_language_ids">
+/// Return the runner for this exact source format. Script support does not
+/// depend on a debugger or a project manifest.
+pub fn script_runner(path: &std::path::Path) -> Option<fn(&std::path::Path) -> Vec<String>> {
+    let extension = path.extension()?.to_str()?;
+    let language = language_id(path.to_str()?)?;
+    match crate::registry().interface(language, crate::InterfaceKind::ScriptRunner)? {
+        crate::Interface::ScriptRunner { extensions, command }
+            if extensions.iter().any(|candidate| candidate.eq_ignore_ascii_case(extension)) => Some(*command),
+        _ => None,
+    }
+}
+
+pub fn is_declaration_file(path: &std::path::Path) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else { return false; };
+    let Some(language) = path.to_str().and_then(language_id) else { return false; };
+    matches!(crate::registry().interface(language, crate::InterfaceKind::DeclarationFiles),
+        Some(crate::Interface::DeclarationFiles { extensions })
+            if extensions.iter().any(|candidate| candidate.eq_ignore_ascii_case(extension)))
+}
+
 /// Every language id this table can produce, sorted and without duplicates.
 ///
 /// This is Hickory's answer to "which languages does a document know how to

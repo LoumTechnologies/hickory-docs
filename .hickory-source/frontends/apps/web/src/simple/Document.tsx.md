@@ -122,7 +122,7 @@ import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
 import { Buffer } from "./buffers";
 import { hickLangReady, loadHickLang } from "../editor/hickLang";
 import { languageFromPath } from "../editor/languages";
-import { isDebuggable, supportsBreakpoints } from "../debug/languages";
+import { isDebuggable, isRunOnlyScript, supportsBreakpoints } from "../debug/languages";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 import { IDLE_SESSION } from "../debug/useDebugger";
 import { debugEditor, debugStateEffects, revealLine, breakpointLine, setRunOutput } from "../debug/cmDebug";
@@ -488,6 +488,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   const literate = usesLiteratePresentation(buffer);
   const workspaceSource = !buffer.transient && buffer.startupWorkspace === undefined;
   const debuggable = workspaceSource && (literate || isDebuggable(language, buffer.file.path));
+  const runnable = debuggable || workspaceSource && isRunOnlyScript(buffer.file.path);
   const breakpointSource = workspaceSource && (literate || supportsBreakpoints(language, buffer.file.path));
   const launchSettings = workspaceSource && !literate && isLaunchSettingsFile(buffer.file.path);
   const debug = useFollowingDebugSession(buffer.file.path,undefined,buffer,()=>!buffer.resourceDeleted&&(current?.()??true),{
@@ -845,9 +846,9 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           if (drag?.pointer === event.pointerId) resizeRail(drag.width + drag.x - event.clientX, railSize(event.currentTarget).maximum);
         }}
         onLostPointerCapture={endRailResize} onPointerUp={endRailResize} onPointerCancel={endRailResize} />
-      <DebugLaunchRail actions={[...authoring.actions,...settingsActions,...profileLineActions,...buildProblemActions,...sourceTestActions,...coverageActions,...specificationActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={canLaunch} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
-        onRun={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
-        onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
+      <DebugLaunchRail actions={[...authoring.actions,...settingsActions,...profileLineActions,...buildProblemActions,...sourceTestActions,...coverageActions,...specificationActions,...gitComparison.actions]} view={view} plainPath={runnable && !literate ? buffer.file.path : undefined} enabled={canLaunch} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
+        onRun={runnable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
+        onProfiles={runnable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
     {(debuggable || (breakpointSource || launchSettings) && debug.status !== "idle") && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}
       status={debug.status} program={debug.program} message={debug.message} offerInstall={debug.offerInstall}

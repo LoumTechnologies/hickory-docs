@@ -16,7 +16,7 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 <storycode:copy id="f-b4a225d4fd39-expression_statement">
 import { describe, expect, it } from "vitest";
 import { LANGUAGE_CAPABILITIES } from "../editor/generated/languages";
-import { isDebuggable, supportsBreakpoints } from "./languages";
+import { isDebuggable, isRunOnlyScript, supportsBreakpoints } from "./languages";
 
 describe("plugin debug capabilities", () => {
   it("offers debugging for every native debug provider", () => {
@@ -29,6 +29,11 @@ describe("plugin debug capabilities", () => {
     expect(supportsBreakpoints("fsharp", "Library.fs")).toBe(true);
     expect(isDebuggable("fsharp", "Source/Library.FSI")).toBe(false);
     expect(supportsBreakpoints("fsharp", "Source/Library.FSI")).toBe(false);
+  });
+  it("offers Run without debugger controls for F# scripts", () => {
+    expect(isRunOnlyScript("scripts/Make.FSX")).toBe(true);
+    expect(isDebuggable("fsharp", "scripts/Make.FSX")).toBe(false);
+    expect(supportsBreakpoints("fsharp", "scripts/Make.FSX")).toBe(false);
   });
   it("keeps unknown languages out of standalone debugging", () => {
     for (const language of ["unknown", null, undefined]) {

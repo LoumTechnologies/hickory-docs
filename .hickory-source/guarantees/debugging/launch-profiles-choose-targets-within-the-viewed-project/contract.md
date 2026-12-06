@@ -1129,7 +1129,9 @@ impl Registry {
                 tree.skip(error);
                 continue;
             }
-            let relevant = hick_dap::language_of(std::path::Path::new(&relative)).is_some()
+            let source_path = std::path::Path::new(&relative);
+            let relevant = hick_dap::language_of(source_path).is_some()
+                || hick_plugins::routing::script_runner(source_path).is_some()
                 || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj", ".fsproj", ".vbproj", ".run.json"]
                     .iter()
                     .any(|e| relative.ends_with(e))
@@ -1846,7 +1848,10 @@ impl Provider for Applications {
                 .rsplit('/')
                 .next()
                 .is_some_and(|p| p.starts_with("test_") || p.ends_with("_test.py"));
-            let runnable = if path.ends_with(".py") && !is_test {
+            let is_script = hick_plugins::routing::script_runner(std::path::Path::new(path)).is_some();
+            let runnable = if is_script {
+                true
+            } else if path.ends_with(".py") && !is_test {
                 source.lines().any(|line| {
                     if line.starts_with(char::is_whitespace) {
                         return false;
@@ -1894,20 +1899,24 @@ impl Provider for Applications {
                 } else {
                     None
                 };
-                let cwd = manifest
-                    .and_then(|name| {
-                        tree.entries()
-                            .keys()
-                            .filter(|p| p.ends_with(name))
-                            .filter_map(|p| {
-                                let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
-                                (dir.is_empty() || path.starts_with(&format!("{dir}/")))
-                                    .then_some(dir)
-                            })
-                            .max_by_key(|p| p.len())
-                    })
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
+                let cwd = if is_script {
+                    path.rsplit_once('/').map_or(".", |(folder, _)| folder)
+                } else {
+                    manifest
+                        .and_then(|name| {
+                            tree.entries()
+                                .keys()
+                                .filter(|p| p.ends_with(name))
+                                .filter_map(|p| {
+                                    let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+                                    (dir.is_empty() || path.starts_with(&format!("{dir}/")))
+                                        .then_some(dir)
+                                })
+                                .max_by_key(|p| p.len())
+                        })
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".")
+                };
                 found.push(profile(
                     format!("app:{path}"),
                     path.clone(),
@@ -2917,7 +2926,13 @@ impl Profile {
                 vec![artifact]
             }
         } else if let Some(path) = &d.program {
-            let absolute = root.join(path).to_string_lossy().into_owned();
+            let absolute = root.join(path);
+            if let Some(command) = hick_plugins::routing::script_runner(std::path::Path::new(path)) {
+                let mut argv = command(&absolute);
+                argv.extend(d.args.iter().cloned());
+                return Ok(argv);
+            }
+            let absolute = absolute.to_string_lossy().into_owned();
             match hick_dap::language_of(std::path::Path::new(path)) {
                 Some("python") => vec!["python3".into(), absolute.clone()],
                 Some("javascript") => vec!["node".into(), absolute.clone()],
@@ -3354,6 +3369,24 @@ fn library_discovery_selects_the_calling_application_without_running_project_cod
             .as_deref(),
         Some("app.py")
     );
+}
+
+#[test]
+fn fsharp_scripts_get_a_run_profile_without_a_project_or_debugger() {
+    let tree = tree(&[
+        ("nested/our script.fsx", "printfn \"hello\""),
+        ("nested/Library.fsi", "module Library"),
+    ]);
+    let profiles = launch_profiles::discover(&tree).unwrap();
+    assert_eq!(profiles.len(), 1);
+    let mut profile = profiles.into_iter().next().unwrap();
+    assert_eq!(profile.definition.program.as_deref(), Some("nested/our script.fsx"));
+    assert_eq!(profile.definition.cwd, "nested");
+    assert!(!profile.can_debug);
+    profile.definition.args = vec!["two words".into(), "".into()];
+    let root = std::path::Path::new("owned workspace");
+    let script = root.join("nested/our script.fsx");
+    assert_eq!(profile.run_argv(root).unwrap(), ["dotnet", "fsi", "--exec", script.to_str().unwrap(), "--", "two words", ""]);
 }
 
 #[test]

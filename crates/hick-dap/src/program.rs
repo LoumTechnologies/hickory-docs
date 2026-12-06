@@ -46,6 +46,9 @@ pub fn weave_into(source: &str, dir: &Path) -> Result<Vec<PathBuf>> {
 /// Narrower than "what language is this file", deliberately: naming a
 /// language hick cannot debug would start an adapter that can only fail.
 pub fn language_of(path: &Path) -> Option<&'static str> {
+    if hick_plugins::routing::is_declaration_file(path) || hick_plugins::routing::script_runner(path).is_some() {
+        return None;
+    }
     let name = path.to_string_lossy();
     let language = hick_lsp::lang_detect::language_id(&name)?;
     crate::known_languages()

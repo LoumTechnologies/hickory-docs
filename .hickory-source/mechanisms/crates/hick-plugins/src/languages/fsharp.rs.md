@@ -17,6 +17,11 @@ F# signature files use the same editor language and FsAutoComplete session as
 implementation files. This lets the server resolve public declarations alongside
 their implementations when the project compiles the signature first.
 
+An F# script uses F# Interactive. Its Run command places the absolute script
+path after `--exec` and keeps profile arguments after the script argument
+separator. The launch provider uses the script's own directory by default.
+Project builds and CoreCLR debugging still use the managed project provider.
+
 When the document supplies no project, FsAutoComplete needs an ordered compile
 list for regular F# files. Use block order and escape literal paths for both XML
 and MSBuild. Script blocks keep their existing script analysis.
@@ -38,6 +43,7 @@ pub static PLUGIN: Plugin = Plugin {
             ],
         },
         Interface::DeclarationFiles { extensions: &["fsi"] },
+        Interface::ScriptRunner { extensions: &["fsx"], command: fsi_command },
         Interface::Lsp {
             candidates: &[LspCandidate { bin: "fsautocomplete", args: &[] }],
             project_dirs: &[".hick-cache/servers/dotnet"],
@@ -50,6 +56,10 @@ pub static PLUGIN: Plugin = Plugin {
         crate::csharp::managed_profiler("fsproj"),
     ],
 };
+
+fn fsi_command(path: &std::path::Path) -> Vec<String> {
+    vec!["dotnet".into(), "fsi".into(), "--exec".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
 
 pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
     crate::lsp_discovery::StandaloneProject {

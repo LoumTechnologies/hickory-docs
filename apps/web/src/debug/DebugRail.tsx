@@ -6,7 +6,7 @@ import type { EditorView } from "@codemirror/view";
 import { fileBlocksOf, languageForBlock } from "../editor/hickDoc";
 import { structureOf } from "../editor/wysiwyg";
 import { RAIL_SYNC_EVENT } from "../editor/lineHighlight";
-import { isDebuggable } from "./languages";
+import { isDebuggable, isRunOnlyScript } from "./languages";
 import { fenceDebugTargets, patchDebugTargets } from "./cmDebug";
 
 /** Pure placement: active controls stay reachable when their line scrolls away. */
@@ -78,27 +78,29 @@ export function DebugLaunchRail({ view, onStart, onRun, onProfiles, plainPath, e
   view: EditorView | null; onStart?: (path: string, at?: number) => void; onRun?: (path: string, at?: number) => void; onProfiles?: (path: string, at?: number) => void; plainPath?: string; enabled?: boolean; actions?: { at: number; label: string; run: (anchor?: HTMLElement) => void; glyph: string; tone?: string }[];
 }) {
   const targets: { path: string; at: number; end: number; label?: string }[] = [];
-  if (view && onStart && enabled) {
+  if (view && (onStart || onRun) && enabled) {
     if (plainPath) targets.push({ path: plainPath, at: 0, end: view.state.doc.length });
     else {
       const structure = structureOf(view.state);
       targets.push(...patchDebugTargets(view.state), ...fenceDebugTargets(view.state));
       for (const block of fileBlocksOf(structure)) {
-        if (block.attrs.path && isDebuggable(block.attrs.language ?? languageForBlock(structure, block), block.attrs.path)) {
+        if (block.attrs.path && (isDebuggable(block.attrs.language ?? languageForBlock(structure, block), block.attrs.path)
+            || onRun && isRunOnlyScript(block.attrs.path))) {
           targets.push({ path: block.attrs.path, at: block.from, end: block.to });
         }
       }
     }
   }
   const controls = useDebugLaunchActions(view, targets.flatMap(target => [
-    { key: `start:${target.path}:${target.at}`, label: `Debug ${target.label ?? target.path}`, run: () => onStart?.(target.path, plainPath ? undefined : target.at) },
+    ...(onStart && !isRunOnlyScript(target.path) ? [{ key: `start:${target.path}:${target.at}`, label: `Debug ${target.label ?? target.path}`, run: () => onStart(target.path, plainPath ? undefined : target.at) }] : []),
     ...(onRun ? [{ key: `run:${target.path}:${target.at}`, label: `Run ${target.label ?? target.path}`, run: () => onRun(target.path, plainPath ? undefined : target.at) }] : []),
     ...(onProfiles ? [{ key: `profiles:${target.path}:${target.at}`, label: `Launch profiles for ${target.label ?? target.path}`, run: () => onProfiles(target.path, plainPath ? undefined : target.at) }] : []),
   ]));
   const start = (target: typeof targets[number], action = "start") => {
     void controls.launch(`${action}:${target.path}:${target.at}`);
   };
-  const current = useRef({ targets, start }); current.current = { targets, start };
+  const keyboardTargets = onStart ? targets.filter(target => !isRunOnlyScript(target.path)) : [];
+  const current = useRef({ targets: keyboardTargets, start }); current.current = { targets: keyboardTargets, start };
   useEffect(() => {
     if (!view) return;
     const key = (event: KeyboardEvent) => {
@@ -114,8 +116,8 @@ export function DebugLaunchRail({ view, onStart, onRun, onProfiles, plainPath, e
   const launchButtons = (target: typeof targets[number]) => {
     const label = target.label ?? target.path;
     return <>
-      <button type="button" className="cm-debug-start debug-icon" aria-label={`Debug ${label}`}
-        data-tip={`Debug ${label} · installs the debugger if needed`} onClick={() => start(target)}>▷</button>
+      {onStart && !isRunOnlyScript(target.path) && <button type="button" className="cm-debug-start debug-icon" aria-label={`Debug ${label}`}
+        data-tip={`Debug ${label} · installs the debugger if needed`} onClick={() => start(target)}>▷</button>}
       {onRun && <button type="button" className="debug-icon" aria-label={`Run ${label}`}
         data-tip={`Run ${label}`} onClick={() => start(target, "run")}>▶</button>}
       {onProfiles && <button type="button" className="debug-icon" aria-label={`Launch profiles for ${label}`}

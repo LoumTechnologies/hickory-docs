@@ -277,7 +277,9 @@ impl Registry {
                 tree.skip(error);
                 continue;
             }
-            let relevant = hick_dap::language_of(std::path::Path::new(&relative)).is_some()
+            let source_path = std::path::Path::new(&relative);
+            let relevant = hick_dap::language_of(source_path).is_some()
+                || hick_plugins::routing::script_runner(source_path).is_some()
                 || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj", ".fsproj", ".vbproj", ".run.json"]
                     .iter()
                     .any(|e| relative.ends_with(e))

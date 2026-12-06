@@ -8,12 +8,13 @@ fn test_debuggable(id: &str) -> bool {
     )
 }
 
-fn declaration_extensions() -> Vec<&'static str> {
+fn restricted_extensions(run_only: bool) -> Vec<&'static str> {
     let mut extensions = hick_plugins::registry()
         .plugins()
         .flat_map(|plugin| plugin.interfaces)
         .filter_map(|interface| match interface {
-            hick_plugins::Interface::DeclarationFiles { extensions } => Some(*extensions),
+            hick_plugins::Interface::DeclarationFiles { extensions } if !run_only => Some(*extensions),
+            hick_plugins::Interface::ScriptRunner { extensions, .. } if run_only => Some(*extensions),
             _ => None,
         })
         .flatten()
@@ -32,9 +33,10 @@ fn native_debug_extensions(kotlin: bool) {
     } else {
         println!("let nativeDebugExtensions: [String: Bool] = [");
     }
-    let declarations = declaration_extensions();
+    let declarations = restricted_extensions(false);
+    let scripts = restricted_extensions(true);
     for (ext, id, _) in extensions() {
-        if declarations.contains(&ext) {
+        if declarations.contains(&ext) || scripts.contains(&ext) {
             continue;
         }
         let standalone = hick_plugins::registry().interface(id, hick_plugins::InterfaceKind::Dap).is_some();
@@ -116,7 +118,13 @@ fn main() {
     println!("];\n");
     println!("/** Declaration file extensions without executable locations. */");
     println!("export const DECLARATION_FILE_EXTENSIONS: readonly string[] = [");
-    for extension in declaration_extensions() {
+    for extension in restricted_extensions(false) {
+        println!("  {extension:?},");
+    }
+    println!("];\n");
+    println!("/** Script file extensions with a direct Run command and no DAP launch. */");
+    println!("export const RUN_ONLY_SCRIPT_EXTENSIONS: readonly string[] = [");
+    for extension in restricted_extensions(true) {
         println!("  {extension:?},");
     }
     println!("];\n");

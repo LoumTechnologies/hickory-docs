@@ -240,7 +240,10 @@ impl Provider for Applications {
                 .rsplit('/')
                 .next()
                 .is_some_and(|p| p.starts_with("test_") || p.ends_with("_test.py"));
-            let runnable = if path.ends_with(".py") && !is_test {
+            let is_script = hick_plugins::routing::script_runner(std::path::Path::new(path)).is_some();
+            let runnable = if is_script {
+                true
+            } else if path.ends_with(".py") && !is_test {
                 source.lines().any(|line| {
                     if line.starts_with(char::is_whitespace) {
                         return false;
@@ -288,20 +291,24 @@ impl Provider for Applications {
                 } else {
                     None
                 };
-                let cwd = manifest
-                    .and_then(|name| {
-                        tree.entries()
-                            .keys()
-                            .filter(|p| p.ends_with(name))
-                            .filter_map(|p| {
-                                let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
-                                (dir.is_empty() || path.starts_with(&format!("{dir}/")))
-                                    .then_some(dir)
-                            })
-                            .max_by_key(|p| p.len())
-                    })
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
+                let cwd = if is_script {
+                    path.rsplit_once('/').map_or(".", |(folder, _)| folder)
+                } else {
+                    manifest
+                        .and_then(|name| {
+                            tree.entries()
+                                .keys()
+                                .filter(|p| p.ends_with(name))
+                                .filter_map(|p| {
+                                    let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+                                    (dir.is_empty() || path.starts_with(&format!("{dir}/")))
+                                        .then_some(dir)
+                                })
+                                .max_by_key(|p| p.len())
+                        })
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".")
+                };
                 found.push(profile(
                     format!("app:{path}"),
                     path.clone(),
@@ -1254,7 +1261,13 @@ impl Profile {
                 vec![artifact]
             }
         } else if let Some(path) = &d.program {
-            let absolute = root.join(path).to_string_lossy().into_owned();
+            let absolute = root.join(path);
+            if let Some(command) = hick_plugins::routing::script_runner(std::path::Path::new(path)) {
+                let mut argv = command(&absolute);
+                argv.extend(d.args.iter().cloned());
+                return Ok(argv);
+            }
+            let absolute = absolute.to_string_lossy().into_owned();
             match hick_dap::language_of(std::path::Path::new(path)) {
                 Some("python") => vec!["python3".into(), absolute.clone()],
                 Some("javascript") => vec!["node".into(), absolute.clone()],

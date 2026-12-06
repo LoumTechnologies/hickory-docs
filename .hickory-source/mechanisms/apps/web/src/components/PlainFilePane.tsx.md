@@ -148,7 +148,7 @@ import { DiskChangeNotice, MergeView } from "./MergeView";
 import { DebugStrip } from "../debug/DebugStrip";
 import { usePausedElsewhere } from "../lib/pausedElsewhere";
 import { debugEditor, debugStateEffects, revealLine } from "../debug/cmDebug";
-import { isDebuggable } from "../debug/languages";
+import { isDebuggable, isRunOnlyScript } from "../debug/languages";
 import { IDLE_SESSION } from "../debug/useDebugger";
 import { isWorkspaceSource, useFollowingDebugSession } from "../debug/plainDebugHosts";
 import {DebugSourceSignal,type DebugSourceCapability} from "../debug/SourceGuards";
@@ -1224,7 +1224,7 @@ export function PlainFilePane({
       <div className="output-editor with-right-rail" hidden={merge !== null}>
         <div ref={hostRef} className="editor-cm-host" />
         <RightRail view={railView} />
-        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language, path)} onStart={()=>{void launchProfile(false, "debug");}} onRun={()=>{void launchProfile(false, "run");}} onProfiles={()=>{void launchProfile(true);}} />
+        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && (isDebuggable(file.language, path) || isRunOnlyScript(path))} onStart={()=>{void launchProfile(false, "debug");}} onRun={()=>{void launchProfile(false, "run");}} onProfiles={()=>{void launchProfile(true);}} />
       </div>
       {railView && !merge && <footer aria-label="Document status" className="recorded-authorship-status">
         <AuthorshipLegend {...authorship} />

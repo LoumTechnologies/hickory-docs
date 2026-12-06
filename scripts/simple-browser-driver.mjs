@@ -2421,13 +2421,17 @@ try {
           break;
         }
         case "workbook-run":
-          const group = debugRail().locator(`.cm-debug-rail__group[data-source-offset="${request.at}"]`);
-          const run = group.getByRole("button", { name: "Run python fence", exact: true, includeHidden: true });
+          const rail = debugRail();
+          const group = request.at === undefined ? rail : rail.locator(`.cm-debug-rail__group[data-source-offset="${request.at}"]`);
+          const run = group.getByRole("button", { name: `Run ${request.target ?? "python fence"}`, exact: true, includeHidden: true });
+          if (request.runOnly) {
+            await expect(group.getByRole("button", { name: `Debug ${request.target}`, exact: true, includeHidden: true })).toHaveCount(0);
+          }
           await run.waitFor({ state: "attached" });
           await selectGutterAction(run);
           await expect(page.getByRole("dialog", { name: "Run profiles" })).toHaveCount(0);
           await page.getByRole("tab", { name: "Terminal", exact: true }).waitFor();
-          await page.getByRole("tab", { name: "workbook.md", exact: true }).click();
+          await page.getByRole("tab", { name: request.path.split("/").at(-1), exact: true }).click();
           await editor(request.path).waitFor();
           break;
         case "workbook-output":

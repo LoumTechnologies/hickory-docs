@@ -7,6 +7,15 @@ retain their original limits; they do not narrow the required outcomes below.
 
 ## IDE parity required by the maintainer
 
+In the browser, **Run** beside a saved or Markdown-authored F# script starts
+F# Interactive through the shared launch profile and terminal. The script
+receives profile arguments and environment values, and the discovered profile
+starts in the script directory. The script's gutter offers Run and launch
+profiles. F# projects keep their CoreCLR debugger and breakpoint controls.
+The Chromium witness runs a Markdown-authored script with a literal two-word
+argument and an environment value, reads its inline output, and checks that
+the editor stays mounted and the script and profile stay private.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

@@ -14,6 +14,7 @@ pub static PLUGIN: Plugin = Plugin {
             ],
         },
         Interface::DeclarationFiles { extensions: &["fsi"] },
+        Interface::ScriptRunner { extensions: &["fsx"], command: fsi_command },
         Interface::Lsp {
             candidates: &[LspCandidate { bin: "fsautocomplete", args: &[] }],
             project_dirs: &[".hick-cache/servers/dotnet"],
@@ -26,6 +27,10 @@ pub static PLUGIN: Plugin = Plugin {
         crate::csharp::managed_profiler("fsproj"),
     ],
 };
+
+fn fsi_command(path: &std::path::Path) -> Vec<String> {
+    vec!["dotnet".into(), "fsi".into(), "--exec".into(), path.to_string_lossy().into_owned(), "--".into()]
+}
 
 pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
     crate::lsp_discovery::StandaloneProject {
