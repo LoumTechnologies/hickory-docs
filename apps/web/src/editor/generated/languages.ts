@@ -252,7 +252,7 @@ export const RUN_ONLY_SCRIPT_EXTENSIONS: readonly string[] = [
 
 /** Declared providers; this does not claim tools are installed or running. */
 export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {
-  "bats": ["Syntax", "TestRunner"],
+  "bats": ["Syntax", "TestRunner", "TestCoverage"],
   "c": ["Build", "Syntax", "Lsp", "Dap"],
   "cpp": ["ProjectMembers", "Build", "Syntax", "Lsp", "Dap"],
   "csharp": ["Scaffold", "Project", "ProjectMembers", "ProjectPackages", "ImportOrganizer", "Build", "TestRunner", "TypedClient", "Syntax", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "Profiling", "CodeModel", "Runtime"],

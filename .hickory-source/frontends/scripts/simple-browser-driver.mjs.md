@@ -1478,6 +1478,14 @@ try {
           await dialog.getByText(request.test ? `discovered · ${request.test}` : /discovered · coverage_ui_case/).waitFor({ timeout: 45000 });
           value = await dialog.innerText(); break;
         }
+        case "coverage-project-groups": {
+          const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
+          await dialog.getByLabel("Language", { exact: true }).selectOption(request.language);
+          await dialog.getByLabel("Project or source file", { exact: true }).fill(".");
+          await dialog.getByRole("button", { name: "Read project groups and profiles", exact: true }).click();
+          await dialog.getByLabel("Group", { exact: true }).getByRole("option", { name: request.group, exact: true }).waitFor({state: "attached"});
+          break;
+        }
         case "coverage-run-group": {
           const dialog = page.getByRole("dialog", { name: "Tests and code coverage", exact: true });
           await dialog.getByLabel("Group", { exact: true }).selectOption(request.group);

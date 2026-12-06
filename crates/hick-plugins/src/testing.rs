@@ -42,6 +42,22 @@ pub(crate) fn nearest_glob(root: &Path, file: &Path, extension: &str) -> Option<
         dir = dir.parent()?;
     }
 }
+/// Bats matches case descriptions with Bash's extended regular expressions.
+pub fn bats_name_pattern(names: &[&str]) -> String {
+    let mut pattern = String::from("^(");
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 { pattern.push('|'); }
+        for ch in name.chars() {
+            if r".^$|()[]*+?{}\".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+    }
+    pattern.push_str(")$");
+    pattern
+}
+
 /// A complete, literal match in a Lua pattern consumer.
 pub fn lua_literal_pattern(value: &str) -> String {
     let mut pattern = String::from("^");

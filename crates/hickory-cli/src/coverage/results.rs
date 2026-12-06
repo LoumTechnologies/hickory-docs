@@ -181,6 +181,25 @@ pub(super) fn parse(
             Ok(test(name.into(), status, output, path, line, metadata))
         }).collect();
     }
+    if uses_bats_kcov(language) {
+        let doc = roxmltree::Document::parse(raw)?;
+        ensure!(doc.root_element().has_tag_name("testsuites"), "Invalid Bats JUnit report");
+        return Ok(doc.descendants().filter(|node| node.has_tag_name("testcase")).filter_map(|node| {
+            let name = node.attribute("name")?;
+            let class = node.attribute("classname").unwrap_or("");
+            let finding = node.children().find(|child| {
+                child.has_tag_name("failure") || child.has_tag_name("error") || child.has_tag_name("skipped")
+            });
+            let status = match finding.map(|child| child.tag_name().name()) {
+                Some("failure" | "error") => "failed",
+                Some("skipped") => "skipped",
+                _ => "passed",
+            };
+            let output = finding.and_then(|child| child.text()).unwrap_or("").into();
+            // Class names can be basenames only, so they cannot bind an exact source link.
+            Some(test(format!("{class}::{name}"), status, output, None, None, metadata))
+        }).collect());
+    }
     if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;
         if uses_vstest_coverlet(language) {

@@ -11,6 +11,10 @@ configured group, follows a covered generated line into the authoring document,
 and tries the same location after changing the authoring draft. The fixture
 uses a non-default prefix for the Hickory namespace.
 
+Use `python3 scripts/test-coverage-browser.py --bats` with Bats and Kcov on
+the engine host. This variant reads the configured group, runs it through the
+coverage panel and follows the generated Bash line to the Markdown editor.
+
 Run `python3 scripts/test-collector-hosts.py android --lua` for the Android
 controller replay. It opens the failure declaration and the mapped Markdown
 coverage location. A draft change retires the marks and blocks stale navigation
@@ -44,6 +48,49 @@ end)
 """)
     (root/".hick-tests.json").write_text('{"groups":{"selected":{"selectors":["Suite selected [1]+"]}}}')
     return "Product.md", author
+
+def prepare_bats_coverage(root):
+    script = r"""classify() {
+  if [ "$1" -gt 0 ]; then
+    printf '%s\n' positive
+  else
+    printf '%s\n' negative
+  fi
+}
+"""
+    source = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Bash product\n'
+    source += f'<h:file path="app.bash">\n{script}</h:file>\n</h:doc>\n'
+    (root/"Product.md").write_text(source)
+    (root/"app.bash").write_text(script)
+    (root/"spec").mkdir()
+    (root/"spec/choice.bats").write_text(r"""@test "positive [branch]" {
+  source "$BATS_TEST_DIRNAME/../app.bash"
+  run classify 1
+  [ "$output" = wrong ]
+}
+@test "positive b" {
+  echo UNEXPECTED_BATS_SIBLING >&3
+  return 1
+}
+""")
+    (root/".hick-tests.json").write_text('{"groups":{"selected":{"selectors":["positive [branch]"]}}}')
+    return "Product.md", source
+
+def check_bats_coverage(driver, fixture, root, path, source, size):
+    driver.act("coverage-open")
+    driver.act("coverage-project-groups", language="bats", group="selected")
+    result = driver.act("coverage-run-group", group="selected")
+    assert "bats-kcov" in result and "executable lines covered" in result, result
+    assert "failed · choice.bats::positive [branch]" in result, result
+    assert "UNEXPECTED_BATS_SIBLING" not in result, result
+    driver.act("coverage-source", path="app.bash → document", line=3)
+    offset = source.index("    printf")
+    fixture.eventually(lambda: driver.act("editor-position", path=path)["head"], offset)
+    fixture.eventually(lambda: driver.act("coverage-marks") > 0, True)
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert (root/path).read_text() == source
+    print("PASS: rendered Bats failed result with Kcov coverage and mapped Bash source")
 
 def check_lua(driver, fixture, root, path, source, size):
     driver.act("coverage-open")
@@ -93,7 +140,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hickory-coverage-ui-") as temporary:
         root=Path(temporary)/"workspace";root.mkdir()
         lua = "--lua" in sys.argv
-        if lua:
+        bats = "--bats" in sys.argv
+        if bats:
+            path, source = prepare_bats_coverage(root)
+        elif lua:
             path, source = prepare_lua(root)
         else:
             (root/"Cargo.toml").write_text('[package]\nname="coverage_ui_witness"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
@@ -110,6 +160,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if bats:
+                check_bats_coverage(driver, fixture, root, path, source, size)
+                return
             if lua:
                 check_lua(driver, fixture, root, path, source, size)
                 return

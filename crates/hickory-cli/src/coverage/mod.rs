@@ -379,6 +379,22 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
     }
 }
 
+fn parse_collector_report(record: &Record, format: &str, raw: &str) -> Result<hick_coverage::Report> {
+    if format != "cobertura" || record.identity.collector != "bats-kcov" || record.mode != "automated" {
+        return hick_coverage::parse(format, raw);
+    }
+    // Kcov writes this fixed external DTD declaration. Drop only that
+    // declaration and keep the bounded XML parser's DTD rejection in place.
+    const KCOV_DTD: &str = "<!DOCTYPE coverage SYSTEM 'http://cobertura.sourceforge.net/xml/coverage-04.dtd'>";
+    let cleaned = raw.lines().filter(|line| *line != KCOV_DTD).collect::<Vec<_>>().join("\n");
+    let mut report = hick_coverage::parse(format, &cleaned)?;
+    report.raw = raw.into();
+    for file in report.files.values_mut() {
+        file.line_counts = false;
+    }
+    Ok(report)
+}
+
 pub(super) fn evidence(
     root: &Path,
     record: &Record,
@@ -387,7 +403,7 @@ pub(super) fn evidence(
     attribution: &str,
     labels: Vec<String>,
 ) -> Result<Evidence> {
-    let mut report = hick_coverage::parse(format, raw)?;
+    let mut report = parse_collector_report(record, format, raw)?;
     let project = root.join(&record.project);
     let mut files = BTreeMap::new();
     for (path, data) in report.files {
@@ -481,6 +497,10 @@ fn uses_vstest_coverlet(language: &str) -> bool {
 
 fn uses_busted_luacov(language: &str) -> bool {
     hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BustedLuaCov)
+}
+
+fn uses_bats_kcov(language: &str) -> bool {
+    hick_plugins::coverage_provider(language) == Some(hick_plugins::CoverageProvider::BatsKcov)
 }
 
 fn coverage_languages() -> Vec<&'static str> {

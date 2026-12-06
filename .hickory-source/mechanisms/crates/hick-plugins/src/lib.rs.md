@@ -1425,6 +1425,7 @@ pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<
 pub enum CoverageProvider {
     VstestCoverlet,
     BustedLuaCov,
+    BatsKcov,
 }
 
 pub fn dotnet_project_extension(language: &str) -> Option<&'static str> {

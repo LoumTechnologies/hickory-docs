@@ -39,6 +39,7 @@ pub static BATS_PLUGIN: Plugin = Plugin {
             debug: None,
             scope: testing::Scope::File,
         },
+        Interface::TestCoverage(CoverageProvider::BatsKcov),
     ],
 };
 
@@ -53,15 +54,7 @@ fn bats_command(
     }
     let mut argv = vec!["bats".into(), "--tap".into()];
     if !name.is_empty() {
-        let mut pattern = String::from("^");
-        for ch in name.chars() {
-            if r".^$|()[]*+?{}\".contains(ch) {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        pattern.push('$');
-        argv.extend(["--filter".into(), pattern]);
+        argv.extend(["--filter".into(), testing::bats_name_pattern(&[name])]);
     }
     argv.push(format!("./{}", source.display()));
     Ok(testing::TestCommand { title: "Bats".into(), cwd: root.to_path_buf(), argv })

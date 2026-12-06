@@ -251,6 +251,12 @@ async fn collect(
             paths.len()
         );
         paths[0].clone()
+    } else if uses_bats_kcov(&record.language) && record.mode == "automated" {
+        // Kcov also exposes a convenience symlink for its report. Read the
+        // one physical collector report through the held artifact directory.
+        let paths = find_reports(&plan.report, "cobertura.xml")?;
+        ensure!(paths.len() == 1, "Expected one physical Kcov report, found {}", paths.len());
+        paths[0].clone()
     } else {
         plan.report
     };
@@ -263,7 +269,7 @@ async fn collect(
         "Coverage report exceeds 16 MiB"
     );
     let raw = if let Some(artifacts)=&plan.artifacts{artifacts.read(&report,16*1024*1024)?}else{std::fs::read_to_string(report)?};
-    record.evidence = Some(if scope.check(root).is_err() {Evidence{identity:record.identity.clone(),report:hick_coverage::parse(&plan.format,&raw)?,labels:record.labels.clone(),tests:record.tests.iter().map(|test|test.id.clone()).collect(),attribution:"group".into()}} else {evidence(
+    record.evidence = Some(if scope.check(root).is_err() {Evidence{identity:record.identity.clone(),report:parse_collector_report(record,&plan.format,&raw)?,labels:record.labels.clone(),tests:record.tests.iter().map(|test|test.id.clone()).collect(),attribution:"group".into()}} else {evidence(
         root,
         record,
         &plan.format,

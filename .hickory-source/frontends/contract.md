@@ -63,6 +63,12 @@ detector recognizes quoted `@test` descriptions and Bash functions marked
 punctuation from a Markdown-authored file, excluded the sibling bodies, and
 preserved the saved Bash test and the editor geometry.
 
+With Bats and Kcov installed on the engine host, the coverage panel can run
+saved Bats tests and retain JUnit outcomes alongside Bash line reachability.
+A failing group can still show reached and missed lines. Chromium ran a saved
+group from the panel and followed a reached line into the Markdown authoring
+document, preserving its editor and saved text.
+
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing

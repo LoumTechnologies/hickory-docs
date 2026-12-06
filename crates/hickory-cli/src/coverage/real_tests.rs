@@ -201,6 +201,52 @@ end)
 }
 
 #[tokio::test]
+#[ignore = "requires Bats and kcov on PATH"]
+async fn real_bats_kcov_retains_failed_result_and_mapped_bash_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("spec")).unwrap();
+    let app = r#"classify() {
+  if [ "$1" -gt 0 ]; then
+    printf '%s\n' positive
+  else
+    printf '%s\n' negative
+  fi
+}
+"#;
+    let authored = format!("# Bash product\n<hick:file path=\"app.bash\">\n{app}</hick:file>\n");
+    std::fs::write(root.join("app.bash"), app).unwrap();
+    std::fs::write(root.join("Product.md"), &authored).unwrap();
+    std::fs::write(root.join("spec/choice.bats"), r#"@test "positive [branch]" {
+  source "$BATS_TEST_DIRNAME/../app.bash"
+  run classify 1
+  [ "$output" = wrong ]
+}
+@test "positive b" {
+  echo UNEXPECTED_BATS_SIBLING >&3
+  return 1
+}
+"#).unwrap();
+    std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["positive [branch]"]}}}"#).unwrap();
+    let started = dispatch(&root, req(json!({"action":"run","path":".","language":"bats","group":"selected"}))).await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(run["error"].is_null(), "{run}");
+    assert_eq!(run["tests"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["tests"][0]["id"], "choice.bats::positive [branch]");
+    assert_eq!(run["tests"][0]["status"], "failed");
+    assert!(!run["output"].as_str().unwrap().contains("UNEXPECTED_BATS_SIBLING"));
+    let file = &run["evidence"]["report"]["files"]["app.bash"];
+    assert!(file["lines"]["3"].as_u64().unwrap() > 0, "{run}");
+    assert_eq!(file["lines"]["5"], 0, "{run}");
+    assert_eq!(file["line_counts"], false);
+    assert_eq!(run["mappings"]["app.bash"]["3"]["path"], "Product.md");
+    assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), authored);
+    assert_eq!(std::fs::read_to_string(root.join("app.bash")).unwrap(), app);
+    assert_eq!(snapshot(&root).unwrap().len(), 4, "Collector artifacts must stay private");
+}
+
+#[tokio::test]
 #[ignore = "requires Chrome and istanbul-lib-instrument; exercises an actual app button"]
 async fn real_manual_browser_collects_only_paths_exercised_after_start() {
     use futures::{SinkExt, StreamExt};

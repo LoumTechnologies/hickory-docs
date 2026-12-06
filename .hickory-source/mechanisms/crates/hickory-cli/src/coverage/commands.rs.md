@@ -223,6 +223,9 @@ pub(super) fn automated(
     if uses_busted_luacov(&record.language) {
         return busted_luacov(root, project, record, selectors, private, None);
     }
+    if uses_bats_kcov(&record.language) {
+        return bats_kcov(root, project, record, selectors, private);
+    }
     let artifacts = private.path().to_path_buf();
     // Providers may clean their report directory; the held private parent is never theirs to replace.
     let reports=private.child("reports")?;
@@ -379,6 +382,11 @@ For failed-only reruns, load only the selected source files. Match each
 registration against its own file, fully qualified name and freshly discovered
 line. The private result confirms every selected case appeared once. This
 keeps same-named passing cases in other files out of the rerun.
+
+Bats runs the saved `.bats` files in the selected project. The runner's JUnit
+results and Kcov's Bash coverage go into separate held artifact directories.
+Kcov reports line reachability for the run group. It can report a failed test
+alongside valid source-bound coverage.
 
 <storycode:copy id="f-024ef726fd84-manual_profile">
 /// Encode Lua string literals without relying on JSON-specific escape syntax.
@@ -570,6 +578,55 @@ fn busted_luacov(
         result,
         finish: vec![],
         version: strings(&["busted", "--version"]),
+    })
+}
+
+fn bats_kcov(
+    root: &Path,
+    project: &Path,
+    record: &mut Record,
+    selectors: &[String],
+    mut private: PrivateArtifacts,
+) -> Result<Plan> {
+    let report = private.child("kcov")?;
+    let results = private.child("bats")?;
+    let root_arg = root.to_str().context("Kcov workspace path must be UTF-8")?;
+    ensure!(!root_arg.contains(','), "Kcov cannot scope coverage to a path containing commas");
+    let mut files = Vec::new();
+    for file in record.identity.source_hashes.keys() {
+        if !file.ends_with(".bats") { continue; }
+        let absolute = root.join(file);
+        let Ok(relative) = absolute.strip_prefix(project) else { continue; };
+        let current = safe_path(root, file)?;
+        ensure!(current == absolute && current.is_file(), "Bats test source changed before collection");
+        files.push(format!("./{}", relative.display()));
+    }
+    ensure!(!files.is_empty(), "No saved .bats files in this project");
+    ensure!(files.len() <= 1024 && files.iter().map(|file| file.len() + 1).sum::<usize>() <= 65536,
+        "Bats run exceeds the saved source scope limit. Select a smaller project directory.");
+    let mut argv = strings(&[
+        "kcov", "--bash-dont-parse-binary-dir", &format!("--include-path={root_arg}"),
+        report.to_str().context("Kcov report path must be UTF-8")?,
+        "bats", "--tap", "--report-formatter", "junit", "--output",
+        results.to_str().context("Bats report path must be UTF-8")?,
+    ]);
+    if !selectors.is_empty() {
+        let names: Vec<_> = selectors.iter().map(String::as_str).collect();
+        argv.extend(["--filter".into(), hick_plugins::testing::bats_name_pattern(&names)]);
+    }
+    argv.extend(files);
+    record.argv = argv.clone();
+    record.identity.collector = "bats-kcov".into();
+    record.identity.configuration = "bats-kcov:workspace-bash-line-reachability".into();
+    Ok(Plan {
+        argv,
+        exact_results: false,
+        artifacts: Some(private),
+        format: "cobertura".into(),
+        report,
+        result: results.join("report.xml"),
+        finish: vec![],
+        version: strings(&["kcov", "--version"]),
     })
 }
 
