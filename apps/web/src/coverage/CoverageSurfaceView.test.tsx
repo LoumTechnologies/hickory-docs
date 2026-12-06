@@ -80,6 +80,23 @@ it.each([false, true])("shows .NET names before source and guards the later snap
   expect(screen.queryByText(/Not.In.Original/)).toBeNull();
   expect(Boolean(screen.queryByRole("button",{name:"Open source line 7"}))).toBe(!changed);
 });
+it("links repeated VSTest names only when the structured target locations agree", async () => {
+  const run=record("a");
+  const test=(id:string)=>({id,status:"discovered",output:"",path:null,line:null,labels:[]});
+  const initial:CoverageDiscovery={version:1,tests:[test("Same"),test("Same"),test("Different"),test("Different"),test("Mismatch"),test("Mismatch")],
+    output:"",metadata:run.metadata,project:".",language:"csharp",discovery:"runner",source_hashes:{"App.cs":"a".repeat(64)},
+    source_state:"current",source_changed_during_discovery:false,source_frozen:false,workspace_id:"root",fingerprint:"names"};
+  const located={...initial,tests:[{...test("Same"),path:"App.cs",line:7},{...test("Same"),path:"App.cs",line:7},
+    {...test("Different"),path:"App.cs",line:8},{...test("Different"),path:"App.cs",line:9},
+    {...test("Mismatch"),path:"App.cs",line:10}]};
+  const surface=client(async body=>body.action==="list"?{runs:[]}:body.action==="discover-source"?located:initial);
+  render(<CoveragePanel close={()=>{}} client={surface} initialLanguage="csharp"/>);
+  fireEvent.click(screen.getByRole("button",{name:"Discover runner cases"}));
+  await waitFor(()=>expect(screen.queryByText("Finding test source locations…")).toBeNull());
+  expect(await screen.findAllByRole("button",{name:"Open source line 7"})).toHaveLength(2);
+  for(const line of [8,9,10])expect(screen.queryByRole("button",{name:`Open source line ${line}`})).toBeNull();
+  expect(screen.queryByRole("button",{name:"Run this test with coverage"})).toBeNull();
+});
 it("enables exact MTP selection without closing an open case", async () => {
   const run = record("a");
   const initial: CoverageDiscovery = {

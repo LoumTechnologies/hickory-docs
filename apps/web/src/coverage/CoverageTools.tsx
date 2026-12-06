@@ -174,10 +174,17 @@ export function CoveragePanel({ initialPath = ".", initialLanguage="python", ini
           }
           const counts = new Map<string, number>();
           for (const test of value.tests) counts.set(test.id, (counts.get(test.id) ?? 0) + 1);
-          const locations = new Map(located.tests.map(test => [test.id, test]));
+          const locations = new Map<string, {path:string|null;line:number|null;count:number;consistent:boolean}>();
+          for(const test of located.tests){
+            const previous=locations.get(test.id);
+            if(previous){
+              previous.count++;
+              previous.consistent = previous.consistent && previous.path===test.path && previous.line===test.line;
+            }else locations.set(test.id,{path:test.path,line:test.line,count:1,consistent:true});
+          }
           const tests = value.tests.map(test => {
             const location = locations.get(test.id);
-            return counts.get(test.id) === 1 && location?.path && location.line
+            return location?.consistent && counts.get(test.id) === location.count && location.path && location.line
               ? {...test, path:location.path, line:location.line} : test;
           });
           setDiscovery({...value, tests, mappings:located.mappings});

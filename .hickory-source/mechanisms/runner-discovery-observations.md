@@ -76,12 +76,17 @@ leaves the provider's case listing and generated-file locations readable.
 Callers can request just the native .NET listing in the foreground and
 resolve structured locations separately. The location-only request builds
 the VSTest assemblies without repeating the native console listing. The
-view joins unique identities against the original names and source hashes. For a .NET project or solution, discovery can enrich the existing listing
+view joins the observed multiplicity of each identity against the original names and source hashes. For a .NET project or solution, discovery can enrich the existing listing
 with locations from its built VSTest assemblies. Use the saved solution's
 declared membership and private assembly preparation per test project.
 Reuse one private helper per SDK console within the discovery request.
 Hold each member directory before starting commands and merge locations
-by native ID across the solution. A repeated identity remains unlocated.
+by native ID across the solution. For a literal multi-target project, inspect
+each framework in its own artifact directory. Repeated IDs within one target
+or across projects remain ambiguous. Repetition across frameworks can supply
+a declaration link only when each reported position agrees and the structured
+and initial listings have the same multiplicity. Exact case execution still
+requires an unambiguous runner identity.
 An unsupported project, ambiguous case or unavailable adapter location
 leaves the standard listing usable. Discovery used to authorize
 execution keeps its original selection proof.
@@ -93,11 +98,42 @@ Plan through the existing provider, then observe the real runner between two sav
 
 <ui:copy id="runner-discovery-observation-1">
 #[cfg(unix)]
+type VstestSourceRows = BTreeMap<String, Option<(String, u32, usize)>>;
+
+#[cfg(unix)]
+fn merge_vstest_target(project: &mut VstestSourceRows, cases: &[Value]) {
+    let mut target = VstestSourceRows::new();
+    for case in cases {
+        let Some(id) = case["id"].as_str() else { continue };
+        let location = case["path"].as_str().map(str::to_owned)
+            .zip(case["line"].as_u64().and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0))
+            .map(|(path, line)| (path, line, 1));
+        target.entry(id.to_owned()).and_modify(|value| *value = None).or_insert(location);
+    }
+    for (id, next) in target {
+        project.entry(id).and_modify(|value| {
+            match (value.as_mut(), next.as_ref()) {
+                (Some((path, line, count)), Some((other_path, other_line, _)))
+                    if path == other_path && line == other_line => *count += 1,
+                _ => *value = None,
+            }
+        }).or_insert(next);
+    }
+}
+
+#[cfg(unix)]
+fn merge_vstest_project(all: &mut VstestSourceRows, project: VstestSourceRows) {
+    for (id, location) in project {
+        all.entry(id).and_modify(|value| *value = None).or_insert(location);
+    }
+}
+
+#[cfg(unix)]
 async fn vstest_source_locations(
     project: &Path, manifest: Option<&str>, files: &BTreeMap<String, String>, root: &Path,
     scope: &crate::serve::resource_inputs::RootIdentity,
     artifacts: &mut commands::PrivateArtifacts,
-) -> Result<BTreeMap<String, (String, u32)>> {
+) -> Result<VstestSourceRows> {
     fn is_project(path: &str) -> bool {
         matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("csproj" | "fsproj" | "vbproj"))
     }
@@ -131,34 +167,59 @@ async fn vstest_source_locations(
         let held = std::fs::File::open(cwd)?;
         ensure!(same_file::Handle::from_file(held.try_clone()?)? == same_file::Handle::from_path(cwd)?,
             "VSTest project directory changed");
+        use std::io::Read;
+        let mut source = String::new();
+        std::fs::File::open(&path)?.take(2_097_153).read_to_string(&mut source)?;
+        ensure!(source.len() <= 2_097_152 && files.get(&manifest) == Some(&hash(source.as_bytes())),
+            "The VSTest project changed before discovery");
+        let frameworks = hick_plugins::declared_dotnet_launch_frameworks(&source);
+        let targets = if frameworks.len() > 1 {
+            frameworks.iter().map(|framework| Some(framework.as_str())).collect::<Vec<_>>()
+        } else { vec![None] };
         let file = Path::new(path.file_name().context("Missing .NET project filename")?);
-        let work = artifacts.child(&format!("vstest-member-{index}"))?;
-        let artifacts = &*artifacts;
-        let held = &held;
-        let execute = |argv: Vec<String>| async move {
-            scope.check(root).map_err(anyhow::Error::msg)?;
-            artifacts.check()?;
-            let output = runner::execute_held(&argv, cwd, None, Some(held), Some(artifacts.path())).await?;
-            ensure!(output.code == Some(0), "Structured VSTest discovery command failed");
-            scope.check(root).map_err(anyhow::Error::msg)?;
-            artifacts.check()?;
-            Ok::<_, anyhow::Error>(output.text)
-        };
-        let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly(file, &work, &mut helpers, execute).await? else { continue };
-        argv.push("--list".into());
-        let output = execute(argv).await?;
-        let mut frames = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|row| row["kind"] == "discovered" && row["version"] == 1);
-        let frame = frames.next().context("Structured VSTest result unavailable")?;
-        ensure!(frames.next().is_none(), "Multiple structured VSTest results");
-        for case in frame["cases"].as_array().context("Missing VSTest cases")? {
-            let Some(id) = case["id"].as_str() else { continue };
-            let location = case["path"].as_str().map(str::to_owned)
-                .zip(case["line"].as_u64().and_then(|line| u32::try_from(line).ok()));
-            locations.entry(id.to_owned()).and_modify(|value| *value = None).or_insert(location);
+        let mut project_rows = VstestSourceRows::new();
+        for (target_index, framework) in targets.into_iter().enumerate() {
+            let work = artifacts.child(&format!("vstest-member-{index}-{target_index}"))?;
+            let artifacts = &*artifacts;
+            let held = &held;
+            let execute = |argv: Vec<String>| async move {
+                scope.check(root).map_err(anyhow::Error::msg)?;
+                artifacts.check()?;
+                let output = runner::execute_held(&argv, cwd, None, Some(held), Some(artifacts.path())).await?;
+                ensure!(output.code == Some(0), "Structured VSTest discovery command failed");
+                scope.check(root).map_err(anyhow::Error::msg)?;
+                artifacts.check()?;
+                Ok::<_, anyhow::Error>(output.text)
+            };
+            let options = crate::test_debug_sessions::VstestBuildOptions { framework, configuration: None };
+            let Some(mut argv) = crate::test_debug_sessions::prepare_vstest_assembly_for(
+                file, &work, &mut helpers, options, execute,
+            ).await? else { continue };
+            argv.push("--list".into());
+            let output = execute(argv).await?;
+            let mut frames = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["kind"] == "discovered" && row["version"] == 1);
+            let frame = frames.next().context("Structured VSTest result unavailable")?;
+            ensure!(frames.next().is_none(), "Multiple structured VSTest results");
+            merge_vstest_target(&mut project_rows, frame["cases"].as_array().context("Missing VSTest cases")?);
+        }
+        merge_vstest_project(&mut locations, project_rows);
+    }
+    Ok(locations)
+}
+
+#[cfg(unix)]
+fn attach_vstest_targets(tests: &mut [TestResult], locations: &VstestSourceRows) {
+    let mut counts = BTreeMap::new();
+    for test in tests.iter() { *counts.entry(test.id.clone()).or_insert(0usize) += 1; }
+    for test in tests {
+        if let Some(Some((path, line, count))) = locations.get(&test.id)
+            && counts.get(&test.id) == Some(count)
+        {
+            test.path = Some(path.clone());
+            test.line = Some(*line);
         }
     }
-    Ok(locations.into_iter().filter_map(|(id, location)| Some((id, location?))).collect())
 }
 
 #[cfg(unix)]
@@ -424,10 +485,13 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         {
             let mut artifacts = commands::PrivateArtifacts::new()?;
             let locations = vstest_source_locations(project, manifest, &before, root, scope, &mut artifacts).await?;
-            let tests = locations.into_iter().map(|(id, (path, line))| TestResult {
-                id, runner_name:None, failure_location:None, duration_ms:None, status:"discovered".into(),
-                output:String::new(), path:Some(path), line:Some(line), labels:vec![],
-            }).collect();
+            let tests = locations.into_iter().filter_map(|(id, location)| {
+                let (path, line, count) = location?;
+                Some(std::iter::repeat_with(move || TestResult {
+                    id:id.clone(), runner_name:None, failure_location:None, duration_ms:None, status:"discovered".into(),
+                    output:String::new(), path:Some(path.clone()), line:Some(line), labels:vec![],
+                }).take(count))
+            }).flatten().collect();
             (tests, String::new(), "runner")
         }
         #[cfg(not(unix))]
@@ -497,7 +561,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         #[cfg(unix)]
         if vstest_locations == VstestLocations::Include && uses_vstest_coverlet(language) && !tests.is_empty() {
             match vstest_source_locations(project, manifest, &before, root, scope, &mut artifacts).await {
-                Ok(locations) => attach_vstest_source(&mut tests, &locations),
+                Ok(locations) => attach_vstest_targets(&mut tests, &locations),
                 Err(error) => tracing::debug!(%error, "Structured VSTest source locations unavailable"),
             }
         }
@@ -559,6 +623,29 @@ reject escaped or unresolved paths.
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn vstest_target_locations_require_consistent_positions_and_multiplicity() {
+        let row = |id: &str, line| json!({"id":id,"path":"Tests.cs","line":line});
+        let mut project = VstestSourceRows::new();
+        merge_vstest_target(&mut project, &[row("same",7),row("different",8),row("ambiguous",9),row("ambiguous",9)]);
+        merge_vstest_target(&mut project, &[row("same",7),row("different",10),row("unique",11)]);
+        assert_eq!(project["same"],Some(("Tests.cs".into(),7,2)));
+        assert_eq!(project["different"],None);
+        assert_eq!(project["ambiguous"],None);
+        assert_eq!(project["unique"],Some(("Tests.cs".into(),11,1)));
+        let mut all = VstestSourceRows::new();
+        merge_vstest_project(&mut all,project);
+        let mut tests=results::discover("csharp","The following Tests are available:\n    same\n    same\n    unique\n    unique\n",&Config::default());
+        attach_vstest_targets(&mut tests,&all);
+        assert_eq!(tests[0].line,Some(7));
+        assert_eq!(tests[1].line,Some(7));
+        assert_eq!(tests[2].line,None);
+        let mut second=VstestSourceRows::new();
+        merge_vstest_target(&mut second,&[row("same",7)]);
+        merge_vstest_project(&mut all,second);
+        assert_eq!(all["same"],None);
+    }
     #[tokio::test]
     async fn ruby_discovery_lists_saved_declarations_in_the_owning_project() {
         let temp = tempfile::tempdir().unwrap();
