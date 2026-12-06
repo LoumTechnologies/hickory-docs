@@ -770,10 +770,14 @@ Rakefile’s test task when present. Otherwise it loads conventional
 `test_*.rb` and `*_test.rb` files under `test/`, skipping nested projects.
 Both languages report suite results in the project terminal.
 
-**Analyze** on `Gemfile` runs the project's bundled RuboCop with the
+**Analyze** on `Gemfile` defaults to the project's bundled RuboCop with the
 project configuration and autocorrection disabled. Positioned findings
 appear in Problems. Problems selects RuboCop's full diagnostic span when
 both endpoints match the saved source.
+**Package vulnerabilities** uses an installed bundler-audit to refresh
+the RubySec advisory database and check the existing Gemfile.lock beside
+the selected Gemfile. The report appears in Terminal. The check installs
+no gems and leaves the lockfile untouched.
 
 **Build** and **Test** on `Package.swift` invoke SwiftPM with independent
 Debug or Release choices. **Clean** removes the selected package’s SwiftPM

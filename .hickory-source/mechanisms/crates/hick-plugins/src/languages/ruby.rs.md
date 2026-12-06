@@ -31,6 +31,10 @@ recover complete rows from a partial replay. The formatter converts both
 Ruby columns to one-based character positions, including the exclusive end.
 The shared engine verifies the span against the saved source.
 
+The package audit reads the selected Gemfile's saved lockfile directly.
+Refresh RubySec's advisory database and print the report in Terminal without
+running Bundler installation or evaluating the Gemfile.
+
 The Minitest provider runs the selected saved Ruby file. Re-read that file
 before planning so the filter must still identify one declared method.
 Minitest accepts the class-qualified name as a literal argument, which
@@ -73,9 +77,15 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |_, manifest, _, _| ruby_test_suite(manifest),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: None,
+                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
+                        configuration: "Package vulnerabilities".into(),
+                        platform: "bundler-audit".into(), framework: None,
+                    }])),
                     available: |_| true,
-                    command: |_, manifest, _, _| ruby_analyze(manifest),
+                    command: |_, manifest, _, choice| match choice {
+                        Some(_) => ruby_dependency_audit(manifest),
+                        None => ruby_analyze(manifest),
+                    },
                 }],
                 diagnostics: ruby_project_diagnostics,
                 source_extensions: &["rb", "rake", "gemspec"],
@@ -271,6 +281,19 @@ fn ruby_analyze(manifest: &Path) -> anyhow::Result<ManifestCommand> {
     bundled_ruby_command(manifest, argv)
 }
 
+fn ruby_dependency_audit(manifest: &Path) -> anyhow::Result<ManifestCommand> {
+    use anyhow::{Context, ensure};
+    let cwd = manifest.parent().context("Missing Gemfile project directory")?;
+    let lock = cwd.join("Gemfile.lock");
+    let metadata = lock.symlink_metadata().context("Create the selected project's Gemfile.lock before auditing")?;
+    ensure!(metadata.is_file() && lock.canonicalize()? == lock,
+        "Gemfile.lock must be an ordinary file beside the selected Gemfile");
+    // bundler-audit joins this argument to its working directory.
+    let argv = ["bundle-audit", "check", "--update", "--gemfile-lock", "Gemfile.lock"]
+        .map(str::to_owned).to_vec();
+    Ok((cwd.to_owned(), argv).into())
+}
+
 fn ruby_project_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     #[derive(serde::Deserialize)]
     struct Offense {
@@ -412,6 +435,29 @@ mod tests {
         let rows = gemspec_pack_diagnostics("Invalid gemspec in [./-with spaces.gemspec]: ./-with spaces.gemspec:2: syntax errors found");
         assert_eq!(rows.len(), 1);
         assert_eq!((&*rows[0].path, rows[0].line), ("-with spaces.gemspec", 2));
+    }
+
+    #[test]
+    fn ruby_dependency_audit_reads_only_the_selected_saved_lockfile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("member with spaces/Gemfile");
+        let cwd = root.join(manifest.parent().unwrap());
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(root.join(manifest), "source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "parent lock").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+            .find(|choice| choice.configuration == "Package vulnerabilities").unwrap();
+        let plan = || project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(choice), ProjectBuildOperation::Analyze);
+        assert!(plan().is_err());
+        let lock = cwd.join("Gemfile.lock");
+        std::fs::write(&lock, "member lock").unwrap();
+        let command = plan().unwrap();
+        assert_eq!(command.cwd, cwd);
+        assert_eq!(command.argv, ["bundle-audit", "check", "--update", "--gemfile-lock", "Gemfile.lock"]);
+        assert_eq!(std::fs::read_to_string(lock).unwrap(), "member lock");
     }
 
     #[test]
