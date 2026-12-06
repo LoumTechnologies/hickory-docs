@@ -17,6 +17,31 @@ import XCTest
     }
 
 
+    func testComparisonContractPreservesScopeIndicesAndMissingCosts() throws {
+        let first = PerformanceScopeChoice(id: "first", index: 1, name: "first thread")
+        let second = PerformanceScopeChoice(id: "second", index: 3, name: "second thread")
+        let request = try PerformanceComparison.request(first: first, second: second, offset: 100)
+        XCTAssertEqual(request["thread"] as? Int, 1)
+        XCTAssertEqual(request["right_thread"] as? Int, 3)
+        XCTAssertEqual(request["offset"] as? Int, 100)
+        XCTAssertThrowsError(try PerformanceComparison.request(first: first, second: first, offset: 0))
+
+        let wire = """
+        {"left":"first","right":"second","left_source_state":"historical","right_source_state":"current",
+         "same_sources":false,"left_scope":"first thread","right_scope":"second thread","unit":"seconds",
+         "total":102,"next":null,"scope":"retained comparison",
+         "rows":[{"frame":{"name":"hot"},"left":{"self_weight":1.0},"right":{"self_weight":0.5},"self_delta":-0.5},
+                 {"frame":{"name":"removed"},"left":{"self_weight":0.0},"right":null,"self_delta":null}]}
+        """
+        let result = try JSONDecoder().decode(PerformanceComparison.self, from: Data(wire.utf8))
+        XCTAssertFalse(result.same_sources)
+        XCTAssertEqual(result.rows[0].self_delta, -0.5)
+        XCTAssertEqual(result.rows[1].left?.self_weight, 0)
+        XCTAssertNil(result.rows[1].right)
+        XCTAssertNil(result.rows[1].self_delta)
+        XCTAssertNil(result.next)
+    }
+
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"
         let hash = nativeSourceHash(text)

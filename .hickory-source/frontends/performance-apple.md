@@ -10,6 +10,11 @@ Use the provider's configuration list and argument support. A run returns its
 own retained identity. Poll that identity separately from history, and send Stop
 only for the selected active native run.
 
+A comparison starts from the displayed scope and asks for a second retained
+run and scope. The explicit indices let the engine compare captures with
+different thread names. The engine owns compatibility, source identity and
+cost deltas. Preserve absent costs as unavailable while paging the results.
+
 The engine supplies captured source and can map a generated frame to its
 authoring document. Check the authoring text, captured hash, editor identity
 and navigation intent before revealing a line. A stopped run can still contain
@@ -101,6 +106,45 @@ struct NativePerformanceOption: Decodable {
     }
 }
 
+struct PerformanceScopeChoice: Equatable {
+    let id: String
+    let index: Int
+    let name: String
+}
+
+struct PerformanceComparison: Decodable {
+    struct Measurement: Decodable { let self_weight: Double }
+    struct Row: Decodable {
+        let frame: RetainedPerformanceRun.Frame
+        let left: Measurement?
+        let right: Measurement?
+        let self_delta: Double?
+    }
+
+    let left: String
+    let right: String
+    let left_source_state: String
+    let right_source_state: String
+    let same_sources: Bool
+    let left_scope: String
+    let right_scope: String
+    let unit: String
+    let rows: [Row]
+    let total: Int
+    let next: Int?
+    let scope: String
+
+    static let pageSize = 100
+
+    static func request(first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int) throws -> [String: Any] {
+        guard !exactUTF8(first.id, second.id), first.index >= 0, second.index >= 0, offset >= 0 else {
+            throw EngineError(message: "Choose two distinct runs and their measured scopes.")
+        }
+        return ["action": "compare", "id": first.id, "other": second.id,
+                "thread": first.index, "right_thread": second.index, "offset": offset, "limit": pageSize]
+    }
+}
+
 extension Engine {
     func performanceHistory() async throws -> [RetainedPerformanceRun] {
         struct History: Decodable { let runs: [RetainedPerformanceRun] }
@@ -112,6 +156,18 @@ extension Engine {
         let report: RetainedPerformanceRun = try await request("POST", "/api/performance", body: ["action": "get", "id": id])
         guard exactUTF8(id, report.id) else { throw EngineError(message: "The engine returned a different profile.") }
         return report
+    }
+
+    func comparePerformanceScopes(
+        first: PerformanceScopeChoice, second: PerformanceScopeChoice, offset: Int
+    ) async throws -> PerformanceComparison {
+        let payload = try PerformanceComparison.request(first: first, second: second, offset: offset)
+        let result: PerformanceComparison = try await request("POST", "/api/performance", body: payload)
+        guard exactUTF8(result.left, first.id), exactUTF8(result.right, second.id),
+              exactUTF8(result.left_scope, first.name), exactUTF8(result.right_scope, second.name) else {
+            throw EngineError(message: "The engine returned a different comparison. Refresh the retained runs.")
+        }
+        return result
     }
 
     func nativeProfilerOptions(path: String) async throws -> [String: NativePerformanceOption] {
@@ -262,11 +318,142 @@ extension Engine {
     }
 }
 
+@MainActor private struct PerformanceComparisonView: View {
+    let engine: Engine
+    let first: PerformanceScopeChoice
+    let runs: [RetainedPerformanceRun]
+    let current: () -> Bool
+    let close: () -> Void
+    @State private var secondID: String?
+    @State private var secondIndex: Int?
+    @State private var scopes: [RetainedPerformanceRun.Scope] = []
+    @State private var scopeOwner: String?
+    @State private var request: Page?
+    @State private var displayed: (Page, PerformanceComparison)?
+    @State private var notice = ""
+
+    private struct Page: Equatable {
+        let scope: PerformanceScopeChoice
+        let offset: Int
+        private let ticket = UUID()
+
+        init(scope: PerformanceScopeChoice, offset: Int) {
+            self.scope = scope
+            self.offset = offset
+        }
+    }
+
+    private var candidates: [RetainedPerformanceRun] {
+        runs.filter { $0.id != first.id && $0.report?.threads.isEmpty == false }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("First scope: \(first.name) · \(first.id.prefix(8))")
+            Button("Back to profile", action: close)
+            if candidates.isEmpty {
+                Text("No other measured runs. Refresh profiles to check for new captures.")
+            } else {
+                Picker("Second run", selection: $secondID) {
+                    Text("Choose a run").tag(nil as String?)
+                    ForEach(candidates) { run in
+                        Text("\(run.identity.collector) · \(run.source_state) · \(run.id.prefix(8))").tag(Optional(run.id))
+                    }
+                }.onChange(of: secondID) { _, _ in clearScope() }
+                if let secondID, secondID == scopeOwner, !scopes.isEmpty {
+                    Picker("Second measured scope", selection: $secondIndex) {
+                        Text("Choose a scope").tag(nil as Int?)
+                        ForEach(scopes.indices, id: \.self) { index in
+                            Text(scopes[index].name).tag(Optional(index))
+                        }
+                    }.onChange(of: secondIndex) { _, _ in request = nil; displayed = nil; notice = "" }
+                    if let index = secondIndex, scopes.indices.contains(index) {
+                        Button("Compare scope costs") {
+                            request = Page(scope: .init(id: secondID, index: index, name: scopes[index].name), offset: 0)
+                        }
+                    }
+                }
+            }
+            if !notice.isEmpty { Text(notice) }
+            if let page = request, let (owner, result) = displayed, page == owner,
+               secondID == page.scope.id, secondIndex == page.scope.index {
+                resultContent(result, page: page)
+            }
+        }
+        .task(id: secondID) { await readScopes() }
+        .task(id: request) { await compare() }
+    }
+
+    private func clearScope() {
+        secondIndex = nil
+        scopeOwner = nil
+        scopes = []
+        request = nil
+        displayed = nil
+        notice = ""
+    }
+
+    private func readScopes() async {
+        guard let id = secondID, current() else { return }
+        notice = "Reading the second profile…"
+        do {
+            let report = try await engine.performanceReport(id: id)
+            guard current(), !Task.isCancelled, secondID == id else { return }
+            scopes = report.report?.threads ?? []
+            scopeOwner = id
+            notice = scopes.isEmpty ? "No measured scopes in the second profile." : ""
+        } catch {
+            if current(), !Task.isCancelled, secondID == id { notice = error.localizedDescription }
+        }
+    }
+
+    private func compare() async {
+        guard let page = request, current() else { return }
+        notice = "Comparing profiles…"
+        do {
+            let result = try await engine.comparePerformanceScopes(first: first, second: page.scope, offset: page.offset)
+            guard current(), !Task.isCancelled, request == page else { return }
+            displayed = (page, result)
+            notice = ""
+        } catch {
+            if current(), !Task.isCancelled, request == page { notice = error.localizedDescription }
+        }
+    }
+
+    @ViewBuilder private func resultContent(_ result: PerformanceComparison, page: Page) -> some View {
+        Text("\(result.left_scope) (\(result.left_source_state)) → \(result.right_scope) (\(result.right_source_state))")
+        Text(result.same_sources ? "Same source revision" : "Different source revisions")
+        Text(result.scope).font(.caption)
+        if !result.rows.isEmpty {
+            Text("Showing \(page.offset + 1)–\(page.offset + result.rows.count) of \(result.total)")
+        }
+        HStack {
+            Button("Previous page") {
+                request = Page(scope: page.scope, offset: max(0, page.offset - PerformanceComparison.pageSize))
+            }.disabled(page.offset == 0)
+            Button("Next page") {
+                if let next = result.next { request = Page(scope: page.scope, offset: next) }
+            }.disabled(result.next == nil)
+        }
+        ForEach(result.rows.indices, id: \.self) { index in
+            let row = result.rows[index]
+            VStack(alignment: .leading) {
+                Text(row.frame.name)
+                Text("Self cost (\(result.unit)): \(cost(row.left?.self_weight)) → \(cost(row.right?.self_weight)) · change \(cost(row.self_delta))")
+                    .font(.caption)
+            }
+        }
+    }
+
+    private func cost(_ value: Double?) -> String { value.map { String($0) } ?? "unavailable" }
+}
+
 @MainActor struct PerformanceProfilesView: View {
     let workspace: Workspace
     let engine: Engine
     let epoch: UUID
     @State private var captureForm: UUID?
+    @State private var comparison: PerformanceScopeChoice?
     @State private var stopping = false
     @State private var history: [RetainedPerformanceRun] = []
     @State private var selection: String?
@@ -290,12 +477,14 @@ extension Engine {
     private func close() {
         reveal = UUID()
         captureForm = nil
+        comparison = nil
         workspace.showPerformance = false
         workspace.currentBuffer?.focusSource?()
     }
 
     private func select(_ id: String?) {
         reveal = UUID()
+        comparison = nil
         report = nil
         reportNotice = ""
         scopeIndex = 0
@@ -308,12 +497,18 @@ extension Engine {
             HStack {
                 Text("Performance profiles").font(.headline)
                 Spacer()
-                if captureForm == nil { Button("Refresh") { reveal = UUID(); report = nil; revision = UUID() } }
+                if captureForm == nil && comparison == nil {
+                    Button("Refresh") { reveal = UUID(); report = nil; revision = UUID() }
+                }
                 Button("Close", action: close)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if let form = captureForm {
+                    if let first = comparison {
+                        PerformanceComparisonView(engine: engine, first: first, runs: history,
+                            current: { current && comparison == first }, close: { comparison = nil })
+                            .id(first.id)
+                    } else if let form = captureForm {
                         Button("Back to profiles") { captureForm = nil }
                         PerformanceCaptureForm(workspace: workspace, engine: engine,
                             path: workspace.currentBuffer?.file.path ?? ".",
@@ -344,7 +539,7 @@ extension Engine {
         }
         .padding()
         .frame(idealWidth: 540, idealHeight: 580)
-        .onDisappear { reveal = UUID(); captureForm = nil }
+        .onDisappear { reveal = UUID(); captureForm = nil; comparison = nil }
         .onKeyPress(.escape) { close(); return .handled }
         .task(id: revision) {
             let requestRevision = revision
@@ -398,6 +593,10 @@ extension Engine {
                 }.onChange(of: scopeIndex) { _, _ in reveal = UUID() }
             } else {
                 Text(scope.name)
+            }
+            Button("Compare with another run") {
+                reveal = UUID()
+                comparison = .init(id: run.id, index: scopeIndex, name: scope.name)
             }
             Text("\(scope.measured_weight) \(scope.unit) · \(scope.aggregation)")
             Text("\(scope.interval_start)–\(scope.interval_end) \(scope.interval_unit)").font(.caption)
@@ -481,6 +680,31 @@ import XCTest
         XCTAssertNil(fixedBody["arguments"])
     }
 
+
+    func testComparisonContractPreservesScopeIndicesAndMissingCosts() throws {
+        let first = PerformanceScopeChoice(id: "first", index: 1, name: "first thread")
+        let second = PerformanceScopeChoice(id: "second", index: 3, name: "second thread")
+        let request = try PerformanceComparison.request(first: first, second: second, offset: 100)
+        XCTAssertEqual(request["thread"] as? Int, 1)
+        XCTAssertEqual(request["right_thread"] as? Int, 3)
+        XCTAssertEqual(request["offset"] as? Int, 100)
+        XCTAssertThrowsError(try PerformanceComparison.request(first: first, second: first, offset: 0))
+
+        let wire = """
+        {"left":"first","right":"second","left_source_state":"historical","right_source_state":"current",
+         "same_sources":false,"left_scope":"first thread","right_scope":"second thread","unit":"seconds",
+         "total":102,"next":null,"scope":"retained comparison",
+         "rows":[{"frame":{"name":"hot"},"left":{"self_weight":1.0},"right":{"self_weight":0.5},"self_delta":-0.5},
+                 {"frame":{"name":"removed"},"left":{"self_weight":0.0},"right":null,"self_delta":null}]}
+        """
+        let result = try JSONDecoder().decode(PerformanceComparison.self, from: Data(wire.utf8))
+        XCTAssertFalse(result.same_sources)
+        XCTAssertEqual(result.rows[0].self_delta, -0.5)
+        XCTAssertEqual(result.rows[1].left?.self_weight, 0)
+        XCTAssertNil(result.rows[1].right)
+        XCTAssertNil(result.rows[1].self_delta)
+        XCTAssertNil(result.next)
+    }
 
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"

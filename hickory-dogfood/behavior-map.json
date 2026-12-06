@@ -64100,7 +64100,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "fdf5b6291743fe57125ce50b9a64a2e07aae4caade4ab0e27ddc8ecbf5ae406f",
+      "sha256": "17d0a82587c92de19130aff294b2bc218edbfc3c392392f49c296f72525535ef",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader"
@@ -64111,7 +64111,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "6ed226e4553657f0d9b816ccc75a827ff558ec5058c7062b62d02649698b5b28",
+      "sha256": "c68031a5266d958271a9ac867765632cbaa7fcea06fb3f8b648b7ca3cdfc5292",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader-witness"
