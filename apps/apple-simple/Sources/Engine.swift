@@ -1939,7 +1939,8 @@ private struct NativeDebugFrameVariables:Decodable {
         owner = buffer.file.path; launchBuffer = buffer;breakpointBuffers[Data(owner.utf8)]=NativeDebugBufferRef(buffer); launchSource = buffer.text; sourceHashes = [Data(owner.utf8):nativeSourceHash(launchSource)];ambiguousSources=[]; message = "Resolving launch targets…"; profiles = []; targets = []
         do {
             let literate = buffer.file.doc_id != nil || ["md", "markdown"].contains((owner as NSString).pathExtension.lowercased())
-            var target = program ?? inlineDebugPath(buffer.text, path: owner, line: line, launch: true) ?? inlineDebugPath(buffer.text, path: owner, line: line)
+            let inlineTarget = inlineDebugPath(buffer.text, path: owner, line: line, launch: true, run: run != nil)
+            var target = program ?? inlineTarget ?? inlineDebugPath(buffer.text, path: owner, line: line)
             if literate && target == nil {
                 guard let id = buffer.file.doc_id else { message = "Refresh files to discover this document before choosing a file block to debug."; return }
                 let rendered: NativeDebugRender = try await engine.request("GET", "/api/docs/" + id + "/render")
@@ -1955,7 +1956,7 @@ private struct NativeDebugFrameVariables:Decodable {
                 guard target != nil || chooseProfile || run != nil else { message = targets.isEmpty ? "No file blocks to debug. Add a supported file block and save this document." : "Choose the file block to debug."; return }
             }
             launchProgram = target
-            launchAnchor = target != nil && inlineDebugPath(buffer.text, path: owner, line: line, launch: true) == target ? line : nil
+            launchAnchor = target != nil && inlineTarget == target ? line : nil
             var query: [String: Any] = ["uri": nativeDebugURI(owner), literate ? "expected_document" : "expected_source": launchSource]
             if let target { query["program"] = target }
             let result: NativeDebugCatalog = try await engine.request("POST", "/api/launch-profiles", body: query)

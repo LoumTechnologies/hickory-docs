@@ -497,6 +497,7 @@ struct RecordedDebugFence: Sendable, Equatable {
 struct InlineDebugContext: Sendable {
     var code: [Int: String] = [:]
     var launch: [Int: String] = [:]
+    var runOnly: [Int: String] = [:]
     var recorded: [Int: RecordedDebugFence] = [:]
     var recordedPatches: Set<Int> = []
     var recordedPatchLines: [Int: Int] = [:]
@@ -506,7 +507,12 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
     var result = InlineDebugContext()
     guard source.utf16.count <= 200_000 else { return result }
     func debugCapability(_ path: String) -> Bool? { nativeDebugExtensions[(path as NSString).pathExtension.lowercased()] }
+    func runOnlyScript(_ path: String) -> Bool { nativeRunOnlyExtensions.contains((path as NSString).pathExtension.lowercased()) }
     let rows = source.components(separatedBy: "\n")
+    if runOnlyScript(path) {
+        result.runOnly[0] = path
+        return result
+    }
     if let standalone = debugCapability(path) {
         if standalone { result.launch[0] = path }
         for (index, row) in rows.enumerated() where !row.trimmingCharacters(in: .whitespaces).isEmpty { result.code[index] = path }
@@ -583,6 +589,7 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
                 let path = (declaration as NSString).substring(with: match.range(at: 1))
                 target = debugCapability(path) == nil ? nil : path
                 if debugCapability(path) == true { result.launch[index] = path }
+                if runOnlyScript(path) { result.runOnly[index] = path }
             }
             continue
         }
@@ -626,8 +633,9 @@ func inlineLaunchEnd(_ source: String, header: Int) -> Int {
     return max(header, rows.count - (source.hasSuffix("\n") ? 2 : 1))
 }
 
-func inlineDebugPath(_ source: String, path: String, line: Int, launch: Bool = false) -> String? {
+func inlineDebugPath(_ source: String, path: String, line: Int, launch: Bool = false, run: Bool = false) -> String? {
     let context = inlineDebugContext(source, path: path)
+    if run, let target = context.runOnly[line] { return target }
     return launch ? context.launch[line] : context.code[line]
 }
 func inlineLineAt(_ offset: Int, starts: [Int]) -> Int {
@@ -1305,6 +1313,7 @@ data class InlineDebugContext(
     val recordedPatches: Set<Int> = emptySet(),
     val declaredPatches: Set<Int> = emptySet(),
     val recordedPatchLines: Map<Int, Int> = emptyMap(),
+    val runOnly: Map<Int, String> = emptyMap(),
 ) {
     fun canLaunchStandaloneAt(line: Int): Boolean =
         line in launch || code[line]?.let { it in launch.values } == true
@@ -1404,6 +1413,9 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
     if (source.length > 200_000) return InlineDebugContext()
     fun debugCapability(path: String) = nativeDebugExtensions[path.substringAfterLast('.', "").lowercase()]
     val rows = source.split('\n'); val code = mutableMapOf<Int, String>(); val launch = mutableMapOf<Int, String>()
+    fun runOnlyScript(path: String) = path.substringAfterLast('.', "").lowercase() in nativeRunOnlyExtensions
+    val runOnly = mutableMapOf<Int, String>()
+    if (runOnlyScript(path)) return InlineDebugContext(runOnly = mapOf(0 to path))
     val standalone = debugCapability(path)
     if (standalone != null) {
         if (standalone) launch[0] = path
@@ -1447,6 +1459,7 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
                 val path = pathHint.find(declaration)?.groupValues?.get(1)
                 target = path?.takeIf { debugCapability(it) != null }
                 if (path != null && debugCapability(path) == true) launch[index] = path
+                if (path != null && runOnlyScript(path)) runOnly[index] = path
             }
             continue
         }
@@ -1466,7 +1479,7 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
             } else hunk.find(row)?.let { match -> oldLines = match.groupValues[1].ifEmpty { "1" }.toIntOrNull() ?: 0; newLines = match.groupValues[2].ifEmpty { "1" }.toIntOrNull() ?: 0 }
         }
     }
-    return InlineDebugContext(code, launch)
+    return InlineDebugContext(code, launch, runOnly = runOnly)
 }
 fun inlineLaunchEnd(source: String, header: Int): Int {
     val rows = source.split('\n')
@@ -1482,8 +1495,9 @@ fun inlineLaunchEnd(source: String, header: Int): Int {
     }
     return maxOf(header, rows.lastIndex - if (source.endsWith('\n')) 1 else 0)
 }
-fun inlineDebugPath(source: String, path: String, line: Int, launch: Boolean = false): String? {
+fun inlineDebugPath(source: String, path: String, line: Int, launch: Boolean = false, run: Boolean = false): String? {
     val context = inlineDebugContext(source, path)
+    if (run) context.runOnly[line]?.let { return it }
     return if (launch) context.launch[line] else context.code[line]
 }
 fun inlineLineAt(offset: Int, starts: List<Int>): Int { val found = starts.binarySearch(offset); return if (found >= 0) found else maxOf(0, -found - 2) }
@@ -2711,7 +2725,10 @@ async function load() {
 
 The language emitter copies the declared extension routes into both native
 builds. Keeping the data available at startup lets the editors annotate their
-current source snapshots without waiting for an engine request.
+current source snapshots without waiting for an engine request. The generated
+run-only set gives scripts an independent gutter action beside their file
+heading. Keep those anchors separate from debugger and breakpoint locations.
+A Run click still submits the saved source and selected profile to the engine.
 
 <ui:copy id="simple-native-debug-extensions-swift">
 // Generated by emit-languages from the language providers.
@@ -2738,6 +2755,9 @@ let nativeDebugExtensions: [String: Bool] = [
     "fs": true,
     "vb": true,
     "cs": true,
+]
+let nativeRunOnlyExtensions: Set<String> = [
+    "fsx",
 ]
 </ui:copy>
 
@@ -2770,6 +2790,9 @@ internal val nativeDebugExtensions = mapOf(
     "fs" to true,
     "vb" to true,
     "cs" to true,
+)
+internal val nativeRunOnlyExtensions = setOf(
+    "fsx",
 )
 </ui:copy>
 

@@ -46,6 +46,15 @@ fn native_debug_extensions(kotlin: bool) {
         }
     }
     println!("{}", if kotlin { ")" } else { "]" });
+    if kotlin {
+        println!("internal val nativeRunOnlyExtensions = setOf(");
+    } else {
+        println!("let nativeRunOnlyExtensions: Set<String> = [");
+    }
+    for extension in scripts {
+        println!("    {extension:?},");
+    }
+    println!("{}", if kotlin { ")" } else { "]" });
 }
 
 fn main() {

@@ -939,7 +939,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         owner = buffer.file.path; launchBuffer = buffer; launchSource = buffer.text; sourceSnapshots = mapOf(owner to launchSource); message = "Resolving launch targets…"; targets = emptyList()
         try {
             val literate = buffer.file.docID != null || owner.substringAfterLast('.').lowercase() in listOf("md", "markdown")
-            var target = program ?: inlineDebugPath(buffer.text, owner, line, true) ?: inlineDebugPath(buffer.text, owner, line)
+            val inlineTarget = inlineDebugPath(buffer.text, owner, line, launch = true, run = run != null)
+            var target = program ?: inlineTarget ?: inlineDebugPath(buffer.text, owner, line)
             if (literate && target == null) {
                 val id = buffer.file.docID ?: run { message = "Refresh files to discover this document before choosing a file block to debug."; return }
                 val rendered = engine.request("GET", "/api/docs/$id/render")
@@ -953,7 +954,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if (target == null && !chooseProfile && run == null) { message = if (targets.isEmpty()) "No file blocks to debug. Add a supported file block and save this document." else "Choose the file block to debug."; return }
             }
             launchProgram = target
-            launchAnchor = line.takeIf { target != null && inlineDebugPath(buffer.text, owner, it, true) == target }
+            launchAnchor = line.takeIf { target != null && inlineTarget == target }
             val query = JSONObject().put("uri", debugURI(owner)).put(if (literate) "expected_document" else "expected_source", launchSource)
             if (target != null) query.put("program", target)
             val result = engine.request("POST", "/api/launch-profiles", query)

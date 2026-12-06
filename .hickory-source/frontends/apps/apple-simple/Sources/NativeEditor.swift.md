@@ -6564,6 +6564,7 @@ private struct NativeInlineGutterReading {
     var anchors: [Int: [Int]] = [:]
     var equations: Set<Int> = []
     var launches: Set<Int> = []
+    var runOnly: Set<Int> = []
     var elements: Set<Int> = []
 
     @MainActor init(_ buffer: DocumentBuffer) {
@@ -6571,7 +6572,7 @@ private struct NativeInlineGutterReading {
         let tables = inlineTables(snapshot)
         let element = buffer.elementLines
         let hasInlineActions = !tables.isEmpty || !snapshot.diagrams.isEmpty ||
-            !snapshot.equations.isEmpty || !snapshot.debug.launch.isEmpty
+            !snapshot.equations.isEmpty || !snapshot.debug.launch.isEmpty || !snapshot.debug.runOnly.isEmpty
         guard hasInlineActions || element != nil else { return }
         let current = buffer.sourceRevision.matches(snapshot.source)
         let elementCurrent = element?.revision == buffer.sourceEditIdentity
@@ -6594,6 +6595,7 @@ private struct NativeInlineGutterReading {
             }
         }
         launches = Set(snapshot.debug.launch.keys.compactMap(line))
+        runOnly = Set(snapshot.debug.runOnly.keys.compactMap(line))
         if let element {
             if elementCurrent { elements = element.lines }
             else {
@@ -6733,7 +6735,7 @@ struct NativeDebugRail: View {
         result += (inline.anchors[line] ?? []).map { "source:\($0)" }
         let fileLaunch = recordedDebug == nil && inline.launches.contains(line)
         if (showsSession && line == 0) || fileLaunch { result.append("debug") }
-        if fileLaunch && showRunTerminal != nil { result.append("run") }
+        if recordedDebug == nil && (fileLaunch || inline.runOnly.contains(line)) && showRunTerminal != nil { result.append("run") }
         if recordedFences[line] != nil {
             if recordedRunEngine != nil, recordedDebug?.workspace?.isEmpty == false { result.append("recorded-run") }
             if !debug.active { result.append("recorded-debug") }
@@ -6822,7 +6824,7 @@ struct NativeDebugRail: View {
                 else { Task { await debug.prepare(buffer, line: line); if !debug.active { inspect(line) } } }
             case "run":
                 guard let showRunTerminal, buffer.sourceRevision.matches(buffer.inlineMarkup.source),
-                      buffer.inlineMarkup.debug.launch[line] != nil else { return }
+                      buffer.inlineMarkup.debug.launch[line] != nil || buffer.inlineMarkup.debug.runOnly[line] != nil else { return }
                 let request = UUID(), revision = buffer.sourceEditIdentity
                 runRequest = request
                 Task {

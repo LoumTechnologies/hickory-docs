@@ -3516,6 +3516,7 @@ private data class BuildGutterProjection(
     val commentLines = if (recorded?.side == "assistant" && recorded.current() && patchCommentEngine != null) debugContext?.recordedPatchLines.orEmpty() else emptyMap()
     val constructionLines = if (recordedConstruction == null) emptySet() else debugContext?.declaredPatches.orEmpty()
     val launchLines = debugContext?.launch.orEmpty()
+    val runOnlyLines = debugContext?.runOnly.orEmpty()
     val equationLines = if (buffer.inlineMarkup.source == source) buffer.inlineMarkup.equations.map { it.line }.toSet() else emptySet()
     val paused = if (debug.positionSourceMatches(buffer)) debug.line(buffer.file.path) else null
     val elementLines = if (recorded == null && buffer.canAuthorElements) {
@@ -3592,7 +3593,7 @@ private data class BuildGutterProjection(
                         if (run == null) recordedRun.start(line)
                     }))
                 }
-                if (recorded == null && showRunTerminal != null && line in launchLines) {
+                if (recorded == null && showRunTerminal != null && (line in launchLines || line in runOnlyLines)) {
                     actions.add(Triple("▶", "Run", {
                         val request = ++runRequest
                         scope.launch {

@@ -2127,6 +2127,47 @@ class ParityTest {
     }
 }
 class NativeDebugTest {
+    @Test(timeout = 45000) fun liveAuthoredFsharpScriptRunsInline() = kotlinx.coroutines.runBlocking {
+        val origin = System.getenv("HICKORY_NATIVE_FSHARP_RUN_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val file = engine.files().second.single { it.path == "Scripts.md" }
+        val loaded = engine.file(file)
+        val buffer = DocumentBuffer(file, loaded)
+        val debug = NativeDebugger(engine, this)
+        val editor = buffer.state
+        val launch = inlineDebugContext(loaded.content, file.path).runOnly.entries.single()
+        try {
+            var terminal: String? = null
+            debug.prepare(buffer, line = launch.key, run = { terminal = it })
+            assertNotNull(debug.message, terminal)
+            val outputLine = inlineLaunchEnd(loaded.content, launch.key)
+            kotlinx.coroutines.withTimeout(20000) {
+                while (buffer.terminalOutput[outputLine]?.contains("fsi-profile:two words") != true) {
+                    kotlinx.coroutines.delay(50)
+                }
+            }
+            assertSame(editor, buffer.state)
+            assertEquals(loaded.content, buffer.text)
+            assertEquals(loaded.content, engine.file(file).content)
+            assertEquals("idle", debug.status)
+        } finally {
+            debug.close()
+        }
+    }
+
+    @Test fun fsharpScriptsOfferRunWithoutDebug() {
+        val script = "printfn \"Hello\""
+        val authored = "<h:file path=\"scripts/Main.FSX\">\n$script\n</h:file>"
+        for ((path, source, target) in listOf(Triple("Main.FSX", script, "Main.FSX"), Triple("Notes.md", authored, "scripts/Main.FSX"))) {
+            val context = inlineDebugContext(source, path)
+            assertEquals(mapOf(0 to target), context.runOnly)
+            assertTrue(context.launch.isEmpty())
+            assertTrue(context.code.isEmpty())
+            assertEquals(target, inlineDebugPath(source, path, 0, launch = true, run = true))
+            assertNull(inlineDebugPath(source, path, 0, launch = true))
+        }
+    }
     @Test fun testOnlyProviderOffersBreakpointsWithoutStandaloneLaunch() {
         val code = "val answer = 42"
         for ((path, source, line) in listOf(

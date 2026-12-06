@@ -214,6 +214,7 @@ data class InlineDebugContext(
     val recordedPatches: Set<Int> = emptySet(),
     val declaredPatches: Set<Int> = emptySet(),
     val recordedPatchLines: Map<Int, Int> = emptyMap(),
+    val runOnly: Map<Int, String> = emptyMap(),
 ) {
     fun canLaunchStandaloneAt(line: Int): Boolean =
         line in launch || code[line]?.let { it in launch.values } == true
@@ -313,6 +314,9 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
     if (source.length > 200_000) return InlineDebugContext()
     fun debugCapability(path: String) = nativeDebugExtensions[path.substringAfterLast('.', "").lowercase()]
     val rows = source.split('\n'); val code = mutableMapOf<Int, String>(); val launch = mutableMapOf<Int, String>()
+    fun runOnlyScript(path: String) = path.substringAfterLast('.', "").lowercase() in nativeRunOnlyExtensions
+    val runOnly = mutableMapOf<Int, String>()
+    if (runOnlyScript(path)) return InlineDebugContext(runOnly = mapOf(0 to path))
     val standalone = debugCapability(path)
     if (standalone != null) {
         if (standalone) launch[0] = path
@@ -356,6 +360,7 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
                 val path = pathHint.find(declaration)?.groupValues?.get(1)
                 target = path?.takeIf { debugCapability(it) != null }
                 if (path != null && debugCapability(path) == true) launch[index] = path
+                if (path != null && runOnlyScript(path)) runOnly[index] = path
             }
             continue
         }
@@ -375,7 +380,7 @@ fun inlineDebugContext(source: String, path: String): InlineDebugContext {
             } else hunk.find(row)?.let { match -> oldLines = match.groupValues[1].ifEmpty { "1" }.toIntOrNull() ?: 0; newLines = match.groupValues[2].ifEmpty { "1" }.toIntOrNull() ?: 0 }
         }
     }
-    return InlineDebugContext(code, launch)
+    return InlineDebugContext(code, launch, runOnly = runOnly)
 }
 fun inlineLaunchEnd(source: String, header: Int): Int {
     val rows = source.split('\n')
@@ -391,8 +396,9 @@ fun inlineLaunchEnd(source: String, header: Int): Int {
     }
     return maxOf(header, rows.lastIndex - if (source.endsWith('\n')) 1 else 0)
 }
-fun inlineDebugPath(source: String, path: String, line: Int, launch: Boolean = false): String? {
+fun inlineDebugPath(source: String, path: String, line: Int, launch: Boolean = false, run: Boolean = false): String? {
     val context = inlineDebugContext(source, path)
+    if (run) context.runOnly[line]?.let { return it }
     return if (launch) context.launch[line] else context.code[line]
 }
 fun inlineLineAt(offset: Int, starts: List<Int>): Int { val found = starts.binarySearch(offset); return if (found >= 0) found else maxOf(0, -found - 2) }

@@ -23,3 +23,6 @@ let nativeDebugExtensions: [String: Bool] = [
     "vb": true,
     "cs": true,
 ]
+let nativeRunOnlyExtensions: Set<String> = [
+    "fsx",
+]

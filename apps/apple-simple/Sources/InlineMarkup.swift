@@ -362,6 +362,7 @@ struct RecordedDebugFence: Sendable, Equatable {
 struct InlineDebugContext: Sendable {
     var code: [Int: String] = [:]
     var launch: [Int: String] = [:]
+    var runOnly: [Int: String] = [:]
     var recorded: [Int: RecordedDebugFence] = [:]
     var recordedPatches: Set<Int> = []
     var recordedPatchLines: [Int: Int] = [:]
@@ -371,7 +372,12 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
     var result = InlineDebugContext()
     guard source.utf16.count <= 200_000 else { return result }
     func debugCapability(_ path: String) -> Bool? { nativeDebugExtensions[(path as NSString).pathExtension.lowercased()] }
+    func runOnlyScript(_ path: String) -> Bool { nativeRunOnlyExtensions.contains((path as NSString).pathExtension.lowercased()) }
     let rows = source.components(separatedBy: "\n")
+    if runOnlyScript(path) {
+        result.runOnly[0] = path
+        return result
+    }
     if let standalone = debugCapability(path) {
         if standalone { result.launch[0] = path }
         for (index, row) in rows.enumerated() where !row.trimmingCharacters(in: .whitespaces).isEmpty { result.code[index] = path }
@@ -448,6 +454,7 @@ func inlineDebugContext(_ source: String, path: String) -> InlineDebugContext {
                 let path = (declaration as NSString).substring(with: match.range(at: 1))
                 target = debugCapability(path) == nil ? nil : path
                 if debugCapability(path) == true { result.launch[index] = path }
+                if runOnlyScript(path) { result.runOnly[index] = path }
             }
             continue
         }
@@ -491,8 +498,9 @@ func inlineLaunchEnd(_ source: String, header: Int) -> Int {
     return max(header, rows.count - (source.hasSuffix("\n") ? 2 : 1))
 }
 
-func inlineDebugPath(_ source: String, path: String, line: Int, launch: Bool = false) -> String? {
+func inlineDebugPath(_ source: String, path: String, line: Int, launch: Bool = false, run: Bool = false) -> String? {
     let context = inlineDebugContext(source, path: path)
+    if run, let target = context.runOnly[line] { return target }
     return launch ? context.launch[line] : context.code[line]
 }
 func inlineLineAt(_ offset: Int, starts: [Int]) -> Int {

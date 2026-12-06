@@ -15,6 +15,11 @@ profiles. F# projects keep their CoreCLR debugger and breakpoint controls.
 The Chromium witness runs a Markdown-authored script with a literal two-word
 argument and an environment value, reads its inline output, and checks that
 the editor stays mounted and the script and profile stay private.
+Apple and Android use the same provider's run-only capability to anchor Run
+beside a saved script or its Markdown file heading. The Android controller
+replay used the real engine to run an authored script with the profile's
+argument and environment, read output at the block end, and retain the editor
+and saved source. Apple runtime and physical device interaction remain unverified.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 

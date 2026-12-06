@@ -927,6 +927,19 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(inlineDebugContext("let answer = 42", path: "main.fs").launch[0], "main.fs")
     }
 
+    func testFSharpScriptsOfferRunWithoutDebug() {
+        let script = "printfn \"Hello\""
+        let authored = "<h:file path=\"scripts/Main.FSX\">\n" + script + "\n</h:file>"
+        for (path, source, target) in [("Main.FSX", script, "Main.FSX"), ("Notes.md", authored, "scripts/Main.FSX")] {
+            let context = inlineDebugContext(source, path: path)
+            XCTAssertEqual(context.runOnly, [0: target])
+            XCTAssertTrue(context.launch.isEmpty)
+            XCTAssertTrue(context.code.isEmpty)
+            XCTAssertEqual(inlineDebugPath(source, path: path, line: 0, launch: true, run: true), target)
+            XCTAssertNil(inlineDebugPath(source, path: path, line: 0, launch: true))
+        }
+    }
+
     @MainActor func testWorkbookBreakpointIsVisibleBeforeDebuggerLaunch() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
