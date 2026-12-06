@@ -227,6 +227,11 @@ Continue retained exit code 1 under the selected name filter. The saved
 Markdown hash was unchanged and the sibling sentinel was absent.
 Local screenshots and accessibility receipts are in
 `target/kotlin-watch-rendered-android/`.
+
+The same fixture runner selects a mounted AppKit test on macOS. It checks the
+authored breakpoint, a scoped Watch, Continue and the retained Maven exit.
+It also checks editor and undo-manager identity and restores the fixture’s
+original saved bytes. The macOS runtime replay is pending.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

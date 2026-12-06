@@ -168,8 +168,12 @@ def check_results(path, expected):
 
 def run_host(host, origin, temporary, fixture=None, *, authored_kotlin=False):
     environment = {**os.environ, "HICKORY_NATIVE_DEBUG_ORIGIN": origin}
+    if authored_kotlin:
+        environment["HICKORY_NATIVE_KOTLIN_DEBUG_ORIGIN"] = origin
     if host == "apple":
         names = ["testLiveNativeDebugChannel", "testLiveNativeThreadSelectionAndScopedEvaluation", "testLiveNativeLiteralPhysicalSourceIdentity", "testLivePausedResourceLineageAndMenuUndoRetainNativeEditor"]
+        if authored_kotlin:
+            names = ["testLiveAuthoredKotlinTestDebugEvaluatesWatch"]
         report = temporary / "native-debug.xml"
         command = ["swift", "test", "--package-path", "apps/apple-simple", "--scratch-path", "target/apple-simple-spm", "--filter", "NativeDebugTests.(" + "|".join(names) + ")$", "--xunit-output", str(report)]
     else:
@@ -179,7 +183,6 @@ def run_host(host, origin, temporary, fixture=None, *, authored_kotlin=False):
             subprocess.run(["rustc", "--edition=2021", "scripts/simple-android-gradle.rs", "-o", str(launcher)], cwd=ROOT, check=True)
         command = [str(launcher), "-Pandroid.builder.sdkDownload=false", ":app:testDebugUnitTest"]
         if authored_kotlin:
-            environment["HICKORY_NATIVE_KOTLIN_DEBUG_ORIGIN"] = origin
             names = ["liveAuthoredKotlinTestDebugEvaluatesWatch"]
             command += ["--rerun"]
         else:
@@ -248,11 +251,12 @@ Normal completion and interruption both stop the owned engine. The native host
 runner also uses the existing process-group adapter, so timeout or interruption
 stops its owned compiler/test worker tree before the fixture is removed.
 
-For a Kotlin Watch replay, give the Android runner the Maven fixture directory
+For a Kotlin Watch replay, give the Android or Apple runner the Maven fixture directory
 used by the browser test. Its parent supplies the installed Java debug tools.
 Keep Maven, a JDK and the pinned Rust toolchain on PATH. The runner accepts an
 executed JUnit controller-test receipt and then checks the saved authoring
-document and sibling sentinel in the fixture workspace.
+document and sibling sentinel in the fixture workspace. Use `apple` in the same
+command on macOS to mount the AppKit editor and replay Watch and Continue.
 
 ```sh
 python3 scripts/test-native-debug.py android --engine target/debug/examples/engine_client --kotlin-maven-fixture "$HICK_MAVEN_DEBUG_WITNESS"
@@ -260,7 +264,7 @@ python3 scripts/test-native-debug.py android --engine target/debug/examples/engi
 
 
 <ui:copy id="simple-native-debug-runner-entry">
-def run_authored_kotlin(engine, project):
+def run_authored_kotlin(host, engine, project):
     spec = importlib.util.spec_from_file_location("jvm_test_fixture", ROOT / "scripts/test-source-tests-browser.py")
     sources = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sources)
@@ -275,7 +279,7 @@ def run_authored_kotlin(engine, project):
             env={**os.environ, "HICKORY_STATE_DIR": str(temporary / "state")},
         )
         try:
-            run_host("android", fixture.origin(process), temporary, fixture, authored_kotlin=True)
+            run_host(host, fixture.origin(process), temporary, fixture, authored_kotlin=True)
             assert (workspace / path).read_text() == source
             assert set((workspace / "guides").iterdir()) == {workspace / path}
             assert not (workspace / "sibling-ran.txt").exists()
@@ -288,7 +292,7 @@ def main():
     parser.add_argument("--engine", type=Path, default=ROOT / "target/source-edit-focus/debug/examples/engine_client")
     parser.add_argument("--venv", type=Path, default=ROOT / "target/thread-debug-env")
     parser.add_argument("--source-tests", action="store_true", help="Add physical/authored TestChoice sources and an absolute sibling sentinel; currently requires --serve-only.")
-    parser.add_argument("--kotlin-maven-fixture", type=Path, help="Run Android's authored Kotlin Watch witness using this Maven fixture and the Java debug tools in its parent workspace.")
+    parser.add_argument("--kotlin-maven-fixture", type=Path, help="Run the native authored Kotlin Watch witness using this Maven fixture and the Java debug tools in its parent workspace.")
     parser.add_argument("--serve-only", action="store_true", help="Keep the isolated fixture alive for separate native adapters; does not execute acceptance.")
     args = parser.parse_args()
     if args.source_tests and not args.serve_only:
@@ -299,11 +303,11 @@ def main():
     engine, venv = args.engine.resolve(), args.venv.resolve()
     if args.kotlin_maven_fixture is not None:
         project = args.kotlin_maven_fixture.resolve()
-        if args.host != "android" or args.serve_only or args.source_tests:
-            parser.error("Use --kotlin-maven-fixture with the Android test runner.")
+        if args.serve_only or args.source_tests:
+            parser.error("Use --kotlin-maven-fixture for a separate native test replay.")
         if not engine.is_file() or not (project / "pom.xml").is_file():
             parser.error("The Kotlin witness needs a prepared --engine and a Maven Kotlin fixture with pom.xml.")
-        run_authored_kotlin(engine, project)
+        run_authored_kotlin(args.host, engine, project)
         return
     if not engine.is_file() or not (venv / "bin/python").is_file():
         parser.error("Use just native-debug-smoke apple/android for automatic preparation, or pass explicit prepared --engine and --venv paths.")
