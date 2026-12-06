@@ -234,6 +234,8 @@ containing project action.
 Unsupported layouts retain the native case listing.
 
 An automated coverage run offers Stop test run in the coverage panel.
+Active runs also offer Stop beside their history entries, including when
+the reader has selected another report or applied a label filter.
 Stopping during collector preparation or execution retains available process
 output and records a stopped run. A stopped automated run supplies no
 completed test results or coverage. Manual Stop still allows the configured

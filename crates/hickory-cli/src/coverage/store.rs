@@ -295,7 +295,11 @@ pub(super) fn list(root: &Path) -> Result<Value> {
             if !records.iter().any(|record|record.id==id){records.push(load(root, id)?);}
         }
     }
-    records.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
+    // Keep live controls reachable even when the newest results fill history.
+    records.sort_by_cached_key(|r| {
+        let active = r.status == "collecting" || (r.status == "running" && super::runner::active(root, &r.id));
+        (!active, std::cmp::Reverse(r.started_ms))
+    });
     let total = records.len();
     let runs: Result<Vec<_>> = records
         .into_iter()

@@ -764,6 +764,29 @@ async fn real_manual_browser_collects_only_paths_exercised_after_start() {
 ### `real_manual_python_process_flushes_coverage_on_stop`
 
 <storycode:copy id="f-19d841a0c554-real_manual_python_process_flushes_coverage_on_stop">
+#[test]
+fn coverage_history_keeps_live_manual_runs_with_a_full_history() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("app.py"), "value = 1\n").unwrap();
+    let mut active = store::new_record(&root, &root, &req(json!({"action":"manual-start","language":"python","path":"."}))).unwrap();
+    active.started_ms = 0;
+    active.status = "collecting".into();
+    store::save(&root, &active).unwrap();
+    for stamp in 1..=100 {
+        let mut finished = active.clone();
+        finished.id = store::fresh_id();
+        finished.started_ms = stamp;
+        finished.status = "completed".into();
+        store::save(&root, &finished).unwrap();
+    }
+    let history = store::list(&root).unwrap();
+    assert_eq!(history["total"], 101);
+    assert_eq!(history["runs"].as_array().unwrap().len(), 100);
+    assert_eq!(history["runs"][0]["id"], active.id);
+    assert_eq!(history["runs"][1]["started_ms"], 100);
+}
+
 // Exercise cancellation in both the collector preflight and its test body
 // without relying on a particular language toolchain or creating a report.
 #[cfg(unix)]

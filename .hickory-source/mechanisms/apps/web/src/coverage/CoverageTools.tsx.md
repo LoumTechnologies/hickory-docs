@@ -101,7 +101,34 @@ Deduplicate history reads so a slow list cannot accumulate interval requests. Su
   useEffect(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},[refresh]);
   // Watch only the product's own collector records; never CI or post-commit checks.
   useEffect(()=>{if(!runs.some(run=>run.status==="running"))return;const timer=setInterval(()=>{void refresh().catch(error=>{if(live.current)setError(String(error));});},2000);return()=>clearInterval(timer);},[runs,refresh]);
-  const [stoppingId,setStoppingId] = useState<string|null>(null);
+  const stopRequests = useRef(new Set<string>());
+  const [stoppingIds,setStoppingIds] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    let changed = false;
+    for (const run of runs) {
+      if (run.status !== "running" && run.status !== "collecting") {
+        changed = stopRequests.current.delete(run.id) || changed;
+      }
+    }
+    if (changed) setStoppingIds(new Set(stopRequests.current));
+  }, [runs]);
+  // Stopping a background run must leave the report reader and its in-flight
+  // source reveal alone. Each request is bound to the run's own identity.
+  const stopRun=async(runId:string)=>{
+    if (stopRequests.current.has(runId)) return;
+    stopRequests.current.add(runId);
+    setStoppingIds(new Set(stopRequests.current));
+    try {
+      await coverageCall<CoverageRun>({action:"stop",id:runId});
+      if (live.current) await refresh();
+    } catch(error) {
+      stopRequests.current.delete(runId);
+      if (live.current) {
+        setStoppingIds(new Set(stopRequests.current));
+        setError(String(error));
+      }
+    }
+  };
   const inputRevision = useRef(0);
   const inputs=useRef("");inputs.current=JSON.stringify([path,language,inputRevision.current]);
   const install=(run:CoverageRun)=>{setCasePage(0);setSelected(run);selectedId.current=run.id;selectCoverage(run);setNotes(run.notes);setConfig(run.metadata);};
@@ -114,11 +141,10 @@ Each explicit operation receives a ticket. A newer selection or command retires 
     retireNavigation?.();
     const id=++ticket.current;setPending(true);setError("");setComparison(null);
     try {
-      const controlRun = selected?.mode === "manual" && ["stop","checkpoint","browser-checkpoint"].includes(action)
+      const controlRun = selected?.mode === "manual" && ["checkpoint","browser-checkpoint"].includes(action)
         ? selected.parent ?? selected.id : selected?.id;
       const value=await coverageCall<CoverageRun>({action,path,language,...(group?{group}:{}),labels:label.split(",").map(value=>value.trim()).filter(Boolean),...(controlRun ? {id:controlRun} : {}),...extra});
-      if (action === "stop" && value.status === "stopping" && current(id)) setStoppingId(value.id);
-      if(value.id&&value.status!=="stopping") {const run=await coverageCall<CoverageRun>({action:"get",id:value.id});if(current(id))install(run);}
+      if(value.id) {const run=await coverageCall<CoverageRun>({action:"get",id:value.id});if(current(id))install(run);}
       if(live.current)await refresh();
     }catch(error){if(current(id))setError(String(error));}finally{if(current(id))setPending(false);}
   };
@@ -258,11 +284,12 @@ Measurement rows, source ownership and reported results remain separate. Use the
   const active = activeStatus === "running" || activeStatus === "collecting";
   const automatedActive = active && selected?.mode === "automated";
   const manualActive = active && selected?.mode === "manual";
-  const stopping = active && stoppingId === activeId;
+  const stopping = activeId !== undefined && stoppingIds.has(activeId);
   const files = Object.entries(selected?.evidence?.report.files ?? {});
   const rows = files.flatMap(([file, data]) => Object.entries(data.lines).map(([n, count]) => ({ file, line: +n, count, countsAvailable: data.line_counts })));
   const filtered = rows.filter(row => !filter || `${row.file}:${row.line} ${row.count ? "covered" : "uncovered"}`.includes(filter));
-  const visibleRuns = runs.filter(r => !label || label.split(",").some(l => [...r.labels, ...(r.evidence?.labels ?? [])].includes(l.trim())));
+  const visibleRuns = runs.filter(r => r.status === "running" || r.status === "collecting"
+    || !label || label.split(",").some(l => [...r.labels, ...(r.evidence?.labels ?? [])].includes(l.trim())));
   const results = selected?.tests ?? discovered;
   const caseStatusCounts = new Map<string, number>();
   for (const test of results) {
@@ -337,7 +364,7 @@ scope and points Kotlin developers to their Gradle results.
       <button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void inspect(); }}>Read project groups and profiles</button>
       <button className="btn" disabled={pending||!canDiscover} title={pending ? "An operation is already in progress." : language === "bats" ? "Bats discovery reads saved test declarations without running them." : !canDiscover ? "Select a saved project with test discovery." : undefined} onClick={() => { void discover(); }}>{language === "ruby" ? "Discover saved tests" : "Discover runner cases"}</button>
       <button className="btn" disabled={pending||!supported} title={pending ? "An operation is already in progress." : !supported ? "Select a saved project with a supported coverage runner." : undefined} onClick={() => { void act("run"); }}>Run saved project with coverage</button>
-      {automatedActive && <button className="btn" disabled={pending || stopping} onClick={() => { void act("stop"); }}>
+      {automatedActive && activeId && <button className="btn" disabled={stopping} onClick={() => { void stopRun(activeId); }}>
         {stopping ? "Stopping test run…" : "Stop test run"}
       </button>}
       <button className="btn" disabled={pending || !canRerun} title={pending ? "An operation is already in progress." : selected?.source_changed_during_run ? "Saved source changed during the original run. Run the current tests before replaying failures." : !canRerunMtp ? "Replay requires unchanged saved source and verified Microsoft Testing Platform case identities." : !canRerunGo ? "Go reruns require unique failed cases within their packages and no subtests. Replaying after edits also needs the retained declaration links." : !canRerun ? "Select a retained run with source-bound failures." : undefined} onClick={() => { void act("rerun-failed"); }}>Rerun failed tests from selected run</button>
@@ -357,7 +384,7 @@ Manual collection, imported reports and workflow verdicts stay distinct from aut
         <label>Native app profile<input value={profile} list="coverage-profiles" onChange={e => setProfile(e.target.value)} placeholder=".hick-tests.json profile" /><datalist id="coverage-profiles">{Object.keys(config?.manual ?? {}).map(p => <option key={p} value={p} />)}</datalist></label>
         <button className="btn" disabled={pending || !profile} title={pending ? "An operation is already in progress." : !profile ? "Choose an instrumented app profile." : undefined} onClick={() => { void act("manual-start", { profile }); }}>Start instrumented app</button>
         <button className="btn" disabled={pending || !manualActive || !selected?.argv.length} title={pending ? "An operation is already in progress." : !manualActive ? "Start coverage collection first." : !selected?.argv.length ? "Select an active instrumented app run." : undefined} onClick={() => { void act("checkpoint"); }}>Capture app checkpoint</button>
-        <button className="btn" disabled={pending || !manualActive || stopping} title={pending ? "An operation is already in progress." : !manualActive ? "Start coverage collection first." : undefined} onClick={() => { void act("stop"); }}>{stopping && manualActive ? "Stopping collection…" : "Stop collection"}</button>
+        <button className="btn" disabled={!manualActive || stopping} title={!manualActive ? "Start coverage collection first." : undefined} onClick={() => { if (activeId) void stopRun(activeId); }}>{stopping && manualActive ? "Stopping collection…" : "Stop collection"}</button>
       </div>
       <p>Native profiles supply collector launch, checkpoint and finish commands. Missing collector output is reported as unavailable. AI agents can use the <code>code_coverage</code> tool for the same operations.</p>
     </details>
@@ -375,7 +402,18 @@ The .NET panel renders the native names first and attaches later source location
 
 <storycode:copy id="coverage-surface-evidence-view">
     <div className="coverage-columns"><nav aria-label="Coverage run history"><h3>Runs and checkpoints</h3><button className="btn" disabled={pending} title={pending ? "An operation is already in progress." : undefined} onClick={() => { void refresh().catch(e => setError(String(e))); }}>Refresh runs</button>
-      {visibleRuns.length === 0 && <p>No recorded evidence.</p>}{visibleRuns.map(r => <button key={r.id} className="coverage-run" aria-pressed={selected?.id === r.id} onClick={() => { void choose(r.id); }}>{new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />{r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ") || "unlabeled"}<br /><small>{r.id}</small></button>)}
+      {visibleRuns.length === 0 && <p>No recorded evidence.</p>}
+      {visibleRuns.map(r => <div key={r.id}>
+        <button className="coverage-run" aria-pressed={selected?.id === r.id} onClick={() => { void choose(r.id); }}>
+          {new Date(r.started_ms).toLocaleString()} · {r.mode} · {r.status}<br />
+          {r.source_state} · {r.evidence?.labels.join(", ") || r.labels.join(", ") || "unlabeled"}<br /><small>{r.id}</small>
+        </button>
+        {(r.status === "running" || r.status === "collecting") && <button className="btn" type="button"
+          aria-label={`Stop ${r.mode === "manual" ? "collection" : "test run"} ${r.id.slice(0,8)}`}
+          disabled={stoppingIds.has(r.id)} onClick={() => { void stopRun(r.id); }}>
+          {stoppingIds.has(r.id) ? "Stopping…" : "Stop"}
+        </button>}
+      </div>)}
     </nav><main>
       {selected && <><h3>{selected.mode} · {selected.status} · {selected.source_state} source</h3><p>Run <code>{selected.id}</code> · {selected.identity.collector} · scope: {selected.manifest || selected.project || "."} · attribution: {selected.evidence?.attribution ?? "unavailable"}</p>
         {selected.error && <p role="alert" className="error">{selected.error}</p>}

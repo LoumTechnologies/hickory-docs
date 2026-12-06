@@ -208,6 +208,42 @@ it.each([false,true])("stops the active run or manual checkpoint owner (manual=%
   const stopping = await screen.findByRole("button",{name:manual?"Stopping collection…":"Stopping test run…"});
   expect((stopping as HTMLButtonElement).disabled).toBe(true);
 });
+it("stops background runs independently of the selected report and history filter", async () => {
+  const report = {...record("a"),labels:["viewing"]};
+  const first = {...record("b"),status:"running"};
+  const second = {...record("c"),status:"running"};
+  const firstReply = deferred<{id:string;status:string}>();
+  let summary = [report,first,second];
+  const surface = client(async body => {
+    if (body.action === "list") return {runs:summary};
+    if (body.action === "stop" && body.id === first.id) return firstReply.promise;
+    if (body.action === "stop" && body.id === second.id) {
+      summary = [report,first,{...second,status:"stopped"}];
+      return {id:second.id,status:"stopping"};
+    }
+    return report;
+  });
+  render(<CoveragePanel close={() => {}} client={surface}/>);
+  fireEvent.click(await screen.findByRole("button",{name:new RegExp(report.id)}));
+  await screen.findByText(report.id,{selector:"code"});
+  fireEvent.change(screen.getByLabelText("Labels / history filter (comma separated)"),{target:{value:"viewing"}});
+  const firstStop = screen.getByRole("button",{name:`Stop test run ${first.id.slice(0,8)}`}) as HTMLButtonElement;
+  const secondStop = screen.getByRole("button",{name:`Stop test run ${second.id.slice(0,8)}`}) as HTMLButtonElement;
+  fireEvent.click(firstStop);
+  expect(firstStop.disabled).toBe(true);
+  expect(secondStop.disabled).toBe(false);
+  fireEvent.click(secondStop);
+  await waitFor(() => expect(screen.queryByRole("button",{name:`Stop test run ${second.id.slice(0,8)}`})).toBeNull());
+  expect(screen.getByText(report.id,{selector:"code"})).toBeTruthy();
+  expect(surface.select).toHaveBeenCalledTimes(1);
+  expect(surface.call).toHaveBeenCalledWith({action:"stop",id:first.id});
+  expect(surface.call).toHaveBeenCalledWith({action:"stop",id:second.id});
+  await act(async () => {
+    firstReply.resolve({id:first.id,status:"stopping"});
+    await firstReply.promise;
+  });
+  expect(firstStop.disabled).toBe(true);
+});
 it("a newer selected run retires an older response and editor-selection effect",async()=>{
   const first=record("a"),second=record("b"),held=deferred<CoverageRun>();
   const surface=client(async body=>body.action==="list"?{runs:[first,second]}:body.id===first.id?held.promise:second);
