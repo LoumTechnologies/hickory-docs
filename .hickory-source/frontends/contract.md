@@ -661,9 +661,10 @@ Rakefile’s test task when present. Otherwise it loads conventional
 `test_*.rb` and `*_test.rb` files under `test/`, skipping nested projects.
 Both languages report suite results in the project terminal.
 
-**Test** on `Package.swift` runs the saved Swift package’s suite with SwiftPM
-and accepts an explicit Debug or Release configuration. **Test** on
-`pubspec.yaml` runs the selected package’s Dart or Flutter tests according
+**Build** and **Test** on `Package.swift` invoke SwiftPM with independent
+Debug or Release choices. **Clean** removes the selected package’s SwiftPM
+build products. Positioned Swift compiler messages appear in Problems.
+**Test** on `pubspec.yaml` runs the selected package’s Dart or Flutter tests according
 to the pubspec’s SDK declarations and Flutter configuration.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
