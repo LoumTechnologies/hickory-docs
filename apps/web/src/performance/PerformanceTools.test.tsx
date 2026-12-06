@@ -128,6 +128,25 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
+it("offers a binary recording download from the selected run's original evidence", async () => {
+  const snapshot = { ...run, recording: { name: "heap.gcdump", bytes: 200, sha256: "recorded-digest" } };
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-providers") return { providers: [] } as never;
+    if (action === "list") return { runs: [snapshot] } as never;
+    if (action === "evidence") return { raw: "Object Bytes Count Type", output: "" } as never;
+    return snapshot as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(snapshot.id) }));
+  expect(screen.queryByRole("link", { name: "Download original recording" })).toBeNull();
+  fireEvent.click(await screen.findByText("Environment, source identity and original evidence"));
+  const link = await screen.findByRole("link", { name: "Download original recording" });
+  expect(link.getAttribute("href")).toBe(`/api/performance/${snapshot.id}/recording`);
+  expect(link.getAttribute("download")).toBe("heap.gcdump");
+});
 it("shows managed heap rows as object types and switches between bytes and counts", async () => {
   const typeRow = { ...run.report.threads[0].rows[0], frame: { name: "Sample.Buffer [App.dll]" }, self_weight: 4096 };
   const heap = { ...run, source_state: "unknown", report: { ...run.report, format: "dotnet-heapstat", threads: [

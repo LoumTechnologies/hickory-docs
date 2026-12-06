@@ -45,6 +45,11 @@ garbage collection in the target and finishes after collecting the snapshot.
 Inspect estimated bytes and object counts by type, or open the original
 statistics table. Source identity stays unknown for an external app.
 
+In the browser, expand **Environment, source identity and original evidence**
+on a new .NET heap or Java Flight Recorder capture and choose **Download original recording** to save the
+`.gcdump` or `.jfr` file. The download is checked against the recorded
+size and digest.
+
 For a before-and-after heap comparison, take two snapshots of the same
 running process. Select the first snapshot, choose **Compare snapshots** in
 the browser or **Compare with another run** in the native panel, then select

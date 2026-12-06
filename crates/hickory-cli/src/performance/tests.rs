@@ -171,6 +171,51 @@ async fn before_after_comparisons_preserve_revision_changes_and_missing_rows() {
         .is_err()
     );
 }
+#[test]
+fn original_recording_rejects_replaced_paths_and_preserves_verified_bytes() {
+    use std::io::Read;
+    let (_temp, root) = project();
+    let mut run = fresh(&root, &root, &req(json!({"action":"attach"})), "process-profile").unwrap();
+    run.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  2  Example").unwrap());
+    run.status = "completed".into();
+    let directory = store::dir(&root).unwrap().join(&run.id);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("heap.gcdump");
+    std::fs::write(&path, b"original recording").unwrap();
+    store::save(&root, &run).unwrap();
+    assert!(original_recording(&root, &run.id).is_err(), "Older records have no verified receipt");
+
+    let receipt = store::record_artifact(&root, &run.id, "heap.gcdump").unwrap();
+    run.recording = Some(receipt.clone());
+    store::save(&root, &run).unwrap();
+    let (metadata, mut download) = original_recording(&root, &run.id).unwrap();
+    assert_eq!(metadata, receipt);
+    std::fs::write(&path, b"replaced recording").unwrap();
+    let mut received = Vec::new();
+    download.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"original recording");
+    assert!(original_recording(&root, &run.id).is_err());
+
+    #[cfg(unix)]
+    {
+        let alternative = root.join("matching.gcdump");
+        std::fs::write(&alternative, b"original recording").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&alternative, &path).unwrap();
+        assert!(original_recording(&root, &run.id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+        let replacement = root.join("alias");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("heap.gcdump"), b"original recording").unwrap();
+        std::os::unix::fs::symlink(&replacement, &directory).unwrap();
+        assert!(original_recording(&root, &run.id).is_err());
+    }
+    run.recording.as_mut().unwrap().name = "../matching.gcdump".into();
+    store::save(&root, &run).unwrap();
+    assert!(original_recording(&root, &run.id).is_err());
+}
+
 #[tokio::test]
 async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
     let (_temp, root) = project();

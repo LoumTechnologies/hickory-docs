@@ -1143,11 +1143,18 @@ async fn collect(
     let report = if let Some(recording) = &plan.recording {
         let checked = safe_path(root, &relative(root, recording)).context("Collector did not produce a recording")?;
         ensure!(checked == *recording && checked.is_file(), "Invalid profiler recording path");
+        let name = checked.file_name().and_then(|name| name.to_str()).context("Invalid recording filename")?;
+        let receipt_root = root.to_owned();
+        let receipt_id = run.id.clone();
+        let name = name.to_owned();
+        let artifact = tokio::task::spawn_blocking(move || store::record_artifact(&receipt_root, &receipt_id, &name)).await??;
         let export = crate::coverage::execute_report_export(&plan.export_argv, cwd).await?;
         run.output.push_str(&export.text);
         ensure!(export.code == Some(0), "Profile export failed: {}", export.text.trim());
         let raw = export.report_stdout.context("Profile exporter did not return stdout")?;
-        tokio::task::spawn_blocking(move || hick_profile::parse(&format, &raw)).await??
+        let report = tokio::task::spawn_blocking(move || hick_profile::parse(&format, &raw)).await??;
+        run.recording = Some(artifact);
+        report
     } else {
         let root = root.to_owned();
         let report = plan.report;

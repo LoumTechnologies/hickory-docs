@@ -2,6 +2,7 @@ export interface ProfileFrame { name: string; file: string | null; line: number 
 export interface ProfileRow { frame: ProfileFrame; member_query?: string; self_weight: number; inclusive_weight: number; samples: number | null; total_calls: number | null; primitive_calls: number | null }
 export interface ProfileScope { name: string; unit: string; aggregation: string; interval_unit: string; clock: string; interval_start: number; interval_end: number; measured_weight: number; rows: ProfileRow[] }
 export interface PerformanceRun {
+  recording?: { name: string; bytes: number; sha256: string };
   id: string; mode: string; status: string; started_ms: number; labels: string[];
   call_tree_available?: boolean;
   source_state: "current" | "historical" | "unknown"; source_changed: boolean;

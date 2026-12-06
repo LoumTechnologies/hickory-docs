@@ -874,6 +874,10 @@ class External {
             })
         });
         assert!(sampled, "the recording missed the app workload");
+        let (artifact, file) = original_recording(&root, id).unwrap();
+        assert_eq!(artifact.name, "trace.jfr");
+        let signature: Vec<_> = std::io::Read::bytes(file).take(4).collect::<std::io::Result<_>>().unwrap();
+        assert_eq!(signature.as_slice(), b"FLR\0");
         assert!(app.try_wait().unwrap().is_none());
         let active = check().await;
         assert!(active.contains("name=baseline") && !active.contains(&name), "{active}");
@@ -1025,6 +1029,13 @@ class Program {
         }), "{scope}");
     }
     assert!(report["raw"].as_str().unwrap().contains("Object Bytes"));
+    let (artifact, file) = original_recording(&root, run["id"].as_str().unwrap()).unwrap();
+    assert_eq!(artifact.name, "heap.gcdump");
+    let original = store::dir(&root).unwrap().join(run["id"].as_str().unwrap()).join(&artifact.name);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut &file, &mut bytes).unwrap();
+    assert_eq!(bytes, std::fs::read(original).unwrap());
+    assert_eq!(bytes.len() as u64, artifact.bytes);
     let mut input = app.stdin.take().unwrap();
     input.write_all(b"grow\n").await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())

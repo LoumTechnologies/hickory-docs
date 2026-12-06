@@ -195,6 +195,25 @@ it("profiles the chosen saved test without replacing its source selection with l
     action: "run", path: "CartTests.cs", profile, configuration: "Release", arguments: [], source_test: selection,
   })));
 });
+it("offers a binary recording download from the selected run's original evidence", async () => {
+  const snapshot = { ...run, recording: { name: "heap.gcdump", bytes: 200, sha256: "recorded-digest" } };
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action } = body as { action: string };
+    if (action === "inspect") return { profiles: {} } as never;
+    if (action === "attach-providers") return { providers: [] } as never;
+    if (action === "list") return { runs: [snapshot] } as never;
+    if (action === "evidence") return { raw: "Object Bytes Count Type", output: "" } as never;
+    return snapshot as never;
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(snapshot.id) }));
+  expect(screen.queryByRole("link", { name: "Download original recording" })).toBeNull();
+  fireEvent.click(await screen.findByText("Environment, source identity and original evidence"));
+  const link = await screen.findByRole("link", { name: "Download original recording" });
+  expect(link.getAttribute("href")).toBe(`/api/performance/${snapshot.id}/recording`);
+  expect(link.getAttribute("download")).toBe("heap.gcdump");
+});
 it("shows managed heap rows as object types and switches between bytes and counts", async () => {
   const typeRow = { ...run.report.threads[0].rows[0], frame: { name: "Sample.Buffer [App.dll]" }, self_weight: 4096 };
   const heap = { ...run, source_state: "unknown", report: { ...run.report, format: "dotnet-heapstat", threads: [
@@ -1081,6 +1100,51 @@ async fn before_after_comparisons_preserve_revision_changes_and_missing_rows() {
 ### `unsafe_paths_and_remote_debugger_endpoints_are_refused`
 
 <storycode:copy id="f-0ac04607554d-unsafe_paths_and_remote_debugger_endpoints_are_refused">
+#[test]
+fn original_recording_rejects_replaced_paths_and_preserves_verified_bytes() {
+    use std::io::Read;
+    let (_temp, root) = project();
+    let mut run = fresh(&root, &root, &req(json!({"action":"attach"})), "process-profile").unwrap();
+    run.report = Some(hick_profile::parse("dotnet-heapstat", "Object Bytes Count Type\n4  2  Example").unwrap());
+    run.status = "completed".into();
+    let directory = store::dir(&root).unwrap().join(&run.id);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("heap.gcdump");
+    std::fs::write(&path, b"original recording").unwrap();
+    store::save(&root, &run).unwrap();
+    assert!(original_recording(&root, &run.id).is_err(), "Older records have no verified receipt");
+
+    let receipt = store::record_artifact(&root, &run.id, "heap.gcdump").unwrap();
+    run.recording = Some(receipt.clone());
+    store::save(&root, &run).unwrap();
+    let (metadata, mut download) = original_recording(&root, &run.id).unwrap();
+    assert_eq!(metadata, receipt);
+    std::fs::write(&path, b"replaced recording").unwrap();
+    let mut received = Vec::new();
+    download.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"original recording");
+    assert!(original_recording(&root, &run.id).is_err());
+
+    #[cfg(unix)]
+    {
+        let alternative = root.join("matching.gcdump");
+        std::fs::write(&alternative, b"original recording").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&alternative, &path).unwrap();
+        assert!(original_recording(&root, &run.id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+        let replacement = root.join("alias");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("heap.gcdump"), b"original recording").unwrap();
+        std::os::unix::fs::symlink(&replacement, &directory).unwrap();
+        assert!(original_recording(&root, &run.id).is_err());
+    }
+    run.recording.as_mut().unwrap().name = "../matching.gcdump".into();
+    store::save(&root, &run).unwrap();
+    assert!(original_recording(&root, &run.id).is_err());
+}
+
 #[tokio::test]
 async fn heap_comparison_requires_matching_capture_identity_and_metrics() {
     let (_temp, root) = project();

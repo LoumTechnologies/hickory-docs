@@ -33,6 +33,7 @@ export interface ProfileScope { name: string; unit: string; aggregation: string;
 
 <storycode:copy id="f-5f10c6622ff0-PerformanceRun">
 export interface PerformanceRun {
+  recording?: { name: string; bytes: number; sha256: string };
   id: string; mode: string; status: string; started_ms: number; labels: string[];
   call_tree_available?: boolean;
   source_state: "current" | "historical" | "unknown"; source_changed: boolean;

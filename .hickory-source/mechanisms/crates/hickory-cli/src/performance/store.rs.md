@@ -76,7 +76,83 @@ pub(super) fn load(root: &Path, id: &str) -> Result<Record> {
 <a id="f-2682ea47b7c7-source_state"></a>
 ### `source_state`
 
+Original recordings have a receipt for the filename, length and digest.
+Walk the run directory without following symlinks. Copy and verify the
+original into an unlinked file before serving it so a later cache edit
+cannot change a download in progress.
+
 <storycode:copy id="f-2682ea47b7c7-source_state">
+fn open_recording(root: &Path, id: &str, name: &str) -> Result<std::fs::File> {
+    use std::path::Component;
+    ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid profile id");
+    ensure!(!name.is_empty() && name.len() <= 128
+        && matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [Component::Normal(_)])
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
+        "Invalid recording filename");
+    let parts = [".hick-cache", "profiles", id, name];
+    #[cfg(unix)]
+    let file = {
+        use std::{ffi::CString, os::fd::{AsRawFd, FromRawFd}};
+        let mut parent = std::fs::File::open(root)?;
+        for (index, part) in parts.iter().enumerate() {
+            let part = CString::new(*part)?;
+            let kind = if index + 1 == parts.len() { libc::O_NONBLOCK } else { libc::O_DIRECTORY };
+            let fd = unsafe { libc::openat(parent.as_raw_fd(), part.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | kind) };
+            ensure!(fd >= 0, "Cannot open original recording: {}", std::io::Error::last_os_error());
+            parent = unsafe { std::fs::File::from_raw_fd(fd) };
+        }
+        parent
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let expected = parts.iter().fold(root.canonicalize()?, |path, part| path.join(part));
+        ensure!(expected.canonicalize()? == expected, "Recording path changed");
+        std::fs::File::open(expected)?
+    };
+    ensure!(file.metadata()?.is_file(), "Recording must be a regular file");
+    Ok(file)
+}
+
+fn copy_recording(file: std::fs::File, limit: u64, mut output: impl std::io::Write) -> Result<(u64, String)> {
+    use std::io::Read;
+    use sha2::{Digest, Sha256};
+    let mut file = file.take(limit);
+    let mut count = 0;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let length = file.read(&mut buffer)?;
+        if length == 0 { break; }
+        let bytes = &buffer[..length];
+        count += length as u64;
+        digest.update(bytes);
+        output.write_all(bytes)?;
+    }
+    Ok((count, hex::encode(digest.finalize())))
+}
+
+pub(super) fn record_artifact(root: &Path, id: &str, name: &str) -> Result<RecordingArtifact> {
+    let file = open_recording(root, id, name)?;
+    let expected = file.metadata()?.len();
+    let (bytes, sha256) = copy_recording(file, expected.saturating_add(1), std::io::sink())?;
+    ensure!(bytes == expected && bytes > 0, "Original recording is empty or changed during capture");
+    Ok(RecordingArtifact { name: name.into(), bytes, sha256 })
+}
+
+pub(super) fn verified_recording(root: &Path, id: &str, artifact: &RecordingArtifact) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom};
+    let file = open_recording(root, id, &artifact.name)?;
+    ensure!(file.metadata()?.len() == artifact.bytes, "Original recording changed since capture");
+    // Send an unlinked verified copy, so replacement or in-place writes during
+    // the download cannot change the bytes sent to the client.
+    let mut ready = tempfile::tempfile()?;
+    let (bytes, sha256) = copy_recording(file, artifact.bytes.saturating_add(1), &mut ready)?;
+    ensure!(bytes == artifact.bytes && sha256 == artifact.sha256, "Original recording changed since capture");
+    ready.seek(SeekFrom::Start(0))?;
+    Ok(ready)
+}
+
 pub(super) fn source_state(root: &Path, run: &Record) -> &'static str {
     if run.identity.source_hashes.is_empty() {
         return "unknown";

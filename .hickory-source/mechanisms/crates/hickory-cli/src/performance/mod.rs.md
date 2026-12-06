@@ -106,6 +106,13 @@ pub struct Identity {
 ### `Record`
 
 <storycode:copy id="f-c3240f2cd787-Record">
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordingArtifact {
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
@@ -115,6 +122,8 @@ pub struct Record {
     pub identity: Identity,
     pub labels: Vec<String>,
     pub report: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recording: Option<RecordingArtifact>,
     pub mappings: BTreeMap<String, BTreeMap<u32, Value>>,
     pub sources: BTreeMap<String, String>,
     pub output: String,
@@ -239,6 +248,7 @@ fn fresh(root: &Path, project: &Path, request: &Request, mode: &str) -> Result<R
             .into_iter()
             .collect(),
         report: None,
+        recording: None,
         mappings: BTreeMap::new(),
         sources: BTreeMap::new(),
         output: String::new(),
@@ -551,6 +561,15 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
 ### `catalogue`
 
 <storycode:copy id="f-c3240f2cd787-catalogue">
+pub(crate) fn original_recording(root: &Path, id: &str) -> Result<(RecordingArtifact, std::fs::File)> {
+    let run = store::load(root, id)?;
+    ensure!(matches!(run.status.as_str(), "completed" | "partial") && run.report.is_some(),
+        "This capture has no finished recording");
+    let artifact = run.recording.context("No original recording was retained for this profile")?;
+    let file = store::verified_recording(root, id, &artifact)?;
+    Ok((artifact, file))
+}
+
 pub fn catalogue() -> Value {
     json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. Use endpoint-providers to list local service profiling modes, then endpoint-start with language, profile, and a loopback HTTP origin. Seconds applies to timed modes. Stop cancels an active endpoint session by run ID. Use endpoint-capture for a single request that waits for the result. Use attach-providers to list runtime providers, profile IDs, and missing tools. List local processes with attach-targets and pass a selected PID and start_time to attach. The optional profile selects a provider mode. Stop ends recording without stopping that external app. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Get accepts include_raw=false to omit large raw evidence from a run view. Use evidence to retrieve its original report and collector output. Import Chrome CPU, Speedscope, cProfile JSON, processed Firefox, JDK Flight Recorder JSON, or pprof (base64 of the original gzip profile). Inspect bounded per-scope rows, source mappings, sample weights and measured intervals. Use call-tree for caller-specific paths in V8, Speedscope, processed Firefox, JDK Flight Recorder and pprof profiles; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples. Use compare-heap for completed managed heap snapshots with matching process and metric identities.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","evidence","locations","call-tree","inspect","capture-python","import","browser-start","endpoint-providers","endpoint-start","endpoint-capture","attach-providers","attach-targets","attach","run","stop","compare","compare-heap"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"language":{"type":"string"},"process":{"type":"object","required":["language","pid","start_time"],"properties":{"language":{"type":"string"},"pid":{"type":"integer","minimum":1},"start_time":{"type":"string"}}},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox","jfr-json","pprof"]},"raw":{"type":"string"},"include_raw":{"type":"boolean"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"configuration":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
 }

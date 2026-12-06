@@ -215,6 +215,8 @@ function OpenProfileEvidence({ run }: { run: PerformanceRun }) {
   }, [run.id]);
   return <>
     <pre>{JSON.stringify({ environment: run.environment, identity: run.identity }, null, 2)}</pre>
+    {run.recording && <a className="coverage-link" download={run.recording.name}
+      href={`/api/performance/${encodeURIComponent(run.id)}/recording`}>Download original recording</a>}
     {error ? <p role="status">{error}</p> : result
       ? <><pre>{result.output}</pre>{run.report?.format === "pprof" && result.raw
         ? <a className="coverage-link" download="profile.pprof" href={`data:application/gzip;base64,${result.raw}`}>Download original profile</a>
