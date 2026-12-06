@@ -812,6 +812,12 @@ requirements and saved versions from pubspec.lock, including the lockfile
 of an enclosing workspace that declares the selected member. The lockfile
 labels describe the whole workspace. A member reading retains the shared
 versions and leaves those labels blank. Browsing runs no package command.
+**Restore packages** runs Pub get in the selected package or its enclosing
+workspace and can create or update pubspec.lock and package configuration.
+**Check for package updates** reads Pub's report inline, including indirect
+dependencies and the shared workspace scope for member launches. The report
+requires a saved lockfile. **Check in Terminal** shows Pub's full version
+comparison, including the resolvable version.
 
 When `pyproject.toml` declares a build backend, **Pack** runs `uv build`
 for the selected project and writes a wheel and source distribution to

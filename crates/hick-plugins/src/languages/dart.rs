@@ -42,10 +42,18 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &["pubspec.yaml"],
             read: |_, source| dart_package_requirements(source),
             read_restore: |_| Some(dart_locked_packages),
-            restore_command: |_, _, _| Ok(None),
+            restore_command: |root, manifest, source| dart_pub_command(root, manifest, source, &["get"]),
             resolve_command: None,
-            check_updates: None,
-            update_report: None,
+            check_updates: Some(|root, manifest, source| dart_pub_command(root, manifest, source, &["outdated"])),
+            update_report: Some(PackageUpdateReportProvider {
+                command: |root, manifest, source| dart_pub_command(root, manifest, source, &["outdated", "--json"]),
+                parse: read_dart_updates,
+                updates_exit_code: None,
+                report_on_stderr: false,
+                fold_name: None,
+                can_review: None,
+                can_review_shared: None,
+            }),
             shared_versions: None,
             edit: |_| None,
         },
@@ -245,17 +253,80 @@ fn dart_package_source(kind: &str, description: &serde_yaml::Value) -> String {
     }.into()
 }
 
+fn dart_pub_owner<'a>(root: &Path, manifest: &'a Path, source: &str) -> anyhow::Result<&'a Path> {
+    use anyhow::Context;
+    let directory = manifest.parent().context("Missing Dart package directory")?;
+    let saved: serde_yaml::Value = serde_yaml::from_str(source.trim_start_matches('\u{feff}'))?;
+    if saved["resolution"].as_str() == Some("workspace") {
+        dart_lock_workspace(root, directory)
+    } else {
+        Ok(directory)
+    }
+}
+
+fn dart_pub_command(root: &Path, manifest: &Path, source: &str, arguments: &[&str])
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    let owner = dart_pub_owner(root, manifest, source)?;
+    // Commands invoked through a member share the owner's generated outputs.
+    // Reject redirected output paths before handing those paths to Pub.
+    for path in ["pubspec.lock", ".dart_tool", ".dart_tool/package_config.json"] {
+        match owner.join(path).symlink_metadata() {
+            Ok(metadata) => anyhow::ensure!(!metadata.is_symlink(), "Pub cannot use a linked {path}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if arguments.first() == Some(&"outdated") && !owner.join("pubspec.lock").is_file() {
+        return Ok(None);
+    }
+    let argv = [dart_project_tool(source)?, "pub"].into_iter().chain(arguments.iter().copied())
+        .map(str::to_owned).collect();
+    Ok(Some((owner.to_owned(), argv).into()))
+}
+
+fn read_dart_updates(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    #[derive(serde::Deserialize)]
+    struct Version { version: String }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        package: String,
+        kind: String,
+        current: Option<Version>,
+        latest: Option<Version>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Report { packages: Vec<Row> }
+
+    let report: Report = serde_json::from_slice(bytes)?;
+    let mut updates = Vec::new();
+    for row in report.packages {
+        let (Some(current), Some(latest)) = (row.current, row.latest) else { continue };
+        if current.version == latest.version { continue; }
+        let (scope, transitive) = match row.kind.as_str() {
+            "direct" => ("Direct", false),
+            "dev" => ("Development", false),
+            "transitive" => ("Transitive", true),
+            _ => anyhow::bail!("Unknown Pub dependency kind"),
+        };
+        anyhow::ensure!(!row.package.is_empty() &&
+            row.package.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') &&
+            semver::Version::parse(&current.version).is_ok() && semver::Version::parse(&latest.version).is_ok(),
+            "Invalid Pub update report package or version");
+        updates.push(PackageUpdate {
+            name: row.package, resolved: current.version, latest: latest.version, target: scope.into(),
+            case_sensitive_name: true, transitive, review_name: None, review_manifest: None,
+        });
+    }
+    Ok(updates)
+}
+
 fn dart_locked_packages(
     root: &Path, manifest: &Path, source: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
     use anyhow::Context;
     let directory = manifest.parent().context("Missing Dart package directory")?;
-    let saved: serde_yaml::Value = serde_yaml::from_str(source.trim_start_matches('\u{feff}'))?;
-    let owner = if saved["resolution"].as_str() == Some("workspace") {
-        dart_lock_workspace(root, directory)?
-    } else {
-        directory
-    };
+    let owner = dart_pub_owner(root, manifest, source)?;
     let lock = owner.join("pubspec.lock");
     match lock.symlink_metadata() {
         Ok(metadata) => anyhow::ensure!(metadata.is_file(), "pubspec.lock must be an ordinary workspace file"),
@@ -328,7 +399,7 @@ fn dart_packages_read_the_saved_workspace_pins_without_assigning_member_roles() 
     std::fs::write(root.join("pubspec.lock"), lock).unwrap();
     for manifest in [path, member] {
         let reading = project_packages(&root, manifest).unwrap();
-        assert!(!reading.can_restore && !reading.can_edit);
+        assert!(reading.can_restore && reading.can_check_updates && reading.can_read_updates && !reading.can_edit);
         if manifest == member {
             assert_eq!(reading.packages[0].conditions, ["Flutter SDK"]);
             assert_eq!(reading.packages[1].conditions, ["Development"]);
@@ -341,5 +412,20 @@ fn dart_packages_read_the_saved_workspace_pins_without_assigning_member_roles() 
         assert_eq!(packages[1].direct, (manifest == path).then_some(false));
         assert!(packages[0].dependencies.is_none());
     }
+    let reading = project_packages(&root, member).unwrap();
+    let command = project_package_restore(&root, member, &reading.manifest_hash).unwrap();
+    assert_eq!(command.cwd, root);
+    assert_eq!(command.argv, ["flutter", "pub", "get"]);
+    let (report, provider) = project_package_update_report(&root, member, &reading.manifest_hash).unwrap();
+    assert_eq!(report.cwd, root);
+    assert_eq!(report.argv, ["flutter", "pub", "outdated", "--json"]);
+    let output = br#"{"packages":[{"package":"helper","kind":"transitive",
+        "current":{"version":"2.0.0"},"latest":{"version":"3.0.0"}}]}"#;
+    let rows = (provider.parse)(member, &root, output).unwrap();
+    assert_eq!(rows[0].name, "helper");
+    assert_eq!(rows[0].latest, "3.0.0");
+    assert!(rows[0].transitive);
     assert_eq!(std::fs::read_to_string(root.join("pubspec.lock")).unwrap(), lock);
+    std::fs::remove_file(root.join("pubspec.lock")).unwrap();
+    assert!(!project_packages(&root, member).unwrap().can_read_updates);
 }
