@@ -169,7 +169,45 @@ extension Engine {
     }
 }
 
+struct PerformancePanelRequest: Identifiable {
+    let id = UUID()
+    let project: String?
+    let epoch: UUID
+}
+
 @MainActor extension Workspace {
+    func performancePathSaved(_ path: String) -> Bool {
+        guard let buffer = buffers[path] else { return true }
+        return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+    }
+
+    @discardableResult
+    func openPerformanceProfiles(project: FileNode? = nil) -> Bool {
+        guard engine != nil else {
+            status = "Connect to a workspace to open performance profiles."
+            return false
+        }
+        if let project {
+            guard !project.dir, project.project_profile == true, let listed = workspaceFile(project.path),
+                  !listed.dir, listed.project_profile == true, exactUTF8(project.path, listed.path) else {
+                status = "The profiling project changed. Refresh the workspace."
+                return false
+            }
+            guard performancePathSaved(project.path) else {
+                status = "Save this project before profiling."
+                return false
+            }
+        }
+        performanceRequest = PerformancePanelRequest(project: project?.path, epoch: sourceNavigationEpoch)
+        return true
+    }
+
+    func closePerformanceProfiles() {
+        guard performanceRequest != nil else { return }
+        performanceRequest = nil
+        currentBuffer?.focusSource?()
+    }
+
     func revealPerformanceSource(_ target: PerformanceSource, current: @escaping () -> Bool) async throws -> Bool {
         guard current() else { return false }
         let prepared = beginSourceNavigationPreparation()
@@ -203,6 +241,7 @@ extension Engine {
     let engine: Engine
     let current: () -> Bool
     let opened: (String) -> Void
+    let discoverOnOpen: Bool
     @State var path: String
     @State private var options: [String: NativePerformanceOption] = [:]
     @State private var label = ""
@@ -211,17 +250,28 @@ extension Engine {
     @State private var busy = false
     @State private var notice = ""
 
-    init(workspace: Workspace, engine: Engine, path: String, current: @escaping () -> Bool, opened: @escaping (String) -> Void) {
+    init(workspace: Workspace, engine: Engine, path: String, discoverOnOpen: Bool, current: @escaping () -> Bool, opened: @escaping (String) -> Void) {
         self.workspace = workspace
         self.engine = engine
         self.current = current
         self.opened = opened
+        self.discoverOnOpen = discoverOnOpen
         _path = State(initialValue: path)
     }
 
-    private var saved: Bool {
-        guard let buffer = workspace.buffers[path] else { return true }
-        return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+    private var saved: Bool { workspace.performancePathSaved(path) }
+
+    private func discover() {
+        let requestedPath = path
+        perform {
+            let found = try await engine.nativeProfilerOptions(path: requestedPath)
+            guard current(), exactUTF8(path, requestedPath) else { return }
+            options = found
+            label = found.count == 1 ? found.keys.first ?? "" : ""
+            configuration = ""
+            arguments = ""
+            if found.isEmpty { notice = "No project profiling providers are available for this path." }
+        }
     }
 
     var body: some View {
@@ -234,18 +284,7 @@ extension Engine {
                     arguments = ""
                     notice = ""
                 }
-            Button("Find project profiles") {
-                let requestedPath = path
-                perform {
-                    let found = try await engine.nativeProfilerOptions(path: requestedPath)
-                    guard current(), exactUTF8(path, requestedPath) else { return }
-                    options = found
-                    label = found.count == 1 ? found.keys.first ?? "" : ""
-                    configuration = ""
-                    arguments = ""
-                    if found.isEmpty { notice = "No project profiling providers are available for this path." }
-                }
-            }.disabled(path.isEmpty)
+            Button("Find project profiles", action: discover).disabled(path.isEmpty)
             if !options.isEmpty {
                 Picker("Profiler", selection: $label) {
                     Text("Choose a profiler").tag("")
@@ -280,6 +319,7 @@ extension Engine {
             if busy { ProgressView("Contacting the profiler…") }
             if !notice.isEmpty { Text(notice) }
         }.disabled(busy)
+            .onAppear { if discoverOnOpen { discover() } }
     }
 
     private func perform(_ work: @escaping () async throws -> Void) {
@@ -428,7 +468,7 @@ extension Engine {
 @MainActor struct PerformanceProfilesView: View {
     let workspace: Workspace
     let engine: Engine
-    let epoch: UUID
+    let request: PerformancePanelRequest
     @State private var captureForm: UUID?
     @State private var comparison: PerformanceScopeChoice?
     @State private var stopping = false
@@ -441,13 +481,20 @@ extension Engine {
     @State private var historyNotice = "Reading profiles…"
     @State private var reportNotice = ""
 
+    init(workspace: Workspace, engine: Engine, request: PerformancePanelRequest) {
+        self.workspace = workspace
+        self.engine = engine
+        self.request = request
+        _captureForm = State(initialValue: request.project == nil ? nil : UUID())
+    }
+
     private struct ReadKey: Equatable {
         let selection: String?
         let revision: UUID
     }
 
     private var current: Bool {
-        workspace.showPerformance && workspace.sourceNavigationEpoch == epoch &&
+        workspace.performanceRequest?.id == request.id && workspace.sourceNavigationEpoch == request.epoch &&
             coverageEngineMatches(workspace.engine, engine)
     }
 
@@ -455,8 +502,7 @@ extension Engine {
         reveal = UUID()
         captureForm = nil
         comparison = nil
-        workspace.showPerformance = false
-        workspace.currentBuffer?.focusSource?()
+        if workspace.performanceRequest?.id == request.id { workspace.closePerformanceProfiles() }
     }
 
     private func select(_ id: String?) {
@@ -488,7 +534,8 @@ extension Engine {
                     } else if let form = captureForm {
                         Button("Back to profiles") { captureForm = nil }
                         PerformanceCaptureForm(workspace: workspace, engine: engine,
-                            path: workspace.currentBuffer?.file.path ?? ".",
+                            path: request.project ?? workspace.currentBuffer?.file.path ?? ".",
+                            discoverOnOpen: request.project != nil,
                             current: { current && captureForm == form },
                             opened: { id in
                                 captureForm = nil

@@ -42,6 +42,34 @@ import XCTest
         XCTAssertNil(result.next)
     }
 
+    func testFilesProfileActionRequiresCurrentSavedManifest() throws {
+        let workspace = Workspace()
+        workspace.engine = try Engine(address: "http://127.0.0.1:1")
+        let manifest = try JSONDecoder().decode(FileNode.self, from: Data("""
+        {"name":"package.json","path":"package.json","dir":false,"project_packages":true,"project_profile":true}
+        """.utf8))
+        workspace.rootFiles = [manifest]
+        let source = FileNode(name: "Workload.md", path: "Workload.md", dir: false)
+        let author = DocumentBuffer(file: source, text: FileText(path: source.path, content: "# Workload", hash: "base"))
+        workspace.buffers[source.path] = author
+        workspace.showSource(source.path)
+
+        XCTAssertTrue(workspace.openPerformanceProfiles(project: manifest))
+        XCTAssertEqual(workspace.performanceRequest?.project, manifest.path)
+        XCTAssertTrue(workspace.currentBuffer === author)
+        workspace.closePerformanceProfiles()
+
+        let editor = DocumentBuffer(file: manifest, text: FileText(path: manifest.path, content: "{}", hash: "base"))
+        workspace.buffers[manifest.path] = editor
+        editor.text = "{\"main\":\"other.js\"}"
+        XCTAssertFalse(workspace.openPerformanceProfiles(project: manifest))
+        XCTAssertNil(workspace.performanceRequest)
+
+        workspace.rootFiles = []
+        XCTAssertFalse(workspace.openPerformanceProfiles(project: manifest))
+        XCTAssertNil(workspace.performanceRequest)
+    }
+
     func testMappedHotspotPreservesEditedSource() async throws {
         let path = "Workload.md", text = "# Workload\nfunc hot() {}\n"
         let hash = nativeSourceHash(text)

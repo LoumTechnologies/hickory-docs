@@ -1380,10 +1380,13 @@ struct WorkspaceView: View {
                 DevBuildStatus(ui: stamp, engine: workspace.engine).id(workspace.engine?.origin)
             }
         }
-        .popover(isPresented: $workspace.showPerformance) {
-            if let engine = workspace.engine {
-                PerformanceProfilesView(workspace: workspace, engine: engine, epoch: workspace.sourceNavigationEpoch)
-                    .id(workspace.sourceNavigationEpoch)
+        .popover(isPresented: Binding(
+            get: { workspace.performanceRequest != nil },
+            set: { if !$0 { workspace.closePerformanceProfiles() } }
+        )) {
+            if let request = workspace.performanceRequest, let engine = workspace.engine {
+                PerformanceProfilesView(workspace: workspace, engine: engine, request: request)
+                    .id(request.id)
             }
         }
         .popover(isPresented:$workspace.showCoverage) {SimpleCoverageView(workspace:workspace).onKeyPress(.escape){workspace.showCoverage=false;workspace.currentBuffer?.focusSource?();return .handled}}
@@ -2144,14 +2147,8 @@ struct FileRows: View {
                         }
                         .help(node.path)
                         .accessibilityIdentifier(node.path)
-                        if node.project_members == true {
-                            FileProjectsButton(node: node, workspace: workspace)
-                                .id(workspace.sourceNavigationEpoch)
-                        }
-                        if node.project_packages == true {
-                            FilePackagesButton(node: node, workspace: workspace)
-                                .id(workspace.sourceNavigationEpoch)
-                        }
+                        FileProjectRail(node: node, workspace: workspace)
+                            .id(workspace.sourceNavigationEpoch)
                     }
                 }
             }
@@ -2172,6 +2169,47 @@ struct FileRows: View {
         }
     }
 }
+// A combined file row keeps one action slot. The existing readers remain
+// anchored to their buttons within the floating action grid.
+private struct FileProjectRail: View {
+    let node: FileNode
+    let workspace: Workspace
+    @State private var overflow = false
+
+    var body: some View {
+        let count = [node.project_members, node.project_packages, node.project_profile]
+            .filter { $0 == true }.count
+        if count > 1 {
+            Button { overflow.toggle() } label: { Image(systemName: "ellipsis") }
+                .buttonStyle(.plain)
+                .help("More actions for \(node.name)")
+                .accessibilityLabel("More actions for \(node.name)")
+                .popover(isPresented: $overflow) {
+                    HStack(spacing: 12) { actions }
+                        .padding(10)
+                        .presentationCompactAdaptation(.popover)
+                }
+        } else if count == 1 {
+            actions
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if node.project_members == true { FileProjectsButton(node: node, workspace: workspace) }
+        if node.project_packages == true { FilePackagesButton(node: node, workspace: workspace) }
+        if node.project_profile == true {
+            let saved = workspace.performancePathSaved(node.path)
+            Button {
+                if workspace.openPerformanceProfiles(project: node) { overflow = false }
+            } label: { Image(systemName: "stopwatch") }
+                .buttonStyle(.plain)
+                .help(saved ? "Profile \(node.name)" : "Save \(node.name) before profiling")
+                .accessibilityLabel("Profile \(node.name)")
+                .disabled(workspace.engine == nil || !saved)
+        }
+    }
+}
+
 private struct FileProjectsButton: View {
     let node: FileNode
     let workspace: Workspace

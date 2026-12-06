@@ -64108,7 +64108,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "17d0a82587c92de19130aff294b2bc218edbfc3c392392f49c296f72525535ef",
+      "sha256": "f8fe67763e77a43e29f9b78174e23c7aee915aad7dbd374491ebfb640d65ddf5",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader"
@@ -64119,7 +64119,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "c68031a5266d958271a9ac867765632cbaa7fcea06fb3f8b648b7ca3cdfc5292",
+      "sha256": "52d6e094b559ce84946e63f5e0098609ac3e7a1b15888e94778af587d1e615dd",
       "construction": "fragments",
       "fragments": [
         "apple-performance-reader-witness"

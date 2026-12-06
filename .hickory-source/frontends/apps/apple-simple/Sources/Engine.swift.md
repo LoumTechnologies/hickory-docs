@@ -46,6 +46,7 @@ struct FileNode: Codable, Identifiable {
     var language: String?
     var project_packages: Bool? = nil
     var project_members: Bool? = nil
+    var project_profile: Bool? = nil
     var id: NativeSourceKey { NativeSourceKey(path) }
 }
 // Saved dependency links inherit the parent's target. A package's source
