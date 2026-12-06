@@ -1305,7 +1305,10 @@ data class InlineDebugContext(
     val recordedPatches: Set<Int> = emptySet(),
     val declaredPatches: Set<Int> = emptySet(),
     val recordedPatchLines: Map<Int, Int> = emptyMap(),
-)
+) {
+    fun canLaunchStandaloneAt(line: Int): Boolean =
+        line in launch || code[line]?.let { it in launch.values } == true
+}
 // Patch prefixes describe old and new hunk counts, independent of code indentation.
 data class SimplePatchHunk(val header: Int, val end: Int, val changed: List<Int>)
 fun simplePatchHunks(rows: List<String>, first: Int, last: Int): List<SimplePatchHunk> {

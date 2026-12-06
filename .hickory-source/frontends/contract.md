@@ -216,6 +216,17 @@ selected Maven test from the authored source gutter against the real engine.
 It pauses on that line, evaluates `selected_value + 1` to `42` through Watch
 and retains exit code 1 after Continue. It also checks the saved Markdown,
 untouched sibling sentinel, editor identity, selection, scroll and redo state.
+
+On an API 36 Android emulator, the rendered editor opened the Kotlin test
+as authored Markdown. The line-number gutter set the breakpoint on line 14,
+the source-test gutter launched the selected Maven method, and overflow
+opened the paused-line inspector. The inspector kept its breakpoint and
+Watch controls with standalone launch actions absent. Entering the expression
+and pressing Watch showed `selected_value + 1 = 42` beside the paused line.
+Continue retained exit code 1 under the selected name filter. The saved
+Markdown hash was unchanged and the sibling sentinel was absent.
+Local screenshots and accessibility receipts are in
+`target/kotlin-watch-rendered-android/`.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

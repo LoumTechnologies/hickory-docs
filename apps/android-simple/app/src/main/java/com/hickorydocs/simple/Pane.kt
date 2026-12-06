@@ -3486,6 +3486,8 @@ private data class BuildGutterProjection(
                             if (buffer.receiptsOn(line).isNotEmpty()) TextButton(onClick = { scope.launch { buffer.refreshReceipts() } }) { Text("↻ Refresh recorded output") }
                             val launchesHere = debugContext?.launch?.containsKey(line) == true
                             val codeHere = debugContext?.code?.containsKey(line) == true
+                            val standaloneHere = launchesHere ||
+                                (recorded == null && debugContext?.canLaunchStandaloneAt(line) == true)
                             if (launchesHere || codeHere) {
                             if(debug.owner.isNotEmpty())Text("Debugger · ${debug.owner} · ${debug.status}",fontSize=12.sp)
                             if(debug.breakpointNotice(buffer).isNotEmpty())Text(debug.breakpointNotice(buffer),fontSize=12.sp)
@@ -3586,8 +3588,8 @@ private data class BuildGutterProjection(
                                 }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (recorded == null || launchesHere) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available, onClick = { scope.launch { launch(line) } }) { Text("▷ Debug") } }
-                                if (recorded == null) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available,onClick={scope.launch{debug.prepare(buffer,line,chooseProfile=true)}}){Text("Launch profiles…")} }
+                                if (standaloneHere) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available, onClick = { scope.launch { launch(line) } }) { Text("▷ Debug") } }
+                                if (recorded == null && standaloneHere) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available,onClick={scope.launch{debug.prepare(buffer,line,chooseProfile=true)}}){Text("Launch profiles…")} }
                                 if (codeHere) TextButton(onClick = { debug.toggle(buffer, line) }) { Text("● Breakpoint") }
                                 if (debug.status == "paused") {
                                     listOf("Continue" to "continue", "Step over" to "over", "Step in" to "in", "Step out" to "out").forEach { (label, how) -> TextButton(onClick = { debug.step(how) }) { Text(label) } }

@@ -2136,8 +2136,15 @@ class NativeDebugTest {
             val context = inlineDebugContext(source, path)
             assertEquals(setOf(line), context.code.keys)
             assertTrue(context.launch.isEmpty())
+            assertFalse(context.canLaunchStandaloneAt(line))
         }
-        assertEquals("main.fs", inlineDebugContext("let answer = 42", "main.fs").launch[0])
+        val mixed = inlineDebugContext(
+            "<h:file path=\"Checks.kt\">\n$code\n</h:file>\n<h:file path=\"main.fs\">\nlet answer = 42\n</h:file>",
+            "Tests.md",
+        )
+        assertFalse(mixed.canLaunchStandaloneAt(1))
+        assertEquals("main.fs", mixed.launch[3])
+        assertTrue(mixed.canLaunchStandaloneAt(4))
     }
     private fun file() = FileNode("main.py", "main.py", false, emptyList(), null, null)
     @Test fun directRunUsesTheMatchingSavedApplicationWithoutStartingTheDebugger() = kotlinx.coroutines.runBlocking {
