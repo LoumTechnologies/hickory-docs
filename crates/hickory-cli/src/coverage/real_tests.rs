@@ -208,17 +208,19 @@ async fn real_go_coverage_retains_failed_outcomes_and_authored_block_starts() {
     std::fs::create_dir(root.join(".hick-cache")).unwrap();
     std::fs::write(root.join("go.mod"), "module example.org/coverage\n\ngo 1.22\n").unwrap();
     let source = "package coverage\nfunc Choose(n int) int {\n if n > 0 { return 1 }\n return 0\n}\n";
-    let author = format!("# Coverage example\n<hick:file path=\"app.go\">\n{source}</hick:file>\n");
-    std::fs::write(root.join("Product.md"), &author).unwrap();
-    std::fs::write(root.join("app.go"), source).unwrap();
-    std::fs::write(root.join("app_test.go"), r#"package coverage
+    let tests = r#"package coverage
 import ("os"; "testing")
 func TestChosen(t *testing.T) {
     _ = os.WriteFile(".hick-cache/ran", nil, 0600)
     if Choose(1) == 1 { t.Fatal("selected failure") }
 }
 func TestSibling(t *testing.T) {}
-"#).unwrap();
+"#;
+    let author = format!("# Coverage example\n<hick:file path=\"app.go\">\n{source}</hick:file>\n<hick:file path=\"app_test.go\">\n{tests}</hick:file>\n");
+    std::fs::write(root.join("Product.md"), &author).unwrap();
+    std::fs::write(root.join("app.go"), source).unwrap();
+    std::fs::write(root.join("app_test.go"), tests).unwrap();
+    std::fs::write(root.join("excluded_test.go"), format!("//go:build hickory_fixture_excluded\n\n{tests}")).unwrap();
 
     std::fs::write(root.join(".hick-tests.json"), r#"{"groups":{"selected":{"selectors":["TestChosen"]}}}"#).unwrap();
 
@@ -240,6 +242,16 @@ func TestSibling(t *testing.T) {}
     assert_eq!(file["line_counts"], false);
     assert!(file["branches"].is_null());
     assert_eq!(run["mappings"]["app.go"]["3"]["path"], "Product.md");
+    assert_eq!(cases[0]["path"], "app_test.go");
+    assert_eq!(cases[0]["line"], 3);
+    assert_eq!(run["mappings"]["app_test.go"]["3"]["path"], "Product.md");
+
+    let alternate = root.join("Other.md");
+    std::fs::write(&alternate, format!("# Also claims the tests\n<hick:file path=\"app_test.go\">\n{tests}</hick:file>\n")).unwrap();
+    let links = crate::source_mapping::capture(&root, &snapshot(&root).unwrap(),
+        &BTreeMap::from([("app_test.go".into(), vec![3])])).unwrap();
+    assert!(links.get("app_test.go").is_none_or(|file| !file.contains_key(&3)), "{links:?}");
+    std::fs::remove_file(alternate).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("Product.md")).unwrap(), author);
     assert_eq!(std::fs::read_to_string(root.join("app.go")).unwrap(), source);
 
@@ -269,6 +281,7 @@ func TestChosen(t *testing.T) { t.Fatal("duplicate name") }
     let duplicate = finished(&root, duplicate["id"].as_str().unwrap()).await;
     assert_eq!(duplicate["tests"].as_array().unwrap().len(), 2, "{duplicate}");
     assert_ne!(duplicate["tests"][0]["id"], duplicate["tests"][1]["id"]);
+    assert!(duplicate["tests"].as_array().unwrap().iter().all(|test| test["path"].is_null()));
     let refused = dispatch(&root, req(json!({"action":"rerun-failed","id":duplicate["id"]}))).await.unwrap_err();
     assert!(refused.to_string().contains("test name is ambiguous"), "{refused}");
 }

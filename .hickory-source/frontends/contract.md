@@ -80,6 +80,11 @@ native test outcomes with block-start reachability and keeps the full Go
 profile. With a matching saved author, those locations open in Markdown.
 Go's list mode builds the package and can execute initialization code.
 
+Go coverage links a native outcome to its declaration when the name is unique
+in the package's active saved test files and in the observed run. It can
+follow the declaration into its Markdown author when the author is unique.
+The active package listing determines which files contribute links.
+
 Go failed-only coverage replay compiles the original saved package and checks
 the instrumented binary's listing before running it. It supports unique
 top-level failures without recorded subtests and keeps the original run

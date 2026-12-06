@@ -205,6 +205,16 @@ async fn collect(
         store::save(root, record)?;
     }
     scope.check(root).map_err(anyhow::Error::msg)?;
+    // File links are optional evidence. Metadata lookup must not hold up
+    // the test runner if the package listing is unavailable.
+    let go_files = if record.mode == "automated" && record.language == "go" {
+        let argv = ["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,TestGoFiles,XTestGoFiles", "."].map(str::to_owned);
+        tokio::time::timeout(Duration::from_secs(5), execute_held(&argv, project, None, Some(held), artifact_path))
+            .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
+    } else {
+        None
+    };
+    scope.check(root).map_err(anyhow::Error::msg)?;
     if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
     if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
     let output = execute_held(&plan.argv, project, Some(stop),Some(held),artifact_path).await?;
@@ -236,6 +246,12 @@ async fn collect(
                 discovery::source_paths(root, project, &mut tests);
                 if uses_bats_kcov(&record.language) {
                     results::bind_bats_declarations(root, &record.identity.source_hashes, &mut tests);
+                }
+                if let Some(metadata) = &go_files
+                    && scope.check(root).is_ok()
+                    && let Err(error) = results::bind_go_declarations(root, project, record, metadata, &mut tests)
+                {
+                    tracing::debug!(%error, "Go test declaration links unavailable");
                 }
                 exact::qualify(&record.identity.collector,&mut tests);
                 record.tests = tests;

@@ -13,13 +13,18 @@ Related contracts: [Coverage retains its measured scope](../../../../../guarante
 <a id="f-9c1a7ccb215d-capture"></a>
 ### `capture`
 
+Capture authored positions for measured lines and for retained test
+declarations together. Both require the generated and authored bytes to
+match the run's saved snapshot. Competing authors leave the generated file
+as the source destination.
+
 <storycode:copy id="f-9c1a7ccb215d-capture">
 use super::*;
 pub(super) fn capture(
     root: &Path,
     record: &Record,
 ) -> Result<BTreeMap<String, BTreeMap<u32, Value>>> {
-    let locations = record
+    let mut locations: BTreeMap<String, Vec<u32>> = record
         .evidence
         .as_ref()
         .map(|e| {
@@ -30,6 +35,11 @@ pub(super) fn capture(
                 .collect()
         })
         .unwrap_or_default();
+    for test in &record.tests {
+        if let (Some(path), Some(line)) = (&test.path, test.line.filter(|line| *line > 0)) {
+            locations.entry(path.clone()).or_default().push(line);
+        }
+    }
     crate::source_mapping::capture(root, &record.identity.source_hashes, &locations)
 }
 </storycode:copy>

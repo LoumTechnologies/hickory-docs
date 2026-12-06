@@ -276,7 +276,7 @@ fn bats_fixture_failures_preserve_observed_cases_without_inventing_results() {
 
 // Use the same bounded, snapshot-checked declarations for navigation from a
 // native result and for the source listing before any runner is launched.
-fn bats_declarations(root: &Path, path: &str, expected: &str) -> Option<BTreeMap<String, Vec<u32>>> {
+fn saved_test_declarations(language: &str, root: &Path, path: &str, expected: &str) -> Option<BTreeMap<String, Vec<u32>>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     const LIMIT: u64 = 2 * 1024 * 1024;
@@ -286,7 +286,7 @@ fn bats_declarations(root: &Path, path: &str, expected: &str) -> Option<BTreeMap
     if source.len() as u64 > LIMIT || format!("{:x}", Sha256::digest(source.as_bytes())) != expected {
         return None;
     }
-    let facts = hick_plugins::testing::candidates::detect("bats", &source).ok()?;
+    let facts = hick_plugins::testing::candidates::detect(language, &source).ok()?;
     let mut names = BTreeMap::<String, Vec<u32>>::new();
     for candidate in facts.candidates {
         if let Some(name) = candidate.name_filter {
@@ -296,12 +296,55 @@ fn bats_declarations(root: &Path, path: &str, expected: &str) -> Option<BTreeMap
     Some(names)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct GoPackageFiles {
+    dir: PathBuf,
+    import_path: String,
+    #[serde(default)]
+    test_go_files: Vec<String>,
+    #[serde(default)]
+    x_test_go_files: Vec<String>,
+}
+
+/// Link a native Go name only when it has one observed outcome and one
+/// declaration among the ordinary files selected for that package build.
+pub(super) fn bind_go_declarations(root: &Path, project: &Path, record: &Record, metadata: &str, tests: &mut [TestResult]) -> Result<()> {
+    let package: GoPackageFiles = serde_json::from_str(metadata)?;
+    ensure!(package.dir == project && package.import_path == go_package(&record.output)?,
+        "Go test file listing belongs to another package");
+    let files = package.test_go_files.into_iter().chain(package.x_test_go_files).collect::<std::collections::BTreeSet<_>>();
+    ensure!(files.len() <= 512, "Go source links exceed the package file limit");
+    let mut declarations = BTreeMap::<String, Vec<(String, u32)>>::new();
+    for file in files {
+        ensure!(file.ends_with("_test.go") && !file.contains(['/', '\\']), "Invalid Go test source path");
+        let path = store::relative(root, &project.join(file));
+        let hash = record.identity.source_hashes.get(&path).context("Go test source is outside the saved run snapshot")?;
+        let names = saved_test_declarations("go", root, &path, hash).context("Saved Go test declarations unavailable")?;
+        for (name, lines) in names {
+            declarations.entry(name).or_default().extend(lines.into_iter().map(|line| (path.clone(), line)));
+        }
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    for name in tests.iter().filter_map(|case| case.runner_name.as_ref()) {
+        *counts.entry(name.clone()).or_default() += 1;
+    }
+    for case in tests {
+        let Some(name) = case.runner_name.as_ref().filter(|name| counts.get(*name) == Some(&1)) else { continue; };
+        if let Some([(path, line)]) = declarations.get(name).map(Vec::as_slice) {
+            case.path = Some(path.clone());
+            case.line = Some(*line);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, String>, tests: &mut [TestResult]) {
     let mut declarations = BTreeMap::new();
     for case in tests {
         let Some(path) = &case.path else { continue; };
         let names = declarations.entry(path.clone()).or_insert_with(|| {
-            hashes.get(path).and_then(|hash| bats_declarations(root, path, hash)).unwrap_or_default()
+            hashes.get(path).and_then(|hash| saved_test_declarations("bats", root, path, hash)).unwrap_or_default()
         });
         case.line = names.get(&case.id).filter(|lines| lines.len() == 1).map(|lines| lines[0]);
     }
@@ -310,7 +353,7 @@ pub(super) fn bind_bats_declarations(root: &Path, hashes: &BTreeMap<String, Stri
 pub(super) fn discover_bats(root: &Path, project: &Path, hashes: &BTreeMap<String, String>, metadata: &Config) -> Result<Vec<TestResult>> {
     let mut tests = Vec::new();
     for (path, hash) in hashes.iter().filter(|(path, _)| path.ends_with(".bats") && root.join(path).starts_with(project)) {
-        let names = bats_declarations(root, path, hash)
+        let names = saved_test_declarations("bats", root, path, hash)
             .with_context(|| format!("Cannot read saved Bats declarations in {path}. Refresh the listing and retry."))?;
         for (name, lines) in names {
             ensure!(tests.len().saturating_add(lines.len()) <= 4096, "Bats listing exceeds 4096 cases. Select a smaller project.");

@@ -251,7 +251,7 @@ pub(super) fn automated(
     let result_arg = result.to_string_lossy().into_owned();
     let (mut argv, format, collector, version) = match record.language.as_str() {
         "go" => {
-            let mut argv = strings(&["go", "test", "-json", "-count=1", "-covermode=set"]);
+            let mut argv = strings(&["go", "test", "-json", "-overlay=", "-count=1", "-covermode=set"]);
             argv.push(format!("-coverprofile={report_arg}"));
             if !selectors.is_empty() {
                 ensure!(selectors.len() <= 128 && selectors.iter().all(|name| {

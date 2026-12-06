@@ -28,6 +28,7 @@ pub fn capture(
     locations: &BTreeMap<String, Vec<u32>>,
 ) -> Result<BTreeMap<String, BTreeMap<u32, Value>>> {
     let mut mappings = BTreeMap::<String, BTreeMap<u32, Value>>::new();
+    let mut conflicts = std::collections::BTreeSet::new();
     for (doc, hash) in hashes {
         if !doc.ends_with(".md") {
             continue;
@@ -70,10 +71,18 @@ pub fn capture(
                     && let Ok(source) = source.canonicalize()
                     && source.starts_with(root)
                 {
-                    mappings.entry(relative.clone()).or_default().insert(
-                        line,
-                        json!({"path":source.strip_prefix(root)?.to_string_lossy().replace('\\',"/"),"line":n+1}),
-                    );
+                    let key = (relative.clone(), line);
+                    if conflicts.contains(&key) { continue; }
+                    let choice = json!({"path":source.strip_prefix(root)?.to_string_lossy().replace('\\',"/"),"line":n+1});
+                    let entries = mappings.entry(relative.clone()).or_default();
+                    match entries.entry(line) {
+                        std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(choice); }
+                        std::collections::btree_map::Entry::Occupied(slot) if slot.get() != &choice => {
+                            slot.remove();
+                            conflicts.insert(key);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
