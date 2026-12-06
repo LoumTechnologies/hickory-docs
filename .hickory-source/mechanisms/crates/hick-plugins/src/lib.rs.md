@@ -1299,7 +1299,9 @@ pub struct ProjectMembershipBuild {
     pub build_available: Option<fn(&str) -> bool>,
     /// A manifest that builds itself can have zero declared dependencies.
     pub requires_members: fn(&Path) -> bool,
-    pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
+    /// Like membership readers, configuration providers can inspect saved
+    /// companion manifests using the workspace root and absolute manifest path.
+    pub configurations: fn(&Path, &Path, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
     /// A manifest may provide artifact commands without a compile action.
     pub command: Option<BuildManifestCommand>,
     pub rebuild: Option<BuildManifestCommand>,
@@ -1405,7 +1407,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
             .map(|read| read(extension, source)).transpose()?,
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
-            Some(build) => (build.configurations)(extension, source)?,
+            Some(build) => (build.configurations)(root, &root.join(relative), source)?,
             None => Vec::new(),
         },
     })

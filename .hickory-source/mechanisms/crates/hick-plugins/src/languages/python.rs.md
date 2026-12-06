@@ -73,7 +73,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: Some(|root, manifest, _, _| python_syntax_check(root, manifest)),
                 rebuild: None,
                 clean: None,
@@ -189,7 +189,7 @@ pub static PYTEST_PROJECTS: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: None,
                 rebuild: None,
                 clean: None,

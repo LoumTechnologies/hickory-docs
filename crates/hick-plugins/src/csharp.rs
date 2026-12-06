@@ -31,7 +31,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |path| matches!(manifest_extension(path), "sln" | "slnx" | "slnf"),
-                configurations: dotnet_build_configurations,
+                configurations: dotnet_membership_configurations,
                 command: Some(|root, path, source, configuration| {
                     build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Build)
                 }),
@@ -1039,12 +1039,18 @@ const DOTNET_FORMAT_MODES: [(&str, &str); 3] = [
     ("Analyzer fixes", "analyzers"),
 ];
 
-fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
-    match extension {
-        "slnf" => Ok(Vec::new()),
-        extension if is_solution_extension(extension) => solution_configurations(extension, source),
-        _ => managed_project_configurations(extension, source),
+fn dotnet_membership_configurations(root: &Path, path: &Path, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let extension = manifest_extension(path);
+    if extension == "slnf" {
+        let solution = read_filtered_solution(root, path, source)?;
+        return solution_configurations(manifest_extension(&solution.path), &solution.source);
     }
+    dotnet_build_configurations(extension, source)
+}
+
+fn dotnet_build_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    if is_solution_extension(extension) { solution_configurations(extension, source) }
+    else { managed_project_configurations(extension, source) }
 }
 
 fn dotnet_analyze_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
@@ -1230,7 +1236,7 @@ fn build_managed_project_command(
     root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
 ) -> anyhow::Result<ManifestCommand> {
     if manifest_extension(path) == "slnf" {
-        return build_solution_filter(root, path, source, operation);
+        return build_solution_filter(root, path, source, configuration, operation);
     }
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
@@ -1456,12 +1462,18 @@ struct SolutionFilterSelection {
     declared: std::collections::BTreeMap<String, String>,
 }
 
-fn read_solution_filter(root: &Path, filter: &Path, source: &str) -> anyhow::Result<SolutionFilterSelection> {
+struct FilteredSolution {
+    path: std::path::PathBuf,
+    source: String,
+    projects: Vec<String>,
+}
+
+fn read_filtered_solution(root: &Path, filter: &Path, source: &str) -> anyhow::Result<FilteredSolution> {
     use anyhow::{Context, ensure};
     #[derive(serde::Deserialize)]
-    struct Filter { solution: FilteredSolution }
+    struct Filter { solution: FilterDocument }
     #[derive(serde::Deserialize)]
-    struct FilteredSolution { path: String, projects: Vec<String> }
+    struct FilterDocument { path: String, projects: Vec<String> }
 
     let filter_directory = filter.parent().context("Missing solution filter directory")?.strip_prefix(root)?;
     let reading: Filter = serde_json::from_str(source.trim_start_matches('\u{feff}'))
@@ -1471,14 +1483,20 @@ fn read_solution_filter(root: &Path, filter: &Path, source: &str) -> anyhow::Res
     let solution = Path::new(&solution);
     let extension = manifest_extension(solution);
     ensure!(is_solution_extension(extension), "A solution filter must name a .sln or .slnx file");
-    let (_, solution_source) = read_project_manifest(root, solution)?;
-    let solution_directory = solution.parent().context("Missing filtered solution directory")?;
+    let (path, source) = read_project_manifest(root, solution)?;
+    Ok(FilteredSolution { path, source, projects: reading.solution.projects })
+}
+
+fn read_solution_filter(root: &Path, filter: &Path, source: &str) -> anyhow::Result<SolutionFilterSelection> {
+    use anyhow::{Context, ensure};
+    let solution = read_filtered_solution(root, filter, source)?;
+    let solution_directory = solution.path.parent().context("Missing filtered solution directory")?;
     let mut declared = std::collections::BTreeMap::new();
-    for member in solution_members(extension, &solution_source)? {
+    for member in solution_members(manifest_extension(&solution.path), &solution.source)? {
         let project = project_member_path(solution_directory, &member)?;
         ensure!(declared.insert(project, member).is_none(), "The referenced solution declares a project twice");
     }
-    let projects = reading.solution.projects.into_iter().map(|member| {
+    let projects = solution.projects.into_iter().map(|member| {
         ensure!(!member.trim().is_empty(), "A solution filter has an empty project path");
         let project = project_member_path(solution_directory, &member)?;
         ensure!(declared.contains_key(&project), "The filtered project {project} is not in its solution");
@@ -1510,14 +1528,15 @@ fn edit_solution_filter(root: &Path, filter: &Path, source: &str, change: Projec
     edit_json_string_array(source, &["solution", "projects"], edit)
 }
 
-fn build_solution_filter(root: &Path, path: &Path, source: &str, operation: ProjectBuildOperation)
-    -> anyhow::Result<ManifestCommand>
+fn build_solution_filter(
+    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
+) -> anyhow::Result<ManifestCommand>
 {
     check_project_build_members(root, path, source, |root, file, text| {
         if manifest_extension(file) == "slnf" { solution_filter_members(root, file, text) }
         else { managed_project_references(text) }
     })?;
-    build_dotnet_manifest(root, path, None, operation)
+    build_dotnet_manifest(root, path, configuration, operation)
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
@@ -2205,6 +2224,11 @@ mod source_scope_tests {
             assert_eq!(plan.argv[1], command);
             assert_eq!(plan.argv.last().unwrap(), root.join(manifest).to_str().unwrap());
         }
+        let release = reading.configurations.iter().find(|choice| choice.configuration == "Release").unwrap();
+        let chosen = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(release)).unwrap();
+        assert_eq!(&chosen.argv[3..5], ["-p:Configuration=Release", "-p:Platform=Any CPU"]);
+        let invalid = crate::ProjectBuildConfiguration { configuration: "Missing".into(), ..release.clone() };
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&invalid)).is_err());
         let target = root.join(manifest);
         let filter_path = target.to_str().unwrap();
         let test_plan = || crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,

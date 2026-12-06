@@ -99,7 +99,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
@@ -217,7 +217,7 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build)),
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
                 additional_commands: &[AdditionalProjectCommand {

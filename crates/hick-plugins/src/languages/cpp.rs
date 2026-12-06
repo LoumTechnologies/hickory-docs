@@ -18,7 +18,7 @@ pub static PLUGIN: Plugin = Plugin {
                 build_available: Some(|source| cmake_build_configurations("json", source)
                     .is_ok_and(|choices| !choices.is_empty())),
                 requires_members: |_| true,
-                configurations: cmake_build_configurations,
+                configurations: |_, _, source| cmake_build_configurations("json", source),
                 command: Some(cmake_project_build),
                 rebuild: None,
                 clean: None,

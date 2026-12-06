@@ -14,13 +14,13 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: swift_package_configurations,
+                configurations: |_, _, _| swift_package_configurations(),
                 command: Some(|_, manifest, _, selection| swift_package_command(manifest, &["build"], selection)),
                 rebuild: None,
                 clean: Some(|_, manifest, _, _| swift_package_clean(manifest)),
                 additional_commands: &[AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Test,
-                    configurations: Some(swift_package_configurations),
+                    configurations: Some(|_, _| swift_package_configurations()),
                     available: |_| true,
                     command: |_, manifest, _, selection| swift_package_command(manifest, &["test"], selection),
                 }, AdditionalProjectCommand {
@@ -58,7 +58,7 @@ pub static PLUGIN: Plugin = Plugin {
     ],
 };
 
-fn swift_package_configurations(_: &str, _: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+fn swift_package_configurations() -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     Ok(["Debug", "Release"].into_iter().map(|configuration| ProjectBuildConfiguration {
         configuration: configuration.into(),
         platform: "SwiftPM".into(),

@@ -101,7 +101,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build)),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
                 clean: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Clean)),
@@ -489,7 +489,7 @@ pub static NPM_ARTIFACTS: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 build_available: None,
                 requires_members: |_| false,
-                configurations: |_, _| Ok(Vec::new()),
+                configurations: |_, _, _| Ok(Vec::new()),
                 command: None,
                 rebuild: None,
                 clean: None,
