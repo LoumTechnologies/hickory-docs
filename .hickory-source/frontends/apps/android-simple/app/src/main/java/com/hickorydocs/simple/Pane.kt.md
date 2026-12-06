@@ -2942,6 +2942,8 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
     var choosePackConfiguration by remember(reading) { mutableStateOf(false) }
     var testSelection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
     var chooseTestConfiguration by remember(reading) { mutableStateOf(false) }
+    var analyzeSelection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
+    var chooseAnalyzeConfiguration by remember(reading) { mutableStateOf(false) }
     var memberLimit by remember(reading) { mutableStateOf(50) }
     var memberPath by remember(reading) { mutableStateOf("") }
     var pendingEdit by remember(reading) { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -3112,11 +3114,23 @@ private enum class FileProjectAction(val glyph: String) { Projects("▤"), Packa
                                 }
                             }
                         }
+                        result.analyzeConfigurations?.takeIf { it.isNotEmpty() }?.let { choices ->
+                            TextButton(enabled = !building, onClick = { chooseAnalyzeConfiguration = !chooseAnalyzeConfiguration }) {
+                                Text("Analyze configuration · ${analyzeSelection?.label ?: "Default"}")
+                            }
+                            if (chooseAnalyzeConfiguration) {
+                                TextButton(onClick = { analyzeSelection = null; chooseAnalyzeConfiguration = false }) { Text("Default") }
+                                choices.forEach { choice ->
+                                    TextButton(onClick = { analyzeSelection = choice; chooseAnalyzeConfiguration = false }) { Text(choice.label) }
+                                }
+                            }
+                        }
                         NativeProjectOperation.entries.filter(result::supports).forEach { operation ->
                             TextButton(enabled = !building && !attempted && pendingEdit == null && saved(), onClick = {
                                 val configuration = when {
                                     operation == NativeProjectOperation.PACK && result.packConfigurations != null -> packSelection
                                     operation == NativeProjectOperation.TEST && result.testConfigurations != null -> testSelection
+                                    operation == NativeProjectOperation.ANALYZE && result.analyzeConfigurations != null -> analyzeSelection
                                     else -> selection
                                 }
                                 launchProjectCommand(result, configuration, operation)

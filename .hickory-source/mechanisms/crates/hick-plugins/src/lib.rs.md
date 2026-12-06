@@ -1329,6 +1329,7 @@ pub struct ProjectMembership {
     pub can_pack: bool,
     pub can_test: bool,
     pub can_analyze: bool,
+    pub analyze_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub test_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub pack_configurations: Option<Vec<ProjectBuildConfiguration>>,
     pub can_edit_members: bool,
@@ -1360,6 +1361,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
     let available_build = build.filter(|build| !normalized.is_empty() || !(build.requires_members)(relative));
     let pack = available_build.and_then(|build| build.additional_command(ProjectBuildOperation::Pack, source));
     let test = available_build.and_then(|build| build.additional_command(ProjectBuildOperation::Test, source));
+    let analyze = available_build.and_then(|build| build.additional_command(ProjectBuildOperation::Analyze, source));
     Ok(ProjectMembership {
         members: normalized.into_iter().collect(),
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
@@ -1370,7 +1372,9 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_publish: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Publish, source).is_some()),
         can_pack: pack.is_some(),
         can_test: test.is_some(),
-        can_analyze: available_build.is_some_and(|build| build.additional_command(ProjectBuildOperation::Analyze, source).is_some()),
+        can_analyze: analyze.is_some(),
+        analyze_configurations: analyze.and_then(|entry| entry.configurations)
+            .map(|read| read(extension, source)).transpose()?,
         test_configurations: test.and_then(|entry| entry.configurations)
             .map(|read| read(extension, source)).transpose()?,
         pack_configurations: pack.and_then(|entry| entry.configurations)
@@ -1511,6 +1515,7 @@ pub fn project_members_build_operation(
     let configurations = match operation {
         ProjectBuildOperation::Pack => inventory.pack_configurations.as_ref(),
         ProjectBuildOperation::Test => inventory.test_configurations.as_ref(),
+        ProjectBuildOperation::Analyze => inventory.analyze_configurations.as_ref(),
         _ => None,
     }.unwrap_or(&inventory.configurations);
     anyhow::ensure!(configuration.is_none_or(|choice| configurations.contains(choice)),

@@ -1235,6 +1235,7 @@ type ProjectReading = {
   can_pack?: boolean;
   can_test?: boolean;
   can_analyze?: boolean;
+  analyze_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   last_test?: { terminal: string; title: string; exit_code: number | null } | null;
   test_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
   pack_configurations?: { configuration: string; platform: string; framework?: string }[] | null;
@@ -1387,6 +1388,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   const [buildChoice, setBuildChoice] = useState("");
   const [packChoice, setPackChoice] = useState("");
   const [testChoice, setTestChoice] = useState("");
+  const [analyzeChoice, setAnalyzeChoice] = useState("");
   useEffect(() => { panel.current?.setAttribute("popover", "auto"); }, []);
 
   async function inspect(anchor: HTMLButtonElement) {
@@ -1410,6 +1412,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     setBuildChoice("");
     setPackChoice("");
     setTestChoice("");
+    setAnalyzeChoice("");
     popover.showPopover();
     const choice = ++sequence.current;
     const current = () => panel.current === popover && popover.matches(":popover-open")
@@ -1457,8 +1460,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
       }
       const projectCommand = action === "build" || action === "rebuild" || action === "clean" || action === "publish" || action === "pack" || action === "test" || action === "analyze";
       const actionConfigurations = action === "pack" ? result.pack_configurations
-        : action === "test" ? result.test_configurations : null;
-      const selected = actionConfigurations ? (action === "pack" ? packChoice : testChoice) : buildChoice;
+        : action === "test" ? result.test_configurations : action === "analyze" ? result.analyze_configurations : null;
+      const selected = actionConfigurations ? (action === "pack" ? packChoice : action === "test" ? testChoice : analyzeChoice) : buildChoice;
       const configurations = actionConfigurations ?? result.configurations;
       const route = projectCommand ? "/api/project-members/build" : `/api/project-packages/${action}`;
       const terminal = await request<{ id: string; title: string }>("POST", route, {
@@ -1677,6 +1680,13 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_test && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before testing"}
           onClick={() => void startManifestCommand(result, "test")}>Test</button>}
+        {result.can_analyze && !!result.analyze_configurations?.length && <label>Analyze configuration <select aria-label="Analyze configuration" value={analyzeChoice} disabled={restoring}
+          onChange={event => setAnalyzeChoice(event.target.value)}>
+          <option value="">Default</option>
+          {result.analyze_configurations.map((choice, index) => <option key={index} value={index}>
+            {[choice.configuration, choice.platform, choice.framework].filter(Boolean).join(" · ")}
+          </option>)}
+        </select></label>}
         {result.can_analyze && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before analysis"}
           onClick={() => void startManifestCommand(result, "analyze")}>Analyze</button>}

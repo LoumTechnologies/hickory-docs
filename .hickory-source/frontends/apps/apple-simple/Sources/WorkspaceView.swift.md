@@ -2298,6 +2298,7 @@ private struct FileProjectReading: View {
     @State private var selection: NativeProjectMembership.Configuration?
     @State private var packSelection: NativeProjectMembership.Configuration?
     @State private var testSelection: NativeProjectMembership.Configuration?
+    @State private var analyzeSelection: NativeProjectMembership.Configuration?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -2370,11 +2371,19 @@ private struct FileProjectReading: View {
                         }
                         .disabled(building)
                     }
+                    if let choices = reading.analyze_configurations, !choices.isEmpty {
+                        Picker("Analyze configuration", selection: $analyzeSelection) {
+                            Text("Default").tag(nil as NativeProjectMembership.Configuration?)
+                            ForEach(choices, id: \.self) { choice in Text(choice.label).tag(Optional(choice)) }
+                        }
+                        .disabled(building)
+                    }
                     ForEach(NativeProjectOperation.allCases.filter { reading.supports($0) }, id: \.self) { operation in
                         Button(operation.rawValue.capitalized) {
                             let configuration: NativeProjectMembership.Configuration? = switch operation {
                             case .pack where reading.pack_configurations != nil: packSelection
                             case .test where reading.test_configurations != nil: testSelection
+                            case .analyze where reading.analyze_configurations != nil: analyzeSelection
                             default: selection
                             }
                             build(reading, configuration, operation, nil)
@@ -2406,6 +2415,7 @@ private struct FileProjectReading: View {
             selection = nil
             packSelection = nil
             testSelection = nil
+            analyzeSelection = nil
             guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
             let epoch = workspace.sourceNavigationEpoch
             func current() -> Bool {

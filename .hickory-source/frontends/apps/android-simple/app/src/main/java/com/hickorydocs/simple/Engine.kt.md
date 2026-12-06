@@ -213,6 +213,7 @@ data class NativeProjectMembership(
     val testConfigurations: List<NativeBuildConfiguration>? = null,
     val lastTest: NativeProjectTestTerminal? = null,
     val canAnalyze: Boolean = false,
+    val analyzeConfigurations: List<NativeBuildConfiguration>? = null,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> canBuild
@@ -468,7 +469,7 @@ class Engine(address: String) {
             wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
             hash.takeIf { wire.opt("can_edit_members") == true },
             wire.opt("can_publish") == true, wire.opt("can_pack") == true, wire.opt("can_build") == true, readConfigurations("pack_configurations"),
-            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest, wire.opt("can_analyze") == true)
+            wire.opt("can_test") == true, readConfigurations("test_configurations"), lastTest, wire.opt("can_analyze") == true, readConfigurations("analyze_configurations"))
     }
 
     suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,
@@ -490,6 +491,7 @@ class Engine(address: String) {
         val choices = when (operation) {
             NativeProjectOperation.PACK -> reading.packConfigurations
             NativeProjectOperation.TEST -> reading.testConfigurations
+            NativeProjectOperation.ANALYZE -> reading.analyzeConfigurations
             else -> null
         } ?: reading.configurations
         check(configuration == null || configuration in choices) { "Choose a saved project configuration." }

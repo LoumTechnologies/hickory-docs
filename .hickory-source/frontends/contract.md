@@ -477,6 +477,12 @@ A Chromium check selected a non-default workflow, verified its CMake cache
 and jumped to a real C++ compiler error. A second error on a line containing
 an emoji remained readable with its precise jump unavailable.
 
+**Analyze** on CMake presets offers build workflows whose configure
+preset directly enables clang-tidy in the same saved presets file.
+It runs the selected workflow, so clang-tidy checks the files CMake
+compiles on that run. Findings appear in Problems with their rule names
+and saved-source locations.
+
 The **Test** action on a saved .NET solution or project runs the selected
 manifest with the chosen build configuration, platform and project target
 framework when specified. It uses the nearest workspace `global.json` to

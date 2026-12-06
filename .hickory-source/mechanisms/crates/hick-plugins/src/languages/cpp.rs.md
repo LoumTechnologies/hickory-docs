@@ -22,6 +22,12 @@ or Pack workflow would execute a different set of steps.
 Absolute compiler paths let Problems associate diagnostics with workspace
 files even when the compiler's working directory is the build tree.
 
+Analyze offers workflows whose configure preset directly sets C or C++
+clang-tidy in the same saved file. Its picker stays independent of Build,
+Test and Pack. CMake runs that workflow with its configured compiler,
+generator and output directory, and Problems links positioned clang-tidy
+findings to their saved source.
+
 <storycode:copy id="f-8814eebf8c0c-PLUGIN">
 use super::{dap, lsp};
 use crate::*;
@@ -57,6 +63,11 @@ pub static PLUGIN: Plugin = Plugin {
                     configurations: Some(cmake_test_configurations),
                     available: |source| cmake_test_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
                     command: cmake_project_test,
+                }, AdditionalProjectCommand {
+                    operation: ProjectBuildOperation::Analyze,
+                    configurations: Some(cmake_analyze_configurations),
+                    available: |source| cmake_analyze_configurations("json", source).is_ok_and(|choices| !choices.is_empty()),
+                    command: cmake_project_analyze,
                 }],
                 diagnostics: cmake_build_diagnostics,
                 source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
@@ -96,6 +107,18 @@ struct CMakePresets {
     version: u32,
     #[serde(rename = "workflowPresets", default)]
     workflows: Vec<CMakeWorkflow>,
+    #[serde(rename = "configurePresets", default)]
+    configure: Vec<CMakeConfigurePreset>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CMakeConfigurePreset {
+    name: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    cache_variables: serde_json::Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -108,6 +131,8 @@ struct CMakeWorkflow {
 struct CMakeWorkflowStep {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    name: String,
 }
 
 fn cmake_build_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
@@ -122,10 +147,24 @@ fn cmake_test_configurations(_: &str, source: &str) -> anyhow::Result<Vec<Projec
     cmake_workflow_configurations(source, ProjectBuildOperation::Test)
 }
 
+fn cmake_analyze_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    cmake_workflow_configurations(source, ProjectBuildOperation::Analyze)
+}
+
+fn cmake_configures_clang_tidy(preset: &CMakeConfigurePreset) -> bool {
+    !preset.hidden && ["CMAKE_C_CLANG_TIDY", "CMAKE_CXX_CLANG_TIDY"].iter().any(|key| {
+        let value = &preset.cache_variables[*key];
+        value.as_str().or_else(|| value.get("value").and_then(serde_json::Value::as_str))
+            .is_some_and(|command| !command.split(';').next().unwrap_or_default().trim().is_empty())
+    })
+}
+
 fn cmake_workflow_configurations(source: &str, operation: ProjectBuildOperation) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
     let presets: CMakePresets = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
     let mut choices = Vec::new();
     anyhow::ensure!(presets.workflows.len() <= 512, "Too many CMake workflow presets");
+    let tidy_presets: std::collections::BTreeSet<_> = presets.configure.iter()
+        .filter(|preset| cmake_configures_clang_tidy(preset)).map(|preset| preset.name.as_str()).collect();
     let mut names = std::collections::BTreeSet::new();
     for workflow in presets.workflows {
         anyhow::ensure!(names.insert(workflow.name.clone()), "Duplicate CMake workflow preset");
@@ -133,7 +172,10 @@ fn cmake_workflow_configurations(source: &str, operation: ProjectBuildOperation)
         if presets.version < 6 || configure.kind != "configure" || steps.is_empty() { continue; }
         let Some((last, preceding)) = steps.split_last() else { continue };
         let admitted = match operation {
-            ProjectBuildOperation::Build => steps.iter().all(|step| step.kind == "build"),
+            ProjectBuildOperation::Build | ProjectBuildOperation::Analyze => {
+                steps.iter().all(|step| step.kind == "build")
+                    && (operation == ProjectBuildOperation::Build || tidy_presets.contains(configure.name.as_str()))
+            }
             ProjectBuildOperation::Pack | ProjectBuildOperation::Test => {
                 last.kind == if operation == ProjectBuildOperation::Pack { "package" } else { "test" }
                     && preceding.iter().all(|step| matches!(step.kind.as_str(), "build" | "test"))
@@ -169,6 +211,13 @@ fn cmake_project_test(
     cmake_workflow_command(manifest, selection, &configurations)
 }
 
+fn cmake_project_analyze(
+    _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    let configurations = cmake_analyze_configurations("json", source)?;
+    cmake_workflow_command(manifest, selection, &configurations)
+}
+
 fn cmake_workflow_command(manifest: &Path, selection: Option<&ProjectBuildConfiguration>,
     choices: &[ProjectBuildConfiguration]) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
@@ -192,10 +241,14 @@ fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         // Resolve only compiler paths with an explicit absolute address.
         if !Path::new(&record[1]).is_absolute() { continue; }
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        let (message, code) = record[5].rsplit_once(" [")
+            .and_then(|(message, suffix)| suffix.strip_suffix(']').map(|code| (message, code)))
+            .filter(|(_, code)| code.contains('-') && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+            .unwrap_or((&record[5], ""));
         rows.insert(BuildDiagnostic {
             path: record[1].into(), line, column, column_unit: BuildColumnUnit::AsciiLine,
             severity: if &record[4] == "warning" { "warning" } else { "error" }.into(),
-            code: String::new(), message: record[5].into(),
+            code: code.into(), message: message.into(),
         });
         if rows.len() == 512 { break; }
     }
@@ -292,6 +345,36 @@ mod tests {
         let reading = project_membership(&root, manifest).unwrap();
         assert!(reading.can_pack && !reading.can_build);
         assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn cmake_analysis_only_offers_workflows_that_configure_tidy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("CMakePresets.json");
+        let source = r#"{"version":6,"configurePresets":[
+          {"name":"debug"},
+          {"name":"disabled","cacheVariables":{"CMAKE_CXX_CLANG_TIDY":null}},
+          {"name":"tidy","cacheVariables":{"CMAKE_CXX_CLANG_TIDY":{"type":"STRING","value":"clang-tidy"}}}
+        ],"workflowPresets":[
+          {"name":"build","steps":[{"type":"configure","name":"debug"},{"type":"build","name":"debug"}]},
+          {"name":"disabled","steps":[{"type":"configure","name":"disabled"},{"type":"build","name":"disabled"}]},
+          {"name":"inspect","steps":[{"type":"configure","name":"tidy"},{"type":"build","name":"tidy"}]},
+          {"name":"run tests","steps":[{"type":"configure","name":"tidy"},{"type":"test","name":"tidy"}]}
+        ]}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("CMakeLists.txt"), "").unwrap();
+        let reading = project_membership(&root, manifest).unwrap();
+        assert!(reading.can_analyze && reading.can_build && reading.can_test);
+        let choices = reading.analyze_configurations.as_ref().unwrap();
+        assert_eq!(choices.len(), 1);
+        let analyze = |choice| project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            choice, ProjectBuildOperation::Analyze);
+        assert_eq!(analyze(choices.first()).unwrap().argv, ["cmake", "--workflow", "--preset", "inspect"]);
+        assert!(analyze(reading.configurations.first()).is_err());
+        std::fs::write(root.join(manifest), source.replace("clang-tidy", "")).unwrap();
+        assert!(!project_membership(&root, manifest).unwrap().can_analyze);
+        assert!(analyze(choices.first()).is_err());
     }
 
     #[test]

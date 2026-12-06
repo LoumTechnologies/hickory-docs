@@ -286,6 +286,7 @@ struct NativeProjectMembership: Decodable {
     let pack_configurations: [Configuration]?
     let can_test: Bool?
     let can_analyze: Bool?
+    let analyze_configurations: [Configuration]?
     let test_configurations: [Configuration]?
     let last_test: TestTerminal?
 
@@ -327,6 +328,7 @@ struct NativeProjectMembership: Decodable {
             let actionConfigurations: [Configuration]? = switch operation {
             case .pack: pack_configurations
             case .test: test_configurations
+            case .analyze: analyze_configurations
             default: nil
             }
             let choices = actionConfigurations ?? configurations
