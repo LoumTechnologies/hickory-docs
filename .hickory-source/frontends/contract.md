@@ -331,6 +331,9 @@ all targets in the chosen workspace or package by default. The **Formatting**
 choice checks saved Rust files for the selected package or workspace members.
 Formatting findings link from Problems to the changed lines and show the
 diff in the terminal. The check leaves source files untouched.
+**Workspace package vulnerabilities** checks the whole saved Cargo.lock
+with the installed cargo-audit command. It reports advisories in Terminal
+when launched from the workspace or a member and requires an existing lockfile.
 Cargo Build and Clippy
 retain the compiler's primary source spans. Problems selects a span when
 both endpoints match the saved source.

@@ -41,11 +41,18 @@ pub static PLUGIN: Plugin = Plugin {
                     command: |root, path, source, _| cargo_workspace_command(root, path, source, &["test", "--no-fail-fast"]),
                 }, AdditionalProjectCommand {
                     operation: ProjectBuildOperation::Analyze,
-                    configurations: Some(|_, _| Ok(vec![ProjectBuildConfiguration {
-                        configuration: "Formatting".into(), platform: "rustfmt".into(), framework: None,
-                    }])),
+                    configurations: Some(|_, _| Ok(vec![
+                        ProjectBuildConfiguration {
+                            configuration: "Formatting".into(), platform: "rustfmt".into(), framework: None,
+                        },
+                        ProjectBuildConfiguration {
+                            configuration: "Workspace package vulnerabilities".into(),
+                            platform: "cargo-audit".into(), framework: None,
+                        },
+                    ])),
                     available: |_| true,
                     command: |root, path, source, configuration| match configuration {
+                        Some(choice) if choice.platform == "cargo-audit" => cargo_audit(root, path, source),
                         Some(_) => cargo_format_check(root, path, source),
                         None => cargo_workspace_command(root, path, source, &["clippy", "--all-targets"]),
                     },
@@ -365,6 +372,17 @@ fn cargo_workspace_command(
         arguments.push("--workspace");
     }
     cargo_manifest_command(root, path, source, &arguments)
+}
+
+fn cargo_audit(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = cargo_workspace_directory(root, manifest, source)?;
+    let lock = cargo_saved_lockfile(&cwd)?.context("Create Cargo.lock before auditing this workspace")?;
+    let file = lock.to_str().context("The Cargo lockfile path is not UTF-8")?;
+    // An explicit --file keeps cargo-audit on the saved lockfile even when
+    // that file disappears before the command starts.
+    let argv = ["cargo", "audit", "--file", file].map(str::to_owned).to_vec();
+    Ok((cwd, argv).into())
 }
 
 fn cargo_format_check(root: &Path, path: &Path, source: &str) -> anyhow::Result<ManifestCommand> {
@@ -768,13 +786,7 @@ fn cargo_check_updates(root: &Path, manifest: &Path, source: &str) -> anyhow::Re
 // suggestions to rewrite a member's dependency requirement.
 fn cargo_update_report_command(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
     let Some(mut command) = cargo_check_updates(root, manifest, source)? else { return Ok(None) };
-    let lock = command.cwd.join("Cargo.lock");
-    match lock.symlink_metadata() {
-        Ok(metadata) => anyhow::ensure!(metadata.is_file() && lock.canonicalize()? == lock,
-            "Cargo.lock must be an ordinary workspace file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
+    if cargo_saved_lockfile(&command.cwd)?.is_none() { return Ok(None); }
     command.argv.extend(["--color", "never", "--verbose"].map(str::to_owned));
     Ok(Some(command))
 }
@@ -814,20 +826,24 @@ fn read_cargo_update_report(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<
     Ok(updates)
 }
 
+fn cargo_saved_lockfile(workspace: &Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let lock = workspace.join("Cargo.lock");
+    match lock.symlink_metadata() {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file() && lock.canonicalize()? == lock,
+            "Cargo.lock must be an ordinary workspace file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(lock))
+}
+
 fn cargo_locked_packages(
     root: &std::path::Path, manifest: &std::path::Path, source: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
     use std::io::Read;
     use anyhow::Context;
     let workspace = cargo_workspace_directory(root, manifest, source)?;
-    let lock = workspace.join("Cargo.lock");
-    let metadata = match std::fs::symlink_metadata(&lock) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(metadata.is_file() && lock.canonicalize()? == lock,
-        "Cargo.lock must be an ordinary file beside the manifest");
+    let Some(lock) = cargo_saved_lockfile(&workspace)? else { return Ok(None) };
     let mut text = String::new();
     const LIMIT: u64 = 8 * 1024 * 1024;
     std::fs::File::open(&lock)?.take(LIMIT + 1).read_to_string(&mut text)?;
@@ -1014,6 +1030,31 @@ mod cargo_package_tests {
         assert_eq!(report.cwd, root);
         assert_eq!(&report.argv[report.argv.len()-3..], ["--color", "never", "--verbose"]);
         assert!(provider.report_on_stderr);
+    }
+
+    #[test]
+    fn cargo_audit_from_a_member_reads_only_an_existing_workspace_lockfile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let member = Path::new("member/Cargo.toml");
+        std::fs::create_dir(root.join("member")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['member']\n").unwrap();
+        std::fs::write(root.join(member), "[package]\nname = 'member'\nversion = '1.0.0'\n").unwrap();
+        for manifest in [Path::new("Cargo.toml"), member] {
+            let reading = crate::project_membership(&root, manifest).unwrap();
+            let choice = reading.analyze_configurations.as_ref().unwrap().iter()
+                .find(|choice| choice.configuration == "Workspace package vulnerabilities").unwrap();
+            let plan = || crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+                Some(choice), crate::ProjectBuildOperation::Analyze);
+            let lock = root.join("Cargo.lock");
+            assert!(plan().is_err());
+            std::fs::write(&lock, "version = 4\n").unwrap();
+            let command = plan().unwrap();
+            assert_eq!(command.cwd, root);
+            assert_eq!(command.argv, ["cargo", "audit", "--file", lock.to_str().unwrap()]);
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "version = 4\n");
+            std::fs::remove_file(lock).unwrap();
+        }
     }
 
     #[test]
