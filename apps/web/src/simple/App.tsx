@@ -275,7 +275,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [workspaceCoverage, setWorkspaceCoverage] = useState<{ mount: string; graph?: CoverageGraph }>();
   const [notice, setNotice] = useState("");
   const [analysis] = useState(() => new WorkspaceAnalysisModel());
-  const [showCoverage,setShowCoverage]=useState(false);
+  const [coverageRequest, setCoverageRequest] = useState<{ scope: string; path?: string; opener?: HTMLButtonElement | null } | null>(null);
   const [showTests,setShowTests]=useState(false);
   const [performanceScope, setPerformanceScope] = useState<string | null>(null);
   const [newProjectScope, setNewProjectScope] = useState<string | null>(null);
@@ -803,7 +803,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     }
     return stop;
   }, [workspaceFiles, layout, focused, workspaceLookup]);
-  useEffect(()=>{const inspect=(event:Event)=>{const path=(event as CustomEvent<{path:string}>).detail.path,file=buffers.values.get(path)?.file??findPath(path);if(!file||!overlayCurrent())return;void open(file,{current:overlayCurrent}).then(opened=>{if(opened?.current())setShowCoverage(true);});};window.addEventListener(SOURCE_COVERAGE_INSPECTION,inspect);return()=>window.removeEventListener(SOURCE_COVERAGE_INSPECTION,inspect);},[workspaceFiles,layout,focused,overlayScope]);
+  useEffect(()=>{const inspect=(event:Event)=>{const path=(event as CustomEvent<{path:string}>).detail.path,file=buffers.values.get(path)?.file??findPath(path);if(!file||!overlayCurrent())return;void open(file,{current:overlayCurrent}).then(opened=>{if(opened?.current())setCoverageRequest({scope:overlayScope});});};window.addEventListener(SOURCE_COVERAGE_INSPECTION,inspect);return()=>window.removeEventListener(SOURCE_COVERAGE_INSPECTION,inspect);},[workspaceFiles,layout,focused,overlayScope]);
   useEffect(()=>{const inspect=(event:Event)=>{const request=(event as CustomEvent<SourceTestInspection>).detail,owner=request.owner??buffers.values.get(request.path),namespace=buffers.workspace;const current=()=>!!owner&&!owner.resourceDeleted&&buffers.values.get(request.path)===owner&&owner.file.path===request.path&&owner.namespace===namespace&&buffers.workspace===namespace&&(request.revision===undefined||owner.sourceRevision===request.revision);const file=owner?.file;if(!file||!current())return;void open(file,{current}).then(opened=>{if(opened?.current()){setTestInspection(request);setShowTests(true);}});};window.addEventListener(SOURCE_TEST_INSPECTION,inspect);return()=>window.removeEventListener(SOURCE_TEST_INSPECTION,inspect);},[workspaceFiles,layout,focused]);
   async function openFileVisit(file: FileNode, options?: OpenFileOptions) {
     const departed = currentLocation(), opened = await open(file, options);
@@ -867,6 +867,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
           open={openFileVisit} coverage={coverageTree} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
             acquire: file => buffers.open(file),
             built: setBuildProblems,
+            openCoverage: (path, opener) => setCoverageRequest({scope:overlayScope,path,opener}),
             searchProfileMember,
             saved: path => {
               const project = buffers.values.get(path);
@@ -980,7 +981,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     "file.save":()=>{void saveCurrent();},"file.saveAs":()=>{void saveAs();},"file.saveAll":()=>{void saveAll();},"file.refresh":()=>{const recheck = buffer?.startupWorkspace === undefined; void loadFiles().then(() => { if (recheck) return refreshCurrentSource(); });},"file.close":()=>{if(active)close(active);},
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
     "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
-    "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setShowCoverage(true),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
+    "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setCoverageRequest({scope:overlayScope}),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
     "view.performance": () => {
       if (!overlayCurrent()) setNotice("Reconnect to the workspace to open performance profiles.");
       else if (!performanceOpen) void togglePerformance();
@@ -1042,7 +1043,15 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} /></div>
     {performanceOpen && createPortal(
       <PerformancePanel key={overlayScope} searchMember={searchProfileMember} close={() => setPerformanceScope(null)} />, document.body)}
-    <SimpleCoverageView key={`coverage:${overlayScope}`} visible={showCoverage} workspace={overlayScope} path={buffer?.file.path??null} language={buffer?.file.language??"unsupported"} close={navigated=>{setShowCoverage(false);if(!navigated&&buffer)editorForBuffer(buffer)?.view.focus();}} navigate={async(location:CoverageSourceNavigation,current)=>{
+    <SimpleCoverageView key={`coverage:${overlayScope}`} visible={coverageRequest?.scope===overlayScope} workspace={overlayScope}
+      path={coverageRequest?.path??buffer?.file.path??null} language={coverageRequest?.path?"unsupported":buffer?.file.language??"unsupported"}
+      restoreSelection={!coverageRequest?.path} close={navigated=>{
+        setCoverageRequest(null);
+        if (navigated || !overlayCurrent()) return;
+        if (coverageRequest?.opener?.isConnected) coverageRequest.opener.focus();
+        else if (buffer) editorForBuffer(buffer)?.view.focus();
+      }}
+      navigate={async(location:CoverageSourceNavigation,current)=>{
       const originCurrent = () => overlayCurrent() && current();
       if (!originCurrent()) return false;
       const file=buffers.values.get(location.path)?.file??findPath(location.path);if(!file)throw new Error("Source no longer listed. Refresh the workspace.");
@@ -1211,6 +1220,7 @@ type ProjectTreeActions = {
   saved: (path: string) => boolean;
   acquire: (file: FileNode) => Promise<Buffer>;
   built: (input: BuildProblemsInput) => void;
+  openCoverage: (path: string, opener: HTMLButtonElement | null) => void;
   searchProfileMember: (name: string) => void;
 };
 
@@ -1377,6 +1387,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   actions: ProjectTreeActions;
   open: (file: FileNode) => void;
 }) {
+  const opener = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const sequence = useRef(0);
   const [reading, setReading] = useState<ProjectReading | null>(null);
@@ -1657,6 +1668,14 @@ function ProjectFileReading({ file, kind, actions, open }: {
         panel.current?.hidePopover();
         showTerminalRequest(result.last_test.terminal, result.last_test.title);
       }}>{result.last_test.exit_code == null ? "Last test terminal" : `Last test terminal · exit ${result.last_test.exit_code}`}</button>}
+      {result.can_test && /\.(?:csproj|fsproj|vbproj|sln[xf]?)$/i.test(file.path) && <button type="button"
+        disabled={restoring || !actions.saved(file.path)}
+        title={actions.saved(file.path) ? undefined : "Save the manifest before opening its test coverage"}
+        onClick={() => {
+          if (!actions.current()) return;
+          panel.current?.hidePopover();
+          actions.openCoverage(file.path, opener.current);
+        }}>Tests and coverage</button>}
       {result.can_test && result.last_test?.exit_code != null && <button type="button"
         disabled={restoring || !actions.saved(file.path)}
         onClick={() => void startManifestCommand(result, "test", result.last_test?.terminal)}>Rerun last test</button>}
@@ -1716,7 +1735,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   }
 
   return <>
-    <button type="button" aria-label={`Show ${kind} in ${file.name}`} aria-haspopup="dialog"
+    <button ref={opener} type="button" aria-label={`Show ${kind} in ${file.name}`} aria-haspopup="dialog"
       onClick={event => void inspect(event.currentTarget)} disabled={!actions.workspace}>⋯</button>
     <div ref={panel} role="dialog" aria-label={`${kind === "projects" ? "Projects" : "Packages"} in ${file.name}`}
       className="file-project-members">
