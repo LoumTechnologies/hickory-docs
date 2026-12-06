@@ -100,7 +100,7 @@ pub static PLUGIN: Plugin = Plugin {
         MANAGED_DEBUGGER,
         MANAGED_PROCESS_ATTACH,
         MANAGED_COVERAGE,
-        managed_profiler("csproj"),
+        Interface::ProjectProfiling(&[managed_profiler("csproj")]),
         Interface::CodeModel {
             bin: "hick-model-csharp",
         },
@@ -131,8 +131,8 @@ pub static PLUGIN: Plugin = Plugin {
     ],
 };
 /// Sample managed thread stacks from the application process launched by EventPipe.
-pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
-    Interface::ProjectProfiling(ProjectProfiler {
+pub(crate) const fn managed_profiler(extension: &'static str) -> ProjectProfiler {
+    ProjectProfiler {
         manifest: ProfilerManifest::Extension(extension),
         label: ".NET sampling",
         collector: "dotnet-trace",
@@ -148,7 +148,7 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
             frameworks: declared_launch_frameworks,
             artifact_argument: managed_profile_artifact,
         },
-    })
+    }
 }
 
 fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String> {

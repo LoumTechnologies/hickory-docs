@@ -100,7 +100,12 @@ fn saved_bytes(root: &Path, relative_path: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn saved_file_digest(root: &Path, relative_path: &str) -> Option<String> {
-    Some(hash(&saved_bytes(root, relative_path)?))
+    let canonical = safe_path(root, relative_path).ok()?;
+    if !canonical.is_file() { return None; }
+    let mut file = std::fs::File::open(canonical).ok()?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).ok()?;
+    Some(format!("{:x}", digest.finalize()))
 }
 
 fn captured_bytes(root: &Path, identity: &Identity, path: &Path) -> Option<Vec<u8>> {
@@ -117,8 +122,7 @@ fn source_map_reference(source: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-fn add_snapshot_path(run: &mut Record, path: String, bytes: &[u8]) -> bool {
-    let digest = hash(bytes);
+fn add_snapshot_path(run: &mut Record, path: String, digest: String) -> bool {
     if let Some(existing) = run.identity.source_hashes.get(&path) {
         return *existing == digest;
     }
@@ -129,22 +133,25 @@ fn add_snapshot_path(run: &mut Record, path: String, bytes: &[u8]) -> bool {
 
 pub(super) fn capture_saved_entry(
     root: &Path, run: &mut Record, package: &Path, entry: &Path, reads_source_map: bool,
-) {
+) -> Result<()> {
     let relative_entry = relative(root, entry);
-    let Some(bytes) = saved_bytes(root, &relative_entry) else { return };
-    if !add_snapshot_path(run, relative_entry, &bytes) || !reads_source_map { return; }
+    let digest = saved_file_digest(root, &relative_entry).context("Cannot fingerprint the saved profiling entry")?;
+    ensure!(add_snapshot_path(run, relative_entry.clone(), digest), "Saved profiling entry changed during launch preparation");
+    if !reads_source_map { return Ok(()); }
+    let Some(bytes) = saved_bytes(root, &relative_entry) else { return Ok(()) };
     let Some(path) = (|| {
         let reference = source_map_reference(std::str::from_utf8(&bytes).ok()?)?;
         reqwest::Url::from_file_path(entry).ok()?.join(reference).ok()?
             .to_file_path().ok()?.canonicalize().ok()
-    })() else { return };
+    })() else { return Ok(()) };
     if !path.starts_with(package) || path.extension().and_then(|ext| ext.to_str()) != Some("map") {
-        return;
+        return Ok(());
     }
     let relative_map = relative(root, &path);
     if let Some(bytes) = saved_bytes(root, &relative_map) {
-        add_snapshot_path(run, relative_map, &bytes);
+        add_snapshot_path(run, relative_map, hash(&bytes));
     }
+    Ok(())
 }
 
 fn saved_entry_map(root: &Path, identity: &Identity, entry: &Path) -> Option<(sourcemap::SourceMap, reqwest::Url)> {

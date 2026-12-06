@@ -38,7 +38,7 @@ pub static PLUGIN: Plugin = Plugin {
         crate::csharp::MANAGED_PROCESS_ATTACH,
         crate::csharp::MANAGED_COVERAGE,
         crate::csharp::MANAGED_TEST_RUNNER,
-        crate::csharp::managed_profiler("vbproj"),
+        Interface::ProjectProfiling(&[crate::csharp::managed_profiler("vbproj")]),
     ],
 };
 

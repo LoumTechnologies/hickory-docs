@@ -40,15 +40,17 @@ async fn finished(root: &Path, id: &str) -> Value {
 ### `browser_ui_workload_maps_samples_to_original_typescript_and_literate_source`
 
 Run a saved Java file in a scratch workspace whose name exercises JVM filename
-quoting. Its two busy threads prove that discovery, arguments, recording export
+quoting. Then package the same program as a runnable JAR above the source-map
+size limit and capture it from an ignored build directory. The two busy
+threads prove that discovery, arguments, recording export
 and thread selection work together. The Java witness checks method search
 without a source anchor. The Chrome witness below checks verified anchors when
 the runtime supplies a matching source map.
 
 <storycode:copy id="f-d7fceee591f2-browser_ui_workload_maps_samples_to_original_typescript_and_literate_source">
 #[tokio::test]
-#[ignore = "requires java and jfr from JDK 21 on PATH"]
-async fn java_file_profile_captures_real_thread_and_call_paths() {
+#[ignore = "requires java, javac, jar and jfr from JDK 21 on PATH"]
+async fn java_profiles_capture_source_and_packaged_thread_paths() {
     let temp = tempfile::Builder::new().prefix("java profile, ").tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = "Profile Work.java";
@@ -68,18 +70,40 @@ class Work {
 }
 "#).unwrap();
 
+    let target = root.join("target");
+    let classes = target.join("classes");
+    std::fs::create_dir_all(&classes).unwrap();
+    assert!(std::process::Command::new("javac")
+        .arg("-d").arg(&classes).arg(root.join(path)).status().unwrap().success());
+    std::fs::File::create(classes.join("payload.bin")).unwrap().set_len(9 * 1024 * 1024).unwrap();
+    let jar = "target/Profile Work.jar";
+    assert!(std::process::Command::new("jar")
+        .args(["--create", "--no-compress", "--file"])
+        .arg(root.join(jar)).args(["--main-class", "Work", "-C"])
+        .arg(&classes).arg(".").status().unwrap().success());
+
     let folder = dispatch(&root, req(json!({"action":"inspect","path":"."}))).await.unwrap();
     assert!(folder["profiles"].as_object().unwrap().is_empty());
-    let file = dispatch(&root, req(json!({"action":"inspect","path":path}))).await.unwrap();
+    assert_java_profile(&root, path).await;
+    let archived = assert_java_profile(&root, jar).await;
+    std::fs::OpenOptions::new().write(true).open(root.join(jar)).unwrap()
+        .set_len(1).unwrap();
+    let saved = dispatch(&root, req(json!({"action":"get","id":archived["id"]}))).await.unwrap();
+    assert_eq!(saved["source_state"], "historical");
+}
+
+async fn assert_java_profile(root: &Path, path: &str) -> Value {
+    let file = dispatch(root, req(json!({"action":"inspect","path":path}))).await.unwrap();
     let profile = file["profiles"].as_object().unwrap().keys().next().unwrap();
-    assert_eq!(profile, "Java Flight Recorder: Profile Work.java");
-    let running = dispatch(&root, req(json!({
+    assert_eq!(profile, &format!("Java Flight Recorder: {path}"));
+    let running = dispatch(root, req(json!({
         "action":"run", "path":path, "profile":profile, "arguments":["my worker"]
     }))).await.unwrap();
     let id = running["id"].as_str().unwrap();
-    let run = finished(&root, id).await;
+    let run = finished(root, id).await;
     assert_eq!(run["status"], "completed", "{}", run["error"]);
     assert_eq!(run["report"]["format"], "jfr-json");
+    assert_eq!(run["source_state"], "current");
     assert_eq!(run["call_tree_available"], true);
     assert!(run["identity"]["source_hashes"][path].is_string());
     let scopes = run["report"]["threads"].as_array().unwrap();
@@ -87,7 +111,7 @@ class Work {
         let (thread, scope) = scopes.iter().enumerate()
             .find(|(_, scope)| scope["name"].as_str().unwrap().starts_with(name)).unwrap();
         assert_eq!(scope["unit"], "samples");
-        let tree = dispatch(&root, req(json!({
+        let tree = dispatch(root, req(json!({
             "action":"call-tree", "id":id, "thread":thread
         }))).await.unwrap();
         assert!(tree["tree"]["nodes"].as_array().unwrap().iter().any(|node| {
@@ -96,6 +120,7 @@ class Work {
                 && node["member_query"] == "hot" && node.get("source").is_none()
         }));
     }
+    run
 }
 
 #[tokio::test]

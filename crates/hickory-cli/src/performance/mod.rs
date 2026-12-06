@@ -170,14 +170,14 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             browser::start(root.clone(), record.clone(), connection)?;
             store::view(&root, &record.id, request.include_raw.unwrap_or(true))
         }
-        "run" => {
+        "run" => tokio::task::spawn_blocking(move || {
             let project = project(&root, &request)?;
             let mut record = fresh(&root, &project, &request, "native-profile")?;
             let plan = native::plan(&root, &project, &request, &mut record)?;
             store::save(&root, &record)?;
             native::start(root.clone(), project, record.clone(), plan)?;
             store::view(&root, &record.id, request.include_raw.unwrap_or(true))
-        }
+        }).await?,
         "stop" => {
             let run = id(&request)?;
             ensure!(

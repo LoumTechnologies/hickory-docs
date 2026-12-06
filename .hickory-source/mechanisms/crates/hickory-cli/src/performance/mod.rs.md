@@ -245,6 +245,8 @@ fn fresh(root: &Path, project: &Path, request: &Request, mode: &str) -> Result<R
 Reading retained evidence can deserialize a recording, reconstruct its caller
 paths and hash saved files. Keep those operations and imports on the blocking
 pool, leaving the engine free to answer editor requests and collector stops.
+Native launch preparation uses the pool too, since recording the exact
+binary entry's identity may read a large archive.
 The request still completes only after its result is ready or its error is known.
 
 <storycode:copy id="f-c3240f2cd787-dispatch">
@@ -286,14 +288,14 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
             browser::start(root.clone(), record.clone(), connection)?;
             store::view(&root, &record.id, request.include_raw.unwrap_or(true))
         }
-        "run" => {
+        "run" => tokio::task::spawn_blocking(move || {
             let project = project(&root, &request)?;
             let mut record = fresh(&root, &project, &request, "native-profile")?;
             let plan = native::plan(&root, &project, &request, &mut record)?;
             store::save(&root, &record)?;
             native::start(root.clone(), project, record.clone(), plan)?;
             store::view(&root, &record.id, request.include_raw.unwrap_or(true))
-        }
+        }).await?,
         "stop" => {
             let run = id(&request)?;
             ensure!(

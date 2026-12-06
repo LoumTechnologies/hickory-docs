@@ -1,5 +1,32 @@
 use super::{dap, dap_install, lsp, lsp_install};
 use crate::*;
+const FLIGHT_RECORDING_OPTION: &str =
+    "-XX:StartFlightRecording=settings=profile,dumponexit=true,maxsize=16m,filename={recording}";
+const JAVA_SOURCE_PROFILER: ProjectProfiler = ProjectProfiler {
+    manifest: ProfilerManifest::Extension("java"),
+    label: "Java Flight Recorder",
+    collector: "JDK Flight Recorder",
+    argv: &["java", FLIGHT_RECORDING_OPTION],
+    version_argv: &["java", "--version"],
+    format: "jfr-json",
+    report_name: "jfr.json",
+    export: Some(ProfilerExport {
+        argv: &["jfr", "print", "--json", "--events", "jdk.ExecutionSample", "--stack-depth", "128", "{recording}"],
+        artifact_extension: "jfr",
+        recording_argument: |path| {
+            let name = path.to_str().ok_or_else(|| anyhow::anyhow!("JFR recording path must be UTF-8"))?;
+            anyhow::ensure!(!name.contains("%p") && !name.contains("%t"), "JFR recording path contains a JVM filename expansion");
+            if !name.contains('\'') {
+                return Ok(format!("'{name}'"));
+            }
+            anyhow::ensure!(!name.contains('"'), "JFR recording path contains both quote characters");
+            Ok(format!("\"{name}\""))
+        },
+    }),
+    interrupt_collector_first: false,
+    program: ProfilerProgram::SelectedFile,
+    configurations: &[],
+};
 pub static PLUGIN: Plugin = Plugin {
     id: "java",
     languages: &["java"],
@@ -33,31 +60,14 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
-        Interface::ProjectProfiling(ProjectProfiler {
-            manifest: ProfilerManifest::Extension("java"),
-            label: "Java Flight Recorder",
-            collector: "JDK Flight Recorder",
-            argv: &["java", "-XX:StartFlightRecording=settings=profile,dumponexit=true,maxsize=16m,filename={recording}"],
-            version_argv: &["java", "--version"],
-            format: "jfr-json",
-            report_name: "jfr.json",
-            export: Some(ProfilerExport {
-                argv: &["jfr", "print", "--json", "--events", "jdk.ExecutionSample", "--stack-depth", "128", "{recording}"],
-                artifact_extension: "jfr",
-                recording_argument: |path| {
-                    let name = path.to_str().ok_or_else(|| anyhow::anyhow!("JFR recording path must be UTF-8"))?;
-                    anyhow::ensure!(!name.contains("%p") && !name.contains("%t"), "JFR recording path contains a JVM filename expansion");
-                    if !name.contains('\'') {
-                        return Ok(format!("'{name}'"));
-                    }
-                    anyhow::ensure!(!name.contains('"'), "JFR recording path contains both quote characters");
-                    Ok(format!("\"{name}\""))
-                },
-            }),
-            interrupt_collector_first: false,
-            program: ProfilerProgram::SelectedFile,
-            configurations: &[],
-        }),
+        Interface::ProjectProfiling(&[
+            JAVA_SOURCE_PROFILER,
+            ProjectProfiler {
+                manifest: ProfilerManifest::Extension("jar"),
+                argv: &["java", FLIGHT_RECORDING_OPTION, "-jar"],
+                ..JAVA_SOURCE_PROFILER
+            },
+        ]),
         JVM_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],

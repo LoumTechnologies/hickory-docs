@@ -67,7 +67,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["package.json", "tsconfig.json"],
         },
-        Interface::ProjectProfiling(ProjectProfiler {
+        Interface::ProjectProfiling(&[ProjectProfiler {
             manifest: ProfilerManifest::FileName("package.json"),
             label: "Node.js CPU sampling",
             collector: "node-v8",
@@ -80,7 +80,7 @@ pub static PLUGIN: Plugin = Plugin {
             interrupt_collector_first: false,
             program: ProfilerProgram::SavedEntry(node_profile_entry),
             configurations: &[],
-        }),
+        }]),
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
                 supports: |_, _| true,

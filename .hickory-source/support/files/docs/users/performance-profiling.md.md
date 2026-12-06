@@ -30,9 +30,10 @@ With `java` and `jfr` from the same JDK on your PATH, enter the saved Java
 entry file under **Project or saved file** and select its **Java Flight Recorder**
 profile. Enter any program arguments and start the run. Hickory launches the
 file in Java source-file mode and exports execution samples when the JVM exits.
-Use this profile for programs that run directly with `java YourFile.java`.
-For a Maven or Gradle launch, capture a recording from the built program and
-import its execution samples below.
+You can also enter the path of a runnable JAR produced by Maven or Gradle.
+Hickory launches it with `java -jar` from the JAR's containing directory, using
+the JAR's declared entry point. For workloads launched via a build-tool task
+or a separate classpath command, capture and import the recording below.
 
 ## Inspect a Java Flight Recorder recording
 

@@ -281,7 +281,7 @@ pub(super) fn plan(
         run.identity.scope = relative(root, package);
         if let ProjectProgram::SavedEntry(entry) = &launch.program {
             let path = resolve_saved_entry(root, package, entry)?;
-            resolve::capture_saved_entry(root, run, package, &path, original.format == "chrome-cpu");
+            resolve::capture_saved_entry(root, run, package, &path, original.format == "chrome-cpu")?;
         }
         let mut profile = original.clone();
         profile.configurations.clear();
@@ -391,8 +391,11 @@ pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan
         .insert(key(&root, &run.id), Some(tx));
     tokio::spawn(async move {
         let result = collect(&root, &project, &mut run, plan, rx).await;
-        store::finish(&root, &mut run, result);
-        sessions().lock().unwrap().remove(&key(&root, &run.id));
+        let session = key(&root, &run.id);
+        if let Err(error) = tokio::task::spawn_blocking(move || store::finish(&root, &mut run, result)).await {
+            log::error!("Could not finish profile: {error}");
+        }
+        sessions().lock().unwrap().remove(&session);
     });
     Ok(())
 }

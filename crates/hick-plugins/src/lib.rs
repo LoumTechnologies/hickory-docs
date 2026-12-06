@@ -305,7 +305,7 @@ pub enum Interface {
         provider: &'static str,
         script: &'static str,
     },
-    ProjectProfiling(ProjectProfiler),
+    ProjectProfiling(&'static [ProjectProfiler]),
     TestCoverage(CoverageProvider),
     Profiling {
         provider: &'static str,
@@ -385,6 +385,7 @@ impl Registry {
         let mut file_names_seen = HashSet::new();
         let mut formula_aliases = HashSet::new();
         let mut session_aliases = HashSet::new();
+        let mut profiler_manifests = HashSet::new();
         for plugin in plugins {
             if plugin.id.is_empty()
                 || !plugin
@@ -462,6 +463,11 @@ impl Registry {
                                 "invalid or conflicting formula backend in {}",
                                 plugin.id
                             ));
+                        }
+                    }
+                    Interface::ProjectProfiling(recipes) => {
+                        if recipes.is_empty() || recipes.iter().any(|recipe| !profiler_manifests.insert(recipe.manifest)) {
+                            return Err(format!("missing or conflicting profiling selector in {}", plugin.id));
                         }
                     }
                     Interface::Project { markers } => {
@@ -645,18 +651,16 @@ pub fn project_profiler(path: &Path) -> Option<(&'static str, &'static ProjectPr
     let extension = manifest_extension(path);
     registry().plugins().find_map(|plugin| {
         plugin.interfaces.iter().find_map(|entry| match entry {
-            Interface::ProjectProfiling(recipe) if match recipe.manifest {
+            Interface::ProjectProfiling(recipes) => recipes.iter().find(|recipe| match recipe.manifest {
                 ProfilerManifest::Extension(value) => extension == value,
                 ProfilerManifest::FileName(value) => path.file_name().is_some_and(|name| name == value),
-            } => {
-                Some((plugin.id, recipe))
-            }
+            }).map(|recipe| (plugin.id, recipe)),
             _ => None,
         })
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfilerManifest {
     Extension(&'static str),
     FileName(&'static str),

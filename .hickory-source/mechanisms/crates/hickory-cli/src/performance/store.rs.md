@@ -13,7 +13,6 @@ This page owns the output construction and the explained fragments below. Source
 
 <storycode:copy id="f-2682ea47b7c7-dir">
 use super::*;
-use sha2::{Digest, Sha256};
 pub(super) fn dir(root: &Path) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for part in [".hick-cache", "profiles"] {
@@ -84,12 +83,7 @@ pub(super) fn source_state(root: &Path, run: &Record) -> &'static str {
     }
     if run.source_changed
         || run.identity.source_hashes.iter().any(|(path, hash)| {
-            safe_path(root, path)
-                .ok()
-                .and_then(|p| std::fs::read(p).ok())
-                .map(|b| format!("{:x}", Sha256::digest(b)))
-                .as_ref()
-                != Some(hash)
+            resolve::saved_file_digest(root, path).as_ref() != Some(hash)
         })
     {
         return "historical";
