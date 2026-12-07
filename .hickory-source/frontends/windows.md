@@ -1110,6 +1110,7 @@ internal sealed class NativeSourceBridge
             BackColor = SystemColors.Window;
             ForeColor = SystemColors.WindowText;
             offers = new PassiveList(choose) { AccessibleName = "Completions", IntegralHeight = false, TabStop = false };
+            signature.QueryAccessibilityHelp += (_, help) => help.HelpString = signature.AccessibleDescription;
             Controls.AddRange([signature, offers, documentation]);
             editor.Controls.Add(this);
             offers.SelectedIndexChanged += (_, _) => UpdateDocumentation();
@@ -1951,6 +1952,8 @@ as the browser and mobile replays.
 The `--native-contributor-signature-only` replay continues from that
 completion into a call. A held first-argument answer must leave the
 second argument active in the native reading after the draft changes.
+The native signature supplies the active parameter through WinForms
+accessibility help. [WinForms accessibility help](https://learn.microsoft.com/en-us/accessibility-tools-docs/items/winforms/control_helptext)
 
 If the workspace never reaches WebView2, read the visible WinForms status
 through UI Automation so the replay reports a host startup error even

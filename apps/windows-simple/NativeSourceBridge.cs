@@ -388,6 +388,7 @@ internal sealed class NativeSourceBridge
             BackColor = SystemColors.Window;
             ForeColor = SystemColors.WindowText;
             offers = new PassiveList(choose) { AccessibleName = "Completions", IntegralHeight = false, TabStop = false };
+            signature.QueryAccessibilityHelp += (_, help) => help.HelpString = signature.AccessibleDescription;
             Controls.AddRange([signature, offers, documentation]);
             editor.Controls.Add(this);
             offers.SelectedIndexChanged += (_, _) => UpdateDocumentation();
