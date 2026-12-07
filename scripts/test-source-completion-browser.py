@@ -510,8 +510,8 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
     def observed():
         return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
 
-    def popup_frame(expected=True):
-        deadline = time.monotonic() + 12
+    def popup_frame(expected=True, *, timeout=12):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             windows = shell("dumpsys", "window", "windows").decode()
             for window in re.split(r"^  Window #", windows, flags=re.M)[1:]:
@@ -572,7 +572,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             shell("input", "text", trigger)
             visible(source[:at] + source[end:], row, column)
             await_offer(language, "", trigger[-1])
-            popup_frame()
+            popup_frame(timeout=35 if installed_provider is not None and language == "swift" else 12)
         shell("input", "text", prefix)
         typed = source[:at] + prefix + source[end:]
         before = visible(typed, row, column + len(prefix))
@@ -620,6 +620,34 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                 screenshot.write_bytes(device("exec-out", "screencap", "-p"))
                 receipt["screenshot"] = str(screenshot)
             print(json.dumps(receipt), flush=True)
+        if installed_provider is not None and language in {"swift", "cpp"}:
+            keys("KEYCODE_DEL", len(label))
+            shell("input", "text", "checkout")
+            keys("KEYCODE_ESCAPE")
+            popup_frame(expected=False)
+            shell("input", "text", "(")
+            first_argument = "amount: 1, " if language == "swift" else "1, "
+            artifacts = os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS")
+            signatures = []
+            for position, arguments in (("first", ""), ("second", first_argument)):
+                if arguments:
+                    shell("input", "text", arguments.replace(" ", "%s"))
+                entered = "checkout(" + arguments
+                draft = source[:at] + entered + ")" + source[end:]
+                field = visible(draft, row, column + len(entered))
+                assert field.get("focused") == "true" and field.get("bounds") == after.get("bounds")
+                caret = at + len(entered)
+                signature = {"source": draft, "selection": [caret, caret], "popup_bounds": popup_frame()}
+                if artifacts:
+                    folder = Path(artifacts)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    variant = "rust" if rust else "compose"
+                    screenshot = folder / f"{variant}-{language}-signature-{position}.png"
+                    screenshot.write_bytes(device("exec-out", "screencap", "-p"))
+                    signature["screenshot"] = str(screenshot)
+                signatures.append(signature)
+            assert (root / case["path"]).read_bytes() == source.encode()
+            print(json.dumps({"language": language, "rust": rust, "signatures": signatures}), flush=True)
 
     fixture_ime = "org.hickorydocs.editor/.fixture.FixtureKeyboard"
     previous_ime = None

@@ -6174,10 +6174,25 @@ Both mounted Android editors also passed the nested Swift package fixture
 with SourceKit-LSP from Swift 6.4. SourceKit offered three members after
 `book.` and narrowed to `priceCents` after `pr`. Tab accepted at UTF-16
 offset 202. Undo and Redo restored offsets 194 and 202 and retained the same
-editor bounds and saved bytes. In an earlier Compose run, SourceKit returned
-the same three members at line 7, column 14, but the popup assertion timed
-out. The replay passed on the same APK on retry. Receipts are under
+editor bounds and saved bytes. A cold Compose replay sent the period request
+at line 7, column 14 and timed out waiting for a drawn popup. SourceKit
+returned the three members after the runner began closing the document.
+The replay passed on the same APK with a longer first-popup threshold.
+Receipts are under
 `target/issue137-android-genuine-members/`.
+
+Both mounted Android editors displayed the installed clangd call hint after typing
+`book.checkout(`. The tracked `)` stayed to the right of the caret. The
+signature emphasized `int amount` at line 8, column 24. Typing `1, ` moved
+the caret to column 27 and the emphasis to `int currency`. See
+the `compose-cpp-signature-*.png` and `rust-cpp-signature-*.png` captures in
+the same receipt directory.
+
+Both mounted Android editors displayed SourceKit-LSP's completion row and
+call hint together at `book.checkout(`, emphasizing `amount: Int` at line 7,
+column 23. After `amount: 1, ` it emphasized `currency: String` at column 34.
+The caret stayed before the tracked closer. See the `compose-swift-signature-*.png`
+and `rust-swift-signature-*.png` captures in the same receipt directory.
 
 ### Completion and call hints in the native desktop editors
 
