@@ -6,6 +6,9 @@ For maintainers iterating on the Apple, Android, Windows, KDE and browser editor
 Each platform job runs the same focused recipe available locally. Pull requests use the shared path selector. Every master push runs the jobs below. Windows builds the actual app folder and opens it in WebView2.
 The native Windows run uses the same installed shell, locates the Rust-backed
 field via Windows accessibility, and drives the large-file jump and Save keys.
+A manual dispatch runs the focused WinForms contributor completion replay.
+It builds the Rust-backed editor and uses Python for the controlled language
+server, so maintainers can exercise Windows input without a local Windows host.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -20,6 +23,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
 jobs:
   changes:
     if: github.event_name == 'pull_request'
@@ -88,7 +92,7 @@ jobs:
       - run: just simple-test android
   windows:
     needs: [changes]
-    if: always() && (github.event_name == 'push' || needs.changes.outputs.windows == 'true')
+    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,14 +104,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
       - name: Build and open the WinForms workspace
+        if: github.event_name != 'workflow_dispatch'
         shell: bash
         run: just simple-test windows
       - name: Verify large-file saves and live rooms in the native WinForms workspace
+        if: github.event_name != 'workflow_dispatch'
         env:
           HICKORY_RUST_EDITOR: '1'
           HICKORY_RUST_ROOM: '1'
         shell: bash
         run: just simple-test windows
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'workflow_dispatch'
+        with: { python-version: '3.12' }
+      - name: Verify native WinForms contributor completion
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HICKORY_RUST_EDITOR: '1'
+        shell: bash
+        run: |
+          just simple-build windows
+          node scripts/test-simple-windows.mjs --native-contributor-completion-only
   linux:
     needs: [changes]
     if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')

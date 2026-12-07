@@ -21,24 +21,28 @@ async function eventually(probe, label, timeout = 45000) {
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
+const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
+const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
+const nativeContributor = process.argv.includes("--native-contributor-completion-only");
+const focusedNative = nativeGrouped || nativeContributor;
+assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
+assert.ok(!nativeContributor || !nativeGrouped, "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
-const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
-const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
-assert.ok(!nativeGrouped || nativeEditor, "Native grouped editing requires the standalone Rust editor.");
-const name = nativeGrouped ? groupedFile : "note + #é.txt";
+const contributor = nativeContributor ? contributorFixture("prepare") : null;
+const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
-const nativeRoom = !nativeGrouped && nativeEditor && process.env.HICKORY_RUST_ROOM === "1";
+const nativeRoom = !focusedNative && nativeEditor && process.env.HICKORY_RUST_ROOM === "1";
 const roomName = "room.md";
 const roomSource = join(workspace, roomName);
 const roomBaseline = "one 😀\r\nsecond café";
-const fixture = nativeGrouped ? Buffer.from(groupedSource) : nativeEditor
+const fixture = contributor ? Buffer.from(contributor.projectSource) : nativeGrouped ? Buffer.from(groupedSource) : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
-if (nativeEditor && !nativeGrouped) await writeFile(groupedPath, groupedSource);
+if (nativeEditor && !focusedNative) await writeFile(groupedPath, groupedSource);
 if (nativeRoom) await writeFile(roomSource, roomBaseline);
 await writeFile(join(workspace, "sibling.txt"), "same workspace\n");
 await writeFile(join(workspace, "author.md"), [
@@ -58,7 +62,7 @@ const app = spawn(resolve("target/simple-windows/app/HickorySimple.exe"), [sourc
   env: {
     ...process.env,
     HICKORY_STATE_DIR: join(temp, "engine"),
-    ...(nativeGrouped ? { HICKORY_RUST_ROOM: "0" } : {}),
+    ...(focusedNative ? { HICKORY_RUST_ROOM: "0" } : {}),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debug}`,
   },
   stdio: "ignore",
@@ -212,6 +216,137 @@ async function verifyNativeRoom(page, tree, endpoint) {
   }
 }
 
+function contributorFixture(action) {
+  const program = `
+import json
+import runpy
+import sys
+from pathlib import Path
+
+fixtures = runpy.run_path(sys.argv[1])
+folder = Path(sys.argv[2])
+root = folder / "workspace"
+if sys.argv[3] == "prepare":
+    cases, servers, _ = fixtures["authored_completion_fixtures"](root, folder, "contributor", ascii_only=True)
+    (root / ".hick-lsp.json").write_text(json.dumps({"servers": servers}), encoding="utf-8")
+    result = cases["python"]
+else:
+    case = json.loads((folder / "authored-routes.json").read_text(encoding="utf-8"))["python"]
+    wire = [json.loads(line) for line in (folder / "routes.jsonl").read_text(encoding="utf-8").splitlines()]
+    result = {
+        "opened": fixtures["verify_routed_receipt"](root, "python", case, wire),
+        "documentation": fixtures["verify_documentation_reply_order"](wire),
+    }
+print(json.dumps(result))
+`;
+  return JSON.parse(execFileSync(process.env.HICKORY_SIMPLE_TEST_PYTHON ?? "python",
+    ["-c", program, resolve("scripts/test-source-completion-browser.py"), temp, action],
+    { encoding: "utf8", timeout: 20000 }));
+}
+
+async function verifyNativeContributor(page, tree, profile) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const replyIds = new Set();
+  const documentationReplies = new Set();
+  page.on("websocket", socket => {
+    function lsp(payload) {
+      return Buffer.isBuffer(payload) && payload[0] === 2
+        ? JSON.parse(payload.subarray(1).toString()) : null;
+    }
+    socket.on("framesent", ({ payload }) => {
+      const request = lsp(payload);
+      if (request?.method === "completionItem/resolve" && request.params.label === profile.heldDocumentation) {
+        replyIds.add(request.id);
+      }
+    });
+    socket.on("framereceived", ({ payload }) => {
+      const reply = lsp(payload);
+      if (replyIds.has(reply?.id) && reply.result?.documentation) documentationReplies.add(reply.id);
+    });
+  });
+  await page.reload();
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const trace = window.winContributor = { edits: [], views: [], packets: [] };
+    const present = bridge.presentCaretLanguage.bind(bridge);
+    bridge.presentCaretLanguage = (id, revision, sequence, text) => {
+      trace.packets.push({ id, revision, sequence, data: JSON.parse(text) });
+      return present(id, revision, sequence, text);
+    };
+    bridge.sourceFocused.connect(id => { trace.focus = id; });
+    bridge.sourceEdited.connect((id, _revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
+    bridge.sourceBatchEdited.connect((id, _revision, edits) => trace.edits.push({ id, edits }));
+    bridge.sourceViewChanged.connect((id, _revision, view) => trace.views.push({ id, ...view }));
+  });
+  await tree.getByTitle(profile.path, { exact: true }).click();
+  await expect(page.getByRole("tab").filter({ hasText: profile.path })).toHaveAttribute("aria-selected", "true");
+  await expect(pane).toBeVisible();
+  const trace = () => page.evaluate(() => window.winContributor);
+  const bounds = await pane.boundingBox();
+  const end = profile.anchor + profile.label.length;
+  sendNativeKeys(`^{HOME}{RIGHT ${end}}`);
+  const id = await eventually(async () => {
+    const reading = await trace();
+    const view = reading.views.findLast(view => view.id === reading.focus);
+    return view?.anchor === end && view.caret === end ? reading.focus : null;
+  }, "native contributor focus and caret");
+  const state = async () => {
+    const reading = await trace();
+    let source = profile.source;
+    for (const row of reading.edits.filter(row => row.id === id)) {
+      for (const { start, end, text } of [...row.edits].reverse()) {
+        source = source.slice(0, start) + text + source.slice(end);
+      }
+    }
+    const view = reading.views.findLast(view => view.id === id);
+    return { source, selection: view ? [view.anchor, view.caret] : null, focus: reading.focus };
+  };
+  const expectState = (source, caret) => expect.poll(state).toEqual({ source, selection: [caret, caret], focus: id });
+  const from = profile.anchor - profile.trigger.length;
+  const suffix = profile.source.slice(end);
+  const offer = async () => (await trace()).packets.filter(packet => packet.id === id).at(-1);
+  const labels = [...profile.alternateLabels, profile.label];
+
+  await expectState(profile.source, end);
+  sendNativeKeys(`{BACKSPACE ${end - from}}`);
+  await expectState(profile.source.slice(0, from) + suffix, from);
+  sendNativeKeys(profile.trigger);
+  await expectState(profile.source.slice(0, profile.anchor) + suffix, profile.anchor);
+  await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label)).toEqual(labels);
+  const triggerOffer = await offer();
+  sendNativeKeys(profile.prefix);
+  const typed = profile.source.slice(0, profile.anchor) + profile.prefix + suffix;
+  const typedCaret = profile.anchor + profile.prefix.length;
+  await expectState(typed, typedCaret);
+  await expect.poll(async () => {
+    const current = await offer();
+    return current?.sequence > triggerOffer.sequence ? current.data.rows?.map(row => row.label) : null;
+  }).toEqual(labels);
+  sendNativeKeys("{DOWN}");
+  await eventually(() => stat(join(temp, "routed-release.held")).then(() => true, () => false), "held provider documentation");
+  sendNativeKeys("{DOWN 3}");
+  const documentation = profile.deferredDocumentation[profile.label];
+  await expect.poll(async () => (await offer())?.data.rows?.at(-1)?.info).toContain(documentation);
+  const selected = await offer();
+  await writeFile(join(temp, "routed-release"), "");
+  await expect.poll(() => documentationReplies.size).toBeGreaterThan(0);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await offer(), selected);
+  await expectState(typed, typedCaret);
+  sendNativeKeys("{TAB}");
+  await expectState(profile.source, end);
+  sendNativeKeys("^z");
+  await expectState(typed, typedCaret);
+  sendNativeKeys("^+z");
+  await expectState(profile.source, end);
+  assert.deepEqual(await pane.boundingBox(), bounds);
+  const provider = contributorFixture("verify");
+  console.log("WinForms contributor completion receipt", JSON.stringify({
+    path: profile.path, typed, accepted: profile.source, selections: { typed: typedCaret, accepted: end },
+    bounds, documentation, provider,
+  }));
+}
 try {
   const debuggerOrigin = `http://127.0.0.1:${debug}`;
   await eventually(() => fetch(`${debuggerOrigin}/json/version`, { signal: AbortSignal.timeout(1000) })
@@ -224,7 +359,9 @@ try {
   const refused = await fetch(endpoint, { headers: { Origin: "https://other.example" } });
   assert.equal(refused.status, 403);
 
-  if (nativeEditor) {
+  if (contributor) {
+    await verifyNativeContributor(page, tree, contributor);
+  } else if (nativeEditor) {
     if (!nativeGrouped) await verifyNativeEditor(page, tree);
     const keys = { undo: "^z", redo: "^+z", escape: "{ESC}" };
     const grouped = await verifyDesktopGroupedEditing({
@@ -257,7 +394,7 @@ try {
   assert.equal(exit?.[0], 0, "Closing the last window should stop the app.");
   await eventually(() => fetch(endpoint, { signal: AbortSignal.timeout(1000) })
     .then(() => false).catch(() => true), "the workspace host to detach", 10000);
-  if (!nativeGrouped) {
+  if (!focusedNative) {
     console.log(nativeEditor ? `Native WinForms saved an exact edit in ${fixture.length} bytes.` : "WinForms workspace smoke passed.");
   }
   if (nativeRoom) console.log("Native WinForms and Yjs converged, and native Undo preserved the peer edit.");
