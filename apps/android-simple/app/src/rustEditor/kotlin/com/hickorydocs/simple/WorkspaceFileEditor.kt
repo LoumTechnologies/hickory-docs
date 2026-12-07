@@ -31,6 +31,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,7 +61,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,6 +76,7 @@ import org.hickorydocs.editor.RustEditor
 import org.hickorydocs.editor.RustEditorView
 import org.hickorydocs.editor.SoftWrap
 import org.hickorydocs.editor.SourceChange
+import org.hickorydocs.editor.SourceOccurrenceHighlight
 import org.hickorydocs.editor.SourceReplacement
 import org.hickorydocs.editor.SourceSelection
 
@@ -97,7 +101,7 @@ internal fun WorkspaceFileEditor(
     var view by remember(buffer) { mutableStateOf<RustEditorView?>(null) }
     val palette = LocalIDEEditorPalette.current
     val scope = rememberCoroutineScope()
-    val caretLanguage = remember(buffer, scope) { RustCaretLanguage(buffer, scope) }
+    val caretLanguage = remember(buffer, binding, scope) { RustCaretLanguage(buffer, binding, scope) }
     val assets = LocalContext.current.assets
     val pairRules = remember(assets) { SimpleEnterRules.load(assets) }
 
@@ -188,6 +192,9 @@ internal fun WorkspaceFileEditor(
         val completeAtCaret: () -> Unit = {
             if (mounted != null && mounted.requestFocus()) caretLanguage.request(mounted)
         }
+        val showSignature: () -> Unit = {
+            if (mounted != null && mounted.requestFocus()) caretLanguage.refreshSignature(mounted)
+        }
         if (mounted != null && !failed) {
             buffer.focusSource = requestFocus
             buffer.sourcePosition = sourcePosition
@@ -196,6 +203,7 @@ internal fun WorkspaceFileEditor(
             buffer.replaceMountedSelections = replaceMountedSelections
             buffer.mountedSourceHistory = binding
             buffer.showCaretCompletions = completeAtCaret
+            buffer.showCaretSignature = showSignature
         }
         onDispose {
             if (buffer.focusSource === requestFocus) buffer.focusSource = null
@@ -205,6 +213,7 @@ internal fun WorkspaceFileEditor(
             if (buffer.replaceMountedSelections === replaceMountedSelections) buffer.replaceMountedSelections = null
             if (buffer.mountedSourceHistory === binding) buffer.mountedSourceHistory = null
             if (buffer.showCaretCompletions === completeAtCaret) buffer.showCaretCompletions = null
+            if (buffer.showCaretSignature === showSignature) buffer.showCaretSignature = null
             if (mounted != null) caretLanguage.dismiss()
         }
     }
@@ -240,6 +249,7 @@ internal fun WorkspaceFileEditor(
                 editor.onNativeCompositionStart = {
                     buffer.clearMulti()
                     caretLanguage.dismiss()
+                    caretLanguage.retireOccurrences()
                 }
                 editor.deleteSelectionInput = { backward ->
                     if (buffer.multiRanges.size > 1) binding.deleteSelections(backward)
@@ -251,7 +261,10 @@ internal fun WorkspaceFileEditor(
                 editor.onFocusChangeListener = android.view.View.OnFocusChangeListener { _, focused ->
                     caretLanguage.focused = focused
                     if (focused) currentFocus()
-                    else caretLanguage.dismiss()
+                    else {
+                        caretLanguage.dismiss()
+                        caretLanguage.retireOccurrences()
+                    }
                 }
                 editor.setOnKeyListener { _, key, event ->
                     if (key == KeyEvent.KEYCODE_S && event.action == KeyEvent.ACTION_DOWN &&
@@ -275,10 +288,26 @@ internal fun WorkspaceFileEditor(
     }
 }
 
-private class RustCaretLanguage(private val buffer: DocumentBuffer, private val scope: CoroutineScope) {
+// The mounted edit and provider share authored UTF-16 coordinates. Keep
+// occurrence replies independent of the completion and signature popups.
+private class RustCaretLanguage(
+    private val buffer: DocumentBuffer,
+    private val binding: RustFileBinding,
+    private val scope: CoroutineScope,
+) {
     private class Request(val service: NativeLanguage, val revision: Long, val caret: TextRange, val trigger: String?)
+    private data class OccurrenceReading(
+        val service: NativeLanguage,
+        val provider: Int?,
+        val revision: Long,
+        val caret: TextRange,
+        val marks: List<NativeOccurrence>,
+    )
+    private var occurrences: OccurrenceReading? = null
+    private var occurrenceEpoch = 0
     private var request by mutableStateOf<Request?>(null)
     private var selected by mutableStateOf(0)
+    private var signatureRequest by mutableIntStateOf(0)
     private var applying: Job? = null
     var focused by mutableStateOf(false)
 
@@ -303,6 +332,10 @@ private class RustCaretLanguage(private val buffer: DocumentBuffer, private val 
         return true
     }
 
+    fun refreshSignature(view: RustEditorView) {
+        if (buffer.language != null && readable(view)) signatureRequest++
+    }
+
     fun typed(view: RustEditorView, text: String) {
         val trigger = nativeCaretTrigger(text, buffer.language?.completionTriggers.orEmpty())
         if (trigger != null || isNativeCompletionPrefix(text)) request(view, trigger)
@@ -313,6 +346,11 @@ private class RustCaretLanguage(private val buffer: DocumentBuffer, private val 
         applying?.cancel()
         applying = null
         buffer.language?.cancelCompletion()
+    }
+
+    fun retireOccurrences() {
+        occurrenceEpoch++
+        occurrences = null
     }
 
     private fun offers(view: RustEditorView): List<NativeLanguageCompletion> {
@@ -331,6 +369,10 @@ private class RustCaretLanguage(private val buffer: DocumentBuffer, private val 
     fun key(view: RustEditorView, event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN || view.hasSourceComposition) return false
         if (event.keyCode == KeyEvent.KEYCODE_SPACE && event.hasModifiers(KeyEvent.META_CTRL_ON)) return request(view)
+        if (event.hasModifiers(KeyEvent.META_CTRL_ON or KeyEvent.META_ALT_ON) &&
+            (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            return moveOccurrence(view, event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN)
+        }
         if (!event.hasNoModifiers()) return false
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (request != null || applying?.isActive == true)) {
             dismiss()
@@ -352,25 +394,62 @@ private class RustCaretLanguage(private val buffer: DocumentBuffer, private val 
         }
     }
 
+    private fun moveOccurrence(view: RustEditorView, forward: Boolean): Boolean {
+        val reading = occurrences ?: return false
+        if (!readable(view) || buffer.language !== reading.service ||
+            reading.service.caretProviderVersion != reading.provider || buffer.sourceRevision != reading.revision ||
+            buffer.sourceSelection != reading.caret) return false
+        val caret = reading.caret.start
+        val targets = reading.marks.filter { caret !in it.from until it.to }
+        val target = if (forward) targets.firstOrNull { it.from > caret } ?: targets.firstOrNull()
+            else targets.lastOrNull { it.from < caret } ?: targets.lastOrNull()
+        if (target == null) return false
+        val offset = target.from.toLong()
+        return binding.confirmedSnapshot(view)?.use { view.selectSource(it, SourceSelection(offset, offset)) } ?: false
+    }
+
     @Composable fun PopupAtCaret(view: RustEditorView) {
         val service = buffer.language
         val revision = buffer.sourceRevision
         val caret = buffer.sourceSelection
         val provider = service?.caretProviderVersion
         val query = request
+        val observedSignatureRequest = signatureRequest
+        val primary = MaterialTheme.colorScheme.primary
+        LaunchedEffect(view, service, provider, revision, caret, focused, primary) {
+            occurrences = null
+            if (service == null || !focused || !readable(view)) return@LaunchedEffect
+            val epoch = occurrenceEpoch
+            val source = buffer.text
+            val snapshot = binding.confirmedSnapshot(view) ?: return@LaunchedEffect
+            snapshot.use {
+                delay(125)
+                val marks = service.readOccurrences(source, caret.start).sortedBy { mark -> mark.from }
+                currentCoroutineContext().ensureActive()
+                if (occurrenceEpoch != epoch || buffer.language !== service || service.caretProviderVersion != provider ||
+                    buffer.sourceRevision != revision || buffer.sourceSelection != caret || !readable(view)) return@use
+                view.presentOccurrences(snapshot, caret.start.toLong(), marks.map { mark ->
+                    SourceOccurrenceHighlight(mark.from.toLong(), mark.to.toLong(),
+                        primary.copy(alpha = if (mark.write) .28f else .15f).toArgb())
+                })
+                occurrences = OccurrenceReading(service, provider, revision, caret, marks)
+            }
+        }
         LaunchedEffect(query, service, provider, revision, caret, focused) {
             if (query == null || !current(view, query)) return@LaunchedEffect
             delay(100)
             if (request === query && current(view, query)) service?.complete(query.trigger, atCaret = true)
         }
         var hint by remember(view, service, provider, revision, caret, focused) { mutableStateOf<NativeCallHint?>(null) }
-        LaunchedEffect(view, service, provider, revision, caret, focused) {
+        // A menu refresh keeps the completion selection and uses the same guarded popup as typing.
+        LaunchedEffect(view, service, provider, revision, caret, focused, observedSignatureRequest) {
             if (service == null || !focused || !readable(view)) return@LaunchedEffect
             val source = buffer.text
             delay(125)
             val result = service.readCallHint(source, caret.start)
-            if (buffer.language === service && service.caretProviderVersion == provider &&
-                buffer.sourceRevision == revision && readable(view)) hint = result
+            if (signatureRequest == observedSignatureRequest && buffer.language === service &&
+                service.caretProviderVersion == provider && buffer.sourceRevision == revision &&
+                buffer.sourceSelection == caret && readable(view)) hint = result
         }
         val items = if (focused) offers(view) else emptyList()
         if (items.isEmpty() && hint == null) return
@@ -874,6 +953,9 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         private set
     var previewSelection by mutableStateOf(SourceSelection(0, 0))
         private set
+
+    fun confirmedSnapshot(editor: RustEditorView): EditorSnapshot? =
+        editor.takeIf { it === view && currentText() }?.sourceSnapshot()
 
     fun presentAuthorship(editor: RustEditorView, reading: RecordedAuthorship?, color: Int) {
         if (editor !== view || !currentText()) return

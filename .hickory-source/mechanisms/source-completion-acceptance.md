@@ -1463,13 +1463,14 @@ the surrounding tags, the other occurrence in prose and the saved source
 intact. The replay also checks that no output appears on disk. Use
 `--contributor-completion` to open the separate project entry first, then
 edit a copy fragment in its contributing Markdown file. Check both saved
-files and preserve literal `#` and `%` in the contributor's path. In the
-browser and AppKit, `--contributor-signature` also types a call after
-completion. Add the matching AppKit selection flag for a native replay.
+files and preserve literal `#` and `%` in the contributor's path.
+`--contributor-signature` also types a call after completion. Add the
+matching AppKit or Android selection flag for a native replay.
 Check both active arguments in the mounted editor and their exact projected
 columns at the provider. Hold an earlier call hint while the contributor
 changes. The stale provider reply reaches the workspace but cannot replace
-the active argument.
+the active argument. On Android, refresh the open hint through the existing
+Edit menu and compare its visible pixels after the held reply returns.
 
 Use `--android-completion-selection` or `--android-rust-completion-selection`
 to replay deferred documentation. Physical arrow events select the held
@@ -2138,17 +2139,21 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         return device("shell", shlex.join(args))
 
     def tree():
+        last_failure = None
         for _ in range(3):
             try:
                 if b"dumped to" in shell("uiautomator", "dump", dump):
                     return list(ET.fromstring(device("exec-out", "cat", dump)).iter("node"))
+            except subprocess.TimeoutExpired as error:
+                last_failure = error
             except subprocess.CalledProcessError as error:
                 # A killed accessibility dump has no tree to read. Run
                 # the dump again before inspecting its output file.
                 if error.returncode != 137:
                     raise
-                time.sleep(.2)
-        raise AssertionError("Could not read the mounted Android editor")
+                last_failure = error
+            time.sleep(.2)
+        raise AssertionError("Could not read the mounted Android editor") from last_failure
 
     def editor(nodes):
         return next((node for node in nodes if node.get("class") == "android.widget.EditText"
@@ -2179,11 +2184,12 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         raise AssertionError(f"Edit did not expose {label}")
 
     def visible(source, row, column=None):
+        expected = (source,) if isinstance(source, str) else source
         for _ in range(8):
             nodes = tree()
             mounted = editor(nodes)
             caret = f"Ln {row + 1}, Col {column + 1}" if column is not None else None
-            if mounted is not None and mounted.get("text") == source and (
+            if mounted is not None and mounted.get("text") in expected and (
                 caret is None or any(node.get("text") == caret for node in nodes)
             ):
                 return mounted
@@ -2252,28 +2258,28 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             time.sleep(.15)
         raise AssertionError("The completion popup did not " + ("open" if expected else "dismiss"))
 
+    gate = root.parent / "routed-release"
+
+    def await_gate(stage):
+        marker = gate.with_suffix("." + stage)
+        deadline = time.monotonic() + 7
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert marker.exists(), (stage, observed())
+
+    def pixels(frame):
+        # API 36 screencap returns an RGBA8888 display buffer with a 16-byte header.
+        from struct import unpack_from
+
+        raw = device("exec-out", "screencap")
+        width, height, format, _ = unpack_from("<4I", raw)
+        left, top, right, bottom = frame
+        assert format == 1 and len(raw) == 16 + 4 * width * height
+        assert 0 <= left < right <= width and 0 <= top < bottom <= height
+        return b"".join(raw[16 + 4 * (y * width + left):16 + 4 * (y * width + right)]
+                        for y in range(top, bottom))
+
     def replay_selected_documentation(initial_popup):
-        gate = root.parent / "routed-release"
-
-        def await_gate(stage):
-            marker = gate.with_suffix("." + stage)
-            deadline = time.monotonic() + 7
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(.05)
-            assert marker.exists(), (stage, observed())
-
-        def pixels(frame):
-            # API 36 screencap returns an RGBA8888 display buffer with a 16-byte header.
-            from struct import unpack_from
-
-            raw = device("exec-out", "screencap")
-            width, height, format, _ = unpack_from("<4I", raw)
-            left, top, right, bottom = frame
-            assert format == 1 and len(raw) == 16 + 4 * width * height
-            assert 0 <= left < right <= width and 0 <= top < bottom <= height
-            return b"".join(raw[16 + 4 * (y * width + left):16 + 4 * (y * width + right)]
-                            for y in range(top, bottom))
-
         def save(stage):
             if folder := os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS"):
                 destination = Path(folder)
@@ -2327,6 +2333,74 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             time.sleep(.1)
         raise AssertionError({"language": language, "prefix": prefix, "trigger": trigger, "wire": observed()})
 
+    def replay_signature(language, case, source, after):
+        # Continue from the accepted member in the mounted editor. Provider
+        # receipts establish the active parameter and screen pixels establish
+        # whether the late reply changes the visible choice.
+        at, row, column = case["anchor"], case["line"], case["character"]
+        end = at + len(case["label"])
+        call = case["callParameters"]
+        opening = "checkout("
+        second = opening + call["typed"]
+        closer = ""
+
+        def enter(value):
+            shell("input", "text", value.replace(" ", "%s"))
+
+        def await_second_argument(entered, since):
+            position = {"line": case["projectedLine"], "character": case["projectedCharacter"] + len(entered)}
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if any(entry.get("route_signature") == language and entry["position"] == position and
+                       entry["activeParameter"] == 1 for entry in observed()[since:]):
+                    return
+                time.sleep(.05)
+            raise AssertionError({"signature_position": position, "wire": observed()[since:]})
+
+        def read(entered, name, *, allow_pair=False):
+            caret = at + len(entered)
+            draft = source[:at] + entered + ")" + source[end:]
+            if allow_pair:
+                expected = (draft, source[:at] + entered + source[end:])
+            else:
+                expected = source[:at] + entered + closer + source[end:]
+            field = visible(expected, row, column + len(entered))
+            assert field.get("focused") == "true" and field.get("bounds") == after.get("bounds")
+            return {"source": field.get("text"), "selection": [caret, caret], "active_parameter": name,
+                    "popup_bounds": popup_frame()}
+
+        keys("KEYCODE_DEL", len(case["label"]))
+        enter("checkout")
+        keys("KEYCODE_ESCAPE")
+        popup_frame(expected=False)
+        enter("(")
+        first = read(opening, call["first"], allow_pair=True)
+        closer = ")" if first["source"][at + len(opening)] == ")" else ""
+        enter(call["typed"])
+        current = read(second, call["second"])
+        offset = len(observed())
+        command("Show Parameter Hints")
+        await_editor_window_focus()
+        await_second_argument(second, offset)
+        assert read(second, call["second"]) == current
+
+        gate.with_suffix(".signature-armed").touch()
+        keys("KEYCODE_DPAD_LEFT", len(call["typed"]))
+        await_gate("signature-held")
+        keys("KEYCODE_DPAD_RIGHT", len(call["typed"]))
+        offset = len(observed())
+        enter("2")
+        changed = second + "2"
+        await_second_argument(changed, offset)
+        frame = popup_frame()
+        before_release = pixels(frame)
+        gate.with_suffix(".signature").touch()
+        await_gate("signature-returned")
+        latest = read(changed, call["second"])
+        assert latest["popup_bounds"] == frame
+        assert pixels(frame) == before_release, "The obsolete argument changed the current popup."
+        return {"signatures": [first, current, latest], "late_signature_left_popup_intact": True}
+
     def replay_case(language, case, origin):
         source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
         at, row, column = case["anchor"], case["line"], case["character"]
@@ -2377,6 +2451,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         chord("KEYCODE_Y")
         visible(source, row, column + len(label))
         assert before.get("bounds") == after.get("bounds") and after.get("focused") == "true"
+        signature = replay_signature(language, case, source, after) if "callParameters" in case else {}
         if installed_provider is None:
             provider = {"opened": verify_routed_receipt(root, language, case, observed())}
         else:
@@ -2384,7 +2459,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             assert (root / case["path"]).read_bytes() == source.encode()
             provider = {"provider": installed_provider}
         print(json.dumps({"language": language, "rust": rust, "key": key,
-                          "layout": case.get("layout", "plain"), **provider, **documentation,
+                          "layout": case.get("layout", "plain"), **provider, **documentation, **signature,
                           "typed": typed, "accepted": source, "selection": [end, end],
                           "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
         if installed_provider is not None and language == "python":

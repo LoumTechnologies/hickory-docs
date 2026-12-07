@@ -265,6 +265,7 @@ private enum class LineCommand {
 }
 
 private val androidCompletionCommand = CommandDescriptor("editor.complete", "Show Completions", "Edit", "writable")
+private val androidSignatureCommand = CommandDescriptor("editor.signature", "Show Parameter Hints", "Edit", "editor")
 
 private val Workspace.selectionCommandBuffer: DocumentBuffer?
     get() = currentBuffer ?: agentSession(active)?.draft
@@ -296,10 +297,12 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     handlers["editor.expandSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(true, this, it) }; Unit }
     handlers["editor.shrinkSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
     handlers["editor.complete"] = { currentBuffer?.showCaretCompletions?.invoke() }
+    handlers["editor.signature"] = { currentBuffer?.showCaretSignature?.invoke() }
     for(query in SemanticQuery.entries)handlers["semantic."+query.name.replaceFirstChar {it.lowercase()}]={runCommand {currentBuffer?.language?.navigate(query)}}
     handlers.putAll(ui)
     val androidDescriptors = descriptors.toMutableList().apply {
-        add(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size, androidCompletionCommand)
+        addAll(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size,
+            listOf(androidCompletionCommand, androidSignatureCommand))
     }
     return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null,commentEditor=commentCommandBuffer != null && enterRules != null)},handlers,androidDescriptors)
 }

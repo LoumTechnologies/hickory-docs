@@ -141,7 +141,9 @@ async fn run() -> Result<()> {
         protocol: PROTOCOL,
         pid: std::process::id(),
     };
-    serve::store::write_atomic(&dir.join("endpoint.json"), &serde_json::to_vec(&endpoint)?)?;
+    // Local clients discover the engine through this atomically published
+    // endpoint before any workspace source is opened.
+    serve::store::publish_atomic(&dir.join("endpoint.json"), &serde_json::to_vec(&endpoint)?)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -133,6 +133,7 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var showSnippetTools by mutableStateOf(false)
     var focusSource: (() -> Unit)? = null
     var showCaretCompletions: (() -> Unit)? = null
+    var showCaretSignature: (() -> Unit)? = null
     internal var sourcePosition by mutableStateOf<((Int) -> Pair<Long, Long>?)?>(null)
     internal var selectMountedSource: ((TextRange, String) -> Boolean)? = null
     internal var replaceMountedSelections: ((String) -> Boolean)? = null

@@ -280,6 +280,8 @@ private fun difference(before: String, after: String, target: IntArray?): Edit {
     return Edit(start, before.length - suffix, after.substring(start, after.length - suffix))
 }
 
+data class SourceOccurrenceHighlight(val from: Long, val to: Long, val color: Int)
+
 // The loaded window records its actual coverage after the UTF-16 cap.
 class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditText(context) {
     internal var roomDetached: (() -> Unit)? = null
@@ -290,6 +292,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     private var secondarySelections = emptyList<SourceSelection>()
     private val secondaryPaint = Paint()
     private val secondaryPath = Path()
+    private var occurrenceBase: EditorSnapshot? = null
+    private var occurrenceCaret: Long? = null
+    private var occurrenceHighlights = emptyList<SourceOccurrenceHighlight>()
 
     /** Paint authored ranges for this exact revision without altering the native primary selection. */
     fun presentSecondarySelections(expected: EditorSnapshot, ranges: List<SourceSelection>): Boolean {
@@ -303,6 +308,37 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         return true
     }
 
+    /** Draw provider highlights only for this source revision and caret. */
+    fun presentOccurrences(expected: EditorSnapshot, caret: Long, marks: List<SourceOccurrenceHighlight>) {
+        if (!active || !snapshot.matches(expected)) return
+        val valid = marks.takeIf { isFocusedAt(caret) }.orEmpty().filter {
+            it.from < it.to && visibleBoundary(it.from) && visibleBoundary(it.to)
+        }
+        if (occurrenceBase === snapshot && occurrenceCaret == caret && occurrenceHighlights == valid) return
+        if (valid.isEmpty()) {
+            clearOccurrences()
+            return
+        }
+        occurrenceBase = snapshot
+        occurrenceCaret = caret
+        occurrenceHighlights = valid
+        invalidate()
+    }
+
+    private fun isFocusedAt(caret: Long): Boolean {
+        if (!hasFocus() || hasSourceComposition) return false
+        val selected = sourceSelection()
+        return selected.anchor == caret && selected.caret == caret
+    }
+
+    private fun clearOccurrences() {
+        if (occurrenceHighlights.isEmpty()) return
+        occurrenceBase = null
+        occurrenceCaret = null
+        occurrenceHighlights = emptyList()
+        invalidate()
+    }
+
     internal fun setRoomCarets(carets: Map<UInt, Long>) {
         if (peerCarets == carets) return
         peerCarets = carets
@@ -313,9 +349,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         val textLayout = layout
         val showSecondary = secondaryBase === snapshot && composition == null &&
             BaseInputConnection.getComposingSpanStart(editableText) < 0
-        if (showSecondary && textLayout != null) {
+        val showOccurrences = occurrenceBase === snapshot && occurrenceCaret?.let(::isFocusedAt) == true
+        if ((showSecondary || showOccurrences) && textLayout != null) {
             val saved = clipTextViewport(canvas)
-            drawSecondarySelections(canvas, textLayout)
+            if (showOccurrences) drawOccurrences(canvas, textLayout)
+            if (showSecondary) drawSecondarySelections(canvas, textLayout)
             canvas.restoreToCount(saved)
         }
         super.onDraw(canvas)
@@ -368,6 +406,25 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 secondaryPaint.color = highlightColor
                 canvas.drawPath(secondaryPath, secondaryPaint)
             }
+        }
+        canvas.restoreToCount(saved)
+    }
+
+    private fun drawOccurrences(canvas: Canvas, textLayout: android.text.Layout) {
+        val start = window.source(0)
+        val end = window.source(window.text.length)
+        val saved = canvas.save()
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        for (mark in occurrenceHighlights) {
+            val from = maxOf(start, mark.from)
+            val to = minOf(end, mark.to)
+            if (from >= to) continue
+            val left = window.local(from) ?: continue
+            val right = window.local(to, beforeSeam = true) ?: continue
+            secondaryPath.reset()
+            textLayout.getSelectionPath(left, right, secondaryPath)
+            secondaryPaint.color = mark.color
+            canvas.drawPath(secondaryPath, secondaryPaint)
         }
         canvas.restoreToCount(saved)
     }
@@ -1162,11 +1219,13 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
+        if (occurrenceCaret?.let(::isFocusedAt) == false) clearOccurrences()
         scheduleSelectionReport()
     }
 
     override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        if (!focused && occurrenceCaret != null) clearOccurrences()
         scheduleSelectionReport()
     }
 
@@ -1798,7 +1857,10 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             val result = action()
             if (opening && !result) composition = null
             else if (result && BaseInputConnection.getComposingSpanStart(editableText) < 0) finishNativeComposition()
-            else if (opening && result) onNativeCompositionStart?.invoke()
+            else if (opening && result) {
+                clearOccurrences()
+                onNativeCompositionStart?.invoke()
+            }
             result
         }
     }

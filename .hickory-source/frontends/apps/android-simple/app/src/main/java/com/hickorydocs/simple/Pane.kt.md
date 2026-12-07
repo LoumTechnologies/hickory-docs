@@ -1134,7 +1134,10 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     append(hint.label)
                     hint.active?.let { addStyle(SpanStyle(fontWeight = FontWeight.Bold), it.first, it.last + 1) }
                 }
-                Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
+                val active = hint.active?.let { hint.label.substring(it) }
+                Text(label, modifier = Modifier.padding(6.dp).semantics {
+                    if (active != null) stateDescription = active
+                }, fontFamily = FontFamily.Monospace, maxLines = 3)
             }
             if (activeOffers.isNotEmpty()) {
                 val rows = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -1220,18 +1223,21 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     fun caretCurrent() = buffer.language === service && buffer.sourceRevision == revision &&
         buffer.state.selection == selection && buffer.state.composition == null && service?.caretProviderVersion == providerVersion
     var occurrences by remember(buffer, service, providerVersion, revision, selection, caretReadable) { mutableStateOf(emptyList<NativeOccurrence>()) }
+    var signatureRequest by remember(buffer) { mutableIntStateOf(0) }
+    val observedSignatureRequest = signatureRequest
     var callHint by remember(buffer, service, providerVersion, revision, selection, caretReadable) { mutableStateOf<NativeCallHint?>(null) }
     LaunchedEffect(buffer, service, providerVersion, revision, selection, caretReadable) {
         if (!caretReadable || service == null) return@LaunchedEffect
         kotlinx.coroutines.delay(125)
-        launch {
-            val reply = service.readOccurrences(source, selection.start)
-            if (caretCurrent()) occurrences = reply
-        }
-        launch {
-            val reply = service.readCallHint(source, selection.start)
-            if (caretCurrent()) callHint = reply
-        }
+        val reply = service.readOccurrences(source, selection.start)
+        if (hasEditorFocus && caretCurrent()) occurrences = reply
+    }
+    // Explicit refresh owns only the signature request. Completion rows and occurrence marks keep their context.
+    LaunchedEffect(buffer, service, providerVersion, revision, selection, caretReadable, observedSignatureRequest) {
+        if (!caretReadable || service == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(125)
+        val reply = service.readCallHint(source, selection.start)
+        if (hasEditorFocus && signatureRequest == observedSignatureRequest && caretCurrent()) callHint = reply
     }
 
     var completionInput by remember(buffer) { mutableStateOf<Triple<String, TextRange, String?>?>(null) }
@@ -1243,8 +1249,21 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                 completionInput = Triple(buffer.text, buffer.state.selection, null)
             }
         }
-        if (recorded == null) buffer.showCaretCompletions = completeAtCaret
-        onDispose { if (buffer.showCaretCompletions === completeAtCaret) buffer.showCaretCompletions = null }
+        val showSignature: () -> Unit = {
+            if (buffer.language != null && buffer.state.selection.collapsed &&
+                buffer.state.composition == null && buffer.multiRanges.size < 2) {
+                buffer.focusSource?.invoke()
+                signatureRequest++
+            }
+        }
+        if (recorded == null) {
+            buffer.showCaretCompletions = completeAtCaret
+            buffer.showCaretSignature = showSignature
+        }
+        onDispose {
+            if (buffer.showCaretCompletions === completeAtCaret) buffer.showCaretCompletions = null
+            if (buffer.showCaretSignature === showSignature) buffer.showCaretSignature = null
+        }
     }
     val activeOffers = if (completionInput != null && hasEditorFocus && !composing && !buffer.readOnly && !menu)
         service?.suggestions.orEmpty().filter { it.source == source && it.selection == selection && it.sourceRevision == revision }

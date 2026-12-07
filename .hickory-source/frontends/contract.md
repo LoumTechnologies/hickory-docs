@@ -5981,6 +5981,16 @@ The Windows and KDE webview fallback paths share the browser implementation.
 The mounted native editor receipts below record coverage separately for each
 host and provider. Full editor workflow coverage remains open.
 
+The Rust-backed Android editor paints the provider's read and write ranges
+in the mounted native layout. With basedpyright, the outer `total` binding
+marked offsets 17, 31 and 137. Moving to the inner declaration replaced
+them with offsets 95 and 120. The same-spelled string and comment stayed
+clear. Ctrl+Alt+Down and Ctrl+Alt+Up moved from 17 to 31 and back, then the
+next inner occurrence moved from 95 to 120. With the keyboard open, the
+focused editor kept its bounds and the saved bytes stayed exact. See
+`occurrences-rust-mounted-ime-open.log` and the outer and inner captures
+under `target/issue137-compose-contributor/`.
+
 The Rust-backed Simple Browser textarea uses the existing workspace language
 session for occurrence highlights. In a mounted Chromium replay with
 basedpyright, the outer `total` produced writes at UTF-16 ranges `[17,22)`
@@ -6142,13 +6152,24 @@ empty result for the held request. The editor kept its focus and bounds.
 See the receipts under
 `target/issue137-native-contributor-signature/`.
 
-The stock UIKit editor replayed the Unicode contributor through native
-text entry and Edit → Show Parameter Hints. Its mounted signature exposed
+Both UIKit variants replayed the Unicode contributor through native
+text entry and Edit → Show Parameter Hints. The mounted signature exposed
 `amount` at offset 141 and `currency` at 145 as the accessibility value
 of the bold parameter. After the first-argument reply was held and released,
 `currency` remained active at offset 146. The same editor kept focus, bounds
 and scroll. Both saved Markdown files stayed exact and the Python output
-stayed virtual. See `target/issue137-uikit-contributor-signature/stock-recheck/`.
+stayed virtual. See `stock-recheck/` and `rust-execute/` under
+`target/issue137-uikit-contributor-signature/`.
+
+Both Android variants replayed the ASCII contributor and refreshed the
+second argument through Edit → Show Parameter Hints. The provider reported
+`amount` at UTF-16 offset 142 and `currency` at 146. After another edit the
+caret was at 147 and the popup pixels stayed identical when the held
+first-argument reply arrived. Both editors kept focus and bounds, the
+saved Markdown stayed exact, and the Python output stayed virtual. The
+replay used the fixture keyboard on an API 36 emulator. See
+`signature-stock-final.log` and `signature-rust-final.log` under
+`target/issue137-compose-contributor/`.
 
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.

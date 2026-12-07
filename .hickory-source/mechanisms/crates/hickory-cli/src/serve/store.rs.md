@@ -359,22 +359,46 @@ impl DocStore for FileDocStore {
 <a id="f-60e6f71bfd5c-write_atomic"></a>
 ### `write_atomic`
 
-Write `bytes` to `path` via a sibling temp file and a rename.
+Publish a file through a sibling temporary file and confirm that the path
+names the published handle. The engine's rendezvous uses this atomic
+publication on every host. Source saves additionally require an identity
+that can be kept in a persistent save guard.
 
 <storycode:copy id="f-60e6f71bfd5c-write_atomic">
 /// Write `bytes` to `path` via a sibling temp file and a rename.
 pub fn write_atomic(path:&Path,bytes:&[u8])->Result<()>{write_atomic_observed(path,bytes).map(|_|())}
-/// Retain the published inode through rename; equal bytes at a replacement name
-/// cannot impersonate the exact file this writer installed.
-pub fn write_atomic_observed(path:&Path,bytes:&[u8])->Result<String>{
- use std::io::Write;
- let parent=path.parent().context("source has no parent")?;std::fs::create_dir_all(parent)?;
- let before=std::fs::symlink_metadata(path).ok();let mut temporary=tempfile::NamedTempFile::new_in(parent)?;
- temporary.write_all(bytes)?;if let Some(metadata)=&before{temporary.as_file().set_permissions(metadata.permissions())?}temporary.as_file().sync_all()?;
- let file=if before.is_none(){temporary.persist_noclobber(path).map_err(|e|e.error)?}else{temporary.persist(path).map_err(|e|e.error)?};
- #[cfg(unix)]std::fs::File::open(parent)?.sync_all()?;
- let identity=super::source_history::identity_for_metadata(&file.metadata()?).map_err(anyhow::Error::msg)?;
- let held=same_file::Handle::from_file(file)?;anyhow::ensure!(same_file::Handle::from_path(path)?==held,"published source name was independently replaced");Ok(identity)
+/// Derive a persistent save identity from the file that the publication verified.
+pub fn write_atomic_observed(path: &Path, bytes: &[u8]) -> Result<String> {
+    super::source_history::identity_for_metadata(&publish_atomic(path, bytes)?)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Publish by held handle so equal bytes at a replacement name cannot pass.
+pub(crate) fn publish_atomic(path: &Path, bytes: &[u8]) -> Result<std::fs::Metadata> {
+    use std::io::Write;
+    let parent = path.parent().context("source has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let before = std::fs::symlink_metadata(path).ok();
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    if let Some(metadata) = &before {
+        temporary.as_file().set_permissions(metadata.permissions())?;
+    }
+    temporary.as_file().sync_all()?;
+    let file = if before.is_none() {
+        temporary.persist_noclobber(path).map_err(|error| error.error)?
+    } else {
+        temporary.persist(path).map_err(|error| error.error)?
+    };
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    let metadata = file.metadata()?;
+    let held = same_file::Handle::from_file(file)?;
+    anyhow::ensure!(
+        same_file::Handle::from_path(path)? == held,
+        "published source name was independently replaced"
+    );
+    Ok(metadata)
 }
 
 </storycode:copy>
