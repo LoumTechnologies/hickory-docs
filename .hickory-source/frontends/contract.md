@@ -6136,7 +6136,10 @@ caret at UTF-16 offset 141 for `amount` and 145 for `currency`. An
 explicit first-argument request was held while the editor typed at the
 second argument. After the provider returned that reply, `currency`
 remained highlighted at offset 146 and editor focus and scroll were
-unchanged. See the receipts under
+unchanged. Native KDE repeated the call with the ASCII fixture and left
+`currency` highlighted at offset 147 after the workspace returned an
+empty result for the held request. The editor kept its focus and bounds.
+See the receipts under
 `target/issue137-native-contributor-signature/`.
 
 On API 36, both Android editors replayed the nested and assembled cases
