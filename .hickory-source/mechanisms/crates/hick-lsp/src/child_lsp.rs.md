@@ -253,6 +253,10 @@ impl ChildLspHandle {
         Arc::ptr_eq(&self.next_id, &other.next_id)
     }
 
+    pub(crate) fn receiving(&self) -> bool {
+        !self.reader_handle.is_finished()
+    }
+
     async fn request_inner(
         &self,
         method: &str,

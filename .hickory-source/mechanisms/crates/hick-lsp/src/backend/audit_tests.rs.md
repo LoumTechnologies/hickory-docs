@@ -585,7 +585,9 @@ fn a_markdown_note_with_hick_elements_uses_the_hick_pipeline() {
 Real clangd deduplicates diagnostics for byte-identical changes. The
 retained payload must still drive a quick fix after a pane resynchronizes.
 
-Drive the public document-processing path for both unchanged and changed plain text. The child must retain its open document and same-source diagnostic identity across resync, then invalidate the old quick-fix context when bytes change. Calling process_file_at directly would miss an erroneous didClose in its caller.
+Drive the public capture and document-processing paths. Repeated review
+captures reuse delivered plain text and its child version. A genuine source
+change must send a new provider version and retire the old quick-fix context.
 
 <storycode:copy id="f-c123076e88e3-unchanged_plain_sync_keeps_real_clangd_quickfix_and_changed_source_invalidates">
 /// Real clangd deduplicates diagnostics for byte-identical changes. The
@@ -619,13 +621,19 @@ async fn unchanged_plain_sync_keeps_real_clangd_quickfix_and_changed_source_inva
     })
     .await
     .expect("real clangd must publish the missing-semicolon diagnostic");
-    let before = backend.vfile_index.read().await[&uri]
-        .provider_diagnostics
-        .clone();
+    let capture = |text: &str| DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: uri.clone(), language_id: "cpp".into(), version: 1, text: text.into() },
+    };
+    let before_mapping = backend.vfile_index.read().await[&uri].clone();
+    let first = backend.capture_document(capture(source)).await.unwrap();
+    let repeated = backend.capture_document(capture(source)).await.unwrap();
+    assert_eq!(first["current"], true);
+    assert_eq!(first["source_revision"], repeated["source_revision"]);
+    assert_eq!(backend.vfile_index.read().await[&uri].provider_version, before_mapping.provider_version);
     backend.process_document(&uri, source).await;
     assert_eq!(
         backend.vfile_index.read().await[&uri].provider_diagnostics,
-        before
+        before_mapping.provider_diagnostics
     );
     let params: CodeActionParams = serde_json::from_value(serde_json::json!({
         "textDocument":{"uri":uri},
@@ -642,7 +650,10 @@ async fn unchanged_plain_sync_keeps_real_clangd_quickfix_and_changed_source_inva
         "same-source resync must retain the real provider fix: {actions:?}"
     );
     let changed = source.replace("square(3) }", "square(3); }");
-    backend.process_document(&uri, &changed).await;
+    let updated = backend.capture_document(capture(&changed)).await.unwrap();
+    assert_eq!(updated["current"], true);
+    assert_ne!(updated["source_revision"], repeated["source_revision"]);
+    assert!(backend.vfile_index.read().await[&uri].provider_version > before_mapping.provider_version);
     assert!(
         backend.vfile_index.read().await[&uri]
             .provider_diagnostics

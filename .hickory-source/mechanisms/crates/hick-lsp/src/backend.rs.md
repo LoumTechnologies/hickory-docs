@@ -81,7 +81,7 @@ use tower_lsp::{Client, LanguageServer};
 ### `use_declaration`
 
 <storycode:copy id="f-c936496a03c1-use_declaration-9">
-use crate::child_lsp::{ChildNotification, lsp_command};
+use crate::child_lsp::{ChildLspHandle, ChildNotification, lsp_command};
 </storycode:copy>
 <a id="f-c936496a03c1-use_declaration-10"></a>
 ### `use_declaration`
@@ -223,6 +223,8 @@ struct DocEntry {
     open_vfiles: Vec<Url>,
     /// Version counter for virtual files sent to children.
     vfile_version: i32,
+    /// Connection that accepted the last ordinary source synchronization.
+    plain_provider: Option<ChildLspHandle>,
 }
 
 </storycode:copy>
@@ -428,6 +430,9 @@ impl HickBackend {
         }
 
         // 1. Try to parse the hick document.
+        if let Some(entry) = self.documents.write().await.get_mut(hick_uri) {
+            entry.plain_provider = None;
+        }
         let overlays=self.documents.read().await.iter().map(|(uri,doc)|(uri.clone(),doc.source_text.clone())).collect();
         let state = match crate::project::state_for_uri_with_overlays(hick_uri, source, &overlays) {
             Ok(s) => {
@@ -941,6 +946,7 @@ impl HickBackend {
                 )
                 .await
         };
+        let delivered = result.is_ok();
         let pull = match result {
             Ok(()) if direct => static_diagnostics::identifier(
                 dispatcher.server_capabilities(language_id, &root_uri), language_id, uri,
@@ -958,6 +964,7 @@ impl HickBackend {
         entry.state = None;
         entry.open_vfiles = vec![child_uri.clone()];
         entry.vfile_version = version;
+        entry.plain_provider = delivered.then(|| handle.clone());
         let gate = entry.preparation.clone();
         drop(docs);
         if let Some(identifier) = pull {
@@ -4522,6 +4529,13 @@ The selections below preserve the original byte order. Narrative reading order d
 
 An ordinary `didOpen` notification has no reply. A publication client that immediately asks for hover can race parsing and child-server startup, freezing nulls even though the provider is installed. Add a request that runs the same read-only preparation and acknowledges completion. `processed` does not mean all asynchronous diagnostics have settled; `parsed` distinguishes a source parse failure from an accepted document. A superseded preparation must not acknowledge somebody else’s newer document state. The response now binds `current`, `processed`, a SHA-256 source hash and opaque source generation to the exact requested text after preparation finishes; callers still hold their own editor lease across this await. No editing or cell execution is introduced.
 
+A rename review captures the original source, visits its references, and checks
+the provider proposal against the retained files. On a repeat capture of a
+plain file, reuse the acknowledged revision only while its mapping names the
+same bytes, child version and live connection. Repeated reads can then finish
+without making the provider reanalyze identical text. Files with new bytes
+still go through document preparation.
+
 <storycode:copy id="static-language-capture-readiness">
 impl HickBackend {
     /// A build needs an acknowledgement that normal didOpen preparation finished.
@@ -4532,7 +4546,9 @@ impl HickBackend {
     ) -> Result<serde_json::Value> {
         let uri = params.text_document.uri.clone();
         let expected = diagnostic_source_digest(&params.text_document.text);
-        self.did_open(params).await;
+        if !self.has_current_plain_capture(&uri, &params.text_document.text).await {
+            self.did_open(params).await;
+        }
         let documents = self.documents.read().await;
         let entry = documents.get(&uri);
         let current = entry
@@ -4552,6 +4568,40 @@ impl HickBackend {
         Ok(
             serde_json::json!({"processed": current,"current":current, "parsed": parsed, "open_files": open_files,"source_hash":entry.and_then(|entry|entry.source_hash.as_ref()),"source_revision":source_revision,"source_files_modified":false}),
         )
+    }
+
+    // Reviewed edits capture each source before the query and revisit those
+    // sources to seal the provider's proposal. Reusing an acknowledged plain
+    // capture keeps those reads from repeatedly dirtying the provider program.
+    // An edited source, an in-flight revision or a different connection must
+    // still take the normal document synchronization path.
+    async fn has_current_plain_capture(&self, uri: &Url, source: &str) -> bool {
+        if uri.scheme() != "file" || is_hick_document(uri, source) {
+            return false;
+        }
+        let (version, provider) = {
+            let documents = self.documents.read().await;
+            let Some(entry) = documents.get(uri).filter(|entry| {
+                !entry.preparing && entry.source_text == source
+                    && entry.open_vfiles.len() == 1 && entry.open_vfiles.first() == Some(uri)
+            }) else {
+                return false;
+            };
+            let Some(provider) = entry.plain_provider.clone() else { return false; };
+            (entry.vfile_version, provider)
+        };
+        let (language, root) = {
+            let index = self.vfile_index.read().await;
+            let Some(mapping) = index.get(uri).filter(|mapping| {
+                mapping.hick_uri == *uri && mapping.position_map.is_identity()
+                    && mapping.provider_source == source && mapping.provider_version == Some(version)
+            }) else {
+                return false;
+            };
+            (mapping.language_id.clone(), mapping.root_uri.clone())
+        };
+        self.dispatcher.lock().await.get_child(&language, &root)
+            .is_ok_and(|child| child.same_connection(&provider) && child.receiving())
     }
 }
 
@@ -4608,6 +4658,7 @@ impl DocEntry {
             state: None,
             open_vfiles: Vec::new(),
             vfile_version: 0,
+            plain_provider: None,
         }
     }
 }

@@ -6158,8 +6158,18 @@ A controlled reviewed edit also applied and undid the same changes with both
 files mounted in split KDE panes. Editing the second pane while admission was
 held left the first pane at its original revision when the group was refused.
 See `target/issue137-native-group/split-receipt.json`. In the same split,
-basedpyright's rename omitted its previously reported importer. The review
-refused that provider result before any native edit was requested.
+an earlier basedpyright rename omitted its previously reported importer. The
+review refused that provider result before any native edit was requested.
+
+Fresh split-pane runs with the actual basedpyright rename applied both files,
+undid both, and refused a second review after native input changed the peer.
+Both files on disk stayed unchanged. The successful baseline sent seven
+unchanged child `didChange` messages before the reviewed rename was ready.
+Reusing captures for the same exact source and live child reduced that count
+to zero. The run with an unwrapped provider also passed. The trace does not
+establish the cause of the earlier partial result. See
+`target/issue137-split-rename/split-receipt.json`, its before and after provider
+traces, and `target/issue137-split-rename-direct/split-receipt.json`.
 
 ### Provider commit punctuation
 
