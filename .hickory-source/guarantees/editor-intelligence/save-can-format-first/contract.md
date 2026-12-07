@@ -1663,7 +1663,7 @@ function annotationReading(uri: string): Extension {
 The active signature's label, with the active parameter marked in text.
 
 <storycode:copy id="f-a12307572b4c-signatureLabel">
-function activeParameter(help: import("./client").SignatureHelp | null): [number, number] | undefined {
+export function activeParameter(help: import("./client").SignatureHelp | null): [number, number] | undefined {
   const signature = help?.signatures?.[help.activeSignature ?? 0];
   if (!signature) return;
   const label = signature.parameters?.[signature.activeParameter ?? help?.activeParameter ?? 0]?.label;

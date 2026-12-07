@@ -1678,6 +1678,7 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     sourceY: surface.sourceY,
     inlineRect: surface.inlineRect,
     occurrenceRect: surface.occurrenceRect,
+    caretRect: surface.caretRect,
     blockRect: surface.blockRect,
     observePresence: (listener: () => void) => buffer.observeCarets?.(listener),
     update(name: string, readonly: boolean) {
@@ -1698,6 +1699,7 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     selectRange: surface.selectRange,
     replaceMatch: surface.replaceMatch,
     replaceMatches: surface.replaceMatches,
+    setSourceInput: surface.setSourceInput,
     get interaction() { return surface.interaction; },
     detach() {
       if (!surface.suspend()) return false;
@@ -1724,7 +1726,15 @@ interface SourceEdit {
   changes: readonly SourceChange[];
   before: Selection;
   after: Selection;
+  onReplay?: (backward: boolean) => void;
 }
+
+type SourceInput = (change: SourceChange, after: Span) => {
+  changes: readonly SourceChange[];
+  selection: Span;
+  onReplay?: SourceEdit["onReplay"];
+  applied: () => void;
+} | false | undefined;
 
 interface SoftBreak { at: number; indent: number }
 
@@ -3680,8 +3690,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
           if (removed) {
             event.preventDefault();
             pending = undefined;
-            commit({ changes: [{ at: range.start, removed, inserted: "" }], before: selected(),
-              after: { start: range.start, end: range.start, direction: "none" } }, true, event.inputType);
+            commitInput({ at: range.start, removed, inserted: "" }, selected(),
+              { start: range.start, end: range.start, direction: "none" }, true, event.inputType);
             return;
           }
         }
@@ -3749,7 +3759,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       return window.source(edit.old.end + offset - end) + replacement.length - (source.end - source.start);
     };
     const selection = { start: map(selectionStart), end: map(selectionEnd), direction };
-    commit({ changes: [{ at: source.start, removed, inserted: replacement }], before, after: selection }, false,
+    commitInput({ at: source.start, removed, inserted: replacement }, before, selection, false,
       compositionSelection ? undefined : kind ?? prior?.kind);
   }
 
@@ -3844,7 +3854,7 @@ It must not restore an absolute coordinate recorded before a remote insertion.
     }
     // Yrs owns source history. Keep only its selections here, and retire
     // those absolute coordinates whenever a remote revision arrives.
-    const entry = buffer.localHistory ? { changes: [], before: recorded.before, after: recorded.after } : recorded;
+    const entry = buffer.localHistory ? { ...recorded, changes: [] } : recorded;
     if (joining) undo[undo.length - 1] = entry;
     else undo.push(entry);
     if (undo.length > 256) undo.shift();
@@ -3874,6 +3884,13 @@ decode every inline entry, including distant formulas. Defer that preview query
 until the measured rows publish; source input and selection stay available.
 The wrapped workspace replay exercises this ordering in all browser engines.
 
+A language tool can prepare a larger source batch from settled native input.
+Give it source offsets before the Rust snapshot changes. A refused plan can
+restore the textarea immediately, and an accepted one has one undo entry
+with its final selection. Invoke contextual replay only after the source
+transaction succeeds. A zero-width range uses the same native measurement
+as inline decorations to anchor a popup at the caret.
+
 <webhost:copy id="editor-browser-transactions">
   function replaceSelection(before: Selection, inserted: string, removed?: string, kind?: string) {
     if (input.readOnly) { install(before, true); return; }
@@ -3881,7 +3898,18 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     if (original === undefined) { install(before, true); return; }
     if (!original && !inserted) return;
     const end = before.start + inserted.length;
-    commit({ changes: [{ at: before.start, removed: original, inserted }], before, after: { start: end, end, direction: "none" } }, true, kind);
+    commitInput({ at: before.start, removed: original, inserted }, before, { start: end, end, direction: "none" }, true, kind);
+  }
+
+  let sourceInput: SourceInput | undefined;
+  function setSourceInput(handler?: SourceInput) { sourceInput = handler; }
+
+  function commitInput(change: SourceChange, before: Selection, after: Selection, reveal: boolean, kind?: string) {
+    const prepared = sourceInput?.(change, after);
+    if (prepared === false) { install(before, true); return; }
+    if (!prepared) { commit({ changes: [change], before, after }, reveal, kind); return; }
+    const selection: Selection = { ...prepared.selection, direction: "none" };
+    if (commit({ changes: prepared.changes, before, after: selection, onReplay: prepared.onReplay }, reveal)) prepared.applied();
   }
 
   function replaceOutsideWindow(selection: Selection, event: InputEvent): boolean {
@@ -3938,6 +3966,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
         : { start: Math.min(start, end), end: Math.max(start, end), direction: fallback.direction };
       showSelection(selection, true);
       publishHistory();
+      metadata?.onReplay?.(backward);
       return true;
     }
     const from = backward ? undo : redo;
@@ -3965,6 +3994,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     const selection = backward ? edit.before : edit.after;
     showSelection(selection, true);
     publishHistory();
+    edit.onReplay?.(backward);
     return true;
   }
 
@@ -4063,6 +4093,11 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     return sourceInlineRect(range);
   }
 
+  function caretRect(offset: number) {
+    if (detached || composing) return;
+    return sourceInlineRect({ start: offset, end: offset });
+  }
+
   function sourceInlineRect(range: Span) {
     const row = snapshot.lineAt(range.start);
     if (row === undefined) return;
@@ -4081,7 +4116,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
       overlay.append(inlineMeasure);
     }
     if (measuredInline?.window !== window || measuredInline.row !== part.y) {
-      const node = input.ownerDocument.createTextNode(window.text.slice(from, to));
+      const node = input.ownerDocument.createTextNode(window.text.slice(from, to) || "\u200b");
       inlineMeasure.replaceChildren(node);
       measuredInline = { window, row: part.y, node };
     }
@@ -4095,7 +4130,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     const left = input.getBoundingClientRect().left - viewport.getBoundingClientRect().left
       + parseFloat(view.getComputedStyle(input).paddingLeft) - input.scrollLeft;
     const x = left + rect.left - inlineMeasure.getBoundingClientRect().left;
-    if (x < 0 || rect.width <= 0 || x + rect.width > viewport.clientWidth) return;
+    if (x < 0 || (rect.width <= 0 && range.start !== range.end) || x + rect.width > viewport.clientWidth) return;
     return { x, y, width: rect.width, height: ROW_HEIGHT };
   }
 
@@ -4137,10 +4172,16 @@ The wrapped workspace replay exercises this ordering in all browser engines.
       after: { start: end, end, direction: "none" } }, reveal);
   }
 
-  function replaceMatches(changes: readonly SourceChange[]) {
+  function replaceMatches(changes: readonly SourceChange[], selection?: Span, onReplay?: SourceEdit["onReplay"]) {
     if (detached || composing || input.readOnly || !changes.length) return false;
     if (changes.some(({ at, removed }) => snapshot.read({ start: at, end: at + removed.length }) !== removed)) return false;
     const before = selected();
+    if (selection) {
+      const length = changes.reduce((size, edit) => size + edit.inserted.length - edit.removed.length, snapshot.length);
+      if (![selection.start, selection.end].every(offset => Number.isSafeInteger(offset) && offset >= 0 && offset <= length)
+        || selection.start > selection.end) return false;
+      return commit({ changes, before, after: { ...selection, direction: selection.start === selection.end ? "none" : "forward" }, onReplay });
+    }
     function translate(offset: number) {
       let delta = 0;
       for (const { at, removed, inserted } of changes) {
@@ -4352,10 +4393,10 @@ The wrapped workspace replay exercises this ordering in all browser engines.
   }
   return {
     suspend, resume, dispose, history, publishHistory, replayCommand, position, offsetAt, isComposing: () => composing,
-    revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, blockRect,
+    revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
-    selection: selected, selectRange, replaceMatch, replaceMatches,
+    selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput,
     get interaction() { return interaction; },
     session: () => detached && { viewport: detached, undo, redo },
   };

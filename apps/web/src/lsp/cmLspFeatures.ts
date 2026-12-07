@@ -525,7 +525,7 @@ function annotationReading(uri: string): Extension {
   });
 }
 
-function activeParameter(help: import("./client").SignatureHelp | null): [number, number] | undefined {
+export function activeParameter(help: import("./client").SignatureHelp | null): [number, number] | undefined {
   const signature = help?.signatures?.[help.activeSignature ?? 0];
   if (!signature) return;
   const label = signature.parameters?.[signature.activeParameter ?? help?.activeParameter ?? 0]?.label;

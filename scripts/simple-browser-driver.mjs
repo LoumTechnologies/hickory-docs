@@ -100,6 +100,165 @@ try {
         }
         case "browser-surface":
           await page.close(); page = await browser.newPage({ viewport: { width: 1100, height: 750 } }); await page.goto(request.url); break;
+        case "rust-provider-completion": {
+          let retainResolve = false, held;
+          let declared = false;
+          await page.routeWebSocket(/.*/, route => {
+            const server = route.connectToServer(), requests = new Map();
+            const read = raw => typeof raw !== "string" && raw[0] === 2 ? JSON.parse(raw.subarray(1).toString()) : undefined;
+            route.onMessage(raw => {
+              const frame = read(raw);
+              if (frame?.id !== undefined) requests.set(frame.id, frame.method);
+              server.send(raw);
+            });
+            server.onMessage(raw => {
+              const frame = read(raw), method = requests.get(frame?.id);
+              requests.delete(frame?.id);
+              if (frame?.method === "hick/serverCapabilities" &&
+                frame.params.capabilities?.completionProvider?.triggerCharacters?.includes(".")) declared = true;
+              if (retainResolve && method === "completionItem/resolve") { held = () => route.send(raw); return; }
+              if (!request.snippet && method === "hick/completion") {
+                const items = Array.isArray(frame?.result) ? frame.result : frame?.result?.items;
+                const match = items?.find(item => item.label === "priceCents" && item.data?.hickory_completion);
+                if (match) {
+                  match.commitCharacters = ["."];
+                  route.send(Buffer.concat([Buffer.from([2]), Buffer.from(JSON.stringify(frame))]));
+                  return;
+                }
+              }
+              route.send(raw);
+            });
+          });
+          await observeRustEditor();
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(field).toHaveValue(request.source);
+          await expect.poll(() => declared, { timeout: 25_000 }).toBe(true);
+          await field.focus();
+          const original = await field.elementHandle();
+          const state = () => field.evaluate(input => {
+            const viewport = input.closest(".rust-editor");
+            return { source: input.value, selection: [input.selectionStart, input.selectionEnd],
+              height: viewport.clientHeight, scroll: viewport.scrollTop, focused: input === input.ownerDocument.activeElement };
+          });
+          const before = await state();
+          const check = (source, start, end = start) => expect.poll(state).toEqual({ ...before, source, selection: [start, end] });
+          const select = (start, end = start) => field.evaluate((input, [from, to]) => {
+            input.setSelectionRange(from, to);
+            input.dispatchEvent(new Event("select"));
+          }, [start, end]);
+          const mod = process.platform === "darwin" ? "Meta" : "Control";
+          const undo = () => field.press(mod + "+z");
+          const redo = () => field.press(mod + "+Shift+z");
+          const choice = name => page.getByRole("listbox", { name: "Completions" }).getByRole("option").filter({ hasText: name });
+
+          if (request.snippet) {
+            const expanded = "😀 value + 😀 value = 1\n# imported\n";
+            const linked = "renamed + renamed = 1\n# imported\n";
+            await select(3);
+            await field.press("Control+Space");
+            await expect(choice("python completion")).toBeVisible({ timeout: 10_000 });
+            await field.press("Enter");
+            await check(expanded, 0, 8);
+            await page.keyboard.insertText("renamed");
+            await check(linked, 7);
+            await undo();
+            await check(expanded, 0, 8);
+            await redo();
+            await check(linked, 7);
+            if ((process.env.HICKORY_SIMPLE_BROWSER ?? "chromium") === "chromium") {
+              await select(0, 7);
+              const ime = await page.context().newCDPSession(page);
+              await ime.send("Input.imeSetComposition", { text: "候", selectionStart: 1, selectionEnd: 1 });
+              await expect(field).toHaveValue("候 + renamed = 1\n# imported\n");
+              await ime.send("Input.insertText", { text: "犬" });
+              await ime.detach();
+              const committed = "犬 + 犬 = 1\n# imported\n";
+              await check(committed, 1);
+              await undo();
+              await check(linked, 0, 7);
+              await redo();
+              await check(committed, 1);
+              await field.press("Tab");
+              await check(committed, 5);
+              await undo();
+            } else {
+              await field.press("Tab");
+              await check(linked, 17);
+            }
+            await undo();
+            await undo();
+            await check(before.source, 3);
+
+            retainResolve = true;
+            await field.press("Control+Space");
+            await expect(choice("python completion")).toBeVisible();
+            await field.press("Tab");
+            await expect.poll(() => !!held).toBe(true);
+            await field.press("ArrowRight");
+            await expect.poll(() => workspaceStatus().textContent()).not.toContain("Resolving completion");
+            retainResolve = false;
+            held();
+            await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            await check(before.source, 4);
+          } else {
+            const caret = before.source.indexOf("\nbook\n") + "\nbook".length;
+            const withText = text => before.source.slice(0, caret) + text + before.source.slice(caret);
+            await select(caret);
+            await expect.poll(async () => {
+              await field.press("Control+Space");
+              const visible = await choice("book").first().waitFor({ timeout: 1200 }).then(() => true, () => false);
+              await field.press("Escape");
+              return visible;
+            }, { timeout: 15_000 }).toBe(true);
+            await page.keyboard.type(".");
+            await expect(choice("priceCents")).toBeVisible({ timeout: 15_000 });
+            await page.keyboard.type("pC");
+            await expect(choice("priceCents")).toHaveAttribute("aria-selected", "true", { timeout: 15_000 });
+            await field.press("Tab");
+            await check(withText(".priceCents"), caret + 11);
+            await undo();
+            await check(withText(".pC"), caret + 3);
+            await redo();
+            await check(withText(".priceCents"), caret + 11);
+            await undo();
+            await field.press("Control+Space");
+            await expect(choice("priceCents")).toHaveAttribute("aria-selected", "true", { timeout: 15_000 });
+            await page.keyboard.type(".");
+            await check(withText(".priceCents."), caret + 12);
+            await undo();
+            await check(withText(".pC"), caret + 3);
+
+            await field.press("Control+Space");
+            await expect(choice("priceCents")).toHaveAttribute("aria-selected", "true", { timeout: 15_000 });
+            retainResolve = true;
+            await page.keyboard.type(".");
+            await expect.poll(() => !!held).toBe(true);
+            await page.keyboard.insertText("x");
+            await check(withText(".pC.x"), caret + 5);
+            retainResolve = false;
+            held();
+            await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            await check(withText(".pC.x"), caret + 5);
+            await undo();
+            await check(withText(".pC"), caret + 3);
+
+            await select(caret, caret + 3);
+            await page.keyboard.insertText(".checkout(");
+            const active = page.locator(".simple-rust-signature strong");
+            await expect(active).toHaveText("amount: int", { timeout: 10_000 });
+            await page.keyboard.insertText("1, ");
+            await expect(active).toHaveText("currency: str", { timeout: 10_000 });
+            await check(withText(".checkout(1, "), caret + 13);
+          }
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          value = await state();
+          break;
+        }
         case "rust-occurrences": {
           let held, holding = false;
           const decode = message => typeof message !== "string" && message[0] === 2

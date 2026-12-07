@@ -62124,6 +62124,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "simple-browser-semantic-locations",
+        "simple-browser-rust-source",
+        "simple-browser-rust-caret-language",
+        "simple-browser-rust-link-fields",
+        "simple-browser-rust-provider-offers",
+        "simple-browser-rust-completion-input",
+        "simple-browser-rust-document-body",
+        "simple-browser-rust-find",
         "simple-1a4a59fc95-0",
         "simple-document-minimap"
       ]

@@ -1766,6 +1766,46 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "simple-browser-rust-caret-language",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Attach language input to the Rust caret",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-link-fields",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Retain linked fields across input and history",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-provider-offers",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Resolve a provider choice into one draft",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-completion-input",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Route native input and keep the popup out of the layout",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-document-body",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Mount the language and Find controls with the existing textarea",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-appkit-accessibility-witness",
       "output": "crates/hick-editor/examples/macos-reference.swift",
       "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",

@@ -1497,6 +1497,351 @@ function RustOccurrences({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   return <div className="simple-rust-occurrences" ref={rail} aria-hidden="true" />;
 }
 
+type RustCompletionReading = {
+  choices: CompletionItem[];
+  index: number;
+  rect: NonNullable<ReturnType<RustSurface["caretRect"]>>;
+  above: boolean;
+  accept: (index: number, insert: boolean, punctuation?: string) => void;
+};
+
+const rustSnippetContext = new WeakMap<RustSurface, {
+  session: SnippetSession | null; history: ReturnType<typeof createSourceSnippetHistory>;
+}>();
+
+function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const { client, ready, uri } = useSimpleLanguage(buffer);
+  const [reading, setReading] = useState<RustCompletionReading>();
+  const [hint, setHint] = useState<{ label: string; active?: [number, number] }>();
+  const listID = useId();
+  const path = buffer.file.path, namespace = buffer.namespace;
+  useLayoutEffect(() => {
+    if (!client || !ready || !sameDocumentUri(uri, documentUri(path))) return;
+    const provider = client;
+    const { surface } = pane;
+    const { input, viewport } = surface;
+    const writable = () => !buffer.readonly && !buffer.saving && !buffer.resourceDeleted && !buffer.transient && !buffer.liveRoom;
+    const caretAt = () => {
+      if (currentRustSource(buffer) !== pane || buffer.file.path !== path || buffer.namespace !== namespace ||
+        input.ownerDocument.activeElement !== input || surface.isComposing() || buffer.resourceDeleted || buffer.transient) return;
+      const { start, end } = surface.selection();
+      if (start === end) return start;
+    };
+    let ticket = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let current: (() => boolean) | undefined;
+    let resolving = false;
+    let options: RustCompletionReading | undefined;
+    let pending: { at: number; text: string; valid: () => boolean } | undefined;
+    let fields = rustSnippetContext.get(surface);
+    if (!fields) {
+      fields = { session: null, history: createSourceSnippetHistory(8 * 1024 * 1024, 512) };
+      rustSnippetContext.set(surface, fields);
+    }
+    const context = fields;
+    const { history } = context;
+    let hintTimer: ReturnType<typeof setTimeout> | undefined;
+    let hintRevision = -1, hintCaret: number | undefined, hintTicket = 0;
+
+    function refreshHint(explicit = false) {
+      const caret = caretAt();
+      const revision = buffer.sourceRevision;
+      if (!explicit && caret === hintCaret && revision === hintRevision) return;
+      hintCaret = caret;
+      hintRevision = revision;
+      clearTimeout(hintTimer);
+      setHint(undefined);
+      const proof = ++hintTicket;
+      if (caret === undefined) return;
+      const valid = () => proof === hintTicket && caretAt() === caret && buffer.sourceRevision === revision;
+      hintTimer = setTimeout(async () => {
+        const position = surface.position();
+        if (!position || !valid()) return;
+        const help = await provider.signatureHelp(uri, position).catch(() => null);
+        if (!help || !valid()) return;
+        const label = signatureLabel(help);
+        if (label) setHint({ label, active: activeParameter(help) });
+      }, explicit ? 0 : 95);
+    }
+
+    function hide() {
+      options = undefined;
+      setReading(undefined);
+    }
+    function dismiss() {
+      ticket++;
+      clearTimeout(timer);
+      current = undefined;
+      pending = undefined;
+      hide();
+      if (resolving) buffer.setCompletionNotice("");
+      resolving = false;
+    }
+    function publish() {
+      if (!options || !current?.()) return;
+      const caret = caretAt();
+      const rect = caret === undefined ? undefined : surface.caretRect(caret);
+      if (!rect) { hide(); return; }
+      options = { ...options, rect, above: rect.y + rect.height + 190 > viewport.clientHeight && rect.y > 190 };
+      setReading(options);
+    }
+
+    function replayContext(next: SnippetSession | null) {
+      if (!context.session && !next) return;
+      const capture = (session: SnippetSession | null) => session && history.hold({
+        source: session.source, session, selection: EditorSelection.single(0),
+      });
+      const before = capture(context.session), after = capture(next);
+      return (backward: boolean) => {
+        const token = backward ? before : after;
+        const retained = token ? history.read(token)?.session : undefined;
+        context.session = retained?.source === buffer.text ? retained : null;
+      };
+    }
+
+    surface.setSourceInput(({ at, removed, inserted }, nativeSelection) => {
+      const source = buffer.text;
+      const end = at + removed.length;
+      const snippet = context.session;
+      if (!snippet || snippet.source !== source || !writable() || currentRustSource(buffer) !== pane ||
+        !snippet.fields.some(field => field.index === snippet?.active && !field.transform && at >= field.from && end <= field.to)) return;
+      const input = editSnippet(snippet, source, at, end, inserted);
+      if (!input) return false;
+      const prepared = prepareEditorChanges(source, input.edits.map(edit => ({ from: edit.from, to: edit.to, insert: edit.text })));
+      if ("reason" in prepared || prepared.expected !== input.session.source) return false;
+      const carry = (offset: number) => input.selection.from + offset - at - inserted.length;
+      if (nativeSelection.start < at || nativeSelection.end > at + inserted.length) return false;
+      return {
+        changes: input.edits.map(edit => ({ at: edit.from, removed: source.slice(edit.from, edit.to), inserted: edit.text })),
+        selection: { start: carry(nativeSelection.start), end: carry(nativeSelection.end) },
+        onReplay: replayContext(input.session),
+        applied: () => { context.session = input.session; },
+      };
+    });
+
+    async function accept(item: CompletionItem, source: string, from: number, caret: number,
+                          valid: () => boolean, insert: boolean, punctuation?: string) {
+      hide();
+      if (!writable()) {
+        buffer.setCompletionNotice(buffer.liveRoom ? "Completion edits require a private draft." : "Completion source is read-only or saving.");
+        return;
+      }
+      resolving = true;
+      if (punctuation) pending = { at: caret, text: punctuation, valid };
+      buffer.setCompletionNotice("Resolving completion…");
+      try {
+        const resolved = await resolveSnippetCompletion(item, {
+          source, from: caret, to: caret, current: valid,
+          request: async original => await provider.request("completionItem/resolve", { ...original, textDocument: { uri } }) as CompletionItem,
+        });
+        if (!valid()) return;
+        if (!writable()) throw Error("Completion source is no longer writable.");
+        const draft = planCompletion(uri, resolved, { text: source, writable: writable() }, from, caret,
+          completionExpansion(resolved), insert, punctuation);
+        if (draft.path !== path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret) {
+          throw Error("Completion no longer matches the caret.");
+        }
+        const patch = draft.plan.patches[0];
+        const snippet = context.session;
+        const inner = draft.fields.map(field => ({ ...field, from: field.from - draft.insertionFrom, to: field.to - draft.insertionFrom }));
+        const linked = snippet ? (inner.length ? nestSnippet(snippet, source, draft.primary, draft.additional ?? [], inner) :
+          completeSnippet(snippet, source, draft.primary, draft.additional ?? [])) : undefined;
+        if (snippet && !linked) throw Error("The completion would cross linked fields. Finish the template first.");
+        const expected = linked?.session.source ?? patch?.after ?? source;
+        const next = linked?.session ?? beginSnippet(expected, draft.fields);
+        if (!next && draft.fields.some(field => field.index > 0)) throw Error("The template fields could not be prepared.");
+        const changes = (linked?.edits ?? patch?.edits ?? []).map(edit => ({ from: edit.from, to: edit.to, insert: edit.text }));
+        const prepared = prepareEditorChanges(source, changes);
+        if ("reason" in prepared) throw Error(prepared.reason);
+        if (!valid()) return;
+        if (prepared.expected !== expected) throw Error("The completion plan does not match its draft.");
+        const target = linked?.selection ?? draft.selection;
+        const selection = { start: target.from, end: target.to };
+        const applied = !changes.length ? surface.selectRange(selection) : surface.replaceMatches(changes.map(edit => ({
+          at: edit.from, removed: source.slice(edit.from, edit.to), inserted: edit.insert,
+        })), selection, replayContext(next));
+        if (!applied) throw Error("The complete draft could not be applied. Request completions again.");
+        context.session = next;
+        resolving = false;
+        pending = undefined;
+        buffer.setCompletionNotice(changes.length ? "Completion applied · draft" : "Completion selected");
+        if (punctuation) query(false, punctuation);
+      } catch (error) {
+        if (valid()) {
+          resolving = false;
+          pending = undefined;
+          if (punctuation) surface.replaceMatch({ start: caret, end: caret }, "", punctuation, false);
+          buffer.setCompletionNotice(error instanceof Error ? error.message : String(error));
+        }
+      }
+    }
+    function query(explicit: boolean, typed?: string) {
+      dismiss();
+      const caret = caretAt();
+      if (caret === undefined || beforeSplitScalar(buffer.text, caret) !== caret) return false;
+      const proof = ticket, source = buffer.text, revision = buffer.sourceRevision;
+      const word = sourceIdentifierPrefix(source, caret);
+      const trigger = explicit ? undefined : providerCompletionTrigger(provider, typed);
+      if (!word || (!word.text && !trigger && !explicit)) return false;
+      const valid = () => proof === ticket && caretAt() === caret && buffer.sourceRevision === revision;
+      current = valid;
+      timer = setTimeout(async () => {
+        const position = surface.position();
+        if (!position || !valid()) return;
+        const context = trigger ? { triggerKind: 2 as const, triggerCharacter: trigger } : { triggerKind: 1 as const };
+        const request = () => provider.completion(uri, position, context, supportedSnippetTransformPrograms);
+        let obsolete = false;
+        let supplied = await request().catch(error => {
+          obsolete = error instanceof Error && error.message.includes("Source or ownership changed");
+          return [];
+        });
+        if (!valid()) return;
+        if (!supplied.length && (obsolete || trigger || explicit)) {
+          await new Promise(resolve => setTimeout(resolve, 180));
+          if (!valid()) return;
+          supplied = await request().catch(() => []);
+        }
+        if (!valid()) return;
+        const choices = supplied.filter(item => typeof item?.label === "string" &&
+          completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label)).slice(0, 160);
+        const rect = surface.caretRect(caret);
+        if (!choices.length || !rect) { current = undefined; return; }
+        options = { choices, index: 0, rect, above: false, accept: (index, insert, punctuation) => {
+          if (valid() && choices[index]) void accept(choices[index], source, word.from, caret, valid, insert, punctuation);
+        } };
+        publish();
+      }, explicit ? 0 : 75);
+      return true;
+    }
+
+    function key(event: KeyboardEvent) {
+      if (event.isComposing || surface.isComposing()) return;
+      if (event.ctrlKey && !event.altKey && !event.metaKey && event.code === "Space") {
+        if (event.shiftKey && caretAt() !== undefined) refreshHint(true);
+        else if (!query(true)) return;
+        event.preventDefault(); event.stopImmediatePropagation(); return;
+      }
+      if (event.key === "Escape" && current) {
+        const literal = pending;
+        if (literal?.valid()) surface.replaceMatch({ start: literal.at, end: literal.at }, "", literal.text, false);
+        dismiss(); event.preventDefault(); event.stopImmediatePropagation(); return;
+      }
+      const snippet = context.session;
+      if (snippet && event.key === "Escape") {
+        context.session = null; event.preventDefault(); event.stopImmediatePropagation(); return;
+      }
+      if (snippet && event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey && (event.shiftKey || !options)) {
+        const { start, end } = surface.selection();
+        const step = advanceSnippet(snippet, buffer.text, start, end, event.shiftKey ? -1 : 1);
+        if (step && surface.selectRange({ start: step.selection.from, end: step.selection.to })) {
+          context.session = step.session;
+          dismiss(); event.preventDefault(); event.stopImmediatePropagation(); return;
+        }
+      }
+      if (!options || !current?.() || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const { index, choices, accept } = options;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        options.index = (index + choices.length + (event.key === "ArrowDown" ? 1 : -1)) % choices.length;
+        publish();
+      } else if (event.key === "Tab" || event.key === "Enter") {
+        accept(index, event.key === "Enter");
+      } else return;
+      event.preventDefault(); event.stopImmediatePropagation();
+    }
+    function typed(event: Event) {
+      const edit = event as InputEvent;
+      if (edit.isComposing || surface.isComposing()) return;
+      if (edit.inputType === "insertText" || edit.inputType === "deleteContentBackward") query(false, edit.data ?? undefined);
+      else dismiss();
+    }
+    function beforeInput(event: InputEvent) {
+      if (!event.cancelable || event.isComposing || event.inputType !== "insertText" || !event.data) return;
+      const literal = pending;
+      if (literal?.valid()) {
+        const text = literal.text + event.data;
+        if ("reason" in prepareEditorChanges(buffer.text, [{ from: literal.at, to: literal.at, insert: text }])) return;
+        if (!surface.replaceMatch({ start: literal.at, end: literal.at }, "", text, false)) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        query(false, event.data);
+        return;
+      }
+      if (!options || !current?.() || !writable() || !/^[\p{P}\p{S}]$/u.test(event.data)) return;
+      const { choices, index, accept } = options;
+      const characters = choices[index].commitCharacters;
+      if (!Array.isArray(characters) || !characters.includes(event.data)) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      accept(index, true, event.data);
+    }
+    const invalidate = () => {
+      if (current && !current()) dismiss();
+      if (context.session?.source !== buffer.text) context.session = null;
+      refreshHint();
+    };
+    const caretEvents = ["focus", "blur", "select", "selectionchange", "keyup", "compositionstart", "compositionend"];
+    const closeEvents = ["blur", "pointerdown", "compositionstart"];
+    for (const event of caretEvents) input.addEventListener(event, invalidate);
+    for (const event of closeEvents) input.addEventListener(event, dismiss);
+    input.addEventListener("keydown", key, true);
+    input.addEventListener("beforeinput", beforeInput, true);
+    input.addEventListener("input", typed);
+    for (const node of [viewport, input]) node.addEventListener("scroll", publish, { passive: true });
+    const observer = new ResizeObserver(publish);
+    observer.observe(viewport);
+    const unsubscribe = buffer.subscribe(() => queueMicrotask(invalidate));
+    return () => {
+      dismiss();
+      surface.setSourceInput();
+      clearTimeout(hintTimer);
+      hintTicket++;
+      hintCaret = undefined;
+      hintRevision = buffer.sourceRevision;
+      setHint(undefined);
+      unsubscribe();
+      for (const event of caretEvents) input.removeEventListener(event, invalidate);
+      for (const event of closeEvents) input.removeEventListener(event, dismiss);
+      input.removeEventListener("keydown", key, true);
+      input.removeEventListener("beforeinput", beforeInput, true);
+      input.removeEventListener("input", typed);
+      for (const node of [viewport, input]) node.removeEventListener("scroll", publish);
+      observer.disconnect();
+    };
+  }, [buffer, pane, client, ready, uri, path, namespace]);
+  const selected = reading ? `${listID}-${reading.index}` : undefined;
+  const selectedRow = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const input = pane.surface.input;
+    if (!selected) return;
+    input.setAttribute("aria-controls", listID);
+    input.setAttribute("aria-activedescendant", selected);
+    const row = selectedRow.current;
+    const list = row?.parentElement;
+    if (row && list) {
+      if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
+      else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) {
+        list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
+      }
+    }
+    return () => { input.removeAttribute("aria-controls"); input.removeAttribute("aria-activedescendant"); };
+  }, [listID, pane, selected]);
+  const signature = hint && <div className="cm-lsp-signature simple-rust-signature" role="status">
+    {hint.active ? <>{hint.label.slice(0, hint.active[0])}<strong>{hint.label.slice(...hint.active)}</strong>{hint.label.slice(hint.active[1])}</> : hint.label}
+  </div>;
+  if (!reading) return signature || null;
+  const { choices, index, rect, above, accept } = reading;
+  const { info } = completionPresentation(choices[index]);
+  return <>{signature}<div className="simple-rust-completion" data-above={above}
+    style={{ left: `min(${rect.x}px, max(0px, calc(100% - 340px)))`, top: above ? rect.y : rect.y + rect.height }}>
+    <div role="listbox" aria-label="Completions" id={listID}>
+      {choices.map((item, offset) => <div role="option" id={`${listID}-${offset}`} key={offset}
+        ref={offset === index ? selectedRow : undefined} aria-selected={offset === index}
+        onPointerDown={event => event.preventDefault()} onClick={() => accept(offset, true)}>
+        <span>{item.label}</span><small>{completionPresentation(item).detail}</small>
+      </div>)}
+    </div>
+    {info && <div className="simple-rust-completion-info">{info}</div>}
+  </div></>;
+}
+
 // Both Rust hosts run Find through the active pane, including its edit lease
 // and composition guard. The panel shares the mounted textarea's lifetime.
 function RustDocumentBody({ buffer, host, active, openingText }: {
@@ -1519,6 +1864,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
     <div className="simple-rust-source-host" ref={host}>
       {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
       {active && <RustOccurrences buffer={buffer} pane={active} />}
+      {active && <RustCaretLanguage buffer={buffer} pane={active} />}
     </div>
     {active && <RustRichRail buffer={buffer} surface={active.surface} />}
     {!!findRequest && active && <RustFind buffer={buffer} pane={active} focusRequest={findRequest} close={() => {
@@ -1812,8 +2158,14 @@ import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } fr
 import { completionKeymap, startCompletion } from "@codemirror/autocomplete";
 import { useSimpleLanguage, useHasWorkspaceLanguages } from "./WorkspaceLanguages";
 import { lspSupport, setLspDiagnostics, diagnosticRanges } from "../lsp/cmLsp";
-import { lspFeatures } from "../lsp/cmLspFeatures";
-import { completions } from "../lsp/completion";
+import { activeParameter, lspFeatures, signatureLabel } from "../lsp/cmLspFeatures";
+import { completionMatches, completionPresentation, completions, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
+import type { CompletionItem } from "../lsp/client";
+import { planCompletion } from "./CompletionPlan";
+import { completionExpansion } from "./SnippetExpansion";
+import { advanceSnippet, beginSnippet, completeSnippet, editSnippet, nestSnippet, type SnippetSession } from "./SnippetSession";
+import { createSourceSnippetHistory } from "./SourceSnippets";
+import { prepareEditorChanges } from "../editor/textInput";
 import {sourceCompletion} from "./SourceCompletion";
 import {supportedSnippetTransformPrograms} from "./SnippetTransform";
 import {resolveSnippetCompletion} from "./SnippetContext";

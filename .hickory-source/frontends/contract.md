@@ -5557,9 +5557,8 @@ opens the project-wide results. [Issue 137](https://github.com/LoumTechnologies/
   acceptance.
 
 The Windows and KDE webview paths share the browser implementation. Native
-runtime acceptance for those shells, completion on the optional Rust browser
-editor, full editor workflow coverage and the 40-language fixture matrix remain
-open.
+runtime acceptance for those shells, full editor workflow coverage and the
+40-language fixture matrix remain open.
 
 The Rust-backed Simple Browser textarea uses the existing workspace language
 session for occurrence highlights. In a mounted Chromium replay with
@@ -5573,6 +5572,29 @@ viewport dimensions, scroll position and saved bytes were preserved. Replay
 with `python3 scripts/test-simple-browser.py --rust-occurrences-only` and the
 installed basedpyright JavaScript entry point in
 `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
+
+### Rust-backed Simple Browser completion
+
+Mounted Chromium opened basedpyright members at `book.`, narrowed them with
+`pC`, and accepted `book.priceCents` with Tab at UTF-16 offset 152. Undo
+restored `book.pC` at 144 and Redo returned to 152. With a declared period
+commit character, the same choice produced `book.priceCents.` at 153 as
+one undoable edit. A held resolution released after typing `x` left
+`book.pC.x` at 146. In `book.checkout(1, `, the signature emphasized
+`currency: str` at offset 154. The source textarea kept focus, its identity,
+a 666-pixel viewport, scroll top 0, and the saved file bytes.
+
+The controlled provider expanded `value = 1\n` to
+`😀 value + 😀 value = 1\n# imported\n` with the first field selected at
+`[0,8)`. Typing `renamed` changed both fields. Chromium's IME event path
+showed provisional `候` in the first field, then committed `犬` to both
+fields at once. Undo and Redo restored the corresponding text and selection.
+Tab reached the terminal caret at offset 5. After undoing the completion,
+moving the caret from 3 to 4 while resolution was held preserved
+`value = 1\n` and the caret at 4. The Rust live room offers inspection while
+its automatic publication is active. These completion edits were verified
+in a private draft. Replay with `python3 scripts/test-source-completion-browser.py`
+and either `--rust-python` or `--rust-snippet`.
 
 ### Browser language-provider fixtures
 

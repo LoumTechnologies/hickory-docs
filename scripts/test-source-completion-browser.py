@@ -206,6 +206,8 @@ def main():
         root.mkdir()
         grouped = "--typescript-group" in sys.argv
         snippet_group = "--snippet-group" in sys.argv
+        rust_snippet = "--rust-snippet" in sys.argv
+        rust_python = "--rust-python" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         if members:
@@ -213,9 +215,23 @@ def main():
         elif typescript:
             path = TYPESCRIPT_PATH
             saved, servers = typescript_fixture(root, grouped)
+        elif rust_python:
+            path = "book.py"
+            source = '''class Book:
+    priceCents: int = 799
+
+    def checkout(self, amount: int, currency: str) -> str:
+        return currency
+
+book = Book()
+book
+'''
+            (root / path).write_bytes(source.encode())
+            provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
+            servers = {"python": {"command": ["node", str(provider), "--stdio"]}}
         else:
             nested = "--nested" in sys.argv
-            snippet = "--snippet" in sys.argv or nested
+            snippet = "--snippet" in sys.argv or nested or rust_snippet
             path = "grouped_snippet.py" if snippet_group else "nested.py" if nested else "snippet.py" if snippet else "a.py"
             source = "value = 1\nvalue = 2\n" if snippet_group else "value = 1\n"
             (root / path).write_text(source)
@@ -230,9 +246,14 @@ def main():
             ui=f"http://127.0.0.1:{port}"
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
-            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not members)
+            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not (members or rust_snippet or rust_python))
             if members:
                 member_acceptance(driver, root, saved)
+                return
+            if rust_snippet or rust_python:
+                reading = driver.act("rust-provider-completion", url=driver.url, path=path, source=source, snippet=rust_snippet)
+                assert (root / path).read_bytes() == source.encode()
+                print(json.dumps(reading, ensure_ascii=False))
                 return
             driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path);deadline=time.monotonic()+20
             if typescript:

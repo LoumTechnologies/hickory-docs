@@ -176,11 +176,21 @@ export function wordBefore(context:Pick<CompletionContext,'matchBefore'|'explici
  if(word){const line=context.state.doc.lineAt(word.from);if(word.from>line.from){const before=Array.from(context.state.doc.sliceString(Math.max(line.from,word.from-2),word.from)).at(-1);if(before&&identifierScalar.test(before))return null;}return {from:word.from,text:word.text};}
  return context.explicit?{from:context.pos,text:''}:null;
 }
-function completionTrigger(context:CompletionContext,client:LspClient|undefined):string|undefined {
- if(context.explicit||!client)return undefined;const provider=client.serverCapabilities?.completionProvider;
+export function providerCompletionTrigger(client: LspClient | undefined, before: string | undefined): string | undefined {
+ const provider=client?.serverCapabilities?.completionProvider;
  if(!provider||typeof provider!=='object'||!Array.isArray(provider.triggerCharacters)||provider.triggerCharacters.length>128)return undefined;
- const before=Array.from(context.state.doc.sliceString(Math.max(0,context.pos-2),context.pos)).at(-1);if(!before||/^[\uD800-\uDFFF]$/u.test(before))return undefined;
+ if(!before||/^[\uD800-\uDFFF]$/u.test(before))return undefined;
  return provider.triggerCharacters.some(value=>typeof value==='string'&&Array.from(value).length===1&&value===before)?before:undefined;
+}
+
+export function sourceIdentifierPrefix(source: string, caret: number): { from: number; text: string } | null {
+ let from = caret;
+ while (from > 0 && caret - from < 250) {
+  const scalar = Array.from(source.slice(Math.max(0, from - 2), from)).at(-1);
+  if (!scalar || !identifierScalar.test(scalar)) break;
+  from -= scalar.length;
+ }
+ return caret - from >= 250 ? null : { from, text: source.slice(from, caret) };
 }
 /** Turn one project suggestion into a CodeMirror completion. */
 export function projectCompletion(suggestion: ProjectSuggestion): Completion {
@@ -203,15 +213,11 @@ export function projectCompletion(suggestion: ProjectSuggestion): Completion {
 
 /** Turn one LSP item into a CodeMirror completion. */
 export function lspCompletion(item: CompletionItem): Completion {
-  const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
-  const documentation = typeof item.documentation === "string" ? item.documentation :
-    (item.documentation as { value?: unknown } | undefined)?.value;
-  const info = [item.detail, details?.detail, details?.description, documentation]
-    .filter((value): value is string => typeof value === "string" && !!value).join("\n\n");
+  const { detail, info } = completionPresentation(item);
   return {
     label: item.label,
     apply: item.insertText ?? item.label,
-    detail: [details?.detail, details?.description, item.detail].filter(value => typeof value === "string").join(" "),
+    detail,
     info: info ? () => {
       const element = document.createElement("div");
       element.className = "cm-provider-completion-info";
@@ -223,6 +229,15 @@ export function lspCompletion(item: CompletionItem): Completion {
     boost: 0,
     section: { name: "In scope", rank: 0 },
   };
+}
+
+export function completionPresentation(item: CompletionItem) {
+  const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
+  const documentation = typeof item.documentation === "string" ? item.documentation :
+    (item.documentation as { value?: unknown } | undefined)?.value;
+  const info = [item.detail, details?.detail, details?.description, documentation]
+    .filter((value): value is string => typeof value === "string" && !!value).join("\n\n");
+  return { detail: [details?.detail, details?.description, item.detail].filter(value => typeof value === "string").join(" "), info };
 }
 
 type CompletionOptions = {
@@ -238,7 +253,8 @@ type CompletionOptions = {
 
 export function completionSource(options: CompletionOptions): CompletionSource {
   return async (context: CompletionContext) => {
-    const trigger=completionTrigger(context,options.lsp?.client);
+    const previous = context.state.doc.sliceString(Math.max(0, context.pos - 2), context.pos);
+    const trigger = context.explicit ? undefined : providerCompletionTrigger(options.lsp?.client, Array.from(previous).at(-1));
     const word=wordBefore(context)??(trigger?{from:context.pos,text:""}:null);
     if(!word)return null;
     const triggerContext=trigger?{triggerKind:2 as const,triggerCharacter:trigger}:{triggerKind:1 as const};
@@ -282,7 +298,7 @@ export function completionSource(options: CompletionOptions): CompletionSource {
   };
 }
 
-function completionMatches(prefix: string, label: string): boolean {
+export function completionMatches(prefix: string, label: string): boolean {
   const letters = Array.from(prefix.toLowerCase());
   let index = 0;
   for (const letter of label.toLowerCase()) {
