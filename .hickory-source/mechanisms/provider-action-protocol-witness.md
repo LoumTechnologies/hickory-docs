@@ -126,6 +126,8 @@ while True:
                             time.sleep(.02)
                         send({"jsonrpc": "2.0", "id": identity,
                               "result": result if signature_gate.exists() else None})
+                        if signature_gate.exists():
+                            signature_gate.with_suffix(".signature-returned").touch()
                     threading.Thread(target=release_signature, daemon=True).start()
                     continue
     elif method == "textDocument/completion" and route is not None:

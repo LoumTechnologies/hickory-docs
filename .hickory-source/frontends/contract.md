@@ -6131,6 +6131,14 @@ editor retained its focus and viewport, both saved Markdown files stayed
 exact, and the Python output stayed virtual. These are controlled provider
 replays under `target/issue137-contributor-signature/`.
 
+Both mounted AppKit variants replayed the same call. Native input put the
+caret at UTF-16 offset 141 for `amount` and 145 for `currency`. An
+explicit first-argument request was held while the editor typed at the
+second argument. After the provider returned that reply, `currency`
+remained highlighted at offset 146 and editor focus and scroll were
+unchanged. See the receipts under
+`target/issue137-native-contributor-signature/`.
+
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
 Undo restored `book.pr` at offsets 178 and 148. The selected popup pixels

@@ -263,6 +263,12 @@ import HickoryRustEditor
 #endif
 
 extension MacCaretCompletionTests {
+    private struct RoutedCall: Decodable {
+        let typed: String
+        let first: String
+        let second: String
+    }
+
     private struct RoutedCase: Decodable {
         let path: String
         let source: String
@@ -272,6 +278,7 @@ extension MacCaretCompletionTests {
         let anchor: Int
         let alternateLabels: [String]?
         let projectPath: String?
+        let callParameters: RoutedCall?
     }
 
     func testLiveRoutedCompletions() async throws {
@@ -476,37 +483,68 @@ extension MacCaretCompletionTests {
                                       "viewport": [viewport.width, viewport.height],
                                       "scroll": [viewport.minX, viewport.minY]]
         if let documentation { receipt["selectedDocumentation"] = documentation }
-        let callFixture: (arguments: String, parameters: [String])?
-        switch language {
-        case "python": callFixture = ("1, ", ["amount: int", "currency: str"])
-        case "cpp": callFixture = ("1, ", ["int amount", "int currency"])
-        case "swift": callFixture = ("amount: 1, ", ["amount: Int", "currency: String"])
-        default: callFixture = nil
+        let callFixture: RoutedCall?
+        if installed {
+            switch language {
+            case "python": callFixture = RoutedCall(typed: "1, ", first: "amount: int", second: "currency: str")
+            case "cpp": callFixture = RoutedCall(typed: "1, ", first: "int amount", second: "int currency")
+            case "swift": callFixture = RoutedCall(typed: "amount: 1, ", first: "amount: Int", second: "currency: String")
+            default: callFixture = nil
+            }
+        } else {
+            callFixture = fixture.callParameters
         }
-        if installed, let callFixture {
+        if let callFixture {
             let member = NSRange(location: fixture.anchor, length: fixture.label.utf16.count)
             try require(select(member), "The editor did not select the completed member.")
             input.insertText("checkout", replacementRange: member)
             try type("(")
-            let arguments = callFixture.arguments
-            let parameters = callFixture.parameters
-            let calls = ["checkout(", "checkout(" + arguments]
-            var signatures: [[String: Any]] = []
-            for (index, call) in calls.enumerated() {
-                if index > 0 { try type(arguments) }
-                let draft = (fixture.source as NSString).replacingCharacters(in: member, with: call + ")")
+            let opening = "checkout("
+            let quotedCall = (fixture.source as NSString).replacingCharacters(in: member, with: opening + ")")
+            let closer = installed || buffer.text == quotedCall ? ")" : ""
+            func selection(_ location: Int) -> NSRange { NSRange(location: location, length: 0) }
+            func highlighted() -> String? {
+                guard let signature = popup.signature, let active = signature.active else { return nil }
+                return String(signature.label[active])
+            }
+            func readCall(_ call: String, parameter: String) async throws -> [String: Any] {
+                let draft = (fixture.source as NSString).replacingCharacters(in: member, with: call + closer)
                 let caret = fixture.anchor + call.utf16.count
-                try require(buffer.text == draft && input.selectedRange() == NSRange(location: caret, length: 0),
-                            "Typing the call changed a different range or lost its closer.")
-                func highlighted() -> String? {
-                    guard let signature = popup.signature, let active = signature.active else { return nil }
-                    return String(signature.label[active])
-                }
-                await settle { highlighted() == parameters[index] }
-                try require(highlighted() == parameters[index], "The call hint did not emphasize \(parameters[index]).")
+                await settle { highlighted() == parameter }
+                try require(highlighted() == parameter, "The call hint did not emphasize \(parameter).")
+                try require(buffer.text == draft && input.selectedRange() == selection(caret),
+                            "The call hint changed source or the caret.")
                 try require(window.firstResponder === input && scroll.contentView.bounds == viewport,
                             "The call hint moved focus or the viewport.")
-                signatures.append(["source": draft, "selection": [caret, caret], "activeParameter": parameters[index]])
+                return ["source": draft, "selection": [caret, caret], "activeParameter": parameter]
+            }
+            var signatures = [try await readCall(opening, parameter: callFixture.first)]
+            try type(callFixture.typed)
+            let second = opening + callFixture.typed
+            signatures.append(try await readCall(second, parameter: callFixture.second))
+            if fixture.callParameters != nil {
+                func marker(_ suffix: String) -> URL { release.appendingPathExtension("signature" + suffix) }
+                try Data().write(to: marker("-armed"))
+                try require(select(selection(fixture.anchor + opening.utf16.count)),
+                            "The earlier argument could not receive the caret.")
+                try require(buffer.showCaretSignature?() == true, "Parameter hints were unavailable.")
+                await settle { FileManager.default.fileExists(atPath: marker("-held").path) }
+                try require(FileManager.default.fileExists(atPath: marker("-held").path),
+                            "The provider did not hold its older hint.")
+                try require(select(selection(fixture.anchor + second.utf16.count)),
+                            "The current argument could not receive the caret.")
+                try type("2")
+                try require(buffer.showCaretSignature?() == true, "Parameter hints were unavailable.")
+                let changed = second + "2"
+                _ = try await readCall(changed, parameter: callFixture.second)
+                try Data().write(to: marker(""))
+                await settle { FileManager.default.fileExists(atPath: marker("-returned").path) }
+                try require(FileManager.default.fileExists(atPath: marker("-returned").path),
+                            "The provider did not return its older hint.")
+                try await Task.sleep(for: .milliseconds(180))
+                try require(highlighted() == callFixture.second, "An obsolete hint replaced the current argument.")
+                signatures.append(try await readCall(changed, parameter: callFixture.second))
+                receipt["staleSignatureRetired"] = true
             }
             receipt["signatures"] = signatures
         }

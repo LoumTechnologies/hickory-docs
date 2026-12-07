@@ -222,7 +222,7 @@ fn attach_vstest_targets(tests: &mut [TestResult], locations: &VstestSourceRows)
     }
 }
 
-#[cfg(unix)]
+// Microsoft Testing Platform uses the same name-to-location reconciliation on Windows.
 fn attach_vstest_source(tests: &mut [TestResult], locations: &BTreeMap<String, (String, u32)>) {
     let mut counts = BTreeMap::new();
     for test in tests.iter() { *counts.entry(test.id.clone()).or_insert(0) += 1; }

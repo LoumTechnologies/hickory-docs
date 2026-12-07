@@ -1464,7 +1464,8 @@ intact. The replay also checks that no output appears on disk. Use
 `--contributor-completion` to open the separate project entry first, then
 edit a copy fragment in its contributing Markdown file. Check both saved
 files and preserve literal `#` and `%` in the contributor's path. In the
-browser, `--contributor-signature` also types a call after completion.
+browser and AppKit, `--contributor-signature` also types a call after
+completion. Add the matching AppKit selection flag for a native replay.
 Check both active arguments in the mounted editor and their exact projected
 columns at the provider. Hold an earlier call hint while the contributor
 changes. The stale provider reply reaches the workspace but cannot replace
