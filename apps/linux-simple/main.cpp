@@ -671,7 +671,8 @@ public slots:
         if (!reading.isObject()) return;
         const auto packet = reading.object();
         if (pane->languageLinked && (!packet.value(QStringLiteral("rows")).isArray() ||
-            !packet.value(QStringLiteral("rows")).toArray().isEmpty() || packet.contains(QStringLiteral("commits")) ||
+            (!pane->offerRequested && !packet.value(QStringLiteral("rows")).toArray().isEmpty()) ||
+            packet.contains(QStringLiteral("commits")) ||
             packet.contains(QStringLiteral("navigation")))) return;
         const auto occurrences = packet.value(QStringLiteral("occurrences"));
         if (occurrences.isArray()) {
@@ -715,14 +716,17 @@ public slots:
     {
         auto pane = panes.find(id);
         if (pane == panes.end() || selected < 0 || payload.size() > 8 * 1024 * 1024 || !pane->choicePending || pane->navigating ||
-            !currentCaret(*pane, revision, sequence)) return false;
+            !currentCaret(*pane, revision, sequence, pane->offerRequested)) return false;
         pane->choicePending = false;
         const auto reading = QJsonDocument::fromJson(payload.toUtf8());
-        if (reading.isArray()) return applyCaretEdits(id, *pane, reading.array(), selected);
+        if (reading.isArray()) return !pane->languageLinked && applyCaretEdits(id, *pane, reading.array(), selected);
         if (!reading.isObject()) return false;
         const auto edits = reading.object().value(QStringLiteral("edits"));
         const auto fields = readLinkedFields(reading.object().value(QStringLiteral("fields")));
-        return edits.isArray() && fields && !fields->empty() && applyCaretEdits(id, *pane, edits.toArray(), selected, {}, *fields);
+        const auto linked = reading.object().value(QStringLiteral("linked"));
+        if (pane->languageLinked != linked.isObject()) return false;
+        return edits.isArray() && fields && !fields->empty() &&
+            applyCaretEdits(id, *pane, edits.toArray(), selected, {}, *fields, linked.toObject());
     }
 
 private:
@@ -765,12 +769,14 @@ private:
     }
 
     bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {},
-                         const std::vector<hick_editor::Editor::WorkspaceLinkedField> &fields = {})
+                         const std::vector<hick_editor::Editor::WorkspaceLinkedField> &fields = {}, const QJsonObject& linked = {})
     {
         const auto edits = readReplacements(batch);
         if (selected < 0 || !edits) return false;
-        const auto accepted = pane.editor->completeWorkspaceSource(pane.delivered.get(), *pane.languageCaret,
-            *edits, std::size_t(selected), fields);
+        const auto accepted = pane.languageLinked
+            ? pane.editor->continueWorkspaceCompletion(pane.delivered.get(), {pane.languageAnchor, *pane.languageCaret},
+                *edits, std::size_t(selected), fields, linked)
+            : pane.editor->completeWorkspaceSource(pane.delivered.get(), *pane.languageCaret, *edits, std::size_t(selected), fields);
         if (accepted) {
             if (!typed.isEmpty() && !edits->empty()) pane.batchContinuation = std::make_pair(pane.revision, typed);
             dismissCaret(id, pane);
@@ -874,7 +880,8 @@ private:
         if (pane.revision != revision || pane.languageRevision != revision || pane.languageSequence != sequence ||
             !pane.languageCaret) return false;
         const auto native = nativeCaret(pane, includeLinked);
-        return native && native->offset == *pane.languageCaret && native->linked == pane.languageLinked;
+        return native && native->offset == *pane.languageCaret && native->anchor == pane.languageAnchor &&
+            native->linked == pane.languageLinked;
     }
 
     static void placeCaretPopup(const Pane &pane)
@@ -882,7 +889,7 @@ private:
         if (!pane.popup) return;
         const auto caret = pane.editor->workspaceCaret(true);
         if (!caret || pane.languageCaret != caret->offset || pane.languageRevision != pane.revision ||
-            pane.languageLinked != caret->linked) {
+            pane.languageLinked != caret->linked || pane.languageAnchor != caret->anchor) {
             pane.popup->hide();
             return;
         }
@@ -908,7 +915,7 @@ private:
         const auto caret = nativeCaret(pane, true);
         if (!caret) { dismissCaret(id, pane); return; }
         if (pane.languageRevision == pane.revision && pane.languageCaret == caret->offset &&
-            pane.languageLinked == caret->linked && reason == QStringLiteral("caret")) return;
+            pane.languageLinked == caret->linked && pane.languageAnchor == caret->anchor && reason == QStringLiteral("caret")) return;
         pane.editor->clearWorkspaceCaretMarks();
         if (pane.popup) {
             pane.popup->present({});
@@ -916,19 +923,22 @@ private:
         }
         pane.languageRevision = pane.revision;
         pane.languageCaret = caret->offset;
+        pane.languageAnchor = caret->anchor;
         pane.languageLinked = caret->linked;
         pane.choicePending = false;
-        pane.offerRequested = !caret->linked && reason != QStringLiteral("caret");
+        const bool explicitLinked = caret->linked && reason == QStringLiteral("explicit");
+        pane.offerRequested = explicitLinked || (!caret->linked && reason != QStringLiteral("caret"));
         pane.navigating = !caret->linked && reason.startsWith(QStringLiteral("navigation:"));
         emit caretLanguageChanged(id, pane.revision, ++pane.languageSequence, double(caret->offset),
-            caret->linked ? QStringLiteral("linked") : reason, caret->linked ? QString() : typed);
+            explicitLinked ? QStringLiteral("linkedExplicit") : caret->linked ? QStringLiteral("linked") : reason,
+            explicitLinked ? QString::fromUtf8(pane.editor->workspaceLinkedCompletion()) : caret->linked ? QString() : typed);
     }
 
     void chooseCaretRow(const QString &id, Pane &pane, int index, bool insert)
     {
         if (!pane.popup || !pane.popup->containsRow(index) || pane.choicePending ||
             (!pane.navigating && pane.editor->textControl()->isReadOnly()) ||
-            !currentCaret(pane, pane.revision, pane.languageSequence)) return;
+            !currentCaret(pane, pane.revision, pane.languageSequence, pane.offerRequested)) return;
         pane.choicePending = true;
         pane.popup->present({});
         pane.popup->hide();
@@ -974,9 +984,9 @@ private:
                 queueSelection(id, pane.editor);
             }
         } else if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Space) {
-            if (pane.editor->textControl()->isReadOnly() || !nativeCaret(pane)) return false;
+            if (pane.editor->textControl()->isReadOnly() || !nativeCaret(pane, true)) return false;
             if (pressed) reportCaret(id, pane, QStringLiteral("explicit"));
-        } else if (pane.languageLinked && modifiers == Qt::NoModifier && key->key() == Qt::Key_Escape) {
+        } else if (pane.languageLinked && !pane.offerRequested && modifiers == Qt::NoModifier && key->key() == Qt::Key_Escape) {
             // Close the hint and pass Escape to the native linked session.
             if (pressed) dismissCaret(id, pane);
             return false;
@@ -994,7 +1004,7 @@ private:
             const bool move = value == Qt::Key_Up || value == Qt::Key_Down;
             const bool accept = value == Qt::Key_Tab || value == Qt::Key_Return || value == Qt::Key_Enter;
             if (modifiers == Qt::NoModifier && (move || accept) && pane.popup && pane.popup->isVisible() &&
-                pane.popup->containsRow(pane.popup->currentRow()) && currentCaret(pane, pane.revision, pane.languageSequence)) {
+                pane.popup->containsRow(pane.popup->currentRow()) && currentCaret(pane, pane.revision, pane.languageSequence, pane.offerRequested)) {
                 if (pressed && move) {
                     pane.popup->move(value == Qt::Key_Down ? 1 : -1);
                     placeCaretPopup(pane);
@@ -1149,6 +1159,7 @@ private:
         QVariantList semanticRanges;
         CaretLanguagePopup *popup = nullptr;
         std::optional<std::size_t> languageCaret;
+        std::size_t languageAnchor = 0;
         bool languageLinked = false;
         int languageRevision = -1;
         int languageSequence = 0;

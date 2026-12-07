@@ -139,6 +139,10 @@ size_t hick_editor_plan_linked_edit_v2(const HickEditorSnapshot *base, const Hic
  * transform object in the JSON field row. The returned plan owns the bytes
  * containing ordered edits, retained fields and a UTF-16 caret. */
 typedef struct HickEditorTransformedPlan HickEditorTransformedPlan;
+/* Use direction zero with no source to validate a prospective state. Use
+ * -1 or +1 with the current snapshot for scoped Shift+Tab and Tab. */
+HickEditorTransformedPlan *hick_editor_step_linked_fields(const HickEditorSnapshot *base,
+    const uint8_t *state, size_t len, HickEditorRange range, int direction);
 bool hick_editor_validate_transformed_fields(const HickEditorSnapshot *base, const uint8_t *input,
     size_t len, size_t count, const uint8_t *fields, size_t fields_len);
 HickEditorTransformedPlan *hick_editor_plan_transformed_edit(const HickEditorSnapshot *base,

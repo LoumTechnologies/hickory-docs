@@ -5966,8 +5966,24 @@ at `[17,23)`. Replacing it with `z` in both mirrors made Tab skip to `end`.
 Undo restored `part x` in both mirrors and made the child selectable again.
 Redo restored `value(z, z, end)`. The editor bounds and saved file stayed
 the same. See `target/issue137-linked-nesting/receipt.json`. Focused Rust
-and Qt checks passed, and WinForms cross-compiled. Mounted Windows and
-inserting a second completion inside an already linked field remain open.
+and Qt checks passed, and WinForms cross-compiled. Mounted Windows remains
+unverified.
+
+Ctrl+Space inside an active native placeholder opens a completion list for
+that field. Accepting a new snippet mirrors it inside each occurrence of the
+outer field. Tab traverses the new fields, returns to the insertion's exit
+and resumes the outer traversal. The native host rechecks the same source
+revision and both selection endpoints before accepting the provider's plan.
+
+In mounted KDE, accepting `pair` inside `arg` added a single import and
+inserted `pair(left, LEFT, right)` at both outer occurrences. Typing `x`
+updated the two ordinary fields and both uppercase mirrors in one batch.
+Undo and Redo restored the nested source and field selection. Tab selected
+`right`, returned to UTF-16 offset 43 and resumed at the outer `end` field.
+The host rejected an earlier captured acceptance after Escape dismissed
+its popup. The pane bounds and saved bytes matched their original values.
+See `target/issue137-in-link/receipt.json`. The WinForms cross-build and
+the focused mirror-scope test passed.
 
 Computed mirrors in a native completion use the provider's versioned
 transform program. The shared Rust reader evaluates it locally while the

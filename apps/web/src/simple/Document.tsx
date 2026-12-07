@@ -3513,7 +3513,7 @@ import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
 import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
-import { planCompletion, planDesktopCompletion } from "./CompletionPlan";
+import { desktopLinkedContext, planCompletion, planDesktopCompletion, planDesktopLinkedCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";
 import { advanceSnippet, beginSnippet, completeSnippet, editSnippet, nestSnippet, type SnippetSession } from "./SnippetSession";
 import { createSourceSnippetHistory } from "./SourceSnippets";
@@ -4690,9 +4690,9 @@ function attachDesktopCaretLanguage(
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
-    // A native linked selection keeps its editing authority in the host. Its
-    // moving end can refresh the call hint while Tab still belongs to fields.
-    const linked = reason === "linked";
+    // A native linked selection can refresh a signature or request an
+    // explicit completion. The host retains its field and selection proof.
+    const linked = reason === "linked" || reason === "linkedExplicit";
     const navigation = semanticQueries.find(query => reason === "navigation:" + query.kind);
     present(id, revision, sequence, JSON.stringify({ rows: [], ...(!linked ? { occurrences: [], delimiters: [] } : {}),
       ...(navigation ? { navigation: true, hint: { label: ready ? "Searching…" : "Language services are still opening." } } : {}),
@@ -4722,9 +4722,15 @@ function attachDesktopCaretLanguage(
     }
     if (!ready || !provider) return;
     const current = () => currentSource() && readLanguage().client === provider && readLanguage().uri === uri && readLanguage().ready;
-    const word = sourceIdentifierPrefix(text, caret);
+    const linkedContext = reason === "linkedExplicit" ? desktopLinkedContext(typed, text, caret) : undefined;
+    let word = sourceIdentifierPrefix(text, caret);
+    if (linkedContext) {
+      const collapsed = linkedContext.from === linkedContext.to;
+      const from = collapsed ? Math.max(linkedContext.fieldFrom, word?.from ?? caret) : linkedContext.from;
+      word = { from, text: collapsed ? text.slice(from, caret) : "" };
+    }
     const trigger = reason === "typed" ? providerCompletionTrigger(provider, typed) : undefined;
-    const shouldComplete = writable && word && (reason === "explicit" || reason === "typed" && (!!word.text || !!trigger));
+    const shouldComplete = writable && (reason === "explicit" || !!linkedContext || reason === "typed" && (!!word?.text || !!trigger));
     const position = utf16ToPosition(text, caret);
     if (navigation) {
       const show = (rows: {label: string; detail: string; info: string}[], message: string) => {
@@ -4794,7 +4800,7 @@ function attachDesktopCaretLanguage(
       const request = () => provider!.completion(uri, position, context, supportedSnippetTransformPrograms).catch(() => []);
       let offered = await request();
       if (!current()) return;
-      if (!offered.length && (trigger || reason === "explicit")) {
+      if (!offered.length && (trigger || reason === "explicit" || linkedContext)) {
         await new Promise(resolve => setTimeout(resolve, 180));
         if (!current()) return;
         offered = await request();
@@ -4818,6 +4824,7 @@ function attachDesktopCaretLanguage(
           if (!details || !current() || selected !== index || !rows[index]) return;
           const resolved = { ...item, ...details };
           rows[index] = row(resolved, item.label);
+          if (linkedContext) { publish(); return; }
           if (resolved.insertTextFormat === 2 && Array.isArray(resolved.commitCharacters) && resolved.commitCharacters.length) {
             // Resolve in advance for a native key, without reading the user's
             // clipboard. A snippet that needs it remains an explicit choice.
@@ -4852,12 +4859,16 @@ function attachDesktopCaretLanguage(
     async function accept(item: CompletionItem, from: number, insert: boolean) {
       try {
         const resolved = await resolveSnippetCompletion(item, {
-          source: text, from: caret, to: caret, current,
+          source: text, from: linkedContext?.from ?? caret, to: linkedContext?.to ?? caret, current,
           request: resolve,
         });
         if (!current() || !readSource()?.writable) return;
-        const draft = planDesktopCompletion(uri, file.path, resolved, { text, writable: true }, from, caret, completionExpansion(resolved), insert);
-        const payload = draft.fields ? { edits: draft.edits, fields: draft.fields } : draft.edits;
+        const expansion = completionExpansion(resolved);
+        const draft = linkedContext
+          ? planDesktopLinkedCompletion(uri, file.path, resolved, { text, writable: true }, from, linkedContext, expansion, insert)
+          : planDesktopCompletion(uri, file.path, resolved, { text, writable: true }, from, caret, expansion, insert);
+        const payload = draft.fields ? { edits: draft.edits, fields: draft.fields,
+          ...("linked" in draft ? { linked: draft.linked } : {}) } : draft.edits;
         apply(id, revision, sequence, JSON.stringify(payload), draft.caret, accepted => {
           if (!accepted && current()) buffer.setCompletionNotice("The source or caret changed. Request completions again.");
         });
@@ -4876,8 +4887,8 @@ function attachDesktopCaretLanguage(
         const label = signatureLabel(help);
         if (label && label.length <= 4096) { hint = { label, active: activeParameter(help) }; publish(); }
       });
-      if (shouldComplete) void readCompletions(word.from, word.text);
-    }, reason === "explicit" ? 0 : 75);
+      if (shouldComplete && word) void readCompletions(word.from, word.text);
+    }, reason === "explicit" || linkedContext ? 0 : 75);
   }
 
   const changed = (pane: string, revision: number, sequence: number, caret: number, reason: string, typed: string) => {

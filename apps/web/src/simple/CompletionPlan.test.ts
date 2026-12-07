@@ -1,6 +1,6 @@
 import {expect,it} from 'vitest';
 import cases from '../../../simple-contract/completion-plan-cases.json';
-import {planCompletion,planCompletionGroup,planDesktopCompletion,type CompletionExpansion} from './CompletionPlan';
+import {desktopLinkedContext,planCompletion,planCompletionGroup,planDesktopCompletion,planDesktopLinkedCompletion,type CompletionExpansion} from './CompletionPlan';
 import derived from '../../../simple-contract/snippet-derived-cases.json';
 import {readSnippetTransform} from './SnippetTransform';
 import {beginSnippet,editSnippet} from './SnippetSession';
@@ -92,4 +92,20 @@ it('passes flat mirrors and the first editable field to the native draft', () =>
   // The call already opens before the selected field. The physical key
   // accepts the fields and does not insert a second parenthesis.
   expect(planDesktopCompletion('hick:///a.py', 'a.py', item, source, 0, 2, expansion, true, '(')).toEqual(result);
+});
+
+it('relays a nested completion from the second native mirror with its own exit', () => {
+  const text = 'arg / arg\n';
+  const context = desktopLinkedContext(JSON.stringify({ anchor: 6, active: 1, scopes: [], fields: [
+    { from: 0, to: 3, index: 1, id: 1, parent: 0 }, { from: 6, to: 9, index: 1, id: 2, parent: 0 },
+    { from: 9, to: 9, index: 0, id: 3, parent: 0 },
+  ] }), text, 9)!;
+  const result = planDesktopLinkedCompletion('hick:///a.py', 'a.py', { label: 'pair', insertTextFormat: 2 },
+    { text, writable: true }, context.from, context, { text: 'pair(left)', fields: [
+      { from: 5, to: 9, index: 1, id: 0, choices: [] }, { from: 10, to: 10, index: 0, id: 1, choices: [] },
+    ] }, true);
+  expect(result.edits).toEqual([{ from: 0, to: 3, text: 'pair(left)' }, { from: 6, to: 9, text: 'pair(left)' }]);
+  expect([result.linked.anchor, result.caret]).toEqual([18,22]);
+  const [scope] = result.linked.scopes;
+  expect(result.fields.find(field => field.id === scope.exitId)).toMatchObject({ from: 23, to: 23, parent: 2, scopeExit: true });
 });

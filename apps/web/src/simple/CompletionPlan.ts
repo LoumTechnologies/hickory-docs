@@ -1,7 +1,7 @@
 import {planWorkspaceEdit,sourceChangeOffset,type ChangePlan,type SourceReplacement,type SourceSnapshot} from './ChangePlan';
 import {semanticPath} from './Intelligence';
 import type {SnippetField} from './SnippetExpansion';
-import {beginSnippet,type SnippetSession} from './SnippetSession';
+import {beginSnippet,completeSnippet,nestSnippet,type SnippetScope,type SnippetSession} from './SnippetSession';
 import {beginParallelSnippet,rebaseParallelSnippet,type ParallelSnippet} from './ParallelSnippet';
 import {utf16ToPosition} from '../lsp/positions';
 export interface CompletionExpansion {text:string;selection?:{from:number;to:number};fields?:SnippetField[]}
@@ -55,6 +55,69 @@ export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,f
  const fields=(inserted.fields??[]).map(field=>{validateOffset(inserted.text,field.from);validateOffset(inserted.text,field.to);if(field.from>field.to)throw new Error('Invalid snippet field');return {...field,from:insertionFrom+field.from,to:insertionFrom+field.to};});
  return {path,before:source,plan,insertionFrom,fields,primary:{from,to,text:inserted.text},additional:unique,selection:{from:insertionFrom+selected.from,to:insertionFrom+selected.to}};
 }
+type DesktopLinkedField = {
+  from: number; to: number; index: number; id: number; parent: number;
+  transform?: SnippetField["transform"]; scopeExit?: boolean;
+};
+type DesktopLinkedContext = {
+  anchor: number; active: number; fields: DesktopLinkedField[]; scopes: SnippetScope[];
+};
+
+// The host owns the actual selection. Decode its retained field state for the
+// same snippet planner used by the browser, then send the next state back
+// with the replacements. The native revision and caret ticket still admit it.
+function desktopLinkedFields(session: SnippetSession): DesktopLinkedField[] {
+  const exits = new Set(session.scopes?.map(scope => scope.exitIndex));
+  return session.fields.map(({ from, to, index, id, parent, transform }) =>
+    ({ from, to, index, id: id! + 1, parent: parent == null ? 0 : parent + 1,
+      ...(transform ? { transform } : {}), ...(exits.has(index) ? { scopeExit: true } : {}) }))
+    .sort((left, right) => left.from - right.from);
+}
+
+export function desktopLinkedContext(raw: string, source: string, caret: number) {
+  if (raw.length > 2_097_152) return;
+  let value: DesktopLinkedContext;
+  try { value = JSON.parse(raw); } catch { return; }
+  if (!value || !Number.isSafeInteger(value.anchor) || value.anchor < 0 || value.anchor > source.length ||
+      !Number.isSafeInteger(value.active) || value.active <= 0 || !Array.isArray(value.fields) ||
+      value.fields.length > 4096 || value.fields.some(field => !field || typeof field !== "object") ||
+      !Array.isArray(value.scopes) || value.scopes.length > 32 ||
+      value.scopes.some(scope => !scope || !Array.isArray(scope.order))) return;
+  const from = Math.min(value.anchor, caret), to = Math.max(value.anchor, caret);
+  const fields = value.fields.map(({id, parent, from, to, index, transform}) =>
+    ({id: id - 1, parent: parent ? parent - 1 : null, from, to, index, transform: transform ?? undefined, choices: []}));
+  const scopes = value.scopes.map(scope => ({ ...scope, exitId: scope.exitId - 1, outerCurrent: scope.outerCurrent - 1 }));
+  const base = beginSnippet(source, fields);
+  const current = fields.find(field => !field.transform && field.index === value.active && field.from <= from && field.to >= to);
+  if (!base || !current) return;
+  const session: SnippetSession = { ...base, active: value.active, current: current.id, scopes };
+  return { from, to, fieldFrom: current.from, session };
+}
+
+export function planDesktopLinkedCompletion(uri: string, path: string, item: unknown, snapshot: SourceSnapshot,
+  from: number, context: NonNullable<ReturnType<typeof desktopLinkedContext>>,
+  expansion: CompletionExpansion | undefined, insert: boolean) {
+  const draft = planCompletion(uri, item, snapshot, from, context.to, expansion, insert);
+  if (draft.path !== path || !draft.primary || draft.primary.from > context.from || draft.primary.to < context.to)
+    throw Error("Completion no longer matches the linked selection.");
+  const {session} = context;
+  const fields = expansion?.fields ?? [];
+  const input = fields.length ? nestSnippet(session, snapshot.text, draft.primary, draft.additional ?? [], fields)
+    : completeSnippet(session, snapshot.text, draft.primary, draft.additional ?? []);
+  if (!input) throw Error("The completion could not preserve the linked fields.");
+  return {
+    edits: input.edits,
+    caret: input.selection.to,
+    fields: desktopLinkedFields(input.session),
+    linked: {
+      anchor: input.selection.from,
+      active: input.session.active,
+      scopes: (input.session.scopes ?? []).map(scope =>
+        ({ ...scope, exitId: scope.exitId + 1, outerCurrent: scope.outerCurrent + 1 })),
+    },
+  };
+}
+
 export function planDesktopCompletion(uri: string, path: string, item: unknown, snapshot: SourceSnapshot,
   from: number, caret: number, expansion: CompletionExpansion | undefined, insert: boolean, punctuation?: string) {
   const draft = planCompletion(uri, item, snapshot, from, caret, expansion, insert, punctuation);
@@ -68,9 +131,7 @@ export function planDesktopCompletion(uri: string, path: string, item: unknown, 
     if (!session || !first) throw Error("The linked completion fields are invalid.");
     // Native validation checks both the range and the declared parent. Zero
     // represents a root, so even provider ID zero needs a nonzero wire ID.
-    const fields = session.fields.map(({ from, to, index, id, parent, transform }) =>
-      ({ from, to, index, id: id! + 1, parent: parent == null ? 0 : parent + 1, ...(transform ? { transform } : {}) }))
-      .sort((left, right) => left.from - right.from);
+    const fields = desktopLinkedFields(session);
     return { edits: patch?.edits ?? [], caret: first.to, typed: "", fields };
   }
   if (draft.selection.from !== draft.selection.to) throw Error("The completion selection requires a linked field.");

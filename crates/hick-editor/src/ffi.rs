@@ -703,6 +703,17 @@ unsafe extern "C" fn hick_editor_plan_linked_edit_v2(
 struct TransformedPlan(Vec<u8>);
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_step_linked_fields(
+    source: *const Snapshot, state: *const u8, len: usize, range: HickEditorRange, direction: i32,
+) -> *mut TransformedPlan {
+    let source = unsafe { source.as_ref() };
+    if direction != 0 && source.is_none() { return ptr::null_mut(); }
+    let Some(state) = (unsafe { utf8(state, len) }) else { return ptr::null_mut() };
+    crate::linked_fields::computed::step(source, state.as_bytes(), range.start, range.end, direction)
+        .map_or(ptr::null_mut(), |result| Box::into_raw(Box::new(TransformedPlan(result))))
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_validate_transformed_fields(
     base: *const Snapshot, input: *const u8, len: usize, count: usize,
     fields: *const u8, fields_len: usize,

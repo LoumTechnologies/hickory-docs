@@ -31,6 +31,7 @@ the selection's absolute source offsets.
 #include <QTextOption>
 #include <QTimer>
 #include <QWidget>
+#include <QJsonArray>
 #include <QJsonValue>
 
 #include <memory>
@@ -45,7 +46,7 @@ the selection's absolute source offsets.
 class QWebSocket;
 #endif
 
-class QJsonArray;
+class QJsonObject;
 class QKeyEvent;
 class QScrollBar;
 
@@ -63,7 +64,8 @@ public:
     struct SourceReplacement { HickEditorRange range; QString text; };
     struct WorkspaceLinkedField : HickEditorLinkedFieldV2 {
         QJsonValue transform;
-        bool editable() const { return transform.isNull(); }
+        bool scopeExit = false;
+        bool editable() const { return transform.isNull() && !scopeExit; }
     };
     static std::optional<std::vector<WorkspaceLinkedField>> readLinkedFields(const QJsonArray& fields);
     struct WorkspaceEdit {
@@ -77,7 +79,7 @@ public:
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
-    struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; };
+    struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; std::size_t anchor = 0; };
     std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
     struct Occurrence { HickEditorRange range; int kind; };
     bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
@@ -88,6 +90,10 @@ public:
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
         const std::vector<WorkspaceLinkedField>& fields = {});
+    QByteArray workspaceLinkedCompletion() const;
+    bool continueWorkspaceCompletion(const HickEditorSnapshot* expected, Selection before,
+        const std::vector<SourceReplacement>& edits, std::size_t caret,
+        const std::vector<WorkspaceLinkedField>& fields, const QJsonObject& metadata);
     bool applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selection,
         const std::vector<SourceReplacement>& edits, Selection after);
     std::function<void()> prepareReviewedDraft(const HickEditorSnapshot* expected, Selection selection,
@@ -196,6 +202,8 @@ private:
     struct LinkedState {
         std::vector<WorkspaceLinkedField> fields;
         std::size_t active;
+        QJsonArray scopes;
+        QJsonObject metadata(std::size_t anchor) const;
     };
     using Linked = std::shared_ptr<const LinkedState>;
     bool validateLinked(const LinkedState& state, const QByteArray& bytes = {}, std::size_t count = 0) const;
@@ -264,9 +272,9 @@ private:
     bool splitsCrlf(std::size_t offset) const;
     bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
     bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<WorkspaceLinkedField>& fields);
+        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {});
     std::optional<BatchEdit> prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<WorkspaceLinkedField>& fields) const;
+        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {}) const;
     static std::optional<QByteArray> packWorkspaceBatch(const std::vector<SourceReplacement>& edits);
     bool linkedContains(HickEditorRange range) const;
     bool linkedKey(const QKeyEvent& event, bool pressed);
@@ -2333,7 +2341,7 @@ std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret(bool includeLinked)
     if (!linked ? from != to : !includeLinked) return std::nullopt;
     const auto rect = control_->cursorRect();
     if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
-    return WorkspaceCaret{selected.caret, rect, linked};
+    return WorkspaceCaret{selected.caret, rect, linked, selected.anchor};
 }
 
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }
@@ -3571,20 +3579,47 @@ std::optional<std::vector<Editor::WorkspaceLinkedField>> Editor::readLinkedField
         if (from < 0 || to < from || index < 0 || id <= 0 || parent < 0 ||
             !(program.isUndefined() || program.isNull() || program.isObject())) return std::nullopt;
         linked.push_back({{std::size_t(from), std::size_t(to), std::size_t(index), std::size_t(id), std::size_t(parent)},
-            program.isObject() ? program : QJsonValue()});
+            program.isObject() ? program : QJsonValue(), field.value(QStringLiteral("scopeExit")).toBool()});
     }
     return linked;
 }
 
-static QByteArray linkedPrograms(const std::vector<Editor::WorkspaceLinkedField>& fields) {
-    if (std::all_of(fields.begin(), fields.end(), [](const auto& field) { return field.editable(); })) return {};
+static QJsonArray writeLinkedFields(const std::vector<Editor::WorkspaceLinkedField>& fields) {
     QJsonArray rows;
     for (const auto& field : fields) {
         rows.append(QJsonObject{{QStringLiteral("from"), qint64(field.from)}, {QStringLiteral("to"), qint64(field.to)},
             {QStringLiteral("index"), qint64(field.index)}, {QStringLiteral("id"), qint64(field.id)},
-            {QStringLiteral("parent"), qint64(field.parent)}, {QStringLiteral("transform"), field.transform}});
+            {QStringLiteral("parent"), qint64(field.parent)}, {QStringLiteral("transform"), field.transform},
+            {QStringLiteral("scopeExit"), field.scopeExit}});
     }
-    return QJsonDocument(rows).toJson(QJsonDocument::Compact);
+    return rows;
+}
+
+static QByteArray linkedPrograms(const std::vector<Editor::WorkspaceLinkedField>& fields) {
+    if (std::all_of(fields.begin(), fields.end(), [](const auto& field) { return field.editable(); })) return {};
+    return QJsonDocument(writeLinkedFields(fields)).toJson(QJsonDocument::Compact);
+}
+
+QJsonObject Editor::LinkedState::metadata(std::size_t anchor) const {
+    return {{QStringLiteral("anchor"), qint64(anchor)}, {QStringLiteral("active"), qint64(active)},
+        {QStringLiteral("fields"), writeLinkedFields(fields)}, {QStringLiteral("scopes"), scopes}};
+}
+
+QByteArray Editor::workspaceLinkedCompletion() const {
+    if (!linked_ || !workspaceCaret(true).value_or(WorkspaceCaret{}).linked) return {};
+    return QJsonDocument(linked_->metadata(selection().anchor)).toJson(QJsonDocument::Compact);
+}
+
+static std::optional<QJsonObject> linkedStep(const HickEditorSnapshot* source, const QJsonObject& state,
+        HickEditorRange range, int direction) {
+    const auto input = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    using Plan = std::unique_ptr<HickEditorTransformedPlan, decltype(&hick_editor_transformed_edit_release)>;
+    const Plan result(hick_editor_step_linked_fields(source, reinterpret_cast<const uint8_t*>(input.constData()),
+        input.size(), range, direction), hick_editor_transformed_edit_release);
+    if (!result) return std::nullopt;
+    std::size_t len = 0;
+    const auto* data = hick_editor_transformed_edit_json(result.get(), &len);
+    return QJsonDocument::fromJson(QByteArray::fromRawData(reinterpret_cast<const char*>(data), qsizetype(len))).object();
 }
 
 bool Editor::validateLinked(const LinkedState& state, const QByteArray& bytes, std::size_t count) const {
@@ -3612,6 +3647,20 @@ bool Editor::linkedKey(const QKeyEvent& event, bool pressed) {
     if (!backward && !(event.key() == Qt::Key_Tab && event.modifiers() == Qt::NoModifier)) return false;
     const auto current = selection();
     if (!linkedContains({std::min(current.anchor, current.caret), std::max(current.anchor, current.caret)})) return false;
+    if (!linked_->scopes.isEmpty()) {
+        const auto range = HickEditorRange{std::min(current.anchor, current.caret), std::max(current.anchor, current.caret)};
+        const auto next = linkedStep(snapshot_.get(), linked_->metadata(current.anchor), range, backward ? -1 : 1);
+        if (!next) return false;
+        if (pressed) {
+            const auto fields = readLinkedFields(next->value(QStringLiteral("fields")).toArray());
+            if (!fields || fields->empty()) return false;
+            linked_ = std::make_shared<LinkedState>(LinkedState{*fields, std::size_t(next->value(QStringLiteral("active")).toInteger()),
+                next->value(QStringLiteral("scopes")).toArray()});
+            installNearSelection({std::size_t(next->value(QStringLiteral("anchor")).toInteger()),
+                std::size_t(next->value(QStringLiteral("caret")).toInteger())});
+        }
+        return true;
+    }
     const WorkspaceLinkedField* next = nullptr;
     const WorkspaceLinkedField* exit = nullptr;
     for (const auto& field : linked_->fields) {
@@ -3624,7 +3673,7 @@ bool Editor::linkedKey(const QKeyEvent& event, bool pressed) {
     if (!next) return false;
     if (pressed) {
         const Selection selected{next->from, next->to};
-        linked_ = next->index ? std::make_shared<LinkedState>(LinkedState{linked_->fields, next->index}) : Linked{};
+        linked_ = next->index ? std::make_shared<LinkedState>(LinkedState{linked_->fields, next->index, {}}) : Linked{};
         installNearSelection(selected);
     }
     return true;
@@ -3699,7 +3748,23 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
     const auto current = workspaceCaret();
     if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
         !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    if (std::any_of(fields.begin(), fields.end(), [](const auto& field) { return field.scopeExit; })) return false;
     return applyWorkspaceBatch(edits, {selected, selected}, fields);
+}
+
+bool Editor::continueWorkspaceCompletion(const HickEditorSnapshot* expected, Selection before,
+        const std::vector<SourceReplacement>& edits, std::size_t caret,
+        const std::vector<WorkspaceLinkedField>& fields, const QJsonObject& metadata) {
+    const auto current = workspaceCaret(true);
+    if (!current || !current->linked || current->anchor != before.anchor || current->offset != before.caret ||
+        control_->isReadOnly() || !workspaceEdit_ || !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    const auto anchor = metadata.value(QStringLiteral("anchor")).toInteger(-1);
+    const auto active = metadata.value(QStringLiteral("active")).toInteger(-1);
+    const auto scopes = metadata.value(QStringLiteral("scopes"));
+    if (anchor < 0 || std::size_t(anchor) > caret || active <= 0 || !scopes.isArray()) return false;
+    const auto next = std::make_shared<LinkedState>(LinkedState{fields, std::size_t(active), scopes.toArray()});
+    if (!linkedStep(nullptr, next->metadata(std::size_t(anchor)), {std::size_t(anchor), caret}, 0)) return false;
+    return applyWorkspaceBatch(edits, {std::size_t(anchor), caret}, {}, next);
 }
 
 // A review panel owns focus while applying. Validate the current native view
@@ -3751,9 +3816,10 @@ std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* exp
 }
 
 std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits,
-    Selection after, const std::vector<WorkspaceLinkedField>& fields) const {
+    Selection after, const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied) const {
     BatchEdit batch{{}, {}, selection(), after};
     batch.linkedBefore = linked_;
+    batch.linkedAfter = supplied;
     if (!fields.empty()) {
         const WorkspaceLinkedField* first = nullptr;
         for (const auto& field : fields) {
@@ -3761,7 +3827,7 @@ std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector
         }
         if (!first || first->to != after.caret) return std::nullopt;
         batch.after.anchor = first->from;
-        batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index});
+        batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index, {}});
     }
     std::int64_t delta = 0;
     std::size_t through = 0;
@@ -3794,8 +3860,8 @@ std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector
 }
 
 bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-                                 const std::vector<WorkspaceLinkedField>& fields) {
-    auto prepared = prepareWorkspaceBatch(edits, after, fields);
+                                 const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied) {
+    auto prepared = prepareWorkspaceBatch(edits, after, fields, supplied);
     if (!prepared) return false;
     auto& batch = *prepared;
     if (batch.forward.empty()) {

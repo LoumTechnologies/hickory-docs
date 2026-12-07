@@ -36,14 +36,16 @@ namespace Hickory.Editor;
 
 public sealed record ReplicaSourceEdit(long Start, long End, string Text);
 public readonly record struct WorkspaceLinkedField(long From, long To, long Index, long Id = 0, long Parent = 0,
-    JsonElement? Transform = null)
+    JsonElement? Transform = null, bool ScopeExit = false)
 {
-    internal bool Editable => Transform is null || Transform.Value.ValueKind == JsonValueKind.Null;
+    internal bool Editable => !ScopeExit && (Transform is null || Transform.Value.ValueKind == JsonValueKind.Null);
 }
+
+public sealed record WorkspaceLinkedCompletion(long Anchor, long Active, JsonElement Scopes);
 
 internal readonly record struct SourceSpan(long Start, long End);
 
-internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
+internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active, JsonElement? Scopes = null)
 {
     internal const int Limit = 4096;
 
@@ -51,6 +53,10 @@ internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
         field.Editable && field.Index == Active && field.From <= range.Start && range.End <= field.To);
 
     internal static readonly JsonSerializerOptions PlanJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly JsonElement EmptyScopes = JsonSerializer.SerializeToElement(Array.Empty<int>());
+    internal byte[] Metadata(long anchor) => JsonSerializer.SerializeToUtf8Bytes(
+        new { anchor, Fields, Active, Scopes = Scopes ?? EmptyScopes }, PlanJson);
+
     internal byte[]? Programs() => Fields.All(field => field.Editable) ? null : JsonSerializer.SerializeToUtf8Bytes(Fields, PlanJson);
 
     internal NativeLinkedField[] NativeFields() => Fields.Select((field, ordinal) => new NativeLinkedField
@@ -311,7 +317,7 @@ internal sealed class EditorBuffer : IDisposable
             }
             var updated = next.Take((int)retained).Select(field => new WorkspaceLinkedField(
                 (long)field.From, (long)field.To, (long)field.Index, (long)field.Id, (long)field.Parent)).ToArray();
-            return (new LinkedState(updated, linked.Active), replacements, new WindowSelection((long)caret, (long)caret));
+            return (linked with { Fields = updated }, replacements, new WindowSelection((long)caret, (long)caret));
         }
 
         private sealed record TransformedReplacement(long From, long To, string Text);
@@ -322,16 +328,44 @@ internal sealed class EditorBuffer : IDisposable
         {
             var plan = Native.hick_editor_plan_transformed_edit(Handle, programs, (nuint)programs.Length,
                 (nuint)linked.Active, range, text, (nuint)text.Length);
+            var result = ReadLinkedPlan<TransformedEdit>(plan);
+            if (result is null) return null;
+            return (linked with { Fields = result.Fields },
+                result.Edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(),
+                new WindowSelection(result.Caret, result.Caret));
+        }
+
+        private sealed record ScopeStep(WorkspaceLinkedField[] Fields, long Active, JsonElement Scopes, long Anchor, long Caret);
+
+        internal static bool ValidateScope(LinkedState state, WindowSelection selection)
+        {
+            var bytes = state.Metadata(selection.Start);
+            var range = new NativeRange { Start = (nuint)selection.Start, End = (nuint)selection.End };
+            var result = Native.hick_editor_validate_linked_scope(0, bytes, (nuint)bytes.Length, range, 0);
+            if (result == 0) return false;
+            Native.hick_editor_transformed_edit_release(result);
+            return true;
+        }
+
+        internal (LinkedState State, WindowSelection Selection)? StepLinkedScope(LinkedState state,
+            WindowSelection selection, bool backward)
+        {
+            var bytes = state.Metadata(selection.Start);
+            var range = new NativeRange { Start = (nuint)selection.Start, End = (nuint)selection.End };
+            var result = ReadLinkedPlan<ScopeStep>(Native.hick_editor_step_linked_fields(Handle, bytes, (nuint)bytes.Length,
+                range, backward ? -1 : 1));
+            return result is null ? null : (new LinkedState(result.Fields, result.Active, result.Scopes),
+                new WindowSelection(result.Anchor, result.Caret));
+        }
+
+        private static T? ReadLinkedPlan<T>(nint plan) where T : class
+        {
             if (plan == 0) return null;
             try
             {
                 var data = Native.hick_editor_transformed_edit_json(plan, out var length);
                 if (data == 0 || Marshal.PtrToStringUTF8(data, checked((int)length)) is not { } json) return null;
-                var result = JsonSerializer.Deserialize<TransformedEdit>(json, LinkedState.PlanJson);
-                if (result is null) return null;
-                return (new LinkedState(result.Fields, linked.Active),
-                    result.Edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(),
-                    new WindowSelection(result.Caret, result.Caret));
+                return JsonSerializer.Deserialize<T>(json, LinkedState.PlanJson);
             }
             catch (JsonException) { return null; }
             finally { Native.hick_editor_transformed_edit_release(plan); }
@@ -806,6 +840,14 @@ internal static class Native
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint hick_editor_transformed_edit_json(nint plan, out nuint length);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_step_linked_fields(SnapshotHandle snapshot, byte[] state, nuint length,
+        NativeRange range, int direction);
+
+    [DllImport(Library, EntryPoint = "hick_editor_step_linked_fields", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_validate_linked_scope(nint snapshot, byte[] state, nuint length,
+        NativeRange range, int direction);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void hick_editor_transformed_edit_release(nint plan);
@@ -1601,7 +1643,7 @@ public sealed class HickoryEditor : UserControl
 
     // Call hints can read the active end of a linked selection without
     // granting the edit authority of an ordinary collapsed caret.
-    public (long Offset, Rectangle Bounds, bool Linked)? ReadWorkspaceCaret(bool includeLinked = false)
+    public (long Offset, Rectangle Bounds, bool Linked, long Anchor)? ReadWorkspaceCaret(bool includeLinked = false)
     {
         if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
             parked is not null || pendingProjectionSelection is not null) return null;
@@ -1611,7 +1653,7 @@ public sealed class HickoryEditor : UserControl
         var local = input.GetPositionFromCharIndex(input.SelectionStart + input.SelectionLength);
         var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
         return input.ClientRectangle.IntersectsWith(bounds)
-            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField) : null;
+            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField, selected.Start) : null;
     }
 
     public void FocusWorkspaceSource() => input.Focus();
@@ -1686,7 +1728,7 @@ public sealed class HickoryEditor : UserControl
         if (fields is { Length: > 0 })
         {
             if (fields.Length > LinkedState.Limit || fields.Any(field => field.From < 0 || field.To < field.From ||
-                    field.Index < 0 || field.Id < 0 || field.Parent < 0))
+                    field.Index < 0 || field.Id < 0 || field.Parent < 0 || field.ScopeExit))
                 return false;
             var first = fields.Where(field => field.Editable && field.Index > 0).OrderBy(field => field.Index).FirstOrDefault();
             if (first.Index == 0 || first.To != selected) return false;
@@ -1697,6 +1739,35 @@ public sealed class HickoryEditor : UserControl
         if (batch is null || !batch.CanPlaceCaret(snapshot, selected)) return false;
         if (batch.Forward.Length > 0) return ApplyReplacementBatch(snapshot, batch, selection, next);
         if (next is not null && !snapshot.ValidateLinkedFields(next)) return false;
+        linked = next;
+        RevealHistorySelection(selection);
+        return true;
+    }
+
+    public string ReadWorkspaceLinkedCompletion()
+    {
+        var current = ReadWorkspaceCaret(includeLinked: true);
+        return current is { Linked: true } && linked is { } state
+            ? System.Text.Encoding.UTF8.GetString(state.Metadata(current.Value.Anchor)) : "";
+    }
+
+    public bool ContinueWorkspaceCompletion(long revision, long anchor, long caret,
+        IReadOnlyList<ReplicaSourceEdit> edits, long selected, WorkspaceLinkedField[] fields, WorkspaceLinkedCompletion metadata)
+    {
+        var current = ReadWorkspaceCaret(includeLinked: true);
+        if (revision != WorkspaceRevision || current is not { Linked: true } || current.Value.Offset != caret ||
+            current.Value.Anchor != anchor || input.ReadOnly || buffer.IsReplica || metadata.Anchor < 0 ||
+            metadata.Anchor > selected || metadata.Active <= 0 || metadata.Scopes.ValueKind != JsonValueKind.Array ||
+            edits.Count > EditorBuffer.Snapshot.MatchLimit || fields.Length is 0 or > LinkedState.Limit ||
+            fields.Any(field => field.From < 0 || field.To < field.From || field.Index < 0 || field.Id <= 0 || field.Parent < 0))
+            return false;
+        var selection = new WindowSelection(metadata.Anchor, selected);
+        var next = new LinkedState((WorkspaceLinkedField[])fields.Clone(), metadata.Active, metadata.Scopes);
+        if (!EditorBuffer.Snapshot.ValidateScope(next, selection)) return false;
+        var batch = ReplacementBatch.Prepare(snapshot, edits);
+        if (batch is null || !batch.CanPlaceCaret(snapshot, metadata.Anchor) || !batch.CanPlaceCaret(snapshot, selected)) return false;
+        if (batch.Forward.Length > 0) return ApplyReplacementBatch(snapshot, batch, selection, next);
+        if (!snapshot.ValidateLinkedFields(next)) return false;
         linked = next;
         RevealHistorySelection(selection);
         return true;
@@ -3480,6 +3551,13 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         return true;
     }
 
+    private bool HandleWorkspaceLanguageKey(Keys keys)
+    {
+        if (keys is Keys.Tab or Keys.Escape)
+            return workspaceCaretKey?.Invoke(keys) == true || HandleLinkedKey(keys);
+        return HandleLinkedKey(keys) || workspaceCaretKey?.Invoke(keys) == true;
+    }
+
     private bool HandleLinkedKey(Keys keys)
     {
         if (linked is not { } current || input.ReadOnly || input.Composing) return false;
@@ -3491,8 +3569,17 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         }
         if (keys != Keys.Tab && keys != (Keys.Shift | Keys.Tab)) return false;
         FlushPendingProjection();
-        if (!current.Contains(Selection().Range)) return false;
+        var selection = Selection();
+        if (!current.Contains(selection.Range)) return false;
         var backward = keys != Keys.Tab;
+        if (current.Scopes is { ValueKind: JsonValueKind.Array } scopes && scopes.GetArrayLength() > 0)
+        {
+            if (snapshot.StepLinkedScope(current, selection, backward) is not { } step) return false;
+            linked = step.State;
+            RevealHistorySelection(step.Selection);
+            WorkspaceCaretChanged?.Invoke();
+            return true;
+        }
         var fields = current.Fields.Where(field => field.Editable && field.Index > 0);
         var next = backward ? fields.Where(field => field.Index < current.Active).OrderByDescending(field => field.Index).FirstOrDefault()
             : fields.Where(field => field.Index > current.Active).OrderBy(field => field.Index).FirstOrDefault();
@@ -4090,8 +4177,7 @@ text back to the original source window in one transaction.
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
-            if (!owner.installing && owner.HandleLinkedKey(keys)) return true;
-            if (!owner.installing && owner.workspaceCaretKey?.Invoke(keys) == true) return true;
+            if (!owner.installing && owner.HandleWorkspaceLanguageKey(keys)) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -4209,7 +4295,7 @@ text back to the original source window in one transaction.
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.HandleLinkedKey(key | ModifierKeys) || owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) || TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }

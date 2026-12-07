@@ -351,7 +351,7 @@ public sealed class HickoryEditor : UserControl
 
     // Call hints can read the active end of a linked selection without
     // granting the edit authority of an ordinary collapsed caret.
-    public (long Offset, Rectangle Bounds, bool Linked)? ReadWorkspaceCaret(bool includeLinked = false)
+    public (long Offset, Rectangle Bounds, bool Linked, long Anchor)? ReadWorkspaceCaret(bool includeLinked = false)
     {
         if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
             parked is not null || pendingProjectionSelection is not null) return null;
@@ -361,7 +361,7 @@ public sealed class HickoryEditor : UserControl
         var local = input.GetPositionFromCharIndex(input.SelectionStart + input.SelectionLength);
         var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
         return input.ClientRectangle.IntersectsWith(bounds)
-            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField) : null;
+            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField, selected.Start) : null;
     }
 
     public void FocusWorkspaceSource() => input.Focus();
@@ -436,7 +436,7 @@ public sealed class HickoryEditor : UserControl
         if (fields is { Length: > 0 })
         {
             if (fields.Length > LinkedState.Limit || fields.Any(field => field.From < 0 || field.To < field.From ||
-                    field.Index < 0 || field.Id < 0 || field.Parent < 0))
+                    field.Index < 0 || field.Id < 0 || field.Parent < 0 || field.ScopeExit))
                 return false;
             var first = fields.Where(field => field.Editable && field.Index > 0).OrderBy(field => field.Index).FirstOrDefault();
             if (first.Index == 0 || first.To != selected) return false;
@@ -447,6 +447,35 @@ public sealed class HickoryEditor : UserControl
         if (batch is null || !batch.CanPlaceCaret(snapshot, selected)) return false;
         if (batch.Forward.Length > 0) return ApplyReplacementBatch(snapshot, batch, selection, next);
         if (next is not null && !snapshot.ValidateLinkedFields(next)) return false;
+        linked = next;
+        RevealHistorySelection(selection);
+        return true;
+    }
+
+    public string ReadWorkspaceLinkedCompletion()
+    {
+        var current = ReadWorkspaceCaret(includeLinked: true);
+        return current is { Linked: true } && linked is { } state
+            ? System.Text.Encoding.UTF8.GetString(state.Metadata(current.Value.Anchor)) : "";
+    }
+
+    public bool ContinueWorkspaceCompletion(long revision, long anchor, long caret,
+        IReadOnlyList<ReplicaSourceEdit> edits, long selected, WorkspaceLinkedField[] fields, WorkspaceLinkedCompletion metadata)
+    {
+        var current = ReadWorkspaceCaret(includeLinked: true);
+        if (revision != WorkspaceRevision || current is not { Linked: true } || current.Value.Offset != caret ||
+            current.Value.Anchor != anchor || input.ReadOnly || buffer.IsReplica || metadata.Anchor < 0 ||
+            metadata.Anchor > selected || metadata.Active <= 0 || metadata.Scopes.ValueKind != JsonValueKind.Array ||
+            edits.Count > EditorBuffer.Snapshot.MatchLimit || fields.Length is 0 or > LinkedState.Limit ||
+            fields.Any(field => field.From < 0 || field.To < field.From || field.Index < 0 || field.Id <= 0 || field.Parent < 0))
+            return false;
+        var selection = new WindowSelection(metadata.Anchor, selected);
+        var next = new LinkedState((WorkspaceLinkedField[])fields.Clone(), metadata.Active, metadata.Scopes);
+        if (!EditorBuffer.Snapshot.ValidateScope(next, selection)) return false;
+        var batch = ReplacementBatch.Prepare(snapshot, edits);
+        if (batch is null || !batch.CanPlaceCaret(snapshot, metadata.Anchor) || !batch.CanPlaceCaret(snapshot, selected)) return false;
+        if (batch.Forward.Length > 0) return ApplyReplacementBatch(snapshot, batch, selection, next);
+        if (!snapshot.ValidateLinkedFields(next)) return false;
         linked = next;
         RevealHistorySelection(selection);
         return true;
@@ -1744,6 +1773,13 @@ public sealed class HickoryEditor : UserControl
         return true;
     }
 
+    private bool HandleWorkspaceLanguageKey(Keys keys)
+    {
+        if (keys is Keys.Tab or Keys.Escape)
+            return workspaceCaretKey?.Invoke(keys) == true || HandleLinkedKey(keys);
+        return HandleLinkedKey(keys) || workspaceCaretKey?.Invoke(keys) == true;
+    }
+
     private bool HandleLinkedKey(Keys keys)
     {
         if (linked is not { } current || input.ReadOnly || input.Composing) return false;
@@ -1755,8 +1791,17 @@ public sealed class HickoryEditor : UserControl
         }
         if (keys != Keys.Tab && keys != (Keys.Shift | Keys.Tab)) return false;
         FlushPendingProjection();
-        if (!current.Contains(Selection().Range)) return false;
+        var selection = Selection();
+        if (!current.Contains(selection.Range)) return false;
         var backward = keys != Keys.Tab;
+        if (current.Scopes is { ValueKind: JsonValueKind.Array } scopes && scopes.GetArrayLength() > 0)
+        {
+            if (snapshot.StepLinkedScope(current, selection, backward) is not { } step) return false;
+            linked = step.State;
+            RevealHistorySelection(step.Selection);
+            WorkspaceCaretChanged?.Invoke();
+            return true;
+        }
         var fields = current.Fields.Where(field => field.Editable && field.Index > 0);
         var next = backward ? fields.Where(field => field.Index < current.Active).OrderByDescending(field => field.Index).FirstOrDefault()
             : fields.Where(field => field.Index > current.Active).OrderBy(field => field.Index).FirstOrDefault();
@@ -2185,8 +2230,7 @@ public sealed class HickoryEditor : UserControl
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
-            if (!owner.installing && owner.HandleLinkedKey(keys)) return true;
-            if (!owner.installing && owner.workspaceCaretKey?.Invoke(keys) == true) return true;
+            if (!owner.installing && owner.HandleWorkspaceLanguageKey(keys)) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -2304,7 +2348,7 @@ public sealed class HickoryEditor : UserControl
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.HandleLinkedKey(key | ModifierKeys) || owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) || TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }

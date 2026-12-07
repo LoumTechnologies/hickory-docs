@@ -767,6 +767,17 @@ unsafe extern "C" fn hick_editor_plan_linked_edit_v2(
 struct TransformedPlan(Vec<u8>);
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_step_linked_fields(
+    source: *const Snapshot, state: *const u8, len: usize, range: HickEditorRange, direction: i32,
+) -> *mut TransformedPlan {
+    let source = unsafe { source.as_ref() };
+    if direction != 0 && source.is_none() { return ptr::null_mut(); }
+    let Some(state) = (unsafe { utf8(state, len) }) else { return ptr::null_mut() };
+    crate::linked_fields::computed::step(source, state.as_bytes(), range.start, range.end, direction)
+        .map_or(ptr::null_mut(), |result| Box::into_raw(Box::new(TransformedPlan(result))))
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_validate_transformed_fields(
     base: *const Snapshot, input: *const u8, len: usize, count: usize,
     fields: *const u8, fields_len: usize,
@@ -1575,6 +1586,10 @@ size_t hick_editor_plan_linked_edit_v2(const HickEditorSnapshot *base, const Hic
  * transform object in the JSON field row. The returned plan owns the bytes
  * containing ordered edits, retained fields and a UTF-16 caret. */
 typedef struct HickEditorTransformedPlan HickEditorTransformedPlan;
+/* Use direction zero with no source to validate a prospective state. Use
+ * -1 or +1 with the current snapshot for scoped Shift+Tab and Tab. */
+HickEditorTransformedPlan *hick_editor_step_linked_fields(const HickEditorSnapshot *base,
+    const uint8_t *state, size_t len, HickEditorRange range, int direction);
 bool hick_editor_validate_transformed_fields(const HickEditorSnapshot *base, const uint8_t *input,
     size_t len, size_t count, const uint8_t *fields, size_t fields_len);
 HickEditorTransformedPlan *hick_editor_plan_transformed_edit(const HickEditorSnapshot *base,

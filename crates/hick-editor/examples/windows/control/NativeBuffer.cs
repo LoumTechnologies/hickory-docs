@@ -9,14 +9,16 @@ namespace Hickory.Editor;
 
 public sealed record ReplicaSourceEdit(long Start, long End, string Text);
 public readonly record struct WorkspaceLinkedField(long From, long To, long Index, long Id = 0, long Parent = 0,
-    JsonElement? Transform = null)
+    JsonElement? Transform = null, bool ScopeExit = false)
 {
-    internal bool Editable => Transform is null || Transform.Value.ValueKind == JsonValueKind.Null;
+    internal bool Editable => !ScopeExit && (Transform is null || Transform.Value.ValueKind == JsonValueKind.Null);
 }
+
+public sealed record WorkspaceLinkedCompletion(long Anchor, long Active, JsonElement Scopes);
 
 internal readonly record struct SourceSpan(long Start, long End);
 
-internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
+internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active, JsonElement? Scopes = null)
 {
     internal const int Limit = 4096;
 
@@ -24,6 +26,10 @@ internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
         field.Editable && field.Index == Active && field.From <= range.Start && range.End <= field.To);
 
     internal static readonly JsonSerializerOptions PlanJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly JsonElement EmptyScopes = JsonSerializer.SerializeToElement(Array.Empty<int>());
+    internal byte[] Metadata(long anchor) => JsonSerializer.SerializeToUtf8Bytes(
+        new { anchor, Fields, Active, Scopes = Scopes ?? EmptyScopes }, PlanJson);
+
     internal byte[]? Programs() => Fields.All(field => field.Editable) ? null : JsonSerializer.SerializeToUtf8Bytes(Fields, PlanJson);
 
     internal NativeLinkedField[] NativeFields() => Fields.Select((field, ordinal) => new NativeLinkedField
@@ -284,7 +290,7 @@ internal sealed class EditorBuffer : IDisposable
             }
             var updated = next.Take((int)retained).Select(field => new WorkspaceLinkedField(
                 (long)field.From, (long)field.To, (long)field.Index, (long)field.Id, (long)field.Parent)).ToArray();
-            return (new LinkedState(updated, linked.Active), replacements, new WindowSelection((long)caret, (long)caret));
+            return (linked with { Fields = updated }, replacements, new WindowSelection((long)caret, (long)caret));
         }
 
         private sealed record TransformedReplacement(long From, long To, string Text);
@@ -295,16 +301,44 @@ internal sealed class EditorBuffer : IDisposable
         {
             var plan = Native.hick_editor_plan_transformed_edit(Handle, programs, (nuint)programs.Length,
                 (nuint)linked.Active, range, text, (nuint)text.Length);
+            var result = ReadLinkedPlan<TransformedEdit>(plan);
+            if (result is null) return null;
+            return (linked with { Fields = result.Fields },
+                result.Edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(),
+                new WindowSelection(result.Caret, result.Caret));
+        }
+
+        private sealed record ScopeStep(WorkspaceLinkedField[] Fields, long Active, JsonElement Scopes, long Anchor, long Caret);
+
+        internal static bool ValidateScope(LinkedState state, WindowSelection selection)
+        {
+            var bytes = state.Metadata(selection.Start);
+            var range = new NativeRange { Start = (nuint)selection.Start, End = (nuint)selection.End };
+            var result = Native.hick_editor_validate_linked_scope(0, bytes, (nuint)bytes.Length, range, 0);
+            if (result == 0) return false;
+            Native.hick_editor_transformed_edit_release(result);
+            return true;
+        }
+
+        internal (LinkedState State, WindowSelection Selection)? StepLinkedScope(LinkedState state,
+            WindowSelection selection, bool backward)
+        {
+            var bytes = state.Metadata(selection.Start);
+            var range = new NativeRange { Start = (nuint)selection.Start, End = (nuint)selection.End };
+            var result = ReadLinkedPlan<ScopeStep>(Native.hick_editor_step_linked_fields(Handle, bytes, (nuint)bytes.Length,
+                range, backward ? -1 : 1));
+            return result is null ? null : (new LinkedState(result.Fields, result.Active, result.Scopes),
+                new WindowSelection(result.Anchor, result.Caret));
+        }
+
+        private static T? ReadLinkedPlan<T>(nint plan) where T : class
+        {
             if (plan == 0) return null;
             try
             {
                 var data = Native.hick_editor_transformed_edit_json(plan, out var length);
                 if (data == 0 || Marshal.PtrToStringUTF8(data, checked((int)length)) is not { } json) return null;
-                var result = JsonSerializer.Deserialize<TransformedEdit>(json, LinkedState.PlanJson);
-                if (result is null) return null;
-                return (new LinkedState(result.Fields, linked.Active),
-                    result.Edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(),
-                    new WindowSelection(result.Caret, result.Caret));
+                return JsonSerializer.Deserialize<T>(json, LinkedState.PlanJson);
             }
             catch (JsonException) { return null; }
             finally { Native.hick_editor_transformed_edit_release(plan); }
@@ -773,6 +807,14 @@ internal static class Native
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint hick_editor_transformed_edit_json(nint plan, out nuint length);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_step_linked_fields(SnapshotHandle snapshot, byte[] state, nuint length,
+        NativeRange range, int direction);
+
+    [DllImport(Library, EntryPoint = "hick_editor_step_linked_fields", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_validate_linked_scope(nint snapshot, byte[] state, nuint length,
+        NativeRange range, int direction);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void hick_editor_transformed_edit_release(nint plan);

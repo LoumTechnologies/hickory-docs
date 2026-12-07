@@ -310,6 +310,7 @@ pub(crate) mod computed {
     pub(crate) struct Field {
         layout: LinkedField,
         program: Option<Value>,
+        scope_exit: bool,
     }
 
     const METADATA_BUDGET: usize = 2 * TEXT_BUDGET;
@@ -333,6 +334,7 @@ pub(crate) mod computed {
                         id: number(&row, "id")?,
                         parent: number(&row, "parent")?,
                     },
+                    scope_exit: row["scopeExit"].as_bool() == Some(true),
                     program: row
                         .get("transform")
                         .filter(|value| !value.is_null())
@@ -356,8 +358,8 @@ pub(crate) mod computed {
         let mut edges = 0;
         for (ordinal, field) in fields.iter().enumerate().filter(|(i, _)| keep[*i]) {
             let index = field.layout.index;
-            if index == 0 {
-                if field.program.is_some() {
+            if index == 0 || field.scope_exit {
+                if field.program.is_some() || field.layout.from != field.layout.to {
                     return None;
                 }
                 continue;
@@ -527,6 +529,7 @@ pub(crate) mod computed {
         }
         let origin = fields.iter().position(|field| {
             field.program.is_none()
+                && !field.scope_exit
                 && field.layout.index == active
                 && field.layout.from <= range.start
                 && range.end <= field.layout.to
@@ -542,7 +545,7 @@ pub(crate) mod computed {
             .enumerate()
             .map(|(i, field)| {
                 unchanged
-                    || field.layout.index == 0
+                    || field.layout.index == 0 || field.scope_exit
                     || !layout.ancestry[i]
                         .iter()
                         .any(|&ancestor| fields[ancestor].layout.index == active)
@@ -573,7 +576,7 @@ pub(crate) mod computed {
         for (i, field) in fields
             .iter()
             .enumerate()
-            .filter(|(_, field)| field.program.is_none() && field.layout.index == active)
+            .filter(|(_, field)| field.program.is_none() && !field.scope_exit && field.layout.index == active)
         {
             append(
                 &mut pieces,
@@ -643,7 +646,7 @@ pub(crate) mod computed {
                 } else if let Some((_, range)) = edit
                     .pieces
                     .iter()
-                    .rfind(|(owner, _)| fields[i].layout.index == 0 && owns(*owner, i))
+                    .rfind(|(owner, _)| (fields[i].layout.index == 0 || fields[i].scope_exit) && owns(*owner, i))
                 {
                     range.end
                 } else {
@@ -678,6 +681,7 @@ pub(crate) mod computed {
                         ..field.layout
                     },
                     program: field.program.clone(),
+                    scope_exit: field.scope_exit,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -693,16 +697,170 @@ pub(crate) mod computed {
         cut(&after, caret)?;
         base(&after, &next, &mut work)?;
 
-        let fields: Vec<_> = next.into_iter().map(|field| {
-            let LinkedField { from, to, index, id, parent } = field.layout;
-            json!({ "from": from, "to": to, "index": index, "id": id, "parent": parent, "transform": field.program })
-        }).collect();
+        let fields: Vec<_> = next.into_iter().map(write_field).collect();
         let edits: Vec<_> = edits
             .into_iter()
             .map(|edit| json!({ "from": edit.from, "to": edit.to, "text": edit.text }))
             .collect();
         serde_json::to_vec(&json!({ "fields": fields, "edits": edits, "caret": caret })).ok()
     }
+    fn write_field(field: Field) -> Value {
+        let LinkedField { from, to, index, id, parent } = field.layout;
+        json!({ "from": from, "to": to, "index": index, "id": id, "parent": parent,
+            "transform": field.program, "scopeExit": field.scope_exit })
+    }
+
+    struct Scope<'a> {
+        indices: Vec<usize>,
+        exit_index: usize,
+        exit_id: usize,
+        outer_active: usize,
+        raw: &'a Value,
+    }
+
+    fn scopes<'a>(rows: &'a [Value], fields: &[Field], active: usize) -> Option<Vec<Scope<'a>>> {
+        if rows.len() > 32 {
+            return None;
+        }
+        let number = |raw: &Value, key| usize::try_from(raw[key].as_u64()?).ok();
+        let mut scopes: Vec<Scope<'a>> = Vec::new();
+        let mut indices = BTreeSet::new();
+        for raw in rows {
+            let order = raw["order"].as_array()?;
+            let exit_index = number(raw, "exitIndex")?;
+            let exit_id = number(raw, "exitId")?;
+            let outer_active = number(raw, "outerActive")?;
+            let outer_current = number(raw, "outerCurrent")?;
+            if order.is_empty()
+                || order.len() > FIELD_LIMIT
+                || outer_active == 0
+                || !fields.iter().any(|field| {
+                    field.scope_exit && field.layout.index == exit_index && field.layout.id == exit_id
+                })
+                || !fields.iter().any(|field| {
+                    field.program.is_none()
+                        && !field.scope_exit
+                        && field.layout.index == outer_active
+                        && field.layout.id == outer_current
+                })
+                || scopes
+                    .last()
+                    .is_some_and(|scope| !scope.indices.contains(&outer_active))
+                || !indices.insert(exit_index)
+            {
+                return None;
+            }
+            let order = order
+                .iter()
+                .map(|value| usize::try_from(value.as_u64()?).ok())
+                .collect::<Option<Vec<_>>>()?;
+            if order[0] == 0
+                || *order.last()? >= exit_index
+                || order.windows(2).any(|pair| pair[0] >= pair[1])
+                || order.iter().any(|&index| !indices.insert(index))
+            {
+                return None;
+            }
+            scopes.push(Scope {
+                indices: order,
+                exit_index,
+                exit_id,
+                outer_active,
+                raw,
+            });
+        }
+        if scopes
+            .last()
+            .is_some_and(|scope| !scope.indices.contains(&active))
+            || fields.iter().any(|field| {
+                field.scope_exit
+                    != scopes
+                        .iter()
+                        .any(|scope| scope.exit_index == field.layout.index)
+            })
+        {
+            return None;
+        }
+        Some(scopes)
+    }
+
+    // Direction zero validates scoped metadata plus the selected field.
+    // Forward past the last child returns to the specific outer mirror that
+    // owned the completion. Retired stops are skipped within the active scope.
+    pub(crate) fn step(
+        source: Option<&Snapshot>,
+        state: &[u8],
+        from: usize,
+        to: usize,
+        direction: i32,
+    ) -> Option<Vec<u8>> {
+        if state.len() > METADATA_BUDGET || ![-1, 0, 1].contains(&direction) || from > to {
+            return None;
+        }
+        let raw: Value = serde_json::from_slice(state).ok()?;
+        let active = usize::try_from(raw["active"].as_u64()?).ok()?;
+        let fields = read(&serde_json::to_vec(&raw["fields"]).ok()?)?;
+        if !fields.iter().any(|field| {
+            field.program.is_none()
+                && !field.scope_exit
+                && field.layout.index == active
+                && field.layout.from <= from
+                && to <= field.layout.to
+        }) || source.is_some_and(|source| cut(source, from).is_none() || cut(source, to).is_none())
+        {
+            return None;
+        }
+        let mut scopes = scopes(raw["scopes"].as_array()?, &fields, active)?;
+        if direction == 0 {
+            return serde_json::to_vec(&raw).ok();
+        }
+        let scope = scopes.last()?;
+        let candidates = fields.iter().filter(|field| {
+            field.program.is_none() && !field.scope_exit && scope.indices.contains(&field.layout.index)
+        });
+        let next = if direction < 0 {
+            candidates
+                .filter(|field| field.layout.index < active)
+                .max_by_key(|field| (field.layout.index, std::cmp::Reverse(field.layout.from)))
+        } else {
+            candidates
+                .filter(|field| field.layout.index > active)
+                .min_by_key(|field| field.layout.index)
+        };
+        let (anchor, caret, active, fields) = if let Some(next) = next {
+            (next.layout.from, next.layout.to, next.layout.index, fields)
+        } else if direction > 0 {
+            let scope = scopes.pop()?;
+            let exit = fields
+                .iter()
+                .find(|field| field.layout.id == scope.exit_id)?
+                .layout
+                .from;
+            let retained = fields
+                .into_iter()
+                .filter(|field| {
+                    field.layout.index != scope.exit_index
+                        && !scope.indices.contains(&field.layout.index)
+                })
+                .collect();
+            (exit, exit, scope.outer_active, retained)
+        } else {
+            return None;
+        };
+        if source.is_some_and(|source| cut(source, anchor).is_none() || cut(source, caret).is_none()) {
+            return None;
+        }
+        let rows = scopes
+            .into_iter()
+            .map(|scope| scope.raw)
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&json!({
+            "anchor": anchor, "caret": caret, "active": active, "scopes": rows,
+            "fields": fields.into_iter().map(write_field).collect::<Vec<_>>(),
+        }))
+        .ok()
+    }
+
 }
 #[cfg(test)]
 mod tests {
@@ -993,6 +1151,45 @@ mod tests {
                 fields = computed::read(&serde_json::to_vec(&result["fields"]).unwrap()).unwrap();
             }
         }
+    }
+
+
+    // The exit belongs to the outer mirror where the inner completion was
+    // accepted, even if traversal subsequently selected an earlier mirror.
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn linked_field_scope_exit_restores_the_origin_mirror() {
+        use serde_json::{Value, json};
+        let source = Buffer::new("f(x,y) f(x,y) q").snapshot();
+        let field = |from, to, index, id, parent, exit| json!({
+            "from": from, "to": to, "index": index, "id": id, "parent": parent, "scopeExit": exit,
+        });
+        let mut state = json!({
+            "active": 3,
+            "fields": [
+                field(0, 6, 1, 1, 0, false), field(2, 3, 3, 2, 1, false),
+                field(4, 5, 4, 3, 1, false), field(6, 6, 5, 4, 1, true),
+                field(7, 13, 1, 5, 0, false), field(9, 10, 3, 6, 5, false),
+                field(11, 12, 4, 7, 5, false), field(13, 13, 5, 8, 5, true),
+                field(14, 15, 2, 9, 0, false), field(15, 15, 0, 10, 0, false),
+            ],
+            "scopes": [{"order": [3,4], "exitIndex": 5, "exitId": 8, "outerActive": 1, "outerCurrent": 5}],
+        });
+        let step = |state: &Value, from, to, direction| {
+            let input = serde_json::to_vec(state).unwrap();
+            computed::step(Some(&source), &input, from, to, direction)
+                .map(|result| serde_json::from_slice::<Value>(&result).unwrap())
+        };
+        assert!(step(&state, 9, 10, 0).is_some());
+        assert!(step(&state, 9, 10, -1).is_none());
+        let next = step(&state, 9, 10, 1).unwrap();
+        assert_eq!((&next["active"], &next["anchor"], &next["caret"]), (&json!(4), &json!(4), &json!(5)));
+        let exited = step(&next, 4, 5, 1).unwrap();
+        assert_eq!((&exited["active"], &exited["anchor"], &exited["caret"]), (&json!(1), &json!(13), &json!(13)));
+        assert_eq!(exited["fields"].as_array().unwrap().len(), 4);
+        assert_eq!(exited["scopes"], json!([]));
+        state["scopes"][0]["exitId"] = 6.into();
+        assert!(step(&state, 9, 10, 0).is_none());
     }
 
 }
