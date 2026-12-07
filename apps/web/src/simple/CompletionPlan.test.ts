@@ -86,7 +86,8 @@ it('passes flat mirrors and the first editable field to the native draft', () =>
   };
   const result = planDesktopCompletion('hick:///a.py', 'a.py', item, source, 0, 2, expansion, true);
   expect(result).toEqual({ edits: [{ from: 0, to: 2, text: 'value(arg, arg)' }], caret: 9, typed: '', fields: [
-    { from: 6, to: 9, index: 1 }, { from: 11, to: 14, index: 1 }, { from: 15, to: 15, index: 0 },
+    { from: 6, to: 9, index: 1, id: 1, parent: 0 }, { from: 11, to: 14, index: 1, id: 2, parent: 0 },
+    { from: 15, to: 15, index: 0, id: 3, parent: 0 },
   ] });
   // The call already opens before the selected field. The physical key
   // accepts the fields and does not insert a second parenthesis.

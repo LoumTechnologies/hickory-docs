@@ -3054,8 +3054,8 @@ bool Editor::linkedKey(const QKeyEvent& event, bool pressed) {
     if (!backward && !(event.key() == Qt::Key_Tab && event.modifiers() == Qt::NoModifier)) return false;
     const auto current = selection();
     if (!linkedContains({std::min(current.anchor, current.caret), std::max(current.anchor, current.caret)})) return false;
-    const HickEditorLinkedField* next = nullptr;
-    const HickEditorLinkedField* exit = nullptr;
+    const HickEditorLinkedFieldV2* next = nullptr;
+    const HickEditorLinkedFieldV2* exit = nullptr;
     for (const auto& field : linked_->fields) {
         if (field.index == 0) exit = &field;
         else if (backward && field.index < linked_->active && (!next || field.index > next->index)) next = &field;
@@ -3076,10 +3076,11 @@ bool Editor::editLinked(HickEditorRange range, const QString& text, Selection be
     const auto utf8 = text.toUtf8();
     auto next = std::make_shared<LinkedState>(*linked_);
     std::vector<HickEditorLinkedReplacement> mapped(next->fields.size());
-    std::size_t caret = 0;
-    const auto count = hick_editor_plan_linked_edit(snapshot_.get(), linked_->fields.data(), mapped.size(), linked_->active,
-        range, reinterpret_cast<const uint8_t*>(utf8.constData()), utf8.size(), next->fields.data(), mapped.data(), &caret);
+    std::size_t caret = 0, retained = 0;
+    const auto count = hick_editor_plan_linked_edit_v2(snapshot_.get(), linked_->fields.data(), mapped.size(), linked_->active,
+        range, reinterpret_cast<const uint8_t*>(utf8.constData()), utf8.size(), next->fields.data(), &retained, mapped.data(), &caret);
     if (!count) return false;
+    next->fields.resize(retained);
     BatchEdit batch{{}, {}, before, {caret, caret}, linked_, next};
     std::int64_t shift = 0;
     for (std::size_t i = 0; i < count; ++i) {
@@ -3105,7 +3106,7 @@ bool Editor::editLinked(HickEditorRange range, const QString& text, Selection be
 
 bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
                                       const std::vector<SourceReplacement>& edits, std::size_t selected,
-                                      const std::vector<HickEditorLinkedField>& fields) {
+                                      const std::vector<HickEditorLinkedFieldV2>& fields) {
     const auto current = workspaceCaret();
     if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
         !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
@@ -3161,11 +3162,11 @@ std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* exp
 }
 
 std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits,
-    Selection after, const std::vector<HickEditorLinkedField>& fields) const {
+    Selection after, const std::vector<HickEditorLinkedFieldV2>& fields) const {
     BatchEdit batch{{}, {}, selection(), after};
     batch.linkedBefore = linked_;
     if (!fields.empty()) {
-        const HickEditorLinkedField* first = nullptr;
+        const HickEditorLinkedFieldV2* first = nullptr;
         for (const auto& field : fields) {
             if (field.index && (!first || field.index < first->index)) first = &field;
         }
@@ -3204,12 +3205,12 @@ std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector
 }
 
 bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-                                 const std::vector<HickEditorLinkedField>& fields) {
+                                 const std::vector<HickEditorLinkedFieldV2>& fields) {
     auto prepared = prepareWorkspaceBatch(edits, after, fields);
     if (!prepared) return false;
     auto& batch = *prepared;
     if (batch.forward.empty()) {
-        if (batch.linkedAfter && !hick_editor_validate_linked_fields(snapshot_.get(), nullptr, 0, 0,
+        if (batch.linkedAfter && !hick_editor_validate_linked_fields_v2(snapshot_.get(), nullptr, 0, 0,
             fields.data(), fields.size())) return false;
         linked_ = batch.linkedAfter;
         installNearSelection(batch.after);
@@ -3287,7 +3288,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     if (!packed) return false;
     const auto& table = *packed;
     const auto* bytes = reinterpret_cast<const uint8_t*>(table.constData());
-    if (prepared && !hick_editor_validate_linked_fields(snapshot_.get(), bytes, table.size(), edits.size(),
+    if (prepared && !hick_editor_validate_linked_fields_v2(snapshot_.get(), bytes, table.size(), edits.size(),
         prepared->fields.data(), prepared->fields.size())) return false;
     const auto normalizeSelection = [&] {
         if (splitsCrlf(selected.anchor)) ++selected.anchor;

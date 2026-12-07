@@ -5952,7 +5952,22 @@ undid and redid both operations, and traversed the fields in both
 directions. The pane kept its bounds and the file retained its saved bytes.
 See `target/issue137-kde-linked/receipt.json`. The WinForms host and
 native control cross-compiled with the native editor enabled. Mounted
-Windows acceptance and nested or computed native desktop fields remain open.
+Windows acceptance and computed native desktop fields remain open.
+
+Nested placeholders in one provider completion carry their parent IDs into
+the native text engine. Edits to a child update the matching children and
+their enclosing ranges. Replacing the parent retires its old child stops.
+Undo restores the preceding field selection and the retired stops.
+
+In mounted KDE, a controlled provider completed `va` to
+`value(part arg, part arg, end)` with an import. Tab selected `[22,25)` and
+typing `x` replaced both children. Shift+Tab selected the shortened parent
+at `[17,23)`. Replacing it with `z` in both mirrors made Tab skip to `end`.
+Undo restored `part x` in both mirrors and made the child selectable again.
+Redo restored `value(z, z, end)`. The editor bounds and saved file stayed
+the same. See `target/issue137-linked-nesting/receipt.json`. Focused Rust
+and Qt checks passed, and WinForms cross-compiled. Mounted Windows and
+inserting a second completion inside an already linked field remain open.
 
 Qt and WinForms also accept an advertised punctuation key for a prepared
 linked completion. The host validates the current row, caret and source

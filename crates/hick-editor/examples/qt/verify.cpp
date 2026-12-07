@@ -119,7 +119,7 @@ void verifyWorkspaceLinkedFields() {
             "The linked fixture did not attach workspace edits.");
     const auto original = editor.captureSource();
     const std::vector<Editor::SourceReplacement> edits{{{0, 2}, QStringLiteral("value(arg, arg, end)")}};
-    const std::vector<HickEditorLinkedField> fields{{6, 9, 1}, {11, 14, 1}, {16, 19, 2}, {20, 20, 0}};
+    const std::vector<HickEditorLinkedFieldV2> fields{{6, 9, 1, 1, 0}, {11, 14, 1, 2, 0}, {16, 19, 2, 3, 0}, {20, 20, 0, 4, 0}};
     const auto exact = [&](const QByteArray& expected, std::size_t anchor, std::size_t caret) {
         const auto selected = editor.sourceSelection();
         return selected.anchor == anchor && selected.caret == caret && hick_editor_snapshot_equal_bytes(editor.captureSource().get(),

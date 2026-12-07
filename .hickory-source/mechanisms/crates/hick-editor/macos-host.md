@@ -608,44 +608,154 @@ pub(crate) unsafe extern "C" fn hick_editor_replace_utf16_many(
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn hick_editor_validate_linked_fields(
-    base: *const Snapshot, input: *const u8, len: usize, count: usize,
-    fields: *const crate::linked_fields::LinkedField, field_count: usize,
+fn flat_linked_fields(
+    fields: &[crate::linked_fields::FlatField],
+) -> Vec<crate::linked_fields::LinkedField> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(ordinal, field)| field.with_identity(ordinal + 1))
+        .collect()
+}
+
+// SAFETY: the caller retains a readable array of field_count elements.
+unsafe fn read_linked_fields<'a, T>(fields: *const T, field_count: usize) -> Option<&'a [T]> {
+    if fields.is_null() || field_count == 0 || field_count > crate::linked_fields::FIELD_LIMIT {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(fields, field_count) })
+}
+
+unsafe fn validate_linked_draft(
+    base: *const Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+    fields: &[crate::linked_fields::LinkedField],
 ) -> bool {
-    // SAFETY: the caller retains the base and both readable arrays for the call.
-    let Some(base) = (unsafe { base.as_ref() }) else { return false };
-    if fields.is_null() || field_count == 0 || field_count > crate::linked_fields::FIELD_LIMIT || count > 10_000 {
+    let Some(base) = (unsafe { base.as_ref() }) else {
+        return false;
+    };
+    if count == 0 {
+        return crate::linked_fields::fields_valid(base, fields);
+    }
+    if count > 10_000 {
         return false;
     }
-    let fields = unsafe { slice::from_raw_parts(fields, field_count) };
-    if count == 0 {
-        return crate::linked_fields::fields_valid(base, fields).is_some();
-    }
-    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else { return false };
-    let mut preview = Buffer { current: base.clone() };
+    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else {
+        return false;
+    };
+    let mut preview = Buffer {
+        current: base.clone(),
+    };
     preview.replace_many(base, edits).is_ok()
-        && crate::linked_fields::fields_valid(&preview.snapshot(), fields).is_some()
+        && crate::linked_fields::fields_valid(&preview.snapshot(), fields)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_validate_linked_fields(
+    base: *const Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+    fields: *const crate::linked_fields::FlatField,
+    field_count: usize,
+) -> bool {
+    let Some(fields) = (unsafe { read_linked_fields(fields, field_count) }) else {
+        return false;
+    };
+    unsafe { validate_linked_draft(base, input, len, count, &flat_linked_fields(fields)) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_validate_linked_fields_v2(
+    base: *const Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+    fields: *const crate::linked_fields::LinkedField,
+    field_count: usize,
+) -> bool {
+    let Some(fields) = (unsafe { read_linked_fields(fields, field_count) }) else {
+        return false;
+    };
+    unsafe { validate_linked_draft(base, input, len, count, fields) }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_plan_linked_edit(
-    base: *const Snapshot, fields: *const crate::linked_fields::LinkedField, field_count: usize,
-    active: usize, range: HickEditorRange, input: *const u8, len: usize,
-    next: *mut crate::linked_fields::LinkedField, edits: *mut crate::linked_fields::LinkedReplacement,
+    base: *const Snapshot,
+    fields: *const crate::linked_fields::FlatField,
+    field_count: usize,
+    active: usize,
+    range: HickEditorRange,
+    input: *const u8,
+    len: usize,
+    next: *mut crate::linked_fields::FlatField,
+    edits: *mut crate::linked_fields::LinkedReplacement,
     caret: *mut usize,
 ) -> usize {
-    // SAFETY: the caller retains the base and all buffers. The writable arrays
-    // are disjoint from the inputs and each hold at least field_count records.
-    let (Some(base), Some(text)) = (unsafe { base.as_ref() }, unsafe { utf8(input, len) }) else { return 0 };
-    if fields.is_null() || field_count == 0 || field_count > crate::linked_fields::FIELD_LIMIT ||
-        next.is_null() || edits.is_null() || caret.is_null() {
+    let (Some(base), Some(text), Some(fields)) = (
+        unsafe { base.as_ref() },
+        unsafe { utf8(input, len) },
+        unsafe { read_linked_fields(fields, field_count) },
+    ) else {
+        return 0;
+    };
+    if next.is_null() || edits.is_null() || caret.is_null() {
         return 0;
     }
-    let fields = unsafe { slice::from_raw_parts(fields, field_count) };
-    let Some(plan) = crate::linked_fields::plan(base, fields, active, range.start..range.end, text) else { return 0 };
+    let fields = flat_linked_fields(fields);
+    let Some(plan) =
+        crate::linked_fields::plan(base, &fields, active, range.start..range.end, text)
+    else {
+        return 0;
+    };
+    // Flat fields have no descendants to retire. The published ABI retains
+    // its original record layout and writes exactly one next row per input.
+    unsafe {
+        for (ordinal, field) in plan.fields.into_iter().enumerate() {
+            next.add(ordinal).write(field.into());
+        }
+        ptr::copy_nonoverlapping(plan.edits.as_ptr(), edits, plan.edits.len());
+        caret.write(plan.caret);
+    }
+    plan.edits.len()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_plan_linked_edit_v2(
+    base: *const Snapshot,
+    fields: *const crate::linked_fields::LinkedField,
+    field_count: usize,
+    active: usize,
+    range: HickEditorRange,
+    input: *const u8,
+    len: usize,
+    next: *mut crate::linked_fields::LinkedField,
+    next_count: *mut usize,
+    edits: *mut crate::linked_fields::LinkedReplacement,
+    caret: *mut usize,
+) -> usize {
+    let (Some(base), Some(text), Some(fields)) = (
+        unsafe { base.as_ref() },
+        unsafe { utf8(input, len) },
+        unsafe { read_linked_fields(fields, field_count) },
+    ) else {
+        return 0;
+    };
+    if next.is_null() || next_count.is_null() || edits.is_null() || caret.is_null() {
+        return 0;
+    }
+    let Some(plan) = crate::linked_fields::plan(base, fields, active, range.start..range.end, text)
+    else {
+        return 0;
+    };
+    // The caller supplies two disjoint writable arrays, each with room for
+    // field_count records. The plan can retire fields and never creates any.
     unsafe {
         ptr::copy_nonoverlapping(plan.fields.as_ptr(), next, plan.fields.len());
+        next_count.write(plan.fields.len());
         ptr::copy_nonoverlapping(plan.edits.as_ptr(), edits, plan.edits.len());
         caret.write(plan.caret);
     }
@@ -680,6 +790,121 @@ split pairs and shifts before later pairs must never use an invalid vector.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_field_abis_keep_flat_layout_and_return_the_nested_field_count() {
+        use crate::linked_fields::{FlatField, LinkedField, LinkedReplacement};
+        let source = Buffer::new("arg").snapshot();
+        let edit = || HickEditorRange { start: 0, end: 3 };
+        let text = b"x";
+        let flat = [
+            FlatField {
+                from: 0,
+                to: 3,
+                index: 1,
+            },
+            FlatField {
+                from: 3,
+                to: 3,
+                index: 0,
+            },
+        ];
+        let mut updated = flat;
+        let mut edits = [LinkedReplacement {
+            from: 0,
+            to: 0,
+            copies: 0,
+        }; 3];
+        let mut caret = usize::MAX;
+        // SAFETY: all input and output arrays are live, correctly laid out and disjoint.
+        unsafe {
+            assert!(hick_editor_validate_linked_fields(
+                &source,
+                ptr::null(),
+                0,
+                0,
+                flat.as_ptr(),
+                flat.len()
+            ));
+            assert_eq!(
+                hick_editor_plan_linked_edit(
+                    &source,
+                    flat.as_ptr(),
+                    flat.len(),
+                    1,
+                    edit(),
+                    text.as_ptr(),
+                    text.len(),
+                    updated.as_mut_ptr(),
+                    edits.as_mut_ptr(),
+                    &mut caret
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            updated,
+            [
+                FlatField {
+                    from: 0,
+                    to: 1,
+                    index: 1
+                },
+                FlatField {
+                    from: 1,
+                    to: 1,
+                    index: 0
+                }
+            ]
+        );
+        assert_eq!(caret, 1);
+
+        let nested = [
+            flat[0].with_identity(1),
+            LinkedField {
+                from: 0,
+                to: 3,
+                index: 2,
+                id: 2,
+                parent: 1,
+            },
+            flat[1].with_identity(3),
+        ];
+        let mut next = nested;
+        let mut retained = usize::MAX;
+        // SAFETY: as above, with separate space for the surviving row count.
+        unsafe {
+            assert!(hick_editor_validate_linked_fields_v2(
+                &source,
+                ptr::null(),
+                0,
+                0,
+                nested.as_ptr(),
+                nested.len()
+            ));
+            assert_eq!(
+                hick_editor_plan_linked_edit_v2(
+                    &source,
+                    nested.as_ptr(),
+                    nested.len(),
+                    1,
+                    edit(),
+                    text.as_ptr(),
+                    text.len(),
+                    next.as_mut_ptr(),
+                    &mut retained,
+                    edits.as_mut_ptr(),
+                    &mut caret
+                ),
+                1
+            );
+        }
+        assert_eq!(retained, 2);
+        assert_eq!(
+            next[..retained],
+            [updated[0].with_identity(1), updated[1].with_identity(3)]
+        );
+    }
 
     #[test]
     fn packed_utf16_batch_commits_once_and_rejects_invalid_or_stale_ranges() {
@@ -1291,6 +1516,17 @@ bool hick_editor_validate_linked_fields(const HickEditorSnapshot *base, const ui
 size_t hick_editor_plan_linked_edit(const HickEditorSnapshot *base, const HickEditorLinkedField *fields,
     size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
     HickEditorLinkedField *next, HickEditorLinkedReplacement *edits, size_t *caret);
+
+/* Nested fields use nonzero occurrence IDs. A parent of zero denotes a root
+ * field. Every parent ID must refer to a containing field. Siblings are in
+ * source order, with empty siblings in declaration order. A successful plan
+ * writes next_count because replacing a parent can retire descendants. */
+typedef struct HickEditorLinkedFieldV2 { size_t from, to, index, id, parent; } HickEditorLinkedFieldV2;
+bool hick_editor_validate_linked_fields_v2(const HickEditorSnapshot *base, const uint8_t *input,
+    size_t len, size_t count, const HickEditorLinkedFieldV2 *fields, size_t field_count);
+size_t hick_editor_plan_linked_edit_v2(const HickEditorSnapshot *base, const HickEditorLinkedFieldV2 *fields,
+    size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
+    HickEditorLinkedFieldV2 *next, size_t *next_count, HickEditorLinkedReplacement *edits, size_t *caret);
 
 /* These exports require Cargo features ffi and markdown. The UTF-8 JSON
  * byte slice belongs to the returned table index until it is closed. */

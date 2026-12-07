@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Hickory.Editor;
 
 public sealed record ReplicaSourceEdit(long Start, long End, string Text);
-public readonly record struct WorkspaceLinkedField(long From, long To, long Index);
+public readonly record struct WorkspaceLinkedField(long From, long To, long Index, long Id = 0, long Parent = 0);
 
 internal readonly record struct SourceSpan(long Start, long End);
 
@@ -19,8 +19,11 @@ internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
     internal bool Contains(SourceSpan range) => Fields.Any(field =>
         field.Index == Active && field.From <= range.Start && range.End <= field.To);
 
-    internal NativeLinkedField[] NativeFields() => Fields.Select(field => new NativeLinkedField
-        { From = (nuint)field.From, To = (nuint)field.To, Index = (nuint)field.Index }).ToArray();
+    internal NativeLinkedField[] NativeFields() => Fields.Select((field, ordinal) => new NativeLinkedField
+    {
+        From = (nuint)field.From, To = (nuint)field.To, Index = (nuint)field.Index,
+        Id = (nuint)(field.Id == 0 ? ordinal + 1 : field.Id), Parent = (nuint)field.Parent,
+    }).ToArray();
 }
 
 internal sealed class EditorBuffer : IDisposable
@@ -246,7 +249,7 @@ internal sealed class EditorBuffer : IDisposable
         internal bool ValidateLinkedFields(LinkedState linked, byte[]? packed = null, nuint length = 0, nuint count = 0)
         {
             var fields = linked.NativeFields();
-            return Native.hick_editor_validate_linked_fields(Handle, packed, length, count, fields, (nuint)fields.Length);
+            return Native.hick_editor_validate_linked_fields_v2(Handle, packed, length, count, fields, (nuint)fields.Length);
         }
 
         internal (LinkedState Next, ReplicaSourceEdit[] Edits, WindowSelection Selection)? PlanLinkedEdit(
@@ -259,9 +262,9 @@ internal sealed class EditorBuffer : IDisposable
             var next = new NativeLinkedField[fields.Length];
             var edits = new NativeLinkedReplacement[fields.Length];
             var bounds = new NativeRange { Start = (nuint)range.Start, End = (nuint)range.End };
-            var count = Native.hick_editor_plan_linked_edit(Handle, fields, (nuint)fields.Length, (nuint)linked.Active,
-                bounds, utf8, (nuint)utf8.Length, next, edits, out var caret);
-            if (count == 0 || count > (nuint)fields.Length) return null;
+            var count = Native.hick_editor_plan_linked_edit_v2(Handle, fields, (nuint)fields.Length, (nuint)linked.Active,
+                bounds, utf8, (nuint)utf8.Length, next, out var retained, edits, out var caret);
+            if (count == 0 || count > (nuint)fields.Length || retained > (nuint)fields.Length) return null;
             var replacements = new ReplicaSourceEdit[(int)count];
             for (var index = 0; index < replacements.Length; index++)
             {
@@ -269,7 +272,8 @@ internal sealed class EditorBuffer : IDisposable
                 var inserted = edit.Copies == 1 ? text : string.Concat(Enumerable.Repeat(text, (int)edit.Copies));
                 replacements[index] = new((long)edit.From, (long)edit.To, inserted);
             }
-            var updated = next.Select(field => new WorkspaceLinkedField((long)field.From, (long)field.To, (long)field.Index)).ToArray();
+            var updated = next.Take((int)retained).Select(field => new WorkspaceLinkedField(
+                (long)field.From, (long)field.To, (long)field.Index, (long)field.Id, (long)field.Parent)).ToArray();
             return (new LinkedState(updated, linked.Active), replacements, new WindowSelection((long)caret, (long)caret));
         }
 
@@ -579,7 +583,7 @@ internal struct NativeWrapRow
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct NativeLinkedField { internal nuint From, To, Index; }
+internal struct NativeLinkedField { internal nuint From, To, Index, Id, Parent; }
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeLinkedReplacement { internal nuint From, To, Copies; }
@@ -717,13 +721,13 @@ internal static class Native
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
-    internal static extern bool hick_editor_validate_linked_fields(SnapshotHandle snapshot,
+    internal static extern bool hick_editor_validate_linked_fields_v2(SnapshotHandle snapshot,
         byte[]? packed, nuint length, nuint count, NativeLinkedField[] fields, nuint fieldCount);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern nuint hick_editor_plan_linked_edit(SnapshotHandle snapshot, NativeLinkedField[] fields,
+    internal static extern nuint hick_editor_plan_linked_edit_v2(SnapshotHandle snapshot, NativeLinkedField[] fields,
         nuint fieldCount, nuint active, NativeRange range, byte[] text, nuint length,
-        [Out] NativeLinkedField[] next, [Out] NativeLinkedReplacement[] edits, out nuint caret);
+        [Out] NativeLinkedField[] next, out nuint retained, [Out] NativeLinkedReplacement[] edits, out nuint caret);
 }
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {

@@ -124,6 +124,17 @@ size_t hick_editor_plan_linked_edit(const HickEditorSnapshot *base, const HickEd
     size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
     HickEditorLinkedField *next, HickEditorLinkedReplacement *edits, size_t *caret);
 
+/* Nested fields use nonzero occurrence IDs. A parent of zero denotes a root
+ * field. Every parent ID must refer to a containing field. Siblings are in
+ * source order, with empty siblings in declaration order. A successful plan
+ * writes next_count because replacing a parent can retire descendants. */
+typedef struct HickEditorLinkedFieldV2 { size_t from, to, index, id, parent; } HickEditorLinkedFieldV2;
+bool hick_editor_validate_linked_fields_v2(const HickEditorSnapshot *base, const uint8_t *input,
+    size_t len, size_t count, const HickEditorLinkedFieldV2 *fields, size_t field_count);
+size_t hick_editor_plan_linked_edit_v2(const HickEditorSnapshot *base, const HickEditorLinkedFieldV2 *fields,
+    size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
+    HickEditorLinkedFieldV2 *next, size_t *next_count, HickEditorLinkedReplacement *edits, size_t *caret);
+
 /* These exports require Cargo features ffi and markdown. The UTF-8 JSON
  * byte slice belongs to the returned table index until it is closed. */
 typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;
