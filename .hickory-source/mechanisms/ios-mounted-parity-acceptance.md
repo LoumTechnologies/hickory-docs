@@ -475,6 +475,15 @@ extension UIKitParityAcceptanceTests {
             }
             // Let SwiftUI retain the collapsed initial input as its prior revision.
             try await Task.sleep(for: .milliseconds(85))
+            // The fixture deletion can run before the hosted window takes key focus.
+            // Establish the same responder and selection before the actual typing.
+            try await mounted.wait(language + " seeded editor did not take focus") {
+                guard editor.window === mounted.window, buffer.sourceEditorState?()?.identity == identity,
+                      buffer.sourceEditorState?()?.selection == startCaret else { return false }
+                if !mounted.window.isKeyWindow { mounted.window.makeKey() }
+                if !editor.isFirstResponder { _ = editor.becomeFirstResponder() }
+                return editor.isFirstResponder && buffer.mobileCaretFrame?() != nil
+            }
             if !fixture.trigger.isEmpty {
                 editor.insertText(fixture.trigger)
                 try await mounted.wait(language + " trigger did not open the popup", details: {
@@ -568,15 +577,17 @@ extension UIKitParityAcceptanceTests {
                 XCTFail("\(language) after key: \(String(reflecting: buffer.text)) · \(service.completionNotice)")
                 throw error
             }
+            let afterTab = editor.contentOffset
             XCTAssertTrue(buffer.undoSource?() == true, language)
             XCTAssertEqual(buffer.text, typed, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret, language)
+            let afterUndo = editor.contentOffset
             XCTAssertTrue(buffer.redoSource?() == true, language)
             XCTAssertEqual(buffer.text, fixture.source, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.selection, acceptedCaret, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity, language)
             XCTAssertEqual(editor.frame, frame, language)
-            XCTAssertEqual(editor.contentOffset, scroll, language)
+            XCTAssertEqual(editor.contentOffset, scroll, "\(language): after Tab \(afterTab), after Undo \(afterUndo)")
             XCTAssertTrue(editor.isFirstResponder, language)
             let saved = try await engine.file(file)
             XCTAssertEqual(saved.content, fixture.source, language)
@@ -4651,6 +4662,11 @@ place. Reopen the list, select the last row and verify Tab applies that row as
 one undoable edit. Hold documentation for the second row while the last row's
 documentation arrives, then release the old reply. Compare the attached images
 to confirm scroll, highlight and documentation agree before and after release.
+Add `--completion-layout nested` or `--completion-layout assembled` to
+run the same gestures inside authored Markdown. Give UIKit the authored
+offset and the child the projected Python profile. The host checks the
+provider’s position, the original Markdown bytes and the absence of a
+materialized Python output.
 
 Run `--workflow installed-completions` to exercise the same mounted input and
 history with basedpyright, SourceKit-LSP, TypeScript Language Server, csharp-ls
@@ -5343,12 +5359,14 @@ def collect_coverage_fixture(origin, case='test_app.py::test_reading'):
     raise RuntimeError("The owned collector run did not finish.")
 
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None,
-                     completion_languages=INSTALLED_COMPLETION_LANGUAGES):
+                     completion_languages=INSTALLED_COMPLETION_LANGUAGES, completion_layout=None):
     workspace.mkdir()
     if workflow in COMPLETION_WORKFLOWS:
         routed = load_script('test-source-completion-browser')
         folder = workspace.parent
-        if workflow == 'completion-selection':
+        if workflow == 'completion-selection' and completion_layout:
+            cases, servers, _ = routed.authored_completion_fixtures(workspace, folder, completion_layout)
+        elif workflow == 'completion-selection':
             cases, servers, _ = routed.completion_selection_fixtures(workspace, folder)
         elif workflow in CONTROLLED_COMPLETION_WORKFLOWS:
             cases, servers, _ = routed.routed_fixtures(workspace, folder)
@@ -5523,7 +5541,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
 
 def run_workflow(workflow, device, seed, temporary_device, candidate, derived, destination,
                  python_env, slow_debug, receipt, recorded_fixtures=None, rust_editor=False,
-                 completion_languages=INSTALLED_COMPLETION_LANGUAGES):
+                 completion_languages=INSTALLED_COMPLETION_LANGUAGES, completion_layout=None):
     fixture = load_script('test-simple-browser')
     method, markers = WORKFLOWS[workflow]
     taps = workflow_target(workflow) == RECORDED_RUN_TARGET
@@ -5542,7 +5560,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             environment['PYTHONPATH'] = os.pathsep.join(paths)
         else:
             files, sentinel = prepare_workflow(workflow, workspace, python_env, slow_debug,
-                                               recorded_fixtures, completion_languages)
+                                               recorded_fixtures, completion_languages, completion_layout)
         recorded = workflow in RECORDED_FILES or workflow in RECORDED_CONSTRUCTION_SIDES
         if workflow in ('recorded-debug', 'recorded-run') or workflow in RECORDED_DEBUG_UI_SIDES:
             environment['PATH'] = str(python_env.resolve()/'bin') + os.pathsep + environment['PATH']
@@ -5572,7 +5590,9 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
         if workflow in COMPLETION_WORKFLOWS:
-            metadata['HICKORY_IOS_ROUTED_PROFILES'] = (folder/'routes.json').read_text()
+            routed = load_script('test-source-completion-browser')
+            profiles = routed.completion_profiles_path(folder)
+            metadata['HICKORY_IOS_ROUTED_PROFILES'] = profiles.read_text()
             metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow == 'completion-selection':
             metadata['HICKORY_IOS_COMPLETION_GATE'] = cleanup.enter_context(fixture_gate(
@@ -5732,11 +5752,10 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     'physical_input_verified': False, 'accessibility_verified': False,
                 }
                 if workflow in COMPLETION_WORKFLOWS:
-                    cases = json.loads((folder/'routes.json').read_text())
+                    cases = json.loads(profiles.read_text())
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
-                    routed = load_script('test-source-completion-browser')
                     if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
                         wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
                     else:
@@ -5751,6 +5770,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
                     if workflow == 'completion-selection':
+                        payload['completion_layout'] = completion_layout or 'plain'
                         payload['documentation_reply_order'] = routed.verify_documentation_reply_order(wire)
                         payload['mounted_popup_navigation_verified'] = True
                 if workflow == 'proposal-save':
@@ -6052,6 +6072,8 @@ def main():
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
  parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
                      help='Run selected installed completion fixtures')
+ parser.add_argument('--completion-layout', choices=('nested', 'assembled'),
+                     help='Run the selected completion gestures in authored Markdown')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')
  parser.add_argument('--receipt-dir', type=Path, help='Create a new directory for this run and its lifecycle receipt')
@@ -6060,6 +6082,8 @@ def main():
  args=parser.parse_args()
  if args.completion_language and 'installed-completions' not in (args.workflow or []):
   parser.error('--completion-language requires --workflow installed-completions')
+ if args.completion_layout and 'completion-selection' not in (args.workflow or []):
+  parser.error('--completion-layout requires --workflow completion-selection')
  if args.appkit_startup or args.appkit_startup_authority:
   if args.device or args.build or args.boot or args.temporary_device or args.workflow or args.slow_debug or args.rust_editor or not args.receipt_dir:
    parser.error('AppKit startup cases require --receipt-dir and no simulator options')
@@ -6137,7 +6161,8 @@ def main():
     require_space(args.minimum_free_mib)
     run_workflow(workflow, device, args.device, owned_device is not None, candidates[workflow_target(workflow)][0], derived,
                  destination, args.python_env, args.slow_debug, receipt, args.recorded_fixtures, args.rust_editor,
-                 tuple(dict.fromkeys(args.completion_language or INSTALLED_COMPLETION_LANGUAGES)))
+                 tuple(dict.fromkeys(args.completion_language or INSTALLED_COMPLETION_LANGUAGES)),
+                 args.completion_layout)
    except (AssertionError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
     print(f'FAIL mounted UIKit {workflow}: {error}', flush=True)
     failures.append(workflow)

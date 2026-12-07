@@ -250,14 +250,15 @@ def completion_selection_fixtures(root, folder):
     return cases, servers, events
 
 
-def authored_completion_fixtures(root, folder, layout):
+def authored_completion_fixtures(root, folder, layout, *, ascii_only=False):
     cases, servers, events = completion_selection_fixtures(root, folder)
     case = cases["python"]
     output = case["path"]
     body = case["source"]
     # Only the Markdown owns these bytes. The engine opens an in-memory child.
     (root / output).unlink()
-    heading = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Café 🐝\n\nRead about priceCents.\n\n'
+    title = "Notebook" if ascii_only else "Café 🐝"
+    heading = f'<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# {title}\n\nRead about priceCents.\n\n'
     if layout == "nested":
         source = (heading + '<h:file path="outer.txt">\nOuter text.\n'
                   + f'<h:file path="{output}">\n' + body + '</h:file>\n'
@@ -277,6 +278,11 @@ def authored_completion_fixtures(root, folder, layout):
     }
     (folder / "authored-routes.json").write_text(json.dumps(cases))
     return cases, servers, events
+
+
+def completion_profiles_path(folder):
+    authored = folder / "authored-routes.json"
+    return authored if authored.exists() else folder / "routes.json"
 
 
 def verify_documentation_reply_order(observed):
@@ -311,8 +317,7 @@ def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installe
                    "HICKORY_EDITOR_COLLABORATION": "0",
                    "HICKORY_MAC_ROUTED_INSTALLED": str(int(installed is not None)),
                    "HICKORY_MAC_ROUTED_ENGINE": origin,
-                   "HICKORY_MAC_ROUTED_CASES": str(folder / (
-                       "authored-routes.json" if (folder / "authored-routes.json").exists() else "routes.json")),
+                   "HICKORY_MAC_ROUTED_CASES": str(completion_profiles_path(folder)),
                    "HICKORY_MAC_ROUTED_RECEIPT": str(receipt_path)}
     if not environment.get("DEVELOPER_DIR"):
         environment["DEVELOPER_DIR"] = subprocess.check_output(
@@ -859,7 +864,8 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             assert events.read_text() == installed_provider["server"]
             assert (root / case["path"]).read_bytes() == source.encode()
             provider = {"provider": installed_provider}
-        print(json.dumps({"language": language, "rust": rust, "key": key, **provider, **documentation,
+        print(json.dumps({"language": language, "rust": rust, "key": key,
+                          "layout": case.get("layout", "plain"), **provider, **documentation,
                           "typed": typed, "accepted": source, "selection": [end, end],
                           "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
         if installed_provider is not None and language == "python":
@@ -985,7 +991,8 @@ def main():
         mac_providers = None
         events = None
         if authored_layout:
-            cases, servers, events = authored_completion_fixtures(root, folder, authored_layout)
+            cases, servers, events = authored_completion_fixtures(root, folder, authored_layout,
+                                                               ascii_only=android_routed)
         elif mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:

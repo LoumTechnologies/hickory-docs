@@ -8933,7 +8933,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     @discardableResult
     public func replaceBatch(
         _ edits: [EditorReplacement], in source: RustEditorSnapshot, selection: NSRange? = nil,
-        onReplay: ((Bool) -> Void)? = nil
+        keepingViewport: Bool = false, onReplay: ((Bool) -> Void)? = nil
     ) -> Bool {
         guard !installing, !input.hasMarkedInput, editingAllowed, source.matches(base), !edits.isEmpty else { return false }
         var forward: [EditorReplacement] = [], inverse: [EditorReplacement] = []
@@ -8953,14 +8953,15 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         guard let first = inverse.first else { return selection.map(showSelection) ?? true }
         let before = sourceSelection
         return commitBatch(forward, selecting: selection ?? NSRange(location: first.range.upperBound, length: 0),
-                           advancePastCRLF: selection == nil) { after in
+                           advancePastCRLF: selection == nil, keepingViewport: keepingViewport) { after in
             self.recordLocalHistory(.batch(SourceBatch(forward: forward, inverse: inverse, before: before, after: after,
-                                                      onReplay: onReplay)))
+                                                      keepsViewport: keepingViewport, onReplay: onReplay)))
         }
     }
 
     private func commitBatch(_ edits: [EditorReplacement], selecting preferred: NSRange,
-                             advancePastCRLF: Bool = false, record: (NSRange) -> Void) -> Bool {
+                             advancePastCRLF: Bool = false, keepingViewport: Bool = false,
+                             record: (NSRange) -> Void) -> Bool {
         // A temporary plain document shares this snapshot's rope. Determine the
         // new window and selection before publishing any edit to the live document.
         guard let plan = RustEditorDocument(snapshot: base), plan.replace(edits, in: plan.snapshot()) != nil else { return false }
@@ -8974,6 +8975,10 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
               Self.isWindowBoundary(NSMaxRange(selection), in: preview) else { return false }
         let target = selection.length > Self.maximumUnits ? NSRange(location: selection.location, length: 0) : selection
         guard let window = Self.window(around: target, in: preview) else { return false }
+        let anchor = keepingViewport ? replacementViewport(edits, in: preview, from: viewportSeek) : nil
+        let visibleAnchor: ViewportAnchor? = anchor.flatMap {
+            (window.start...(window.start + window.text.utf16.count)).contains($0.offset) ? $0 : nil
+        }
 
         #if HICKORY_EDITOR_COLLABORATION
         let update: Data
@@ -8992,8 +8997,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         base = snapshot
         origin = window.start
         text = window.text
-        installText(selection: selection)
-        if selection.length <= Self.maximumUnits { revealInputSelection(selection) }
+        installText(selection: selection, anchor: visibleAnchor, explicitSeek: visibleAnchor != nil)
+        if visibleAnchor == nil, selection.length <= Self.maximumUnits { revealInputSelection(selection) }
         didEdit?(base, selection)
         #if HICKORY_EDITOR_COLLABORATION
         if !update.isEmpty {
@@ -9029,6 +9034,22 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         return true
     }
 
+    private func replacementViewport(_ edits: [EditorReplacement], in preview: RustEditorSnapshot,
+                                     from retained: ViewportAnchor? = nil) -> ViewportAnchor? {
+        guard let old = retained ?? viewportAnchor() else { return nil }
+        var offset = old.offset
+        for edit in edits {
+            if old.offset >= edit.range.upperBound {
+                offset += edit.text.utf16.count - edit.range.count
+            } else {
+                if old.offset > edit.range.lowerBound { offset -= old.offset - edit.range.lowerBound }
+                break
+            }
+        }
+        if !Self.isWindowBoundary(offset, in: preview) { offset -= 1 }
+        return ViewportAnchor(offset: offset, displacement: old.displacement)
+    }
+
     private func replacementWindow(_ range: Range<Int>, with replacement: String,
                                    selection: NSRange, keepingViewport: Bool,
                                    retainingMountedWindow: Bool = false) -> (start: Int, text: String, anchor: ViewportAnchor?)? {
@@ -9037,14 +9058,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
               selection.length <= preview.length - selection.location,
               Self.isWindowBoundary(selection.location, in: preview),
               Self.isWindowBoundary(NSMaxRange(selection), in: preview) else { return nil }
-        let anchor = (keepingViewport ? viewportAnchor() : nil).map { old in
-            let delta = replacement.utf16.count - range.count
-            var offset = old.offset
-            if offset >= range.upperBound { offset += delta }
-            else if offset > range.lowerBound { offset = range.lowerBound }
-            if !Self.isWindowBoundary(offset, in: preview) { offset -= 1 }
-            return ViewportAnchor(offset: offset, displacement: old.displacement)
-        }
+        let anchor = keepingViewport ? replacementViewport([EditorReplacement(range: range, text: replacement)], in: preview) : nil
         let boundedSelection = selection.length > Self.maximumUnits ? NSRange(location: selection.location, length: 0) : selection
         let target = anchor.map { NSRange(location: $0.offset, length: 0) } ?? boundedSelection
         if retainingMountedWindow, mountedSourceRange.lowerBound <= range.lowerBound,
@@ -9616,6 +9630,12 @@ live edit. Local history records the old text at each replaced range and
 replays those ranges together. A live room submits the batch and its Undo
 through the replica as single operations.
 
+Completion batches carry the current top source anchor through the edits.
+Store that choice with native history so Undo and Redo retain the viewport.
+Keep the anchor through late TextKit and inline layout updates until the
+next scroll gesture or editor input. The mounted window includes the resulting caret. When it cannot include
+the old anchor, reveal the resulting selection.
+
 <host:copy id="editor-swiftui-uikit-edits">
     fileprivate var editingAllowed: Bool {
         #if HICKORY_EDITOR_COLLABORATION
@@ -9822,6 +9842,7 @@ through the replica as single operations.
         let inverse: [EditorReplacement]
         let before: NSRange
         let after: NSRange
+        let keepsViewport: Bool
         let onReplay: ((Bool) -> Void)?
     }
 
@@ -9876,7 +9897,8 @@ through the replica as single operations.
             guard zip(edits, expected).allSatisfy({ edit, prior in
                 current.string(in: edit.range)?.utf8.elementsEqual(prior.text.utf8) == true
             }) else { return }
-            if commitBatch(edits, selecting: redo ? batch.after : batch.before, record: { _ in
+            if commitBatch(edits, selecting: redo ? batch.after : batch.before,
+                           keepingViewport: batch.keepsViewport, record: { _ in
                 self.moveHistory(entry, redo: redo)
             }) {
                 batch.onReplay?(redo)

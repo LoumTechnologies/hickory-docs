@@ -5389,6 +5389,10 @@ text, then use the original source range to prepare the mirror edits before
 admitting any of them to Rust. UIKit keeps its input focus and the source
 selection moves through the existing snippet controller.
 
+Apply completion and its history through the viewport-preserving native
+batch. The popup leaves the reader's visible source in place when the
+replacement changes wrapped line heights.
+
 <ui:copy id="simple-ios-rust-workspace-editor">
 #if os(iOS) && HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
 import HickoryRustEditor
@@ -5696,7 +5700,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             let after = draft.plan.patches.first?.after ?? draft.before
             let snippet = draft.continuing ?? beginSnippet(after, fields: draft.fields)
             if snippet == nil && draft.fields.contains(where: { $0.index > 0 }) { return false }
-            return self.commitSourceDraft(draft.plan, before: draft.before, selection: selected, session: snippet)
+            return self.commitSourceDraft(draft.plan, before: draft.before, selection: selected, session: snippet,
+                                          keepingViewport: true)
         }
         buffer.snippets.commit = { [weak self] input, before in
             guard let self, let buffer = self.buffer,
@@ -5718,7 +5723,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
     }
 
-    private func commitSourceDraft(_ plan: ChangePlan, before: String, selection: NSRange, session: SnippetSession?) -> Bool {
+    private func commitSourceDraft(_ plan: ChangePlan, before: String, selection: NSRange, session: SnippetSession?,
+                                   keepingViewport: Bool = false) -> Bool {
         guard let buffer, canEdit, !surface.isComposingText, surface.editor.window != nil,
               buffer.sourceRevision.matches(before), plan.patches.count <= 1 else { return false }
         if let patch = plan.patches.first {
@@ -5729,7 +5735,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
                 cost: snippetHistoryCost, restore: { [weak buffer] in buffer?.snippets.restoreHistory($0) },
                 discard: { [weak buffer] in _ = buffer?.snippets.finish() })
             let replacements = edits.map { EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text) }
-            guard surface.replaceBatch(replacements, in: surface.snapshot, selection: selection, onReplay: replay) else { return false }
+            guard surface.replaceBatch(replacements, in: surface.snapshot, selection: selection,
+                                       keepingViewport: keepingViewport, onReplay: replay) else { return false }
         } else if !surface.showSelection(selection) { return false }
         buffer.snippets.restore(session)
         return true

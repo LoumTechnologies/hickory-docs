@@ -442,6 +442,15 @@ extension UIKitParityAcceptanceTests {
             }
             // Let SwiftUI retain the collapsed initial input as its prior revision.
             try await Task.sleep(for: .milliseconds(85))
+            // The fixture deletion can run before the hosted window takes key focus.
+            // Establish the same responder and selection before the actual typing.
+            try await mounted.wait(language + " seeded editor did not take focus") {
+                guard editor.window === mounted.window, buffer.sourceEditorState?()?.identity == identity,
+                      buffer.sourceEditorState?()?.selection == startCaret else { return false }
+                if !mounted.window.isKeyWindow { mounted.window.makeKey() }
+                if !editor.isFirstResponder { _ = editor.becomeFirstResponder() }
+                return editor.isFirstResponder && buffer.mobileCaretFrame?() != nil
+            }
             if !fixture.trigger.isEmpty {
                 editor.insertText(fixture.trigger)
                 try await mounted.wait(language + " trigger did not open the popup", details: {
@@ -535,15 +544,17 @@ extension UIKitParityAcceptanceTests {
                 XCTFail("\(language) after key: \(String(reflecting: buffer.text)) · \(service.completionNotice)")
                 throw error
             }
+            let afterTab = editor.contentOffset
             XCTAssertTrue(buffer.undoSource?() == true, language)
             XCTAssertEqual(buffer.text, typed, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret, language)
+            let afterUndo = editor.contentOffset
             XCTAssertTrue(buffer.redoSource?() == true, language)
             XCTAssertEqual(buffer.text, fixture.source, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.selection, acceptedCaret, language)
             XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity, language)
             XCTAssertEqual(editor.frame, frame, language)
-            XCTAssertEqual(editor.contentOffset, scroll, language)
+            XCTAssertEqual(editor.contentOffset, scroll, "\(language): after Tab \(afterTab), after Undo \(afterUndo)")
             XCTAssertTrue(editor.isFirstResponder, language)
             let saved = try await engine.file(file)
             XCTAssertEqual(saved.content, fixture.source, language)

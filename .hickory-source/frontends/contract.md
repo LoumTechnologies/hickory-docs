@@ -6101,6 +6101,23 @@ replayed the same authored cases, reaching the same offsets with Tab,
 Undo and Redo. Each Mac screenshot pair had identical bytes before and
 after the late reply. Receipts are under `target/issue137-authored-completion/`.
 
+On API 36, both Android editors replayed the nested and assembled cases
+with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
+Undo restored `book.pr` at offsets 178 and 148. The selected popup pixels
+stayed identical after the old reply in all four cases. The editor kept
+focus and bounds, the saved Markdown stayed exact, and no Python output
+appeared in the workspace. See the Android recheck receipts under
+`target/issue137-mobile-authored/`.
+
+The UIKit replays used the Unicode fixtures and the mounted Tab command.
+Both UIKit variants accepted at offsets 185 and 155 and restored the
+narrowed prefix on Undo. The Rust-backed editor initially shifted the
+viewport on Redo. Its completion history now carries the visible source
+anchor across document layout updates, and the same replays verify the
+original viewport, focus and exact selection. The provider receipts check
+the projected positions and the older documentation reply arriving second.
+The saved Markdown stayed exact, and no output was materialized.
+
 ### Completion routing in the mounted macOS editors
 
 The AppKit and Rust-backed AppKit editors each passed the same 40 controlled
