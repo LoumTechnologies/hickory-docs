@@ -302,15 +302,177 @@ try {
             await check(withText(".pC"), caret + 3);
 
             await select(caret, caret + 3);
-            await page.keyboard.insertText(".checkout(");
+            await page.keyboard.insertText(".checkout");
+            await field.press("Escape");
+            await page.keyboard.press("(");
+            await check(withText(".checkout()"), caret + ".checkout(".length);
             const active = page.locator(".simple-rust-signature strong");
             await expect(active).toHaveText("amount: int", { timeout: 10_000 });
             await page.keyboard.insertText("1, ");
             await expect(active).toHaveText("currency: str", { timeout: 10_000 });
-            await check(withText(".checkout(1, "), caret + 13);
+            await check(withText(".checkout(1, )"), caret + 13);
           }
           expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
           value = await state();
+          break;
+        }
+        case "rust-everyday": {
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          url.searchParams.set("source-wrap", "code");
+          await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: url.origin });
+          await observeRustEditor();
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          const normalize = text => text.replaceAll("\r\n", "\n");
+          const open = async path => {
+            await page.getByRole("button", { name: path, exact: true }).click();
+            const field = page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+            await expect(field).toHaveValue(normalize(request.sources[path]));
+            return field;
+          };
+          const place = (field, start, end = start, direction = "none") => field.evaluate((input, [from, to, direction]) => {
+            input.focus({ preventScroll: true });
+            input.setSelectionRange(from, to, direction);
+            input.dispatchEvent(new Event("select"));
+          }, [start, end, direction]);
+          const range = field => field.evaluate(input => [input.selectionStart, input.selectionEnd, input.selectionDirection]);
+          const check = async (field, source, at) => {
+            await expect(field).toHaveValue(source);
+            expect((await range(field)).slice(0, 2)).toEqual([at, at]);
+          };
+          const modifier = process.platform === "darwin" ? "Meta" : "Control";
+          const undo = () => page.keyboard.press(modifier + "+z");
+          const redo = () => page.keyboard.press(modifier + "+Shift+z");
+          const cppPath = "rust_edit.cpp", cpp = await open(cppPath);
+          const original = await cpp.elementHandle();
+          const bare = normalize(request.sources[cppPath]), at = bare.indexOf("\n");
+          const paired = "int value() {}\n", split = "int value() {\n    \n}\n";
+          await place(cpp, at);
+          await page.keyboard.press("{");
+          await check(cpp, paired, at + 1);
+          await page.keyboard.press("Enter");
+          await check(cpp, split, at + 6);
+          await undo();
+          await check(cpp, paired, at + 1);
+          await redo();
+          await check(cpp, split, at + 6);
+          await undo();
+          await undo();
+          await check(cpp, bare, at);
+
+          await page.keyboard.press("{");
+          await page.keyboard.press("Backspace");
+          await check(cpp, bare, at);
+          await undo();
+          await check(cpp, paired, at + 1);
+          await redo();
+          await check(cpp, bare, at);
+
+          await page.keyboard.press("{");
+          await page.keyboard.press("}");
+          await check(cpp, paired, at + 2);
+          await undo();
+          await check(cpp, bare, at);
+
+          await cpp.evaluate(input => {
+            input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+            input.setRangeText("{", input.selectionStart, input.selectionEnd, "end");
+            input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "{", isComposing: true }));
+            input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "{" }));
+          });
+          await check(cpp, "int value() {\n", at + 1);
+          await undo();
+          await check(cpp, bare, at);
+
+          await page.keyboard.press("{");
+          await page.keyboard.press("Enter");
+          const clipboard = "\t// pasted 🧪\r\n\t";
+          await page.evaluate(text => navigator.clipboard.writeText(text), clipboard);
+          await page.keyboard.press(modifier + "+v");
+          const pasted = split.slice(0, at + 6) + normalize(clipboard) + split.slice(at + 6);
+          await check(cpp, pasted, at + 6 + normalize(clipboard).length);
+          await undo();
+          await check(cpp, split, at + 6);
+          await menu("File", "Save");
+          await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+          expect(await cpp.evaluate((input, previous) => input === previous, original)).toBe(true);
+
+          const pythonPath = "rust_edit.py", python = await open(pythonPath);
+          const py = normalize(request.sources[pythonPath]);
+          const literal = py.indexOf("hello") + 2;
+          await place(python, literal);
+          await page.keyboard.press("(");
+          await check(python, py.slice(0, literal) + "(" + py.slice(literal), literal + 1);
+          await undo();
+          const print = py.indexOf("print");
+          await place(python, print + 6, print + 10, "backward");
+          await page.keyboard.press("'");
+          await expect(python).toHaveValue(py.replace("print(text)", "print('text')"));
+          expect(await range(python)).toEqual([print + 7, print + 11, "backward"]);
+          await undo();
+          await expect(python).toHaveValue(py);
+
+          const block = py.indexOf("    text");
+          const end = py.length;
+          await place(python, block, end, "backward");
+          await page.keyboard.press(modifier + "+/");
+          await expect(python).toHaveValue(py.replace("    text", "    # text").replace("    print", "    # print"));
+          expect(await python.evaluate(input => input.selectionDirection)).toBe("backward");
+          await page.keyboard.press(modifier + "+/");
+          await expect(python).toHaveValue(py);
+          await place(python, block, end, "backward");
+          await page.keyboard.press("Tab");
+          await expect(python).toHaveValue(py.replace("    text", "        text").replace("    print", "        print"));
+          await page.keyboard.press("Shift+Tab");
+          await expect(python).toHaveValue(py);
+
+          await place(python, print);
+          await page.keyboard.press("Escape");
+          await page.keyboard.press("Tab");
+          await expect(python).not.toBeFocused();
+          await expect(python).toHaveValue(py);
+
+          const markdownPath = "rust_edit_fences.md", markdown = await open(markdownPath);
+          const doc = request.sources[markdownPath], condition = doc.indexOf("if True:") + "if True:".length;
+          await place(markdown, condition);
+          await page.keyboard.press("Enter");
+          await check(markdown, doc.slice(0, condition) + "\n    " + doc.slice(condition), condition + 5);
+          await undo();
+          await expect(markdown).toHaveValue(doc);
+          await place(markdown, doc.indexOf("if True:"));
+          await page.keyboard.press(modifier + "+/");
+          await expect(markdown).toHaveValue(doc.replace("if True:", "# if True:"));
+          await undo();
+          await expect(markdown).toHaveValue(doc);
+
+          const prose = doc.indexOf(".");
+          await place(markdown, prose);
+          await page.keyboard.press("(");
+          await check(markdown, doc.slice(0, prose) + "(" + doc.slice(prose), prose + 1);
+          await undo();
+
+          const nestedPath = "rust_edit_nested.md", nested = await open(nestedPath);
+          const nestedSource = request.sources[nestedPath];
+          const inner = nestedSource.indexOf("if True:"), outer = nestedSource.indexOf("    return 0;");
+          await place(nested, inner, outer + 5);
+          const mixedSelection = await range(nested);
+          await page.keyboard.press(modifier + "+/");
+          await expect(nested).toHaveValue(nestedSource);
+          expect(await range(nested)).toEqual(mixedSelection);
+          await place(nested, inner);
+          await page.keyboard.press(modifier + "+/");
+          await expect(nested).toHaveValue(nestedSource.replace("if True:", "# if True:"));
+          await undo();
+          await place(nested, outer + 4);
+          await page.keyboard.press(modifier + "+/");
+          await expect(nested).toHaveValue(nestedSource.replace("return 0;", "// return 0;"));
+          await undo();
+          await expect(nested).toHaveValue(nestedSource);
+
+          value = { pairs: true, isolatedHistory: true, smartEnter: true, literalInput: true,
+            lineComments: true, blockIndentation: true, focusExit: true, markdownFence: true, nestedFileLanguages: true,
+            markedTextLiteral: true, clipboard: true, savedCpp: split.replaceAll("\n", "\r\n") };
           break;
         }
         case "rust-navigation": {

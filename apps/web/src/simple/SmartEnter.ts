@@ -28,6 +28,7 @@ export function enterMode(): EnterMode {
 class EnterScanner {
   block = "";
   quoted = false;
+  commented = false;
   brackets: { token: string; indent: string; line: number }[] = [];
   keywords: string[] = [];
   logical = "";
@@ -35,7 +36,9 @@ class EnterScanner {
   literal: string | null = null;
   singleIndent: string | null = null;
   clean(row: string, profile: Profile): string {
-    let code = "", index = 0; this.quoted = false;
+    let code = "", index = 0;
+    this.quoted = false;
+    this.commented = false;
     while (index < row.length) {
       if (this.block) {
         if (row.startsWith(this.block, index) && (index === 0 || row[index - 1] !== "\\")) { index += this.block.length; this.block = ""; }
@@ -45,7 +48,7 @@ class EnterScanner {
       const block = profile.blocks.find(pair => row.startsWith(pair[0], index));
       const multi = profile.multiline.find(mark => row.startsWith(mark, index));
       if (block || multi) { this.block = block ? block[1] : multi!; index += block ? block[0].length : multi!.length; code += " "; continue; }
-      if (profile.comments.some(mark => row.startsWith(mark, index))) break;
+      if (profile.comments.some(mark => row.startsWith(mark, index))) { this.commented = true; break; }
       if (profile.regexLiterals && row[index] === "/" && /(?:^|\b(?:return|throw|yield|case)|[=(:,!&|?;{}\[>])\s*$/.test(code)) {
         index++; let characterClass = false, closed = false;
         while (index < row.length) {
@@ -106,6 +109,97 @@ class EnterScanner {
     return { indent: base, split: "", literal: false };
   }
 }
+class EditingRegion {
+  profile: Profile | undefined;
+  scanner = new EnterScanner();
+  private fence = "";
+  private payloads: { name: string; profile?: Profile; scanner: EnterScanner }[] = [];
+  private markdown: boolean;
+
+  constructor(path: string) {
+    this.profile = profileFor(path);
+    this.markdown = /\.(md|markdown)$/i.test(path);
+  }
+
+  // Fence and payload delimiters belong to the surrounding document.
+  enter(row: string): boolean {
+    if (!this.markdown) return false;
+    const trimmed = row.trim();
+    if (this.fence) {
+      if (trimmed.startsWith(this.fence) && /^(`+|~+)\s*$/.test(trimmed)) {
+        this.fence = "";
+        this.reset();
+        return true;
+      }
+      return false;
+    }
+    if (!this.payloads.length) {
+      const fence = trimmed.match(/^(`{3,}|~{3,})([^ ]*)/);
+      if (fence) {
+        this.fence = fence[1];
+        this.reset(fence[2]);
+        return true;
+      }
+    }
+    const outer = this.payloads.at(-1);
+    if (outer && trimmed.startsWith("</") && trimmed.includes(`:${outer.name}>`)) {
+      this.payloads.pop();
+      this.profile = outer.profile;
+      this.scanner = outer.scanner;
+      return true;
+    }
+    const payload = trimmed.match(/^<[\w.-]+:(file|copy|cut|exec)\b[^>]*>/);
+    if (!payload) return false;
+    this.payloads.push({ name: payload[1], profile: this.profile, scanner: this.scanner });
+    this.reset(payload[0].match(/\b(?:path|language|lang)\s*=\s*["']([^"']+)["']/)?.[1]);
+    return true;
+  }
+
+  private reset(hint?: string) {
+    this.profile = hint ? profileFor(hint) : undefined;
+    this.scanner = new EnterScanner();
+  }
+}
+
+// Read a bounded prefix for pairing. An incomplete literal or comment owns
+// its characters, and unsupported formats keep ordinary native typing.
+export function typingLanguage(source: string, at: number, path: string) {
+  if (at > registry.maxContext) return;
+  const region = new EditingRegion(path);
+  const rows = source.slice(0, at).split("\n");
+  for (const [index, raw] of rows.entries()) {
+    const row = raw.replace(/\r$/, "");
+    if (row.length > registry.maxLine) return;
+    if (region.enter(row)) {
+      if (index === rows.length - 1) return;
+    } else if (region.profile) region.scanner.clean(row, region.profile);
+  }
+  if (!region.profile || region.scanner.block || region.scanner.quoted || region.scanner.commented) return;
+  return { quotes: region.profile.id === "rust" ? region.profile.quotes.replace("'", "") : region.profile.quotes };
+}
+
+// Check each affected row in a single pass. One Toggle Line Comment command
+// may not cross a fence or change markup and code in the same transaction.
+export function lineCommentMarker(source: string, first: number, last: number, path: string) {
+  if (!/\.(md|markdown)$/i.test(path)) return profileFor(path)?.comments[0];
+  const region = new EditingRegion(path);
+  const end = source.indexOf("\n", last);
+  if (last > registry.maxContext || (end < 0 ? source.length : end) > registry.maxContext) return;
+  const rows = source.slice(0, end < 0 ? source.length : end).split("\n");
+  let marker: string | undefined, offset = 0;
+  for (const raw of rows) {
+    if (raw.length > registry.maxLine) return;
+    const start = offset;
+    offset += raw.length + 1;
+    const boundary = region.enter(raw);
+    if (start < first) continue;
+    const candidate = region.profile?.comments[0];
+    if (boundary || !candidate || marker && marker !== candidate) return;
+    marker = candidate;
+  }
+  return marker;
+}
+
 // Return one ordinary source replacement and a caret within it. No save or format request.
 export function smartEnter(source: string, from: number, to: number, path: string, unit: string, mode: EnterMode): EnterPlan {
   const start = from === 0 ? 0 : source.lastIndexOf("\n", from - 1) + 1;
@@ -116,30 +210,15 @@ export function smartEnter(source: string, from: number, to: number, path: strin
   if (mode === "none") return fallback("");
   if (mode === "copy" || from > registry.maxContext || from - start > registry.maxLine) return fallback(prefix);
   const rows = source.slice(0, from).split("\n");
-  let profile = profileFor(path), scanner = new EnterScanner(), fence = "", payload = "";
-  const markdown = /\.(md|markdown)$/i.test(path);
-  if (!markdown && !profile) return fallback(prefix);
+  const region = new EditingRegion(path);
   let result = { indent: prefix, split: "", literal: true };
   for (let line = 0; line < rows.length; line++) {
-    const row = rows[line].replace(/\r$/, ""), trimmed = row.trim();
+    const row = rows[line].replace(/\r$/, "");
     if (row.length > registry.maxLine) return fallback(prefix);
-    if (markdown) {
-      const marker = trimmed.match(/^(`{3,}|~{3,})([^ ]*)/);
-      if (fence) {
-        if (trimmed.startsWith(fence) && /^(`+|~+)\s*$/.test(trimmed)) { fence = ""; profile = undefined; scanner = new EnterScanner(); continue; }
-      } else if (!payload && marker) {
-        fence = marker[1]; profile = profileFor(marker[2]); scanner = new EnterScanner(); continue;
-      } else if (!fence) {
-        const open = trimmed.match(/^<[\w.-]+:(file|copy|cut|exec)\b[^>]*>/);
-        if (open) {
-          payload = open[1]; const hint = open[0].match(/\b(?:path|language|lang)\s*=\s*["']([^"']+)["']/);
-          profile = hint ? profileFor(hint[1]) : undefined; scanner = new EnterScanner(); continue;
-        }
-        if (payload && trimmed.startsWith("</") && trimmed.includes(`:${payload}>`)) { payload = ""; profile = undefined; scanner = new EnterScanner(); continue; }
-      }
-    }
-    if (profile) result = scanner.line(row, profile, line, unit);
+    if (region.enter(row)) result = { indent: prefix, split: "", literal: true };
+    else if (region.profile) result = region.scanner.line(row, region.profile, line, unit);
   }
+  const { profile, scanner } = region;
   if (!profile || result.literal) return fallback(prefix);
   const suffix = source.slice(to, source.indexOf("\n", to) < 0 ? source.length : source.indexOf("\n", to)).replace(/\r$/, "");
   const whitespace = suffix.match(/^[ \t]*/)![0].length;

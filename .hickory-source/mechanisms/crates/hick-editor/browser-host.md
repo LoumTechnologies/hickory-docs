@@ -1707,6 +1707,7 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     replaceMatch: surface.replaceMatch,
     replaceMatches: surface.replaceMatches,
     setSourceInput: surface.setSourceInput,
+    setInputPlanner: surface.setInputPlanner,
     get interaction() { return surface.interaction; },
     detach() {
       if (!surface.suspend()) return false;
@@ -1735,6 +1736,14 @@ interface SourceEdit {
   after: Selection;
   onReplay?: (backward: boolean) => void;
 }
+
+type InputPlan = {
+  change: SourceChange | null;
+  selection: Selection;
+  isolate?: boolean;
+  applied?: (committed: readonly SourceChange[]) => void;
+};
+type InputPlanner = (change: SourceChange, before: Selection, after: Selection, kind?: string) => InputPlan | undefined;
 
 type SourceInput = (change: SourceChange, after: Span) => {
   changes: readonly SourceChange[];
@@ -3924,14 +3933,33 @@ as inline decorations to anchor a popup at the caret.
   }
 
   let sourceInput: SourceInput | undefined;
+  let inputPlanner: InputPlanner | undefined;
   function setSourceInput(handler?: SourceInput) { sourceInput = handler; }
+  function setInputPlanner(handler?: InputPlanner) { inputPlanner = handler; }
 
   function commitInput(change: SourceChange, before: Selection, after: Selection, reveal: boolean, kind?: string) {
-    const prepared = sourceInput?.(change, after);
+    const plan = inputPlanner?.(change, before, after, kind);
+    if (plan?.change === null) {
+      historyRun = undefined;
+      interaction++;
+      showSelection(plan.selection, true);
+      scheduleCarets();
+      plan.applied?.([]);
+      return;
+    }
+    const proposed = plan?.change ?? change, target = plan?.selection ?? after;
+    const prepared = sourceInput?.(proposed, target);
     if (prepared === false) { install(before, true); return; }
-    if (!prepared) { commit({ changes: [change], before, after }, reveal, kind); return; }
-    const selection: Selection = { ...prepared.selection, direction: "none" };
-    if (commit({ changes: prepared.changes, before, after: selection, onReplay: prepared.onReplay }, reveal)) prepared.applied();
+    if (!prepared) {
+      const changes = [proposed];
+      if (commit({ changes, before, after: target }, reveal, plan?.isolate ? undefined : kind)) plan?.applied?.(changes);
+      return;
+    }
+    const selection = { ...prepared.selection, direction: target.direction };
+    if (commit({ changes: prepared.changes, before, after: selection, onReplay: prepared.onReplay }, reveal)) {
+      prepared.applied();
+      plan?.applied?.(prepared.changes);
+    }
   }
 
   function replaceOutsideWindow(selection: Selection, event: InputEvent): boolean {
@@ -4461,7 +4489,7 @@ as inline decorations to anchor a popup at the caret.
     lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
-    selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput,
+    selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput, setInputPlanner,
     get interaction() { return interaction; },
     session: () => detached && { viewport: detached, undo, redo },
   };

@@ -4274,6 +4274,25 @@ editor keep their exact frames when the diagnostic opens. Chromium
 dispatches touch events for this replay. Both fixture files keep their
 original saved bytes.
 
+The Rust-backed Simple Browser uses the source language's pairing and
+Smart Enter rules for native text input. It pairs supported brackets and
+quotes in code, wraps a selected span, skips a tracked closer, and removes
+an empty tracked pair with Backspace. Marked text and pasted text keep
+their literal input. Tab and Shift-Tab share the indentation unit detected
+from the saved source. Escape followed by Tab leaves the editor. Cmd/Ctrl-/
+toggles line comments on the selected rows in a single source batch.
+Selections across a Markdown region boundary keep their original text.
+
+The Chromium replay types into plain CRLF C++ and Python files, into a
+Python fence, and into nested Python and C++ file elements. It checks the
+exact inserted text and selections, Undo and Redo, clipboard input, a
+simulated native marked-text sequence, and a focus exit. The explicit C++
+save writes `int value() {\r\n    \r\n}\r\n`. The Python and Markdown
+fixtures retain their saved bytes. The basedpyright replay opens a
+newly paired call and moves the active argument from `amount` to
+`currency`. A separate controlled completion replay verifies that Tab
+still accepts a completion or moves to the next linked field.
+
 All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.

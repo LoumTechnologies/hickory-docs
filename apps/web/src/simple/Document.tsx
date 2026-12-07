@@ -2500,6 +2500,155 @@ function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   return <div className="simple-rust-delimiters" ref={rail} aria-hidden="true" />;
 }
 
+type RustInputPlanner = NonNullable<Parameters<RustSurface["setInputPlanner"]>[0]>;
+type RustInputChange = Parameters<RustInputPlanner>[0];
+type RustNativeSelection = Parameters<RustInputPlanner>[1];
+type RustPair = { open: number; close: number; opening: string; closing: string };
+const rustOpeningPairs = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
+
+function pairsAfterChange(pairs: RustPair[], { at, removed, inserted }: RustInputChange) {
+  const end = at + removed.length, delta = inserted.length - removed.length;
+  return pairs.flatMap(pair => {
+    if (pair.open >= at && pair.open < end || pair.close >= at && pair.close < end) return [];
+    return [{ ...pair, open: pair.open >= end ? pair.open + delta : pair.open,
+      close: pair.close >= end ? pair.close + delta : pair.close }];
+  });
+}
+
+function rustInputPlanner(buffer: Buffer, pane: RustPane, unit: string): RustInputPlanner {
+  let pairs: RustPair[] = [], revision = buffer.sourceRevision, path = buffer.file.path;
+  return (native, before, after, kind) => {
+    const { text, file } = buffer;
+    if (currentRustSource(buffer) !== pane || buffer.readonly || pane.surface.isComposing()) return;
+    if (revision !== buffer.sourceRevision || file.path !== path) pairs = [];
+    const { at, removed, inserted } = native;
+    const point = (offset: number): RustNativeSelection => ({ start: offset, end: offset, direction: "none" });
+    const prepare = (change: RustInputChange | null, selection: RustNativeSelection, add?: RustPair, skip?: RustPair) => {
+      const expected = change ? pairsAfterChange(pairs, change) : pairs.filter(pair => pair !== skip);
+      if (add) expected.push(add);
+      return { change, selection, isolate: change !== native, applied: (committed: readonly RustInputChange[]) => {
+        // A linked template can replace the native proposal with a different
+        // batch. Retire pair positions unless that batch kept this exact edit.
+        const actual = committed[0];
+        const same = change ? committed.length === 1 && actual.at === change.at &&
+          actual.removed === change.removed && actual.inserted === change.inserted : !committed.length;
+        pairs = same ? expected.slice(-256) : [];
+        revision = buffer.sourceRevision;
+        path = buffer.file.path;
+      } };
+    };
+    if (kind === "insertParagraph" || kind === "insertLineBreak") {
+      const plan = smartEnter(text, at, at + removed.length, file.path, unit, enterMode());
+      if (plan.text !== inserted || plan.to !== at + removed.length || plan.caret !== after.end) {
+        return prepare({ at, removed: text.slice(at, plan.to), inserted: plan.text }, point(plan.caret));
+      }
+    }
+    if (kind === "deleteContentBackward" && before.start === before.end && !inserted) {
+      const pair = pairs.find(item => item.open === at && item.close === at + removed.length &&
+        removed === item.opening && text[item.close] === item.closing);
+      if (pair) return prepare({ at, removed: pair.opening + pair.closing, inserted: "" }, point(at));
+    }
+    if (kind === "insertText" && inserted.length === 1) {
+      const skip = !removed && pairs.find(pair => pair.close === at && pair.closing === inserted && text[at] === inserted);
+      if (skip) return prepare(null, point(at + 1), undefined, skip);
+      // Check lexical context only for characters that might open a pair.
+      const closing = rustOpeningPairs.get(inserted), quote = inserted === "'" || inserted === '"';
+      if (closing || quote) {
+        const language = typingLanguage(text, at, file.path);
+        const end = at + removed.length, suffix = text[end] ?? "";
+        const quoteAllowed = quote && language?.quotes.includes(inserted) &&
+          (removed ? !removed.includes(inserted) && !/[\r\n]/.test(removed) : !/[\p{ID_Continue}\\]/u.test(text[at - 1] ?? ""));
+        if (language && (closing || quoteAllowed) && (removed || !suffix || /[\s)\]}:,;]/.test(suffix))) {
+          const close = closing ?? inserted;
+          const open = { open: at, close: end + 1, opening: inserted, closing: close };
+          const selection = removed ? { start: at + 1, end: end + 1, direction: before.direction } : point(at + 1);
+          return prepare({ at, removed, inserted: inserted + removed + close }, selection, open);
+        }
+      }
+    }
+    if (pairs.length) return prepare(native, after);
+  };
+}
+
+function rustSelectedLines(surface: RustSurface, selection: RustNativeSelection) {
+  const first = surface.positionAt(selection.start), last = surface.positionAt(selection.end);
+  if (!first || !last) return [];
+  const end = last.line - Number(selection.start !== selection.end && last.character === 0);
+  const lines = [];
+  for (let line = first.line; line <= end; line++) {
+    const start = surface.offsetAt({ line, character: 0 });
+    const endOfLine = surface.offsetAt({ line, character: surface.lineLength(line) });
+    if (start === undefined || endOfLine === undefined) return [];
+    lines.push({ start, end: endOfLine });
+  }
+  return lines;
+}
+
+function editRustLineComments(buffer: Buffer, surface: RustSurface, selection: RustNativeSelection) {
+  const { text } = buffer;
+  const rows = rustSelectedLines(surface, selection);
+  if (!rows.length) return false;
+  const marker = lineCommentMarker(text, rows[0].start, rows.at(-1)!.start, buffer.file.path);
+  if (!marker) return false;
+  const positions = rows.flatMap(({ start, end }) => {
+    const body = text.slice(start, end), prefix = body.match(/^[ \t]*/)![0].length;
+    return prefix < body.length || rows.length === 1 ? [start + prefix] : [];
+  });
+  const uncomment = positions.every(at => text.startsWith(marker, at));
+  const changes = positions.map(at => uncomment
+    ? { at, removed: marker + (text[at + marker.length] === " " ? " " : ""), inserted: "" }
+    : { at, removed: "", inserted: marker + " " });
+  return surface.replaceMatches(changes);
+}
+
+function editRustIndent(source: string, surface: RustSurface, selection: RustNativeSelection, unit: string, backward: boolean) {
+  if (!backward && selection.start === selection.end) {
+    const position = surface.positionAt(selection.start);
+    if (!position) return false;
+    const inserted = unit === "\t" ? unit : " ".repeat(unit.length - position.character % unit.length);
+    const caret = selection.start + inserted.length;
+    return surface.replaceMatches([{ at: selection.start, removed: "", inserted }], { start: caret, end: caret });
+  }
+  const changes = rustSelectedLines(surface, selection).flatMap(({ start, end }) => {
+    if (!backward) return [{ at: start, removed: "", inserted: unit }];
+    const removed = source.slice(start, Math.min(end, start + unit.length)).match(/^\t|^ +/)?.[0];
+    return removed ? [{ at: start, removed, inserted: "" }] : [];
+  });
+  return !changes.length || surface.replaceMatches(changes);
+}
+
+function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  useLayoutEffect(() => {
+    const { surface } = pane;
+    const input = surface.input;
+    let leaveWithTab = false;
+    // Keep one indentation unit while the draft is being edited. Indenting
+    // all selected lines must not change what the inverse Shift-Tab removes.
+    const unit = simpleIndent(buffer.base);
+    surface.setInputPlanner(rustInputPlanner(buffer, pane, unit));
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { leaveWithTab = true; return; }
+      if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+      const leave = leaveWithTab;
+      leaveWithTab = false;
+      if (event.defaultPrevented || event.isComposing || surface.isComposing() ||
+        buffer.readonly || currentRustSource(buffer) !== pane) return;
+      const tab = event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey;
+      const comment = event.key === "/" && !event.altKey && !event.shiftKey && (event.metaKey || event.ctrlKey);
+      if (tab && leave || !tab && !comment) return;
+      const selected = surface.selection();
+      const applied = tab ? editRustIndent(buffer.text, surface, selected, unit, event.shiftKey) : editRustLineComments(buffer, surface, selected);
+      if (applied) { event.preventDefault(); event.stopImmediatePropagation(); }
+    };
+    input.addEventListener("keydown", key);
+    return () => {
+      input.removeEventListener("keydown", key);
+      surface.setInputPlanner();
+    };
+  }, [buffer, pane]);
+  return null;
+}
+
 // Both Rust hosts run Find through the active pane, including its edit lease
 // and composition guard. The panel shares the mounted textarea's lifetime.
 function RustDocumentBody({ buffer, host, active, openingText }: {
@@ -2543,6 +2692,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
         {active && <RustOccurrences buffer={buffer} pane={active} />}
         {active && <RustSemanticNavigation buffer={buffer} pane={active} />}
         {active && <RustCaretLanguage buffer={buffer} pane={active} />}
+        {active && <RustEditingInput buffer={buffer} pane={active} />}
       </div>
       {!buffer.transient && (active ? <Minimap buffer={buffer} rust={active} /> : <div className="minimap" aria-hidden="true" />)}
     </div>
@@ -2827,7 +2977,7 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
 import { createPortal } from "react-dom";
 import type { TablePanelProps } from "../components/TablePanel";
 import { tableOpeningWithFormats } from "../lib/tableFormats";
-import { smartEnter, enterMode } from "./SmartEnter";
+import { smartEnter, enterMode, lineCommentMarker, typingLanguage } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
 import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";

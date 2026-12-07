@@ -1664,6 +1664,19 @@ if __name__ == "__main__":
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
+        rust_everyday = "--rust-everyday-only" in sys.argv
+        if rust_everyday:
+            everyday_sources = {
+                "rust_edit.cpp": "int value() \r\n",
+                "rust_edit.py": "# Explanation\r\nif True:\r\n    text = \"hello\"\r\n    print(text)\r\n",
+                "rust_edit_fences.md": "Read this paragraph.\n\n```python\nif True:\n\n```\n",
+                "rust_edit_nested.md": ('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n'
+                    '<h:file path="outer.cpp">\nint value() {\n'
+                    '<h:file path="inner.py">\nif True:\n    local = 1\n</h:file>\n'
+                    '    return 0;\n}\n</h:file>\n</h:doc>\n'),
+            }
+            for path, source in everyday_sources.items():
+                (folder / path).write_bytes(source.encode())
         if rust_navigation:
             navigation_path = "rust_navigation.py"
             navigation_source = ("from semantic_target import value\n\ndef local_total(amount: int) -> int:\n"
@@ -1957,11 +1970,17 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_everyday:
+                receipt = driver.act("rust-everyday", url=driver.url, sources=everyday_sources)
+                assert (folder / "rust_edit.cpp").read_bytes() == receipt["savedCpp"].encode()
+                for path in ("rust_edit.py", "rust_edit_fences.md", "rust_edit_nested.md"):
+                    assert (folder / path).read_bytes() == everyday_sources[path].encode()
+                print(json.dumps(receipt))
             elif rust_navigation:
                 receipt = driver.act("rust-navigation", url=driver.url, path=navigation_path, source=navigation_source,
                                      target="semantic_target.py", implementationPath=implementation_path,
