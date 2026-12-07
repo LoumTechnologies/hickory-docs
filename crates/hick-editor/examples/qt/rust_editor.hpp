@@ -68,6 +68,8 @@ public:
         const std::vector<HickEditorLinkedField>& fields = {});
     bool applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selection,
         const std::vector<SourceReplacement>& edits, Selection after);
+    std::function<void()> prepareReviewedDraft(const HickEditorSnapshot* expected, Selection selection,
+        const std::vector<SourceReplacement>& edits, Selection after);
 
     struct SourceStyle {
         HickEditorRange range;
@@ -239,6 +241,9 @@ private:
     bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
     bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
         const std::vector<HickEditorLinkedField>& fields);
+    std::optional<BatchEdit> prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+        const std::vector<HickEditorLinkedField>& fields) const;
+    static std::optional<QByteArray> packWorkspaceBatch(const std::vector<SourceReplacement>& edits);
     bool linkedContains(HickEditorRange range) const;
     bool linkedKey(const QKeyEvent& event, bool pressed);
     bool editLinked(HickEditorRange range, const QString& text, Selection before, bool deferProjection);

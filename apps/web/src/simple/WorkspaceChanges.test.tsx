@@ -8,12 +8,13 @@ import {Buffer,Buffers} from './buffers';
 import {WorkspaceChanges,applyWorkspacePlan} from './WorkspaceChanges';
 import {WorkspaceChangeHistory} from './ChangePlan';
 import {requestContextualAction,requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
-const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
+const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn(),hasDesktop:vi.fn(),desktopDraft:vi.fn()}));
 vi.mock('../api/client',()=>({api:{},request:(...args:unknown[])=>mocks.request(...args)}));
-vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true,hasDesktopSource:()=>false}));
+vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true,
+ hasDesktopSource:mocks.hasDesktop,prepareDesktopReviewedDraft:mocks.desktopDraft}));
 vi.mock('./WorkspaceLanguages',()=>({useWorkspaceLanguageLookup:()=>mocks.lookup,useWorkspaceOutlineReader:()=>mocks.outline,useWorkspaceSourcePreparation:()=>mocks.preparation}));
 let view:EditorView|undefined;
-afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();});
+afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();mocks.hasDesktop.mockReset();mocks.desktopDraft.mockReset();});
 const replacement={range:{start:{line:0,character:0},end:{line:0,character:3}},newText:'new'};
 function action(kind='source.fixAll.provider'){return {title:'Complete file fix',kind,data:{hickory_action:'fixture-held',hickory_sources:[{uri:'hick:///a.py',source_hash:'sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee'}]},edit:{changes:{'hick:///a.py':[replacement]}}};}
 function fixture(result:unknown){
@@ -82,6 +83,35 @@ it('refuses a newly loaded target edited and undone before acquisition returns',
  request.mockImplementation(async(method:string)=>method==='codeAction/resolve'?discovery:[original]);vi.spyOn(buffers,'open').mockImplementation(async()=>{const target=new Buffer(file,'old\n','base',()=>{});buffers.values.set(file.path,target);target.edit('later');target.edit('old\n');return target;});await prepare();fireEvent.click(await screen.findByRole('button',{name:'Complete file fix'}));await screen.findByText(/newly acquired source was edited/);expect(screen.queryByRole('button',{name:'Apply to source drafts'})).toBeNull();expect(buffer.text).toBe('old\n');
 });
 it('keeps reviewed drafts bound to the original equal-byte revision through approval',async()=>{const {buffer}=fixture([]);act(()=>requestWorkspaceProposal('Reviewed',action().edit,new Map([['a.py',buffer.text]])));await screen.findByRole('button',{name:'Apply to source drafts'});buffer.edit('later');buffer.edit('old\n');fireEvent.click(screen.getByRole('button',{name:'Apply to source drafts'}));await screen.findByText(/Source, selection or provider changed/);expect(buffer.text).toBe('old\n');});
+
+it.each([true, false])("publishes every reviewed draft together after native admission %s", async accepted => {
+  const { buffer, buffers } = fixture([]);
+  const peer = new Buffer({ path: "b.py", name: "b.py", dir: false }, "old\n", "base", () => {});
+  buffers.values.set(peer.file.path, peer);
+  mocks.hasDesktop.mockImplementation(target => target === buffer);
+  let reply!: (accepted: boolean) => void;
+  const adopt = vi.fn();
+  const bridge = { applyReviewedDraftGroup: vi.fn((_payload, done) => { reply = done; }) };
+  mocks.desktopDraft.mockReturnValue({ bridge, request: { id: "native" }, adopt });
+  act(() => requestWorkspaceProposal("Reviewed group", { changes: { "hick:///a.py": [replacement], "hick:///b.py": [replacement] } },
+    new Map([["a.py", buffer.text], ["b.py", peer.text]])));
+  const observed: string[][] = [];
+  const stop = buffer.subscribe(() => observed.push([buffer.text, peer.text]));
+  fireEvent.click(await screen.findByRole("button", { name: "Apply to source drafts" }));
+  expect(bridge.applyReviewedDraftGroup).toHaveBeenCalledOnce();
+  expect(buffer.text).toBe("old\n");
+  expect(peer.text).toBe("old\n");
+  peer.edit("competing retained draft");
+  expect(peer.text).toBe("old\n");
+  if (!accepted) act(() => buffer.editNativeDraft("native typing\n"));
+  await act(async () => reply(accepted));
+  expect(buffer.text).toBe(accepted ? "new\n" : "native typing\n");
+  expect(peer.text).toBe(accepted ? "new\n" : "old\n");
+  expect(observed).not.toContainEqual(["new\n", "old\n"]);
+  expect(adopt).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  expect(peer.readonly).toBe(false);
+  stop();
+});
 it('does not renew cleanup authority after an edit and equal-byte Undo',async()=>{const {buffer}=fixture([]);mocks.request.mockImplementationOnce(async()=>{buffer.edit('later');buffer.edit('old\n');return action().edit;});act(()=>requestWorkspaceChange('cleanup'));fireEvent.click(screen.getByRole('button',{name:'Prepare cleanup'}));await screen.findByText(/Source or selection changed/);expect(screen.queryByRole('button',{name:'Apply to source drafts'})).toBeNull();expect(buffer.text).toBe('old\n');});
 it('follows the original editor through Save metadata and a literal utility-like source name',async()=>{const {buffer,buffers}=fixture([action()]);await prepare();fireEvent.click(await screen.findByRole('button',{name:'Complete file fix'}));fireEvent.click(await screen.findByRole('button',{name:'Apply to source drafts'}));expect(buffer.text).toBe('new\n');buffer.base=buffer.text;buffer.hash='saved';buffer.saveGuard='confirmed-save';buffer.sourceRevision++;buffers.values.delete('a.py');buffer.file={path:'files',name:'files',dir:false};buffers.values.set('files',buffer);const replacement=new Buffer({path:'a.py',name:'a.py',dir:false},'new\n','base',()=>{});buffers.values.set('a.py',replacement);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(buffer.base).toBe('new\n');expect(replacement.text).toBe('new\n');act(()=>requestWorkspaceChange('redo'));expect(buffer.text).toBe('new\n');
  buffers.values.set('alias.py',buffer);act(()=>requestWorkspaceChange('undo'));await screen.findByText(/history no longer owns the original source editors/);expect(buffer.text).toBe('new\n');buffers.values.delete('alias.py');const foreign=new Buffer(buffer.file,buffer.text,buffer.hash,()=>{});buffers.values.set('files',foreign);act(()=>requestWorkspaceChange('undo'));expect(foreign.text).toBe('new\n');expect(buffer.text).toBe('new\n');buffers.values.set('files',buffer);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(foreign.text).toBe('new\n');expect(replacement.text).toBe('new\n');});

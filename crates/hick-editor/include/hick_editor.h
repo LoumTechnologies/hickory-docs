@@ -106,6 +106,10 @@ int32_t hick_editor_restore(HickEditorBuffer *buffer, const HickEditorSnapshot *
  * immediately after the table. Record fields are little-endian uint32_t. */
 int32_t hick_editor_replace_utf16_many(HickEditorBuffer *buffer, const HickEditorSnapshot *base,
                                        const uint8_t *input, size_t len, size_t count);
+/* Prepare the same packed batch privately. The caller owns the result and can
+ * publish it with restore after validating every base in a reviewed group. */
+HickEditorSnapshot *hick_editor_preview_replace_utf16_many(const HickEditorSnapshot *base,
+                                                           const uint8_t *input, size_t len, size_t count);
 
 /* Validate flat fields against the private result of a packed edit. A zero
  * count checks the base itself. Tab order index 0 is the single exit point. */

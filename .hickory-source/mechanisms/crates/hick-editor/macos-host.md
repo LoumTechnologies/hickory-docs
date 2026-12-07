@@ -564,6 +564,26 @@ unsafe fn packed_replacements<'a>(
     Some(edits)
 }
 
+// A group can validate packed edits against private ropes before publishing
+// any of its sources. This shares the same parser and rules as a direct batch.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_preview_replace_utf16_many(
+    base: *const Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+) -> *mut Snapshot {
+    let Some(base) = (unsafe { base.as_ref() }) else { return ptr::null_mut() };
+    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else {
+        return ptr::null_mut();
+    };
+    let mut draft = Buffer { current: base.clone() };
+    if draft.replace_many(base, edits).is_err() {
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(draft.snapshot()))
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn hick_editor_replace_utf16_many(
     buffer: *mut Buffer,
@@ -681,6 +701,7 @@ mod tests {
         // calls and the buffer is exclusively held for each transaction.
         unsafe {
             for bytes in [&invalid, &overlapping] {
+                assert!(hick_editor_preview_replace_utf16_many(&base, bytes.as_ptr(), bytes.len(), 2).is_null());
                 assert_eq!(
                     hick_editor_replace_utf16_many(&mut buffer, &base, bytes.as_ptr(), bytes.len(), 2),
                     INVALID,
@@ -692,6 +713,11 @@ mod tests {
                 INVALID,
             );
             assert!(buffer.is_current(&base));
+            let draft = hick_editor_preview_replace_utf16_many(&base, valid.as_ptr(), valid.len(), 2);
+            assert!(!draft.is_null());
+            assert!(buffer.is_current(&base));
+            assert_eq!((*draft).chunks(0..(*draft).len_bytes()).unwrap().collect::<String>(), "z🐝\r\n");
+            hick_editor_release(draft);
             assert_eq!(
                 hick_editor_replace_utf16_many(&mut buffer, &base, valid.as_ptr(), valid.len(), 2),
                 OK,
@@ -1248,6 +1274,10 @@ int32_t hick_editor_restore(HickEditorBuffer *buffer, const HickEditorSnapshot *
  * immediately after the table. Record fields are little-endian uint32_t. */
 int32_t hick_editor_replace_utf16_many(HickEditorBuffer *buffer, const HickEditorSnapshot *base,
                                        const uint8_t *input, size_t len, size_t count);
+/* Prepare the same packed batch privately. The caller owns the result and can
+ * publish it with restore after validating every base in a reviewed group. */
+HickEditorSnapshot *hick_editor_preview_replace_utf16_many(const HickEditorSnapshot *base,
+                                                           const uint8_t *input, size_t len, size_t count);
 
 /* Validate flat fields against the private result of a packed edit. A zero
  * count checks the base itself. Tab order index 0 is the single exit point. */

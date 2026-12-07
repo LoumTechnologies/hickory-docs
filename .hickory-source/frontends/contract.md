@@ -6128,8 +6128,11 @@ The native source pane keeps its layout and exposes the portion covered by the
 floating review panel to the web controls. Apply rechecks the native source
 revision, selection, write permission and composition state. The workspace
 records history after the native batch and its acknowledgement both arrive.
-Plans that span a mounted native source and other files keep their complete
-preview while coordinated native application remains unavailable.
+For a multi-file plan, the native host validates each pane and prepares each
+resulting source snapshot in the same UI dispatch before publishing any.
+The workspace holds the other reviewed drafts while native admission is
+pending, then publishes the group together. Browser draft observers see all
+accepted texts before any editor receives its change notification.
 
 In mounted KDE, clangd's `insert ';'` Quick Fix added the semicolon at UTF-16
 offset 26. Workspace Undo removed it and Redo restored it through the same
@@ -6139,7 +6142,24 @@ editor kept the same bounds, and the saved file stayed unchanged. See
 `target/issue137-native-quickfix/receipt.json`. The focused Qt control test
 checks an unfocused Apply, reversed selection, read-only and obsolete source
 refusals, and native Undo. The WinForms build passed. Live Windows Quick Fix
-and other provider refactoring replays remain unverified.
+and additional provider refactoring replays remain unverified.
+
+In mounted KDE, basedpyright renamed `value` to `quantity` in the displayed
+`renamea.py` draft and the retained importer `renameb.py`. Opening either
+file showed the matching draft, and workspace Undo and Redo covered both.
+Another rename was held at native admission while the user typed in
+`renamea.py`. The host refused the group, retained that input and left the
+importer unchanged. Both files on disk kept their original bytes. See
+`target/issue137-native-group/receipt.json`. Focused tests cover private
+packed source preparation, preflight of two Qt panes and publication of
+both browser drafts after acceptance. The Windows build passed.
+
+A controlled reviewed edit also applied and undid the same changes with both
+files mounted in split KDE panes. Editing the second pane while admission was
+held left the first pane at its original revision when the group was refused.
+See `target/issue137-native-group/split-receipt.json`. In the same split,
+basedpyright's rename omitted its previously reported importer. The review
+refused that provider result before any native edit was requested.
 
 ### Provider commit punctuation
 

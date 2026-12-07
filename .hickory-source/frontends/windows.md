@@ -778,6 +778,11 @@ internal sealed class NativeSourceBridge
                 if (current.Page == message.Page) ApplyEditorPalette(current.Editor, current.Page);
             return;
         }
+        if (message.Operation == "applyReviewedDraftGroup")
+        {
+            Reply(message, ApplyReviewedDraftGroup(message));
+            return;
+        }
         if (message.Id == Guid.Empty) return;
 
         if (message.Operation is "open" or "openRoom")
@@ -1316,6 +1321,45 @@ internal sealed class NativeSourceBridge
         return true;
     }
 
+    private sealed record ReviewedDraft(Guid Id, long Revision, long Anchor, long Caret, CompletionEdit[]? Edits);
+
+    private bool ApplyReviewedDraftGroup(Request request)
+    {
+        if (request.Text is not { } content) return false;
+        ReviewedDraft[]? targets;
+        try { targets = JsonSerializer.Deserialize<ReviewedDraft[]>(content, Json); }
+        catch (JsonException) { return false; }
+        if (targets is not { Length: > 0 and <= 64 }) return false;
+        var prepared = new List<(ReviewedDraft Target, Pane Pane, HickoryEditor.PreparedWorkspaceDraft Draft)>();
+        var seen = new HashSet<Guid>();
+        try
+        {
+            foreach (var target in targets)
+            {
+                if (target?.Edits is not { Length: > 0 and <= 10_000 } edits || edits.Any(edit => edit?.Text is null) ||
+                    !seen.Add(target.Id) || !panes.TryGetValue(target.Id, out var pane) || pane.Page != request.Page ||
+                    pane.Room is not null || !pane.Editor.Visible || pane.DeliveredRevision != target.Revision) return false;
+                var draft = pane.Editor.PrepareReviewedDraft(target.Revision, target.Anchor, target.Caret,
+                    edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray());
+                if (draft is null) return false;
+                prepared.Add((target, pane, draft));
+            }
+
+            foreach (var entry in prepared) entry.Draft.Publish();
+            foreach (var (target, pane, _) in prepared)
+            {
+                pane.DeliveredRevision = pane.Editor.WorkspaceRevision;
+                DismissCaret(target.Id, pane);
+                QueueCaret(target.Id, pane);
+            }
+            return true;
+        }
+        finally
+        {
+            foreach (var entry in prepared) entry.Draft.Dispose();
+        }
+    }
+
     private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "",
         WorkspaceLinkedField[]? fields = null)
     {
@@ -1575,6 +1619,7 @@ internal sealed class NativeSourceBridge
             occludePane: (id, x, y, width, height) => send('occlude', id, {x, y, width, height, scale: devicePixelRatio}),
             revealPane: (id, revision, anchor, caret, text, done) => send('reveal', id, {revision, anchor, caret, text}, done),
             applyReviewedDraft: (id, revision, anchor, caret, text, done) => send('applyReviewedDraft', id, {revision, anchor, caret, text}, done),
+            applyReviewedDraftGroup: (text, done) => send('applyReviewedDraftGroup', page, {text}, done),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),

@@ -136,8 +136,35 @@ internal sealed class EditorBuffer : IDisposable
     internal bool ReplaceMany(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits, out byte[]? update, LinkedState? linked = null)
     {
         update = null;
+        if (PackReplacements(source, edits) is not { } packed) return false;
+        var (input, length) = packed;
+        var count = (nuint)edits.Count;
+        if (linked is not null && !source.ValidateLinkedFields(linked, input, length, count)) return false;
+        if (replica is null)
+            return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
+        update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
+        return update is not null;
+    }
+
+    internal Snapshot? PrepareDraft(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
+        if (replica is not null || PackReplacements(source, edits) is not { } packed) return null;
+        var draft = Native.hick_editor_preview_replace_utf16_many(source.Handle, packed.Input, packed.Length, (nuint)edits.Count);
+        if (!draft.IsInvalid) return new Snapshot(this, draft);
+        draft.Dispose();
+        return null;
+    }
+
+    internal void PublishDraft(Snapshot source, Snapshot draft)
+    {
+        if (Native.hick_editor_restore(handle!, source.Handle, draft.Handle) != 0)
+            throw new InvalidOperationException("A prepared draft lost its native source revision.");
+    }
+
+    private (byte[] Input, nuint Length)? PackReplacements(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
         if (HasSavedPreview || !source.BelongsTo(this) || edits.Count == 0 || edits.Count > Snapshot.MatchLimit)
-            return false;
+            return null;
         using var packed = new MemoryStream();
         var tableLength = edits.Count * 16;
         packed.SetLength(tableLength);
@@ -148,11 +175,11 @@ internal sealed class EditorBuffer : IDisposable
             for (var index = 0; index < edits.Count; index++)
             {
                 var edit = edits[index];
-                if (edit.Start < 0 || edit.End < edit.Start || edit.End > uint.MaxValue) return false;
+                if (edit.Start < 0 || edit.End < edit.Start || edit.End > uint.MaxValue) return null;
                 if (!payloads.TryGetValue(edit.Text, out var payload))
                 {
                     var bytes = Utf8.GetBytes(edit.Text);
-                    if (packed.Length + bytes.Length > Array.MaxLength) return false;
+                    if (packed.Length + bytes.Length > Array.MaxLength) return null;
                     payload = ((uint)(packed.Position - tableLength), (uint)bytes.Length);
                     packed.Write(bytes);
                     payloads.Add(edit.Text, payload);
@@ -164,16 +191,8 @@ internal sealed class EditorBuffer : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(record[12..], payload.Length);
             }
         }
-        catch (EncoderFallbackException) { return false; }
-
-        var input = packed.GetBuffer();
-        var length = (nuint)packed.Length;
-        var count = (nuint)edits.Count;
-        if (linked is not null && !source.ValidateLinkedFields(linked, input, length, count)) return false;
-        if (replica is null)
-            return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
-        update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
-        return update is not null;
+        catch (EncoderFallbackException) { return null; }
+        return (packed.GetBuffer(), (nuint)packed.Length);
     }
 
     internal static bool IsLiteralMarkdownCell(string text)
@@ -723,6 +742,11 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int hick_editor_replace_utf16_many(BufferHandle buffer,
         SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern SnapshotHandle hick_editor_preview_replace_utf16_many(
+        SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_restore(BufferHandle buffer, SnapshotHandle snapshot, SnapshotHandle prepared);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
@@ -1597,6 +1621,43 @@ public sealed class HickoryEditor : UserControl
             return false;
         var batch = ReplacementBatch.Prepare(snapshot, edits);
         return batch is not null && ApplyReplacementBatch(snapshot, batch);
+    }
+
+    public sealed class PreparedWorkspaceDraft : IDisposable
+    {
+        private readonly IDisposable draft;
+        private readonly Action publish;
+
+        internal PreparedWorkspaceDraft(IDisposable draft, Action publish) =>
+            (this.draft, this.publish) = (draft, publish);
+        public void Publish() => publish();
+        public void Dispose() => draft.Dispose();
+    }
+
+    // Only the host's group reply publishes the new drafts back to the workspace.
+    // Each private rope is checked before any native editor adopts its result.
+    public PreparedWorkspaceDraft? PrepareReviewedDraft(long revision, long anchor, long caret, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceView() is not { } view || view.Anchor != anchor ||
+            view.Caret != caret || input.ReadOnly || buffer.IsReplica || edits.Count is 0 or > EditorBuffer.Snapshot.MatchLimit)
+            return null;
+        var source = snapshot;
+        if (ReplacementBatch.Prepare(source, edits) is not { Forward.Length: > 0 } batch ||
+            buffer.PrepareDraft(source, batch.Forward) is not { } draft) return null;
+        var before = Selection();
+        var after = batch.MapSelection(before);
+        after = after with {
+            Start = draft.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
+            End = draft.SplitsCrlf(after.End) ? after.End + 1 : after.End,
+        };
+        return new PreparedWorkspaceDraft(draft, () => {
+            buffer.PublishDraft(source, draft);
+            AdoptSourceChange();
+            history.Record(batch, before, after, linked, null);
+            linked = null;
+            WorkspaceRevision++;
+            RevealHistorySelection(after);
+        });
     }
 
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>

@@ -265,6 +265,7 @@ type DesktopSourceBridge = {
     done: (accepted: boolean) => void): void;
   applyReviewedDraft?(id: string, revision: number, anchor: number, caret: number, edits: string,
     done: (accepted: boolean) => void): void;
+  applyReviewedDraftGroup?(drafts: string, done: (accepted: boolean) => void): void;
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
@@ -290,11 +291,19 @@ type DesktopRoomBridge = DesktopSourceBridge & {
 };
 type DesktopViewport = {anchor: number; caret: number; top: number; origin: number; horizontal: number; column: number; beforeWrap: boolean;
   firstVisible?: number; lastVisible?: number};
+type DesktopDraftRequest = { id: string; revision: number; anchor: number; caret: number;
+  afterAnchor: number; afterCaret: number; edits: SourcePatch["edits"] };
+type DesktopDraft = {
+  bridge: DesktopSourceBridge;
+  request: DesktopDraftRequest;
+  adopt(): void;
+};
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
   apply(patch: SourcePatch): Promise<boolean>;
+  prepareDraft(patch: SourcePatch): DesktopDraft | undefined;
 };
 const desktopSources = new WeakMap<Buffer, DesktopSource>();
 const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
@@ -509,7 +518,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         review = undefined;
         pendingReview?.resolve(accepted);
       };
-      const allowed = () => !buffer.readonly && !buffer.resourceDeleted && !buffer.liveRoom
+      const allowed = () => buffer.nativeDraftWritable && !buffer.resourceDeleted && !buffer.liveRoom
         && lease.current?.() !== false;
       const stop = () => {
         finishReview(false);
@@ -579,7 +588,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         revision++;
         text = text.slice(0, start) + inserted + text.slice(end);
         buffer.caretOffset = start + inserted.length;
-        buffer.edit(text);
+        buffer.editNativeDraft(text);
       };
       const batchEdited = (pane: string, base: number, edits: SourceReplacement[], selection: number) => {
         if (disposed || conflict || pane !== id) return;
@@ -602,7 +611,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         revision++;
         text = next;
         buffer.caretOffset = selection;
-        buffer.edit(text);
+        buffer.editNativeDraft(text);
         if (review?.revision === base) {
           if (review.after !== next) finishReview(false);
           else {
@@ -618,6 +627,22 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const readable = () => opened && !disposed && !conflict && !pending && buffer.text === text && lease.current?.() !== false;
       let viewed: { revision: number; viewport: DesktopViewport } | undefined;
       let interaction = 0;
+      const prepareDraft = (patch: SourcePatch) => {
+        const view = desktop.view;
+        if (!view || !allowed() || buffer.saving || review || patch.path !== buffer.file.path ||
+            patch.before !== text || !patch.edits.length) return;
+        const map = (at: number) => {
+          let shift = 0;
+          for (const edit of patch.edits) {
+            if (at <= edit.from) break;
+            if (at < edit.to) return edit.from + shift + edit.text.length;
+            shift += edit.text.length - (edit.to - edit.from);
+          }
+          return at + shift;
+        };
+        return { id, revision, anchor: view.anchor, caret: view.caret,
+          afterAnchor: map(view.anchor), afterCaret: map(view.caret), edits: patch.edits };
+      };
       const desktop: DesktopSource = {
         get view() { return readable() && viewed?.revision === revision ? viewed.viewport : undefined; },
         get interaction() { return interaction; },
@@ -629,24 +654,28 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
               accepted => resolve(accepted && expected === revision && readable()));
           });
         },
+        prepareDraft(patch) {
+          const request = prepareDraft(patch), send = bridge.applyReviewedDraftGroup;
+          if (!request || !send) return;
+          return {
+            bridge,
+            request,
+            adopt() {
+              revision++;
+              text = patch.after;
+              const at = request.afterCaret;
+              buffer.caretOffset = text[at - 1] === "\r" && text[at] === "\n" ? at + 1 : at;
+            },
+          };
+        },
         apply(patch) {
           return new Promise(resolve => {
-            const view = desktop.view;
-            if (!view || !allowed() || buffer.saving || review || !bridge.applyReviewedDraft ||
-                patch.path !== buffer.file.path || patch.before !== text || !patch.edits.length) { resolve(false); return; }
-            const map = (at: number) => {
-              let shift = 0;
-              for (const edit of patch.edits) {
-                if (at <= edit.from) break;
-                if (at < edit.to) return edit.from + shift + edit.text.length;
-                shift += edit.text.length - (edit.to - edit.from);
-              }
-              return at + shift;
-            };
+            const request = prepareDraft(patch);
+            if (!request || !bridge.applyReviewedDraft) { resolve(false); return; }
             const transaction: DesktopReview = { revision, after: patch.after, accepted: false, observed: false, resolve };
             review = transaction;
-            bridge.applyReviewedDraft(id, revision, view.anchor, view.caret,
-              JSON.stringify({ edits: patch.edits, anchor: map(view.anchor), caret: map(view.caret) }), accepted => {
+            bridge.applyReviewedDraft(id, revision, request.anchor, request.caret,
+              JSON.stringify({ edits: patch.edits, anchor: request.afterAnchor, caret: request.afterCaret }), accepted => {
                 if (review !== transaction) return;
                 if (!accepted) finishReview(false);
                 else {
@@ -3705,6 +3734,10 @@ export function applyDesktopReviewedDraft(buffer: Buffer, patch: SourcePatch): P
   return desktopSources.get(buffer)?.apply(patch);
 }
 
+export function prepareDesktopReviewedDraft(buffer: Buffer, patch: SourcePatch): DesktopDraft | undefined {
+  return desktopSources.get(buffer)?.prepareDraft(patch);
+}
+
 export function sourceEditorActivity(buffer: Buffer): { readonly interaction: number } | undefined {
   const desktop = desktopSources.get(buffer);
   if (desktop) return desktop;
@@ -3966,7 +3999,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
         // Rich widgets also dispatch transactions. A recorded or provisional
         // source can only receive the exact text held by its buffer.
         EditorState.transactionFilter.of(transaction => transaction.docChanged && buffer.readonly
-          && (buffer.transient || buffer.startupWorkspace !== undefined)
+          && (buffer.transient || buffer.startupWorkspace !== undefined || buffer.reviewedDraftPending)
           && authoredSource(transaction.state) !== buffer.text ? [] : transaction),
         address.of(EditorView.contentAttributes.of({ "aria-label": buffer.file.path, tabindex: "0" })),
         EditorView.updateListener.of(update => {

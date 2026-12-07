@@ -425,6 +425,43 @@ public sealed class HickoryEditor : UserControl
         return batch is not null && ApplyReplacementBatch(snapshot, batch);
     }
 
+    public sealed class PreparedWorkspaceDraft : IDisposable
+    {
+        private readonly IDisposable draft;
+        private readonly Action publish;
+
+        internal PreparedWorkspaceDraft(IDisposable draft, Action publish) =>
+            (this.draft, this.publish) = (draft, publish);
+        public void Publish() => publish();
+        public void Dispose() => draft.Dispose();
+    }
+
+    // Only the host's group reply publishes the new drafts back to the workspace.
+    // Each private rope is checked before any native editor adopts its result.
+    public PreparedWorkspaceDraft? PrepareReviewedDraft(long revision, long anchor, long caret, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceView() is not { } view || view.Anchor != anchor ||
+            view.Caret != caret || input.ReadOnly || buffer.IsReplica || edits.Count is 0 or > EditorBuffer.Snapshot.MatchLimit)
+            return null;
+        var source = snapshot;
+        if (ReplacementBatch.Prepare(source, edits) is not { Forward.Length: > 0 } batch ||
+            buffer.PrepareDraft(source, batch.Forward) is not { } draft) return null;
+        var before = Selection();
+        var after = batch.MapSelection(before);
+        after = after with {
+            Start = draft.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
+            End = draft.SplitsCrlf(after.End) ? after.End + 1 : after.End,
+        };
+        return new PreparedWorkspaceDraft(draft, () => {
+            buffer.PublishDraft(source, draft);
+            AdoptSourceChange();
+            history.Record(batch, before, after, linked, null);
+            linked = null;
+            WorkspaceRevision++;
+            RevealHistorySelection(after);
+        });
+    }
+
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
     public void QueueWorkspaceSave(Action save)
     {

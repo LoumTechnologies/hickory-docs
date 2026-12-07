@@ -109,8 +109,35 @@ internal sealed class EditorBuffer : IDisposable
     internal bool ReplaceMany(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits, out byte[]? update, LinkedState? linked = null)
     {
         update = null;
+        if (PackReplacements(source, edits) is not { } packed) return false;
+        var (input, length) = packed;
+        var count = (nuint)edits.Count;
+        if (linked is not null && !source.ValidateLinkedFields(linked, input, length, count)) return false;
+        if (replica is null)
+            return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
+        update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
+        return update is not null;
+    }
+
+    internal Snapshot? PrepareDraft(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
+        if (replica is not null || PackReplacements(source, edits) is not { } packed) return null;
+        var draft = Native.hick_editor_preview_replace_utf16_many(source.Handle, packed.Input, packed.Length, (nuint)edits.Count);
+        if (!draft.IsInvalid) return new Snapshot(this, draft);
+        draft.Dispose();
+        return null;
+    }
+
+    internal void PublishDraft(Snapshot source, Snapshot draft)
+    {
+        if (Native.hick_editor_restore(handle!, source.Handle, draft.Handle) != 0)
+            throw new InvalidOperationException("A prepared draft lost its native source revision.");
+    }
+
+    private (byte[] Input, nuint Length)? PackReplacements(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
         if (HasSavedPreview || !source.BelongsTo(this) || edits.Count == 0 || edits.Count > Snapshot.MatchLimit)
-            return false;
+            return null;
         using var packed = new MemoryStream();
         var tableLength = edits.Count * 16;
         packed.SetLength(tableLength);
@@ -121,11 +148,11 @@ internal sealed class EditorBuffer : IDisposable
             for (var index = 0; index < edits.Count; index++)
             {
                 var edit = edits[index];
-                if (edit.Start < 0 || edit.End < edit.Start || edit.End > uint.MaxValue) return false;
+                if (edit.Start < 0 || edit.End < edit.Start || edit.End > uint.MaxValue) return null;
                 if (!payloads.TryGetValue(edit.Text, out var payload))
                 {
                     var bytes = Utf8.GetBytes(edit.Text);
-                    if (packed.Length + bytes.Length > Array.MaxLength) return false;
+                    if (packed.Length + bytes.Length > Array.MaxLength) return null;
                     payload = ((uint)(packed.Position - tableLength), (uint)bytes.Length);
                     packed.Write(bytes);
                     payloads.Add(edit.Text, payload);
@@ -137,16 +164,8 @@ internal sealed class EditorBuffer : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(record[12..], payload.Length);
             }
         }
-        catch (EncoderFallbackException) { return false; }
-
-        var input = packed.GetBuffer();
-        var length = (nuint)packed.Length;
-        var count = (nuint)edits.Count;
-        if (linked is not null && !source.ValidateLinkedFields(linked, input, length, count)) return false;
-        if (replica is null)
-            return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
-        update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
-        return update is not null;
+        catch (EncoderFallbackException) { return null; }
+        return (packed.GetBuffer(), (nuint)packed.Length);
     }
 
     internal static bool IsLiteralMarkdownCell(string text)
@@ -690,6 +709,11 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int hick_editor_replace_utf16_many(BufferHandle buffer,
         SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern SnapshotHandle hick_editor_preview_replace_utf16_many(
+        SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_restore(BufferHandle buffer, SnapshotHandle snapshot, SnapshotHandle prepared);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]

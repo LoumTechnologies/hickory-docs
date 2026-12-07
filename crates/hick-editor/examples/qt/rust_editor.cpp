@@ -3105,8 +3105,45 @@ bool Editor::applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Se
     return applyWorkspaceBatch(edits, after, {});
 }
 
-bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-                                 const std::vector<HickEditorLinkedField>& fields) {
+// A group prepares every resulting rope before publishing any of them. The
+// bridge calls these closures in the same UI dispatch that checked all bases.
+// Only the host's group reply publishes the draft changes to the workspace.
+std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* expected, Selection selected,
+    const std::vector<SourceReplacement>& edits, Selection after) {
+    const auto view = workspaceView();
+    if (!view || view->selection.anchor != selected.anchor || view->selection.caret != selected.caret ||
+        control_->isReadOnly() || !workspaceEdit_ || !buffer_ || edits.empty() ||
+        !hick_editor_snapshot_matches(expected, snapshot_.get())) return {};
+    auto batch = prepareWorkspaceBatch(edits, after, {});
+    const auto packed = packWorkspaceBatch(edits);
+    if (!batch || !packed) return {};
+    auto prepared = SourceSnapshot(hick_editor_preview_replace_utf16_many(snapshot_.get(),
+        reinterpret_cast<const uint8_t*>(packed->constData()), packed->size(), edits.size()), hick_editor_release);
+    if (!prepared || hick_editor_snapshot_matches(prepared.get(), snapshot_.get())) return {};
+    return [this, batch = std::move(*batch), source = std::shared_ptr<HickEditorSnapshot>(std::move(prepared))]() mutable {
+        QScopedValueRollback guard(installing_, true);
+        const auto restored = hick_editor_restore(buffer_.get(), snapshot_.get(), source.get());
+        Q_ASSERT(restored == HICK_EDITOR_OK);
+        Q_UNUSED(restored);
+        snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+        if (splitsCrlf(batch.after.anchor)) ++batch.after.anchor;
+        if (splitsCrlf(batch.after.caret)) ++batch.after.caret;
+        const auto selected = batch.after;
+        linked_.reset();
+        keyEditRun_.reset();
+        beforeEdit_.reset();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+        scheduleBlocks();
+#ifdef HICK_EDITOR_QT_MARKDOWN
+        scheduleMarkdownTables();
+#endif
+        appendHistory(std::move(batch));
+        installNearSelection(selected);
+    };
+}
+
+std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits,
+    Selection after, const std::vector<HickEditorLinkedField>& fields) const {
     BatchEdit batch{{}, {}, selection(), after};
     batch.linkedBefore = linked_;
     if (!fields.empty()) {
@@ -3114,7 +3151,7 @@ bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Se
         for (const auto& field : fields) {
             if (field.index && (!first || field.index < first->index)) first = &field;
         }
-        if (!first || first->to != after.caret) return false;
+        if (!first || first->to != after.caret) return std::nullopt;
         batch.after.anchor = first->from;
         batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index});
     }
@@ -3122,17 +3159,17 @@ bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Se
     std::size_t through = 0;
     for (const auto& edit : edits) {
         const auto [from, to] = edit.range;
-        if (from < through || from > to || !edit.text.isValidUtf16() || splitsCrlf(from) || splitsCrlf(to)) return false;
+        if (from < through || from > to || !edit.text.isValidUtf16() || splitsCrlf(from) || splitsCrlf(to)) return std::nullopt;
         const auto old = read(edit.range);
-        if (!old) return false;
+        if (!old) return std::nullopt;
         const auto start = std::size_t(std::int64_t(from) + delta);
         const auto end = start + std::size_t(edit.text.size());
         for (const auto selected : {batch.after.anchor, batch.after.caret}) {
             if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
-                !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
+                !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return std::nullopt;
             if (start < selected && selected < end) {
                 const auto at = qsizetype(selected - start);
-                if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+            if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return std::nullopt;
             }
         }
         batch.forward.push_back(edit);
@@ -3143,8 +3180,16 @@ bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Se
     for (const auto selected : {batch.after.anchor, batch.after.caret}) {
         if (selected < std::size_t(std::int64_t(through) + delta)) continue;
         const auto at = std::size_t(std::int64_t(selected) - delta);
-        if (!read({at, at})) return false;
+        if (!read({at, at})) return std::nullopt;
     }
+    return batch;
+}
+
+bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+                                 const std::vector<HickEditorLinkedField>& fields) {
+    auto prepared = prepareWorkspaceBatch(edits, after, fields);
+    if (!prepared) return false;
+    auto& batch = *prepared;
     if (batch.forward.empty()) {
         if (batch.linkedAfter && !hick_editor_validate_linked_fields(snapshot_.get(), nullptr, 0, 0,
             fields.data(), fields.size())) return false;
@@ -3203,19 +3248,26 @@ bool Editor::replaceAll(const HickEditorSnapshot* source, const std::vector<Hick
     return true;
 }
 
-bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared) {
+std::optional<QByteArray> Editor::packWorkspaceBatch(const std::vector<SourceReplacement>& edits) {
     QByteArray table, payload;
     for (const auto& edit : edits) {
         const auto bytes = edit.text.toUtf8();
         const std::size_t words[] = {edit.range.start, edit.range.end, std::size_t(payload.size()), std::size_t(bytes.size())};
         for (auto value : words) {
-            if (value > std::numeric_limits<std::uint32_t>::max()) return false;
+            if (value > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
             const auto encoded = qToLittleEndian(std::uint32_t(value));
             table.append(reinterpret_cast<const char*>(&encoded), sizeof(encoded));
         }
         payload.append(bytes);
     }
     table.append(payload);
+    return table;
+}
+
+bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared) {
+    const auto packed = packWorkspaceBatch(edits);
+    if (!packed) return false;
+    const auto& table = *packed;
     const auto* bytes = reinterpret_cast<const uint8_t*>(table.constData());
     if (prepared && !hick_editor_validate_linked_fields(snapshot_.get(), bytes, table.size(), edits.size(),
         prepared->fields.data(), prepared->fields.size())) return false;

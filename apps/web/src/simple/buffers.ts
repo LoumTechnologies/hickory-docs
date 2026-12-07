@@ -12,6 +12,7 @@ export class Buffer {
   saveGuard?:string;
   saveGuardReason?:string;
   private saveAttempt?:{id:string;text:string;base:string;hash:string;guard:string;file:FileNode;namespace:string};
+  private reviewedDraft?: { allowNativeInput: boolean };
   saving = false;
   error = "";
   completionNotice="";
@@ -39,7 +40,10 @@ export class Buffer {
     this.text = this.base = content; this.hash = hash;
   }
   get dirty() { return this.text !== this.base || this.liveRoom?.pending === true; }
-  get readonly() { return this.startupWorkspace !== undefined || !!this.file.generated_by; }
+  private get sourceReadonly() { return this.startupWorkspace !== undefined || !!this.file.generated_by; }
+  get readonly() { return this.sourceReadonly || this.reviewedDraft !== undefined; }
+  get reviewedDraftPending() { return this.reviewedDraft !== undefined; }
+  get nativeDraftWritable() { return !this.sourceReadonly && (!this.reviewedDraft || this.reviewedDraft.allowNativeInput); }
   get cleanSavedPlainSource() {
     return !this.readonly && !this.transient && !this.file.doc_id && !this.resourceDeleted
       && !this.isUntitledDraft && !this.dirty && !this.saving;
@@ -49,6 +53,40 @@ export class Buffer {
   snapshot = () => this.version;
   publish() { this.version++; this.listeners.forEach(listener => listener()); }
   editorHistoryChanged = () => this.shellChanged();
+  // Block competing browser edits and saves while the native group is checked.
+  // Stage every draft in one JS dispatch and notify subscribers after all text
+  // is installed. A real native input can still retire its captured revision.
+  holdReviewedDraft(before: string, after: string, allowNativeInput: boolean) {
+    if (this.readonly || this.liveRoom || this.saving || this.transient || this.resourceDeleted || this.text !== before) return;
+    const file = this.file, namespace = this.namespace, revision = this.sourceRevision;
+    const hold = this.reviewedDraft = { allowNativeInput };
+    const current = () => this.reviewedDraft === hold && this.file === file && this.namespace === namespace &&
+      this.sourceRevision === revision && this.text === before && !this.sourceReadonly && !this.resourceDeleted && !this.liveRoom && !this.saving;
+    let changed = false;
+    this.publish();
+    return {
+      current,
+      stage: () => {
+        const dirty = this.dirty;
+        if (this.text !== after) this.sourceRevision++;
+        this.text = after;
+        changed = dirty !== this.dirty;
+      },
+      release: () => {
+        if (this.reviewedDraft !== hold) return;
+        this.reviewedDraft = undefined;
+        this.publish();
+        if (changed) this.shellChanged();
+      },
+    };
+  }
+
+  editNativeDraft(text: string) {
+    if (!this.nativeDraftWritable) return;
+    this.reviewedDraft = undefined;
+    this.edit(text);
+  }
+
   edit(text: string) {
     if (this.readonly || this.liveRoom) return;
     const dirty = this.dirty;if(this.text!==text)this.sourceRevision++; this.text = text; this.publish();
@@ -110,7 +148,7 @@ export class Buffers {
   }
   private sourceCheck = 0;
   async refreshSavedSource(buffer: Buffer, currentEditor: () => boolean): Promise<string | undefined> {
-    if (buffer.liveRoom) return;
+    if (buffer.liveRoom || buffer.reviewedDraftPending) return;
     const file = buffer.file, path = file.path;
     if (!this.workspace || !this.workspaceId || buffer.transient || buffer.isUntitledDraft ||
         buffer.resourceDeleted || buffer.gitComparison || buffer.startupWorkspace !== undefined ||
@@ -121,7 +159,8 @@ export class Buffers {
     const current = () => ticket === this.sourceCheck && epoch === this.namespaceRevision &&
       namespace === this.workspace && workspace === this.workspaceId && this.values.get(path) === buffer &&
       buffer.file === file && base === buffer.base && saveGuard === buffer.saveGuard &&
-      sourceRevision === buffer.sourceRevision && !buffer.saving && !buffer.resourceDeleted && currentEditor();
+      sourceRevision === buffer.sourceRevision && !buffer.saving && !buffer.resourceDeleted &&
+      !buffer.reviewedDraftPending && currentEditor();
     try {
       const saved = await this.readSavedSource(file);
       if (!current() || saved.path !== path) return;

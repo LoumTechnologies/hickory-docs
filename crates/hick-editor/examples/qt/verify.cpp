@@ -187,6 +187,35 @@ void verifyReviewedWorkspaceDraft() {
     std::puts("Verified Qt reviewed draft admission and native history without editor focus.");
 }
 
+// Opening a private batch cannot edit its pane. The host can discard the
+// first prepared batch if a second pane has changed since the review.
+void verifyReviewedDraftGroup() {
+    Editor first("old\n"), second("old\n");
+    first.resize(400, 160);
+    second.resize(400, 160);
+    first.show();
+    second.show();
+    require(first.onWorkspaceEdit([](Editor::WorkspaceEdit) {}) && second.onWorkspaceEdit([](Editor::WorkspaceEdit) {}),
+            "The group could not attach native source.");
+    const auto baseA = first.captureSource(), baseB = second.captureSource();
+    const std::vector<Editor::SourceReplacement> edits{{{0, 3}, QStringLiteral("new")}};
+    {
+        auto a = first.prepareReviewedDraft(baseA.get(), {0, 0}, edits, {0, 0});
+        const auto b = second.prepareReviewedDraft(baseB.get(), {1, 1}, edits, {1, 1});
+        require(a && !b && first.readLine(0) == QStringLiteral("old\n") && !first.canUndo(),
+                "The refused group affected its first prepared pane.");
+    }
+    auto a = first.prepareReviewedDraft(baseA.get(), {0, 0}, edits, {0, 0});
+    auto b = second.prepareReviewedDraft(baseB.get(), {0, 0}, edits, {0, 0});
+    require(a && b && second.readLine(0) == QStringLiteral("old\n"), "The group could not prepare both panes privately.");
+    a();
+    b();
+    require(first.readLine(0) == QStringLiteral("new\n") && second.readLine(0) == QStringLiteral("new\n") &&
+            first.undo() && second.undo() && first.readLine(0) == QStringLiteral("old\n") &&
+            second.readLine(0) == QStringLiteral("old\n"), "Group publication missed a pane or its native history.");
+    std::puts("Verified private Qt group preparation, refusal without edits, and native history.");
+}
+
 // Read the blank part of the native viewport so a passing test requires
 // painted pixels and cannot succeed solely by storing an annotation.
 void verifyWorkspaceInlayHints() {
@@ -3517,6 +3546,7 @@ int main(int argc, char** argv) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();
             verifyReviewedWorkspaceDraft();
+            verifyReviewedDraftGroup();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {

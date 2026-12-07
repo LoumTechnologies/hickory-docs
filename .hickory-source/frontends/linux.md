@@ -551,6 +551,45 @@ public slots:
         return accepted;
     }
 
+    bool applyReviewedDraftGroup(const QString &content)
+    {
+        const auto rows = QJsonDocument::fromJson(content.toUtf8()).array();
+        if (rows.isEmpty() || rows.size() > 64) return false;
+        struct Target { QString id; std::function<void()> publish; };
+        std::vector<Target> prepared;
+        QSet<QString> seen;
+        for (const auto& row : rows) {
+            const auto data = row.toObject();
+            const auto id = data.value(QStringLiteral("id")).toString();
+            const auto pane = panes.constFind(id);
+            if (seen.contains(id) || pane == panes.cend() || !pane->languageEnabled || !pane->delivered ||
+                pane->revision != data.value(QStringLiteral("revision")).toInt(-1) || !pane->editor->isVisible()) return false;
+            const auto anchor = data.value(QStringLiteral("anchor")).toInteger(-1);
+            const auto caret = data.value(QStringLiteral("caret")).toInteger(-1);
+            const auto afterAnchor = data.value(QStringLiteral("afterAnchor")).toInteger(-1);
+            const auto afterCaret = data.value(QStringLiteral("afterCaret")).toInteger(-1);
+            const auto edits = readReplacements(data.value(QStringLiteral("edits")).toArray());
+            if (!edits || anchor < 0 || caret < 0 || afterAnchor < 0 || afterCaret < 0) return false;
+            auto publish = pane->editor->prepareReviewedDraft(pane->delivered.get(),
+                {std::size_t(anchor), std::size_t(caret)}, *edits, {std::size_t(afterAnchor), std::size_t(afterCaret)});
+            if (!publish) return false;
+            seen.insert(id);
+            prepared.push_back({id, std::move(publish)});
+        }
+
+        // Every rope and before-state was checked in this UI dispatch. Delay
+        // callbacks until all editors have adopted the private revisions.
+        for (auto& target : prepared) target.publish();
+        for (const auto& target : prepared) {
+            auto pane = panes.find(target.id);
+            ++pane->revision;
+            pane->delivered = std::shared_ptr<HickEditorSnapshot>(pane->editor->captureSource());
+            dismissCaret(target.id, *pane);
+            queueSelection(target.id, pane->editor);
+        }
+        return true;
+    }
+
     void placePane(const QString &id, int x, int y, int width, int height)
     {
         const auto pane = panes.constFind(id);

@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import { isolateHistory } from "@codemirror/commands";
 import { type Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { applyDesktopReviewedDraft, captureRustSourceSelection, editorForBuffer, hasDesktopSource, rustSourceCanAcceptDraft } from "./Document";
+import { applyDesktopReviewedDraft, captureRustSourceSelection, editorForBuffer, hasDesktopSource, prepareDesktopReviewedDraft, rustSourceCanAcceptDraft } from "./Document";
 import {codeActionMatchesKind,resolveCodeAction,type SourceActionKind} from "../lsp/codeActionResolution";
 import {acquireReferenceSources,acquireSourceProposal} from "./ReferenceSources";
 import {providerSourceProofPaths,validateProviderSourceProofs} from "./ProviderSourceProofs";
@@ -63,9 +63,8 @@ export function applyWorkspacePlan(buffers: Buffers, plan: ChangePlan): void {
   }
 }
 
-// Let the mounted control validate and record the batch before publishing a
-// history entry. A plan spanning multiple drafts needs a coordinated commit
-// across their owners. Hold the complete preview when that path is unavailable.
+// Let the mounted controls validate and record the group before publishing a
+// history entry. Hold each browser draft until the host accepts every pane.
 function applyReviewedWorkspacePlan(buffers: Buffers, plan: ChangePlan): void | Promise<void> {
   const mounted = plan.patches.filter(patch => {
     const buffer = buffers.values.get(patch.path);
@@ -74,13 +73,56 @@ function applyReviewedWorkspacePlan(buffers: Buffers, plan: ChangePlan): void | 
   if (!mounted.length) { applyWorkspacePlan(buffers, plan); return; }
   const refusal = validateChangePlan(plan, workspaceSnapshots(buffers));
   if (refusal) throw new Error(refusal);
-  if (plan.patches.length !== 1) throw new Error("Coordinated application across native and retained drafts is unavailable. The complete preview is still available.");
+  if (plan.patches.length > 1) return applyReviewedDesktopGroup(buffers, plan);
   const patch = mounted[0], source = buffers.values.get(patch.path)!;
   const applied = applyDesktopReviewedDraft(source, patch);
   if (!applied) throw new Error("The native source editor changed. Prepare the proposal again.");
   return applied.then(accepted => {
     if (!accepted) throw new Error("The native source revision, selection or composition changed. Prepare the proposal again.");
   });
+}
+
+async function applyReviewedDesktopGroup(buffers: Buffers, plan: ChangePlan) {
+  const targets = plan.patches.map(patch => {
+    const buffer = buffers.values.get(patch.path)!;
+    const mounted = hasDesktopSource(buffer);
+    const desktop = mounted ? prepareDesktopReviewedDraft(buffer, patch) : undefined;
+    const view = mounted ? undefined : editorForBuffer(buffer)?.view;
+    if (mounted && !desktop || !rustSourceCanAcceptDraft(buffer) || view &&
+        (view.composing || view.state.readOnly || authoredSource(view.state) !== patch.before)) {
+      throw new Error(`Finish composition or restore current source before applying: ${patch.path}`);
+    }
+    return { patch, buffer, desktop, view };
+  });
+  const desktops = targets.flatMap(target => target.desktop ? [target.desktop] : []);
+  const bridge = desktops[0]?.bridge;
+  if (!bridge?.applyReviewedDraftGroup || desktops.some(draft => draft.bridge !== bridge))
+    throw new Error("The native source panes no longer share a workspace. Prepare the proposal again.");
+  const holds: NonNullable<ReturnType<Buffer["holdReviewedDraft"]>>[] = [];
+  try {
+    for (const { buffer, patch, desktop } of targets) {
+      const hold = buffer.holdReviewedDraft(patch.before, patch.after, !!desktop);
+      if (!hold) throw new Error(`Source changed before applying: ${patch.path}`);
+      holds.push(hold);
+    }
+    if (!holds.every(hold => hold.current())) throw new Error("Source changed before applying. Prepare the proposal again.");
+    const accepted = await new Promise<boolean>(resolve =>
+      bridge.applyReviewedDraftGroup!(JSON.stringify(desktops.map(draft => draft.request)), resolve));
+    if (!accepted || !holds.every(hold => hold.current()))
+      throw new Error("A native source revision, selection or composition changed. Prepare the proposal again.");
+
+    // Publish every browser source before notifying any individual editor.
+    for (const draft of desktops) draft.adopt();
+    for (const hold of holds) hold.stage();
+    for (const { view, patch } of targets) {
+      if (view && authoredSource(view.state) === patch.before) {
+        view.dispatch({ ...authoredChanges(view.state, patch.edits.map(edit => ({ from: edit.from, to: edit.to, insert: edit.text }))),
+          annotations: isolateHistory.of("full"), userEvent: "input.workspace", filter: false });
+      }
+    }
+  } finally {
+    for (const hold of holds) hold.release();
+  }
 }
 export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,history }: { files:FileNode[];buffers: Buffers; current: () => Buffer | undefined; focus: () => void;adoptResources:(routes:ResourceEditorRoute<Buffer>[])=>void;history:WorkspaceChangeHistory }) {
   const lookup = useWorkspaceLanguageLookup(),readOutline=useWorkspaceOutlineReader(),prepareSource=useWorkspaceSourcePreparation();
