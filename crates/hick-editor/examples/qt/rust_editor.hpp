@@ -63,6 +63,7 @@ public:
         bool keyboard = false;
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
+    void setSourcePairPath(const QString& path);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
     struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; std::size_t anchor = 0; };
     std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
@@ -257,9 +258,12 @@ private:
     bool replace(HickEditorRange range, const QString& replacement, bool joinPrevious = false);
     bool replaceAll(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges, const QString& text);
     bool splitsCrlf(std::size_t offset) const;
-    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
+    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected,
+        const Linked& prepared = {}, QChar typed = {});
     bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {});
+        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {}, QChar typed = {});
+    bool pairWorkspaceKey(const QKeyEvent& key);
+    void mapSourcePairs(HickEditorRange edit, std::size_t inserted);
     std::optional<BatchEdit> prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
         const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {}) const;
     static std::optional<QByteArray> packWorkspaceBatch(const std::vector<SourceReplacement>& edits);
@@ -306,6 +310,8 @@ private:
     FindPanel* find_ = nullptr;
     std::function<void(WorkspaceEdit)> workspaceEdit_;
     std::size_t workspaceGeneration_ = 0;
+    QByteArray sourcePairPath_;
+    std::vector<HickEditorSourcePair> sourcePairs_;
     std::shared_ptr<const SourceStyles> sourceStyles_;
     std::shared_ptr<const SourceStyles> semanticStyles_;
     SourceSnapshot inlaySource_{nullptr, hick_editor_release};

@@ -4351,6 +4351,18 @@ Undo and Redo. The Rust tests also checked nested file elements, split
 surrogates, split CRLF and refusal at comments and fence markers. Mounted
 WinForms input remains unverified.
 
+The KDE source pane uses the same snapshot planner through its Qt widget.
+The offscreen Qt 6.8.3 witness on macOS typed into a CRLF Python fence
+with an emoji on an earlier row. The opening parenthesis advanced the
+caret from 36 to 37 inside the pair. Typing `x)` left `call(x)` with the
+caret at 39. Backspace removed a second empty pair, and Undo and Redo
+replayed that deletion. A backward argument selection wrapped as `[x]`
+and stayed backward. Clipboard input `{` and the committed IME input `[`
+each inserted one literal character. The witness also checked that the
+workspace receives the original opener and the caret inside the pair.
+The separate Qt completion witness passed. The full KDE shell still
+requires a mounted Linux replay.
+
 The Chromium replay types into plain CRLF C++ and Python files, into a
 Python fence, and into nested Python and C++ file elements. It checks the
 exact inserted text and selections, Undo and Redo, clipboard input, a

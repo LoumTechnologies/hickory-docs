@@ -78,6 +78,7 @@ public:
         bool keyboard = false;
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
+    void setSourcePairPath(const QString& path);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
     struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; std::size_t anchor = 0; };
     std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
@@ -272,9 +273,12 @@ private:
     bool replace(HickEditorRange range, const QString& replacement, bool joinPrevious = false);
     bool replaceAll(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges, const QString& text);
     bool splitsCrlf(std::size_t offset) const;
-    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
+    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected,
+        const Linked& prepared = {}, QChar typed = {});
     bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {});
+        const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {}, QChar typed = {});
+    bool pairWorkspaceKey(const QKeyEvent& key);
+    void mapSourcePairs(HickEditorRange edit, std::size_t inserted);
     std::optional<BatchEdit> prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
         const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied = {}) const;
     static std::optional<QByteArray> packWorkspaceBatch(const std::vector<SourceReplacement>& edits);
@@ -321,6 +325,8 @@ private:
     FindPanel* find_ = nullptr;
     std::function<void(WorkspaceEdit)> workspaceEdit_;
     std::size_t workspaceGeneration_ = 0;
+    QByteArray sourcePairPath_;
+    std::vector<HickEditorSourcePair> sourcePairs_;
     std::shared_ptr<const SourceStyles> sourceStyles_;
     std::shared_ptr<const SourceStyles> semanticStyles_;
     SourceSnapshot inlaySource_{nullptr, hick_editor_release};
@@ -1565,6 +1571,13 @@ bool Editor::onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify) {
     return true;
 }
 
+void Editor::setSourcePairPath(const QString& path) {
+    const auto bytes = path.size() <= 4096 && path.isValidUtf16() ? path.toUtf8() : QByteArray{};
+    if (sourcePairPath_ == bytes) return;
+    sourcePairPath_ = bytes;
+    sourcePairs_.clear();
+}
+
 bool Editor::synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selected) {
 #ifdef HICK_EDITOR_QT_COLLABORATION
     if (replica_) return false;
@@ -1588,6 +1601,7 @@ bool Editor::synchronizeWorkspaceSource(const HickEditorSnapshot* expected, cons
     ++workspaceGeneration_;
     buffer_ = std::move(incoming);
     snapshot_ = std::move(source);
+    sourcePairs_.clear();
     control_->cancelPointerSelection();
     beforeEdit_.reset();
     repairSelection_.reset();
@@ -3219,7 +3233,7 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
     }
     if (target == control_ && event->type() == QEvent::KeyPress) {
         auto* key = static_cast<QKeyEvent*>(event);
-        if (editWrapBoundary(*key)) {
+        if (pairWorkspaceKey(*key) || editWrapBoundary(*key)) {
             key->accept();
             return true;
         }
@@ -3318,6 +3332,13 @@ accessible replacement emits separate delete and insert history entries. Without
 a captured input selection, native Undo of the deletion collapses at its restored
 end; it does not reselect the removed text. Use that collapsed fallback while
 keeping explicit keyboard/IME selections authoritative.
+
+For a workspace with a known file path, try a typed delimiter or Backspace
+after linked fields and keyboard commands have had their turn. Plan against
+the retained snapshot and apply a single history batch. The full-revision
+handoff clears tracking, and exact ordinary edits and batches map the
+remaining pairs through their original ranges. The workspace receives the
+typed opener and final caret with the batch so it can request call hints.
 
 <qthost:copy id="editor-qt-commit">
 void Editor::queueWindowRepair(Selection selected, bool followCaret) {
@@ -3577,6 +3598,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     linked_.reset();
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+    mapSourcePairs(range, std::size_t(replacement.size()));
     if (base) {
         const auto generation = workspaceGeneration_;
         QMetaObject::invokeMethod(this, [this, generation,
@@ -3831,6 +3853,8 @@ std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* exp
         Q_ASSERT(restored == HICK_EDITOR_OK);
         Q_UNUSED(restored);
         snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+        for (auto edit = batch.forward.rbegin(); edit != batch.forward.rend(); ++edit)
+            mapSourcePairs(edit->range, std::size_t(edit->text.size()));
         if (splitsCrlf(batch.after.anchor)) ++batch.after.anchor;
         if (splitsCrlf(batch.after.caret)) ++batch.after.caret;
         const auto selected = batch.after;
@@ -3892,7 +3916,7 @@ std::optional<Editor::BatchEdit> Editor::prepareWorkspaceBatch(const std::vector
 }
 
 bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-                                 const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied) {
+                                 const std::vector<WorkspaceLinkedField>& fields, const Linked& supplied, QChar typed) {
     auto prepared = prepareWorkspaceBatch(edits, after, fields, supplied);
     if (!prepared) return false;
     auto& batch = *prepared;
@@ -3903,7 +3927,7 @@ bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Se
         return true;
     }
     QScopedValueRollback guard(installing_, true);
-    if (!writeBatch(batch.forward, batch.after, batch.linkedAfter)) return false;
+    if (!writeBatch(batch.forward, batch.after, batch.linkedAfter, typed)) return false;
     linked_ = batch.linkedAfter;
     after = batch.after;
     appendHistory(std::move(batch));
@@ -3969,7 +3993,65 @@ std::optional<QByteArray> Editor::packWorkspaceBatch(const std::vector<SourceRep
     return table;
 }
 
-bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared) {
+void Editor::mapSourcePairs(HickEditorRange edit, std::size_t inserted) {
+    const auto replaced = [edit](std::size_t offset) { return edit.start <= offset && offset < edit.end; };
+    sourcePairs_.erase(std::remove_if(sourcePairs_.begin(), sourcePairs_.end(), [&](const auto& pair) {
+        return replaced(pair.open) || replaced(pair.close);
+    }), sourcePairs_.end());
+    for (auto& pair : sourcePairs_) {
+        if (pair.open >= edit.end) pair.open = pair.open - edit.end + edit.start + inserted;
+        if (pair.close >= edit.end) pair.close = pair.close - edit.end + edit.start + inserted;
+    }
+}
+
+bool Editor::pairWorkspaceKey(const QKeyEvent& key) {
+    if (sourcePairPath_.isEmpty() || !buffer_ || installing_ || control_->isReadOnly() ||
+        control_->composing() || !control_->hasFocus() || linked_) return false;
+    const auto modifiers = key.modifiers() & ~Qt::KeypadModifier;
+    const bool backward = key.key() == Qt::Key_Backspace && modifiers == Qt::NoModifier;
+    const auto text = key.text();
+    if (!backward && (text.size() != 1 || !QStringLiteral("()[]{}\"'").contains(text) ||
+        modifiers.testFlag(Qt::MetaModifier) ||
+        (modifiers.testFlag(Qt::ControlModifier) && !modifiers.testFlag(Qt::GroupSwitchModifier)))) return false;
+
+    if (repairSelection_) installNearSelection(*repairSelection_);
+    if (repairSelection_) return false;
+    const auto selected = selection();
+    const auto tracked = std::find_if(sourcePairs_.rbegin(), sourcePairs_.rend(),
+        [&](const auto& pair) { return pair.close == selected.caret; });
+    if (backward && tracked == sourcePairs_.rend()) return false;
+    const QChar typed = backward ? QChar{} : QChar(text.front().unicode());
+    HickEditorSourcePairPlan plan{};
+    if (hick_editor_plan_source_pair(snapshot_.get(),
+        reinterpret_cast<const uint8_t*>(sourcePairPath_.constData()), std::size_t(sourcePairPath_.size()),
+        selected.anchor, selected.caret, typed.unicode(),
+        tracked == sourcePairs_.rend() ? nullptr : &*tracked, &plan) != HICK_EDITOR_OK) return false;
+
+    const Selection after{plan.selection.start, plan.selection.end};
+    if (plan.kind == HICK_EDITOR_PAIR_SKIP) {
+        if (!revealWorkspaceSelection(snapshot_.get(), after)) return false;
+        sourcePairs_.erase(std::prev(tracked.base()));
+        return true;
+    }
+
+    QString replacement;
+    const bool insert = plan.kind == HICK_EDITOR_PAIR_INSERT;
+    if (insert) {
+        const auto content = read(plan.edit);
+        if (!content) return false;
+        replacement = QString(typed) + *content + QChar(ushort(plan.closing));
+    }
+    if (!applyWorkspaceBatch({{plan.edit, replacement}}, after, {}, {},
+        insert && after.anchor == after.caret ? typed : QChar{})) return false;
+    if (insert) {
+        if (sourcePairs_.size() == 256) sourcePairs_.erase(sourcePairs_.begin());
+        sourcePairs_.push_back({plan.edit.start, plan.edit.end + 1, typed.unicode(), plan.closing});
+    }
+    return true;
+}
+
+bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected,
+                        const Linked& prepared, QChar typed) {
     const auto packed = packWorkspaceBatch(edits);
     if (!packed) return false;
     const auto& table = *packed;
@@ -3998,11 +4080,14 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
         if (hick_editor_replace_utf16_many(buffer_.get(), snapshot_.get(), bytes, table.size(), edits.size()) != HICK_EDITOR_OK)
             return false;
         snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+        for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit)
+            mapSourcePairs(edit->range, std::size_t(edit->text.size()));
         normalizeSelection();
         if (base) {
             const auto generation = workspaceGeneration_;
             QMetaObject::invokeMethod(this, [this, generation,
-                edit = WorkspaceEdit{std::move(base), captureSource(), {}, {}, edits, selected.caret}]() mutable {
+                edit = WorkspaceEdit{std::move(base), captureSource(), {},
+                    typed.isNull() ? QString{} : QString(typed), edits, selected.caret, !typed.isNull()}]() mutable {
                 if (generation == workspaceGeneration_ && workspaceEdit_) {
                     const auto receiver = workspaceEdit_;
                     receiver(std::move(edit));
@@ -4895,6 +4980,73 @@ using hick_editor::Editor;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void verifySourcePairs() {
+    const auto text = QStringLiteral("# Notes 🧪\r\n```python\r\nresult = call\r\n```\r\n");
+    const auto caret = std::size_t(text.indexOf(QStringLiteral("call"))) + 4;
+    Editor editor(text.toUtf8());
+    editor.setSourcePairPath(QStringLiteral("notes.md"));
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(QTest::qWaitFor([&] { return input->hasFocus(); }), "Pair fixture did not receive focus.");
+
+    const auto read = [&](const QString& inner, std::size_t anchor, std::size_t head) {
+        auto expected = text;
+        expected.replace(QStringLiteral("result = call"), QStringLiteral("result = call") + inner);
+        const auto bytes = expected.toUtf8();
+        const auto source = editor.captureSource();
+        const auto selection = editor.sourceSelection();
+        require(hick_editor_snapshot_equal_bytes(source.get(),
+            reinterpret_cast<const uint8_t*>(bytes.constData()), std::size_t(bytes.size())),
+            "Delimiter editing changed the exact source fixture.");
+        require(selection.anchor == anchor && selection.caret == head, "Delimiter editing selected a different range.");
+    };
+
+    std::vector<Editor::WorkspaceEdit> delivered;
+    require(editor.onWorkspaceEdit([&](auto edit) { delivered.push_back(std::move(edit)); }),
+        "Pair fixture could not mount the workspace observer.");
+    const auto type = [&](const QString& chars) { QTest::keyClicks(input, chars); QCoreApplication::processEvents(); };
+
+    require(editor.reveal(caret), "Could not place the caret at the Python call.");
+    type(QStringLiteral("("));
+    read(QStringLiteral("()"), caret + 1, caret + 1);
+    require(delivered.size() == 1 && delivered.front().batch.size() == 1 &&
+        delivered.front().inserted == QStringLiteral("(") && delivered.front().keyboard &&
+        delivered.front().caret == caret + 1, "The pair batch did not deliver the typed opener and its final caret.");
+
+    type(QStringLiteral("x)"));
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+    type(QStringLiteral("("));
+    QTest::keyClick(input, Qt::Key_Backspace);
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+    require(editor.undo(), "Paired Backspace had no native undo step.");
+    read(QStringLiteral("(x)()"), caret + 4, caret + 4);
+    require(editor.redo(), "Paired Backspace had no native redo step.");
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+
+    auto source = editor.captureSource();
+    require(editor.revealWorkspaceSelection(source.get(), {caret + 2, caret + 1}),
+        "Could not select the argument backward.");
+    type(QStringLiteral("["));
+    read(QStringLiteral("([x])"), caret + 3, caret + 2);
+    require(editor.undo(), "Wrapping had no native undo step.");
+    read(QStringLiteral("(x)"), caret + 2, caret + 1);
+
+    require(editor.reveal(caret + 3), "Could not place the literal input caret.");
+    QApplication::clipboard()->setText(QStringLiteral("{"));
+    input->paste();
+    read(QStringLiteral("(x){"), caret + 4, caret + 4);
+    QInputMethodEvent marked(QStringLiteral("["), {});
+    QApplication::sendEvent(input, &marked);
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("["));
+    QApplication::sendEvent(input, &commit);
+    QCoreApplication::processEvents();
+    read(QStringLiteral("(x){["), caret + 5, caret + 5);
 }
 
 void verifyWorkspaceCompletion() {
@@ -9095,6 +9247,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--source-pairs-only")}) {
+            verifySourcePairs();
+            std::puts("Verified Qt delimiter typing, tracked closers, exact CRLF history, clipboard, and IME input.");
+            return 0;
+        }
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();

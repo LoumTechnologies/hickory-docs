@@ -57,6 +57,73 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void verifySourcePairs() {
+    const auto text = QStringLiteral("# Notes 🧪\r\n```python\r\nresult = call\r\n```\r\n");
+    const auto caret = std::size_t(text.indexOf(QStringLiteral("call"))) + 4;
+    Editor editor(text.toUtf8());
+    editor.setSourcePairPath(QStringLiteral("notes.md"));
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(QTest::qWaitFor([&] { return input->hasFocus(); }), "Pair fixture did not receive focus.");
+
+    const auto read = [&](const QString& inner, std::size_t anchor, std::size_t head) {
+        auto expected = text;
+        expected.replace(QStringLiteral("result = call"), QStringLiteral("result = call") + inner);
+        const auto bytes = expected.toUtf8();
+        const auto source = editor.captureSource();
+        const auto selection = editor.sourceSelection();
+        require(hick_editor_snapshot_equal_bytes(source.get(),
+            reinterpret_cast<const uint8_t*>(bytes.constData()), std::size_t(bytes.size())),
+            "Delimiter editing changed the exact source fixture.");
+        require(selection.anchor == anchor && selection.caret == head, "Delimiter editing selected a different range.");
+    };
+
+    std::vector<Editor::WorkspaceEdit> delivered;
+    require(editor.onWorkspaceEdit([&](auto edit) { delivered.push_back(std::move(edit)); }),
+        "Pair fixture could not mount the workspace observer.");
+    const auto type = [&](const QString& chars) { QTest::keyClicks(input, chars); QCoreApplication::processEvents(); };
+
+    require(editor.reveal(caret), "Could not place the caret at the Python call.");
+    type(QStringLiteral("("));
+    read(QStringLiteral("()"), caret + 1, caret + 1);
+    require(delivered.size() == 1 && delivered.front().batch.size() == 1 &&
+        delivered.front().inserted == QStringLiteral("(") && delivered.front().keyboard &&
+        delivered.front().caret == caret + 1, "The pair batch did not deliver the typed opener and its final caret.");
+
+    type(QStringLiteral("x)"));
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+    type(QStringLiteral("("));
+    QTest::keyClick(input, Qt::Key_Backspace);
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+    require(editor.undo(), "Paired Backspace had no native undo step.");
+    read(QStringLiteral("(x)()"), caret + 4, caret + 4);
+    require(editor.redo(), "Paired Backspace had no native redo step.");
+    read(QStringLiteral("(x)"), caret + 3, caret + 3);
+
+    auto source = editor.captureSource();
+    require(editor.revealWorkspaceSelection(source.get(), {caret + 2, caret + 1}),
+        "Could not select the argument backward.");
+    type(QStringLiteral("["));
+    read(QStringLiteral("([x])"), caret + 3, caret + 2);
+    require(editor.undo(), "Wrapping had no native undo step.");
+    read(QStringLiteral("(x)"), caret + 2, caret + 1);
+
+    require(editor.reveal(caret + 3), "Could not place the literal input caret.");
+    QApplication::clipboard()->setText(QStringLiteral("{"));
+    input->paste();
+    read(QStringLiteral("(x){"), caret + 4, caret + 4);
+    QInputMethodEvent marked(QStringLiteral("["), {});
+    QApplication::sendEvent(input, &marked);
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("["));
+    QApplication::sendEvent(input, &commit);
+    QCoreApplication::processEvents();
+    read(QStringLiteral("(x){["), caret + 5, caret + 5);
+}
+
 void verifyWorkspaceCompletion() {
     const auto text = QStringLiteral("# café 🐝\r\nprice = book.pC\r\n");
     const auto imported = QStringLiteral("from model import Book\r\n");
@@ -3586,6 +3653,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--source-pairs-only")}) {
+            verifySourcePairs();
+            std::puts("Verified Qt delimiter typing, tracked closers, exact CRLF history, clipboard, and IME input.");
+            return 0;
+        }
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();

@@ -295,6 +295,8 @@ private:
             const auto commit = std::exchange(pane->batchContinuation, std::nullopt);
             if (commit && commit->first == base)
                 reportCaret(id, *pane, QStringLiteral("typed"), commit->second);
+            else if (edit.keyboard)
+                reportCaret(id, *pane, QStringLiteral("typed"), edit.inserted);
             else
                 reportCaret(id, *pane);
         });
@@ -654,6 +656,12 @@ public slots:
     {
         const auto pane = panes.constFind(id);
         if (pane != panes.cend()) pane->editor->textControl()->setReadOnly(readOnly);
+    }
+
+    void setSourcePairPath(const QString &id, const QString &path)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend() && pane->languageEnabled) pane->editor->setSourcePairPath(path);
     }
 
     void openFind(const QString &id)
