@@ -22,6 +22,109 @@ import XCTest
 #if os(macOS)
 import AppKit
 
+@MainActor final class MacLineCommandTests: XCTestCase {
+    func testCommandsEditMountedSourceAndRetainNativeUndo() throws {
+        _ = NSApplication.shared
+        let source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
+        let moved = "def total():\r\n    return value\n    value = combine(alpha, beta)\r\n# tail 🧪"
+        let file = FileNode(name: "total.py", path: "total.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let workspace = Workspace()
+        workspace.buffers[file.path] = buffer
+        workspace.showSource(file.path)
+        XCTAssertTrue(workspace.currentBuffer === buffer)
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.makeFirstResponder(editor.text)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let undo = try XCTUnwrap(editor.text.undoManager)
+        undo.groupsByEvent = false
+
+        func command(_ name: String) throws -> WorkspaceCommand {
+            let action = try XCTUnwrap(workspace.commands().first { $0.id == "editor." + name })
+            XCTAssertNil(action.reason)
+            return action
+        }
+        let position = (source as NSString).range(of: "alpha")
+        editor.text.setSelectedRange(position)
+        try command("moveLinesDown").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, moved))
+        XCTAssertEqual(editor.text.selectedRange(), (moved as NSString).range(of: "alpha"))
+        try command("undo").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+        try command("redo").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, moved))
+
+        editor.text.setSelectedRange((moved as NSString).range(of: "# tail 🧪"))
+        try command("duplicateLines").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, moved + "\r\n# tail 🧪"))
+        try command("deleteLines").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, moved))
+        editor.text.setSelectedRange((moved as NSString).range(of: "alpha"))
+        try command("moveLinesUp").run()
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+        XCTAssertEqual(editor.text.selectedRange(), position)
+        XCTAssertTrue(window.contentView === editor.scroll)
+        XCTAssertTrue(exactUTF8(buffer.base, source))
+
+        let retained = try command("deleteLines")
+        buffer.saving = true
+        retained.run()
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        buffer.saving = false
+        editor.text.setSelectedRange(position)
+        undo.beginUndoGrouping()
+        defer { undo.endUndoGrouping() }
+        editor.text.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: position)
+        XCTAssertTrue(editor.text.hasMarkedText())
+        let provisional = editor.text.string
+        retained.run()
+        XCTAssertTrue(exactUTF8(editor.text.string, provisional))
+    }
+
+    #if canImport(HickoryRustEditor)
+    func testRustBackedLineCommandRetainsSelectionAndUndo() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
+        _ = NSApplication.shared
+        let source = "first\r\nsecond 🧪\nlast"
+        let moved = "first\r\nlast\nsecond 🧪"
+        let file = FileNode(name: "lines.txt", path: "lines.txt", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let workspace = Workspace()
+        workspace.buffers[file.path] = buffer
+        workspace.showSource(file.path)
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { window.contentView = nil }
+        try XCTUnwrap(editor.undoManager).groupsByEvent = false
+
+        let selected = (source as NSString).range(of: "second 🧪")
+        XCTAssertTrue(editor.setSelection(selected))
+        let command = try XCTUnwrap(workspace.commands().first { $0.id == "editor.moveLinesDown" })
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: selected)
+        command.run()
+        XCTAssertTrue(editor.isComposingText)
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        editor.cancelOperation(nil)
+        XCTAssertTrue(editor.setSelection(selected))
+        command.run()
+        XCTAssertTrue(editor.document.snapshot().matchesText(moved))
+        XCTAssertEqual(editor.sourceSelection, (moved as NSString).range(of: "second 🧪"))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        XCTAssertEqual(editor.sourceSelection, selected)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(editor.document.snapshot().matchesText(moved))
+        XCTAssertTrue(exactUTF8(buffer.base, source))
+    }
+    #endif
+}
+
 @MainActor final class MacShortcutTests: XCTestCase {
     func testEveryPresetResolvesToKnownCommandsWithoutConflicts() {
         let catalog = Set((SimpleCommandCatalog.descriptors + macEditorCommandDescriptors).map(\.id))

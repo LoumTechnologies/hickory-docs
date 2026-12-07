@@ -15,6 +15,82 @@ let macEditorCommandDescriptors = [
 ]
 #endif
 
+private enum LineCommand: String, CaseIterable {
+    case moveLinesUp, moveLinesDown, duplicateLines, deleteLines
+
+    @MainActor func apply(to buffer: DocumentBuffer) {
+        guard !buffer.readOnly, !buffer.saving, buffer.multiRanges.count < 2 else { return }
+        let source = buffer.text, selection = buffer.selection
+        guard let plan = plan(in: source, selection: selection) else { return }
+        if exactUTF8((source as NSString).substring(with: plan.edit.range), plan.edit.text) {
+            guard buffer.selectSourceRange?(plan.selection, source) == true else { return }
+        } else if buffer.applyElementDraft?(plan.edit, source, plan.selection) != true {
+            return
+        }
+        buffer.focusSource?()
+    }
+
+    private func plan(in text: String, selection: NSRange) -> (edit: NativeSourceEdit, selection: NSRange)? {
+        let source = text as NSString, count = source.length
+        let start = selection.location
+        guard start >= 0, start <= count, selection.length >= 0, selection.length <= count - start else { return nil }
+        let end = start + selection.length
+        func boundary(_ at: Int) -> Bool {
+            guard at > 0, at < count else { return true }
+            if source.character(at: at - 1) == 13 && source.character(at: at) == 10 { return false }
+            return String.Index(utf16Offset: at, in: text).samePosition(in: text.unicodeScalars) != nil
+        }
+        guard boundary(start), boundary(end) else { return nil }
+
+        func row(at offset: Int) -> (start: Int, end: Int, next: Int?) {
+            let before = source.range(of: "\n", options: [.backwards, .literal], range: NSRange(location: 0, length: offset))
+            let start = before.location == NSNotFound ? 0 : NSMaxRange(before)
+            let after = source.range(of: "\n", options: .literal, range: NSRange(location: offset, length: count - offset))
+            guard after.location != NSNotFound else { return (start, count, nil) }
+            let lf = after.location
+            let end = lf > start && source.character(at: lf - 1) == 13 ? lf - 1 : lf
+            return (start, end, lf + 1)
+        }
+        let first = row(at: start), last = row(at: end - (start == end ? 0 : 1))
+        let previous = first.start == 0 ? nil : row(at: first.start - 1)
+        let next = last.next.map { row(at: $0) }
+        func slice(_ from: Int, _ to: Int) -> String {
+            source.substring(with: NSRange(location: from, length: to - from))
+        }
+        func moved(_ delta: Int, ending: Int) -> NSRange {
+            let from = start + delta, to = (end <= last.end ? end : last.end + ending) + delta
+            return NSRange(location: from, length: to - from)
+        }
+        func edit(_ from: Int, _ to: Int, _ inserted: String, _ target: NSRange)
+            -> (edit: NativeSourceEdit, selection: NSRange) {
+            (NativeSourceEdit(range: NSRange(location: from, length: to - from), text: inserted), target)
+        }
+
+        let body = slice(first.start, last.end)
+        switch self {
+        case .deleteLines:
+            let at = next == nil ? (previous?.end ?? first.start) : first.start
+            return edit(at, next?.start ?? last.end, "", NSRange(location: at, length: 0))
+        case .duplicateLines:
+            let separator = next.map { slice(last.end, $0.start) }
+                ?? previous.map { slice($0.end, first.start) } ?? "\n"
+            let inserted = separator + body
+            return edit(last.end, last.end, inserted,
+                        moved(inserted.utf16.count, ending: next == nil ? 0 : separator.utf16.count))
+        case .moveLinesUp:
+            guard let previous else { return nil }
+            let separator = slice(previous.end, first.start)
+            return edit(previous.start, last.end, body + separator + slice(previous.start, previous.end),
+                        moved(previous.start - first.start, ending: separator.utf16.count))
+        case .moveLinesDown:
+            guard let next else { return nil }
+            let prefix = slice(next.start, next.end) + slice(last.end, next.start)
+            return edit(first.start, next.end, prefix + body,
+                        moved(prefix.utf16.count, ending: (next.next ?? next.end) - next.end))
+        }
+    }
+}
+
 extension Workspace {
     func commands(ui:[String:()->Void]=[:])->[WorkspaceCommand] {
         var handlers:[String:()->Void]=[
@@ -40,6 +116,11 @@ extension Workspace {
             "editor.rectangle":{self.currentBuffer?.selectRectangle()},"editor.cursorBelow":{self.currentBuffer?.addCursor(1)},"editor.cursorAbove":{self.currentBuffer?.addCursor(-1)},
             "view.files":{self.showUtility(.files)},"view.toggleFiles":{self.toggleFilesPane()},"view.agent":{self.showUtility(.agent)},"view.agentHistory":{self.showUtility(.agentHistory)},"view.performance":{self.openPerformanceProfiles()},"view.terminal":{Task {await self.openTerminal()}},"view.splitRight":{self.split("horizontal")},"view.splitBelow":{self.split("vertical")},"view.move":{self.moveToNext()}
         ]
+        for command in LineCommand.allCases {
+            handlers["editor." + command.rawValue] = {
+                if let buffer = self.currentBuffer { command.apply(to: buffer) }
+            }
+        }
         for query in SemanticQuery.allCases {handlers["semantic."+query.rawValue]={Task {await self.currentBuffer?.language?.navigate(query)}}}
         if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
             handlers["file.newProject"] = { self.showProviderProject = true }

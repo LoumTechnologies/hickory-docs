@@ -4311,6 +4311,15 @@ preserve the viewport and editor identity. The explicit Rust-editor save
 retains the mixed separators and the exact emoji bytes. These replays
 exercise the two Simple Browser editors.
 
+The Apple and Android Edit menus use the existing editor transactions
+for Move lines up, Move lines down, Duplicate lines and Delete lines
+when there is a single source selection. The mounted AppKit and Mac
+Rust editor tests cover mixed LF and CRLF, selection movement, undo and
+redo, and refusal during marked text. The Android Compose buffer test
+also preserves the direction of a backward selection and checks refusal
+when the file becomes generated. The Apple and Android tests cover an
+unterminated final line and preserve the saved baseline.
+
 All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
