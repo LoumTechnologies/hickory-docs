@@ -49,16 +49,35 @@ import AppKit
 
 @MainActor final class MacLineCommandTests: XCTestCase {
     func testSelectionCommandsUseDraftSyntaxAndRetraceTheMountedSelection() async throws {
+        try await verifyMountedSelectionCommands(composer: false)
+    }
+
+    func testAgentComposerSelectionCommandsUseDraftSyntax() async throws {
+        try await verifyMountedSelectionCommands(composer: true)
+    }
+
+    private func verifyMountedSelectionCommands(composer: Bool) async throws {
         _ = NSApplication.shared
         let source = "Notes 🧪\r\n\r\n  ```python\r\n  note = '🧪'; total = combine(alpha, beta)\r\n  ```\r\n"
         let text = source as NSString
         let alpha = text.range(of: "alpha")
         let arguments = text.range(of: "(alpha, beta)")
         let file = FileNode(name: "total.md", path: "total.md", dir: false)
-        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
         let workspace = Workspace()
-        workspace.buffers[file.path] = buffer
-        workspace.showSource(file.path)
+        let buffer: DocumentBuffer
+        if composer {
+            workspace.openConversation()
+            let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+            conversation.prompt = source
+            buffer = conversation.draft
+            XCTAssertNil(workspace.currentBuffer)
+            XCTAssertNotNil(workspace.commands().first { $0.id == "file.save" }?.reason)
+        } else {
+            buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+            workspace.buffers[file.path] = buffer
+            workspace.showSource(file.path)
+        }
+        let dirty = buffer.dirty
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ResponseProtocol.self]
         let session = URLSession(configuration: configuration)
@@ -87,7 +106,7 @@ import AppKit
         let route = "/api/structure/selection"
         let request = try XCTUnwrap(ResponseProtocol.requestBodies(route).last)
         XCTAssertEqual(request["source"] as? String, source)
-        XCTAssertEqual(request["path"] as? String, file.path)
+        XCTAssertEqual(request["path"] as? String, buffer.file.path)
         XCTAssertEqual(request["from"] as? Int, alpha.location)
         shrink.run()
         XCTAssertEqual(editor.text.selectedRange(), alpha)
@@ -120,7 +139,7 @@ import AppKit
         shrink.run()
         XCTAssertEqual(editor.text.selectedRange(), NSRange(location: alpha.location + 3, length: 0))
         XCTAssertTrue(exactUTF8(editor.text.string, source))
-        XCTAssertFalse(buffer.dirty)
+        XCTAssertEqual(buffer.dirty, dirty)
     }
 
     func testCommandsEditMountedSourceAndRetainNativeUndo() throws {

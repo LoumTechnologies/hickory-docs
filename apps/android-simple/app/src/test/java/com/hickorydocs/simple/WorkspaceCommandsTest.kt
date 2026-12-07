@@ -24,8 +24,13 @@ class WorkspaceCommandsTest {
     }
 }
 class AndroidLineCommandTest {
-    @Test fun selectionCommandsRequestTheDraftAndPreserveBackwardSelection() = runBlocking {
-        val source = "note = '🧪'; total = combine(alpha, beta)\r\n"
+    @Test fun selectionCommandsRequestTheDraftAndPreserveBackwardSelection() = verifySelectionCommands(composer = false)
+
+    @Test fun agentComposerSelectionCommandsUseDraftSyntax() = verifySelectionCommands(composer = true)
+
+    private fun verifySelectionCommands(composer: Boolean): Unit = runBlocking {
+        val code = "note = '🧪'; total = combine(alpha, beta)\r\n"
+        val source = if (composer) "# Draft 🧪\r\n\r\n```python\r\n" + code + "```\r\n" else code
         val start = source.indexOf("alpha")
         val alpha = TextRange(start + 5, start)
         val arguments = TextRange(source.indexOf(')') + 1, source.indexOf('('))
@@ -43,10 +48,18 @@ class AndroidLineCommandTest {
         listener.start()
         try {
             val path = "total.py"
-            val buffer = DocumentBuffer(FileNode(path, path, false, emptyList(), null, null), FileText(source, "base"))
             val workspace = Workspace(this)
-            workspace.buffers[path] = buffer
-            workspace.show(path)
+            val buffer = if (composer) {
+                workspace.openConversation()
+                val conversation = checkNotNull(workspace.agentSession(workspace.active))
+                conversation.prompt = source
+                assertNull(workspace.currentBuffer)
+                conversation.draft
+            } else DocumentBuffer(FileNode(path, path, false, emptyList(), null, null), FileText(source, "base")).also {
+                workspace.buffers[path] = it
+                workspace.show(path)
+            }
+            val dirty = buffer.dirty
             workspace.engine = Engine("http://127.0.0.1:${listener.address.port}")
             val descriptors = commandDescriptors(javaClass.classLoader!!.getResourceAsStream("commands.json")!!.bufferedReader().use { it.readText() })
             fun command(name: String) = workspace.commands(descriptors).single { it.id == "editor." + name }.also { assertNull(it.reason) }
@@ -57,6 +70,7 @@ class AndroidLineCommandTest {
             command("expandSelection").run()
             withTimeout(5000) { while (state.selection != arguments) delay(10) }
             assertEquals(source, captured.get().getString("source"))
+            assertEquals(buffer.file.path, captured.get().getString("path"))
             assertEquals(start, captured.get().getInt("from"))
             command("shrinkSelection").run()
             assertEquals(alpha, state.selection)
@@ -69,10 +83,11 @@ class AndroidLineCommandTest {
             withTimeout(5000) { while (captured.get() == null) delay(10) }
             val pending = coroutineContext[Job]!!.children.toList()
             assertTrue(pending.isNotEmpty())
-            state.edit { selection = TextRange(source.indexOf("beta")) }
+            assertTrue(buffer.selectSourceRange(TextRange(source.indexOf("beta")), source, revealStructure = false))
+            assertTrue(buffer.selectSourceRange(alpha, source, revealStructure = false))
             release.countDown()
             withTimeout(5000) { pending.joinAll() }
-            assertEquals(TextRange(source.indexOf("beta")), state.selection)
+            assertEquals(alpha, state.selection)
 
             val beta = source.indexOf("beta")
             val roster = listOf(NativeSourceEdit(alpha.min, alpha.max, ""), NativeSourceEdit(beta, beta + 4, ""))
@@ -95,7 +110,8 @@ class AndroidLineCommandTest {
             assertEquals(TextRange(start + 2), state.selection)
             assertSame(state, buffer.state)
             assertEquals(source, buffer.text)
-            assertFalse(buffer.dirty)
+            assertEquals(dirty, buffer.dirty)
+            if (composer) assertNotNull(workspace.commands(descriptors).first { it.id == "file.save" }.reason)
         } finally { pause.get()?.countDown(); listener.stop(0) }
     }
 

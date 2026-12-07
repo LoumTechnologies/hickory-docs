@@ -346,10 +346,13 @@ import WebKit
         throw EngineError(message: detail)
     }
 
-    func editor(_ buffer: DocumentBuffer) async throws -> UITextView {
+    func editor(_ buffer: DocumentBuffer, alternativeLabel: String? = nil) async throws -> UITextView {
         var native: UITextView?
         try await wait("Editor did not mount for " + buffer.file.path) {
-            native = view(UITextView.self) { exactUTF8($0.accessibilityLabel, buffer.file.path) }
+            native = view(UITextView.self) { editor in
+                exactUTF8(editor.accessibilityLabel, buffer.file.path) ||
+                    alternativeLabel.map { exactUTF8(editor.accessibilityLabel, $0) } == true
+            }
             return native != nil && buffer.sourceEditorState?()?.attached == true
         }
         return try XCTUnwrap(native)
@@ -516,19 +519,27 @@ private final class UIKitSyntaxSelectionResponse: URLProtocol {
 
 extension UIKitParityAcceptanceTests {
     func testMountedUIKitSyntaxSelectionRetracesFencedCode() {
+        verifyMountedSyntaxSelection(composer: false)
+    }
+
+    func testMountedUIKitAgentComposerRetracesFencedCode() {
+        verifyMountedSyntaxSelection(composer: true)
+    }
+
+    private func verifyMountedSyntaxSelection(composer: Bool) {
         let finished = expectation(description: "Mounted selection workflow finished")
         let run = Task { @MainActor in
             defer { finished.fulfill() }
-            do { try await replayMountedSyntaxSelection() }
+            do { try await replayMountedSyntaxSelection(composer: composer) }
             catch { XCTFail("Mounted selection workflow failed: \(error)") }
         }
         wait(for: [finished], timeout: 105)
         run.cancel()
     }
 
-    private func replayMountedSyntaxSelection() async throws {
+    private func replayMountedSyntaxSelection(composer: Bool) async throws {
         #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
-        let variants = [false, true]
+        let variants = composer ? [false] : [false, true]
         #else
         let variants = [false]
         #endif
@@ -540,18 +551,29 @@ extension UIKitParityAcceptanceTests {
         for rust in variants {
             let path = UIKitSyntaxSelectionResponse.path, source = UIKitSyntaxSelectionResponse.source
             let file = FileNode(name: path, path: path, dir: false)
-            let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "saved"))
+            let workspace = Workspace()
+            let buffer: DocumentBuffer
+            if composer {
+                workspace.openConversation()
+                let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+                conversation.prompt = source
+                buffer = conversation.draft
+                XCTAssertNil(workspace.currentBuffer)
+                XCTAssertNotNil(workspace.commands().first { $0.id == "file.save" }?.reason)
+            } else {
+                buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "saved"))
+                workspace.rootFiles = [file]
+                workspace.buffers[path] = buffer
+                workspace.showSource(path)
+            }
+            let dirty = buffer.dirty
             #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
             buffer.usesMobileRustEditor = rust
             #endif
-            let workspace = Workspace()
             workspace.engine = try Engine(address: "http://uikit-selection.invalid", session: session)
-            workspace.rootFiles = [file]
-            workspace.buffers[path] = buffer
-            workspace.showSource(path)
             let mounted = try MountedIOSWorkspace(workspace: workspace)
             defer { mounted.close() }
-            let editor = try await mounted.editor(buffer)
+            let editor = try await mounted.editor(buffer, alternativeLabel: composer ? "Message" : nil)
             #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
             XCTAssertEqual(buffer.mobileRustEditor != nil, rust)
             #endif
@@ -580,8 +602,8 @@ extension UIKitParityAcceptanceTests {
             XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
             XCTAssertTrue(mounted.view(UITextView.self) { $0 === editor } === editor)
             XCTAssertTrue(exactUTF8(buffer.text, source))
-            XCTAssertFalse(buffer.dirty)
-            NSLog("HickoryUIKitParity syntax-selection %@", rust ? "Rust-backed" : "UIKit")
+            XCTAssertEqual(buffer.dirty, dirty)
+            NSLog("HickoryUIKitParity syntax-selection %@", composer ? "Agent composer" : rust ? "Rust-backed" : "UIKit")
         }
     }
 }

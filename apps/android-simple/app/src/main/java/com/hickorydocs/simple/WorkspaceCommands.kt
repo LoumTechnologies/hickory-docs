@@ -34,9 +34,11 @@ internal fun WithDisabledReason(reason: String?, content: @Composable (Boolean) 
 }
 
 data class CommandDescriptor(val id:String,val label:String,val group:String,val requires:String)
-data class CommandContext(val editor:Boolean,val writable:Boolean,val dirty:Boolean,val saving:Boolean,val back:Boolean,val forward:Boolean,val tab:Boolean,val groups:Int,val snippet:Boolean=false,val snippetChoices:Boolean=false,val sourceUndo:Boolean=false,val sourceRedo:Boolean=false,val separateFiles:Boolean=false)
+data class CommandContext(val editor:Boolean,val writable:Boolean,val dirty:Boolean,val saving:Boolean,val back:Boolean,val forward:Boolean,val tab:Boolean,val groups:Int,val snippet:Boolean=false,val snippetChoices:Boolean=false,val sourceUndo:Boolean=false,val sourceRedo:Boolean=false,val separateFiles:Boolean=false,val selectionEditor:Boolean=false)
 data class WorkspaceCommand(val id:String,val label:String,val group:String,val reason:String?,val run:()->Unit)
-fun commandReason(requires:String,context:CommandContext):String? {
+fun commandReason(requires:String,context:CommandContext,id:String? = null):String? {
+    if (requires == "editor" && context.selectionEditor &&
+        (id == "editor.expandSelection" || id == "editor.shrinkSelection")) return null
     if(requires !in listOf("always","editor","writable","save","back","forward","tab","multi","template","templateChoice","sourceUndo","sourceRedo","separateFiles"))return "Command unavailable. Reinstall the app."
     if(requires in listOf("editor","writable","save","template","templateChoice","sourceUndo","sourceRedo")&&!context.editor)return "Open a source file first."
     if(requires in listOf("writable","save","templateChoice","sourceUndo","sourceRedo")&&!context.writable)return "Choose an authored, editable source file."
@@ -55,4 +57,4 @@ fun commandDescriptors(text:String):List<CommandDescriptor> {
     val data=JSONArray(text);val result=(0 until data.length()).map {val item=data.getJSONObject(it);CommandDescriptor(item.getString("id"),item.getString("label"),item.getString("group"),item.getString("requires"))}
     check(result.map {it.id}.toSet().size==result.size) {"Command IDs are duplicated. Reinstall the app."};return result
 }
-fun workspaceCommands(context:()->CommandContext,handlers:Map<String,()->Unit>,descriptors:List<CommandDescriptor>):List<WorkspaceCommand> = descriptors.map {item->WorkspaceCommand(item.id,item.label,item.group,if(item.id !in handlers) "Unavailable on this platform." else commandReason(item.requires,context()),{if(commandReason(item.requires,context())==null)handlers[item.id]?.invoke()})}
+fun workspaceCommands(context:()->CommandContext,handlers:Map<String,()->Unit>,descriptors:List<CommandDescriptor>):List<WorkspaceCommand> = descriptors.map {item->WorkspaceCommand(item.id,item.label,item.group,if(item.id !in handlers) "Unavailable on this platform." else commandReason(item.requires,context(),item.id),{if(commandReason(item.requires,context(),item.id)==null)handlers[item.id]?.invoke()})}

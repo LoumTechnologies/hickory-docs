@@ -22,6 +22,9 @@ range, use the local word, line and document boundaries. Move the selection
 without forcing tables into source mode or opening folded sections.
 The mounted editor keeps its primary range while the workspace records the
 rest. Expand resolves the roster together and combines overlapping ranges.
+When an Agent tab is active, its composer supplies the selection buffer.
+Resolve that buffer again before applying a reply so switching conversations
+retires the old request. The file commands use the workspace's file buffer.
 Shrink restores the entire previous roster, even after that combination.
 
 Show Completions uses the mounted caret handler on both Apple platforms.
@@ -85,7 +88,7 @@ final class SelectionExpansion {
         let stillForeground = workspace.captureForegroundNavigation()
 
         func install(_ ranges: [NSRange]) -> Bool {
-            guard stillForeground(), workspace.currentBuffer === buffer, request == ticket,
+            guard stillForeground(), workspace.selectionCommandBuffer === buffer, request == ticket,
                   buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selectionIdentity,
                   exactUTF8(buffer.file.path, path), let current = buffer.sourceEditorState?(),
                   current.identity == mounted.identity, current.attached, !current.composing,
@@ -262,6 +265,10 @@ private enum LineCommand: String, CaseIterable {
 }
 
 extension Workspace {
+    fileprivate var selectionCommandBuffer: DocumentBuffer? {
+        currentBuffer ?? agentSession(activeTab)?.draft
+    }
+
     func commands(ui:[String:()->Void]=[:])->[WorkspaceCommand] {
         var handlers:[String:()->Void]=[
             "file.open":{self.chooseFileCommand("Open File")},"file.new":{self.newTab()},
@@ -291,8 +298,8 @@ extension Workspace {
                 if let buffer = self.currentBuffer { command.apply(to: buffer) }
             }
         }
-        handlers["editor.expandSelection"] = { if let buffer = self.currentBuffer { buffer.selectionExpansion.move(true, in: self, buffer: buffer) } }
-        handlers["editor.shrinkSelection"] = { if let buffer = self.currentBuffer { buffer.selectionExpansion.move(false, in: self, buffer: buffer) } }
+        handlers["editor.expandSelection"] = { if let buffer = self.selectionCommandBuffer { buffer.selectionExpansion.move(true, in: self, buffer: buffer) } }
+        handlers["editor.shrinkSelection"] = { if let buffer = self.selectionCommandBuffer { buffer.selectionExpansion.move(false, in: self, buffer: buffer) } }
         for query in SemanticQuery.allCases {handlers["semantic."+query.rawValue]={Task {await self.currentBuffer?.language?.navigate(query)}}}
         if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
             handlers["file.newProject"] = { self.showProviderProject = true }
@@ -318,7 +325,7 @@ extension Workspace {
         descriptors.insert(appleCompletionCommand, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
         #endif
         handlers.merge(ui){_,new in new}
-        let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers,descriptors:descriptors)
+        let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil,selectionEditor:self.selectionCommandBuffer != nil)},handlers:handlers,descriptors:descriptors)
         #if os(macOS)
         return commands.map { command in
             guard command.reason == nil, let reason = macCommandReason(command.id) else { return command }

@@ -8,9 +8,10 @@ Menus and action search need one vocabulary and one availability decision. The s
 <ui:copy id="simple-workspace-commands-apple">
 import Foundation
 struct CommandDescriptor: Decodable {var id:String;var label:String;var group:String;var requires:String}
-struct CommandContext {var editor:Bool;var writable:Bool;var dirty:Bool;var saving:Bool;var back:Bool;var forward:Bool;var tab:Bool;var groups:Int;var snippet:Bool=false;var snippetChoices:Bool=false;var sourceUndo:Bool=false;var sourceRedo:Bool=false;var separateFiles:Bool=false}
+struct CommandContext {var editor:Bool;var writable:Bool;var dirty:Bool;var saving:Bool;var back:Bool;var forward:Bool;var tab:Bool;var groups:Int;var snippet:Bool=false;var snippetChoices:Bool=false;var sourceUndo:Bool=false;var sourceRedo:Bool=false;var separateFiles:Bool=false;var selectionEditor:Bool=false}
 struct WorkspaceCommand: Identifiable {var id:String;var label:String;var group:String;var reason:String?;var run:()->Void}
-func commandReason(_ requires:String,_ context:CommandContext)->String? {
+func commandReason(_ requires:String,_ context:CommandContext,id:String? = nil)->String? {
+    if requires == "editor", context.selectionEditor, id == "editor.expandSelection" || id == "editor.shrinkSelection" { return nil }
     guard ["always","editor","writable","save","back","forward","tab","multi","template","templateChoice","sourceUndo","sourceRedo","separateFiles"].contains(requires) else {return "Command unavailable. Reinstall the app."}
     if ["editor","writable","save","template","templateChoice","sourceUndo","sourceRedo"].contains(requires) && !context.editor {return "Open a source file first."}
     if ["writable","save","templateChoice","sourceUndo","sourceRedo"].contains(requires) && !context.writable {return "Choose an authored, editable source file."}
@@ -38,7 +39,7 @@ enum SimpleCommandCatalog {
     }()
 }
 @MainActor func workspaceCommands(_ context:@escaping ()->CommandContext,handlers:[String:()->Void],descriptors:[CommandDescriptor]=SimpleCommandCatalog.descriptors)->[WorkspaceCommand] {
-    descriptors.map {item in WorkspaceCommand(id:item.id,label:item.label,group:item.group,reason:handlers[item.id] == nil ? "Unavailable on this platform.":commandReason(item.requires,context()),run:{if commandReason(item.requires,context())==nil {handlers[item.id]?()}})}
+    descriptors.map {item in WorkspaceCommand(id:item.id,label:item.label,group:item.group,reason:handlers[item.id] == nil ? "Unavailable on this platform.":commandReason(item.requires,context(),id:item.id),run:{if commandReason(item.requires,context(),id:item.id)==nil {handlers[item.id]?()}})}
 }
 </ui:copy>
 

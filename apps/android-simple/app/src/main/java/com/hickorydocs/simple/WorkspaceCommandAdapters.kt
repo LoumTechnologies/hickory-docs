@@ -24,9 +24,11 @@ internal class SelectionExpansion {
         val retained = buffer.retainedDraft
         if (selections.any { !boundary(source, it.min) || !boundary(source, it.max) }) return
         val stillForeground = workspace.captureForegroundNavigation()
+        val engine = workspace.engine
 
         fun install(target: List<TextRange>): Boolean {
-            if (!stillForeground() || workspace.currentBuffer !== buffer || request != ticket || buffer.sourceRevision != revision ||
+            if (!stillForeground() || workspace.selectionCommandBuffer !== buffer || workspace.engine !== engine ||
+                request != ticket || buffer.sourceRevision != revision ||
                 buffer.file.path != path || buffer.retainedDraft !== retained || buffer.multiSelectionRevision != rosterRevision ||
                 roster(buffer, source) != selections) return false
             val installed = if (target.size == 1) buffer.selectSourceRange(target.first(), source, revealStructure = false)
@@ -55,7 +57,6 @@ internal class SelectionExpansion {
             val combined = mergeRanges(proposed)
             if (combined != selections && install(combined)) history.add(selections)
         }
-        val engine = workspace.engine
         if (engine == null || source.length > 512 * 1024) { apply(null); return }
         workspace.runCommand {
             val results = try {
@@ -212,6 +213,9 @@ private enum class LineCommand {
 
 private val androidCompletionCommand = CommandDescriptor("editor.complete", "Show Completions", "Edit", "writable")
 
+private val Workspace.selectionCommandBuffer: DocumentBuffer?
+    get() = currentBuffer ?: agentSession(active)?.draft
+
 fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Unit> = emptyMap()):List<WorkspaceCommand> {
     val handlers=mutableMapOf<String,()->Unit>(
         "file.open" to {chooseFileCommand("Open File")},"file.new" to {newTab()},
@@ -232,15 +236,15 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     for (command in LineCommand.entries) {
         handlers["editor." + command.name] = { currentBuffer?.let { command.apply(it) } }
     }
-    handlers["editor.expandSelection"] = { currentBuffer?.let { it.selectionExpansion.move(true, this, it) }; Unit }
-    handlers["editor.shrinkSelection"] = { currentBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
+    handlers["editor.expandSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(true, this, it) }; Unit }
+    handlers["editor.shrinkSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
     handlers["editor.complete"] = { currentBuffer?.showCaretCompletions?.invoke() }
     for(query in SemanticQuery.entries)handlers["semantic."+query.name.replaceFirstChar {it.lowercase()}]={runCommand {currentBuffer?.language?.navigate(query)}}
     handlers.putAll(ui)
     val androidDescriptors = descriptors.toMutableList().apply {
         add(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size, androidCompletionCommand)
     }
-    return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null)},handlers,androidDescriptors)
+    return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null)},handlers,androidDescriptors)
 }
 suspend fun Workspace.openEverywhere(target:SearchTarget,commands:List<WorkspaceCommand>) {
     target.commandID?.let {id->val command=commands.firstOrNull {it.id==id};if(command==null||command.reason!=null){status=target.reason ?: "Command unavailable. Refresh Search Everywhere.";return};showEverywhere=false;command.run();return}

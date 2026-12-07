@@ -4367,6 +4367,23 @@ lookup leaves the editor interactive and checks the active source, complete
 selection set and editor before revealing its result. The commands preserve
 draft bytes and history.
 
+When a conversation is active on macOS, iOS or Android, the Edit menu's
+selection commands use that conversation's composer. Applying a syntax
+range requires the same current composer, draft and selection. The file
+save command still requires a workspace source file. A mounted AppKit
+replay expanded `[56,61)` to `[55,68)` inside a CRLF Python fence, merged
+two ranges covering the same argument list, and restored both through
+Shrink. The replay retained the original draft bytes and dirty state.
+The mounted UIKit composer on the iPhone simulator expanded `[43,48)` to
+`[42,55)` and restored both selections after merging them. It kept the
+same editor and the same draft bytes. Both Apple replays used controlled
+grammar replies.
+The focused Android tests verified the backward range and refused a held
+reply after the selection left and returned to the same span. They use a
+controlled grammar response and exercise the composer through its workspace
+commands. The stock Android APK built. The first emulator did not reach its
+package service, and the second could not start with the available disk space.
+
 In Markdown, syntax expansion stays within one literal code body. The
 engine reads the canonical region and maps both ends of the grammar range
 back through authored indentation and line endings. Complete fences,
