@@ -237,7 +237,7 @@ import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel
 import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
 import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
-import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, resolveCompletionDocumentation, sourceIdentifierPrefix } from "../lsp/completion";
+import { completionPresentation, completionResolutionCapability, completions, providerCompletionMatches, providerCompletionTrigger, resolveCompletionDocumentation, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
 import { desktopLinkedContext, planCompletion, planDesktopCompletion, planDesktopLinkedCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";
@@ -5754,6 +5754,9 @@ open and navigation history as a browser result.
 After resolving a choice,
 pass the guarded edit plan back to the native history as a single batch.
 Resolve documentation for the highlighted row with its original provider token.
+A routed offer carries the child provider’s resolve support. Reach the
+workspace-wide capability only when the offer has no marker. Inline rows
+from a child without resolve support can prepare commit keys immediately.
 Prepare commit keys only for the still-highlighted row. A snippet that needs
 clipboard context waits for explicit acceptance, which can request it. Preview
 replies cannot replace a different row's documentation.
@@ -6052,7 +6055,7 @@ function attachDesktopCaretLanguage(
     let hint: { label: string; active?: [number, number] } | undefined;
     let commits: { index: number; plans: Record<string, ReturnType<typeof planDesktopCompletion>> } | undefined;
     const publish = () => { if (current()) present(id, revision, sequence, JSON.stringify({ rows, hint, commits })); };
-    const canInspect = provider.serverCapabilities?.completionProvider?.resolveProvider === true;
+    const workspaceCanResolve = provider.serverCapabilities?.completionProvider?.resolveProvider === true;
     const resolve = async (item: CompletionItem) =>
       await provider.request("completionItem/resolve", { ...item, textDocument: { uri } }) as CompletionItem;
     const row = (item: CompletionItem, label = item.label) => {
@@ -6102,11 +6105,12 @@ function attachDesktopCaretLanguage(
         if (commits) { commits = undefined; publish(); }
         let preview = inspected.get(index);
         if (!preview) {
-          preview = canInspect ? resolve(item).catch(() => undefined) : Promise.resolve(item);
+          const canResolve = completionResolutionCapability(item) ?? workspaceCanResolve;
+          preview = canResolve ? resolve(item).catch(() => undefined) : Promise.resolve(item);
           inspected.set(index, preview);
         }
         void preview.then(details => {
-          if (!details || !current() || selected !== index || !rows[index]) return;
+          if (details?.label !== item.label || !current() || selected !== index || !rows[index]) return;
           const resolved = { ...item, ...details };
           rows[index] = row(resolved, item.label);
           if (linkedContext) { publish(); return; }

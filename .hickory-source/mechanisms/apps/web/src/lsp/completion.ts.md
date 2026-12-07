@@ -327,9 +327,13 @@ function completionDocumentation(item: CompletionItem): string | undefined {
   return typeof text === "string" && text.trim() ? text : undefined;
 }
 
+export function completionResolutionCapability(item: CompletionItem): boolean | undefined {
+  const capability = (item.data as { hickory_can_resolve?: unknown } | undefined)?.hickory_can_resolve;
+  return typeof capability === "boolean" ? capability : undefined;
+}
+
 function hasDeferredCompletionDocumentation(item: CompletionItem): boolean {
-  return !completionDocumentation(item) &&
-    (item.data as { hickory_can_resolve?: unknown } | undefined)?.hickory_can_resolve === true;
+  return !completionDocumentation(item) && completionResolutionCapability(item) === true;
 }
 
 export async function resolveCompletionDocumentation(

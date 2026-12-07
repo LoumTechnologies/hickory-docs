@@ -6327,6 +6327,21 @@ choice applies through native history after the pane checks its current
 revision, caret sequence and edit permission. Signature help can arrive
 while the completion list is open.
 
+The KDE replay used a controlled Python child to hold the `priceBeforeTax`
+documentation. After Down moved the selection to `priceCents`, the popup
+showed “Unit price in cents.” The older reply reached the WebView, and the
+before and after screenshots had identical bytes. In a second run, a child
+without resolve support offered `priceCents` with its detail inline. The
+socket showed no preview request and one guarded resolve when Tab accepted
+the offer. Both runs preserved focus, pane bounds and saved bytes. Tab and
+Redo placed the caret at UTF-16 offset 37. Undo restored `book.pr` and
+offset 29. The installed basedpyright replay also showed both member
+documentation and the active `currency: str` parameter. These runs used
+the rebuilt web bridge with the available Qt executable. See the provider
+and native traces, screenshots and receipts under
+`target/issue137-kde-deferred-docs/`. The WinForms host uses the same
+workspace bridge and still needs a mounted replay.
+
 On Debian 13 arm64 under Xvfb, the Qt window used a forwarded workspace
 engine and basedpyright 1.40.2. Typing `book.` opened member suggestions.
 Typing `pC` narrowed the list, and Tab accepted `priceCents` at UTF-16
