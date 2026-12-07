@@ -6041,6 +6041,15 @@ The browser displayed the signature with its default first-argument emphasis.
 Replay with `python3 scripts/test-source-completion-browser.py` and the
 `--swift-cpp`, `--tsx`, `--css` or `--csharp` option.
 
+The same six genuine provider cases passed in the mounted Rust-backed
+Simple Browser with the caret offsets in the table. Typing the opening
+parenthesis in Swift and C++ inserted its tracked closer and left the
+caret between them. Typing `amount: 1, ` in Swift and `1, ` in C++ moved
+the emphasis to the currency argument. The C# response still omitted the
+second argument index. Both editor identity and the 666-pixel viewport
+were retained, and saved bytes stayed exact. Add `--rust-editor` to run
+these provider scenarios through the textarea.
+
 ### Completion routing across the current language inventory
 
 The mounted Chromium replay passed for all 40 routed language IDs in both

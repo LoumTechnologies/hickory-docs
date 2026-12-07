@@ -232,7 +232,7 @@ def routed_acceptance(driver, root, cases, events, *, rust):
     assert not failed, "Unverified routed completions: " + ", ".join(failed)
 
 
-def member_acceptance(driver, root, saved):
+def member_acceptance(driver, root, saved, *, rust=False):
     for path, source in saved.items():
         swift = path.endswith(".swift")
         parameters = None
@@ -253,7 +253,7 @@ def member_acceptance(driver, root, saved):
                 arguments = source.index("checkout(11, 22)") + len("checkout(")
                 parameters["existing"] = [arguments + 1, arguments + len("11, 2")]
         receipt = driver.act("member-and-call-completion", url=driver.url, path=path,
-                             label=label, trigger=trigger, prefix=prefix, callParameters=parameters)
+                             label=label, trigger=trigger, prefix=prefix, callParameters=parameters, rust=rust)
         assert (root / path).read_bytes() == source.encode()
         print(json.dumps({"path": path, **receipt}))
 
@@ -730,7 +730,7 @@ book
                 routed_acceptance(driver, root, cases, events, rust=rust_routed)
                 return
             if members:
-                member_acceptance(driver, root, saved)
+                member_acceptance(driver, root, saved, rust="--rust-editor" in sys.argv)
                 return
             if rust_snippet or rust_python:
                 reading = driver.act("rust-provider-completion", url=driver.url, path=path, source=source, snippet=rust_snippet)

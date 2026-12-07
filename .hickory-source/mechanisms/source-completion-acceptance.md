@@ -1363,7 +1363,11 @@ the full signature is still visible and report the missing parameter index.
 Use `--tsx` to test `<` and the component abbreviation `PB` with the installed
 TypeScript provider. clangd also handles the `::` namespace access fixture.
 Use `--css` and `HICKORY_SIMPLE_TEST_CSS_PROVIDER` for `:` and a CSS color
-value from the VS Code CSS language server.
+value from the VS Code CSS language server. Add `--rust-editor` to any of
+these provider scenarios to test the same source in the Rust-backed textarea.
+Open nested Swift files from Files after Wasm loads. In that editor, type the
+call opener as one key so the signature witness also checks the tracked closing
+parenthesis and retained caret.
 
 Use `--rust-python` and `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER` for genuine
 Python members and call hints in the bounded Rust textarea. `--rust-snippet`
@@ -1655,7 +1659,7 @@ def routed_acceptance(driver, root, cases, events, *, rust):
     assert not failed, "Unverified routed completions: " + ", ".join(failed)
 
 
-def member_acceptance(driver, root, saved):
+def member_acceptance(driver, root, saved, *, rust=False):
     for path, source in saved.items():
         swift = path.endswith(".swift")
         parameters = None
@@ -1676,7 +1680,7 @@ def member_acceptance(driver, root, saved):
                 arguments = source.index("checkout(11, 22)") + len("checkout(")
                 parameters["existing"] = [arguments + 1, arguments + len("11, 2")]
         receipt = driver.act("member-and-call-completion", url=driver.url, path=path,
-                             label=label, trigger=trigger, prefix=prefix, callParameters=parameters)
+                             label=label, trigger=trigger, prefix=prefix, callParameters=parameters, rust=rust)
         assert (root / path).read_bytes() == source.encode()
         print(json.dumps({"path": path, **receipt}))
 
@@ -2153,7 +2157,7 @@ book
                 routed_acceptance(driver, root, cases, events, rust=rust_routed)
                 return
             if members:
-                member_acceptance(driver, root, saved)
+                member_acceptance(driver, root, saved, rust="--rust-editor" in sys.argv)
                 return
             if rust_snippet or rust_python:
                 reading = driver.act("rust-provider-completion", url=driver.url, path=path, source=source, snippet=rust_snippet)

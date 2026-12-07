@@ -3527,7 +3527,9 @@ try {
           break;
         }
         case "member-and-call-completion": {
-          const content = editor(request.path);
+          const content = request.rust
+            ? page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"))
+            : editor(request.path);
           const { label, trigger, prefix, callParameters } = request;
           const requests = new Map();
           const offered = [];
@@ -3558,18 +3560,43 @@ try {
               if (items?.some(item => item.label.trim() === label && item.data?.hickory_completion)) offered.push(sent.params);
             });
           });
-          await page.goto(request.url + "?" + new URLSearchParams({ path: request.path }));
+          const url = new URL(request.url);
+          if (request.rust) {
+            await observeRustEditor();
+            url.searchParams.set("source-editor", "rust");
+            await page.goto(url.href);
+            await page.waitForFunction(() => window.rustEditorInstantiated === true);
+            let folder = page.locator("[aria-label=Files]");
+            for (const name of request.path.split("/").slice(0, -1)) {
+              const summary = folder.locator("summary").and(page.getByText(name, { exact: true }));
+              if (!await summary.evaluate(node => node.parentElement.open)) await summary.click();
+              folder = summary.locator("..");
+            }
+            await folder.getByTitle(request.path, { exact: true }).click();
+          } else {
+            url.searchParams.set("path", request.path);
+            await page.goto(url.href);
+          }
           await content.waitFor();
           await expect.poll(() => declared, { timeout: 30_000 }).toBe(true);
           await content.focus();
           const original = await content.elementHandle();
           const state = () => content.evaluate(node => {
+            if (node instanceof HTMLTextAreaElement) {
+              const viewport = node.closest(".rust-editor");
+              return { source: node.value, caret: node.selectionEnd, height: viewport.clientHeight,
+                scroll: viewport.scrollTop, focus: node === node.ownerDocument.activeElement };
+            }
             const view = node.cmTile.root.view;
             return { source: view.state.doc.toString(), caret: view.state.selection.main.head,
               height: view.scrollDOM.clientHeight, scroll: view.scrollDOM.scrollTop, focus: view.hasFocus };
           });
-          const select = (from, to) => content.evaluate((node, [anchor, head]) =>
-            node.cmTile.root.view.dispatch({ selection: { anchor, head } }), [from, to]);
+          const select = (from, to) => content.evaluate((node, [anchor, head]) => {
+            if (node instanceof HTMLTextAreaElement) {
+              node.setSelectionRange(anchor, head);
+              node.dispatchEvent(new Event("select"));
+            } else node.cmTile.root.view.dispatch({ selection: { anchor, head } });
+          }, [from, to]);
           const before = await state();
           const start = before.source.lastIndexOf(label), end = start + label.length;
           const column = start - before.source.lastIndexOf("\n", start) - 1;
@@ -3627,9 +3654,15 @@ try {
               if (!activeParameterReported) await expect(page.locator(".cm-lsp-signature")).toHaveText(signature.label);
             } else {
               await select(start, end);
-              await page.keyboard.insertText("checkout(");
+              if (request.rust) {
+                await page.keyboard.insertText("checkout");
+                await content.press("Escape");
+                await page.keyboard.press("(");
+              } else {
+                await page.keyboard.insertText("checkout(");
+              }
               const call = before.source.slice(0, start) + "checkout(";
-              const suffix = before.source.slice(end);
+              const suffix = (request.rust ? ")" : "") + before.source.slice(end);
               await expect.poll(async () => (await state()).source).toBe(call + suffix);
               await expect(active).toHaveText(callParameters.first, { timeout: 10_000 });
               await page.keyboard.insertText(callParameters.typed);
@@ -3641,7 +3674,8 @@ try {
             }
           }
           expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
-          value = { accepted: end, undone: prefixEnd, active: argument, activeParameterReported, viewport: before.height, scroll: before.scroll };
+          value = { editor: request.rust ? "Rust-backed textarea" : "CodeMirror", accepted: end, undone: prefixEnd,
+            active: argument, activeParameterReported, viewport: before.height, scroll: before.scroll };
           break;
         }
         case "completion-pick":await page.locator(".cm-tooltip-autocomplete li").filter({hasText:request.title}).first().click();break;
