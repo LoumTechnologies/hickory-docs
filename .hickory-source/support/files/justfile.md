@@ -892,7 +892,7 @@ simple-test platform="browser":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ {{quote(platform)}} = windows ]; then
-      just simple-build windows
+      HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
       node scripts/test-simple-windows.mjs
       exit
     fi

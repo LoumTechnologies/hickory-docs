@@ -131,7 +131,7 @@ jobs:
           HICKORY_WINDOWS_CONTRIBUTOR_REPLAY: ${{ inputs.contributor_replay }}
         shell: bash
         run: |
-          just simple-build windows
+          HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
           node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
   linux:
     needs: [changes]

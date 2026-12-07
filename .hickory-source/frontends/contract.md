@@ -5991,6 +5991,12 @@ focused editor kept its bounds and the saved bytes stayed exact. See
 `occurrences-rust-mounted-ime-open.log` and the outer and inner captures
 under `target/issue137-compose-contributor/`.
 
+A controlled Android replay held the outer binding while the caret moved
+to the inner declaration. After the provider released the old reply,
+the visible inner highlight pixels were identical and Next Occurrence
+still moved to offset 120. See `occurrences-rust-held.log` and the paired
+inner captures in the same directory.
+
 The Rust-backed Simple Browser textarea uses the existing workspace language
 session for occurrence highlights. In a mounted Chromium replay with
 basedpyright, the outer `total` produced writes at UTF-16 ranges `[17,22)`

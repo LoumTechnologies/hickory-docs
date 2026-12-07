@@ -45,8 +45,23 @@ internal sealed class WorkspaceApplication : ApplicationContext
         window.Show();
     }
 
-    private Task<CoreWebView2Environment> GetEnvironment() =>
-        environment ??= CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+    private Task<CoreWebView2Environment> GetEnvironment() => environment ??= CreateEnvironment();
+
+    private Task<CoreWebView2Environment> CreateEnvironment()
+    {
+#if HICKORY_WINDOWS_TEST_CDP
+        if (launch.Server is null && launch.Port == 0 &&
+            ushort.TryParse(Environment.GetEnvironmentVariable("HICKORY_WINDOWS_TEST_CDP_PORT"),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var port) &&
+            port > 0)
+        {
+            var arguments = FormattableString.Invariant($"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1");
+            return CoreWebView2Environment.CreateAsync(userDataFolder: profile,
+                options: new CoreWebView2EnvironmentOptions(arguments));
+        }
+#endif
+        return CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+    }
 
     private WorkspaceWindow AddWindow()
     {

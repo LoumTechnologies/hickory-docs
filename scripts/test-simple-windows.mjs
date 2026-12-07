@@ -64,6 +64,7 @@ const app = spawn(resolve("target/simple-windows/app/HickorySimple.exe"), [sourc
     ...process.env,
     HICKORY_STATE_DIR: join(temp, "engine"),
     ...(focusedNative ? { HICKORY_RUST_ROOM: "0" } : {}),
+    HICKORY_WINDOWS_TEST_CDP_PORT: String(debug),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debug}`,
   },
   stdio: "ignore",

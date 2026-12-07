@@ -17,6 +17,9 @@ Build a Windows executable with the .NET 10 SDK. Use the WinForms component of t
   <PropertyGroup Condition="'$(HickoryRustEditor)' == 'true'">
     <DefineConstants>$(DefineConstants);HICKORY_RUST_EDITOR</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(HickoryWindowsTestCdp)' == 'true'">
+    <DefineConstants>$(DefineConstants);HICKORY_WINDOWS_TEST_CDP</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
   </ItemGroup>
@@ -344,6 +347,11 @@ internal sealed class WorkspaceHost : IDisposable
 
 The application owns the workspace process. File → New Window starts a separate process at the native workspace chooser. A fixed port and per-workspace profile allow editor sessions to be recovered when reopening the workspace. The port-zero development option gets a temporary profile.
 
+The mounted replay build passes its loopback debugger port through WebView2
+environment options for temporary local profiles. Elevated runners require
+the application API for this setting. Normal builds omit that test entry
+point. [WebView2 runtime behavior](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5645)
+
 <ui:copy id="windows-window-lifetime">
 using System.Security.Cryptography;
 using System.Text;
@@ -392,8 +400,23 @@ internal sealed class WorkspaceApplication : ApplicationContext
         window.Show();
     }
 
-    private Task<CoreWebView2Environment> GetEnvironment() =>
-        environment ??= CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+    private Task<CoreWebView2Environment> GetEnvironment() => environment ??= CreateEnvironment();
+
+    private Task<CoreWebView2Environment> CreateEnvironment()
+    {
+#if HICKORY_WINDOWS_TEST_CDP
+        if (launch.Server is null && launch.Port == 0 &&
+            ushort.TryParse(Environment.GetEnvironmentVariable("HICKORY_WINDOWS_TEST_CDP_PORT"),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var port) &&
+            port > 0)
+        {
+            var arguments = FormattableString.Invariant($"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1");
+            return CoreWebView2Environment.CreateAsync(userDataFolder: profile,
+                options: new CoreWebView2EnvironmentOptions(arguments));
+        }
+#endif
+        return CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+    }
 
     private WorkspaceWindow AddWindow()
     {
@@ -1881,13 +1904,16 @@ fi
 (cd apps/web && node node_modules/vite/bin/vite.js build --config vite.simple.config.ts \
   --outDir ../../target/simple-windows/web --emptyOutDir)
 cargo build --locked --target-dir target -p hickory-cli --example simple_dev
-editor_args=()
+publish_args=()
+if [ "${HICKORY_WINDOWS_TEST_CDP:-0}" = 1 ]; then
+  publish_args+=(-p:HickoryWindowsTestCdp=true)
+fi
 if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
   cargo rustc --release --locked --target-dir target -p hick-editor --features ffi,markdown,collaboration --lib --crate-type cdylib
-  editor_args=(-p:HickoryRustEditor=true -p:HickEditorWebView2=true)
+  publish_args+=(-p:HickoryRustEditor=true -p:HickEditorWebView2=true)
 fi
 dotnet publish apps/windows-simple/HickorySimple.csproj --configuration Release \
-  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app" "${editor_args[@]}"
+  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app" "${publish_args[@]}"
 if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
   cp target/release/hick_editor.dll "$build/app/"
 fi
@@ -1998,6 +2024,7 @@ const app = spawn(resolve("target/simple-windows/app/HickorySimple.exe"), [sourc
     ...process.env,
     HICKORY_STATE_DIR: join(temp, "engine"),
     ...(focusedNative ? { HICKORY_RUST_ROOM: "0" } : {}),
+    HICKORY_WINDOWS_TEST_CDP_PORT: String(debug),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debug}`,
   },
   stdio: "ignore",
