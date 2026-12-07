@@ -429,6 +429,10 @@ async function verifyNativeContributor(page, tree, profile) {
     await expect.poll(() => retiredSignatureReply).toBe(true);
     signatures.push(await readArgument(changed, call.second));
     await expect.poll(nativeParameter).toBe(call.second);
+    // Restore the fixture through the mounted editor so the ordinary
+    // Close Window action can succeed without a dirty-draft confirmation.
+    sendNativeKeys(`${closer.text ? "{DELETE}" : ""}{BACKSPACE ${changed.length}}${profile.label}`);
+    await expectState(profile.source, end);
   }
   assert.deepEqual(await pane.boundingBox(), bounds);
   const provider = contributorFixture("verify");
