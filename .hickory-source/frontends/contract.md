@@ -5865,30 +5865,48 @@ caret and uses the same ranked rows, selection details, and call hints
 as Compose. Choose Show Completions from Edit or type a provider trigger.
 Return uses the provider's insert range and Tab uses its replace range
 when the provider distinguishes them. The popup reads caret geometry
-from the current native layout.
+from the current native layout. The Kotlin fixture puts the caret at the
+right clipping edge after typing `book.pr`. The popup stays open there,
+and Tab completes `priceCents` at UTF-16 offset 43 with focus and editor
+bounds preserved.
 
 On an owned API 36 emulator, Edit → Show Completions and Enter accepted
 `echo` in BATS at UTF-16 offset 28. Tab accepted `priceCents` after
 `->` in C at 92, `cents` after `::` in C++ at 71, and `accent` after
-`@` in Less at 38. Python, SCSS, shell and TSX also passed. The replay
-checked exact Undo and Redo, caret position, editor bounds, focus and
-saved bytes. The provider trace confirmed the opened language and
-document, trigger and typed prefix. The replay uses controlled
-providers and injected platform key events. Run
+`@` in Less at 38. Run
 `scripts/test-source-completion-browser.py --android-rust-routed` with
-the Rust-backed app installed in an owned emulator. The eight-case
-receipt is in `target/issue137-android-rust-completion-receipt.log`.
+the Rust-backed app installed in an owned emulator.
 
 In Compose, typing `ec` opened the BATS offer. Escape dismissed it, and
 Show Completions reopened it. Enter completed `echo` at UTF-16 offset
 28. A touch replay accepted the same offer in a fixture with the prefix
 already in place. In C, typing `->` opened the members, typing `pr`
-narrowed the offer, and Tab completed `priceCents` at offset 92. Thirteen
-controlled language cases verified exact Undo and Redo, focus, editor
-bounds and saved bytes. See `target/issue137-compose-fix-receipt.json`.
+narrowed the offer, and Tab completed `priceCents` at offset 92.
+
+Both editors passed all 40 controlled language cases, with 32 typed
+triggers accepted by Tab and eight explicit offers accepted by Enter in
+each editor. The replay checked the opened language and document, exact
+applied text and caret, Undo and Redo, focus, editor bounds and saved
+bytes. See `target/issue137-rust-matrix-receipt.json` and
+`target/issue137-compose-matrix-receipt.json`.
 The replay uses the Android editor fixture's optional test keyboard to
 keep injected keys on the native editor path. The packaged fixture replay
 restored the emulator's previous input method at exit.
+
+With genuine basedpyright 1.40.2, both mounted Android editors narrowed
+`book.` with `pC` and accepted `priceCents` with Tab at UTF-16 offset 159.
+Undo restored `pC` and Redo restored the accepted source. Typing
+`book.checkout(1, ` moved the signature's emphasis to `currency: str`
+in both popups. See `target/issue137-compose-genuine-python.log`,
+`target/issue137-rust-genuine-python.log` and the corresponding
+`issue137-*-python-signature.png` captures in `target`.
+
+With TypeScript Language Server 6.1.0, both editors opened JSX suggestions
+after `<`, narrowed them with `PB`, and accepted `PriceBadge` with Tab at
+UTF-16 offset 74. Undo restored `<PB />`, Redo restored `<PriceBadge />`,
+and the editor kept focus and bounds. See
+`target/issue137-compose-genuine-tsx.log` and
+`target/issue137-rust-genuine-tsx.log`.
 
 ### Inline reading in the Rust-backed browser
 

@@ -1129,7 +1129,9 @@ separately so Undo can restore selections whose edits merged.
 Completion uses the actual projected caret for popup placement. A hidden
 caret, a stale wrap projection or active composition cannot anchor the
 popup. Read the position from the EditText layout so scrolling moves the
-anchor without changing the document or selection.
+anchor without changing the document or selection. Android can scroll a
+line-end caret to the right clipping edge. Place its anchor in the last
+visible pixel so typing the final character still leaves the popup usable.
 
 <androideditor:copy id="editor-android-view">
 // The loaded window records its actual coverage after the UTF-16 cap.
@@ -1418,6 +1420,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     val hasSourceComposition: Boolean
         get() = composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0
 
+    /** The native scroller can put the line-end caret on the right clipping edge.
+     *  Anchor its popup one pixel inside that edge so an end-of-line offer stays usable. */
     fun visibleSourceCaretRect(): Rect? {
         if (!active || !hasFocus() || hasSourceComposition || parked != null ||
             pendingWrapSelection != null || selectionStart < 0 || selectionStart != selectionEnd) return null
@@ -1428,9 +1432,10 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         val y = totalPaddingTop - scrollY
         val top = rows.getLineTop(row) + y
         val bottom = rows.getLineBottom(row) + y
-        return Rect(x, top, x + 1, bottom).takeIf {
-            x >= totalPaddingLeft && x < width - totalPaddingRight && top >= 0 && bottom <= height
-        }
+        val right = width - totalPaddingRight
+        if (right <= totalPaddingLeft || x < totalPaddingLeft || x > right || top < 0 || bottom > height) return null
+        val left = minOf(x, right - 1)
+        return Rect(left, top, left + 1, bottom)
     }
 
     /** Native bounds for a fully visible left-to-right source span. */

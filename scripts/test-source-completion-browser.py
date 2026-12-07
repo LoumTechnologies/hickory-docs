@@ -1,4 +1,5 @@
 """Exercise the completion popup through the actual engine and child providers."""
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -344,12 +345,56 @@ def grouped_snippet_acceptance(driver, root, path, source, size, events):
     print("PASS: grouped snippets retained both ordinal fields and mirrors through one Undo/Redo with one shared import")
 
 
-def android_routed_acceptance(root, cases, events, origin, *, rust):
+def android_provider_fixture(root, folder, language):
+    if language == "python":
+        name = "basedpyright"
+        server = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
+        path, label, trigger, prefix = "reader.py", "priceCents", ".", "pC"
+        source = (
+            "class Book:\n"
+            "    priceCents: int = 799\n"
+            "    def checkout(self, amount: int, currency: str) -> str:\n"
+            "        return currency\n"
+            "\n"
+            "book = Book()\n"
+            "price = book.priceCents\n"
+        )
+        (root / path).write_bytes(source.encode())
+    else:
+        name = "typescript-language-server"
+        sources, servers = member_fixtures(root, "--tsx")
+        path, label, trigger, prefix = "view.tsx", "PriceBadge", "<", "PB"
+        source = sources[path]
+        server = Path(servers[language]["command"][1])
+        compiler = server.parent.parent.parent / "typescript"
+        assert (compiler / "lib" / "tsserver.js").is_file(), compiler
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "typescript").symlink_to(compiler, target_is_directory=True)
+    package = json.loads((server.parent.parent / "package.json").read_text())
+    assert package["name"] == name, package["name"]
+    anchor = source.rindex(label)
+    preceding = source[:anchor]
+    case = {
+        "path": path, "source": source, "label": label, "trigger": trigger, "prefix": prefix,
+        "anchor": anchor, "line": preceding.count("\n"), "character": len(preceding.rsplit("\n", 1)[-1]),
+    }
+    launch = folder / "provider-launch"
+    command = [
+        sys.executable, "-c",
+        "import os, sys; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text(str(Path(sys.argv[3]).resolve())); os.execvp(sys.argv[2], sys.argv[2:])",
+        str(launch), "node", str(server), "--stdio",
+    ]
+    return {language: case}, {language: {"command": command}}, launch, {
+        "name": name, "version": package["version"], "server": str(server),
+    }
+
+
+def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None):
     serial = os.environ["HICKORY_ANDROID_TEST_SERIAL"]
     assert re.fullmatch(r"emulator-[0-9]+", serial), "Use an owned Android emulator."
     adb = os.environ.get("HICKORY_ANDROID_TEST_ADB", "adb")
     app = "com.hickorydocs.simple"
-    guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
     dump = f"/sdcard/hickory-completion-{os.getpid()}.xml"
 
     def device(*args):
@@ -376,7 +421,8 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
         shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
     def command(label):
-        edit = next(node for node in tree() if node.get("text") == "Edit")
+        edit = next((node for node in tree() if node.get("text") == "Edit"), None)
+        assert edit is not None, "The source workspace did not expose its Edit menu"
         tap(edit)
         for _ in range(12):
             nodes = tree()
@@ -402,7 +448,8 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
                 return mounted
         raise AssertionError({"expected": source, "caret": caret,
                               "editor": mounted.attrib if mounted is not None else None,
-                              "status": [n.get("text") for n in nodes if n.get("text", "").startswith("Ln ")]})
+                              "visible_labels": [n.get("text") or n.get("content-desc") for n in nodes
+                                                 if n.get("text") or n.get("content-desc")][:24]})
 
     def keys(key, count=1):
         for begin in range(0, count, 16):
@@ -411,21 +458,24 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
     def chord(key):
         shell("input", "keycombination", "KEYCODE_CTRL_LEFT", key)
 
-    def focus_compose(mounted, source, target):
+    def focus_at(mounted, source, target):
         left, top, right, bottom = bounds(mounted)
         for y in ((top + bottom) // 2, min(top + 42, bottom - 1), min(top + 84, bottom - 1)):
             shell("input", "tap", str((left + right) // 2), str(y))
             nodes = tree()
             field = editor(nodes)
             if field is not None and field.get("focused") == "true":
-                position = next(re.fullmatch(r"Ln ([0-9]+), Col ([0-9]+)", node.get("text", ""))
-                                for node in nodes if node.get("text", "").startswith("Ln "))
+                positions = (re.fullmatch(r"Ln ([0-9]+), Col ([0-9]+)", node.get("text", ""))
+                             for node in nodes)
+                position = next((match for match in positions if match is not None), None)
+                if position is None:
+                    continue
                 row, column = int(position[1]) - 1, int(position[2]) - 1
                 offset = sum(len(line) for line in source.splitlines(keepends=True)[:row]) + column
                 delta = target - offset
                 keys("KEYCODE_DPAD_LEFT" if delta < 0 else "KEYCODE_DPAD_RIGHT", abs(delta))
                 return
-        raise AssertionError("The Compose source field did not take focus")
+        raise AssertionError("The source field did not report a focused caret")
 
     def observed():
         return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
@@ -460,6 +510,8 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
         raise AssertionError("The editor window did not regain keyboard focus")
 
     def await_offer(language, prefix, trigger=None, since=0):
+        if installed_provider is not None:
+            return  # The exact accepted text and the mounted popup prove the offer below.
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if any(row.get("route_completion") == language and row["prefix"] == prefix and
@@ -469,11 +521,81 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
             time.sleep(.1)
         raise AssertionError({"language": language, "prefix": prefix, "trigger": trigger, "wire": observed()})
 
+    def replay_case(language, case, origin):
+        source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
+        at, row, column = case["anchor"], case["line"], case["character"]
+        assert source.isascii()  # One native Right Arrow per fixture offset.
+        start, end = at - len(trigger), at + len(label)
+
+        guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
+        shell("am", "force-stop", app)
+        shell("am", "start", "-W", "-n", app + "/.MainActivity",
+              "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", case["path"])
+        mounted = visible(source, row)
+        hierarchy = shell("dumpsys", "activity", "top")
+        assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
+        focus_at(mounted, source, start)
+        visible(source, row, column - len(trigger))
+        keys("KEYCODE_FORWARD_DEL", end - start)
+        visible(source[:start] + source[end:], row, column - len(trigger))
+        if trigger:
+            shell("input", "text", trigger)
+            visible(source[:at] + source[end:], row, column)
+            await_offer(language, "", trigger[-1])
+            popup_frame()
+        shell("input", "text", prefix)
+        typed = source[:at] + prefix + source[end:]
+        before = visible(typed, row, column + len(prefix))
+        await_offer(language, prefix)
+        popup = popup_frame()
+        if not trigger:
+            keys("KEYCODE_ESCAPE")
+            popup_frame(expected=False)
+            offset = len(observed())
+            command("Show Completions")
+            await_offer(language, prefix, since=offset)
+            await_editor_window_focus()
+            popup = popup_frame()
+        key = "KEYCODE_TAB" if trigger else "KEYCODE_ENTER"
+        keys(key)
+        after = visible(source, row, column + len(label))
+        chord("KEYCODE_Z")
+        visible(typed, row, column + len(prefix))
+        chord("KEYCODE_Y")
+        visible(source, row, column + len(label))
+        assert before.get("bounds") == after.get("bounds") and after.get("focused") == "true"
+        if installed_provider is None:
+            provider = {"opened": verify_routed_receipt(root, language, case, observed())}
+        else:
+            assert events.read_text() == installed_provider["server"]
+            assert (root / case["path"]).read_bytes() == source.encode()
+            provider = {"provider": installed_provider}
+        print(json.dumps({"language": language, "rust": rust, "key": key, **provider,
+                          "typed": typed, "accepted": source, "selection": [end, end],
+                          "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
+        if installed_provider is not None and language == "python":
+            call = "book.checkout(1, "
+            keys("KEYCODE_DPAD_RIGHT", len(source) - end)
+            shell("input", "text", call.replace(" ", "%s"))
+            visible(source + call, source.count("\n"), len(call))
+            frame = popup_frame()
+            assert (root / case["path"]).read_bytes() == source.encode()
+            receipt = {"call": call, "signature_frame": frame}
+            artifacts = os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS")
+            if artifacts:
+                folder = Path(artifacts)
+                folder.mkdir(parents=True, exist_ok=True)
+                variant = "rust" if rust else "compose"
+                screenshot = folder / f"issue137-{variant}-python-signature.png"
+                screenshot.write_bytes(device("exec-out", "screencap", "-p"))
+                receipt["screenshot"] = str(screenshot)
+            print(json.dumps(receipt), flush=True)
+
     fixture_ime = "org.hickorydocs.editor/.fixture.FixtureKeyboard"
     previous_ime = None
     disable_fixture = False
     try:
-        if not rust and os.environ.get("HICKORY_ANDROID_TEST_KEYBOARD_FIXTURE") == "1":
+        if os.environ.get("HICKORY_ANDROID_TEST_KEYBOARD_FIXTURE") == "1":
             selected = shell("settings", "get", "secure", "default_input_method").decode().strip()
             if selected != fixture_ime:
                 assert "/" in selected, "The emulator needs an input method to restore after the replay"
@@ -483,56 +605,15 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
                 shell("ime", "enable", fixture_ime)
                 shell("ime", "set", fixture_ime)
                 assert shell("settings", "get", "secure", "default_input_method").decode().strip() == fixture_ime
+        failed = []
         for language, case in cases.items():
-            source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
-            at, row, column = case["anchor"], case["line"], case["character"]
-            assert source.isascii()  # One native Right Arrow per fixture offset.
-            start, end = at - len(trigger), at + len(label)
-            shell("am", "force-stop", app)
-            shell("am", "start", "-W", "-n", app + "/.MainActivity",
-                  "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", case["path"])
-            mounted = visible(source, row)
-            hierarchy = shell("dumpsys", "activity", "top")
-            assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
-            if rust:
-                tap(mounted)
-                chord("KEYCODE_MOVE_HOME")
-                keys("KEYCODE_DPAD_RIGHT", start)
-            else:
-                focus_compose(mounted, source, start)
-            visible(source, row, column - len(trigger))
-            keys("KEYCODE_FORWARD_DEL", end - start)
-            visible(source[:start] + source[end:], row, column - len(trigger))
-            if trigger:
-                shell("input", "text", trigger)
-                visible(source[:at] + source[end:], row, column)
-                await_offer(language, "", trigger[-1])
-                popup_frame()
-            shell("input", "text", prefix)
-            typed = source[:at] + prefix + source[end:]
-            before = visible(typed, row, column + len(prefix))
-            await_offer(language, prefix)
-            popup = popup_frame()
-            if not trigger:
-                keys("KEYCODE_ESCAPE")
-                popup_frame(expected=False)
-                offset = len(observed())
-                command("Show Completions")
-                await_offer(language, prefix, since=offset)
-                await_editor_window_focus()
-                popup = popup_frame()
-            key = "KEYCODE_TAB" if trigger else "KEYCODE_ENTER"
-            keys(key)
-            after = visible(source, row, column + len(label))
-            chord("KEYCODE_Z")
-            visible(typed, row, column + len(prefix))
-            chord("KEYCODE_Y")
-            visible(source, row, column + len(label))
-            assert before.get("bounds") == after.get("bounds") and after.get("focused") == "true"
-            opened = verify_routed_receipt(root, language, case, observed())
-            print(json.dumps({"language": language, "rust": rust, "key": key, "opened": opened,
-                              "typed": typed, "accepted": source, "selection": [end, end],
-                              "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
+            try:
+                with engine_origin() as origin:
+                    replay_case(language, case, origin)
+            except (AssertionError, ET.ParseError, subprocess.TimeoutExpired) as error:
+                failed.append(language)
+                print(json.dumps({"language": language, "rust": rust, "error": str(error)}), flush=True)
+        assert not failed, "Unverified Android completions: " + ", ".join(failed)
     finally:
         try:
             shell("am", "force-stop", app)
@@ -559,12 +640,24 @@ def main():
         mac_rust_routed = "--mac-rust-routed" in sys.argv
         mac_routed = mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
-        android_rust_routed = "--android-rust-routed" in sys.argv
-        android_routed = android_rust_routed or "--android-routed" in sys.argv
+        android_providers = {
+            "--android-python": ("python", False),
+            "--android-rust-python": ("python", True),
+            "--android-tsx": ("typescriptreact", False),
+            "--android-rust-tsx": ("typescriptreact", True),
+        }
+        android_language, android_rust_provider = next(
+            (provider for option, provider in android_providers.items() if option in sys.argv), (None, False)
+        )
+        android_rust_routed = android_rust_provider or "--android-rust-routed" in sys.argv
+        android_routed = bool(android_language) or android_rust_routed or "--android-routed" in sys.argv
         routed = android_routed or mac_routed or root_routed or rust_routed or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
-        if routed:
+        installed_provider = None
+        if android_language:
+            cases, servers, events, installed_provider = android_provider_fixture(root, folder, android_language)
+        elif routed:
             cases, servers, events = routed_fixtures(root, folder)
         elif members:
             saved, servers = member_fixtures(root, members)
@@ -597,13 +690,29 @@ book
             servers = {"python": {"command": command}}
         (root / ".hick-lsp.json").write_text(json.dumps({"servers": servers}))
         environment={**os.environ,"HICKORY_STATE_DIR":str(folder/"state")};processes=[];driver=None
+
+        def start_engine(*ui):
+            engine_path = os.environ.get("HICKORY_SIMPLE_TEST_ENGINE", str(ROOT / "target/debug/examples/engine_client"))
+            return fixture.start([engine_path, str(root), "window", *ui], env=environment)
+
+        @contextmanager
+        def android_engine_origin():
+            engine = start_engine()
+            try:
+                yield fixture.origin(engine)
+            finally:
+                fixture.stop(engine)
+
         try:
+            if android_routed:
+                android_routed_acceptance(root, cases, events, android_engine_origin, rust=android_rust_routed,
+                                          installed_provider=installed_provider)
+                return
             with socket.socket() as reservation:reservation.bind(("127.0.0.1",0));port=reservation.getsockname()[1]
             ui=f"http://127.0.0.1:{port}"
-            engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
-            if android_routed:
-                android_routed_acceptance(root, cases, events, backend, rust=android_rust_routed)
-                return
+            engine = start_engine(ui)
+            processes.append(engine)
+            backend = fixture.origin(engine)
             if mac_routed:
                 mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed)
                 return
