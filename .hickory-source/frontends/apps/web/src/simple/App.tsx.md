@@ -1164,7 +1164,7 @@ reuses the current Files entry and the ordinary editor path.
     if (!collapsedFilesPane && focused === separateFilesPane && visibleDocumentPane) setFocused(visibleDocumentPane.id);
   }
   const selectionTarget = buffer ?? (active && isAgentTab(active) ? (conversations.get(active) ?? agent).draft : undefined);
-  const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
+  const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,commentEditor:!!selectionTarget&&!selectionTarget.readonly&&!selectionTarget.resourceDeleted&&!selectionTarget.saving,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
   const contextRef=useRef(context);contextRef.current=context;
   const handlers:Record<string,()=>void>={
     "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.newProject":()=>{if(overlayCurrent())setNewProjectScope(overlayScope);},"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
@@ -1180,6 +1180,7 @@ reuses the current Files entry and the ordinary editor path.
   };
   for(const query of semanticQueries)handlers[`semantic.${query.kind}`]=()=>{if(buffer){const text=query.kind==="symbols"?window.prompt("Search workspace symbols",""):"";if(text!==null)openSemanticQuery(buffer,query.kind,text);}};
   for(const command of ["tools","undo","redo","rectangle","cursorBelow","cursorAbove","snippetNext","snippetPrevious","snippetChoices","snippetFinish","moveLinesUp","moveLinesDown","duplicateLines","deleteLines"] as const)handlers[`editor.${command}`]=()=>{if(buffer&&!runEditorCommand(buffer,command))setNotice("Editor command unavailable. Wait for the editor or language service, then retry.");};
+  handlers["editor.toggleLineComment"] = () => { if (selectionTarget) runEditorCommand(selectionTarget, "toggleLineComment"); };
   for (const command of ["expandSelection", "shrinkSelection"] as const) handlers[`editor.${command}`] = () => {
     if (selectionTarget && !runEditorCommand(selectionTarget, command)) setNotice("Selection command unavailable. Focus the editor, then retry.");
   };

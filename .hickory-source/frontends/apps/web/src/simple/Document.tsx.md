@@ -548,12 +548,17 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
     snippetChoices: !!menu?.choices,
   };
 }
-export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|EverydayCommand) {
+export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|"toggleLineComment"|EverydayCommand) {
   if (command === "tools" && openDesktopCompletion.get(buffer)?.()) return true;
   const desktop = desktopSources.get(buffer);
-  if (desktop && (isLineCommand(command) || isSelectionCommand(command))) return desktop.sourceCommand(command);
+  if (desktop && (isLineCommand(command) || isSelectionCommand(command) || command === "toggleLineComment")) return desktop.sourceCommand(command);
   const rust = currentRustSource(buffer);
   if (rust) {
+    if (command === "toggleLineComment") {
+      if (buffer.readonly || buffer.saving || buffer.resourceDeleted || rust.surface.isComposing()) return false;
+      rust.surface.input.focus({ preventScroll: true });
+      return editRustLineComments(buffer, rust.surface, rust.surface.selection());
+    }
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
     if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
       rust.surface.input.focus({ preventScroll: true });
@@ -566,6 +571,7 @@ export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cu
   if(command==="undo")return !buffer.readonly&&undo(view);
   if(command==="redo")return !buffer.readonly&&redo(view);
   if(command==="tools")return startCompletion(view);
+  if(command==="toggleLineComment")return editCodeMirrorLineComments(buffer, view);
   if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
     return runCodeMirrorEverydayCommand(buffer, view, command);
   }
@@ -1664,7 +1670,7 @@ type DesktopDraft = {
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
-  sourceCommand(command: EverydayCommand): boolean;
+  sourceCommand(command: EverydayCommand | "toggleLineComment"): boolean;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
   apply(patch: SourcePatch): Promise<boolean>;
   prepareDraft(patch: SourcePatch): DesktopDraft | undefined;
@@ -2071,7 +2077,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         get interaction() { return interaction; },
         sourceCommand(command) {
           if (!readable() || !bridge.requestSourceCommand ||
-              (isLineCommand(command) && (!allowed() || buffer.saving || review))) return false;
+              ((isLineCommand(command) || command === "toggleLineComment") && (!allowed() || buffer.saving || review))) return false;
           bridge.requestSourceCommand(id, command);
           return true;
         },
@@ -4418,6 +4424,7 @@ function lineCommentChanges(text: string, from: number, to: number, lines: LineM
 }
 
 function editRustLineComments(buffer: Buffer, surface: RustSurface, selection: RustNativeSelection) {
+  if (buffer.readonly || buffer.saving || buffer.resourceDeleted) return false;
   const { text } = buffer;
   const edits = lineCommentChanges(text, selection.start, selection.end, rustLineMap(surface), buffer.file.path);
   return !!edits?.length && surface.replaceMatches(edits.map(({ from, to, insert }) =>
@@ -4426,7 +4433,7 @@ function editRustLineComments(buffer: Buffer, surface: RustSurface, selection: R
 
 function editCodeMirrorLineComments(buffer: Buffer, view: EditorView) {
   const { state } = view;
-  if (view.composing || state.readOnly || !state.facet(EditorView.editable)) return false;
+  if (view.composing || state.readOnly || !state.facet(EditorView.editable) || buffer.saving || buffer.resourceDeleted) return false;
   const source = authoredSource(state), lines = authoredLineMap(source);
   const edits = new Map<number, AuthoredEdit>();
   for (const range of state.selection.ranges) {

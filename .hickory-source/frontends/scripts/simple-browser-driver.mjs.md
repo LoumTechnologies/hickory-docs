@@ -372,6 +372,14 @@ try {
             await menu("Edit", "Shrink selection");
             await check([token]);
 
+            const commented = { anchor: token.anchor + 2, head: token.head + 2 };
+            await menu("Edit", "Toggle Line Comment");
+            await expect.poll(read).toEqual({
+              source: source.replace("total =", "# total ="), ranges: [commented], primary: 0,
+            });
+            await menu("Edit", "Toggle Line Comment");
+            await check([token]);
+
             const two = [token, { anchor: beta + 4, head: beta }];
             await select(two, 1);
             await menu("Edit", "Expand selection");
@@ -571,7 +579,7 @@ try {
             await field.press(`${focus}+Slash`);
             const commented = { anchor: before.anchor + 2, head: before.head + 2 };
             await expect.poll(() => read(commentedSource)).toEqual(commented);
-            await field.press(`${focus}+Slash`);
+            await menu("Edit", "Toggle Line Comment");
             await expect.poll(() => read(literateSource)).toEqual(before);
             receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport,
               nested: { before, after, commented } });

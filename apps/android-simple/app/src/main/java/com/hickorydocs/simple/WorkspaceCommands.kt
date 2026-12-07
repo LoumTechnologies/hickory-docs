@@ -34,9 +34,10 @@ internal fun WithDisabledReason(reason: String?, content: @Composable (Boolean) 
 }
 
 data class CommandDescriptor(val id:String,val label:String,val group:String,val requires:String)
-data class CommandContext(val editor:Boolean,val writable:Boolean,val dirty:Boolean,val saving:Boolean,val back:Boolean,val forward:Boolean,val tab:Boolean,val groups:Int,val snippet:Boolean=false,val snippetChoices:Boolean=false,val sourceUndo:Boolean=false,val sourceRedo:Boolean=false,val separateFiles:Boolean=false,val selectionEditor:Boolean=false)
+data class CommandContext(val editor:Boolean,val writable:Boolean,val dirty:Boolean,val saving:Boolean,val back:Boolean,val forward:Boolean,val tab:Boolean,val groups:Int,val snippet:Boolean=false,val snippetChoices:Boolean=false,val sourceUndo:Boolean=false,val sourceRedo:Boolean=false,val separateFiles:Boolean=false,val selectionEditor:Boolean=false,val commentEditor:Boolean=false)
 data class WorkspaceCommand(val id:String,val label:String,val group:String,val reason:String?,val run:()->Unit)
 fun commandReason(requires:String,context:CommandContext,id:String? = null):String? {
+    if (id == "editor.toggleLineComment") return if (context.commentEditor) null else "Focus a writable source editor."
     if (requires == "editor" && context.selectionEditor &&
         (id == "editor.expandSelection" || id == "editor.shrinkSelection")) return null
     if(requires !in listOf("always","editor","writable","save","back","forward","tab","multi","template","templateChoice","sourceUndo","sourceRedo","separateFiles"))return "Command unavailable. Reinstall the app."

@@ -4293,12 +4293,16 @@ newly paired call and moves the active argument from `amount` to
 `currency`. A separate controlled completion replay verifies that Tab
 still accepts a completion or moves to the next linked field.
 
-**Toggle Line Comment** uses the active language in both Simple Browser
-editors and the KDE and WinForms source panes. Use Cmd/Ctrl+/ in the browser
-or Ctrl+/ in the native desktop panes. The command checks all selected rows
-before editing. A span across a code boundary or strict JSON leaves the
-draft intact. When a native comment request is pending, moving the selection
-retires the request even if the selection returns to the original span.
+**Toggle Line Comment** uses the active language in the Simple Browser
+editors, KDE, WinForms, macOS, iOS and Android. Use the Edit menu or the
+platform's Cmd/Ctrl+/ shortcut. The active Agent composer can use this
+command on its draft code. The command checks all selected rows before
+editing. It keeps the original line endings, skips blank rows within a
+multiline selection, and leaves strict JSON and selections across code
+delimiters intact. A line break at the end of a selection does not bring
+the next line into the edit. When a comment request is pending in a native
+desktop pane, moving the selection retires the request even if the selection
+returns to the original span.
 
 Mounted KDE added `# ` on two Python rows in one native edit and carried
 the backward UTF-16 anchor and caret from 34 and 14 to 38 and 16. Toggling
@@ -4309,6 +4313,25 @@ saved files stayed intact. The focused scenario is
 `scripts/test-simple-linux.mjs --native-comments-only`. The browser replay
 checked the nested Python comment in both editors. The WinForms cross-build
 passed. Live WinForms comment input remains unverified.
+
+Chromium invoked the shortcut and the Edit menu on the nested Python
+row in both Simple Browser editor variants. The Agent composer replay
+used Edit to change `total = combine(alpha, beta)` to
+`# total = combine(alpha, beta)` and back. The backward anchor and caret
+moved from 46 and 41 to 48 and 43 and returned. The replay retained the
+editor and sent no Agent request. In the Android JVM test, the CRLF
+composer draft gained `# ` on two indented Python rows, preserved the
+blank row and fence, and mapped the backward selection from 46 and 25
+to 50 and 27. A selection across the fence and an ordinary strict JSON
+file both refused the edit. Mounted AppKit replayed the same two-row
+composer edit with the forward selection from 25 to 46. Undo restored
+that selection and the original source. Redo restored the commented
+source and the selection from 27 to 50. The mounted macOS Rust editor
+used `// ` inside a nested C++ payload, then `# ` in the resumed outer
+Python payload. Undo in each region restored the original caret.
+Mounted UIKit toggled the same two Python rows in the composer and back
+with the original CRLF bytes. Its forward selection moved from 25 and
+46 to 27 and 50 and returned to 25 and 46.
 
 Both Simple Browser editor variants expose Expand selection, Shrink
 selection, Move lines up, Move lines down, Duplicate lines and Delete

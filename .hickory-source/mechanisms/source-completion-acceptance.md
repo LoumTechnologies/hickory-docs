@@ -2226,6 +2226,16 @@ Cocoa's default undo records each replacement's caret independently. An import a
 <ui:copy id="native-source-draft-history">
 import Foundation
 import CryptoKit
+
+func lineCommentDraft(_ edit: NativeSourceEdit, path: String, source: String) -> ChangePlan? {
+    guard validSourceEdits([edit], length: source.utf16.count) else { return nil }
+    let result = (source as NSString).replacingCharacters(in: edit.range, with: edit.text)
+    let replacement = SourceReplacement(from: edit.range.location, to: NSMaxRange(edit.range), text: edit.text)
+    return ChangePlan(title: "Toggle Line Comment", patches: [
+        SourcePatch(path: path, before: source, after: result, edits: [replacement]),
+    ])
+}
+
 @MainActor final class SourceDraftHistory {
     private struct ContextEntry {var cost:Int;var restore:()->Void}
     private static var contexts:[UUID:ContextEntry]=[:]
@@ -2299,6 +2309,19 @@ import CryptoKit
         if step.before != step.after,let manager{register(step.reversed,manager:manager,read:read,apply:apply,notice:notice,discardContext:discardContext)}
         return true
     }
+    // Cocoa can undo the bytes of a replacement while selecting its full
+    // extent. Record the actual selection on both sides of this comment edit.
+    func commitLineComment(_ edit: NativeSourceEdit, source: String, before: NSRange, after: NSRange,
+                           buffer: DocumentBuffer, manager: UndoManager?, apply: @escaping Apply) -> Bool {
+        guard let plan = lineCommentDraft(edit, path: buffer.file.path, source: source) else { return false }
+        return commit(plan, path: buffer.file.path, before: source, selectionBefore: before, selectionAfter: after,
+                      contextBefore: buffer.snippets.historyContext, contextAfter: nil as SourceSnippetHistoryContext?,
+                      manager: manager, read: { [weak buffer] in buffer?.text ?? "" }, apply: apply,
+                      notice: { [weak buffer] in buffer?.snippets.reportFailure($0) },
+                      restoreContext: { [weak buffer] in buffer?.snippets.restoreHistory($0) },
+                      contextCost: snippetHistoryCost, discardContext: { [weak buffer] in _ = buffer?.snippets.finish() })
+    }
+
     private func perform(_ step:Step,manager:UndoManager?,read:()->String,apply:Apply,discardContext:()->Void,forwardContext:(()->Void)?=nil)->Bool {
         let source=read();guard identity(source)==step.before else{return false}
         manager?.disableUndoRegistration();defer{manager?.enableUndoRegistration()}

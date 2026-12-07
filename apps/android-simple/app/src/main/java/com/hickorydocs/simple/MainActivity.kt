@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(workspace){workspace.editorRecovery.captureLoop(workspace)}
     val context = androidx.compose.ui.platform.LocalContext.current
     val descriptors=remember {runCatching {context.assets.open("commands.json").bufferedReader().use {commandDescriptors(it.readText())}}.getOrDefault(emptyList())}
+    val enterRules = remember(context.assets) { SimpleEnterRules.load(context.assets) }
     val commands = workspace.commands(descriptors, mapOf(
         "file.connect" to showServerConnection,
         "file.directory" to openDirectory,
@@ -136,7 +137,7 @@ class MainActivity : ComponentActivity() {
                 .putExtra("hickory_suggested_origin", workspace.engine?.origin?.toString() ?: suggestedServer)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
         },
-    ))
+    ), enterRules)
     LaunchedEffect(workspace.engine) {
         if (workspace.engine != null) connection = false
     }
@@ -156,6 +157,11 @@ class MainActivity : ComponentActivity() {
         else if (workspace.active == "terminal") false
         else if (it.type == KeyEventType.KeyDown && it.key == Key.S && (it.isCtrlPressed || it.isMetaPressed)) {
             scope.launch { workspace.save() }; true
+        } else if (it.type == KeyEventType.KeyDown && it.key == Key.Slash &&
+            !it.isShiftPressed && !it.isAltPressed && (it.isCtrlPressed || it.isMetaPressed)) {
+            val command = commands.find { command -> command.id == "editor.toggleLineComment" && command.reason == null }
+            command?.run?.invoke()
+            command != null
         } else if (it.type == KeyEventType.KeyDown && it.key == Key.F && (it.isCtrlPressed || it.isMetaPressed)) {
             workspace.currentBuffer?.showFind = true; workspace.currentBuffer != null
         } else if (it.type == KeyEventType.KeyDown && it.key == Key.Escape && workspace.currentBuffer?.showFind == true) {

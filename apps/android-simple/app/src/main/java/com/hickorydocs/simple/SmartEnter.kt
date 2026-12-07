@@ -19,6 +19,12 @@ internal class EnterProfile(val json: JSONObject) {
     }
 }
 class SimpleEnterRules(data: String) {
+    companion object {
+        fun load(assets: android.content.res.AssetManager): SimpleEnterRules? = runCatching {
+            assets.open("enter-rules.json").bufferedReader().use { SimpleEnterRules(it.readText()) }
+        }.getOrNull()
+    }
+
     private val registry = JSONObject(data)
     val maxContext = registry.getInt("maxContext"); val maxLine = registry.getInt("maxLine")
     private val profiles = registry.getJSONArray("profiles").let { values -> (0 until values.length()).map { EnterProfile(values.getJSONObject(it)) } }
@@ -121,6 +127,75 @@ private class EnterScanner {
         return EnterResult(base)
     }
 }
+private class EditingRegion(path: String, private val readProfile: (String) -> EnterProfile?) {
+    var profile = readProfile(path)
+        private set
+    var scanner = EnterScanner()
+        private set
+    private var fence = ""
+    private data class Payload(val name: String, val profile: EnterProfile?, val scanner: EnterScanner)
+    private val payloads = mutableListOf<Payload>()
+    val markdown = path.substringAfterLast('.', "").lowercase() in listOf("md", "markdown")
+
+    fun enter(row: String): Boolean {
+        if (!markdown) return false
+        val trimmed = row.trim()
+        if (fence.isNotEmpty()) {
+            if (!trimmed.startsWith(fence) || !enterExpression("^(`+|~+)\\s*$").matches(trimmed)) return false
+            fence = ""
+            reset(null)
+            return true
+        }
+        if (payloads.isEmpty()) {
+            val marker = enterExpression("^(`{3,}|~{3,})([^ ]*)").find(trimmed)
+            if (marker != null) {
+                fence = marker.groupValues[1]
+                reset(marker.groupValues[2])
+                return true
+            }
+        }
+        val outer = payloads.lastOrNull()
+        if (outer != null && trimmed.startsWith("</") && trimmed.contains(":" + outer.name + ">")) {
+            payloads.removeAt(payloads.lastIndex)
+            profile = outer.profile
+            scanner = outer.scanner
+            return true
+        }
+        val open = enterExpression("^<[\\w.-]+:(file|copy|cut|exec)\\b[^>]*>").find(trimmed) ?: return false
+        payloads.add(Payload(open.groupValues[1], profile, scanner))
+        reset(enterExpression("\\b(?:path|language|lang)\\s*=\\s*[\"']([^\"']+)[\"']").find(open.value)?.groupValues?.get(1))
+        return true
+    }
+
+    private fun reset(hint: String?) {
+        profile = hint?.let(readProfile)
+        scanner = EnterScanner()
+    }
+}
+
+internal fun lineCommentMarker(source: String, first: Int, through: Int, path: String, rules: SimpleEnterRules): String? {
+    val region = EditingRegion(path) { hint ->
+        if (hint.replace('\\', '/').substringAfterLast('/').substringAfterLast('.').equals("json", ignoreCase = true)) null
+        else rules.profile(hint)
+    }
+    if (!region.markdown) return region.profile?.comments?.firstOrNull()
+    if (through > rules.maxContext) return null
+    var offset = 0
+    var marker: String? = null
+    for (row in source.substring(0, through).split('\n')) {
+        if (row.length > rules.maxLine) return null
+        val start = offset
+        offset += row.length + 1
+        val boundary = region.enter(row)
+        if (start < first) continue
+        if (boundary) return null
+        val candidate = region.profile?.comments?.firstOrNull() ?: return null
+        if (marker != null && marker != candidate) return null
+        marker = candidate
+    }
+    return marker
+}
+
 fun smartEnter(source: String, from: Int, to: Int, path: String, unit: String, mode: String, rules: SimpleEnterRules?): SimpleEnterPlan {
     val start = if (from == 0) 0 else source.lastIndexOf('\n', from - 1) + 1
     val prefix = source.substring(start, from).takeWhile { it == ' ' || it == '\t' }
@@ -128,30 +203,18 @@ fun smartEnter(source: String, from: Int, to: Int, path: String, unit: String, m
     fun fallback(indent: String) = SimpleEnterPlan(from, to, eol + indent, from + eol.length + indent.length)
     if (mode == "none") return fallback("")
     if (mode == "copy" || rules == null || from > rules.maxContext || from - start > rules.maxLine) return fallback(prefix)
-    val rows = source.substring(0, from).split('\n'); val markdown = path.substringAfterLast('.', "").lowercase() in listOf("md", "markdown")
-    var profile = rules.profile(path); var scanner = EnterScanner(); var fence = ""; var payload = ""
+    val rows = source.substring(0, from).split('\n')
+    val region = EditingRegion(path, rules::profile)
     var result = EnterResult(prefix, literal = true)
-    if (!markdown && profile == null) return fallback(prefix)
     for ((line, raw) in rows.withIndex()) {
-        val row = raw.removeSuffix("\r"); val trimmed = row.trim()
+        val row = raw.removeSuffix("\r")
         if (row.length > rules.maxLine) return fallback(prefix)
-        if (markdown) {
-            val marker = enterExpression("^(`{3,}|~{3,})([^ ]*)").find(trimmed)
-            if (fence.isNotEmpty()) {
-                if (trimmed.startsWith(fence) && enterExpression("^(`+|~+)\\s*$").containsMatchIn(trimmed)) { fence = ""; profile = null; scanner = EnterScanner(); continue }
-            } else if (payload.isEmpty() && marker != null) { fence = marker.groupValues[1]; profile = rules.profile(marker.groupValues[2]); scanner = EnterScanner(); continue }
-            else {
-                val open = enterExpression("^<[\\w.-]+:(file|copy|cut|exec)\\b[^>]*>").find(trimmed)
-                if (open != null) {
-                    payload = open.groupValues[1]; val hint = enterExpression("\\b(?:path|language|lang)\\s*=\\s*[\"']([^\"']+)[\"']").find(open.value)
-                    profile = hint?.let { rules.profile(it.groupValues[1]) }; scanner = EnterScanner(); continue
-                }
-                if (payload.isNotEmpty() && trimmed.startsWith("</") && trimmed.contains(":$payload>")) { payload = ""; profile = null; scanner = EnterScanner(); continue }
-            }
-        }
-        profile?.let { result = scanner.line(row, it, line, unit) }
+        if (region.enter(row)) result = EnterResult(prefix, literal = true)
+        else region.profile?.let { result = region.scanner.line(row, it, line, unit) }
     }
-    if (profile == null || result.literal) return fallback(prefix)
+    val profile = region.profile ?: return fallback(prefix)
+    val scanner = region.scanner
+    if (result.literal) return fallback(prefix)
     val end = source.indexOf('\n', to).let { if (it < 0) source.length else it }
     val suffix = source.substring(to, end).removeSuffix("\r"); val whitespace = suffix.takeWhile { it == ' ' || it == '\t' }.length
     val top = scanner.brackets.lastOrNull()

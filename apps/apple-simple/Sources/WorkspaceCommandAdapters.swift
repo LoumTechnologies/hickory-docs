@@ -155,12 +155,21 @@ final class SelectionExpansion {
 }
 
 private enum LineCommand: String, CaseIterable {
-    case moveLinesUp, moveLinesDown, duplicateLines, deleteLines
+    case moveLinesUp, moveLinesDown, duplicateLines, deleteLines, toggleLineComment
 
     @MainActor func apply(to buffer: DocumentBuffer) {
         guard !buffer.readOnly, !buffer.saving, buffer.multiRanges.count < 2 else { return }
-        let source = buffer.text, selection = buffer.selection
-        guard let plan = plan(in: source, selection: selection) else { return }
+        let source = buffer.text
+        if self == .toggleLineComment {
+            guard let mounted = buffer.sourceEditorState?(), mounted.attached, mounted.editable,
+                  !mounted.composing, mounted.selections == 1, mounted.sourceRevision.matches(source),
+                  let plan = plan(in: source, selection: mounted.selection, path: buffer.file.path),
+                  buffer.applyLineComment?(plan.edit, source, mounted.selection, plan.selection) == true else { return }
+            buffer.focusSource?()
+            return
+        }
+        let selection = buffer.selection
+        guard let plan = plan(in: source, selection: selection, path: buffer.file.path) else { return }
         if exactUTF8((source as NSString).substring(with: plan.edit.range), plan.edit.text) {
             guard buffer.selectSourceRange?(plan.selection, source) == true else { return }
         } else if buffer.applyElementDraft?(plan.edit, source, plan.selection) != true {
@@ -169,7 +178,7 @@ private enum LineCommand: String, CaseIterable {
         buffer.focusSource?()
     }
 
-    private func plan(in text: String, selection: NSRange) -> (edit: NativeSourceEdit, selection: NSRange)? {
+    private func plan(in text: String, selection: NSRange, path: String) -> (edit: NativeSourceEdit, selection: NSRange)? {
         let source = text as NSString, count = source.length
         let start = selection.location
         guard start >= 0, start <= count, selection.length >= 0, selection.length <= count - start else { return nil }
@@ -207,6 +216,42 @@ private enum LineCommand: String, CaseIterable {
 
         let body = slice(first.start, last.end)
         switch self {
+        case .toggleLineComment:
+            guard let rules = SimpleEnterRules.shared,
+                  let marker = lineCommentMarker(source, first: first.start, last: last.start, through: last.end, path: path, rules: rules) else { return nil }
+            var positions: [(at: Int, marked: Bool)] = []
+            var line = first, rows = 0
+            while true {
+                rows += 1
+                guard rows <= 10_000 else { return nil }
+                let content = slice(line.start, line.end)
+                let prefix = content.prefix { $0 == " " || $0 == "\t" }.utf16.count
+                if prefix < content.utf16.count || first.start == last.start {
+                    let at = line.start + prefix
+                    positions.append((at, slice(at, line.end).hasPrefix(marker)))
+                }
+                if line.start == last.start { break }
+                guard let next = line.next else { return nil }
+                line = row(at: next)
+            }
+            guard !positions.isEmpty else { return nil }
+            let remove = positions.allSatisfy(\.marked)
+            let replacement = NSMutableString(string: body)
+            var mappedStart = start, mappedEnd = end
+            for position in positions.reversed() {
+                let at = position.at
+                let after = at + marker.utf16.count
+                let length = remove ? marker.utf16.count + (after < count && source.character(at: after) == 32 ? 1 : 0) : 0
+                let inserted = remove ? "" : marker + " "
+                replacement.replaceCharacters(in: NSRange(location: at - first.start, length: length), with: inserted)
+                func map(_ point: Int) -> Int {
+                    point <= at ? point : max(at, point - length) + inserted.utf16.count
+                }
+                mappedStart = map(mappedStart)
+                mappedEnd = map(mappedEnd)
+            }
+            return edit(first.start, last.end, replacement as String,
+                        NSRange(location: mappedStart, length: mappedEnd - mappedStart))
         case .deleteLines:
             let at = next == nil ? (previous?.end ?? first.start) : first.start
             return edit(at, next?.start ?? last.end, "", NSRange(location: at, length: 0))
@@ -231,6 +276,11 @@ private enum LineCommand: String, CaseIterable {
 }
 
 extension Workspace {
+    private var commentCommandBuffer: DocumentBuffer? {
+        guard SimpleEnterRules.shared != nil, let buffer = selectionCommandBuffer, !buffer.readOnly, !buffer.saving else { return nil }
+        return buffer
+    }
+
     fileprivate var selectionCommandBuffer: DocumentBuffer? {
         currentBuffer ?? agentSession(activeTab)?.draft
     }
@@ -259,10 +309,13 @@ extension Workspace {
             "editor.rectangle":{self.currentBuffer?.selectRectangle()},"editor.cursorBelow":{self.currentBuffer?.addCursor(1)},"editor.cursorAbove":{self.currentBuffer?.addCursor(-1)},
             "view.files":{self.showUtility(.files)},"view.toggleFiles":{self.toggleFilesPane()},"view.agent":{self.showUtility(.agent)},"view.agentHistory":{self.showUtility(.agentHistory)},"view.performance":{self.openPerformanceProfiles()},"view.terminal":{Task {await self.openTerminal()}},"view.splitRight":{self.split("horizontal")},"view.splitBelow":{self.split("vertical")},"view.move":{self.moveToNext()}
         ]
-        for command in LineCommand.allCases {
+        for command in LineCommand.allCases where command != .toggleLineComment {
             handlers["editor." + command.rawValue] = {
                 if let buffer = self.currentBuffer { command.apply(to: buffer) }
             }
+        }
+        handlers["editor.toggleLineComment"] = {
+            if let buffer = self.commentCommandBuffer { LineCommand.toggleLineComment.apply(to: buffer) }
         }
         handlers["editor.expandSelection"] = { if let buffer = self.selectionCommandBuffer { buffer.selectionExpansion.move(true, in: self, buffer: buffer) } }
         handlers["editor.shrinkSelection"] = { if let buffer = self.selectionCommandBuffer { buffer.selectionExpansion.move(false, in: self, buffer: buffer) } }
@@ -291,7 +344,7 @@ extension Workspace {
         descriptors.insert(appleCompletionCommand, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
         #endif
         handlers.merge(ui){_,new in new}
-        let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil,selectionEditor:self.selectionCommandBuffer != nil)},handlers:handlers,descriptors:descriptors)
+        let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil,selectionEditor:self.selectionCommandBuffer != nil,commentEditor:self.commentCommandBuffer != nil)},handlers:handlers,descriptors:descriptors)
         #if os(macOS)
         return commands.map { command in
             guard command.reason == nil, let reason = macCommandReason(command.id) else { return command }

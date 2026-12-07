@@ -11,9 +11,10 @@ the appropriate ownership and permissions.
 
 <ui:copy id="simple-workspace-commands-browser">
 import descriptors from "../../../simple-contract/commands.json";
-export interface CommandContext {editor:boolean;writable:boolean;dirty:boolean;saving:boolean;back:boolean;forward:boolean;tab:boolean;groups:number;snippet?:boolean;snippetChoices?:boolean;sourceUndo?:boolean;sourceRedo?:boolean;separateFiles?:boolean;selectionEditor?:boolean}
+export interface CommandContext {editor:boolean;writable:boolean;dirty:boolean;saving:boolean;back:boolean;forward:boolean;tab:boolean;groups:number;snippet?:boolean;snippetChoices?:boolean;sourceUndo?:boolean;sourceRedo?:boolean;separateFiles?:boolean;selectionEditor?:boolean;commentEditor?:boolean}
 export interface WorkspaceCommand {id:string;label:string;group:string;reason:string|null;run:()=>void}
 export function commandReason(requires:string,context:CommandContext,id?:string):string|null {
+  if (id === "editor.toggleLineComment") return context.commentEditor ? null : "Focus a writable source editor.";
   if (requires === "editor" && context.selectionEditor &&
       (id === "editor.expandSelection" || id === "editor.shrinkSelection")) return null;
   if(!["always","editor","writable","save","back","forward","tab","multi","template","templateChoice","sourceUndo","sourceRedo","separateFiles"].includes(requires))return "Command unavailable. Reinstall the app.";

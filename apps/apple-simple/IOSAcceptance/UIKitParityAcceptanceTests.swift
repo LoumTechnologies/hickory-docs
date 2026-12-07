@@ -526,6 +526,44 @@ extension UIKitParityAcceptanceTests {
         verifyMountedSyntaxSelection(composer: true)
     }
 
+    func testMountedUIKitAgentComposerTogglesFencedLineComments() {
+        let finished = expectation(description: "Mounted line comment workflow finished")
+        let run = Task { @MainActor in
+            defer { finished.fulfill() }
+            do {
+                let source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n"
+                let commented = "Notes 🧪\r\n```python\r\n  # first()\r\n\r\n  # second()\r\n```\r\n"
+                let workspace = Workspace()
+                workspace.openConversation()
+                let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+                conversation.prompt = source
+                let buffer = conversation.draft
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [UIKitSyntaxSelectionResponse.self]
+                let session = URLSession(configuration: configuration)
+                workspace.engine = try Engine(address: "http://uikit-comments.invalid", session: session)
+                let mounted = try MountedIOSWorkspace(workspace: workspace)
+                defer { mounted.close() }
+                _ = try await mounted.editor(buffer, alternativeLabel: "Message")
+                let selected = (source as NSString).range(of: "rst()\r\n\r\n  second()\r\n", options: .literal)
+                XCTAssertTrue(buffer.selectSourceKeepingPresentation?(selected, source) == true)
+                try mounted.command("editor.toggleLineComment")
+                try await mounted.wait("Toggle Line Comment did not update the Agent draft") {
+                    exactUTF8(buffer.text, commented)
+                }
+                XCTAssertEqual(buffer.sourceEditorState?()?.selection,
+                               NSRange(location: selected.location + 2, length: selected.length + 2))
+                try mounted.command("editor.toggleLineComment")
+                XCTAssertTrue(exactUTF8(buffer.text, source))
+                XCTAssertEqual(buffer.sourceEditorState?()?.selection, selected)
+            } catch {
+                XCTFail("Mounted line comment workflow failed: \(error)")
+            }
+        }
+        wait(for: [finished], timeout: 105)
+        run.cancel()
+    }
+
     private func verifyMountedSyntaxSelection(composer: Bool) {
         let finished = expectation(description: "Mounted selection workflow finished")
         let run = Task { @MainActor in

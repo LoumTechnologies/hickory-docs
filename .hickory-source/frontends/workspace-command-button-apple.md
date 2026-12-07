@@ -100,6 +100,7 @@ struct WorkspaceCommandButton:View {
         #else
         let button=Button(command.label,action:command.run).disabled(reason: command.reason)
         switch command.id {
+        case "editor.toggleLineComment":button.keyboardShortcut("/")
         case "file.open":button.keyboardShortcut("o")
         case "file.directory":button.keyboardShortcut("o",modifiers:[.command,.shift])
         case "file.new":button.keyboardShortcut("n")
@@ -233,6 +234,7 @@ enum MacKeymap: String, CaseIterable, Identifiable {
             "workspace.find": key("f", [.command, .shift]), "editor.insertElement": key("i", .command),
             "shell.search": key("p", .command),
             "editor.complete": key(" ", .control),
+            "editor.toggleLineComment": key("/", .command),
             "editor.signature": key(" ", [.command, .shift]),
             "editor.cursorBelow": key("\u{F701}", [.command, .option]),
             "editor.cursorAbove": key("\u{F700}", [.command, .option]),

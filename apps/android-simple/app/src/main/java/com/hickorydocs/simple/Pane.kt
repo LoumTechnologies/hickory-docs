@@ -1003,7 +1003,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
-    val enterRules = remember(context) { runCatching { SimpleEnterRules(context.assets.open("enter-rules.json").bufferedReader().use { it.readText() }) }.getOrNull() }
+    val enterRules = remember(context.assets) { SimpleEnterRules.load(context.assets) }
     var enterIndent by remember { mutableStateOf(editorPreferences.getString("enterIndent", "smart") ?: "smart") }
     var controlArrow by remember { mutableStateOf(editorPreferences.getString("controlArrow", "native") ?: "native") }
     var altArrow by remember { mutableStateOf(editorPreferences.getString("altArrow", "native") ?: "native") }

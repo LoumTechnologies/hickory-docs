@@ -349,6 +349,12 @@ command still brings Files into view.
     "requires": "editor"
   },
   {
+    "id": "editor.toggleLineComment",
+    "label": "Toggle Line Comment",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
     "id": "editor.moveLinesUp",
     "label": "Move lines up",
     "group": "Edit",

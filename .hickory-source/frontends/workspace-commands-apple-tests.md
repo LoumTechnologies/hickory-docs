@@ -56,6 +56,45 @@ import AppKit
         try await verifyMountedSelectionCommands(composer: true)
     }
 
+    func testAgentComposerLineCommentsUseFencedLanguageAndUndo() throws {
+        _ = NSApplication.shared
+        let source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n"
+        let commented = "Notes 🧪\r\n```python\r\n  # first()\r\n\r\n  # second()\r\n```\r\n"
+        let workspace = Workspace()
+        workspace.openConversation()
+        let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+        conversation.prompt = source
+        let buffer = conversation.draft
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.makeFirstResponder(editor.text)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try XCTUnwrap(editor.text.undoManager).groupsByEvent = false
+        let command = try XCTUnwrap(workspace.commands().first { $0.id == "editor.toggleLineComment" })
+        XCTAssertNil(command.reason)
+        XCTAssertNotNil(workspace.commands().first { $0.id == "file.save" }?.reason)
+        let span = (source as NSString).range(of: "rst()\r\n\r\n  second()\r\n", options: .literal)
+        editor.text.setSelectedRange(span)
+        command.run()
+        XCTAssertTrue(exactUTF8(editor.text.string, commented))
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: span.location + 2, length: span.length + 2))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+        XCTAssertEqual(editor.text.selectedRange(), span)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(exactUTF8(editor.text.string, commented))
+        command.run()
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+
+        let crossing = NSUnionRange(span, (source as NSString).range(of: "```python"))
+        editor.text.setSelectedRange(crossing)
+        command.run()
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+        XCTAssertEqual(editor.text.selectedRange(), crossing)
+    }
+
     private func verifyMountedSelectionCommands(composer: Bool) async throws {
         _ = NSApplication.shared
         let source = "Notes 🧪\r\n\r\n  ```python\r\n  note = '🧪'; total = combine(alpha, beta)\r\n  ```\r\n"
@@ -204,6 +243,38 @@ import AppKit
     }
 
     #if canImport(HickoryRustEditor)
+    func testRustBackedLineCommentsInNestedFilesKeepSourceAndSelection() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
+        _ = NSApplication.shared
+        let source = "<h:file path=\"outer.py\">\r\n<h:file path=\"nested.cpp\">\r\n  call();\r\n</h:file>\r\n  print('🧪')\r\n</h:file>\r\n"
+        let path = "nested.md"
+        let file = FileNode(name: path, path: path, dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "base"))
+        let workspace = Workspace()
+        workspace.buffers[path] = buffer
+        workspace.showSource(path)
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { window.contentView = nil }
+        try XCTUnwrap(editor.undoManager).groupsByEvent = false
+        let command = try XCTUnwrap(workspace.commands().first { $0.id == "editor.toggleLineComment" })
+        for (fragment, marker) in [("call();", "// "), ("print('🧪')", "# ")] {
+            let selected = (source as NSString).range(of: fragment)
+            let caret = NSRange(location: selected.location + 2, length: 0)
+            XCTAssertTrue(editor.setSelection(caret))
+            command.run()
+            let commented = source.replacingOccurrences(of: fragment, with: marker + fragment)
+            XCTAssertTrue(editor.document.snapshot().matchesText(commented))
+            XCTAssertEqual(editor.sourceSelection.location, caret.location + marker.utf16.count)
+            XCTAssertTrue(buffer.undoSource?() == true)
+            XCTAssertTrue(editor.document.snapshot().matchesText(source))
+            XCTAssertEqual(editor.sourceSelection, caret)
+        }
+    }
+
     func testRustBackedLineCommandRetainsSelectionAndUndo() throws {
         guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
         _ = NSApplication.shared

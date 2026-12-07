@@ -52,6 +52,7 @@ struct StartupSourceObservation {
     var elementLines: (revision: UUID, lines: Set<Int>, source: String, starts: [Int])?
     var elementFormError = ""
     @ObservationIgnored var applyElementDraft: ((NativeSourceEdit, String, NSRange) -> Bool)?
+    @ObservationIgnored var applyLineComment: ((NativeSourceEdit, String, NSRange, NSRange) -> Bool)?
     var showSnippetTools=false
     @ObservationIgnored lazy var snippets=SourceSnippetController(buffer:self)
     var file: FileNode {

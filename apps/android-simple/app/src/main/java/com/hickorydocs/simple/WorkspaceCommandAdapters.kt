@@ -138,12 +138,12 @@ internal class SelectionExpansion {
 }
 
 private enum class LineCommand {
-    moveLinesUp, moveLinesDown, duplicateLines, deleteLines;
+    moveLinesUp, moveLinesDown, duplicateLines, deleteLines, toggleLineComment;
 
-    fun apply(buffer: DocumentBuffer) {
+    fun apply(buffer: DocumentBuffer, rules: SimpleEnterRules? = null) {
         if (buffer.readOnly || buffer.saving || buffer.state.composition != null || buffer.multiRanges.size > 1) return
         val source = buffer.text
-        val plan = plan(source, buffer.sourceSelection) ?: return
+        val plan = plan(source, buffer.sourceSelection, buffer.file.path, rules) ?: return
         val edits = if (source.substring(plan.edit.from, plan.edit.to) == plan.edit.text) emptyList() else listOf(plan.edit)
         val retained = buffer.retainedDraft
         if (edits.isEmpty() && retained != null) {
@@ -154,7 +154,7 @@ private enum class LineCommand {
     private data class Row(val start: Int, val end: Int, val next: Int?)
     private data class Plan(val edit: NativeSourceEdit, val selection: TextRange)
 
-    private fun plan(source: String, selection: TextRange): Plan? {
+    private fun plan(source: String, selection: TextRange, path: String, rules: SimpleEnterRules?): Plan? {
         val start = selection.min
         val end = selection.max
         fun boundary(at: Int): Boolean {
@@ -186,6 +186,35 @@ private enum class LineCommand {
 
         val body = source.substring(first.start, last.end)
         return when (this) {
+            toggleLineComment -> {
+                val marker = lineCommentMarker(source, first.start, last.end, path, rules ?: return null) ?: return null
+                val positions = mutableListOf<Int>()
+                var line = first
+                var rows = 0
+                while (true) {
+                    if (++rows > 10_000) return null
+                    val content = source.substring(line.start, line.end)
+                    val prefix = content.takeWhile { it == ' ' || it == '\t' }.length
+                    if (prefix < content.length || first.start == last.start) positions.add(line.start + prefix)
+                    if (line.start == last.start) break
+                    line = row(line.next ?: return null)
+                }
+                if (positions.isEmpty()) return null
+                val remove = positions.all { source.startsWith(marker, it) }
+                val replacement = StringBuilder(body)
+                var anchor = selection.start
+                var caret = selection.end
+                for (at in positions.asReversed()) {
+                    val after = at + marker.length
+                    val length = if (remove) marker.length + (if (source.getOrNull(after) == ' ') 1 else 0) else 0
+                    val inserted = if (remove) "" else "$marker "
+                    replacement.replace(at - first.start, at - first.start + length, inserted)
+                    fun map(point: Int) = if (point <= at) point else maxOf(at, point - length) + inserted.length
+                    anchor = map(anchor)
+                    caret = map(caret)
+                }
+                edit(first.start, last.end, replacement.toString(), TextRange(anchor, caret))
+            }
             deleteLines -> {
                 val at = if (next == null) previous?.end ?: first.start else first.start
                 edit(at, next?.start ?: last.end, "", TextRange(at))
@@ -216,7 +245,10 @@ private val androidCompletionCommand = CommandDescriptor("editor.complete", "Sho
 private val Workspace.selectionCommandBuffer: DocumentBuffer?
     get() = currentBuffer ?: agentSession(active)?.draft
 
-fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Unit> = emptyMap()):List<WorkspaceCommand> {
+private val Workspace.commentCommandBuffer: DocumentBuffer?
+    get() = selectionCommandBuffer?.takeUnless { it.readOnly || it.saving }
+
+fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Unit> = emptyMap(), enterRules: SimpleEnterRules? = null):List<WorkspaceCommand> {
     val handlers=mutableMapOf<String,()->Unit>(
         "file.open" to {chooseFileCommand("Open File")},"file.new" to {newTab()},
         "file.save" to {runCommand {save()}},"file.saveAs" to {chooseFileCommand("Save As")},"file.saveAll" to {runCommand {saveAll()}},"file.refresh" to {runCommand {refresh()}},"file.close" to {active?.let {close(it)};Unit},
@@ -233,9 +265,10 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
         "editor.tools" to {runCommand {currentBuffer?.language?.inspect()};runCommand {currentBuffer?.language?.complete()}},"editor.rectangle" to {currentBuffer?.selectRectangle();Unit},"editor.cursorBelow" to {currentBuffer?.addCursor(1);Unit},"editor.cursorAbove" to {currentBuffer?.addCursor(-1);Unit},
         "view.files" to {show("files")},"view.toggleFiles" to {toggleFilesPane()},"view.agent" to {openConversation()},"view.agentHistory" to {show("agent-history")},"view.performance" to {openPerformanceProfiles();Unit},"view.terminal" to {runCommand {openTerminal()}},"view.splitRight" to {split("horizontal")},"view.splitBelow" to {split("vertical")},"view.move" to {moveNext()}
     )
-    for (command in LineCommand.entries) {
+    for (command in LineCommand.entries.filter { it != LineCommand.toggleLineComment }) {
         handlers["editor." + command.name] = { currentBuffer?.let { command.apply(it) } }
     }
+    handlers["editor.toggleLineComment"] = { commentCommandBuffer?.let { LineCommand.toggleLineComment.apply(it, enterRules) }; Unit }
     handlers["editor.expandSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(true, this, it) }; Unit }
     handlers["editor.shrinkSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
     handlers["editor.complete"] = { currentBuffer?.showCaretCompletions?.invoke() }
@@ -244,7 +277,7 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     val androidDescriptors = descriptors.toMutableList().apply {
         add(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size, androidCompletionCommand)
     }
-    return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null)},handlers,androidDescriptors)
+    return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null,commentEditor=commentCommandBuffer != null && enterRules != null)},handlers,androidDescriptors)
 }
 suspend fun Workspace.openEverywhere(target:SearchTarget,commands:List<WorkspaceCommand>) {
     target.commandID?.let {id->val command=commands.firstOrNull {it.id==id};if(command==null||command.reason!=null){status=target.reason ?: "Command unavailable. Refresh Search Everywhere.";return};showEverywhere=false;command.run();return}

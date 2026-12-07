@@ -127,6 +127,45 @@ class AndroidLineCommandTest {
         } finally { pause.get()?.countDown(); listener.stop(0) }
     }
 
+    @Test fun lineCommentsUseFencedLanguageAndKeepBackwardSelection() = runBlocking {
+        val source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n"
+        val commented = "Notes 🧪\r\n```python\r\n  # first()\r\n\r\n  # second()\r\n```\r\n"
+        val workspace = Workspace(this)
+        workspace.openConversation()
+        val conversation = checkNotNull(workspace.agentSession(workspace.active))
+        conversation.prompt = source
+        val buffer = conversation.draft
+        fun asset(name: String) = checkNotNull(javaClass.classLoader?.getResourceAsStream(name)).bufferedReader().use { it.readText() }
+        val descriptors = commandDescriptors(asset("commands.json"))
+        val rules = SimpleEnterRules(asset("enter-rules.json"))
+        val commands = workspace.commands(descriptors, enterRules = rules)
+        val command = commands.single { it.id == "editor.toggleLineComment" }
+        assertNull(command.reason)
+        assertNotNull(commands.single { it.id == "file.save" }.reason)
+        val selected = TextRange(source.lastIndexOf("```"), source.indexOf("first") + 2)
+        buffer.state.edit { selection = selected }
+        command.run()
+        assertEquals(commented, buffer.text)
+        assertEquals(TextRange(selected.start + 4, selected.end + 2), buffer.sourceSelection)
+
+        command.run()
+        assertEquals(source, buffer.text)
+        assertEquals(selected, buffer.sourceSelection)
+
+        val crossing = TextRange(selected.start, source.indexOf("```python"))
+        buffer.state.edit { selection = crossing }
+        command.run()
+        assertEquals(source, buffer.text)
+        assertEquals(crossing, buffer.sourceSelection)
+
+        val file = "data.json"
+        val json = DocumentBuffer(FileNode(file, file, false, emptyList(), null, null), FileText("{ \"value\": 1 }", "base"))
+        workspace.buffers[file] = json
+        workspace.show(file)
+        command.run()
+        assertEquals("{ \"value\": 1 }", json.text)
+    }
+
     @Test fun lineCommandsRetainDraftSelectionAndUndo() = runBlocking {
         val source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
         val moved = "def total():\r\n    return value\n    value = combine(alpha, beta)\r\n# tail 🧪"

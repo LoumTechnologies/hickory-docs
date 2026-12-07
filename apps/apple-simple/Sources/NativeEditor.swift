@@ -2133,6 +2133,13 @@ private struct EquationLayout: Equatable {
         buffer.applyElementDraft = { [weak self] edit, source, selection in
             self?.applySourceEdits([edit], source: source, resultSelection: selection) == true
         }
+        buffer.applyLineComment = { [weak self] edit, source, before, after in
+            guard let self else { return false }
+            return self.sourceDraftHistory.commitLineComment(edit, source: source, before: before, after: after,
+                buffer: self.buffer, manager: self.text.undoManager) { [weak self] edits, expected, selection in
+                    self?.applySourceEdits(edits, source: expected, resultSelection: selection, manageUndo: false) == true
+                }
+        }
         buffer.canReflectWorkspaceEdits = { [weak self] edits, source in
             guard let self else { return false }
             return self.canReflectWorkspaceEdits(edits, source: source)
@@ -3023,6 +3030,13 @@ import UIKit
         buffer.applySourceEdits = { [weak self] edits, source in self?.applySourceEdits(edits, source: source) ?? false }
         buffer.applyElementDraft = { [weak self] edit, source, selection in
             self?.applySourceEdits([edit], source: source, resultSelection: selection) == true
+        }
+        buffer.applyLineComment = { [weak self] edit, source, before, after in
+            guard let self else { return false }
+            return self.sourceDraftHistory.commitLineComment(edit, source: source, before: before, after: after,
+                buffer: self.buffer, manager: self.text.undoManager) { [weak self] edits, expected, selection in
+                    self?.applySourceEdits(edits, source: expected, resultSelection: selection, manageUndo: false) == true
+                }
         }
         buffer.canReflectWorkspaceEdits = { [weak self] edits, source in
             guard let self else { return false }
@@ -4289,6 +4303,9 @@ private struct RustMarkupProjection: Sendable {
         buffer.applyElementDraft = { [weak self] edit, source, selection in
             self?.applySourceEdits([edit], from: source, selection: selection) == true
         }
+        buffer.applyLineComment = { [weak self] edit, source, _, selection in
+            self?.applySourceEdits([edit], from: source, selection: selection) == true
+        }
         buffer.applyLanguageCompletion = { [weak self] range, insert, source, selection in
             guard let self, self.surface.editor.sourceSelection == selection else { return false }
             return self.apply(NativeSourceEdit(range: range, text: insert), from: source, table: false)
@@ -5412,6 +5429,11 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             return NativeSourceEditorState(identity: self.identity, sourceRevision: source,
                 selection: self.surface.sourceSelection, composing: self.surface.isComposingText,
                 editable: self.canEdit, attached: self.surface.editor.window != nil, selections: selections)
+        }
+        buffer.applyLineComment = { [weak self] edit, source, before, after in
+            guard let self, let buffer = self.buffer, self.surface.sourceSelection == before,
+                  let plan = lineCommentDraft(edit, path: buffer.file.path, source: source) else { return false }
+            return self.commitSourceDraft(plan, before: source, selection: after, session: nil)
         }
         buffer.applyCompletionDraft = { [weak self] draft, initial in
             guard let self, let buffer = self.buffer, self.canEdit, !self.surface.isComposingText,
