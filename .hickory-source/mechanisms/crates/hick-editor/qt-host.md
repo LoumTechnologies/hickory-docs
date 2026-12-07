@@ -66,9 +66,14 @@ public:
         QString inserted;
         std::vector<SourceReplacement> batch{};
         std::size_t caret = 0;
+        bool keyboard = false;
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
+    struct WorkspaceCaret { std::size_t offset; QRect rect; };
+    std::optional<WorkspaceCaret> workspaceCaret() const;
+    bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
+        const std::vector<SourceReplacement>& edits, std::size_t selected);
 
     struct SourceStyle {
         HickEditorRange range;
@@ -1931,6 +1936,16 @@ QScrollBar* Editor::documentScrollBar() const { return scroll_; }
 QScrollBar* Editor::longLineScrollBar() const { return longScroll_; }
 Editor::Selection Editor::sourceSelection() const { return selection(); }
 
+std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
+    if (installing_ || parked_ || repairSelection_ || control_->composing() ||
+        !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
+    const auto selected = selection();
+    if (selected.anchor != selected.caret) return std::nullopt;
+    const auto rect = control_->cursorRect();
+    if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
+    return WorkspaceCaret{selected.caret, rect};
+}
+
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }
 
 std::optional<QString> Editor::read(HickEditorRange range) const {
@@ -3114,7 +3129,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     if (base) {
         const auto generation = workspaceGeneration_;
         QMetaObject::invokeMethod(this, [this, generation,
-            edit = WorkspaceEdit{std::move(base), captureSource(), range, replacement}]() mutable {
+            edit = WorkspaceEdit{std::move(base), captureSource(), range, replacement, {}, 0, nativeKeyEdit_}]() mutable {
             if (generation != workspaceGeneration_) return;
             const auto receiver = workspaceEdit_;
             if (receiver) receiver(std::move(edit));
@@ -3125,6 +3140,46 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
 #endif
+    return true;
+}
+
+bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
+                                      const std::vector<SourceReplacement>& edits, std::size_t selected) {
+    const auto current = workspaceCaret();
+    if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
+        !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    const auto before = selection();
+    BatchEdit batch{{}, {}, before, {selected, selected}};
+    std::int64_t delta = 0;
+    std::size_t through = 0;
+    for (const auto& edit : edits) {
+        const auto [from, to] = edit.range;
+        if (from < through || from > to || !edit.text.isValidUtf16() || splitsCrlf(from) || splitsCrlf(to)) return false;
+        const auto old = read(edit.range);
+        if (!old) return false;
+        const auto start = std::size_t(std::int64_t(from) + delta);
+        const auto end = start + std::size_t(edit.text.size());
+        if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
+            !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
+        if (start < selected && selected < end) {
+            const auto at = qsizetype(selected - start);
+            if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+        }
+        batch.forward.push_back(edit);
+        batch.inverse.push_back({{start, end}, *old});
+        through = to;
+        delta = std::int64_t(end) - std::int64_t(to);
+    }
+    if (selected >= std::size_t(std::int64_t(through) + delta)) {
+        const auto at = std::size_t(std::int64_t(selected) - delta);
+        if (!read({at, at})) return false;
+    }
+    if (batch.forward.empty()) return reveal(selected);
+    QScopedValueRollback guard(installing_, true);
+    if (!writeBatch(batch.forward, batch.after)) return false;
+    const auto after = batch.after;
+    appendHistory(std::move(batch));
+    installNearSelection(after);
     return true;
 }
 
@@ -4100,6 +4155,54 @@ using hick_editor::Editor;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void verifyWorkspaceCompletion() {
+    const auto text = QStringLiteral("# café 🐝\r\nprice = book.pC\r\n");
+    const auto imported = QStringLiteral("from model import Book\r\n");
+    const auto chosen = QStringLiteral("priceCents");
+    const auto start = std::size_t(text.indexOf(QStringLiteral("pC")));
+    const auto caret = start + 2;
+    const auto finalCaret = start + std::size_t(imported.size() + chosen.size());
+    const auto result = (imported + text.left(qsizetype(start)) + chosen + text.mid(qsizetype(caret))).toUtf8();
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto *input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(caret), "Fixture caret could not be revealed.");
+    require(QTest::qWaitFor([&] { return editor.workspaceCaret().has_value(); }), "Fixture has no visible caret.");
+    const auto before = editor.captureSource();
+    std::vector<Editor::WorkspaceEdit> reported;
+    require(editor.onWorkspaceEdit([&](Editor::WorkspaceEdit edit) { reported.push_back(std::move(edit)); }),
+            "Fixture did not attach workspace edits.");
+    const auto geometry = input->geometry();
+    const std::vector<Editor::SourceReplacement> edits{{{0, 0}, imported}, {{start, caret}, chosen}};
+    require(editor.reveal(start) && !editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret),
+            "A held completion survived caret motion.");
+    require(editor.reveal(caret), "Fixture caret could not be restored.");
+    editor.textControl()->setReadOnly(true);
+    require(!editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret), "Read-only completion wrote source.");
+    editor.textControl()->setReadOnly(false);
+    const auto split = std::size_t(text.indexOf(QStringLiteral("🐝"))) + 1;
+    require(!editor.completeWorkspaceSource(before.get(), caret, edits, split + std::size_t(imported.size())),
+            "Completion placed the caret inside a surrogate pair.");
+    require(editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret), "Completion batch was refused.");
+    const auto exact = [&] {
+        return hick_editor_snapshot_equal_bytes(editor.captureSource().get(),
+            reinterpret_cast<const uint8_t*>(result.constData()), result.size());
+    };
+    require(exact() && editor.sourceSelection().caret == finalCaret && input->hasFocus() && input->geometry() == geometry,
+            "Completion changed native focus, geometry or the planned draft.");
+    require(!editor.completeWorkspaceSource(before.get(), finalCaret, edits, finalCaret), "Stale revision accepted a second edit.");
+    require(editor.undo() && !editor.canUndo() && editor.sourceSelection().caret == caret &&
+            hick_editor_snapshot_equal(editor.captureSource().get(), before.get()), "Undo did not restore the complete draft.");
+    require(editor.redo() && exact() && editor.sourceSelection().caret == finalCaret, "Redo did not restore the completion.");
+    require(QTest::qWaitFor([&] { return reported.size() == 3; }) && reported[0].batch.size() == 2 &&
+            reported[0].caret == finalCaret && reported[1].caret == caret && reported[2].caret == finalCaret,
+            "Workspace did not receive one exact batch per completion, Undo and Redo.");
+    std::puts("Verified Qt workspace completion batch, caret and revision guards, focus, and exact Undo/Redo.");
 }
 
 void verifyFind(const QByteArray& blazor) {
@@ -7915,6 +8018,10 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
+            verifyWorkspaceCompletion();
+            return 0;
+        }
 #ifdef HICK_EDITOR_QT_ROOMS
         if (args.size() == 5 && args.at(1) == QStringLiteral("--room-process")) {
             require(args.at(2) == QStringLiteral("first") || args.at(2) == QStringLiteral("second"), "Supply first or second as room actor");

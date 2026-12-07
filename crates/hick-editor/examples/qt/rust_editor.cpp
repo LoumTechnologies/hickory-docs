@@ -1447,6 +1447,16 @@ QScrollBar* Editor::documentScrollBar() const { return scroll_; }
 QScrollBar* Editor::longLineScrollBar() const { return longScroll_; }
 Editor::Selection Editor::sourceSelection() const { return selection(); }
 
+std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
+    if (installing_ || parked_ || repairSelection_ || control_->composing() ||
+        !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
+    const auto selected = selection();
+    if (selected.anchor != selected.caret) return std::nullopt;
+    const auto rect = control_->cursorRect();
+    if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
+    return WorkspaceCaret{selected.caret, rect};
+}
+
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }
 
 std::optional<QString> Editor::read(HickEditorRange range) const {
@@ -2675,7 +2685,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     if (base) {
         const auto generation = workspaceGeneration_;
         QMetaObject::invokeMethod(this, [this, generation,
-            edit = WorkspaceEdit{std::move(base), captureSource(), range, replacement}]() mutable {
+            edit = WorkspaceEdit{std::move(base), captureSource(), range, replacement, {}, 0, nativeKeyEdit_}]() mutable {
             if (generation != workspaceGeneration_) return;
             const auto receiver = workspaceEdit_;
             if (receiver) receiver(std::move(edit));
@@ -2686,6 +2696,46 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
 #endif
+    return true;
+}
+
+bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
+                                      const std::vector<SourceReplacement>& edits, std::size_t selected) {
+    const auto current = workspaceCaret();
+    if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
+        !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    const auto before = selection();
+    BatchEdit batch{{}, {}, before, {selected, selected}};
+    std::int64_t delta = 0;
+    std::size_t through = 0;
+    for (const auto& edit : edits) {
+        const auto [from, to] = edit.range;
+        if (from < through || from > to || !edit.text.isValidUtf16() || splitsCrlf(from) || splitsCrlf(to)) return false;
+        const auto old = read(edit.range);
+        if (!old) return false;
+        const auto start = std::size_t(std::int64_t(from) + delta);
+        const auto end = start + std::size_t(edit.text.size());
+        if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
+            !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
+        if (start < selected && selected < end) {
+            const auto at = qsizetype(selected - start);
+            if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+        }
+        batch.forward.push_back(edit);
+        batch.inverse.push_back({{start, end}, *old});
+        through = to;
+        delta = std::int64_t(end) - std::int64_t(to);
+    }
+    if (selected >= std::size_t(std::int64_t(through) + delta)) {
+        const auto at = std::size_t(std::int64_t(selected) - delta);
+        if (!read({at, at})) return false;
+    }
+    if (batch.forward.empty()) return reveal(selected);
+    QScopedValueRollback guard(installing_, true);
+    if (!writeBatch(batch.forward, batch.after)) return false;
+    const auto after = batch.after;
+    appendHistory(std::move(batch));
+    installNearSelection(after);
     return true;
 }
 

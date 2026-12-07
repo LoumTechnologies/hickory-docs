@@ -132,6 +132,12 @@ public sealed class HickoryEditor : UserControl
         public long Caret { get; init; }
     }
     public event Action<WorkspaceEdit>? WorkspaceSourceEdited;
+    public event Action<WorkspaceEdit, bool>? WorkspaceEditDelivered;
+    public event Action? WorkspaceCaretChanged;
+    public event Action? WorkspaceCaretInvalidated;
+    private Func<Keys, bool>? workspaceCaretKey;
+
+    public void SetWorkspaceCaretKeyHandler(Func<Keys, bool> handler) => workspaceCaretKey = handler;
     public long WorkspaceRevision { get; private set; }
 
     public byte[]? ReplicaStateVector() => IsDisposed ? null : buffer.StateVector();
@@ -147,9 +153,11 @@ public sealed class HickoryEditor : UserControl
         Controls.Add(input);
         Controls.Add(scroll);
 
-        input.ScrollObserved += ObserveScroll;
+        input.ScrollObserved += () => { ObserveScroll(); WorkspaceCaretChanged?.Invoke(); };
         input.TextChanged += (_, _) => Commit();
-        input.SelectionChanged += (_, _) => RefreshMarkdownViews();
+        input.SelectionChanged += (_, _) => { RefreshMarkdownViews(); WorkspaceCaretChanged?.Invoke(); };
+        input.GotFocus += (_, _) => WorkspaceCaretChanged?.Invoke();
+        input.LostFocus += (_, _) => WorkspaceCaretInvalidated?.Invoke();
         scroll.Scroll += (_, args) => Install(args.NewValue, Selection());
         input.HandleCreated += (_, _) => { RefreshViewport(); ScheduleMarkdown(); };
         input.SizeChanged += (_, _) => { RefreshViewport(); findPanel?.Place(); };
@@ -159,6 +167,29 @@ public sealed class HickoryEditor : UserControl
     }
 
     public long SourceLineCount => snapshot.Lines;
+
+    public (long Offset, Rectangle Bounds)? ReadWorkspaceCaret()
+    {
+        if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
+            parked is not null || pendingProjectionSelection is not null) return null;
+        var selected = Selection();
+        if (selected.Start != selected.End || input.SelectionLength != 0) return null;
+        var local = input.GetPositionFromCharIndex(input.SelectionStart);
+        var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
+        return input.ClientRectangle.IntersectsWith(bounds)
+            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size)) : null;
+    }
+
+    public void FocusWorkspaceSource() => input.Focus();
+
+    public bool CompleteWorkspaceSource(long revision, long caret, IReadOnlyList<ReplicaSourceEdit> edits, long selected)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceCaret()?.Offset != caret || input.ReadOnly || buffer.IsReplica ||
+            selected < 0 || edits.Count > EditorBuffer.Snapshot.MatchLimit) return false;
+        var batch = ReplacementBatch.Prepare(snapshot, edits);
+        if (batch is null || !batch.CanPlaceCaret(snapshot, selected)) return false;
+        return batch.Forward.Length == 0 ? RevealSourceOffset(selected) : ApplyReplacementBatch(snapshot, batch, selected);
+    }
 
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
     public void QueueWorkspaceSave(Action save)
@@ -1130,7 +1161,7 @@ public sealed class HickoryEditor : UserControl
             if (window.Text == after)
             {
                 PaintAuthorship();
-                PublishWorkspaceEdit(source, replacement);
+                PublishWorkspaceEdit(source, replacement, input.NativeTyping);
                 PublishReplicaUpdate(update);
                 return;
             }
@@ -1147,27 +1178,29 @@ public sealed class HickoryEditor : UserControl
             if (!IsDisposed && generation == revision)
                 Install(scroll.Value, restore, reveal: true);
         });
-        if (committed) PublishWorkspaceEdit(source, replacement);
+        if (committed) PublishWorkspaceEdit(source, replacement, input.NativeTyping);
         PublishReplicaUpdate(update);
     }
 
-    private void PublishWorkspaceEdit(SourceSpan source, string replacement)
+    private void PublishWorkspaceEdit(SourceSpan source, string replacement, bool keyboard = false)
     {
         if (buffer.IsReplica)
         {
             if (ReplicaSourceEdited is not null) PublishReplicaEdits([new(source.Start, source.End, replacement)]);
             return;
         }
-        PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, source.Start, source.End, replacement));
+        PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, source.Start, source.End, replacement), keyboard);
     }
 
-    private void PublishWorkspaceEdit(WorkspaceEdit edit)
+    private void PublishWorkspaceEdit(WorkspaceEdit edit, bool keyboard = false)
     {
-        if (WorkspaceSourceEdited is null) return;
+        if (WorkspaceSourceEdited is null && WorkspaceEditDelivered is null) return;
         var epoch = workspaceEpoch;
         BeginInvoke(() =>
         {
-            if (!IsDisposed && epoch == workspaceEpoch) WorkspaceSourceEdited?.Invoke(edit);
+            if (IsDisposed || epoch != workspaceEpoch) return;
+            WorkspaceSourceEdited?.Invoke(edit);
+            WorkspaceEditDelivered?.Invoke(edit, keyboard);
         });
     }
 
@@ -1239,7 +1272,7 @@ public sealed class HickoryEditor : UserControl
     private bool CanReplayHistory(bool undo) => !IsDisposed && !installing && !input.ReadOnly && !input.Composing &&
         (buffer.IsReplica ? buffer.CanReplay(undo) : history.Available(undo));
 
-    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch)
+    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch, long? completionCaret = null)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
@@ -1247,7 +1280,7 @@ public sealed class HickoryEditor : UserControl
         var before = Selection();
         if (!buffer.ReplaceMany(captured, batch.Forward, out var update)) return false;
         AdoptSourceChange();
-        var after = batch.MapSelection(before);
+        var after = completionCaret.HasValue ? new WindowSelection(completionCaret.Value, completionCaret.Value) : batch.MapSelection(before);
         after = after with {
             Start = snapshot.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
             End = snapshot.SplitsCrlf(after.End) ? after.End + 1 : after.End,
@@ -1449,6 +1482,7 @@ public sealed class HickoryEditor : UserControl
         private int measuredUnits;
         internal WindowSelection? CompositionSelection { get; private set; }
         internal bool Composing => CompositionSelection.HasValue;
+        internal bool NativeTyping { get; private set; }
         internal event Action? ScrollObserved;
 
         internal NativeText(HickoryEditor owner)
@@ -1601,6 +1635,7 @@ public sealed class HickoryEditor : UserControl
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
+            if (!owner.installing && owner.workspaceCaretKey?.Invoke(keys) == true) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -1684,6 +1719,7 @@ public sealed class HickoryEditor : UserControl
             const int paint = 0x000f;
             const int printClient = 0x0318;
             if (message.Msg is mouseDown or imeStart or imeComposition or 0x0008) pendingCharacter = null;
+            if (message.Msg is mouseDown or imeStart) owner.WorkspaceCaretInvalidated?.Invoke();
             if (!owner.installing && !Composing && !ReadOnly && message.Msg == imeStart)
             {
                 if (!owner.BeforeInput(pointer: false, direction: 0)) return;
@@ -1701,6 +1737,7 @@ public sealed class HickoryEditor : UserControl
                 {
                     CompositionSelection = null;
                     owner.FinishComposition();
+                    owner.WorkspaceCaretChanged?.Invoke();
                 }
                 return;
             }
@@ -1713,7 +1750,7 @@ public sealed class HickoryEditor : UserControl
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }
@@ -1743,7 +1780,11 @@ public sealed class HickoryEditor : UserControl
                     : message.Msg == keyDown && message.WParam == (int)Keys.Delete ? 1 : 0;
                 if (!owner.BeforeInput(message.Msg == mouseDown, direction)) return;
             }
-            base.WndProc(ref message);
+            var typing = NativeTyping;
+            NativeTyping = message.Msg == character && (message.WParam == 8 || !char.IsControl((char)(ushort)message.WParam));
+            try { base.WndProc(ref message); }
+            finally { NativeTyping = typing; }
+            if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
             if (owner.peerCarets.Count > 0 && IsHandleCreated && (message.Msg is paint or printClient))
             {

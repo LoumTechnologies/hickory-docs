@@ -1232,6 +1232,12 @@ public sealed class HickoryEditor : UserControl
         public long Caret { get; init; }
     }
     public event Action<WorkspaceEdit>? WorkspaceSourceEdited;
+    public event Action<WorkspaceEdit, bool>? WorkspaceEditDelivered;
+    public event Action? WorkspaceCaretChanged;
+    public event Action? WorkspaceCaretInvalidated;
+    private Func<Keys, bool>? workspaceCaretKey;
+
+    public void SetWorkspaceCaretKeyHandler(Func<Keys, bool> handler) => workspaceCaretKey = handler;
     public long WorkspaceRevision { get; private set; }
 
     public byte[]? ReplicaStateVector() => IsDisposed ? null : buffer.StateVector();
@@ -1247,9 +1253,11 @@ public sealed class HickoryEditor : UserControl
         Controls.Add(input);
         Controls.Add(scroll);
 
-        input.ScrollObserved += ObserveScroll;
+        input.ScrollObserved += () => { ObserveScroll(); WorkspaceCaretChanged?.Invoke(); };
         input.TextChanged += (_, _) => Commit();
-        input.SelectionChanged += (_, _) => RefreshMarkdownViews();
+        input.SelectionChanged += (_, _) => { RefreshMarkdownViews(); WorkspaceCaretChanged?.Invoke(); };
+        input.GotFocus += (_, _) => WorkspaceCaretChanged?.Invoke();
+        input.LostFocus += (_, _) => WorkspaceCaretInvalidated?.Invoke();
         scroll.Scroll += (_, args) => Install(args.NewValue, Selection());
         input.HandleCreated += (_, _) => { RefreshViewport(); ScheduleMarkdown(); };
         input.SizeChanged += (_, _) => { RefreshViewport(); findPanel?.Place(); };
@@ -1259,6 +1267,29 @@ public sealed class HickoryEditor : UserControl
     }
 
     public long SourceLineCount => snapshot.Lines;
+
+    public (long Offset, Rectangle Bounds)? ReadWorkspaceCaret()
+    {
+        if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
+            parked is not null || pendingProjectionSelection is not null) return null;
+        var selected = Selection();
+        if (selected.Start != selected.End || input.SelectionLength != 0) return null;
+        var local = input.GetPositionFromCharIndex(input.SelectionStart);
+        var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
+        return input.ClientRectangle.IntersectsWith(bounds)
+            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size)) : null;
+    }
+
+    public void FocusWorkspaceSource() => input.Focus();
+
+    public bool CompleteWorkspaceSource(long revision, long caret, IReadOnlyList<ReplicaSourceEdit> edits, long selected)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceCaret()?.Offset != caret || input.ReadOnly || buffer.IsReplica ||
+            selected < 0 || edits.Count > EditorBuffer.Snapshot.MatchLimit) return false;
+        var batch = ReplacementBatch.Prepare(snapshot, edits);
+        if (batch is null || !batch.CanPlaceCaret(snapshot, selected)) return false;
+        return batch.Forward.Length == 0 ? RevealSourceOffset(selected) : ApplyReplacementBatch(snapshot, batch, selected);
+    }
 
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
     public void QueueWorkspaceSave(Action save)
@@ -2716,7 +2747,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             if (window.Text == after)
             {
                 PaintAuthorship();
-                PublishWorkspaceEdit(source, replacement);
+                PublishWorkspaceEdit(source, replacement, input.NativeTyping);
                 PublishReplicaUpdate(update);
                 return;
             }
@@ -2733,27 +2764,29 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             if (!IsDisposed && generation == revision)
                 Install(scroll.Value, restore, reveal: true);
         });
-        if (committed) PublishWorkspaceEdit(source, replacement);
+        if (committed) PublishWorkspaceEdit(source, replacement, input.NativeTyping);
         PublishReplicaUpdate(update);
     }
 
-    private void PublishWorkspaceEdit(SourceSpan source, string replacement)
+    private void PublishWorkspaceEdit(SourceSpan source, string replacement, bool keyboard = false)
     {
         if (buffer.IsReplica)
         {
             if (ReplicaSourceEdited is not null) PublishReplicaEdits([new(source.Start, source.End, replacement)]);
             return;
         }
-        PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, source.Start, source.End, replacement));
+        PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, source.Start, source.End, replacement), keyboard);
     }
 
-    private void PublishWorkspaceEdit(WorkspaceEdit edit)
+    private void PublishWorkspaceEdit(WorkspaceEdit edit, bool keyboard = false)
     {
-        if (WorkspaceSourceEdited is null) return;
+        if (WorkspaceSourceEdited is null && WorkspaceEditDelivered is null) return;
         var epoch = workspaceEpoch;
         BeginInvoke(() =>
         {
-            if (!IsDisposed && epoch == workspaceEpoch) WorkspaceSourceEdited?.Invoke(edit);
+            if (IsDisposed || epoch != workspaceEpoch) return;
+            WorkspaceSourceEdited?.Invoke(edit);
+            WorkspaceEditDelivered?.Invoke(edit, keyboard);
         });
     }
 
@@ -2825,7 +2858,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
     private bool CanReplayHistory(bool undo) => !IsDisposed && !installing && !input.ReadOnly && !input.Composing &&
         (buffer.IsReplica ? buffer.CanReplay(undo) : history.Available(undo));
 
-    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch)
+    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch, long? completionCaret = null)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
@@ -2833,7 +2866,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         var before = Selection();
         if (!buffer.ReplaceMany(captured, batch.Forward, out var update)) return false;
         AdoptSourceChange();
-        var after = batch.MapSelection(before);
+        var after = completionCaret.HasValue ? new WindowSelection(completionCaret.Value, completionCaret.Value) : batch.MapSelection(before);
         after = after with {
             Start = snapshot.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
             End = snapshot.SplitsCrlf(after.End) ? after.End + 1 : after.End,
@@ -3030,24 +3063,54 @@ cursor only after Rust accepts the replacement.
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {
     internal static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, SourceSpan[] ranges, string text,
-        CancellationToken cancellation)
+        CancellationToken cancellation) => Prepare(source, ranges.Select(range => new ReplicaSourceEdit(range.Start, range.End, text)),
+            ranges.Length, cancellation);
+
+    internal static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits) =>
+        Prepare(source, edits, edits.Count, CancellationToken.None);
+
+    private static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, IEnumerable<ReplicaSourceEdit> edits,
+        int capacity, CancellationToken cancellation)
     {
-        var forward = new List<ReplicaSourceEdit>(ranges.Length);
-        var inverse = new List<ReplicaSourceEdit>(ranges.Length);
+        var forward = new List<ReplicaSourceEdit>(capacity);
+        var inverse = new List<ReplicaSourceEdit>(capacity);
         var delta = 0L;
-        foreach (var range in ranges)
+        var through = 0L;
+        foreach (var edit in edits)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (source.SplitsCrlf(range.Start) || source.SplitsCrlf(range.End) || source.Read(range) is not { } original)
+            if (edit.Start < through || edit.End < edit.Start || edit.End > source.Length || edit.Text is null ||
+                source.SplitsCrlf(edit.Start) || source.SplitsCrlf(edit.End) ||
+                source.Read(new SourceSpan(edit.Start, edit.End)) is not { } original)
                 return null;
-            if (original == text) continue;
-            var start = range.Start + delta;
-            var end = start + text.Length;
-            forward.Add(new(range.Start, range.End, text));
+            through = edit.End;
+            if (original == edit.Text) continue;
+            var start = edit.Start + delta;
+            var end = start + edit.Text.Length;
+            forward.Add(edit);
             inverse.Add(new(start, end, original));
-            delta = end - range.End;
+            delta = end - edit.End;
         }
         return new(forward.ToArray(), inverse.ToArray());
+    }
+
+    internal bool CanPlaceCaret(EditorBuffer.Snapshot source, long at)
+    {
+        var delta = 0L;
+        for (var index = 0; index < Forward.Length; index++)
+        {
+            var edit = Forward[index];
+            var range = Inverse[index];
+            if (at <= range.Start) break;
+            if (at < range.End)
+            {
+                var local = (int)(at - range.Start);
+                return !char.IsSurrogatePair(edit.Text[local - 1], edit.Text[local]);
+            }
+            delta = range.End - edit.End;
+        }
+        var original = at - delta;
+        return source.Read(new SourceSpan(original, original)) is not null;
     }
 
     internal WindowSelection MapSelection(WindowSelection before)
@@ -3165,6 +3228,7 @@ text back to the original source window in one transaction.
         private int measuredUnits;
         internal WindowSelection? CompositionSelection { get; private set; }
         internal bool Composing => CompositionSelection.HasValue;
+        internal bool NativeTyping { get; private set; }
         internal event Action? ScrollObserved;
 
         internal NativeText(HickoryEditor owner)
@@ -3317,6 +3381,7 @@ text back to the original source window in one transaction.
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
+            if (!owner.installing && owner.workspaceCaretKey?.Invoke(keys) == true) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -3400,6 +3465,7 @@ text back to the original source window in one transaction.
             const int paint = 0x000f;
             const int printClient = 0x0318;
             if (message.Msg is mouseDown or imeStart or imeComposition or 0x0008) pendingCharacter = null;
+            if (message.Msg is mouseDown or imeStart) owner.WorkspaceCaretInvalidated?.Invoke();
             if (!owner.installing && !Composing && !ReadOnly && message.Msg == imeStart)
             {
                 if (!owner.BeforeInput(pointer: false, direction: 0)) return;
@@ -3417,6 +3483,7 @@ text back to the original source window in one transaction.
                 {
                     CompositionSelection = null;
                     owner.FinishComposition();
+                    owner.WorkspaceCaretChanged?.Invoke();
                 }
                 return;
             }
@@ -3429,7 +3496,7 @@ text back to the original source window in one transaction.
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }
@@ -3459,7 +3526,11 @@ text back to the original source window in one transaction.
                     : message.Msg == keyDown && message.WParam == (int)Keys.Delete ? 1 : 0;
                 if (!owner.BeforeInput(message.Msg == mouseDown, direction)) return;
             }
-            base.WndProc(ref message);
+            var typing = NativeTyping;
+            NativeTyping = message.Msg == character && (message.WParam == 8 || !char.IsControl((char)(ushort)message.WParam));
+            try { base.WndProc(ref message); }
+            finally { NativeTyping = typing; }
+            if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
             if (owner.peerCarets.Count > 0 && IsHandleCreated && (message.Msg is paint or printClient))
             {

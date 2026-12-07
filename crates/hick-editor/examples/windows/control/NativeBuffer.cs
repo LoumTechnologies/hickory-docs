@@ -645,24 +645,54 @@ internal static class Native
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {
     internal static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, SourceSpan[] ranges, string text,
-        CancellationToken cancellation)
+        CancellationToken cancellation) => Prepare(source, ranges.Select(range => new ReplicaSourceEdit(range.Start, range.End, text)),
+            ranges.Length, cancellation);
+
+    internal static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits) =>
+        Prepare(source, edits, edits.Count, CancellationToken.None);
+
+    private static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, IEnumerable<ReplicaSourceEdit> edits,
+        int capacity, CancellationToken cancellation)
     {
-        var forward = new List<ReplicaSourceEdit>(ranges.Length);
-        var inverse = new List<ReplicaSourceEdit>(ranges.Length);
+        var forward = new List<ReplicaSourceEdit>(capacity);
+        var inverse = new List<ReplicaSourceEdit>(capacity);
         var delta = 0L;
-        foreach (var range in ranges)
+        var through = 0L;
+        foreach (var edit in edits)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (source.SplitsCrlf(range.Start) || source.SplitsCrlf(range.End) || source.Read(range) is not { } original)
+            if (edit.Start < through || edit.End < edit.Start || edit.End > source.Length || edit.Text is null ||
+                source.SplitsCrlf(edit.Start) || source.SplitsCrlf(edit.End) ||
+                source.Read(new SourceSpan(edit.Start, edit.End)) is not { } original)
                 return null;
-            if (original == text) continue;
-            var start = range.Start + delta;
-            var end = start + text.Length;
-            forward.Add(new(range.Start, range.End, text));
+            through = edit.End;
+            if (original == edit.Text) continue;
+            var start = edit.Start + delta;
+            var end = start + edit.Text.Length;
+            forward.Add(edit);
             inverse.Add(new(start, end, original));
-            delta = end - range.End;
+            delta = end - edit.End;
         }
         return new(forward.ToArray(), inverse.ToArray());
+    }
+
+    internal bool CanPlaceCaret(EditorBuffer.Snapshot source, long at)
+    {
+        var delta = 0L;
+        for (var index = 0; index < Forward.Length; index++)
+        {
+            var edit = Forward[index];
+            var range = Inverse[index];
+            if (at <= range.Start) break;
+            if (at < range.End)
+            {
+                var local = (int)(at - range.Start);
+                return !char.IsSurrogatePair(edit.Text[local - 1], edit.Text[local]);
+            }
+            delta = range.End - edit.End;
+        }
+        var original = at - delta;
+        return source.Read(new SourceSpan(original, original)) is not null;
     }
 
     internal WindowSelection MapSelection(WindowSelection before)

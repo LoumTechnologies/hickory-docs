@@ -31,12 +31,20 @@ internal sealed class NativeSourceBridge
         public TaskCompletionSource<bool>? PendingAdmission { get; set; }
         public int AdmissionTicket { get; set; }
         public int Revision { get; set; }
+        public long DeliveredRevision { get; set; }
+        public long? LanguageCaret { get; set; }
+        public long LanguageRevision { get; set; } = -1;
+        public int LanguageSequence { get; set; }
+        public bool LanguageQueued { get; set; }
+        public bool OfferRequested { get; set; }
+        public bool ChoicePending { get; set; }
+        public CaretLanguagePopup? Popup { get; set; }
     }
 
     private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
         string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
         int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow,
-        long[][]? Ranges);
+        long[][]? Ranges, int Sequence);
 
     public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
 
@@ -74,7 +82,7 @@ internal sealed class NativeSourceBridge
         }
         if (!panes.TryGetValue(message.Id, out var pane) || pane.Page != message.Page)
         {
-            if (message.Operation == "replace") Reply(message, false);
+            if (message.Operation is "replace" or "applyCompletion") Reply(message, false);
             if (message.Operation == "close" && pendingOpens.TryGetValue(message.Id, out var pending) && pending.Page == message.Page)
             {
                 pendingOpens.Remove(message.Id);
@@ -85,11 +93,19 @@ internal sealed class NativeSourceBridge
         switch (message.Operation)
         {
             case "replace":
-                Reply(message, message.Text is { } source &&
-                    pane.Editor.SynchronizeWorkspaceSource(message.Revision, source, message.Caret));
+                var replaced = message.Text is { } source &&
+                    pane.Editor.SynchronizeWorkspaceSource(message.Revision, source, message.Caret);
+                if (replaced)
+                {
+                    pane.DeliveredRevision = pane.Editor.WorkspaceRevision;
+                    DismissCaret(message.Id, pane);
+                    QueueCaret(message.Id, pane);
+                }
+                Reply(message, replaced);
                 break;
             case "place":
                 Place(pane.Editor, message);
+                PlaceCaretPopup(pane);
                 break;
             case "readOnly":
                 if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
@@ -101,6 +117,19 @@ internal sealed class NativeSourceBridge
                 break;
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
+                break;
+            case "requestCompletion":
+                if (pane.Room is null && pane.Editor.Visible && !pane.Editor.ReadOnly)
+                {
+                    pane.Editor.FocusWorkspaceSource();
+                    ReportCaret(message.Id, pane, "explicit");
+                }
+                break;
+            case "caretLanguage":
+                PresentCaretLanguage(message, pane);
+                break;
+            case "applyCompletion":
+                Reply(message, ApplyCaretCompletion(message, pane));
                 break;
             case "admitRoom":
                 if (pane.AdmissionTicket == message.Admission) pane.PendingAdmission?.TrySetResult(message.Allow);
@@ -186,14 +215,22 @@ internal sealed class NativeSourceBridge
         var pane = new Pane(message.Page, editor);
         panes.Add(message.Id, pane);
         if (!live)
-            editor.WorkspaceSourceEdited += edit =>
+        {
+            editor.WorkspaceCaretChanged += () => QueueCaret(message.Id, pane);
+            editor.WorkspaceCaretInvalidated += () => DismissCaret(message.Id, pane);
+            editor.SetWorkspaceCaretKeyHandler(keys => HandleCaretKey(message.Id, pane, keys));
+            editor.WorkspaceEditDelivered += (edit, keyboard) =>
             {
                 if (edit.Batch is { } edits)
                     Post(new { channel = Channel, kind = "batchEdit", message.Page, message.Id, edit.BaseRevision, edits, edit.Caret });
                 else
                     Post(new { channel = Channel, kind = "edit", message.Page, message.Id,
                         edit.BaseRevision, edit.Start, edit.End, edit.Text });
+                pane.DeliveredRevision = edit.BaseRevision + 1;
+                if (editor.WorkspaceRevision == pane.DeliveredRevision)
+                    ReportCaret(message.Id, pane, keyboard ? "typed" : "caret", edit.Text);
             };
+        }
         var wrapping = Environment.GetEnvironmentVariable("HICKORY_RUST_WRAP");
         if (wrapping == "code") editor.SetSoftWrap(SoftWrap.Code);
         if (wrapping == "prose") editor.SetSoftWrap(SoftWrap.Prose);
@@ -208,6 +245,288 @@ internal sealed class NativeSourceBridge
             _ = RunRoom(message, pane);
         }
         return true;
+    }
+
+    private sealed record CaretRow(string Label, string Detail, string Info);
+    private sealed record CaretHint(string Label, int[]? Active);
+    private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint);
+    private sealed record CompletionEdit(long From, long To, string Text);
+
+    private sealed class CaretLanguagePopup : Panel
+    {
+        private readonly PassiveList offers;
+        private readonly PassiveText signature = new()
+        {
+            AccessibleName = "Call signature", ReadOnly = true, ScrollBars = RichTextBoxScrollBars.None,
+            TabStop = false, BorderStyle = BorderStyle.None,
+        };
+        private readonly Label documentation = new() { AutoEllipsis = true };
+        private CaretRow[] rows = [];
+
+        public CaretLanguagePopup(HickoryEditor editor, Action<int> choose)
+        {
+            Visible = false;
+            BorderStyle = BorderStyle.FixedSingle;
+            SetStyle(ControlStyles.Selectable, false);
+            BackColor = SystemColors.Window;
+            ForeColor = SystemColors.WindowText;
+            offers = new PassiveList(choose) { AccessibleName = "Completions", IntegralHeight = false, TabStop = false };
+            Controls.AddRange([signature, offers, documentation]);
+            editor.Controls.Add(this);
+            offers.SelectedIndexChanged += (_, _) => UpdateDocumentation();
+        }
+
+        public void Present(CaretReading reading)
+        {
+            var next = reading.Rows ?? [];
+            if (!rows.SequenceEqual(next))
+            {
+                var previous = offers.SelectedIndex;
+                rows = next;
+                offers.BeginUpdate();
+                try
+                {
+                    offers.Items.Clear();
+                    foreach (var row in rows)
+                        offers.Items.Add(string.IsNullOrEmpty(row.Detail) ? row.Label : row.Label + "  " + row.Detail);
+                    if (rows.Length > 0) offers.SelectedIndex = Math.Clamp(previous, 0, rows.Length - 1);
+                }
+                finally { offers.EndUpdate(); }
+            }
+            offers.Visible = rows.Length > 0;
+            UpdateDocumentation();
+
+            signature.Clear();
+            signature.Text = reading.Hint?.Label ?? "";
+            signature.SelectAll();
+            signature.SelectionFont = signature.Font;
+            signature.Select(0, 0);
+            if (reading.Hint?.Active is [var start, var end] && start >= 0 && end > start && end <= signature.TextLength)
+            {
+                signature.Select(start, end - start);
+                using var emphasis = new Font(signature.Font, FontStyle.Bold);
+                signature.SelectionFont = emphasis;
+                signature.Select(0, 0);
+            }
+            signature.BackColor = BackColor;
+        }
+
+        private void UpdateDocumentation()
+        {
+            var index = offers.SelectedIndex;
+            documentation.Text = Contains(index) ? rows[index].Info : "";
+        }
+
+        public int Index => offers.SelectedIndex;
+        public bool Contains(int index) => index >= 0 && index < rows.Length;
+        public void MoveSelection(int step) => offers.SelectedIndex = (Index + step + rows.Length) % rows.Length;
+
+        public void Place(Rectangle caret)
+        {
+            var area = Parent!.ClientSize;
+            if (area.Width < 40 || area.Height < 40 || rows.Length == 0 && signature.TextLength == 0) { Hide(); return; }
+            var inset = 5 * DeviceDpi / 96;
+            var width = Math.Min(360 * DeviceDpi / 96, area.Width);
+            var bodyWidth = width - 2 * inset;
+            var top = inset;
+            if (signature.TextLength > 0)
+            {
+                var measured = TextRenderer.MeasureText(signature.Text, signature.Font, new Size(bodyWidth, 0), TextFormatFlags.WordBreak);
+                var height = Math.Min(measured.Height + 5, Font.Height * 3);
+                signature.SetBounds(inset, top, bodyWidth, height);
+                top += height + inset;
+            }
+            signature.Visible = signature.TextLength > 0;
+            if (rows.Length > 0)
+            {
+                var height = Math.Min(6, rows.Length) * offers.ItemHeight + 3;
+                offers.SetBounds(inset, top, bodyWidth, height);
+                top += height + inset;
+            }
+            offers.Visible = rows.Length > 0;
+            documentation.Visible = !string.IsNullOrWhiteSpace(documentation.Text);
+            if (documentation.Visible)
+            {
+                var measured = TextRenderer.MeasureText(documentation.Text, documentation.Font, new Size(bodyWidth, 0), TextFormatFlags.WordBreak);
+                var height = Math.Min(measured.Height + 4, Font.Height * 4);
+                documentation.SetBounds(inset, top, bodyWidth, height);
+                top += height + inset;
+            }
+            var bounded = Math.Min(top + 2, area.Height);
+            var below = caret.Bottom + 1;
+            var preferred = below + bounded <= area.Height ? below : caret.Top - bounded;
+            SetBounds(Math.Clamp(caret.Left, 0, area.Width - width), Math.Clamp(preferred, 0, area.Height - bounded), width, bounded);
+            BringToFront();
+            Show();
+        }
+
+        private sealed class PassiveList : ListBox
+        {
+            private readonly Action<int> choose;
+
+            public PassiveList(Action<int> choose)
+            {
+                this.choose = choose;
+                SetStyle(ControlStyles.Selectable, false);
+            }
+            protected override void WndProc(ref Message message)
+            {
+                if (message.Msg == 0x0201) // WM_LBUTTONDOWN
+                {
+                    var packed = (int)message.LParam;
+                    var index = IndexFromPoint(new Point((short)packed, (short)(packed >> 16)));
+                    if (index >= 0) choose(index);
+                    return;
+                }
+                base.WndProc(ref message);
+            }
+        }
+
+        private sealed class PassiveText : RichTextBox
+        {
+            public PassiveText() => SetStyle(ControlStyles.Selectable, false);
+            protected override void WndProc(ref Message message)
+            {
+                if (message.Msg != 0x0201) base.WndProc(ref message);
+            }
+        }
+    }
+
+    private bool CurrentCaret(Pane pane, long revision, int sequence) =>
+        pane.Room is null && pane.DeliveredRevision == revision && pane.Editor.WorkspaceRevision == revision &&
+        pane.LanguageRevision == revision && pane.LanguageSequence == sequence && pane.LanguageCaret is long caret &&
+        pane.Editor.ReadWorkspaceCaret()?.Offset == caret;
+
+    private static void PlaceCaretPopup(Pane pane)
+    {
+        if (pane.Popup is null) return;
+        if (pane.Editor.ReadWorkspaceCaret() is { } native && native.Offset == pane.LanguageCaret &&
+            pane.LanguageRevision == pane.Editor.WorkspaceRevision)
+            pane.Popup.Place(native.Bounds);
+        else
+            pane.Popup.Hide();
+    }
+
+    private void DismissCaret(Guid id, Pane pane)
+    {
+        pane.Popup?.Hide();
+        if (pane.LanguageCaret is null) return;
+        pane.LanguageCaret = null;
+        pane.ChoicePending = pane.OfferRequested = false;
+        Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
+            revision = pane.Editor.WorkspaceRevision, sequence = ++pane.LanguageSequence, caret = -1, reason = "dismiss", typed = "" });
+    }
+
+    private void QueueCaret(Guid id, Pane pane)
+    {
+        if (pane.LanguageQueued || !pane.Editor.IsHandleCreated || pane.Editor.IsDisposed) return;
+        pane.LanguageQueued = true;
+        pane.Editor.BeginInvoke(() =>
+        {
+            pane.LanguageQueued = false;
+            if (panes.TryGetValue(id, out var current) && current == pane) ReportCaret(id, pane);
+        });
+    }
+
+    private void ReportCaret(Guid id, Pane pane, string reason = "caret", string typed = "")
+    {
+        if (pane.Editor.WorkspaceRevision != pane.DeliveredRevision) return;
+        if (pane.Editor.ReadWorkspaceCaret() is not { } native) { DismissCaret(id, pane); return; }
+        var revision = pane.Editor.WorkspaceRevision;
+        if (reason == "caret" && pane.LanguageCaret == native.Offset && pane.LanguageRevision == revision)
+        {
+            PlaceCaretPopup(pane);
+            return;
+        }
+        if (pane.Popup is { } popup)
+        {
+            popup.Present(new(null, null));
+            popup.Hide();
+        }
+        pane.LanguageCaret = native.Offset;
+        pane.LanguageRevision = revision;
+        pane.ChoicePending = false;
+        pane.OfferRequested = reason != "caret";
+        Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
+            revision, sequence = ++pane.LanguageSequence, caret = native.Offset, reason, typed });
+    }
+
+    private void PresentCaretLanguage(Request request, Pane pane)
+    {
+        if (request.Text is not { Length: <= 1_048_576 } content || !CurrentCaret(pane, request.Revision, request.Sequence)) return;
+        CaretReading? reading;
+        try { reading = JsonSerializer.Deserialize<CaretReading>(content, Json); }
+        catch (JsonException) { return; }
+        if (reading is null || reading.Rows is { Length: > 160 } || reading.Rows?.Any(row => row?.Label is null) == true) return;
+        pane.Popup ??= new CaretLanguagePopup(pane.Editor, index => ChooseCaretRow(request.Id, pane, index, insert: true));
+        pane.Popup.Present(reading);
+        PlaceCaretPopup(pane);
+    }
+
+    private void ChooseCaretRow(Guid id, Pane pane, int index, bool insert)
+    {
+        var revision = pane.Editor.WorkspaceRevision;
+        var sequence = pane.LanguageSequence;
+        if (pane.Popup is not { } popup || !popup.Contains(index) || pane.ChoicePending || pane.Editor.ReadOnly ||
+            !CurrentCaret(pane, revision, sequence)) return;
+        pane.ChoicePending = true;
+        popup.Present(new(null, null));
+        popup.Hide();
+        Post(new { channel = Channel, kind = "completionChosen", pane.Page, id, revision, sequence, index, insert });
+    }
+
+    private bool ApplyCaretCompletion(Request request, Pane pane)
+    {
+        if (!pane.ChoicePending || request.Text is not { Length: <= 8_388_608 } content ||
+            !CurrentCaret(pane, request.Revision, request.Sequence)) return false;
+        pane.ChoicePending = false;
+        CompletionEdit[]? edits;
+        try { edits = JsonSerializer.Deserialize<CompletionEdit[]>(content, Json); }
+        catch (JsonException) { return false; }
+        if (edits is null || edits.Length > 10_000 || edits.Any(edit => edit?.Text is null)) return false;
+        if (!pane.Editor.CompleteWorkspaceSource(request.Revision, pane.LanguageCaret!.Value,
+            edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), request.Caret)) return false;
+        DismissCaret(request.Id, pane);
+        QueueCaret(request.Id, pane);
+        return true;
+    }
+
+    private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
+    {
+        if (keys == (Keys.Control | Keys.Space))
+        {
+            if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
+            ReportCaret(id, pane, "explicit");
+            return true;
+        }
+        if (keys == Keys.Escape && (pane.OfferRequested || pane.Popup?.Visible == true))
+        {
+            DismissCaret(id, pane);
+            return true;
+        }
+        if (pane.Popup is { Visible: true } popup && popup.Contains(popup.Index) &&
+            CurrentCaret(pane, pane.Editor.WorkspaceRevision, pane.LanguageSequence))
+        {
+            if (keys is Keys.Up or Keys.Down)
+            {
+                popup.MoveSelection(keys == Keys.Down ? 1 : -1);
+                PlaceCaretPopup(pane);
+                Post(new { channel = Channel, kind = "completionSelected", pane.Page, id,
+                    revision = pane.Editor.WorkspaceRevision, sequence = pane.LanguageSequence, index = popup.Index });
+                return true;
+            }
+            if (keys is Keys.Tab or Keys.Enter)
+            {
+                ChooseCaretRow(id, pane, popup.Index, insert: keys == Keys.Enter);
+                return true;
+            }
+        }
+        if ((keys & Keys.KeyCode) is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown)
+        {
+            DismissCaret(id, pane);
+            QueueCaret(id, pane);
+        }
+        return false;
     }
 
     private async Task RunRoom(Request message, Pane pane)
@@ -311,11 +630,15 @@ internal sealed class NativeSourceBridge
               emit: (...args) => listeners.forEach(listener => listener(...args)) };
           }
           const sourceEdited = signal(), sourceBatchEdited = signal(), saveRequested = signal(),
+            caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
           transport.addEventListener('message', ({data}) => {
             if (data?.channel !== channel || data.page !== page) return;
             if (data.kind === 'edit') sourceEdited.emit(data.id, data.baseRevision, data.start, data.end, data.text);
             if (data.kind === 'batchEdit') sourceBatchEdited.emit(data.id, data.baseRevision, data.edits, data.caret);
+            if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
+            if (data.kind === 'completionSelected') caretCompletionSelected.emit(data.id, data.revision, data.sequence, data.index);
+            if (data.kind === 'completionChosen') caretCompletionChosen.emit(data.id, data.revision, data.sequence, data.index, data.insert);
             if (data.kind === 'save') saveRequested.emit(data.id);
             if (data.kind === 'roomEdit') roomEdited.emit(data.id, data.revision, data.edits);
             if (data.kind === 'roomAdmission') roomAdmission.emit(data.id, data.admission);
@@ -336,6 +659,7 @@ internal sealed class NativeSourceBridge
             }
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, saveRequested, roomEdited, roomAdmission, roomState,
+            caretLanguageChanged, caretCompletionSelected, caretCompletionChosen,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
             openPane: (id, text, caret, readOnly, markdown, done) => send('open', id, {text, caret, readOnly, markdown}, done),
@@ -346,6 +670,9 @@ internal sealed class NativeSourceBridge
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             openFind: id => send('find', id),
+            requestCaretCompletion: id => send('requestCompletion', id),
+            presentCaretLanguage: (id, revision, sequence, text) => send('caretLanguage', id, {revision, sequence, text}),
+            applyCaretCompletion: (id, revision, sequence, text, caret, done) => send('applyCompletion', id, {revision, sequence, text, caret}, done),
             closePane: id => send('close', id)
           });
         })();

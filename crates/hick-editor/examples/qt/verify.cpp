@@ -56,6 +56,54 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void verifyWorkspaceCompletion() {
+    const auto text = QStringLiteral("# café 🐝\r\nprice = book.pC\r\n");
+    const auto imported = QStringLiteral("from model import Book\r\n");
+    const auto chosen = QStringLiteral("priceCents");
+    const auto start = std::size_t(text.indexOf(QStringLiteral("pC")));
+    const auto caret = start + 2;
+    const auto finalCaret = start + std::size_t(imported.size() + chosen.size());
+    const auto result = (imported + text.left(qsizetype(start)) + chosen + text.mid(qsizetype(caret))).toUtf8();
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto *input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(caret), "Fixture caret could not be revealed.");
+    require(QTest::qWaitFor([&] { return editor.workspaceCaret().has_value(); }), "Fixture has no visible caret.");
+    const auto before = editor.captureSource();
+    std::vector<Editor::WorkspaceEdit> reported;
+    require(editor.onWorkspaceEdit([&](Editor::WorkspaceEdit edit) { reported.push_back(std::move(edit)); }),
+            "Fixture did not attach workspace edits.");
+    const auto geometry = input->geometry();
+    const std::vector<Editor::SourceReplacement> edits{{{0, 0}, imported}, {{start, caret}, chosen}};
+    require(editor.reveal(start) && !editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret),
+            "A held completion survived caret motion.");
+    require(editor.reveal(caret), "Fixture caret could not be restored.");
+    editor.textControl()->setReadOnly(true);
+    require(!editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret), "Read-only completion wrote source.");
+    editor.textControl()->setReadOnly(false);
+    const auto split = std::size_t(text.indexOf(QStringLiteral("🐝"))) + 1;
+    require(!editor.completeWorkspaceSource(before.get(), caret, edits, split + std::size_t(imported.size())),
+            "Completion placed the caret inside a surrogate pair.");
+    require(editor.completeWorkspaceSource(before.get(), caret, edits, finalCaret), "Completion batch was refused.");
+    const auto exact = [&] {
+        return hick_editor_snapshot_equal_bytes(editor.captureSource().get(),
+            reinterpret_cast<const uint8_t*>(result.constData()), result.size());
+    };
+    require(exact() && editor.sourceSelection().caret == finalCaret && input->hasFocus() && input->geometry() == geometry,
+            "Completion changed native focus, geometry or the planned draft.");
+    require(!editor.completeWorkspaceSource(before.get(), finalCaret, edits, finalCaret), "Stale revision accepted a second edit.");
+    require(editor.undo() && !editor.canUndo() && editor.sourceSelection().caret == caret &&
+            hick_editor_snapshot_equal(editor.captureSource().get(), before.get()), "Undo did not restore the complete draft.");
+    require(editor.redo() && exact() && editor.sourceSelection().caret == finalCaret, "Redo did not restore the completion.");
+    require(QTest::qWaitFor([&] { return reported.size() == 3; }) && reported[0].batch.size() == 2 &&
+            reported[0].caret == finalCaret && reported[1].caret == caret && reported[2].caret == finalCaret,
+            "Workspace did not receive one exact batch per completion, Undo and Redo.");
+    std::puts("Verified Qt workspace completion batch, caret and revision guards, focus, and exact Undo/Redo.");
+}
+
 void verifyFind(const QByteArray& blazor) {
     const auto boundary = QByteArray(65'534, 'x');
     const auto needle = QStringLiteral("🐝Marker");
@@ -3200,6 +3248,10 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
+            verifyWorkspaceCompletion();
+            return 0;
+        }
 #ifdef HICK_EDITOR_QT_ROOMS
         if (args.size() == 5 && args.at(1) == QStringLiteral("--room-process")) {
             require(args.at(2) == QStringLiteral("first") || args.at(2) == QStringLiteral("second"), "Supply first or second as room actor");

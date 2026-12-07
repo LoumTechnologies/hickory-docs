@@ -51,9 +51,14 @@ public:
         QString inserted;
         std::vector<SourceReplacement> batch{};
         std::size_t caret = 0;
+        bool keyboard = false;
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
+    struct WorkspaceCaret { std::size_t offset; QRect rect; };
+    std::optional<WorkspaceCaret> workspaceCaret() const;
+    bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
+        const std::vector<SourceReplacement>& edits, std::size_t selected);
 
     struct SourceStyle {
         HickEditorRange range;

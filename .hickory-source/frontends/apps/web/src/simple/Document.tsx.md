@@ -509,6 +509,7 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
   };
 }
 export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|EverydayCommand) {
+  if (command === "tools" && openDesktopCompletion.get(buffer)?.()) return true;
   const rust = currentRustSource(buffer);
   if (rust) {
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
@@ -1515,6 +1516,14 @@ type DesktopSignal<A extends unknown[]> = {
   connect(listener: (...args: A) => void): void;
   disconnect(listener: (...args: A) => void): void;
 };
+type DesktopLanguageBridge = {
+  caretLanguageChanged: DesktopSignal<[string, number, number, number, string, string]>;
+  caretCompletionSelected: DesktopSignal<[string, number, number, number]>;
+  caretCompletionChosen: DesktopSignal<[string, number, number, number, boolean]>;
+  presentCaretLanguage(id: string, revision: number, sequence: number, content: string): void;
+  applyCaretCompletion(id: string, revision: number, sequence: number, edits: string, selection: number,
+    done: (accepted: boolean) => void): void;
+};
 type DesktopSourceBridge = {
   openPane(id: string, source: string, caret: number, readOnly: boolean, markdown: boolean, done: (accepted: boolean) => void): void;
   replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
@@ -1522,12 +1531,13 @@ type DesktopSourceBridge = {
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   openFind?(id: string): void;
+  requestCaretCompletion?(id: string): void;
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
   sourceSelectionChanged?: DesktopSignal<[string, number, number, number]>;
   saveRequested: DesktopSignal<[string]>;
-};
+} & Partial<DesktopLanguageBridge>;
 type DesktopRoomBridge = DesktopSourceBridge & {
   collaboration: true;
   openRoomPane(id: string, document: string, source: string, caret: number, done: (accepted: boolean) => void): void;
@@ -1538,6 +1548,7 @@ type DesktopRoomBridge = DesktopSourceBridge & {
 };
 const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
 const openDesktopFind = new WeakMap<Buffer, () => boolean>();
+const openDesktopCompletion = new WeakMap<Buffer, () => boolean>();
 
 function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () => boolean, caret: number) {
   const { file, namespace, saveGuard, base } = buffer;
@@ -1694,6 +1705,9 @@ const desktopSource = typeof window === "undefined" ? undefined : (() => {
 
 function DesktopSourcePane(props: WorkspaceDocumentProps) {
   const { buffer, current } = props;
+  const language = useSimpleLanguage(buffer);
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const authorship = useRef(props.authorship);
   authorship.current = props.authorship;
   const lease = useRef(current);
@@ -1846,13 +1860,18 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       bridge.sourceSelectionChanged?.connect(selected);
       bridge.saveRequested.connect(save);
       const unsubscribe = buffer.subscribe(synchronize);
-      refresh.current = synchronize;
+      const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, () =>
+        opened && !disposed && !conflict && !pending && buffer.text === text && lease.current?.() !== false
+          ? { revision, text, writable: allowed() && !buffer.saving } : undefined);
+      const update = () => { synchronize(); caretLanguage?.refresh(); };
+      refresh.current = update;
       const observer = new ResizeObserver(place);
       disconnect = () => {
         observer.disconnect();
         window.removeEventListener("scroll", place, true);
         unsubscribe();
-        if (refresh.current === synchronize) refresh.current = undefined;
+        if (refresh.current === update) refresh.current = undefined;
+        caretLanguage?.dispose();
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
         bridge.sourceSelectionChanged?.disconnect(selected);
@@ -1869,6 +1888,15 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         place();
         synchronize();
         if (bridge.openFind) attachFind(() => { bridge.openFind?.(id); return true; });
+        if (bridge.requestCaretCompletion) {
+          const action = () => !disposed && opened && !conflict && (bridge.requestCaretCompletion?.(id), true);
+          openDesktopCompletion.set(buffer, action);
+          const cleanup = disconnect;
+          disconnect = () => {
+            if (openDesktopCompletion.get(buffer) === action) openDesktopCompletion.delete(buffer);
+            cleanup();
+          };
+        }
         setState("ready");
       });
     }).catch(() => { if (!disposed) setState("fallback"); });
@@ -5071,7 +5099,171 @@ export {};
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-<ui:file path="apps/web/src/simple/Document.tsx"><ui:paste select="#simple-browser-semantic-locations"/><ui:paste select="#simple-browser-rust-source"/><ui:paste select="#simple-browser-rust-caret-language"/><ui:paste select="#simple-browser-rust-link-fields"/><ui:paste select="#simple-browser-rust-provider-offers"/><ui:paste select="#simple-browser-rust-completion-input"/><ui:paste select="#simple-browser-rust-inline-language"/><ui:paste select="#simple-browser-rust-delimiters"/><ui:paste select="#simple-browser-rust-document-body"/><ui:paste select="#simple-browser-rust-find"/><ui:paste select="#simple-1a4a59fc95-0"/><ui:paste select="#simple-document-minimap"/></ui:file>
+## Bind desktop language offers to a native caret
+
+The native source control covers the workspace WebView. Keep provider requests
+in the workspace and draw their results in the native control. A source revision
+identifies the delivered draft. A separate caret sequence invalidates pending
+work on movement, dismissal and focus loss without changing that draft.
+Fetch signature help independently of completion. After resolving a choice,
+pass the guarded edit plan back to the native history as a single batch.
+Resolve documentation for the highlighted row with its original provider token.
+Only acceptance binds the editor's snippet context and can request clipboard
+values. Preview replies cannot replace a different row's documentation.
+
+<ui:copy id="simple-desktop-caret-language">
+function attachDesktopCaretLanguage(
+  bridge: DesktopSourceBridge, id: string, buffer: Buffer,
+  readLanguage: () => ReturnType<typeof useSimpleLanguage>,
+  readSource: () => { revision: number; text: string; writable: boolean } | undefined,
+) {
+  const { caretLanguageChanged, caretCompletionChosen, presentCaretLanguage, applyCaretCompletion } = bridge;
+  if (!caretLanguageChanged || !caretCompletionChosen || !presentCaretLanguage || !applyCaretCompletion) return;
+  const present = presentCaretLanguage.bind(bridge);
+  const apply = applyCaretCompletion.bind(bridge);
+  let disposed = false;
+  let observed: { revision: number; sequence: number; caret: number; reason: string; typed: string } | undefined;
+  let active: { observation: typeof observed; provider: unknown; ready: boolean; writable: boolean; revision?: number } | undefined;
+  let choose: ((index: number, insert: boolean) => void) | undefined;
+  let inspect: ((index: number) => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function refresh() {
+    const observation = observed;
+    const source = readSource(), language = readLanguage(), provider = language.client;
+    const ready = !!source && !!provider && language.ready && sameDocumentUri(language.uri, documentUri(buffer.file.path));
+    const writable = source?.writable === true;
+    if (active && active.observation === observation && active.provider === provider &&
+      active.ready === ready && active.writable === writable && active.revision === source?.revision) return;
+    const ticket = { observation, provider, ready, writable, revision: source?.revision };
+    active = ticket;
+    clearTimeout(timer);
+    choose = undefined;
+    inspect = undefined;
+    if (!observation || !source || source.revision !== observation.revision) return;
+    const { revision, sequence, caret, reason, typed } = observation;
+    present(id, revision, sequence, "{}");
+    if (!ready || !provider || caret < 0 || caret > source.text.length || reason === "dismiss" ||
+      beforeSplitScalar(source.text, caret) !== caret || (source.text[caret - 1] === "\r" && source.text[caret] === "\n")) return;
+    const { text } = source;
+    const { uri } = language;
+    const { file, namespace, sourceRevision } = buffer;
+    const current = () => !disposed && active === ticket && readSource()?.revision === revision &&
+      buffer.file === file && buffer.namespace === namespace && buffer.sourceRevision === sourceRevision &&
+      buffer.text === text && readLanguage().client === provider && readLanguage().uri === uri && readLanguage().ready;
+    const word = sourceIdentifierPrefix(text, caret);
+    const trigger = reason === "typed" ? providerCompletionTrigger(provider, typed) : undefined;
+    const shouldComplete = writable && word && (reason === "explicit" || reason === "typed" && (!!word.text || !!trigger));
+    const position = utf16ToPosition(text, caret);
+    let rows: { label: string; detail: string; info: string }[] = [];
+    let hint: { label: string; active?: [number, number] } | undefined;
+    const publish = () => { if (current()) present(id, revision, sequence, JSON.stringify({ rows, hint })); };
+    const canInspect = provider.serverCapabilities?.completionProvider?.resolveProvider === true;
+    const resolve = async (item: CompletionItem) =>
+      await provider.request("completionItem/resolve", { ...item, textDocument: { uri } }) as CompletionItem;
+    const row = (item: CompletionItem, label = item.label) => {
+      const { detail, info } = completionPresentation(item);
+      return { label: label.slice(0, 512), detail: detail.slice(0, 512), info: info.slice(0, 4096) };
+    };
+
+    async function readCompletions(from: number, prefix: string) {
+      const context = trigger ? { triggerKind: 2 as const, triggerCharacter: trigger } : { triggerKind: 1 as const };
+      const request = () => provider!.completion(uri, position, context, supportedSnippetTransformPrograms).catch(() => []);
+      let offered = await request();
+      if (!current()) return;
+      if (!offered.length && (trigger || reason === "explicit")) {
+        await new Promise(resolve => setTimeout(resolve, 180));
+        if (!current()) return;
+        offered = await request();
+      }
+      if (!current()) return;
+      const choices = offered.filter(item => typeof item?.label === "string" && providerCompletionMatches(item, prefix, position)).slice(0, 160);
+      rows = choices.map(item => row(item));
+      const inspected = new Map<number, Promise<CompletionItem | undefined>>();
+      let selected = -1;
+      inspect = index => {
+        const item = choices[index];
+        if (!item || selected === index || !current() || !canInspect) return;
+        selected = index;
+        let preview = inspected.get(index);
+        if (!preview) { preview = resolve(item).catch(() => undefined); inspected.set(index, preview); }
+        void preview.then(details => {
+          if (!details || !current() || selected !== index || !rows[index]) return;
+          rows[index] = row({ ...item, ...details }, item.label);
+          publish();
+        });
+      };
+      choose = (index, insert) => {
+        const item = choices[index];
+        if (!item || !current() || !readSource()?.writable) return;
+        choose = undefined;
+        inspect = undefined;
+        rows = [];
+        publish();
+        void accept(item, from, insert);
+      };
+      publish();
+      inspect(0);
+    }
+
+    async function accept(item: CompletionItem, from: number, insert: boolean) {
+      try {
+        const resolved = await resolveSnippetCompletion(item, {
+          source: text, from: caret, to: caret, current,
+          request: resolve,
+        });
+        if (!current() || !readSource()?.writable) return;
+        const draft = planCompletion(uri, resolved, { text, writable: true }, from, caret, completionExpansion(resolved), insert);
+        if (draft.path !== file.path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret)
+          throw Error("Completion no longer matches the caret.");
+        if (draft.fields.some(field => field.index > 0) || draft.selection.from !== draft.selection.to)
+          throw Error("Linked completion fields are unavailable in this editor.");
+        const edits = draft.plan.patches[0]?.edits ?? [];
+        apply(id, revision, sequence, JSON.stringify(edits), draft.selection.to, accepted => {
+          if (!accepted && current()) buffer.setCompletionNotice("The source or caret changed. Request completions again.");
+        });
+      } catch (error) {
+        if (current()) buffer.setCompletionNotice(error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    timer = setTimeout(() => {
+      if (!current()) return;
+      void provider.signatureHelp(uri, position).catch(() => null).then(help => {
+        if (!help || !current()) return;
+        const label = signatureLabel(help);
+        if (label && label.length <= 4096) { hint = { label, active: activeParameter(help) }; publish(); }
+      });
+      if (shouldComplete) void readCompletions(word.from, word.text);
+    }, reason === "explicit" ? 0 : 75);
+  }
+
+  const changed = (pane: string, revision: number, sequence: number, caret: number, reason: string, typed: string) => {
+    if (pane !== id || disposed || !Number.isSafeInteger(sequence) || sequence <= (observed?.sequence ?? -1) ||
+      !Number.isSafeInteger(revision) || !Number.isSafeInteger(caret)) return;
+    observed = { revision, sequence, caret, reason, typed };
+    refresh();
+  };
+  const picked = (pane: string, revision: number, sequence: number, index: number, insert: boolean) => {
+    if (pane === id && observed?.revision === revision && observed.sequence === sequence) choose?.(index, insert);
+  };
+  const selected = (pane: string, revision: number, sequence: number, index: number) => {
+    if (pane === id && observed?.revision === revision && observed.sequence === sequence) inspect?.(index);
+  };
+  caretLanguageChanged.connect(changed);
+  bridge.caretCompletionSelected?.connect(selected);
+  caretCompletionChosen.connect(picked);
+  return { refresh, dispose() {
+    disposed = true;
+    clearTimeout(timer);
+    caretLanguageChanged.disconnect(changed);
+    bridge.caretCompletionSelected?.disconnect(selected);
+    caretCompletionChosen.disconnect(picked);
+  } };
+}
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/Document.tsx"><ui:paste select="#simple-browser-semantic-locations"/><ui:paste select="#simple-browser-rust-source"/><ui:paste select="#simple-browser-rust-caret-language"/><ui:paste select="#simple-browser-rust-link-fields"/><ui:paste select="#simple-browser-rust-provider-offers"/><ui:paste select="#simple-browser-rust-completion-input"/><ui:paste select="#simple-browser-rust-inline-language"/><ui:paste select="#simple-browser-rust-delimiters"/><ui:paste select="#simple-browser-rust-document-body"/><ui:paste select="#simple-browser-rust-find"/><ui:paste select="#simple-1a4a59fc95-0"/><ui:paste select="#simple-document-minimap"/><ui:paste select="#simple-desktop-caret-language"/></ui:file>
 
 <ui:file path="apps/web/src/simple/DesktopSourceSelection.ts"><ui:paste select="#simple-desktop-source-selection"/></ui:file>
 <ui:file path="apps/web/src/simple/DesktopSourceSelection.test.ts"><ui:paste select="#simple-desktop-source-selection-test"/></ui:file>

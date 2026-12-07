@@ -5908,6 +5908,39 @@ and the editor kept focus and bounds. See
 `target/issue137-compose-genuine-tsx.log` and
 `target/issue137-rust-genuine-tsx.log`.
 
+### Completion and call hints in the native desktop editors
+
+Standalone Qt and WinForms source panes request providers from the workspace
+after delivering the native edit. The local popup follows the caret and
+loads documentation for the highlighted row. Enter uses the insert range
+and Tab uses the replace range when the provider offers both. A resolved
+choice applies through native history after the pane checks its current
+revision, caret sequence and edit permission. Signature help can arrive
+while the completion list is open.
+
+On Debian 13 arm64 under Xvfb, the Qt window used a forwarded workspace
+engine and basedpyright 1.40.2. Typing `book.` opened member suggestions.
+Typing `pC` narrowed the list, and Tab accepted `priceCents` at UTF-16
+offset 159. One native Undo restored `pC`, and Redo restored the accepted
+source. Typing `book.checkout(1, ` highlighted `currency: str`. The pane
+retained its geometry and the file retained its saved bytes. See
+`target/issue137-kde-mounted/receipt-basic.json`.
+
+With documented members in the same fixture, Down moved the selection
+from `checkout` to `priceCents`. The popup showed `priceCents: int` and
+its documentation before acceptance. A held Ctrl+Space response reached
+the native bridge after Left moved the caret. Down then moved to the next
+line, showing that the old response had not reopened the popup. See
+`target/issue137-kde-mounted/receipt-docs.json` and the `completion.png`
+and `signature.png` captures beside it.
+
+The focused Qt `--completion-only` witness accepted a member and import in
+one batch with exact native Undo and Redo. It also exercised a moved caret,
+a retired source revision, read-only source and a caret inside a surrogate pair.
+The WinForms host and native control cross-compiled with the native editor
+enabled. Mounted Windows acceptance, native linked fields and commit
+punctuation remain open.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

@@ -34,8 +34,14 @@
 #include "rust_editor.hpp"
 #include <QFile>
 #include <QFuture>
+#include <QFrame>
 #include <QFontDatabase>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QListWidget>
 #include <QPalette>
+#include <QScrollBar>
 #include <QTextCharFormat>
 #include <QHash>
 #include <QKeyEvent>
@@ -79,9 +85,113 @@ QString pickDirectory(QWidget *owner)
 }
 
 #ifdef HICKORY_QT_SOURCE_EDITOR
+class CaretLanguagePopup final : public QFrame {
+public:
+    CaretLanguagePopup(QWidget *parent, std::function<void(int)> choose) : QFrame(parent)
+    {
+        setFocusPolicy(Qt::NoFocus);
+        setAutoFillBackground(true);
+        setFrameShape(QFrame::StyledPanel);
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(5, 5, 5, 5);
+        layout->setSpacing(3);
+        layout->setSizeConstraint(QLayout::SetNoConstraint);
+        signature = new QLabel(this);
+        signature->setTextFormat(Qt::RichText);
+        signature->setWordWrap(true);
+        signature->setAccessibleName(QStringLiteral("Call signature"));
+        layout->addWidget(signature);
+        offers = new QListWidget(this);
+        offers->setFocusPolicy(Qt::NoFocus);
+        offers->setAccessibleName(QStringLiteral("Completions"));
+        offers->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        layout->addWidget(offers);
+        documentation = new QLabel(this);
+        documentation->setTextFormat(Qt::PlainText);
+        documentation->setWordWrap(true);
+        documentation->setMaximumHeight(90);
+        layout->addWidget(documentation);
+        connect(offers, &QListWidget::currentRowChanged, this, [this](int row) { selectDocumentation(row); });
+        connect(offers, &QListWidget::itemClicked, this, [this, choose = std::move(choose)](QListWidgetItem *item) {
+            choose(offers->row(item));
+        });
+        hide();
+    }
+
+    void present(const QJsonObject &content)
+    {
+        const auto next = content.value(QStringLiteral("rows")).toArray();
+        if (next != rows) {
+            const auto previous = offers->currentRow();
+            rows = next;
+            offers->clear();
+            for (const auto &entry : rows) {
+                const auto row = entry.toObject();
+                const auto label = row.value(QStringLiteral("label")).toString();
+                const auto detail = row.value(QStringLiteral("detail")).toString();
+                offers->addItem(detail.isEmpty() ? label : label + QStringLiteral("  ") + detail);
+            }
+            if (!rows.isEmpty()) offers->setCurrentRow(qBound(0, previous, offers->count() - 1));
+        }
+        offers->setVisible(!rows.isEmpty());
+        if (!rows.isEmpty()) offers->setFixedHeight(qMin(6, offers->count()) * offers->sizeHintForRow(0) + 4);
+        selectDocumentation(offers->currentRow());
+
+        const auto hint = content.value(QStringLiteral("hint")).toObject();
+        const auto label = hint.value(QStringLiteral("label")).toString();
+        const auto range = hint.value(QStringLiteral("active")).toArray();
+        auto styled = label.toHtmlEscaped();
+        if (range.size() == 2) {
+            const auto from = range[0].toInt(-1), to = range[1].toInt(-1);
+            if (0 <= from && from < to && to <= label.size())
+                styled = label.left(from).toHtmlEscaped() + QStringLiteral("<b>") +
+                    label.mid(from, to - from).toHtmlEscaped() + QStringLiteral("</b>") + label.mid(to).toHtmlEscaped();
+        }
+        signature->setText(styled);
+        signature->setVisible(!label.isEmpty());
+        hasHint = !label.isEmpty();
+    }
+
+    int currentRow() const { return offers->currentRow(); }
+    bool containsRow(int row) const { return row >= 0 && row < offers->count(); }
+    void move(int step) { offers->setCurrentRow((currentRow() + step + offers->count()) % offers->count()); }
+
+    void place(QRect caret)
+    {
+        const auto area = parentWidget()->rect();
+        if ((rows.isEmpty() && !hasHint) || area.width() < 40 || area.height() < 40) { hide(); return; }
+        const auto width = qMin(360, area.width());
+        resize(width, height());
+        layout()->activate();
+        const auto naturalHeight = layout()->hasHeightForWidth() ? layout()->heightForWidth(width) : layout()->sizeHint().height();
+        const auto height = qBound(1, naturalHeight, area.height());
+        const auto left = qBound(0, caret.left(), area.width() - width);
+        const auto below = caret.bottom() + 1;
+        const auto preferred = below + height <= area.height() ? below : caret.top() - height;
+        setGeometry(left, qBound(0, preferred, area.height() - height), width, height);
+        raise();
+        show();
+    }
+
+private:
+    void selectDocumentation(int row)
+    {
+        const auto value = containsRow(row) ? rows[row].toObject().value(QStringLiteral("info")).toString() : QString();
+        documentation->setText(value);
+        documentation->setVisible(!value.isEmpty());
+    }
+
+    QLabel *signature;
+    QListWidget *offers;
+    QLabel *documentation;
+    QJsonArray rows;
+    bool hasHint = false;
+};
+
 class SourceBridge final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool collaboration READ collaboration CONSTANT)
+    struct Pane;
 public:
     explicit SourceBridge(QWebEngineView *view) : QObject(view), view(view)
     {
@@ -135,6 +245,7 @@ private:
         editor->textControl()->setReadOnly(readOnly);
         prepareEditor(editor, caret, markdown);
         panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
+        panes[id].languageEnabled = true;
         owned.release();
         watchSelection(id, editor);
         editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
@@ -144,6 +255,7 @@ private:
             const auto base = pane->revision++;
             if (edit.batch.empty()) {
                 emit sourceEdited(id, base, double(edit.replaced.start), double(edit.replaced.end), edit.inserted);
+                reportCaret(id, *pane, edit.keyboard ? QStringLiteral("typed") : QStringLiteral("caret"), edit.inserted);
                 return;
             }
             QVariantList batch;
@@ -151,6 +263,7 @@ private:
                 {QStringLiteral("start"), double(part.range.start)}, {QStringLiteral("end"), double(part.range.end)},
                 {QStringLiteral("text"), part.text}});
             emit sourceBatchEdited(id, base, batch, double(edit.caret));
+            reportCaret(id, *pane);
         });
     }
 
@@ -229,6 +342,8 @@ public slots:
         if (!pane->editor->synchronizeWorkspaceSource(pane->delivered.get(), source.toUtf8(), {offset, offset})) return false;
         pane->delivered = std::shared_ptr<HickEditorSnapshot>(pane->editor->captureSource());
         ++pane->revision;
+        dismissCaret(id, *pane);
+        queueSelection(id, pane->editor);
         return true;
     }
 
@@ -241,6 +356,7 @@ public slots:
         pane->editor->setGeometry(QRect(view->mapTo(pane->editor->parentWidget(), bounds.topLeft()), bounds.size()));
         pane->editor->raise();
         pane->editor->show();
+        placeCaretPopup(*pane);
     }
 
     void presentAuthorship(const QString &id, int revision, const QVariantList &ranges)
@@ -290,6 +406,53 @@ public slots:
         if (pane != panes.cend() && pane->editor->isVisible()) pane->editor->openFind();
     }
 
+    void requestCaretCompletion(const QString &id)
+    {
+        const auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->languageEnabled || !pane->editor->isVisible() || pane->editor->textControl()->isReadOnly()) return;
+        pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        reportCaret(id, *pane, QStringLiteral("explicit"));
+    }
+
+    void presentCaretLanguage(const QString &id, int revision, int sequence, const QString &content)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || content.size() > 1024 * 1024 || !currentCaret(*pane, revision, sequence)) return;
+        const auto reading = QJsonDocument::fromJson(content.toUtf8());
+        if (!reading.isObject()) return;
+        if (!pane->popup) pane->popup = new CaretLanguagePopup(pane->editor, [this, id](int index) {
+            if (auto current = panes.find(id); current != panes.end()) chooseCaretRow(id, *current, index, true);
+        });
+        pane->popup->present(reading.object());
+        placeCaretPopup(*pane);
+    }
+
+    bool applyCaretCompletion(const QString &id, int revision, int sequence, const QString &payload, int selected)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || selected < 0 || payload.size() > 8 * 1024 * 1024 || !pane->choicePending ||
+            !currentCaret(*pane, revision, sequence)) return false;
+        pane->choicePending = false;
+        const auto reading = QJsonDocument::fromJson(payload.toUtf8());
+        if (!reading.isArray()) return false;
+        std::vector<hick_editor::Editor::SourceReplacement> edits;
+        for (const auto &entry : reading.array()) {
+            const auto object = entry.toObject();
+            const auto from = object.value(QStringLiteral("from")).toInteger(-1);
+            const auto to = object.value(QStringLiteral("to")).toInteger(-1);
+            const auto text = object.value(QStringLiteral("text"));
+            if (from < 0 || to < from || double(to) > 9007199254740991. || !text.isString()) return false;
+            edits.push_back({{std::size_t(from), std::size_t(to)}, text.toString()});
+        }
+        const auto accepted = pane->editor->completeWorkspaceSource(pane->delivered.get(), *pane->languageCaret,
+            edits, std::size_t(selected));
+        if (accepted) {
+            dismissCaret(id, *pane);
+            queueSelection(id, pane->editor);
+        }
+        return accepted;
+    }
+
     void closePane(const QString &id)
     {
         if (const auto request = pending.take(id)) {
@@ -313,14 +476,31 @@ public slots:
 protected:
     bool eventFilter(QObject *target, QEvent *event) override
     {
-        if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress) return false;
-        auto *key = static_cast<QKeyEvent *>(event);
-        if (!key->matches(QKeySequence::Save)) return false;
         auto *widget = qobject_cast<QWidget *>(target);
         if (!widget) return false;
+        const auto type = event->type();
+        if (type == QEvent::FocusIn || type == QEvent::FocusOut || type == QEvent::InputMethod ||
+            type == QEvent::MouseButtonPress) {
+            for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
+                auto *text = pane->editor->textControl();
+                if (widget != text && widget != text->viewport()) continue;
+                if (type != QEvent::FocusIn) dismissCaret(pane.key(), *pane);
+                if (type != QEvent::FocusOut) queueSelection(pane.key(), pane->editor);
+                break;
+            }
+            return false;
+        }
+        if (type != QEvent::ShortcutOverride && type != QEvent::KeyPress) return false;
+        auto *key = static_cast<QKeyEvent *>(event);
+        const bool save = key->matches(QKeySequence::Save);
         for (auto pane = panes.cbegin(); pane != panes.cend(); ++pane) {
             auto *editor = pane->editor;
             if (!editor->isAncestorOf(widget)) continue;
+            if (!save) {
+                if (widget != editor->textControl()) return false;
+                auto current = panes.find(pane.key());
+                return handleCaretKey(current.key(), *current, key, type == QEvent::KeyPress);
+            }
             if (event->type() == QEvent::KeyPress) {
                 const auto id = pane.key();
                 if (qobject_cast<QLineEdit *>(widget)) editor->textControl()->setFocus(Qt::ShortcutFocusReason);
@@ -339,6 +519,9 @@ signals:
     void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
     void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
+    void caretLanguageChanged(const QString &id, int revision, int sequence, double caret, const QString &reason, const QString &typed);
+    void caretCompletionSelected(const QString &id, int revision, int sequence, int index);
+    void caretCompletionChosen(const QString &id, int revision, int sequence, int index, bool insert);
     void saveRequested(const QString &id);
 #ifdef HICK_EDITOR_QT_ROOMS
     void roomEdited(const QString &id, int base, const QVariantList &edits);
@@ -347,6 +530,106 @@ signals:
 #endif
 
 private:
+    static std::optional<hick_editor::Editor::WorkspaceCaret> nativeCaret(const Pane &pane)
+    {
+        if (!pane.languageEnabled || !pane.delivered) return std::nullopt;
+        const auto caret = pane.editor->workspaceCaret();
+        if (!caret) return std::nullopt;
+        const auto actual = pane.editor->captureSource();
+        return hick_editor_snapshot_matches(actual.get(), pane.delivered.get()) ? caret : std::nullopt;
+    }
+
+    static bool currentCaret(const Pane &pane, int revision, int sequence)
+    {
+        if (pane.revision != revision || pane.languageRevision != revision || pane.languageSequence != sequence ||
+            !pane.languageCaret) return false;
+        const auto native = nativeCaret(pane);
+        return native && native->offset == *pane.languageCaret;
+    }
+
+    static void placeCaretPopup(const Pane &pane)
+    {
+        if (!pane.popup) return;
+        const auto caret = pane.editor->workspaceCaret();
+        if (!caret || pane.languageCaret != caret->offset || pane.languageRevision != pane.revision) {
+            pane.popup->hide();
+            return;
+        }
+        auto *viewport = pane.editor->textControl()->viewport();
+        pane.popup->place(QRect(viewport->mapTo(pane.editor, caret->rect.topLeft()), caret->rect.size()));
+    }
+
+    void dismissCaret(const QString &id, Pane &pane)
+    {
+        if (pane.popup) pane.popup->hide();
+        if (!pane.languageCaret) return;
+        pane.languageCaret.reset();
+        pane.choicePending = pane.offerRequested = false;
+        emit caretLanguageChanged(id, pane.revision, ++pane.languageSequence, -1, QStringLiteral("dismiss"), {});
+    }
+
+    void reportCaret(const QString &id, Pane &pane, const QString &reason = QStringLiteral("caret"), const QString &typed = {})
+    {
+        if (!pane.languageEnabled) return;
+        const auto caret = nativeCaret(pane);
+        if (!caret) { dismissCaret(id, pane); return; }
+        if (pane.languageRevision == pane.revision && pane.languageCaret == caret->offset && reason == QStringLiteral("caret")) return;
+        if (pane.popup) {
+            pane.popup->present({});
+            pane.popup->hide();
+        }
+        pane.languageRevision = pane.revision;
+        pane.languageCaret = caret->offset;
+        pane.choicePending = false;
+        pane.offerRequested = reason != QStringLiteral("caret");
+        emit caretLanguageChanged(id, pane.revision, ++pane.languageSequence, double(caret->offset), reason, typed);
+    }
+
+    void chooseCaretRow(const QString &id, Pane &pane, int index, bool insert)
+    {
+        if (!pane.popup || !pane.popup->containsRow(index) || pane.choicePending || pane.editor->textControl()->isReadOnly() ||
+            !currentCaret(pane, pane.revision, pane.languageSequence)) return;
+        pane.choicePending = true;
+        pane.popup->present({});
+        pane.popup->hide();
+        emit caretCompletionChosen(id, pane.revision, pane.languageSequence, index, insert);
+    }
+
+    bool handleCaretKey(const QString &id, Pane &pane, QKeyEvent *key, bool pressed)
+    {
+        if (!pane.languageEnabled) return false;
+        const auto modifiers = key->modifiers() & ~Qt::KeypadModifier;
+        if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Space) {
+            if (pane.editor->textControl()->isReadOnly() || !nativeCaret(pane)) return false;
+            if (pressed) reportCaret(id, pane, QStringLiteral("explicit"));
+        } else if (modifiers == Qt::NoModifier && key->key() == Qt::Key_Escape &&
+                   (pane.offerRequested || (pane.popup && pane.popup->isVisible()))) {
+            if (pressed) dismissCaret(id, pane);
+        } else {
+            const auto value = key->key();
+            const bool move = value == Qt::Key_Up || value == Qt::Key_Down;
+            const bool accept = value == Qt::Key_Tab || value == Qt::Key_Return || value == Qt::Key_Enter;
+            if (modifiers == Qt::NoModifier && (move || accept) && pane.popup && pane.popup->isVisible() &&
+                pane.popup->containsRow(pane.popup->currentRow()) && currentCaret(pane, pane.revision, pane.languageSequence)) {
+                if (pressed && move) {
+                    pane.popup->move(value == Qt::Key_Down ? 1 : -1);
+                    placeCaretPopup(pane);
+                    emit caretCompletionSelected(id, pane.revision, pane.languageSequence, pane.popup->currentRow());
+                }
+                if (pressed && accept) chooseCaretRow(id, pane, pane.popup->currentRow(), value != Qt::Key_Tab);
+            } else {
+                if (pressed && (move || value == Qt::Key_Left || value == Qt::Key_Right || value == Qt::Key_Home ||
+                    value == Qt::Key_End || value == Qt::Key_PageUp || value == Qt::Key_PageDown)) {
+                    dismissCaret(id, pane);
+                    queueSelection(id, pane.editor);
+                }
+                return false;
+            }
+        }
+        key->accept();
+        return true;
+    }
+
     QFuture<bool> prepare(const QString &id, QString source, qsizetype maxBytes,
                           std::function<void(hick_editor::Editor::PreparedSource)> mount)
     {
@@ -395,6 +678,7 @@ private:
             if (!pane->delivered || !hick_editor_snapshot_matches(source.get(), pane->delivered.get())) return;
             const auto selected = retained->sourceSelection();
             emit sourceSelectionChanged(id, pane->revision, double(selected.anchor), double(selected.caret));
+            reportCaret(id, *pane);
         });
     }
 
@@ -403,6 +687,12 @@ private:
         const auto observe = [this, id, editor] { queueSelection(id, editor); };
         connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
         connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
+        const auto reposition = [this, id] {
+            if (const auto pane = panes.constFind(id); pane != panes.cend()) placeCaretPopup(*pane);
+        };
+        for (auto *bar : {editor->documentScrollBar(), editor->longLineScrollBar(),
+                editor->textControl()->horizontalScrollBar(), editor->textControl()->verticalScrollBar()})
+            connect(bar, &QScrollBar::valueChanged, this, reposition);
         observe();
     }
 
@@ -452,6 +742,13 @@ private:
         bool selectionPending = false;
         int authorshipRevision = -1;
         QVariantList authorshipRanges;
+        CaretLanguagePopup *popup = nullptr;
+        std::optional<std::size_t> languageCaret;
+        int languageRevision = -1;
+        int languageSequence = 0;
+        bool languageEnabled = false;
+        bool choicePending = false;
+        bool offerRequested = false;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;
 #endif
