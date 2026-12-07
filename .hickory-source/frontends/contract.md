@@ -4340,6 +4340,17 @@ left `result = call(x)y`. The Compose single-line replay also undid and
 redid the first pair as one edit. The retained editor replay used a
 CRLF file. The original saved bytes stayed unchanged.
 
+The Windows native control routes keyboard delimiters and Backspace
+through the shared Rust snapshot planner after completion handles its
+commit characters. The plan uses UTF-16 offsets and the control records
+the replacement through its existing Undo and Redo. The Windows-targeted
+build passed. On macOS, the managed model passed through the C ABI, wrapped
+a backward selection around `price` in a CRLF Python fence, skipped a
+tracked closer, and preserved the authored bytes and selections through
+Undo and Redo. The Rust tests also checked nested file elements, split
+surrogates, split CRLF and refusal at comments and fence markers. Mounted
+WinForms input remains unverified.
+
 The Chromium replay types into plain CRLF C++ and Python files, into a
 Python fence, and into nested Python and C++ file elements. It checks the
 exact inserted text and selections, Undo and Redo, clipboard input, a

@@ -111,6 +111,29 @@ int32_t hick_editor_replace_utf16_many(HickEditorBuffer *buffer, const HickEdito
 HickEditorSnapshot *hick_editor_preview_replace_utf16_many(const HickEditorSnapshot *base,
                                                            const uint8_t *input, size_t len, size_t count);
 
+typedef struct HickEditorSourcePair {
+    size_t open, close;
+    uint32_t opening, closing;
+} HickEditorSourcePair;
+
+enum { HICK_EDITOR_PAIR_INSERT = 1, HICK_EDITOR_PAIR_SKIP = 2, HICK_EDITOR_PAIR_DELETE = 3 };
+
+typedef struct HickEditorSourcePairPlan {
+    uint32_t kind, closing;
+    HickEditorRange edit, selection;
+} HickEditorSourcePairPlan;
+
+/* Decide a typed delimiter or Backspace (key zero) against immutable source.
+ * Optional known supplies one editor-tracked pair with authored offsets and
+ * ASCII character values. For insert, wrap the exact edit range between key
+ * and closing. For skip, change only the selection. Delete clears edit.
+ * Ranges use UTF-16; selection holds anchor then caret and may run backward.
+ * INVALID leaves out unchanged. Inputs must not alias the exclusive output.
+ * Apply only against the same current snapshot and native selection. */
+int32_t hick_editor_plan_source_pair(const HickEditorSnapshot *source, const uint8_t *path,
+    size_t path_len, size_t anchor, size_t caret, uint32_t key,
+    const HickEditorSourcePair *known, HickEditorSourcePairPlan *out);
+
 /* Validate flat fields against the private result of a packed edit. A zero
  * count checks the base itself. Tab order index 0 is the single exit point. */
 typedef struct HickEditorLinkedField { size_t from, to, index; } HickEditorLinkedField;

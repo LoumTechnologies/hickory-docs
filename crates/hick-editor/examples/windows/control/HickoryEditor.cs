@@ -248,6 +248,15 @@ public sealed class HickoryEditor : UserControl
     public event Action? WorkspaceHoverPointerInvalidated;
     private Func<Keys, bool>? workspaceCaretKey;
     private Func<char, bool>? workspaceCaretText;
+    private byte[]? sourcePairPath;
+    private readonly List<NativeSourcePair> sourcePairs = [];
+
+    public void SetWorkspaceSourcePairPath(string path)
+    {
+        sourcePairs.Clear();
+        try { sourcePairPath = path.Length is > 0 and <= 4096 ? new System.Text.UTF8Encoding(false, true).GetBytes(path) : null; }
+        catch (System.Text.EncoderFallbackException) { sourcePairPath = null; }
+    }
 
     public void SetWorkspaceCaretKeyHandler(Func<Keys, bool> handler) => workspaceCaretKey = handler;
     public void SetWorkspaceCaretTextHandler(Func<char, bool> handler) => workspaceCaretText = handler;
@@ -605,6 +614,7 @@ public sealed class HickoryEditor : UserControl
         workspaceEpoch++;
         generation++;
         history.Clear();
+        sourcePairs.Clear();
         linked = null;
         pendingProjectionSelection = null;
         previousSelection = null;
@@ -1692,6 +1702,14 @@ public sealed class HickoryEditor : UserControl
 
     private void PublishWorkspaceEdit(WorkspaceEdit edit, bool keyboard = false)
     {
+        if (sourcePairs.Count > 0)
+        {
+            if (edit.Batch is { } batch)
+                for (var index = batch.Count - 1; index >= 0; index--)
+                    MapSourcePairs(batch[index].Start, batch[index].End, batch[index].Text.Length);
+            else
+                MapSourcePairs(edit.Start, edit.End, edit.Text.Length);
+        }
         if (WorkspaceSourceEdited is null && WorkspaceEditDelivered is null) return;
         var epoch = workspaceEpoch;
         BeginInvoke(() =>
@@ -1700,6 +1718,24 @@ public sealed class HickoryEditor : UserControl
             WorkspaceSourceEdited?.Invoke(edit);
             WorkspaceEditDelivered?.Invoke(edit, keyboard);
         });
+    }
+
+    private void MapSourcePairs(long from, long to, int inserted)
+    {
+        var start = (nuint)from;
+        var end = (nuint)to;
+        for (var index = sourcePairs.Count - 1; index >= 0; index--)
+        {
+            var entry = sourcePairs[index];
+            if (entry.Open >= start && entry.Open < end || entry.Close >= start && entry.Close < end)
+            {
+                sourcePairs.RemoveAt(index);
+                continue;
+            }
+            if (entry.Open >= end) entry.Open = entry.Open - end + start + (nuint)inserted;
+            if (entry.Close >= end) entry.Close = entry.Close - end + start + (nuint)inserted;
+            sourcePairs[index] = entry;
+        }
     }
 
     private void PublishReplicaEdits(IReadOnlyList<ReplicaSourceEdit>? edits)
@@ -1772,7 +1808,7 @@ public sealed class HickoryEditor : UserControl
 
     private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch,
         WindowSelection? completionSelection = null, LinkedState? linkedAfter = null,
-        WindowSelection? priorSelection = null, bool deferProjection = false)
+        WindowSelection? priorSelection = null, bool deferProjection = false, char? typed = null)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
@@ -1798,8 +1834,8 @@ public sealed class HickoryEditor : UserControl
         }
         else
         {
-            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
-                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End });
+            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, typed?.ToString() ?? "")
+                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End }, keyboard: typed is not null);
         }
         return true;
     }
@@ -1822,6 +1858,51 @@ public sealed class HickoryEditor : UserControl
             return ApplyReplacementBatch(snapshot, batch, plan.Selection, plan.Next, before, deferProjection);
         if (deferProjection) QueueLinkedProjection(plan.Selection);
         else RevealHistorySelection(plan.Selection);
+        return true;
+    }
+
+    private bool PairWorkspaceInput(char key)
+    {
+        if (sourcePairPath is not { } path || installing || input.ReadOnly || input.Composing ||
+            !input.Focused || buffer.IsReplica || linked is not null ||
+            key is not ('(' or ')' or '[' or ']' or '{' or '}' or '\'' or '"' or '\0')) return false;
+        FlushPendingProjection();
+        var selected = Selection();
+        if (selected.Start < 0 || selected.End < 0) return false;
+        var index = sourcePairs.FindLastIndex(pair => pair.Close == (nuint)selected.End);
+        NativeSourcePair? tracked = index >= 0 ? sourcePairs[index] : null;
+        if (key == '\0' && tracked is null) return false;
+        var baseSource = snapshot;
+        if (baseSource.PlanSourcePair(path, selected, key, tracked) is not { } plan) return false;
+
+        var after = new WindowSelection((long)plan.Selection.Start, (long)plan.Selection.End);
+        if (plan.Kind == NativeSourcePairPlan.Skip)
+        {
+            sourcePairs.RemoveAt(index);
+            RevealHistorySelection(after);
+            WorkspaceCaretChanged?.Invoke();
+            return true;
+        }
+
+        var span = new SourceSpan((long)plan.Edit.Start, (long)plan.Edit.End);
+        var insert = plan.Kind == NativeSourcePairPlan.Insert;
+        var text = "";
+        if (insert)
+        {
+            if (baseSource.Read(span) is not { } selection) return false;
+            text = key + selection + (char)plan.Closing;
+        }
+        var batch = ReplacementBatch.Prepare(baseSource, [new(span.Start, span.End, text)]);
+        if (batch is null || !ApplyReplacementBatch(baseSource, batch, after,
+            priorSelection: selected, typed: after.Start == after.End && insert ? key : null)) return false;
+        if (insert)
+        {
+            if (sourcePairs.Count == 256) sourcePairs.RemoveAt(0);
+            sourcePairs.Add(new NativeSourcePair
+            {
+                Open = plan.Edit.Start, Close = plan.Edit.End + 1, Opening = key, Closing = plan.Closing,
+            });
+        }
         return true;
     }
 
@@ -2290,6 +2371,7 @@ public sealed class HickoryEditor : UserControl
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
             if (!owner.installing && owner.HandleWorkspaceLanguageKey(keys)) return true;
+            if (keys == Keys.Back && owner.PairWorkspaceInput('\0')) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -2399,15 +2481,20 @@ public sealed class HickoryEditor : UserControl
             if (!owner.installing && (message.Msg is mouseDown or keyDown or character))
                 owner.FlushPendingProjection();
             if (message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
-                owner.HandleWrapBoundary(Keys.Back)) return;
-            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1 &&
-                owner.workspaceCaretText?.Invoke((char)(ushort)message.WParam) == true) return;
+                (owner.PairWorkspaceInput('\0') || owner.HandleWrapBoundary(Keys.Back))) return;
+            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1)
+            {
+                var typed = (char)(ushort)message.WParam;
+                if (owner.workspaceCaretText?.Invoke(typed) == true || owner.PairWorkspaceInput(typed)) return;
+            }
             if (message.Msg == character && ReplaceSelectionWithCharacter(
                 (char)(ushort)message.WParam, Math.Max(1, (int)(ushort)message.LParam))) return;
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) || TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) ||
+                    (key == Keys.Back && ModifierKeys == Keys.None && owner.PairWorkspaceInput('\0')) ||
+                    TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }

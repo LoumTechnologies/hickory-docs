@@ -259,6 +259,17 @@ internal sealed class EditorBuffer : IDisposable
         internal long Lines => checked((long)Native.hick_editor_line_count(Handle));
         internal bool BelongsTo(EditorBuffer document) => owner == document && !Handle.IsClosed;
 
+        internal NativeSourcePairPlan? PlanSourcePair(byte[] path, WindowSelection selection, char key, NativeSourcePair? known)
+        {
+            var anchor = (nuint)selection.Start;
+            var caret = (nuint)selection.End;
+            var length = (nuint)path.Length;
+            var result = known is { } pair
+                ? Native.hick_editor_plan_source_pair(Handle, path, length, anchor, caret, key, in pair, out var plan)
+                : Native.hick_editor_plan_source_pair(Handle, path, length, anchor, caret, key, 0, out plan);
+            return result == 0 ? plan : null;
+        }
+
         internal bool ValidateLinkedFields(LinkedState linked, byte[]? packed = null, nuint length = 0, nuint count = 0)
         {
             if (linked.Programs() is { } programs)
@@ -655,9 +666,31 @@ internal struct NativeLinkedField { internal nuint From, To, Index, Id, Parent; 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeLinkedReplacement { internal nuint From, To, Copies; }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeSourcePair
+{
+    internal nuint Open, Close;
+    internal uint Opening, Closing;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeSourcePairPlan
+{
+    internal const uint Insert = 1, Skip = 2;
+    internal uint Kind, Closing;
+    internal NativeRange Edit, Selection;
+}
+
 internal static class Native
 {
     private const string Library = "hick_editor";
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_plan_source_pair(SnapshotHandle snapshot, byte[] path, nuint length,
+        nuint anchor, nuint caret, uint key, nint known, out NativeSourcePairPlan plan);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_plan_source_pair(SnapshotHandle snapshot, byte[] path, nuint length,
+        nuint anchor, nuint caret, uint key, in NativeSourcePair known, out NativeSourcePairPlan plan);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]

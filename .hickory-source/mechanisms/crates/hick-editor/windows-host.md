@@ -286,6 +286,17 @@ internal sealed class EditorBuffer : IDisposable
         internal long Lines => checked((long)Native.hick_editor_line_count(Handle));
         internal bool BelongsTo(EditorBuffer document) => owner == document && !Handle.IsClosed;
 
+        internal NativeSourcePairPlan? PlanSourcePair(byte[] path, WindowSelection selection, char key, NativeSourcePair? known)
+        {
+            var anchor = (nuint)selection.Start;
+            var caret = (nuint)selection.End;
+            var length = (nuint)path.Length;
+            var result = known is { } pair
+                ? Native.hick_editor_plan_source_pair(Handle, path, length, anchor, caret, key, in pair, out var plan)
+                : Native.hick_editor_plan_source_pair(Handle, path, length, anchor, caret, key, 0, out plan);
+            return result == 0 ? plan : null;
+        }
+
         internal bool ValidateLinkedFields(LinkedState linked, byte[]? packed = null, nuint length = 0, nuint count = 0)
         {
             if (linked.Programs() is { } programs)
@@ -688,9 +699,31 @@ internal struct NativeLinkedField { internal nuint From, To, Index, Id, Parent; 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeLinkedReplacement { internal nuint From, To, Copies; }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeSourcePair
+{
+    internal nuint Open, Close;
+    internal uint Opening, Closing;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeSourcePairPlan
+{
+    internal const uint Insert = 1, Skip = 2;
+    internal uint Kind, Closing;
+    internal NativeRange Edit, Selection;
+}
+
 internal static class Native
 {
     private const string Library = "hick_editor";
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_plan_source_pair(SnapshotHandle snapshot, byte[] path, nuint length,
+        nuint anchor, nuint caret, uint key, nint known, out NativeSourcePairPlan plan);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_plan_source_pair(SnapshotHandle snapshot, byte[] path, nuint length,
+        nuint anchor, nuint caret, uint key, in NativeSourcePair known, out NativeSourcePairPlan plan);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
@@ -1289,6 +1322,14 @@ are native character formatting on the projected window. Preserve the
 selection and scroll position while repainting, mix the authored-range
 fade into overlapping token colours, and wait for composition to finish.
 
+The workspace supplies the current file path when the source is attached or
+renamed. After completion arbitration, RichEdit sends a typed delimiter or
+Backspace to the shared snapshot planner. The control applies the returned
+replacement through its existing batch history. It maps tracked delimiters
+through the exact published ranges and clears them on a source replacement.
+For call hints, the batch notification includes the original typed opener
+and the caret now inside the pair.
+
 <winhost:copy id="editor-windows-mount">
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -1540,6 +1581,15 @@ public sealed class HickoryEditor : UserControl
     public event Action? WorkspaceHoverPointerInvalidated;
     private Func<Keys, bool>? workspaceCaretKey;
     private Func<char, bool>? workspaceCaretText;
+    private byte[]? sourcePairPath;
+    private readonly List<NativeSourcePair> sourcePairs = [];
+
+    public void SetWorkspaceSourcePairPath(string path)
+    {
+        sourcePairs.Clear();
+        try { sourcePairPath = path.Length is > 0 and <= 4096 ? new System.Text.UTF8Encoding(false, true).GetBytes(path) : null; }
+        catch (System.Text.EncoderFallbackException) { sourcePairPath = null; }
+    }
 
     public void SetWorkspaceCaretKeyHandler(Func<Keys, bool> handler) => workspaceCaretKey = handler;
     public void SetWorkspaceCaretTextHandler(Func<char, bool> handler) => workspaceCaretText = handler;
@@ -1897,6 +1947,7 @@ public sealed class HickoryEditor : UserControl
         workspaceEpoch++;
         generation++;
         history.Clear();
+        sourcePairs.Clear();
         linked = null;
         pendingProjectionSelection = null;
         previousSelection = null;
@@ -3470,6 +3521,14 @@ authored line endings and apply the guarded source edit before RichEdit grows.
 
     private void PublishWorkspaceEdit(WorkspaceEdit edit, bool keyboard = false)
     {
+        if (sourcePairs.Count > 0)
+        {
+            if (edit.Batch is { } batch)
+                for (var index = batch.Count - 1; index >= 0; index--)
+                    MapSourcePairs(batch[index].Start, batch[index].End, batch[index].Text.Length);
+            else
+                MapSourcePairs(edit.Start, edit.End, edit.Text.Length);
+        }
         if (WorkspaceSourceEdited is null && WorkspaceEditDelivered is null) return;
         var epoch = workspaceEpoch;
         BeginInvoke(() =>
@@ -3478,6 +3537,24 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             WorkspaceSourceEdited?.Invoke(edit);
             WorkspaceEditDelivered?.Invoke(edit, keyboard);
         });
+    }
+
+    private void MapSourcePairs(long from, long to, int inserted)
+    {
+        var start = (nuint)from;
+        var end = (nuint)to;
+        for (var index = sourcePairs.Count - 1; index >= 0; index--)
+        {
+            var entry = sourcePairs[index];
+            if (entry.Open >= start && entry.Open < end || entry.Close >= start && entry.Close < end)
+            {
+                sourcePairs.RemoveAt(index);
+                continue;
+            }
+            if (entry.Open >= end) entry.Open = entry.Open - end + start + (nuint)inserted;
+            if (entry.Close >= end) entry.Close = entry.Close - end + start + (nuint)inserted;
+            sourcePairs[index] = entry;
+        }
     }
 
     private void PublishReplicaEdits(IReadOnlyList<ReplicaSourceEdit>? edits)
@@ -3550,7 +3627,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
 
     private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch,
         WindowSelection? completionSelection = null, LinkedState? linkedAfter = null,
-        WindowSelection? priorSelection = null, bool deferProjection = false)
+        WindowSelection? priorSelection = null, bool deferProjection = false, char? typed = null)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
@@ -3576,8 +3653,8 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         }
         else
         {
-            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
-                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End });
+            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, typed?.ToString() ?? "")
+                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End }, keyboard: typed is not null);
         }
         return true;
     }
@@ -3600,6 +3677,51 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             return ApplyReplacementBatch(snapshot, batch, plan.Selection, plan.Next, before, deferProjection);
         if (deferProjection) QueueLinkedProjection(plan.Selection);
         else RevealHistorySelection(plan.Selection);
+        return true;
+    }
+
+    private bool PairWorkspaceInput(char key)
+    {
+        if (sourcePairPath is not { } path || installing || input.ReadOnly || input.Composing ||
+            !input.Focused || buffer.IsReplica || linked is not null ||
+            key is not ('(' or ')' or '[' or ']' or '{' or '}' or '\'' or '"' or '\0')) return false;
+        FlushPendingProjection();
+        var selected = Selection();
+        if (selected.Start < 0 || selected.End < 0) return false;
+        var index = sourcePairs.FindLastIndex(pair => pair.Close == (nuint)selected.End);
+        NativeSourcePair? tracked = index >= 0 ? sourcePairs[index] : null;
+        if (key == '\0' && tracked is null) return false;
+        var baseSource = snapshot;
+        if (baseSource.PlanSourcePair(path, selected, key, tracked) is not { } plan) return false;
+
+        var after = new WindowSelection((long)plan.Selection.Start, (long)plan.Selection.End);
+        if (plan.Kind == NativeSourcePairPlan.Skip)
+        {
+            sourcePairs.RemoveAt(index);
+            RevealHistorySelection(after);
+            WorkspaceCaretChanged?.Invoke();
+            return true;
+        }
+
+        var span = new SourceSpan((long)plan.Edit.Start, (long)plan.Edit.End);
+        var insert = plan.Kind == NativeSourcePairPlan.Insert;
+        var text = "";
+        if (insert)
+        {
+            if (baseSource.Read(span) is not { } selection) return false;
+            text = key + selection + (char)plan.Closing;
+        }
+        var batch = ReplacementBatch.Prepare(baseSource, [new(span.Start, span.End, text)]);
+        if (batch is null || !ApplyReplacementBatch(baseSource, batch, after,
+            priorSelection: selected, typed: after.Start == after.End && insert ? key : null)) return false;
+        if (insert)
+        {
+            if (sourcePairs.Count == 256) sourcePairs.RemoveAt(0);
+            sourcePairs.Add(new NativeSourcePair
+            {
+                Open = plan.Edit.Start, Close = plan.Edit.End + 1, Opening = key, Closing = plan.Closing,
+            });
+        }
         return true;
     }
 
@@ -4237,6 +4359,7 @@ text back to the original source window in one transaction.
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
             if (!owner.installing && owner.HandleWorkspaceLanguageKey(keys)) return true;
+            if (keys == Keys.Back && owner.PairWorkspaceInput('\0')) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
                 // RichEdit only knows the end of its bounded viewport text.
@@ -4346,15 +4469,20 @@ text back to the original source window in one transaction.
             if (!owner.installing && (message.Msg is mouseDown or keyDown or character))
                 owner.FlushPendingProjection();
             if (message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
-                owner.HandleWrapBoundary(Keys.Back)) return;
-            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1 &&
-                owner.workspaceCaretText?.Invoke((char)(ushort)message.WParam) == true) return;
+                (owner.PairWorkspaceInput('\0') || owner.HandleWrapBoundary(Keys.Back))) return;
+            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1)
+            {
+                var typed = (char)(ushort)message.WParam;
+                if (owner.workspaceCaretText?.Invoke(typed) == true || owner.PairWorkspaceInput(typed)) return;
+            }
             if (message.Msg == character && ReplaceSelectionWithCharacter(
                 (char)(ushort)message.WParam, Math.Max(1, (int)(ushort)message.LParam))) return;
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) || TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) ||
+                    (key == Keys.Back && ModifierKeys == Keys.None && owner.PairWorkspaceInput('\0')) ||
+                    TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }
@@ -6075,6 +6203,9 @@ Reject invalid scalar boundaries and obsolete snapshots, preserve line
 endings and control bytes, and verify a tail edit in a bounded window over
 the large fixture. These checks exercise the native Rust ABI and managed
 projection. Native WinForms input and pixel comparison require Windows.
+The source-pair witness checks the managed ABI, exact replacement and
+backward selection through the same history implementation used by the
+control.
 
 <winhost:copy id="editor-windows-model-tests">
 using System.Text;
@@ -6083,6 +6214,47 @@ using Hickory.Editor;
 static void Require(bool condition, string message)
 {
     if (!condition) throw new InvalidOperationException(message);
+}
+
+if (args is ["--source-pairs-only"])
+{
+    VerifySourcePairs();
+    return;
+}
+
+static void VerifySourcePairs()
+{
+    const string text = "# 🧪\r\n```python\r\ncall(price)\r\n```\r\n";
+    using var editor = new EditorBuffer(Encoding.UTF8.GetBytes(text));
+    using var source = editor.Capture();
+    var path = Encoding.UTF8.GetBytes("notes.md");
+    var from = text.IndexOf("price", StringComparison.Ordinal);
+    var before = new WindowSelection(from + 5, from);
+    var plan = source.PlanSourcePair(path, before, '[', known: null)
+        ?? throw new InvalidOperationException("The C ABI refused a Python selection.");
+    Require(plan.Kind == NativeSourcePairPlan.Insert && plan.Closing == ']' &&
+        plan.Edit.Start == (nuint)from && plan.Edit.End == (nuint)(from + 5),
+        "The managed ABI read a different replacement.");
+    var after = new WindowSelection((long)plan.Selection.Start, (long)plan.Selection.End);
+    Require(after == new WindowSelection(from + 6, from + 1), "Wrapping lost the backward selection.");
+    var batch = ReplacementBatch.Prepare(source, [new(from, from + 5, "[price]")])!;
+    var history = new EditHistory();
+    Require(editor.ReplaceMany(source, batch.Forward, out _), "The planned batch was refused.");
+    history.Record(batch, before, after);
+    using var updated = editor.Capture();
+    var expected = text.Replace("price", "[price]", StringComparison.Ordinal);
+    Require(updated.Read(new SourceSpan(0, updated.Length)) == expected, "Wrapping changed other authored bytes.");
+    var tracked = new NativeSourcePair { Open = (nuint)from, Close = (nuint)(from + 6), Opening = '[', Closing = ']' };
+    var atCloser = new WindowSelection(from + 6, from + 6);
+    Require(updated.PlanSourcePair(path, atCloser, ']', null) is null, "An untracked delimiter skipped.");
+    var skipped = updated.PlanSourcePair(path, atCloser, ']', tracked);
+    Require(skipped is { Kind: NativeSourcePairPlan.Skip } && skipped.Value.Selection.End == (nuint)(from + 7),
+        "The tracked closer did not move the caret.");
+    Require(history.Replay(editor, updated, true, out var undone, out _) && undone == before, "Undo lost the original selection.");
+    using var restored = editor.Capture();
+    Require(restored.Read(new SourceSpan(0, restored.Length)) == text, "Undo changed CRLF or source text.");
+    Require(history.Replay(editor, restored, false, out var redone, out _) && redone == after, "Redo lost the wrapped selection.");
+    Console.WriteLine("Verified managed delimiter proposals, tracked closer, and exact CRLF history.");
 }
 
 if (args is ["--find-only", var findFixture])

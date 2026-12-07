@@ -855,6 +855,9 @@ internal sealed class NativeSourceBridge
             case "applyReviewedDraft":
                 Reply(message, ApplyReviewedDraft(message, pane));
                 break;
+            case "sourcePairPath":
+                if (message.Text is { } path) pane.Editor.SetWorkspaceSourcePairPath(path);
+                break;
             case "readOnly":
                 if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
                 break;
@@ -1820,6 +1823,7 @@ internal sealed class NativeSourceBridge
             applyReviewedDraft: (id, revision, anchor, caret, text, done) => send('applyReviewedDraft', id, {revision, anchor, caret, text}, done),
             applyReviewedDraftGroup: (text, done) => send('applyReviewedDraftGroup', page, {text}, done),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
+            setSourcePairPath: (id, text) => send('sourcePairPath', id, {text}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),
             presentInlayHints: (id, revision, hints) => send('inlayHints', id, {revision, hints}),

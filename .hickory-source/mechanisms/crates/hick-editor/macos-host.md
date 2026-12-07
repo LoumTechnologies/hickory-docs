@@ -840,6 +840,649 @@ Unicode edits, tail edits, restores and safe batches. Compare every short
 replacement with an independent streaming CRLF oracle; newly joined pairs,
 split pairs and shifts before later pairs must never use an invalid vector.
 
+## Propose delimiter edits from retained native source
+
+The desktop hosts need a decision before returning from the native key
+event. Read at most the configured prefix and the current row from the
+immutable snapshot. Identify the entire Markdown region marker before
+scanning the lexical prefix, and refuse selections that cross a row or
+split CRLF or a Unicode scalar. The registry supplies the language's
+string and comment rules. The result preserves anchor and caret order
+and leaves the host responsible for composition, source admission and undo.
+
+<host:copy id="editor-native-source-pair-policy">
+mod source_pairs {
+    use super::{HickEditorRange, INVALID, OK, Snapshot, utf8};
+    use serde_json::Value;
+    use std::{ops::Range, sync::OnceLock};
+
+    const INSERT: u32 = 1;
+    const SKIP: u32 = 2;
+    const DELETE: u32 = 3;
+
+    #[repr(C)]
+    struct HickEditorSourcePair {
+        open: usize,
+        close: usize,
+        opening: u32,
+        closing: u32,
+    }
+
+    #[repr(C)]
+    struct HickEditorSourcePairPlan {
+        kind: u32,
+        closing: u32,
+        edit: HickEditorRange,
+        selection: HickEditorRange,
+    }
+
+    struct PairRules {
+        max_context: usize,
+        max_line: usize,
+        profiles: Vec<Value>,
+    }
+
+    impl PairRules {
+        fn load() -> Option<Self> {
+            let mut value: Value = serde_json::from_str(include_str!(
+                "../../../apps/simple-contract/enter-rules.json"
+            ))
+            .ok()?;
+            Some(Self {
+                max_context: value["maxContext"].as_u64()?.try_into().ok()?,
+                max_line: value["maxLine"].as_u64()?.try_into().ok()?,
+                profiles: value["profiles"].take().as_array()?.to_vec(),
+            })
+        }
+
+        fn profile(&self, path: &str) -> Option<&Value> {
+            let name = path.rsplit(['/', '\\']).next()?;
+            let hint = name.rsplit('.').next()?;
+            self.profiles.iter().find(|profile| {
+                strings(&profile["names"]).any(|alias| alias.eq_ignore_ascii_case(hint))
+            })
+        }
+    }
+
+    fn strings(value: &Value) -> impl Iterator<Item = &str> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    #[derive(Default)]
+    struct LexicalState<'a> {
+        terminator: Option<&'a str>,
+    }
+
+    impl<'a> LexicalState<'a> {
+        fn scan(&mut self, mut tail: &'a str, profile: &'a Value) -> bool {
+            let mut previous = String::new();
+            while !tail.is_empty() {
+                if let Some(end) = self.terminator {
+                    if end.starts_with(['"', '\'', '`', '/']) && tail.starts_with('\\') {
+                        let mut units = tail.chars();
+                        units.next();
+                        units.next();
+                        tail = units.as_str();
+                    } else if let Some(after) = tail.strip_prefix(end) {
+                        self.terminator = None;
+                        tail = after;
+                    } else {
+                        tail = &tail[tail.chars().next().unwrap().len_utf8()..];
+                    }
+                    continue;
+                }
+
+                let block = profile["blocks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|pair| {
+                        let open = pair.get(0)?.as_str()?;
+                        let close = pair.get(1)?.as_str()?;
+                        (!open.is_empty() && !close.is_empty() && tail.starts_with(open))
+                            .then_some((open, close))
+                    });
+                let literal = strings(&profile["multiline"])
+                    .find(|mark| !mark.is_empty() && tail.starts_with(mark));
+                if let Some((open, close)) = block
+                    .or_else(|| literal.map(|mark| (mark, if mark == "[[" { "]]" } else { mark })))
+                {
+                    self.terminator = Some(close);
+                    tail = &tail[open.len()..];
+                    previous.push(' ');
+                    continue;
+                }
+                if strings(&profile["comments"])
+                    .any(|mark| !mark.is_empty() && tail.starts_with(mark))
+                {
+                    return false;
+                }
+
+                let first = tail.chars().next().unwrap();
+                tail = &tail[first.len_utf8()..];
+                if first == '/' && profile["regexLiterals"] == true && allows_regex_after(&previous)
+                {
+                    let Some(after) = end_of_literal(tail, '/', true) else {
+                        self.terminator = Some("/");
+                        return false;
+                    };
+                    tail = after;
+                    previous.push('~');
+                } else if profile["quotes"]
+                    .as_str()
+                    .is_some_and(|quotes| quotes.contains(first))
+                {
+                    if first == '\'' && profile["id"] == "rust" && !tail.contains('\'') {
+                        previous.push(first);
+                        continue;
+                    }
+                    let Some(after) = end_of_literal(tail, first, false) else {
+                        self.terminator = Some(match first {
+                            '"' => "\"",
+                            '\'' => "'",
+                            '`' => "`",
+                            _ => return false,
+                        });
+                        return false;
+                    };
+                    tail = after;
+                    previous.push('~');
+                } else {
+                    previous.push(first);
+                }
+            }
+            self.terminator.is_none()
+        }
+    }
+
+    fn allows_regex_after(previous: &str) -> bool {
+        let previous = previous.trim_end();
+        let Some(last) = previous.chars().next_back() else {
+            return true;
+        };
+        "=(:,!&|?;{}[>".contains(last)
+            || matches!(
+                previous
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next(),
+                Some("return" | "throw" | "yield" | "case")
+            )
+    }
+
+    fn end_of_literal(text: &str, delimiter: char, regex: bool) -> Option<&str> {
+        let mut chars = text.char_indices();
+        let mut character_class = false;
+        while let Some((offset, current)) = chars.next() {
+            match current {
+                '\\' => {
+                    chars.next();
+                }
+                '[' if regex => character_class = true,
+                ']' if regex => character_class = false,
+                delimiter_found if delimiter_found == delimiter && !character_class => {
+                    return Some(&text[offset + current.len_utf8()..]);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    struct Payload<'a> {
+        name: &'a str,
+        profile: Option<&'a Value>,
+        scanner: LexicalState<'a>,
+    }
+
+    struct Regions<'a> {
+        rules: &'a PairRules,
+        markdown: bool,
+        profile: Option<&'a Value>,
+        scanner: LexicalState<'a>,
+        payloads: Vec<Payload<'a>>,
+        fence: Option<(u8, usize)>,
+    }
+
+    impl<'a> Regions<'a> {
+        fn new(rules: &'a PairRules, path: &str) -> Self {
+            let markdown = path.rsplit_once('.').is_some_and(|(_, extension)| {
+                extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+            });
+            Self {
+                rules,
+                markdown,
+                profile: rules.profile(path),
+                scanner: LexicalState::default(),
+                payloads: Vec::new(),
+                fence: None,
+            }
+        }
+
+        fn boundary(&mut self, row: &'a str) -> bool {
+            if !self.markdown {
+                return false;
+            }
+            let row = row.trim();
+            let bytes = row.as_bytes();
+            let fence = bytes
+                .first()
+                .copied()
+                .filter(|mark| matches!(mark, b'`' | b'~'))
+                .map(|mark| (mark, bytes.iter().take_while(|byte| **byte == mark).count()));
+            if let Some((mark, length)) = self.fence {
+                if fence.is_some_and(|(closing, count)| {
+                    closing == mark && count >= length && row[count..].trim().is_empty()
+                }) {
+                    self.fence = None;
+                    self.profile = None;
+                    self.scanner = LexicalState::default();
+                    return true;
+                }
+                return false;
+            }
+            if let Some((mark, count)) =
+                fence.filter(|(_, count)| *count >= 3 && self.payloads.is_empty())
+            {
+                self.fence = Some((mark, count));
+                let hint = row[count..].trim_start().split_ascii_whitespace().next();
+                self.profile = hint.and_then(|hint| self.rules.profile(hint));
+                self.scanner = LexicalState::default();
+                return true;
+            }
+            if self.payloads.last().is_some_and(|body| {
+                row.strip_prefix("</")
+                    .and_then(|tail| tail.strip_prefix(body.name))
+                    .is_some_and(|tail| tail.trim_start().starts_with('>'))
+            }) {
+                let body = self.payloads.pop().unwrap();
+                self.profile = body.profile;
+                self.scanner = body.scanner;
+                return true;
+            }
+            let Some((name, hint)) = payload_at(row) else {
+                return false;
+            };
+            self.payloads.push(Payload {
+                name,
+                profile: self.profile,
+                scanner: std::mem::take(&mut self.scanner),
+            });
+            self.profile = hint.and_then(|hint| self.rules.profile(hint));
+            true
+        }
+    }
+
+    fn payload_at(row: &str) -> Option<(&str, Option<&str>)> {
+        let row = row.strip_prefix('<')?;
+        let name_end = row.find(|c: char| c.is_ascii_whitespace() || c == '>')?;
+        let (name, mut attrs) = row.split_at(name_end);
+        let (namespace, kind) = name.split_once(':')?;
+        if namespace.is_empty()
+            || !namespace
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            || !matches!(kind, "file" | "copy" | "cut" | "exec")
+        {
+            return None;
+        }
+        let mut hint = None;
+        loop {
+            attrs = attrs.trim_start();
+            if attrs.starts_with("/>") {
+                return None;
+            }
+            if attrs.starts_with('>') {
+                return Some((name, hint));
+            }
+            let key_end = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=')?;
+            if key_end == 0 {
+                return None;
+            }
+            let (key, value) = attrs.split_at(key_end);
+            let value = value.trim_start().strip_prefix('=')?.trim_start();
+            let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            let rest = &value[quote.len_utf8()..];
+            let end = rest.find(quote)?;
+            if hint.is_none() && matches!(key, "path" | "language" | "lang") {
+                hint = Some(&rest[..end]);
+            }
+            attrs = &rest[end + quote.len_utf8()..];
+        }
+    }
+
+    fn opening_pair(key: char) -> Option<char> {
+        match key {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '\'' | '"' => Some(key),
+            _ => None,
+        }
+    }
+
+    fn snapshot_char(source: &Snapshot, offset: usize) -> Option<char> {
+        let start = source.utf16_to_byte(offset)?;
+        let end = source.utf16_to_byte(offset.checked_add(1)?)?;
+        source.chunks(start..end)?.next()?.chars().next()
+    }
+
+    fn valid_pair(source: &Snapshot, pair: &HickEditorSourcePair) -> bool {
+        let Some(opening) = char::from_u32(pair.opening) else {
+            return false;
+        };
+        pair.open < pair.close
+            && opening_pair(opening).map(u32::from) == Some(pair.closing)
+            && snapshot_char(source, pair.open) == Some(opening)
+            && snapshot_char(source, pair.close).map(u32::from) == Some(pair.closing)
+    }
+
+    fn make_plan(
+        kind: u32,
+        closing: u32,
+        edit: Range<usize>,
+        anchor: usize,
+        caret: usize,
+    ) -> HickEditorSourcePairPlan {
+        HickEditorSourcePairPlan {
+            kind,
+            closing,
+            edit: HickEditorRange {
+                start: edit.start,
+                end: edit.end,
+            },
+            selection: HickEditorRange {
+                start: anchor,
+                end: caret,
+            },
+        }
+    }
+
+    fn plan(
+        source: &Snapshot,
+        path: &str,
+        anchor: usize,
+        caret: usize,
+        key: char,
+        known: Option<&HickEditorSourcePair>,
+    ) -> Option<HickEditorSourcePairPlan> {
+        if known.is_none() && opening_pair(key).is_none() {
+            return None;
+        }
+        static RULES: OnceLock<Option<PairRules>> = OnceLock::new();
+        let rules = RULES.get_or_init(PairRules::load).as_ref()?;
+        let from = anchor.min(caret);
+        let to = anchor.max(caret);
+        if from > rules.max_context {
+            return None;
+        }
+        let start = source.utf16_to_byte(from)?;
+        let end = source.utf16_to_byte(to)?;
+        let row = source.rope.byte_to_line(start);
+        let row_bytes = source.line_bytes(row..row + 1)?;
+        let row_end = source.byte_to_utf16(row_bytes.end)?;
+        let row_start = source.byte_to_utf16(row_bytes.start)?;
+        if end > row_bytes.end || row_end - row_start > rules.max_line + 2 {
+            return None;
+        }
+        let prefix: String = source.chunks(0..row_bytes.end)?.collect();
+        let content_end = row_bytes.start
+            + prefix[row_bytes.clone()]
+                .trim_end_matches(['\r', '\n'])
+                .len();
+        if end > content_end
+            || prefix[row_bytes.start..content_end].encode_utf16().count() > rules.max_line
+        {
+            return None;
+        }
+
+        if let Some(pair) =
+            known.filter(|pair| from == to && pair.close == caret && valid_pair(source, pair))
+        {
+            if key == '\0' && pair.open.checked_add(1) == Some(caret) {
+                return Some(make_plan(
+                    DELETE,
+                    0,
+                    pair.open..caret + 1,
+                    pair.open,
+                    pair.open,
+                ));
+            }
+            let escaped = matches!(key, '\'' | '"')
+                && prefix.as_bytes()[..start]
+                    .iter()
+                    .rev()
+                    .take_while(|c| **c == b'\\')
+                    .count()
+                    % 2
+                    == 1;
+            if !escaped && u32::from(key) == pair.closing {
+                return Some(make_plan(SKIP, 0, caret..caret, caret + 1, caret + 1));
+            }
+        }
+
+        let close = opening_pair(key)?;
+        let mut region = Regions::new(rules, path);
+        for previous in prefix[..row_bytes.start].split_terminator('\n') {
+            let previous = previous.trim_end_matches('\r');
+            if previous.encode_utf16().count() > rules.max_line {
+                return None;
+            }
+            if !region.boundary(previous) {
+                if let Some(profile) = region.profile {
+                    region.scanner.scan(previous, profile);
+                }
+            }
+        }
+        if region.boundary(&prefix[row_bytes.start..content_end]) {
+            return None;
+        }
+        let profile = region.profile?;
+        if !region
+            .scanner
+            .scan(&prefix[row_bytes.start..start], profile)
+        {
+            return None;
+        }
+
+        let selected = &prefix[start..end];
+        if matches!(key, '\'' | '"')
+            && (!profile["quotes"].as_str()?.contains(key)
+                || key == '\'' && profile["id"] == "rust"
+                || selected.contains(key)
+                || selected.is_empty()
+                    && prefix[..start].chars().next_back().is_some_and(|previous| {
+                        previous.is_alphanumeric() || previous == '_' || previous == '\\'
+                    }))
+        {
+            return None;
+        }
+        if selected.is_empty()
+            && prefix[end..content_end]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace() && !")]}:,;".contains(next))
+        {
+            return None;
+        }
+        Some(make_plan(
+            INSERT,
+            u32::from(close),
+            from..to,
+            anchor + 1,
+            caret + 1,
+        ))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_plan_source_pair(
+        source: *const Snapshot,
+        path: *const u8,
+        path_len: usize,
+        anchor: usize,
+        caret: usize,
+        key: u32,
+        known: *const HickEditorSourcePair,
+        out: *mut HickEditorSourcePairPlan,
+    ) -> i32 {
+        // SAFETY: the caller retains the source, supplies readable nonaliasing
+        // inputs and owns the writable output for the duration of this call.
+        let (Some(source), Some(path), Some(key), Some(out)) = (
+            unsafe { source.as_ref() },
+            unsafe { utf8(path, path_len) },
+            char::from_u32(key),
+            unsafe { out.as_mut() },
+        ) else {
+            return INVALID;
+        };
+        if key != '\0' && !matches!(key, '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '"') {
+            return INVALID;
+        }
+        let Some(next) = plan(source, path, anchor, caret, key, unsafe { known.as_ref() }) else {
+            return INVALID;
+        };
+        *out = next;
+        OK
+    }
+</host:copy>
+
+A closer can be skipped or deleted only when the host supplies the tracked
+opening and closing positions and both characters still match the snapshot.
+The focused tests distinguish a tracked empty pair from preexisting text and
+exercise refused C calls with a sentinel output.
+
+<host:copy id="editor-native-source-pair-tests">
+    #[cfg(test)]
+    mod native_source_pair_tests {
+        use super::*;
+        use crate::Buffer;
+        use std::ptr;
+
+        fn offset(text: &str, at: usize) -> usize {
+            text[..at].encode_utf16().count()
+        }
+
+        fn selection(plan: &HickEditorSourcePairPlan) -> (usize, usize) {
+            (plan.selection.start, plan.selection.end)
+        }
+
+        fn edit(plan: &HickEditorSourcePairPlan) -> (usize, usize) {
+            (plan.edit.start, plan.edit.end)
+        }
+
+        #[test]
+        fn native_source_pair_wraps_backward_selection_in_nested_crlf_payload() {
+            let text = "Notes 🧪\r\n<h:file path=\"config.cpp\">\r\n<h:copy language=\"python\">\r\ncall(item)\r\n</h:copy>\r\nint later\r\n</h:file>";
+            let source = Buffer::new(text).snapshot();
+            let from = offset(text, text.find("item").unwrap());
+            let pair = plan(&source, "notes.md", from + 4, from, '[', None).unwrap();
+            assert_eq!(pair.kind, INSERT);
+            assert_eq!(pair.closing, u32::from(']'));
+            assert_eq!(edit(&pair), (from, from + 4));
+            assert_eq!(selection(&pair), (from + 5, from + 1));
+            let outer = offset(text, text.find("int later").unwrap() + "int later".len());
+            assert!(plan(&source, "notes.md", outer, outer, '(', None).is_some());
+
+            let close = offset(text, text.find("</h:copy>").unwrap());
+            assert!(plan(&source, "notes.md", close, close, '(', None).is_none());
+            assert!(plan(&source, "notes.md", from, close, '[', None).is_none());
+            assert!(plan(&source, "notes.md", 0, 0, '(', None).is_none());
+        }
+
+        #[test]
+        fn native_source_pair_refuses_invalid_boundaries_and_literal_regions() {
+            for (path, text, at) in [
+                ("script.ts", "return /foo", "return /foo".len()),
+                ("main.py", "x = 1 # note", "x = 1 # note".len()),
+                ("style.css", "/* note", "/* note".len()),
+                ("main.py", "😀", 1),
+                ("main.py", "x\r\n", 2),
+            ] {
+                let source = Buffer::new(text).snapshot();
+                assert!(plan(&source, path, at, at, '(', None).is_none(), "{text}");
+            }
+            let source = Buffer::new("let x: &").snapshot();
+            assert!(plan(&source, "main.rs", 8, 8, '\'', None).is_none());
+            let source = Buffer::new(&"x".repeat(4097)).snapshot();
+            assert!(plan(&source, "main.py", 4097, 4097, '(', None).is_none());
+        }
+
+        #[test]
+        fn native_source_pair_skips_and_deletes_only_live_tracked_characters() {
+            let tracked = HickEditorSourcePair {
+                open: 4,
+                close: 5,
+                opening: u32::from('('),
+                closing: u32::from(')'),
+            };
+            let source = Buffer::new("call()").snapshot();
+            assert!(plan(&source, "main.py", 5, 5, ')', None).is_none());
+            let skipped = plan(&source, "main.py", 5, 5, ')', Some(&tracked)).unwrap();
+            assert_eq!(skipped.kind, SKIP);
+            assert_eq!(selection(&skipped), (6, 6));
+            let removed = plan(&source, "main.py", 5, 5, '\0', Some(&tracked)).unwrap();
+            assert_eq!(removed.kind, DELETE);
+            assert_eq!(edit(&removed), (4, 6));
+            assert_eq!(selection(&removed), (4, 4));
+
+            let changed = Buffer::new("call[)").snapshot();
+            assert!(plan(&changed, "main.py", 5, 5, '\0', Some(&tracked)).is_none());
+            let quoted = Buffer::new("\"\\\"").snapshot();
+            let quote = HickEditorSourcePair {
+                open: 0,
+                close: 2,
+                opening: 34,
+                closing: 34,
+            };
+            assert!(plan(&quoted, "main.py", 2, 2, '"', Some(&quote)).is_none());
+        }
+
+        #[test]
+        fn native_source_pair_ffi_refusal_leaves_output_unchanged() {
+            let source = Buffer::new("call").snapshot();
+            let mut out = make_plan(42, 34, 7..8, 15, 12);
+            let path = b"sample.py";
+            let result = unsafe {
+                hick_editor_plan_source_pair(
+                    &source,
+                    path.as_ptr(),
+                    path.len(),
+                    50,
+                    50,
+                    40,
+                    ptr::null(),
+                    &mut out,
+                )
+            };
+            assert_eq!(result, INVALID);
+            assert_eq!(out.kind, 42);
+            assert_eq!(edit(&out), (7, 8));
+            assert_eq!(selection(&out), (15, 12));
+            assert_eq!(
+                unsafe {
+                    hick_editor_plan_source_pair(
+                        &source,
+                        path.as_ptr(),
+                        path.len(),
+                        4,
+                        4,
+                        40,
+                        ptr::null(),
+                        &mut out,
+                    )
+                },
+                OK
+            );
+            assert_eq!(out.kind, INSERT);
+            assert_eq!(edit(&out), (4, 4));
+        }
+    }
+}
+</host:copy>
+
 <host:copy id="editor-c-ownership-test">
 #[cfg(test)]
 mod tests {
@@ -1557,6 +2200,29 @@ int32_t hick_editor_replace_utf16_many(HickEditorBuffer *buffer, const HickEdito
  * publish it with restore after validating every base in a reviewed group. */
 HickEditorSnapshot *hick_editor_preview_replace_utf16_many(const HickEditorSnapshot *base,
                                                            const uint8_t *input, size_t len, size_t count);
+
+typedef struct HickEditorSourcePair {
+    size_t open, close;
+    uint32_t opening, closing;
+} HickEditorSourcePair;
+
+enum { HICK_EDITOR_PAIR_INSERT = 1, HICK_EDITOR_PAIR_SKIP = 2, HICK_EDITOR_PAIR_DELETE = 3 };
+
+typedef struct HickEditorSourcePairPlan {
+    uint32_t kind, closing;
+    HickEditorRange edit, selection;
+} HickEditorSourcePairPlan;
+
+/* Decide a typed delimiter or Backspace (key zero) against immutable source.
+ * Optional known supplies one editor-tracked pair with authored offsets and
+ * ASCII character values. For insert, wrap the exact edit range between key
+ * and closing. For skip, change only the selection. Delete clears edit.
+ * Ranges use UTF-16; selection holds anchor then caret and may run backward.
+ * INVALID leaves out unchanged. Inputs must not alias the exclusive output.
+ * Apply only against the same current snapshot and native selection. */
+int32_t hick_editor_plan_source_pair(const HickEditorSnapshot *source, const uint8_t *path,
+    size_t path_len, size_t anchor, size_t caret, uint32_t key,
+    const HickEditorSourcePair *known, HickEditorSourcePairPlan *out);
 
 /* Validate flat fields against the private result of a packed edit. A zero
  * count checks the base itself. Tab order index 0 is the single exit point. */
@@ -14502,7 +15168,7 @@ VoiceOver session still need platform acceptance.
 }
 </host:copy>
 
-<host:file path="crates/hick-editor/src/ffi.rs"><host:paste select="#editor-c-ownership"/><host:paste select="#editor-c-ranges"/><host:paste select="#editor-c-edit"/><host:paste select="#editor-c-ownership-test"/><host:paste select="#editor-browser-wasm-collaboration"/></host:file>
+<host:file path="crates/hick-editor/src/ffi.rs"><host:paste select="#editor-c-ownership"/><host:paste select="#editor-c-ranges"/><host:paste select="#editor-c-edit"/><host:paste select="#editor-native-source-pair-policy"/><host:paste select="#editor-native-source-pair-tests"/><host:paste select="#editor-c-ownership-test"/><host:paste select="#editor-browser-wasm-collaboration"/></host:file>
 <host:file path="crates/hick-editor/include/hick_editor.h"><host:paste select="#editor-c-header"/></host:file>
 <host:file path="crates/hick-editor/Package.swift"><host:paste select="#editor-swift-package"/></host:file>
 <host:file path="crates/hick-editor/include/module.modulemap"><host:paste select="#editor-swift-abi-module"/></host:file>

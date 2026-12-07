@@ -271,6 +271,7 @@ type DesktopSourceBridge = {
     done: (accepted: boolean) => void): void;
   applyReviewedDraftGroup?(drafts: string, done: (accepted: boolean) => void): void;
   setReadOnly(id: string, value: boolean): void;
+  setSourcePairPath?(id: string, path: string): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
   presentInlayHints?(id: string, revision: number, rows: {end: number; label: string}[]): void;
@@ -621,11 +622,15 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         return;
       }
       let painted: RecordedAuthorship | undefined;
-      let paintedRevision = -1;
+      let paintedRevision = -1, pairingPath: string | undefined;
       const synchronize = () => {
         if (!opened || disposed || conflict || pending) return;
         const next = buffer.text;
         if (next === text) {
+          if (pairingPath !== buffer.file.path) {
+            pairingPath = buffer.file.path;
+            bridge.setSourcePairPath?.(id, pairingPath);
+          }
           bridge.setReadOnly(id, !allowed());
           const reading = buffer.dirty ? undefined : authorship.current;
           if (painted !== reading || paintedRevision !== revision) {

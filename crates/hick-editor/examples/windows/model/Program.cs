@@ -6,6 +6,47 @@ static void Require(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+if (args is ["--source-pairs-only"])
+{
+    VerifySourcePairs();
+    return;
+}
+
+static void VerifySourcePairs()
+{
+    const string text = "# 🧪\r\n```python\r\ncall(price)\r\n```\r\n";
+    using var editor = new EditorBuffer(Encoding.UTF8.GetBytes(text));
+    using var source = editor.Capture();
+    var path = Encoding.UTF8.GetBytes("notes.md");
+    var from = text.IndexOf("price", StringComparison.Ordinal);
+    var before = new WindowSelection(from + 5, from);
+    var plan = source.PlanSourcePair(path, before, '[', known: null)
+        ?? throw new InvalidOperationException("The C ABI refused a Python selection.");
+    Require(plan.Kind == NativeSourcePairPlan.Insert && plan.Closing == ']' &&
+        plan.Edit.Start == (nuint)from && plan.Edit.End == (nuint)(from + 5),
+        "The managed ABI read a different replacement.");
+    var after = new WindowSelection((long)plan.Selection.Start, (long)plan.Selection.End);
+    Require(after == new WindowSelection(from + 6, from + 1), "Wrapping lost the backward selection.");
+    var batch = ReplacementBatch.Prepare(source, [new(from, from + 5, "[price]")])!;
+    var history = new EditHistory();
+    Require(editor.ReplaceMany(source, batch.Forward, out _), "The planned batch was refused.");
+    history.Record(batch, before, after);
+    using var updated = editor.Capture();
+    var expected = text.Replace("price", "[price]", StringComparison.Ordinal);
+    Require(updated.Read(new SourceSpan(0, updated.Length)) == expected, "Wrapping changed other authored bytes.");
+    var tracked = new NativeSourcePair { Open = (nuint)from, Close = (nuint)(from + 6), Opening = '[', Closing = ']' };
+    var atCloser = new WindowSelection(from + 6, from + 6);
+    Require(updated.PlanSourcePair(path, atCloser, ']', null) is null, "An untracked delimiter skipped.");
+    var skipped = updated.PlanSourcePair(path, atCloser, ']', tracked);
+    Require(skipped is { Kind: NativeSourcePairPlan.Skip } && skipped.Value.Selection.End == (nuint)(from + 7),
+        "The tracked closer did not move the caret.");
+    Require(history.Replay(editor, updated, true, out var undone, out _) && undone == before, "Undo lost the original selection.");
+    using var restored = editor.Capture();
+    Require(restored.Read(new SourceSpan(0, restored.Length)) == text, "Undo changed CRLF or source text.");
+    Require(history.Replay(editor, restored, false, out var redone, out _) && redone == after, "Redo lost the wrapped selection.");
+    Console.WriteLine("Verified managed delimiter proposals, tracked closer, and exact CRLF history.");
+}
+
 if (args is ["--find-only", var findFixture])
 {
     VerifyFindAndReplace(findFixture);
