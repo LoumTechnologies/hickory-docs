@@ -150,6 +150,8 @@ public:
     std::size_t lineCount() const;
     std::optional<QString> readLine(std::size_t line) const;
     Selection sourceSelection() const;
+    bool selectSourceRectangle();
+    bool addSourceCursor(int direction);
     struct WorkspaceView {
         Selection selection;
         int top;
@@ -198,6 +200,7 @@ private:
     struct SelectionGroup {
         std::vector<Selection> ranges;
         std::size_t primary = 0;
+        std::optional<std::size_t> goalColumn;
     };
     struct BatchEdit {
         std::vector<SourceReplacement> forward;
@@ -240,7 +243,10 @@ private:
     bool commandEnabled(QKeySequence::StandardKey key) const;
     bool runCommand(QKeySequence::StandardKey key);
     bool replaceSelectedText(QString replacement, bool cut = false);
+    bool selectionGroupAvailable() const;
     bool selectSourceMatches(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges);
+    void showSourceSelections(SelectionGroup group);
+    std::optional<std::size_t> offsetAtSourceColumn(std::size_t line, std::size_t column) const;
     void clearSourceSelections();
     bool editSourceSelections(const QString& replacement, int direction = 0);
     bool editSourceSelectionKey(const QKeyEvent& key);

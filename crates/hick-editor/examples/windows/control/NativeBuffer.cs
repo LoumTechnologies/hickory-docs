@@ -924,7 +924,7 @@ internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSour
     }
 }
 
-internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex)
+internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex, long? GoalColumn = null)
 {
     internal const int Limit = 256;
     internal WindowSelection Primary => Ranges[PrimaryIndex];
@@ -945,6 +945,43 @@ internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int Primar
             ranges[index] = span;
         }
         return new(ranges, Math.Max(0, primary));
+    }
+
+    internal static SourceSelectionGroup? Rectangle(EditorBuffer.Snapshot source, WindowSelection selection)
+    {
+        if (source.LineAt(selection.Start) is not long first || source.LineAt(selection.End) is not long last ||
+            last <= first || last - first >= Limit || source.Line(first) is not { } firstRow ||
+            source.Line(last) is not { } lastRow) return null;
+        var left = Math.Min(selection.Start - firstRow.Start, selection.End - lastRow.Start);
+        var right = Math.Max(selection.Start - firstRow.Start, selection.End - lastRow.Start);
+        var ranges = new WindowSelection[(int)(last - first + 1)];
+        for (var index = 0; index < ranges.Length; index++)
+        {
+            if (OffsetAtColumn(source, first + index, left) is not long start ||
+                OffsetAtColumn(source, first + index, right) is not long end) return null;
+            ranges[index] = new(start, end);
+        }
+        return new(ranges, ranges.Length - 1);
+    }
+
+    internal SourceSelectionGroup? AddAdjacent(EditorBuffer.Snapshot source, int direction)
+    {
+        if (direction is not (-1 or 1) || Ranges.Length >= Limit) return null;
+        var edge = direction < 0 ? Ranges[0] : Ranges[^1];
+        var boundary = direction < 0 ? edge.Start : edge.End;
+        if (source.LineAt(boundary) is not long line || source.LineAt(edge.End) is not long head ||
+            source.Line(head) is not { } row || (direction < 0 ? line == 0 : line + 1 >= source.Lines)) return null;
+        var column = GoalColumn ?? edge.End - row.Start;
+        if (OffsetAtColumn(source, line + direction, column) is not long caret) return null;
+        var added = new WindowSelection(caret, caret);
+        return direction < 0 ? new([added, ..Ranges], 0, column) : new([..Ranges, added], Ranges.Length, column);
+    }
+
+    private static long? OffsetAtColumn(EditorBuffer.Snapshot source, long line, long column)
+    {
+        if (source.Line(line) is not { } row) return null;
+        var at = Math.Min(row.Start + column, TextWindow.ContentEnd(source, row));
+        return source.LineAt(at).HasValue ? at : at > row.Start ? at - 1 : null;
     }
 
     internal (ReplacementBatch Batch, SourceSelectionGroup Group)? Prepare(

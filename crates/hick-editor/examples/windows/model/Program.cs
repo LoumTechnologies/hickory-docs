@@ -52,7 +52,19 @@ static void VerifySourceMultipleSelections()
     Require(undone.Read(new(0, undone.Length)) == text &&
         history.Replay(buffer, undone, false, out selected, out _, out _, out restored) &&
         selected == after.Primary && restored == after, "Redo did not recover the edited group.");
-    Console.WriteLine("Verified WinForms source match bounds, Unicode batch planning, and grouped history via the Rust ABI.");
+    using var columns = new EditorBuffer(Encoding.UTF8.GetBytes("pq🙂xy\r\ns\r\nuvwx"));
+    using var rows = columns.Capture();
+    var last = rows.Line(2)!.Value.Start;
+    var rectangle = SourceSelectionGroup.Rectangle(rows, new(4, last + 3));
+    Require(rectangle is not null && rectangle.Ranges.SequenceEqual([new(2, 4), new(9, 9), new(last + 3, last + 4)]),
+        "Rectangle did not round the scalar and short-row boundaries.");
+    var below = new SourceSelectionGroup([new(4, 4)], 0).AddAdjacent(rows, 1)?.AddAdjacent(rows, 1);
+    Require(below is not null && below.Ranges.SequenceEqual([new(4, 4), new(9, 9), new(last + 4, last + 4)]),
+        "Adding a caret below a short row lost the original column.");
+    var above = new SourceSelectionGroup([new(last + 3, last + 3)], 0).AddAdjacent(rows, -1)?.AddAdjacent(rows, -1);
+    Require(above?.Primary == new WindowSelection(2, 2) && above.AddAdjacent(rows, -1) is null,
+        "Adding a caret above crossed the start or split the Unicode scalar.");
+    Console.WriteLine("Verified WinForms source match bounds, grouped history, and scalar-safe column and adjacent carets via the Rust ABI.");
 }
 
 static void VerifySourcePairs()

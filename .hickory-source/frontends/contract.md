@@ -4605,18 +4605,22 @@ also preserves the direction of a backward selection and checks refusal
 when the file becomes generated. The Apple and Android tests cover an
 unterminated final line and preserve the saved baseline.
 
-Every editor needs multiple selections for editing repeated text. Browser
-uses its established rectangular and multi-cursor commands. Apple and Android
+Every editor needs multiple selections for editing repeated text. The
+CodeMirror browser variants use their rectangular and multi-cursor commands.
+The Rust-backed Simple Browser still needs grouped editing. Apple and Android
 offer Select all matches in Find and column selection and additional cursors
 above or below in Edit, bounded to 256 selections. Apple broadcasts ordinary
 typing through one native undo transaction. Android broadcasts physical-keyboard
 typing and offers Apply to selections for touch input.
 
-Qt and WinForms Find select up to 256 matches in the current local source
-buffer. Typing, pasting, Backspace and Delete apply through one native
-history step, with Undo and Redo restoring the group. IME composition on
-Apple, Android, Qt and WinForms retires secondary selections. Qt and
-WinForms still need column and adjacent-caret commands.
+The Qt and WinForms local source panes select up to 256 Find matches or use
+the existing Edit menu to select a column or add a cursor above or below.
+Typing, pasting, Backspace and Delete apply through one native history step.
+Undo and Redo restore the group. Column and adjacent-caret commands use
+UTF-16 columns on logical source rows. They clamp before a short row's
+line ending or a scalar that crosses the requested column. An adjacent caret
+on a short row retains the requested column for the next longer row. IME
+composition on Apple, Android, Qt and WinForms retires secondary selections.
 
 The mounted Qt verifier opens Find on a CRLF source with
 `call(alpha, alpha)`. It shows the secondary selection, types `call(x, x)`
@@ -4624,9 +4628,12 @@ through one two-edit workspace batch, and restores both ranges on Undo.
 It pastes and deletes one 🧪 grapheme at each caret, then commits `犬` only
 at the primary caret through IME. Making the source read-only clears the
 secondary mark and preserves the exact bytes when a key is pressed. The
-WinForms managed verifier checks bounded matching, grapheme-safe batch
-planning, and undo and redo with the Rust ABI. The RichEdit input fixture
-requires a Windows session.
+column test replaces three slices across `pq🙂xy`, `s` and `uvwx`, producing
+`pqZxy`, `sZ` and `uvwZ` with their CRLF endings intact. The adjacent-caret
+test checks the clamped short row and recovery of the longer-row column.
+The WinForms managed verifier checks bounded matching, grapheme-safe edits
+and the same column boundaries through the Rust ABI. The desktop Edit
+menu and RichEdit input fixture still need mounted application runs.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
 

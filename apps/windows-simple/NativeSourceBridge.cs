@@ -840,6 +840,19 @@ internal sealed class NativeSourceBridge
         if (pane.Room is not null || (!selection && pane.Editor.ReadOnly) || !pane.Editor.Visible ||
             pane.Editor.WorkspaceRevision != pane.DeliveredRevision || pane.Editor.ReadWorkspaceView() is not { } view) return false;
         pane.Editor.FocusWorkspaceSource();
+        // RichEdit owns the current selection. Column commands need no provider response.
+        if (command is "rectangle" or "cursorAbove" or "cursorBelow")
+        {
+            var accepted = command == "rectangle" ? pane.Editor.SelectSourceRectangle() :
+                pane.Editor.AddSourceCursor(command == "cursorAbove" ? -1 : 1);
+            if (accepted)
+            {
+                pane.PendingSourceCommandTicket = 0;
+                DismissCaret(id, pane);
+                Post(new { channel = Channel, kind = "sourceFocused", pane.Page, id });
+            }
+            return accepted;
+        }
         ObserveCommandSelection(pane, view);
         var guarded = selection || command == "toggleLineComment";
         pane.PendingSourceCommandTicket = guarded ? ++pane.SourceCommandTicket : 0;

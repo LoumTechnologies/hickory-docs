@@ -139,6 +139,50 @@ void verifySourceSelectionGroup() {
         "Typing into a retired read-only group changed source.");
 }
 
+void verifySourceColumns() {
+    const auto baseline = QStringLiteral("pq🙂xy\r\ns\r\nuvwx\r\n");
+    Editor editor(baseline.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(QTest::qWaitFor([&] { return input->hasFocus(); }), "Column fixture did not receive focus.");
+
+    const auto last = std::size_t(baseline.indexOf(QStringLiteral("uvwx")));
+    require(editor.revealWorkspaceSelection(editor.captureSource().get(), {4, last + 3}) &&
+        editor.selectSourceRectangle(), "The column command did not convert the cross-row selection.");
+    const auto primary = editor.sourceSelection();
+    require(primary.anchor == last + 4 && primary.caret == last + 3 && input->extraSelections().size() == 1,
+        "Rectangle projection lost its directed primary or the supplementary scalar selection.");
+    QTest::keyClicks(input, QStringLiteral("Z"));
+    require(editor.readLine(0) == QStringLiteral("pqZxy\r\n") && editor.readLine(1) == QStringLiteral("sZ\r\n") &&
+        editor.readLine(2) == QStringLiteral("uvwZ\r\n"), "Grouped typing split a scalar or crossed a row ending.");
+    require(editor.undo() && editor.readLine(0) == QStringLiteral("pq🙂xy\r\n") && editor.readLine(1) == QStringLiteral("s\r\n"),
+        "Undo did not restore the rectangle's exact source.");
+    QTest::keyClick(input, Qt::Key_Escape);
+    require(editor.reveal(4) && editor.addSourceCursor(1) &&
+        editor.sourceSelection().caret == std::size_t(baseline.indexOf(QStringLiteral("s\r\n"))) + 1 &&
+        editor.addSourceCursor(1) && editor.sourceSelection().caret == last + 4,
+        "Adding carets below lost the original column on a short row.");
+    QTest::keyClicks(input, QStringLiteral("X"));
+    require(editor.readLine(0) == QStringLiteral("pq🙂Xxy\r\n") && editor.readLine(1) == QStringLiteral("sX\r\n") &&
+        editor.readLine(2) == QStringLiteral("uvwxX\r\n"), "Adjacent carets did not type at the projected columns.");
+    require(editor.undo(), "Adjacent caret input had no native Undo step.");
+    QTest::keyClick(input, Qt::Key_Escape);
+    require(editor.reveal(last + 3) && editor.addSourceCursor(-1) && editor.addSourceCursor(-1) &&
+        editor.sourceSelection().caret == 2 && !editor.addSourceCursor(-1),
+        "Adding carets above lost the desired column or crossed the start of the document.");
+    require(editor.reveal(last), "The next navigation could not reveal the requested row.");
+    QTest::keyClicks(input, QStringLiteral("V"));
+    require(editor.readLine(0) == QStringLiteral("pq🙂xy\r\n") && editor.readLine(1) == QStringLiteral("s\r\n") &&
+        editor.readLine(2) == QStringLiteral("Vuvwx\r\n"), "Navigation left the old carets armed.");
+    input->setReadOnly(true);
+    require(!editor.selectSourceRectangle() && !editor.addSourceCursor(1),
+        "A read-only source admitted an editable selection group.");
+    std::puts("Verified Qt column and adjacent-caret commands across CRLF, Unicode, short rows, and native history.");
+}
+
 void verifySourcePairs() {
     const auto text = QStringLiteral("# Notes 🧪\r\n```python\r\nresult = call\r\n```\r\n");
     const auto caret = std::size_t(text.indexOf(QStringLiteral("call"))) + 4;
@@ -3737,6 +3781,7 @@ int main(int argc, char** argv) {
         const auto args = app.arguments();
         if (args == QStringList{args.first(), QStringLiteral("--source-multiple-selections-only")}) {
             verifySourceSelectionGroup();
+            verifySourceColumns();
             std::puts("Verified Qt Find selections, grouped input, CRLF history, and literal IME commit.");
             return 0;
         }

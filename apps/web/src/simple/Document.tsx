@@ -278,7 +278,7 @@ type DesktopSourceBridge = {
   presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
-  requestSourceCommand?(id: string, command: EverydayCommand | "toggleLineComment"): void;
+  requestSourceCommand?(id: string, command: DesktopSourceCommand): void;
   applySelectionCommand?(id: string, revision: number, ticket: number, anchor: number, caret: number,
     done: (epoch: number | false) => void): void;
   closePane(id: string): void;
@@ -311,7 +311,7 @@ type DesktopDraft = {
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
-  sourceCommand(command: EverydayCommand | "toggleLineComment"): boolean;
+  sourceCommand(command: DesktopSourceCommand): boolean;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
   apply(patch: SourcePatch): Promise<boolean>;
   prepareDraft(patch: SourcePatch): DesktopDraft | undefined;
@@ -722,7 +722,8 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         get interaction() { return interaction; },
         sourceCommand(command) {
           if (!readable() || !bridge.requestSourceCommand ||
-              ((isLineCommand(command) || command === "toggleLineComment") && (!allowed() || buffer.saving || review))) return false;
+              ((isLineCommand(command) || isMultiSelectionCommand(command) || command === "toggleLineComment") &&
+              (!allowed() || buffer.saving || review))) return false;
           bridge.requestSourceCommand(id, command);
           return true;
         },
@@ -2999,6 +3000,8 @@ const lineCommands = {
 type LineCommand = keyof typeof lineCommands;
 type SelectionCommand = "expandSelection" | "shrinkSelection";
 type EverydayCommand = LineCommand | SelectionCommand;
+type MultiSelectionCommand = "rectangle" | "cursorBelow" | "cursorAbove";
+type DesktopSourceCommand = EverydayCommand | MultiSelectionCommand | "toggleLineComment";
 type LineMap = { at: (offset: number) => number | undefined; row: (index: number) => Span | undefined };
 
 function isLineCommand(command: string): command is LineCommand {
@@ -3007,6 +3010,10 @@ function isLineCommand(command: string): command is LineCommand {
 
 function isSelectionCommand(command: string): command is SelectionCommand {
   return command === "expandSelection" || command === "shrinkSelection";
+}
+
+function isMultiSelectionCommand(command: string): command is MultiSelectionCommand {
+  return command === "rectangle" || command === "cursorBelow" || command === "cursorAbove";
 }
 
 function validEditorOffset(source: string, at: number) {
@@ -4031,10 +4038,11 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
     snippetChoices: !!menu?.choices,
   };
 }
-export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|"toggleLineComment"|EverydayCommand) {
+export function runEditorCommand(buffer: Buffer,command: MultiSelectionCommand|"tools"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|"toggleLineComment"|EverydayCommand) {
   if (command === "tools" && openDesktopCompletion.get(buffer)?.()) return true;
   const desktop = desktopSources.get(buffer);
-  if (desktop && (isLineCommand(command) || isSelectionCommand(command) || command === "toggleLineComment")) return desktop.sourceCommand(command);
+  if (desktop && (isLineCommand(command) || isSelectionCommand(command) || isMultiSelectionCommand(command) ||
+      command === "toggleLineComment")) return desktop.sourceCommand(command);
   const rust = currentRustSource(buffer);
   if (rust) {
     if (command === "toggleLineComment") {

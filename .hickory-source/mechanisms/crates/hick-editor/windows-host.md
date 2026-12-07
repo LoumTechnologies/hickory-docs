@@ -3873,17 +3873,42 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         Install(top, selected, reveal: true);
     }
 
+    private bool SelectionGroupAvailable() => !IsDisposed && !installing && !buffer.IsReplica &&
+        !input.ReadOnly && !input.Composing;
+
+    public bool SelectSourceRectangle()
+    {
+        if (!SelectionGroupAvailable() || SourceSelectionGroup.Rectangle(snapshot, Selection()) is not { } group)
+            return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
+    public bool AddSourceCursor(int direction)
+    {
+        if (!SelectionGroupAvailable()) return false;
+        var current = sourceSelections ?? new SourceSelectionGroup([Selection()], 0);
+        if (current.AddAdjacent(snapshot, direction) is not { } group) return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
     private bool SelectSourceMatches(SourceSpan[] ranges, long origin)
     {
-        if (IsDisposed || installing || buffer.IsReplica || input.ReadOnly || input.Composing ||
-            SourceSelectionGroup.FromMatches(snapshot, ranges, origin) is not { } group) return false;
+        if (!SelectionGroupAvailable() || SourceSelectionGroup.FromMatches(snapshot, ranges, origin) is not { } group)
+            return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
+    private void ShowSourceSelections(SourceSelectionGroup group)
+    {
         sourceSelections = group.Ranges.Length > 1 ? group : null;
         linked = null;
         ClearWorkspaceCaretMarks();
         RevealHistorySelection(group.Primary);
         input.Invalidate();
         WorkspaceCaretInvalidated?.Invoke();
-        return true;
     }
 
     private void ClearSourceSelections()
@@ -4060,6 +4085,11 @@ restores the secondary ranges as well as the native primary. Deletion reads a
 bounded logical row for Unicode grapheme boundaries, including CRLF at a row
 join. A pointer selection or IME composition returns ownership to RichEdit.
 
+Columns are logical UTF-16 offsets within each authored row. Resolve both edges
+before projecting a rectangle. Clamp at the end of short rows and before any
+surrogate pair that straddles the requested offset. When adding an adjacent
+caret, keep the desired column in the group so the next longer row can use it.
+
 <winhost:copy id="editor-windows-history">
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {
@@ -4132,7 +4162,7 @@ internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSour
     }
 }
 
-internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex)
+internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex, long? GoalColumn = null)
 {
     internal const int Limit = 256;
     internal WindowSelection Primary => Ranges[PrimaryIndex];
@@ -4153,6 +4183,43 @@ internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int Primar
             ranges[index] = span;
         }
         return new(ranges, Math.Max(0, primary));
+    }
+
+    internal static SourceSelectionGroup? Rectangle(EditorBuffer.Snapshot source, WindowSelection selection)
+    {
+        if (source.LineAt(selection.Start) is not long first || source.LineAt(selection.End) is not long last ||
+            last <= first || last - first >= Limit || source.Line(first) is not { } firstRow ||
+            source.Line(last) is not { } lastRow) return null;
+        var left = Math.Min(selection.Start - firstRow.Start, selection.End - lastRow.Start);
+        var right = Math.Max(selection.Start - firstRow.Start, selection.End - lastRow.Start);
+        var ranges = new WindowSelection[(int)(last - first + 1)];
+        for (var index = 0; index < ranges.Length; index++)
+        {
+            if (OffsetAtColumn(source, first + index, left) is not long start ||
+                OffsetAtColumn(source, first + index, right) is not long end) return null;
+            ranges[index] = new(start, end);
+        }
+        return new(ranges, ranges.Length - 1);
+    }
+
+    internal SourceSelectionGroup? AddAdjacent(EditorBuffer.Snapshot source, int direction)
+    {
+        if (direction is not (-1 or 1) || Ranges.Length >= Limit) return null;
+        var edge = direction < 0 ? Ranges[0] : Ranges[^1];
+        var boundary = direction < 0 ? edge.Start : edge.End;
+        if (source.LineAt(boundary) is not long line || source.LineAt(edge.End) is not long head ||
+            source.Line(head) is not { } row || (direction < 0 ? line == 0 : line + 1 >= source.Lines)) return null;
+        var column = GoalColumn ?? edge.End - row.Start;
+        if (OffsetAtColumn(source, line + direction, column) is not long caret) return null;
+        var added = new WindowSelection(caret, caret);
+        return direction < 0 ? new([added, ..Ranges], 0, column) : new([..Ranges, added], Ranges.Length, column);
+    }
+
+    private static long? OffsetAtColumn(EditorBuffer.Snapshot source, long line, long column)
+    {
+        if (source.Line(line) is not { } row) return null;
+        var at = Math.Min(row.Start + column, TextWindow.ContentEnd(source, row));
+        return source.LineAt(at).HasValue ? at : at > row.Start ? at - 1 : null;
     }
 
     internal (ReplacementBatch Batch, SourceSelectionGroup Group)? Prepare(
@@ -5194,7 +5261,17 @@ internal static class Verify
         SendKeys.SendWait("{ESC}");
         SendKeys.SendWait("z");
         Require(editor.ReadSourceLine(1) == "call(x🧪z, x🧪)\r\n", "Escape left the second caret active.");
-        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, and exact history.");
+        Require(editor.RevealWorkspaceSelection(editor.WorkspaceRevision, first, first + 1, null) &&
+            !editor.SelectSourceRectangle(), "A single-row selection was accepted as a rectangle.");
+        Require(editor.RevealWorkspaceSelection(editor.WorkspaceRevision, 0, first + 1, null) &&
+            editor.SelectSourceRectangle() && editor.SourceSelection == (6L, first - 5),
+            "RichEdit did not accept the cross-row column selection.");
+        Require(editor.RevealSourceOffset(2) && editor.AddSourceCursor(1), "RichEdit could not add a caret below.");
+        SendKeys.SendWait("Q");
+        Require(editor.ReadSourceLine(0) == "# Q🐝\r\n" &&
+            editor.ReadSourceLine(1)?.StartsWith("caQll(", StringComparison.Ordinal) == true,
+            "RichEdit did not type at the two row-aligned carets.");
+        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, column and adjacent carets, and exact history.");
 
         static bool Until(Func<bool> ready)
         {
@@ -6533,7 +6610,19 @@ static void VerifySourceMultipleSelections()
     Require(undone.Read(new(0, undone.Length)) == text &&
         history.Replay(buffer, undone, false, out selected, out _, out _, out restored) &&
         selected == after.Primary && restored == after, "Redo did not recover the edited group.");
-    Console.WriteLine("Verified WinForms source match bounds, Unicode batch planning, and grouped history via the Rust ABI.");
+    using var columns = new EditorBuffer(Encoding.UTF8.GetBytes("pq🙂xy\r\ns\r\nuvwx"));
+    using var rows = columns.Capture();
+    var last = rows.Line(2)!.Value.Start;
+    var rectangle = SourceSelectionGroup.Rectangle(rows, new(4, last + 3));
+    Require(rectangle is not null && rectangle.Ranges.SequenceEqual([new(2, 4), new(9, 9), new(last + 3, last + 4)]),
+        "Rectangle did not round the scalar and short-row boundaries.");
+    var below = new SourceSelectionGroup([new(4, 4)], 0).AddAdjacent(rows, 1)?.AddAdjacent(rows, 1);
+    Require(below is not null && below.Ranges.SequenceEqual([new(4, 4), new(9, 9), new(last + 4, last + 4)]),
+        "Adding a caret below a short row lost the original column.");
+    var above = new SourceSelectionGroup([new(last + 3, last + 3)], 0).AddAdjacent(rows, -1)?.AddAdjacent(rows, -1);
+    Require(above?.Primary == new WindowSelection(2, 2) && above.AddAdjacent(rows, -1) is null,
+        "Adding a caret above crossed the start or split the Unicode scalar.");
+    Console.WriteLine("Verified WinForms source match bounds, grouped history, and scalar-safe column and adjacent carets via the Rust ABI.");
 }
 
 static void VerifySourcePairs()

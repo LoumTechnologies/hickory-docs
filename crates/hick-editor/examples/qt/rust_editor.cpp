@@ -589,6 +589,12 @@ protected:
             connect(action, &QAction::triggered, owner_, [owner = owner_, key = binding->key] { owner->runCommand(key); });
             action->setEnabled(owner_->commandEnabled(binding->key));
         }
+        if (owner_->selectionGroupAvailable()) {
+            menu->addSeparator();
+            menu->addAction(tr("Column selection"), owner_, [owner = owner_] { owner->selectSourceRectangle(); });
+            menu->addAction(tr("Add cursor above"), owner_, [owner = owner_] { owner->addSourceCursor(-1); });
+            menu->addAction(tr("Add cursor below"), owner_, [owner = owner_] { owner->addSourceCursor(1); });
+        }
         menu->exec(event->globalPos());
         event->accept();
     }
@@ -1790,10 +1796,6 @@ bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selectio
     if (!lineAt(selected.anchor) || !lineAt(selected.caret)) return false;
     if (viewport && (viewport->top < 0 || viewport->horizontal < 0 || viewport->column < 0 ||
         lineAt(viewport->origin) != units(viewport->top))) return false;
-    if (sourceSelections_) {
-        const auto& primary = sourceSelections_->ranges[sourceSelections_->primary];
-        if (primary.anchor != selected.anchor || primary.caret != selected.caret) clearSourceSelections();
-    }
     selectionGoalX_.reset();
     clearWorkspaceCaretMarks();
     if (!viewport) {
@@ -2208,6 +2210,10 @@ Editor::Selection Editor::selection() const {
 }
 
 void Editor::projectSelection(Selection selected) {
+    if (sourceSelections_) {
+        const auto& primary = sourceSelections_->ranges[sourceSelections_->primary];
+        if (primary.anchor != selected.anchor || primary.caret != selected.caret) clearSourceSelections();
+    }
     const bool collapsed = selected.anchor == selected.caret;
     const auto anchor = window_.local(selected.anchor, collapsed ? selected.beforeWrap : selected.anchor > selected.caret);
     const auto caret = collapsed ? anchor : window_.local(selected.caret, selected.caret > selected.anchor);
@@ -3518,8 +3524,78 @@ std::optional<QByteArray> Editor::packWorkspaceBatch(const std::vector<SourceRep
     return table;
 }
 
+bool Editor::selectionGroupAvailable() const {
+    return buffer_ && !installing_ && !control_->isReadOnly() && !control_->composing();
+}
+
+std::optional<std::size_t> Editor::offsetAtSourceColumn(std::size_t line, std::size_t column) const {
+    HickEditorRange row{};
+    if (hick_editor_line_utf16(snapshot_.get(), line, &row) != HICK_EDITOR_OK) return std::nullopt;
+    auto end = row.end;
+    if (end > row.start && read({end - 1, end}) == QStringLiteral("\n")) {
+        --end;
+        if (end > row.start && read({end - 1, end}) == QStringLiteral("\r")) --end;
+    }
+    const auto at = row.start + std::min(column, end - row.start);
+    std::size_t checkedLine = 0;
+    if (hick_editor_line_at(snapshot_.get(), at, &checkedLine) == HICK_EDITOR_OK) return at;
+    return at > row.start ? std::optional{at - 1} : std::nullopt;
+}
+
+bool Editor::selectSourceRectangle() {
+    if (!selectionGroupAvailable()) return false;
+    const auto selected = selection();
+    std::size_t anchorLine = 0, headLine = 0;
+    HickEditorRange anchorRow{}, headRow{};
+    if (hick_editor_line_at(snapshot_.get(), selected.anchor, &anchorLine) != HICK_EDITOR_OK ||
+        hick_editor_line_at(snapshot_.get(), selected.caret, &headLine) != HICK_EDITOR_OK ||
+        hick_editor_line_utf16(snapshot_.get(), anchorLine, &anchorRow) != HICK_EDITOR_OK ||
+        hick_editor_line_utf16(snapshot_.get(), headLine, &headRow) != HICK_EDITOR_OK) return false;
+    const auto [first, last] = std::minmax(anchorLine, headLine);
+    if (last == first || last - first >= selectionLimit) return false;
+    const auto anchorColumn = selected.anchor - anchorRow.start;
+    const auto headColumn = selected.caret - headRow.start;
+    SelectionGroup group;
+    group.primary = headLine - first;
+    for (auto line = first; line <= last; ++line) {
+        const auto anchor = offsetAtSourceColumn(line, anchorColumn);
+        const auto head = offsetAtSourceColumn(line, headColumn);
+        if (!anchor || !head) return false;
+        group.ranges.push_back({*anchor, *head});
+    }
+    showSourceSelections(std::move(group));
+    return true;
+}
+
+bool Editor::addSourceCursor(int direction) {
+    if (!selectionGroupAvailable() || (direction != -1 && direction != 1)) return false;
+    auto group = sourceSelections_.value_or(SelectionGroup{{selection()}});
+    if (group.ranges.size() >= selectionLimit) return false;
+    const auto edge = direction < 0 ? group.ranges.front() : group.ranges.back();
+    const auto limit = direction < 0 ? std::min(edge.anchor, edge.caret) : std::max(edge.anchor, edge.caret);
+    std::size_t line = 0, caretLine = 0;
+    HickEditorRange row{};
+    if (hick_editor_line_at(snapshot_.get(), limit, &line) != HICK_EDITOR_OK ||
+        hick_editor_line_at(snapshot_.get(), edge.caret, &caretLine) != HICK_EDITOR_OK ||
+        hick_editor_line_utf16(snapshot_.get(), caretLine, &row) != HICK_EDITOR_OK ||
+        (direction < 0 ? line == 0 : line + 1 >= lineCount())) return false;
+    const auto column = group.goalColumn.value_or(edge.caret - row.start);
+    const auto destination = offsetAtSourceColumn(direction < 0 ? line - 1 : line + 1, column);
+    if (!destination) return false;
+    group.goalColumn = column;
+    if (direction < 0) {
+        group.ranges.insert(group.ranges.begin(), {*destination, *destination});
+        group.primary = 0;
+    } else {
+        group.primary = group.ranges.size();
+        group.ranges.push_back({*destination, *destination});
+    }
+    showSourceSelections(std::move(group));
+    return true;
+}
+
 bool Editor::selectSourceMatches(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges) {
-    if (!buffer_ || installing_ || control_->isReadOnly() || control_->composing() ||
+    if (!selectionGroupAvailable() ||
         !hick_editor_snapshot_matches(source, snapshot_.get()) || ranges.empty() || ranges.size() > selectionLimit)
         return false;
 
@@ -3533,12 +3609,16 @@ bool Editor::selectSourceMatches(const HickEditorSnapshot* source, const std::ve
     const auto first = std::lower_bound(ranges.begin(), ranges.end(), origin,
         [](const auto& range, std::size_t offset) { return range.end <= offset; });
     group.primary = first == ranges.end() ? 0 : std::size_t(first - ranges.begin());
+    showSourceSelections(std::move(group));
+    return true;
+}
+
+void Editor::showSourceSelections(SelectionGroup group) {
     const auto selected = group.ranges[group.primary];
     linked_.reset();
     sourceSelections_ = group.ranges.size() > 1 ? std::optional{std::move(group)} : std::nullopt;
     clearWorkspaceCaretMarks();
     installNearSelection(selected);
-    return true;
 }
 
 void Editor::clearSourceSelections() {

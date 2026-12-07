@@ -173,7 +173,17 @@ internal static class Verify
         SendKeys.SendWait("{ESC}");
         SendKeys.SendWait("z");
         Require(editor.ReadSourceLine(1) == "call(x🧪z, x🧪)\r\n", "Escape left the second caret active.");
-        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, and exact history.");
+        Require(editor.RevealWorkspaceSelection(editor.WorkspaceRevision, first, first + 1, null) &&
+            !editor.SelectSourceRectangle(), "A single-row selection was accepted as a rectangle.");
+        Require(editor.RevealWorkspaceSelection(editor.WorkspaceRevision, 0, first + 1, null) &&
+            editor.SelectSourceRectangle() && editor.SourceSelection == (6L, first - 5),
+            "RichEdit did not accept the cross-row column selection.");
+        Require(editor.RevealSourceOffset(2) && editor.AddSourceCursor(1), "RichEdit could not add a caret below.");
+        SendKeys.SendWait("Q");
+        Require(editor.ReadSourceLine(0) == "# Q🐝\r\n" &&
+            editor.ReadSourceLine(1)?.StartsWith("caQll(", StringComparison.Ordinal) == true,
+            "RichEdit did not type at the two row-aligned carets.");
+        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, column and adjacent carets, and exact history.");
 
         static bool Until(Func<bool> ready)
         {

@@ -2053,17 +2053,42 @@ public sealed class HickoryEditor : UserControl
         Install(top, selected, reveal: true);
     }
 
+    private bool SelectionGroupAvailable() => !IsDisposed && !installing && !buffer.IsReplica &&
+        !input.ReadOnly && !input.Composing;
+
+    public bool SelectSourceRectangle()
+    {
+        if (!SelectionGroupAvailable() || SourceSelectionGroup.Rectangle(snapshot, Selection()) is not { } group)
+            return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
+    public bool AddSourceCursor(int direction)
+    {
+        if (!SelectionGroupAvailable()) return false;
+        var current = sourceSelections ?? new SourceSelectionGroup([Selection()], 0);
+        if (current.AddAdjacent(snapshot, direction) is not { } group) return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
     private bool SelectSourceMatches(SourceSpan[] ranges, long origin)
     {
-        if (IsDisposed || installing || buffer.IsReplica || input.ReadOnly || input.Composing ||
-            SourceSelectionGroup.FromMatches(snapshot, ranges, origin) is not { } group) return false;
+        if (!SelectionGroupAvailable() || SourceSelectionGroup.FromMatches(snapshot, ranges, origin) is not { } group)
+            return false;
+        ShowSourceSelections(group);
+        return true;
+    }
+
+    private void ShowSourceSelections(SourceSelectionGroup group)
+    {
         sourceSelections = group.Ranges.Length > 1 ? group : null;
         linked = null;
         ClearWorkspaceCaretMarks();
         RevealHistorySelection(group.Primary);
         input.Invalidate();
         WorkspaceCaretInvalidated?.Invoke();
-        return true;
     }
 
     private void ClearSourceSelections()

@@ -839,6 +839,18 @@ public slots:
         const auto view = pane->editor->workspaceView();
         if (!view) return false;
         pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        // These commands form selections from the current native text. They need no engine round trip.
+        const bool rectangle = command == QStringLiteral("rectangle");
+        const bool above = command == QStringLiteral("cursorAbove");
+        if (rectangle || above || command == QStringLiteral("cursorBelow")) {
+            const bool accepted = rectangle ? pane->editor->selectSourceRectangle() : pane->editor->addSourceCursor(above ? -1 : 1);
+            if (accepted) {
+                pane->pendingSourceCommandTicket = 0;
+                dismissCaret(id, *pane);
+                emit sourceFocused(id);
+            }
+            return accepted;
+        }
         observeCommandSelection(*pane, view->selection);
         const bool guarded = selection || command == QStringLiteral("toggleLineComment");
         pane->pendingSourceCommandTicket = guarded ? ++pane->sourceCommandTicket : 0;
