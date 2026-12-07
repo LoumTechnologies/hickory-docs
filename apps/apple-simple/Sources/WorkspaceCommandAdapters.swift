@@ -1,11 +1,12 @@
 import Foundation
 
 private let appleCompletionCommand = CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable")
+private let appleSignatureCommand = CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor")
 
 #if os(macOS)
 let macEditorCommandDescriptors = [
     appleCompletionCommand,
-    CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor"),
+    appleSignatureCommand,
     CommandDescriptor(id: "editor.insertElement", label: "Insert element…", group: "Edit", requires: "writable"),
     CommandDescriptor(id: "shell.fileSearch", label: "Go to File…", group: "Edit", requires: "always"),
     CommandDescriptor(id: "shell.actionSearch", label: "Find Command…", group: "Edit", requires: "always"),
@@ -325,9 +326,9 @@ extension Workspace {
         }
         var descriptors = SimpleCommandCatalog.descriptors
         handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }
+        handlers["editor.signature"] = { _ = self.currentBuffer?.showCaretSignature?() }
         #if os(macOS)
         descriptors.insert(contentsOf: macEditorCommandDescriptors, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
-        handlers["editor.signature"] = { _ = self.currentBuffer?.showCaretSignature?() }
         handlers["editor.insertElement"] = { self.currentBuffer?.openElementForm() }
         handlers["shell.fileSearch"] = { self.openEverywhere(scope: "file") }
         handlers["shell.actionSearch"] = { self.openEverywhere(scope: "action") }
@@ -341,7 +342,8 @@ extension Workspace {
             handlers["debug." + step] = { self.debugger?.step(step) }
         }
         #else
-        descriptors.insert(appleCompletionCommand, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
+        descriptors.insert(contentsOf: [appleCompletionCommand, appleSignatureCommand],
+                           at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
         #endif
         handlers.merge(ui){_,new in new}
         let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil,selectionEditor:self.selectionCommandBuffer != nil,commentEditor:self.commentCommandBuffer != nil)},handlers:handlers,descriptors:descriptors)

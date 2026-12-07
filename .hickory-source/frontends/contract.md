@@ -6142,6 +6142,14 @@ empty result for the held request. The editor kept its focus and bounds.
 See the receipts under
 `target/issue137-native-contributor-signature/`.
 
+The stock UIKit editor replayed the Unicode contributor through native
+text entry and Edit → Show Parameter Hints. Its mounted signature exposed
+`amount` at offset 141 and `currency` at 145 as the accessibility value
+of the bold parameter. After the first-argument reply was held and released,
+`currency` remained active at offset 146. The same editor kept focus, bounds
+and scroll. Both saved Markdown files stayed exact and the Python output
+stayed virtual. See `target/issue137-uikit-contributor-signature/stock-recheck/`.
+
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
 Undo restored `book.pr` at offsets 178 and 148. The selected popup pixels

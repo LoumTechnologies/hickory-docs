@@ -391,6 +391,12 @@ import WebKit
 // The cross-file fixture keeps the assembling entry loaded in the workspace
 // while the mounted input remains on the contributing Markdown file.
 extension UIKitParityAcceptanceTests {
+    private struct RoutedCall: Decodable {
+        let first: String
+        let second: String
+        let typed: String
+    }
+
     private struct RoutedCompletionCase: Decodable {
         let path: String
         let source: String
@@ -400,6 +406,7 @@ extension UIKitParityAcceptanceTests {
         let anchor: Int
         let alternateLabels: [String]?
         let projectPath: String?
+        let callParameters: RoutedCall?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -566,9 +573,82 @@ extension UIKitParityAcceptanceTests {
             let saved = try await engine.file(file)
             XCTAssertEqual(saved.content, fixture.source, language)
             XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
-            let evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
+            var evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
                 "rust": rust, "typed": typed, "accepted": buffer.text, "selection": [end, end],
                 "screen": [frame.width, frame.height], "scroll": [scroll.x, scroll.y]]
+            if let call = fixture.callParameters {
+                let gate = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
+                func post(_ phase: String) async throws {
+                    var request = URLRequest(url: gate.appendingPathComponent(phase))
+                    request.httpMethod = "POST"
+                    let (_, response) = try await URLSession.shared.data(for: request)
+                    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+                }
+                func waitForProvider(_ phase: String) async throws {
+                    for _ in 0..<120 {
+                        let (_, response) = try await URLSession.shared.data(from: gate.appendingPathComponent(phase))
+                        if (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    throw EngineError(message: "The provider did not reach \(phase).")
+                }
+                let member = NSRange(location: fixture.anchor, length: fixture.label.utf16.count)
+                func select(_ range: NSRange) async throws {
+                    XCTAssertTrue(buffer.selectSourceRange?(range, buffer.text) == true)
+                    try await mounted.wait("The selected call caret did not reach the mounted editor") {
+                        buffer.sourceEditorState?()?.selection == range
+                    }
+                }
+                let opening = "checkout("
+                try await select(member)
+                editor.insertText(opening)
+                let firstDraft = (fixture.source as NSString).replacingCharacters(in: member, with: opening)
+                let pairedDraft = (fixture.source as NSString).replacingCharacters(in: member, with: opening + ")")
+                try await mounted.wait("Opening the call did not update the contributor") {
+                    buffer.text == firstDraft || buffer.text == pairedDraft
+                }
+                let closer = buffer.text == pairedDraft ? ")" : ""
+                func readCall(_ typed: String, parameter: String) async throws -> [String: Any] {
+                    let draft = (fixture.source as NSString).replacingCharacters(in: member, with: typed + closer)
+                    let caret = fixture.anchor + typed.utf16.count
+                    try await mounted.wait("The mounted hint did not emphasize " + parameter) {
+                        mounted.view(UILabel.self) {
+                            $0.accessibilityIdentifier == "caret-parameter-hint" &&
+                            $0.accessibilityValue == parameter && $0.window === mounted.window
+                        } != nil
+                    }
+                    XCTAssertEqual(buffer.text, draft)
+                    XCTAssertEqual(buffer.sourceEditorState?()?.selection, NSRange(location: caret, length: 0))
+                    XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+                    XCTAssertEqual(editor.frame, frame)
+                    XCTAssertEqual(editor.contentOffset, scroll)
+                    XCTAssertTrue(editor.isFirstResponder)
+                    return ["source": draft, "selection": [caret, caret], "activeParameter": parameter]
+                }
+                var signatures = [try await readCall(opening, parameter: call.first)]
+                editor.insertText(call.typed)
+                let second = opening + call.typed
+                signatures.append(try await readCall(second, parameter: call.second))
+                try await post("signature-armed")
+                try await select(NSRange(location: fixture.anchor + opening.utf16.count, length: 0))
+                try mounted.command("editor.signature")
+                try await waitForProvider("signature-held")
+                try await select(NSRange(location: fixture.anchor + second.utf16.count, length: 0))
+                editor.insertText("2")
+                let changed = second + "2"
+                _ = try await readCall(changed, parameter: call.second)
+                try await post("signature")
+                try await waitForProvider("signature-returned")
+                try await Task.sleep(for: .milliseconds(180))
+                let current = mounted.view(UILabel.self) { $0.accessibilityIdentifier == "caret-parameter-hint" }
+                XCTAssertEqual(current?.accessibilityValue, call.second, "The late reply changed the highlighted argument.")
+                signatures.append(try await readCall(changed, parameter: call.second))
+                for signature in signatures {
+                    let bytes = try JSONSerialization.data(withJSONObject: signature, options: [.sortedKeys])
+                    NSLog("HickoryUIKitParity routed-signature %@", String(decoding: bytes, as: UTF8.self))
+                }
+                evidence["staleSignatureRetired"] = true
+            }
             let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
             NSLog("HickoryUIKitParity routed-completion %@", String(decoding: bytes, as: UTF8.self))
             mounted.workspace.close(nativeSourceTab(file.path))

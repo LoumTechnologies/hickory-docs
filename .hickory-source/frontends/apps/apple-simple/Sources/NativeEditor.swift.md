@@ -6486,6 +6486,36 @@ private extension DocumentBuffer {
     }
 }
 
+// Use the same native presentation for automatic and explicitly requested
+// hints. Expose the emphasized parameter as an accessibility value.
+private struct MobileParameterHint: UIViewRepresentable {
+    let hint: NativeParameterHint
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 2
+        label.textColor = .label
+        label.adjustsFontForContentSizeCategory = true
+        label.accessibilityIdentifier = "caret-parameter-hint"
+        label.isAccessibilityElement = true
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        let size = UIFont.preferredFont(forTextStyle: .caption1).pointSize
+        let text = NSMutableAttributedString(string: hint.label, attributes: [
+            .font: UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        ])
+        if let active = hint.active {
+            text.addAttribute(.font, value: UIFont.monospacedSystemFont(ofSize: size, weight: .bold),
+                              range: NSRange(active, in: hint.label))
+        }
+        label.attributedText = text
+        label.accessibilityLabel = hint.label
+        label.accessibilityValue = hint.active.map { String(hint.label[$0]) }
+    }
+}
+
 private struct MobileCaretLanguage: View {
     let buffer: DocumentBuffer
     let acceptsCompletionKeys: Bool
@@ -6512,6 +6542,10 @@ private struct MobileCaretLanguage: View {
     private struct DocumentationRequest: Equatable {
         let context: Context
         let row: Int
+    }
+    private struct SignatureRequest: Equatable {
+        let context: Context
+        let explicit: UUID
     }
     private var context: Context {
         Context(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
@@ -6584,6 +6618,7 @@ private struct MobileCaretLanguage: View {
 
     var body: some View {
         let key = context
+        let signatureRequest = SignatureRequest(context: key, explicit: buffer.mobileSignatureRequest)
         let offer = activeOffer
         let highlighted = offer?.id
         let detail = offer?.detail
@@ -6604,11 +6639,9 @@ private struct MobileCaretLanguage: View {
                 let height = listHeight + fixedHeight
                 VStack(alignment: .leading, spacing: 0) {
                     if let hint {
-                        let emphasized = hint.active.map { active in
-                            Text(hint.label[..<active.lowerBound]) + Text(hint.label[active]).bold() + Text(hint.label[active.upperBound...])
-                        } ?? Text(hint.label)
-                        emphasized.font(.system(.caption, design: .monospaced)).lineLimit(2)
-                            .frame(height: 40, alignment: .leading).allowsHitTesting(false)
+                        MobileParameterHint(hint: hint)
+                            .frame(height: 40, alignment: .leading)
+                            .allowsHitTesting(false)
                     }
                     ScrollViewReader { list in
                         ScrollView {
@@ -6670,6 +6703,13 @@ private struct MobileCaretLanguage: View {
                 buffer.mobileCompletionRequest = UUID()
                 return true
             }
+            buffer.showCaretSignature = {
+                guard buffer.language != nil, buffer.selection.length == 0,
+                      buffer.sourceEditorState?()?.composing == false else { return false }
+                buffer.focusSource?()
+                buffer.mobileSignatureRequest = UUID()
+                return true
+            }
         }
         .onDisappear {
             if heldInput != nil {
@@ -6682,6 +6722,7 @@ private struct MobileCaretLanguage: View {
                 buffer.mobileCompletionInput = nil
                 buffer.mobileCompletionControl = nil
                 buffer.showCaretCompletions = nil
+                buffer.showCaretSignature = nil
             }
         }
         .task(id: documentationRequest) {
@@ -6728,12 +6769,14 @@ private struct MobileCaretLanguage: View {
             guard !Task.isCancelled, shown == key, context == key, buffer.mobileCaretFrame?() != nil else { return }
             offers = result ?? []
         }
-        .task(id: key) {
+        .task(id: signatureRequest) {
             hint = nil
             guard let language = buffer.language, buffer.selection.length == 0,
+                  buffer.sourceEditorState?()?.composing == false,
                   buffer.mobileCaretFrame?() != nil else { return }
             let result = await language.caretSignature()
-            guard !Task.isCancelled, shown == key, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            guard !Task.isCancelled, context == key, buffer.mobileSignatureRequest == signatureRequest.explicit,
+                  buffer.sourceEditorState?()?.composing == false, buffer.mobileCaretFrame?() != nil else { return }
             hint = result
         }
     }

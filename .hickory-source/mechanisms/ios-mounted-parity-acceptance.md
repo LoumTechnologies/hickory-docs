@@ -424,6 +424,12 @@ import WebKit
 // The cross-file fixture keeps the assembling entry loaded in the workspace
 // while the mounted input remains on the contributing Markdown file.
 extension UIKitParityAcceptanceTests {
+    private struct RoutedCall: Decodable {
+        let first: String
+        let second: String
+        let typed: String
+    }
+
     private struct RoutedCompletionCase: Decodable {
         let path: String
         let source: String
@@ -433,6 +439,7 @@ extension UIKitParityAcceptanceTests {
         let anchor: Int
         let alternateLabels: [String]?
         let projectPath: String?
+        let callParameters: RoutedCall?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -599,9 +606,82 @@ extension UIKitParityAcceptanceTests {
             let saved = try await engine.file(file)
             XCTAssertEqual(saved.content, fixture.source, language)
             XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
-            let evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
+            var evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
                 "rust": rust, "typed": typed, "accepted": buffer.text, "selection": [end, end],
                 "screen": [frame.width, frame.height], "scroll": [scroll.x, scroll.y]]
+            if let call = fixture.callParameters {
+                let gate = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
+                func post(_ phase: String) async throws {
+                    var request = URLRequest(url: gate.appendingPathComponent(phase))
+                    request.httpMethod = "POST"
+                    let (_, response) = try await URLSession.shared.data(for: request)
+                    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+                }
+                func waitForProvider(_ phase: String) async throws {
+                    for _ in 0..<120 {
+                        let (_, response) = try await URLSession.shared.data(from: gate.appendingPathComponent(phase))
+                        if (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    throw EngineError(message: "The provider did not reach \(phase).")
+                }
+                let member = NSRange(location: fixture.anchor, length: fixture.label.utf16.count)
+                func select(_ range: NSRange) async throws {
+                    XCTAssertTrue(buffer.selectSourceRange?(range, buffer.text) == true)
+                    try await mounted.wait("The selected call caret did not reach the mounted editor") {
+                        buffer.sourceEditorState?()?.selection == range
+                    }
+                }
+                let opening = "checkout("
+                try await select(member)
+                editor.insertText(opening)
+                let firstDraft = (fixture.source as NSString).replacingCharacters(in: member, with: opening)
+                let pairedDraft = (fixture.source as NSString).replacingCharacters(in: member, with: opening + ")")
+                try await mounted.wait("Opening the call did not update the contributor") {
+                    buffer.text == firstDraft || buffer.text == pairedDraft
+                }
+                let closer = buffer.text == pairedDraft ? ")" : ""
+                func readCall(_ typed: String, parameter: String) async throws -> [String: Any] {
+                    let draft = (fixture.source as NSString).replacingCharacters(in: member, with: typed + closer)
+                    let caret = fixture.anchor + typed.utf16.count
+                    try await mounted.wait("The mounted hint did not emphasize " + parameter) {
+                        mounted.view(UILabel.self) {
+                            $0.accessibilityIdentifier == "caret-parameter-hint" &&
+                            $0.accessibilityValue == parameter && $0.window === mounted.window
+                        } != nil
+                    }
+                    XCTAssertEqual(buffer.text, draft)
+                    XCTAssertEqual(buffer.sourceEditorState?()?.selection, NSRange(location: caret, length: 0))
+                    XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+                    XCTAssertEqual(editor.frame, frame)
+                    XCTAssertEqual(editor.contentOffset, scroll)
+                    XCTAssertTrue(editor.isFirstResponder)
+                    return ["source": draft, "selection": [caret, caret], "activeParameter": parameter]
+                }
+                var signatures = [try await readCall(opening, parameter: call.first)]
+                editor.insertText(call.typed)
+                let second = opening + call.typed
+                signatures.append(try await readCall(second, parameter: call.second))
+                try await post("signature-armed")
+                try await select(NSRange(location: fixture.anchor + opening.utf16.count, length: 0))
+                try mounted.command("editor.signature")
+                try await waitForProvider("signature-held")
+                try await select(NSRange(location: fixture.anchor + second.utf16.count, length: 0))
+                editor.insertText("2")
+                let changed = second + "2"
+                _ = try await readCall(changed, parameter: call.second)
+                try await post("signature")
+                try await waitForProvider("signature-returned")
+                try await Task.sleep(for: .milliseconds(180))
+                let current = mounted.view(UILabel.self) { $0.accessibilityIdentifier == "caret-parameter-hint" }
+                XCTAssertEqual(current?.accessibilityValue, call.second, "The late reply changed the highlighted argument.")
+                signatures.append(try await readCall(changed, parameter: call.second))
+                for signature in signatures {
+                    let bytes = try JSONSerialization.data(withJSONObject: signature, options: [.sortedKeys])
+                    NSLog("HickoryUIKitParity routed-signature %@", String(decoding: bytes, as: UTF8.self))
+                }
+                evidence["staleSignatureRetired"] = true
+            }
             let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
             NSLog("HickoryUIKitParity routed-completion %@", String(decoding: bytes, as: UTF8.self))
             mounted.workspace.close(nativeSourceTab(file.path))
@@ -4940,7 +5020,7 @@ while message := receive():
 '''
 
 @contextmanager
-def fixture_gate(folder, *, marker_name='startup-diagnostic-release', observed=()):
+def fixture_gate(folder, *, marker_name='startup-diagnostic-release', observed=(), posted=()):
     release_path = '/' + uuid.uuid4().hex
     marker = folder/marker_name
 
@@ -4955,11 +5035,16 @@ def fixture_gate(folder, *, marker_name='startup-diagnostic-release', observed=(
 
         def do_POST(self):
             if self.path == release_path:
-                marker.touch()
-                self.send_response(204)
-                self.end_headers()
+                target = marker
             else:
-                self.send_error(404)
+                phase = next((part for part in posted if self.path == release_path + '/' + part), None)
+                if phase is None:
+                    self.send_error(404)
+                    return
+                target = marker.with_suffix('.' + phase)
+            target.touch()
+            self.send_response(204)
+            self.end_headers()
 
         def log_message(self, *_detail):
             pass
@@ -5372,7 +5457,9 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         routed = load_script('test-source-completion-browser')
         folder = workspace.parent
         if workflow == 'completion-selection' and completion_layout:
-            cases, servers, _ = routed.authored_completion_fixtures(workspace, folder, completion_layout)
+            call = completion_layout == 'contributor-signature'
+            layout = 'contributor' if call else completion_layout
+            cases, servers, _ = routed.authored_completion_fixtures(workspace, folder, layout, call=call)
         elif workflow == 'completion-selection':
             cases, servers, _ = routed.completion_selection_fixtures(workspace, folder)
         elif workflow in CONTROLLED_COMPLETION_WORKFLOWS:
@@ -5602,8 +5689,13 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             metadata['HICKORY_IOS_ROUTED_PROFILES'] = profiles.read_text()
             metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow == 'completion-selection':
+            observed = ('held', 'selected', 'finished')
+            posted = ()
+            if completion_layout == 'contributor-signature':
+                observed += ('signature-held', 'signature-returned')
+                posted = ('signature-armed', 'signature')
             metadata['HICKORY_IOS_COMPLETION_GATE'] = cleanup.enter_context(fixture_gate(
-                folder, marker_name='routed-release', observed=('held', 'selected', 'finished'),
+                folder, marker_name='routed-release', observed=observed, posted=posted,
             ))
         if workflow == 'specification-freshness':
             metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
@@ -5763,6 +5855,12 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
+                    if completion_layout == 'contributor-signature':
+                        # XCTest truncates long NSLog messages. Keep each exact draft on its own line.
+                        signatures = [json.loads(line.split('HickoryUIKitParity routed-signature ', 1)[1])
+                                      for line in observed.splitlines() if 'HickoryUIKitParity routed-signature ' in line]
+                        assert len(rows) == 1 and rows[0]['staleSignatureRetired'] and len(signatures) == 3, signatures
+                        rows[0]['signatures'] = signatures
                     if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
                         wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
                     else:
@@ -6079,7 +6177,7 @@ def main():
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
  parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
                      help='Run selected installed completion fixtures')
- parser.add_argument('--completion-layout', choices=('nested', 'assembled', 'contributor'),
+ parser.add_argument('--completion-layout', choices=('nested', 'assembled', 'contributor', 'contributor-signature'),
                      help='Run the selected completion gestures in authored Markdown')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')

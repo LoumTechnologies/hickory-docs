@@ -202,6 +202,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var mobileCompletionControl: ((String) -> Void)?
     @ObservationIgnored var mobileCompletionInputOwner: UUID?
     var mobileCompletionRequest = UUID()
+    var mobileSignatureRequest = UUID()
     #endif
     @ObservationIgnored var canUndoSource:(()->Bool)?
     @ObservationIgnored var canRedoSource:(()->Bool)?
@@ -459,8 +460,8 @@ struct StartupSourceObservation {
     @ObservationIgnored var testIndex:SourceTestIndex?
     @ObservationIgnored var inspectTests:((Int)->Void)?
     @ObservationIgnored var showCaretCompletions: (() -> Bool)?
-    #if os(macOS)
     @ObservationIgnored var showCaretSignature: (() -> Bool)?
+    #if os(macOS)
     @ObservationIgnored var caretLanguageChanged: (() -> Void)?
     @ObservationIgnored var hasSourceKeyboardFocus: (() -> Bool)?
     #endif
