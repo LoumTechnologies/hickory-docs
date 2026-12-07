@@ -118,6 +118,18 @@ impl PositionMap {
         }
         self.to_source(line, column).map(|(l, c)| (None, l, c))
     }
+    /// Resolve an exact, uniquely projected caret in an authored contributor.
+    pub(crate) fn generated_position_in(
+        &self,
+        document: &str,
+        line: u32,
+        column: u32,
+    ) -> Option<(u32, u32)> {
+        if self.inspection {
+            return None;
+        }
+        self.project.as_ref()?.generated(document, line, column)
+    }
     pub fn generated_line_in(&self, document: &str, line: u32) -> Option<u32> {
         self.project.as_ref()?.generated_line(document, line)
     }
@@ -484,7 +496,7 @@ impl PositionMap {
 
 ## Discover complete provider outputs from byte origins
 
-A document-wide fix cannot use a caret in prose, and a repeated fragment has no unique generated line. Read the construction's actual byte-origin document set instead. The loaded project source map can contain unrelated documents, so its keys are not contributor evidence. Empty output origins do not emit code. The focused witness keeps duplicated contributor origins while excluding an unrelated loaded source; existing explanation-review gaps above remain unchanged.
+A document-wide fix can use the construction's actual byte-origin document set from any caret position. The loaded project source map can also contain unused documents and empty output origins. A completion needs a single generated caret, so the witness checks the duplicate, the unique contributor and the unused source separately.
 
 <storycode:copy id="provider-contributing-documents">
 impl PositionMap {
@@ -542,6 +554,9 @@ mod contributing_document_tests {
             "repeated copies have no single generated line"
         );
         assert_eq!(map.contributing_documents(), vec!["a.md", "b.md"]);
+        assert_eq!(map.generated_position_in("a.md", 0, 1), None);
+        assert_eq!(map.generated_position_in("b.md", 0, 1), Some((2, 1)));
+        assert_eq!(map.generated_position_in("unrelated.md", 0, 1), None);
         assert!(PositionMap::identity(3).contributing_documents().is_empty());
     }
 }

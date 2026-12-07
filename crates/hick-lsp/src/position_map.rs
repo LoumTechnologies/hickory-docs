@@ -90,6 +90,18 @@ impl PositionMap {
         }
         self.to_source(line, column).map(|(l, c)| (None, l, c))
     }
+    /// Resolve an exact, uniquely projected caret in an authored contributor.
+    pub(crate) fn generated_position_in(
+        &self,
+        document: &str,
+        line: u32,
+        column: u32,
+    ) -> Option<(u32, u32)> {
+        if self.inspection {
+            return None;
+        }
+        self.project.as_ref()?.generated(document, line, column)
+    }
     pub fn generated_line_in(&self, document: &str, line: u32) -> Option<u32> {
         self.project.as_ref()?.generated_line(document, line)
     }
@@ -483,6 +495,9 @@ mod contributing_document_tests {
             "repeated copies have no single generated line"
         );
         assert_eq!(map.contributing_documents(), vec!["a.md", "b.md"]);
+        assert_eq!(map.generated_position_in("a.md", 0, 1), None);
+        assert_eq!(map.generated_position_in("b.md", 0, 1), Some((2, 1)));
+        assert_eq!(map.generated_position_in("unrelated.md", 0, 1), None);
         assert!(PositionMap::identity(3).contributing_documents().is_empty());
     }
 }

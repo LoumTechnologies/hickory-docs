@@ -388,6 +388,8 @@ import WebKit
 // UIKit. The provider receipt separately proves which child owned the offer.
 // On a missing popup, retain the language status and native caret to distinguish
 // an empty reply from a lost responder or a detached caret.
+// The cross-file fixture keeps the assembling entry loaded in the workspace
+// while the mounted input remains on the contributing Markdown file.
 extension UIKitParityAcceptanceTests {
     private struct RoutedCompletionCase: Decodable {
         let path: String
@@ -397,6 +399,7 @@ extension UIKitParityAcceptanceTests {
         let trigger: String
         let anchor: Int
         let alternateLabels: [String]?
+        let projectPath: String?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -411,6 +414,10 @@ extension UIKitParityAcceptanceTests {
         let engine = try XCTUnwrap(mounted.workspace.engine)
         for language in cases.keys.sorted() {
             let fixture = try XCTUnwrap(cases[language])
+            if let project = fixture.projectPath {
+                let entry = try XCTUnwrap(MountedIOSWorkspace.file(project, in: mounted.workspace.rootFiles))
+                _ = try await mounted.workspace.loadBuffer(entry)
+            }
             let file = try XCTUnwrap(MountedIOSWorkspace.file(fixture.path, in: mounted.workspace.rootFiles))
             let buffer = try await mounted.workspace.loadBuffer(file)
             #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)

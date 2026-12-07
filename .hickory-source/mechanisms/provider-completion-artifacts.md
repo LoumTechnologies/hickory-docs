@@ -77,7 +77,11 @@ impl HickBackend {
         };
         let index = self.vfile_index.read().await;
         if !index.get(virtual_uri).is_some_and(|mapping| {
-            mapping.hick_uri == *origin && mapping.primary_source_hash == capture.hash
+            if mapping.hick_uri == *origin {
+                return mapping.primary_source_hash == capture.hash;
+            }
+            completion_contributor(&mapping.hick_uri, &mapping.position_map, origin)
+                .is_some_and(|(_, source)| diagnostic_source_digest(source) == capture.hash)
         }) {
             return Err(completion_error(
                 "Completion positions do not describe the current authored source. Prepare language services again.",
@@ -342,13 +346,11 @@ fn map_completion_item(
         let range: Range = serde_json::from_value(raw.clone())
             .map_err(|_| completion_error("Malformed completion range"))?;
         let (owner,range)=map.source_edit_range(range).ok_or_else(||completion_error("Completion edit crosses source fragments. Request a reviewed source change instead."))?;
-        let mut uri = match owner {
-            Some(path) => primary
-                .join(&path)
+        let uri = match owner {
+            Some(path) => crate::project::source_document_uri(primary, &path)
                 .map_err(|_| completion_error("Invalid completion source identity"))?,
             None => primary.clone(),
         };
-        uri.set_query(primary.query());
         if &uri != origin {
             return Err(completion_error(
                 "Completion edit belongs to another authored source. Request a reviewed source change instead.",
@@ -476,7 +478,15 @@ the document is preparing. Wait on that document’s existing preparation lock
 before projecting the caret, and abandon the request if the source or document
 changed while it waited. This keeps a period or a narrowed prefix from losing
 its offer during the brief gap in the map. The browser replay exercises this
-with a nested file and a fragment assembled into a virtual Python file.
+with a nested file and fragments assembled into a virtual Python file.
+
+A contributor without its own output can still have a single caret mapping
+into an open project. Identify the contributor by its literal workspace path,
+use the project's exact authored bytes, and refuse ambiguous destinations.
+A change to the contributor while its project prepares retires the request.
+A provider edit must still map back to the contributor that requested it.
+The held token also binds the project and output revisions through the
+existing provider graph check.
 
 Forward the actual completion context and capture that child's resolution capability. Normalize and project every item before publishing the response, bound each response to 2,048 items and retain up to 4,096 items for 120 seconds. Source/ownership changes across asynchronous work retire the answer.
 
@@ -493,7 +503,70 @@ fn superseded_completion_transport(error: &ChildLspError, source_current: bool, 
     !source_current && !child_current && matches!(error, ChildLspError::ProcessExited | ChildLspError::Io(_))
 }
 
+fn completion_contributor<'a>(
+    primary: &Url,
+    map: &'a PositionMap,
+    origin: &Url,
+) -> Option<(&'a str, &'a str)> {
+    let owner = map.contributing_documents().into_iter().find(|document| {
+        crate::project::source_document_uri(primary, document).as_ref() == Ok(origin)
+    })?;
+    Some((owner, map.project_source(owner)?))
+}
+
 impl HickBackend {
+    async fn completion_project(
+        &self,
+        origin: &Url,
+    ) -> Option<(Url, crate::source_identity::SourceRevision)> {
+        let documents = self.documents.read().await;
+        let source = documents.get(origin).filter(|entry| !entry.preparing)?;
+        let mut projects = documents.iter().filter(|(uri, entry)| {
+            *uri != origin && entry.project_dependencies.contains(origin)
+        });
+        let (root, _) = projects.next()?;
+        projects
+            .next()
+            .is_none()
+            .then(|| (root.clone(), source.source_revision))
+    }
+
+    async fn contributed_completion_target(
+        &self,
+        root: &Url,
+        origin: &Url,
+        source_revision: crate::source_identity::SourceRevision,
+        caret: Position,
+    ) -> Option<(Url, String, Position)> {
+        let (source_hash, project_hash) = {
+            let documents = self.documents.read().await;
+            let entry = documents.get(origin).filter(|entry| {
+                !entry.preparing && entry.source_revision == source_revision
+            })?;
+            let project = documents.get(root).filter(|entry| !entry.preparing)?;
+            (entry.source_hash.clone()?, project.source_hash.clone()?)
+        };
+        let index = self.vfile_index.read().await;
+        let mut targets = index.iter().filter_map(|(virtual_uri, mapping)| {
+            if &mapping.hick_uri != root || project_hash != mapping.primary_source_hash {
+                return None;
+            }
+            let map = &mapping.position_map;
+            let (owner, source) = completion_contributor(root, map, origin)?;
+            if diagnostic_source_digest(source) != source_hash {
+                return None;
+            }
+            let (line, column) = map.generated_position_in(owner, caret.line, caret.character)?;
+            Some((
+                virtual_uri.clone(),
+                mapping.language_id.clone(),
+                Position::new(line, column),
+            ))
+        });
+        let target = targets.next()?;
+        targets.next().is_none().then_some(target)
+    }
+
     async fn await_completion_projection(&self, origin: &Url) -> bool {
         let (gate, hash) = {
             let documents = self.documents.read().await;
@@ -529,10 +602,20 @@ impl HickBackend {
         if !self.await_completion_projection(&origin).await {
             return Ok(None);
         }
-        let revision = self.provider_source_revision().await;
-        let Some((virtual_uri, language, position)) =
-            self.virtual_target(&origin, source.position).await
-        else {
+        let mut revision = self.provider_source_revision().await;
+        let mut target = self.virtual_target(&origin, source.position).await;
+        if target.is_none()
+            && let Some((project, source_revision)) = self.completion_project(&origin).await
+        {
+            if !self.await_completion_projection(&project).await {
+                return Ok(None);
+            }
+            revision = self.provider_source_revision().await;
+            target = self
+                .contributed_completion_target(&project, &origin, source_revision, source.position)
+                .await;
+        }
+        let Some((virtual_uri, language, position)) = target else {
             return Ok(None);
         };
         let Some(root) = self.root_of(&virtual_uri).await else {

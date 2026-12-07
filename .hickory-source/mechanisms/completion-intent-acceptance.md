@@ -297,6 +297,8 @@ prefix through the caret popup's key handling, and use Tab to accept.
 An Undo must restore the prefix and its caret in the same text view. The
 driver checks the associated child process's language ID and saved bytes
 outside AppKit, so a local keyword suggestion cannot satisfy the witness.
+For a fragment in another file, keep the project entry subscribed on the
+same language connection while the mounted editor types in the contributor.
 
 Installed providers can return other members before the target when the prefix
 is empty. Require a popup for the trigger, then the target at the typed caret.
@@ -327,6 +329,7 @@ extension MacCaretCompletionTests {
         let trigger: String
         let anchor: Int
         let alternateLabels: [String]?
+        let projectPath: String?
     }
 
     func testLiveRoutedCompletions() async throws {
@@ -360,8 +363,9 @@ extension MacCaretCompletionTests {
             guard let fixture = cases[language] else { continue }
             do {
                 let file = try XCTUnwrap(findFile(fixture.path, in: files), fixture.path)
+                let project = try fixture.projectPath.map { try XCTUnwrap(findFile($0, in: files), $0) }
                 receipts[language] = try await replayRoutedCompletion(fixture, file: file, language: language,
-                                                                      engine: engine, window: window,
+                                                                      project: project, engine: engine, window: window,
                                                                       rust: rust, installed: installed, release: release)
             } catch {
                 receipts[language] = ["error": error.localizedDescription]
@@ -372,7 +376,7 @@ extension MacCaretCompletionTests {
     }
 
     private func replayRoutedCompletion(_ fixture: RoutedCase, file: FileNode, language: String,
-                                        engine: Engine, window: NSWindow, rust: Bool, installed: Bool,
+                                        project: FileNode?, engine: Engine, window: NSWindow, rust: Bool, installed: Bool,
                                         release: URL) async throws -> [String: Any] {
         func require(_ condition: Bool, _ message: String) throws {
             if !condition { throw EngineError(message: message) }
@@ -384,10 +388,26 @@ extension MacCaretCompletionTests {
         let loaded = try await engine.file(file)
         try require(loaded.content == fixture.source, "The workspace returned a different source.")
         let buffer = DocumentBuffer(file: file, text: loaded)
-        let service = NativeLanguage(engine: engine, buffer: buffer)
+        let connection = NativeLanguageConnection(engine: engine)
+        let service = NativeLanguage(engine: engine, buffer: buffer, connection: connection)
         buffer.language = service
+        let projectBuffer: DocumentBuffer?
+        if let project {
+            let entry = DocumentBuffer(file: project, text: try await engine.file(project))
+            let entryService = NativeLanguage(engine: engine, buffer: entry, connection: connection)
+            entry.language = entryService
+            entryService.start()
+            projectBuffer = entry
+        } else {
+            projectBuffer = nil
+        }
         let standard = rust ? nil : MacEditor(buffer)
-        defer { service.close(); window.contentView = nil; withExtendedLifetime(standard) {} }
+        defer {
+            projectBuffer?.language?.close()
+            service.close()
+            window.contentView = nil
+            withExtendedLifetime(standard) {}
+        }
         let input: NSView & NSTextInputClient
         let scroll: NSScrollView
         let select: (NSRange) -> Bool

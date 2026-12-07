@@ -421,6 +421,8 @@ import WebKit
 // UIKit. The provider receipt separately proves which child owned the offer.
 // On a missing popup, retain the language status and native caret to distinguish
 // an empty reply from a lost responder or a detached caret.
+// The cross-file fixture keeps the assembling entry loaded in the workspace
+// while the mounted input remains on the contributing Markdown file.
 extension UIKitParityAcceptanceTests {
     private struct RoutedCompletionCase: Decodable {
         let path: String
@@ -430,6 +432,7 @@ extension UIKitParityAcceptanceTests {
         let trigger: String
         let anchor: Int
         let alternateLabels: [String]?
+        let projectPath: String?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -444,6 +447,10 @@ extension UIKitParityAcceptanceTests {
         let engine = try XCTUnwrap(mounted.workspace.engine)
         for language in cases.keys.sorted() {
             let fixture = try XCTUnwrap(cases[language])
+            if let project = fixture.projectPath {
+                let entry = try XCTUnwrap(MountedIOSWorkspace.file(project, in: mounted.workspace.rootFiles))
+                _ = try await mounted.workspace.loadBuffer(entry)
+            }
             let file = try XCTUnwrap(MountedIOSWorkspace.file(fixture.path, in: mounted.workspace.rootFiles))
             let buffer = try await mounted.workspace.loadBuffer(file)
             #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
@@ -6072,7 +6079,7 @@ def main():
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
  parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
                      help='Run selected installed completion fixtures')
- parser.add_argument('--completion-layout', choices=('nested', 'assembled'),
+ parser.add_argument('--completion-layout', choices=('nested', 'assembled', 'contributor'),
                      help='Run the selected completion gestures in authored Markdown')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')

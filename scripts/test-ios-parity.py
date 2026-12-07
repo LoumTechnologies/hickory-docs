@@ -1308,7 +1308,7 @@ def main():
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
  parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
                      help='Run selected installed completion fixtures')
- parser.add_argument('--completion-layout', choices=('nested', 'assembled'),
+ parser.add_argument('--completion-layout', choices=('nested', 'assembled', 'contributor'),
                      help='Run the selected completion gestures in authored Markdown')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')

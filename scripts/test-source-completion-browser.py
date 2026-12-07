@@ -264,13 +264,21 @@ def authored_completion_fixtures(root, folder, layout, *, ascii_only=False):
                   + f'<h:file path="{output}">\n' + body + '</h:file>\n'
                   + 'More outer text.\n</h:file>\n</h:doc>\n')
     else:
-        source = (heading + '<h:project/>\n<h:copy id="members">' + body + '</h:copy>\n'
-                  + f'<h:file path="{output}"><h:paste select="#members"/></h:file>\n</h:doc>\n')
-    path = "project.md" if layout == "assembled" else "chapter.md"
+        fragment = '<h:copy id="members">' + body + '</h:copy>\n'
+        product = f'<h:file path="{output}"><h:paste select="#members"/></h:file>\n</h:doc>\n'
+        if layout == "contributor":
+            contributor = "chapter%#.md"
+            entry = (heading + f'<h:project sources="{contributor}"/>\n' + product)
+            (root / "project.md").write_bytes(entry.encode())
+            source = heading + fragment + '</h:doc>\n'
+        else:
+            source = heading + '<h:project/>\n' + fragment + product
+    path = {"assembled": "project.md", "contributor": "chapter%#.md"}.get(layout, "chapter.md")
     (root / path).write_bytes(source.encode())
     line_before = source[:source.index("book." + case["label"]) + len("book.")]
     cases["python"] = {
         **case, "path": path, "source": source, "layout": layout, "projectedPath": output,
+        **({"projectPath": "project.md", "projectSource": entry} if layout == "contributor" else {}),
         "anchor": len(line_before.encode("utf-16-le")) // 2,
         "line": line_before.count("\n"),
         "character": len(line_before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2,
@@ -307,6 +315,8 @@ def verify_routed_receipt(root, language, case, observed):
                                              "character": case["projectedCharacter"] + len(case["prefix"])}
                    for event in reached_member), reached_member
         assert not (root / output).exists()
+    if project := case.get("projectPath"):
+        assert (root / project).read_bytes() == case["projectSource"].encode()
     return opened
 
 
@@ -698,15 +708,26 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         shell("input", "keycombination", "KEYCODE_CTRL_LEFT", key)
 
     def focus_at(mounted, source, target):
+        def position_in(nodes):
+            return next((match for node in nodes
+                         if (match := re.fullmatch(r"Ln ([0-9]+), Col ([0-9]+)", node.get("text", "")))), None)
+
         left, top, right, bottom = bounds(mounted)
         for y in ((top + bottom) // 2, min(top + 42, bottom - 1), min(top + 84, bottom - 1)):
             shell("input", "tap", str((left + right) // 2), str(y))
             nodes = tree()
             field = editor(nodes)
             if field is not None and field.get("focused") == "true":
-                positions = (re.fullmatch(r"Ln ([0-9]+), Col ([0-9]+)", node.get("text", ""))
-                             for node in nodes)
-                position = next((match for match in positions if match is not None), None)
+                position = position_in(nodes)
+                # Physical keys can use the focused editor after dismissing an
+                # onscreen keyboard that covers the caret status.
+                if position is None and b"mInputShown=true" in shell("dumpsys", "input_method"):
+                    keys("KEYCODE_BACK")
+                    nodes = tree()
+                    field = editor(nodes)
+                    if field is None or field.get("focused") != "true":
+                        continue
+                    position = position_in(nodes)
                 if position is None:
                     continue
                 row, column = int(position[1]) - 1, int(position[2]) - 1
@@ -823,7 +844,13 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
         shell("am", "force-stop", app)
         shell("am", "start", "-W", "-n", app + "/.MainActivity",
-              "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", case["path"])
+              "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file",
+              case.get("projectPath", case["path"]))
+        if case.get("projectPath"):
+            visible(case["projectSource"], 0)
+            contributor = next((node for node in tree() if node.get("text") == case["path"]), None)
+            assert contributor is not None, "The file tree did not show the separate contributor"
+            tap(contributor)
         mounted = visible(source, row)
         hierarchy = shell("dumpsys", "activity", "top")
         assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
@@ -962,7 +989,7 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        authored_layout = next((layout for layout in ("nested", "assembled")
+        authored_layout = next((layout for layout in ("nested", "assembled", "contributor")
                                 if f"--{layout}-completion" in sys.argv), None)
         browser_selection = bool(authored_layout) or "--browser-completion-selection" in sys.argv
         rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)

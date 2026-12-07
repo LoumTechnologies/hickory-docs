@@ -6101,6 +6101,22 @@ replayed the same authored cases, reaching the same offsets with Tab,
 Undo and Redo. Each Mac screenshot pair had identical bytes before and
 after the late reply. Receipts are under `target/issue137-authored-completion/`.
 
+Completion can also use an open project's projection from a copy fragment
+in a separate Markdown file. The provider requires one project and one
+generated caret for the current contributor bytes. Each completion edit
+must return to the contributor. The browser variants at both entries and
+both AppKit and UIKit editor variants replayed this from `chapter%#.md`.
+The child saw the narrowed prefix at line 2, column 16. Tab and Redo landed
+at UTF-16 offset 142. Undo restored `book.pr` at offset 134, and the late
+documentation reply left the selected popup unchanged. The Rust-backed
+Android editor replayed the ASCII fixture at offsets 143 and 135 and
+compared the popup pixels after the delayed reply. Both saved Markdown
+files stayed exact, and the Python output stayed virtual. On the standard
+Android editor, the replay reached the correct caret and the period input
+left the text unchanged. The contributor case still needs mounted coverage
+there and on KDE and Windows. See the replays and position map witness
+under `target/issue137-contributor-completion/`.
+
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
 Undo restored `book.pr` at offsets 178 and 148. The selected popup pixels

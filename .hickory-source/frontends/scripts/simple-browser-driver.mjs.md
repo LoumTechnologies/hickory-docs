@@ -3477,7 +3477,7 @@ try {
               await observeRustEditor();
               routedRustPages.add(page);
             }
-          } else url.searchParams.set("path", path);
+          } else url.searchParams.set("path", request.projectPath ?? path);
           const content = rust
             ? page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"))
             : editor(path);
@@ -3519,10 +3519,13 @@ try {
           page.on("websocket", observe);
           try {
             await page.goto(url.href);
-            if (rust) {
-              await page.waitForFunction(() => window.rustEditorInstantiated === true);
-              await page.getByRole("button", { name: path, exact: true }).click();
+            if (rust) await page.waitForFunction(() => window.rustEditorInstantiated === true);
+            if (request.projectPath) {
+              const entry = rust ? page.getByRole("textbox", { name: request.projectPath, exact: true }) : editor(request.projectPath);
+              if (rust) await page.getByRole("button", { name: request.projectPath, exact: true }).click();
+              await entry.waitFor();
             }
+            if (rust || request.projectPath) await page.getByRole("button", { name: path, exact: true }).click();
             await content.waitFor();
             if (trigger) await expect.poll(() => declared, { timeout: 12_000 }).toBe(true);
             await content.focus();
