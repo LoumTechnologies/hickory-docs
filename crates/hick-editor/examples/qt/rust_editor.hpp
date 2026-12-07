@@ -144,6 +144,7 @@ public:
         std::size_t lastVisible = 0;
     };
     std::optional<WorkspaceView> workspaceView() const;
+    bool scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_t line, bool end = false);
     bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
                                   std::optional<WorkspaceView> viewport = std::nullopt);
     bool reveal(std::size_t offset);

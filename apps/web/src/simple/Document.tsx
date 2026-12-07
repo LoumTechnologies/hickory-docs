@@ -7,7 +7,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceDiagnosticAt, sourceDiagnosticMarks, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation, type SourceDiagnosticMark } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceDiagnosticAt, sourceDiagnosticMarks, sourceInlayViewport, sourcePositionReader, sourceSemanticColors, type SemanticQuery, type SemanticLocation, type SourceDiagnosticMark } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -261,6 +261,8 @@ type DesktopSourceBridge = {
   replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
   placePane(id: string, x: number, y: number, width: number, height: number): void;
   occludePane?(id: string, x: number, y: number, width: number, height: number): void;
+  readMinimapDensity?(id: string, revision: number, samples: number, done: (reading: DesktopDensity | null) => void): void;
+  scrollMinimap?(id: string, revision: number, line: number, end: boolean): void;
   revealPane?(id: string, revision: number, anchor: number, caret: number, viewport: string,
     done: (accepted: boolean) => void): void;
   applyReviewedDraft?(id: string, revision: number, anchor: number, caret: number, edits: string,
@@ -309,6 +311,53 @@ const desktopSources = new WeakMap<Buffer, DesktopSource>();
 const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
 const openDesktopFind = new WeakMap<Buffer, () => boolean>();
 const openDesktopCompletion = new WeakMap<Buffer, () => boolean>();
+
+type DesktopDensity = { lines: number; lengths: number[] };
+// The native view owns visible rows and scroll. Keep the density and viewport
+// bound to that source revision before allowing the web minimap to use them.
+function desktopOverview(bridge: DesktopSourceBridge, id: string,
+  read: () => { revision: number; text: string } | undefined) {
+  const listeners = new Set<() => void>();
+  let viewport: { revision: number; first: number; last: number } | undefined;
+  let density: { revision: number; lines: number } | undefined;
+  return {
+    observe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    visible() { return viewport?.revision === read()?.revision ? viewport : undefined; },
+    update(pane: string, revision: number, view: DesktopViewport) {
+      if (pane !== id || revision !== read()?.revision) return;
+      const first = view?.firstVisible, last = view?.lastVisible;
+      if (typeof first !== "number" || typeof last !== "number" || !Number.isSafeInteger(first) ||
+          !Number.isSafeInteger(last) || first < 0 || last < first) return;
+      if (viewport?.revision === revision && viewport.first === first && viewport.last === last) return;
+      viewport = { revision, first, last };
+      for (const listener of listeners) listener();
+    },
+    sample(text: string, samples: number, done: (reading: DesktopDensity | undefined) => void) {
+      const source = read();
+      if (!source || source.text !== text || !bridge.readMinimapDensity) return false;
+      bridge.readMinimapDensity(id, source.revision, samples, answer => {
+        const current = read();
+        if (current?.revision !== source.revision || current.text !== source.text || !answer ||
+            !Number.isSafeInteger(answer.lines) || answer.lines < 1 || !Array.isArray(answer.lengths) ||
+            answer.lengths.length !== Math.min(answer.lines, samples) ||
+            !answer.lengths.every(length => Number.isSafeInteger(length) && length >= 0 && length <= 64)) {
+          done(undefined);
+          return;
+        }
+        density = { revision: source.revision, lines: answer.lines };
+        done(answer);
+      });
+      return true;
+    },
+    jump(fraction: number) {
+      const current = read();
+      if (!density || current?.revision !== density.revision || !Number.isFinite(fraction)) return;
+      const line = Math.max(0, Math.min(density.lines - 1, Math.floor(fraction * density.lines)));
+      bridge.scrollMinimap?.(id, current.revision, line, fraction >= 1);
+    },
+  };
+}
+type DesktopOverview = ReturnType<typeof desktopOverview>;
 
 function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () => boolean, caret: number) {
   const { file, namespace, saveGuard, base } = buffer;
@@ -386,6 +435,11 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
   const selected = (pane: string, base: number, anchor: number, caret: number) => {
     if (pane === id && owns()) applyDesktopSelection(buffer, { source, revision }, { revision: base, anchor, caret });
   };
+  const overview = desktopOverview(bridge, id, () => owns() ? { revision, text: source } : undefined);
+  const visible = (pane: string, base: number, view: DesktopViewport) => {
+    overview.update(pane, base, view);
+    selected(pane, base, view.anchor, view.caret);
+  };
   const save = (pane: string) => { if (pane === id) void room.confirm(); };
   const room = {
     status: "Live room · connecting", pending: false,
@@ -401,7 +455,8 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       bridge.roomEdited.disconnect(edited);
       bridge.roomState.disconnect(state);
       bridge.saveRequested.disconnect(save);
-      bridge.sourceSelectionChanged?.disconnect(selected);
+      if (bridge.sourceViewChanged) bridge.sourceViewChanged.disconnect(visible);
+      else bridge.sourceSelectionChanged?.disconnect(selected);
       bridge.closePane(id);
       desktopRooms.delete(buffer);
       if (!buffer.dirty && buffer.liveRoom === room) { buffer.liveRoom = undefined; buffer.publish(); }
@@ -415,7 +470,8 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
   bridge.roomEdited.connect(edited);
   bridge.roomState.connect(state);
   bridge.saveRequested.connect(save);
-  bridge.sourceSelectionChanged?.connect(selected);
+  if (bridge.sourceViewChanged) bridge.sourceViewChanged.connect(visible);
+  else bridge.sourceSelectionChanged?.connect(selected);
   const ready = new Promise<boolean>(resolve => bridge.openRoomPane(id, document, base, caret, accepted => {
     if (!accepted) room.close();
     if (closed && accepted) bridge.closePane(id);
@@ -423,7 +479,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
   }));
   let painted: RecordedAuthorship | undefined;
   let paintedRevision = -1;
-  return { ready, presentAuthorship: (reading: RecordedAuthorship | undefined) => {
+  return { ready, overview, presentAuthorship: (reading: RecordedAuthorship | undefined) => {
     if (!synced || !owns() || (painted === reading && paintedRevision === revision)) return;
     bridge.presentAuthorship?.(id, revision, reading?.agent_ranges ?? []);
     painted = reading;
@@ -474,6 +530,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
   lease.current = current;
   const placeholder = useRef<HTMLDivElement>(null);
   const refresh = useRef<(() => void) | undefined>(undefined);
+  const [overview, setOverview] = useState<DesktopOverview>();
   const [state, setState] = useState<"opening" | "ready" | "fallback" | "conflict">("opening");
   useLayoutEffect(() => {
     let disposed = false;
@@ -543,6 +600,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
           window.clearTimeout(timer);
           if (!accepted || !element.isConnected) { setState("fallback"); return; }
           disconnect = session.attach(element, () => setState("fallback"));
+          setOverview(session.overview);
           attachFind(session.openFind);
           refresh.current = () => session.presentAuthorship(authorship.current);
           const cleanup = disconnect;
@@ -625,6 +683,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor, caret });
       };
       const readable = () => opened && !disposed && !conflict && !pending && buffer.text === text && lease.current?.() !== false;
+      const minimap = desktopOverview(bridge, id, () => readable() ? { revision, text } : undefined);
       let viewed: { revision: number; viewport: DesktopViewport } | undefined;
       let interaction = 0;
       const prepareDraft = (patch: SourcePatch) => {
@@ -693,6 +752,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (!applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor: viewport.anchor, caret: viewport.caret })) return;
         const before = viewed?.revision === revision ? viewed.viewport : undefined;
         viewed = { revision, viewport };
+        minimap.update(pane, base, viewport);
         if (!before || before.anchor !== viewport.anchor || before.caret !== viewport.caret || before.top !== viewport.top ||
             before.origin !== viewport.origin || before.horizontal !== viewport.horizontal || before.column !== viewport.column ||
             before.beforeWrap !== viewport.beforeWrap) interaction++;
@@ -780,6 +840,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (!accepted || !element.isConnected) { disconnect(); setState("fallback"); return; }
         opened = true;
         desktopSources.set(buffer, desktop);
+        setOverview(minimap);
         observer.observe(element);
         window.addEventListener("scroll", place, true);
         place();
@@ -819,8 +880,11 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
   useLayoutEffect(() => { refresh.current?.(); });
   if (state === "fallback") return <WorkspaceDocument {...props} />;
   return <div className="document-body">
-    <div className="simple-rust-source-host" ref={placeholder}>
-      {state === "opening" && <pre style={{ margin: 0, overflow: "hidden" }}>{buffer.text.slice(0, 32_768)}</pre>}
+    <div className="editor-row">
+      <div className="simple-rust-source-host" ref={placeholder}>
+        {state === "opening" && <pre style={{ margin: 0, overflow: "hidden" }}>{buffer.text.slice(0, 32_768)}</pre>}
+      </div>
+      {overview ? <Minimap buffer={buffer} desktop={overview} /> : <div className="minimap" aria-hidden="true" />}
     </div>
     {state === "conflict" && <div role="status">The workspace source changed. Copy any unsaved text from this editor before reopening the file.</div>}
   </div>;
@@ -4311,15 +4375,16 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     {buffer.error && <div role="alert" className="notice">{buffer.error}</div>}
   </div>;
 }
-function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
-  buffer: Buffer; specificationMarks?: readonly SpecificationMark[]; rust?: RustPane;
+function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust, desktop }: {
+  buffer: Buffer; specificationMarks?: readonly SpecificationMark[]; rust?: RustPane; desktop?: DesktopOverview;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const { client, ready, uri } = useSimpleLanguage(buffer);
-  const [symbols, setSymbols] = useState<{ sourceRevision: number; uri: string; namespace: string; rows: number[] }>();
+  const [symbols, setSymbols] = useState<{ sourceRevision: number; uri: string; namespace: string; client: typeof client; rows: number[] }>();
   const { text, sourceRevision, namespace, resourceDeleted } = buffer;
   const path = buffer.file.path;
-  const marks = symbols?.sourceRevision === sourceRevision && symbols.uri === uri && symbols.namespace === namespace ? symbols.rows : undefined;
+  const marks = symbols?.sourceRevision === sourceRevision && symbols.uri === uri && symbols.namespace === namespace && symbols.client === client ? symbols.rows : undefined;
   useEffect(() => {
     if (!client || !ready || resourceDeleted || !sameDocumentUri(uri, documentUri(path))) return;
     let retired = false;
@@ -4336,13 +4401,16 @@ function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
         try {
           const result = await client.documentSymbols(uri);
           if (!current() || attempt !== ticket) return;
-          const doc = rust ? undefined : editors.get(buffer)?.view.state.doc;
+          const doc = rust || desktop ? undefined : editors.get(buffer)?.view.state.doc;
+          const desktopOffset = desktop ? sourcePositionReader(text) : undefined;
           const rows = new Set<number>();
           for (const location of semanticLocations(result, uri)) {
             if (!sameDocumentUri(location.uri, uri) || !location.name || !location.kind ||
               ![2, 3, 4, 5, 6, 9, 10, 11, 12, 23].includes(location.kind)) continue;
             const position = location.range.start;
-            if (rust) {
+            if (desktopOffset) {
+              if (desktopOffset(position) === undefined) continue;
+            } else if (rust) {
               const at = rust.surface.offsetAt(position);
               if (at === undefined || beforeSplitScalar(text, at) !== at) continue;
             } else {
@@ -4352,36 +4420,49 @@ function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
             }
             rows.add(position.line);
           }
-          setSymbols({ sourceRevision, uri, namespace, rows: [...rows] });
+          setSymbols({ sourceRevision, uri, namespace, client, rows: [...rows].sort((a, b) => a - b) });
         } catch { /* The source overview stays available. */ }
       }, 160);
     };
     const unsubscribe = client.onServerCapabilities(refresh);
     refresh();
     return () => { retired = true; clearTimeout(timer); unsubscribe(); };
-  }, [buffer, client, ready, uri, path, text, sourceRevision, namespace, resourceDeleted, rust]);
+  }, [buffer, client, ready, uri, path, text, sourceRevision, namespace, resourceDeleted, rust, desktop]);
 
   useEffect(() => {
-    const rustSurface = rust?.surface, view = rust ? undefined : editors.get(buffer)?.view;
+    const rustSurface = rust?.surface, view = rust || desktop ? undefined : editors.get(buffer)?.view;
     const viewport = rustSurface?.viewport ?? view?.scrollDOM;
     const element = canvas.current;
-    if (!element || !viewport) return;
+    if (!element || !viewport && !desktop) return;
+    let density: DesktopDensity | undefined, requested = 0, retired = false;
     const draw = () => {
       const height = element.clientHeight, width = 40;
+      // Native paint supplies viewport data on every scroll. Refresh density
+      // only for a different requested sample count or a new source effect.
+      const samples = Math.max(1, Math.min(512, Math.ceil(height / 2)));
+      if (desktop && height && requested !== samples) {
+        requested = samples;
+        if (!desktop.sample(text, samples, reading => {
+          if (retired || requested !== samples) return;
+          density = reading;
+          if (reading) draw();
+          else requested = 0;
+        })) requested = 0;
+      }
       element.width = width * devicePixelRatio; element.height = height * devicePixelRatio;
       const context = element.getContext("2d");
       if (!context || !height) return;
       const doc = view?.state.doc;
-      const lines = rustSurface?.lineCount() ?? doc?.lines;
+      const lines = density?.lines ?? rustSurface?.lineCount() ?? doc?.lines;
       if (!lines) return;
       const palette = getComputedStyle(element);
       context.scale(devicePixelRatio, devicePixelRatio);
-      const rows = Math.min(lines, Math.ceil(height / 2));
+      const rows = density?.lengths.length ?? Math.min(lines, Math.ceil(height / 2));
       context.fillStyle = palette.color;
       context.globalAlpha = .5;
       for (let row = 0; row < rows; row++) {
         const index = Math.floor(row * lines / rows);
-        const length = rustSurface?.lineLength(index) ?? doc?.line(index + 1).length ?? 0;
+        const length = density?.lengths[row] ?? rustSurface?.lineLength(index) ?? doc?.line(index + 1).length ?? 0;
         context.fillRect(2, row * height / rows, Math.min(36, length * .65), 1);
       }
       context.globalAlpha = .9;
@@ -4397,11 +4478,16 @@ function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
           markWidth, Math.max(2, (last - first + 1) / lines * height));
       }
       let first = 0, last = 0;
-      if (rustSurface) {
+      const native = desktop?.visible();
+      if (native) {
+        first = native.first;
+        last = native.last;
+      } else if (desktop) return;
+      else if (rustSurface) {
         const visible = rustSurface.visibleRows();
         first = visible[0]?.line ?? 0;
         last = visible.at(-1)?.line ?? first;
-      } else if (view && doc) {
+      } else if (view && doc && viewport) {
         first = doc.lineAt(view.lineBlockAtHeight(viewport.scrollTop).from).number - 1;
         last = doc.lineAt(view.lineBlockAtHeight(Math.min(view.contentHeight, viewport.scrollTop + viewport.clientHeight)).to).number - 1;
       }
@@ -4411,12 +4497,19 @@ function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
     };
     const observer = new ResizeObserver(draw);
     observer.observe(element);
-    viewport.addEventListener("scroll", draw, { passive: true });
+    viewport?.addEventListener("scroll", draw, { passive: true });
+    const stop = desktop?.observe(draw);
     draw();
-    return () => { observer.disconnect(); viewport.removeEventListener("scroll", draw); };
-  }, [buffer, text, specificationMarks, rust, marks]);
+    return () => {
+      retired = true;
+      observer.disconnect();
+      viewport?.removeEventListener("scroll", draw);
+      stop?.();
+    };
+  }, [buffer, text, specificationMarks, rust, marks, desktop]);
 
   const jump = (fraction: number) => {
+    if (desktop) { desktop.jump(fraction); return; }
     if (rust) {
       if (currentRustSource(buffer) !== rust) return;
       const lines = rust.surface.lineCount();

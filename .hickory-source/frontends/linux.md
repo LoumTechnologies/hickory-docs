@@ -490,6 +490,7 @@ private:
                 {QStringLiteral("start"), double(edit.range.start)}, {QStringLiteral("end"), double(edit.range.end)},
                 {QStringLiteral("text"), edit.text}});
             emit roomEdited(id, current->revision++, batch);
+            queueSelection(id, editor);
         });
         room->onAdmissionRequested([this, id](int ticket) { emit roomAdmission(id, ticket); });
         room->onStateChanged([this, id, editor](auto state) {
@@ -549,6 +550,44 @@ public slots:
             queueSelection(id, pane->editor);
         }
         return accepted;
+    }
+
+    // The minimap samples Rust source rows in the native pane's bounded
+    // snapshot. Neither density nor scroll needs a source copy in the WebView.
+    QVariantMap readMinimapDensity(const QString &id, int revision, int samples)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || !pane->delivered || pane->revision != revision ||
+            samples < 1 || samples > 512) return {};
+        const auto captured = pane->editor->captureSource();
+        if (!hick_editor_snapshot_matches(captured.get(), pane->delivered.get())) return {};
+        const auto lines = hick_editor_line_count(captured.get());
+        const auto rows = std::min(lines, std::size_t(samples));
+        QVariantList lengths;
+        lengths.reserve(qsizetype(rows));
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto line = row * lines / rows;
+            HickEditorRange span{};
+            if (hick_editor_line_utf16(captured.get(), line, &span) != HICK_EDITOR_OK) return {};
+            auto end = span.end;
+            if (line + 1 < lines && end > span.start) {
+                --end;
+                std::uint16_t prior = 0;
+                if (end > span.start && hick_editor_read_utf16(captured.get(), end - 1, end, &prior, 1) == HICK_EDITOR_OK &&
+                    prior == u'\r') --end;
+            }
+            lengths.push_back(int(std::min<std::size_t>(end - span.start, 64)));
+        }
+        return {{QStringLiteral("lines"), double(lines)}, {QStringLiteral("lengths"), lengths}};
+    }
+
+    void scrollMinimap(const QString &id, int revision, double line, bool end)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || !pane->delivered || pane->revision != revision ||
+            !pane->editor->isVisible() || !(line >= 0 && line <= 9007199254740991.)) return;
+        if (pane->editor->scrollWorkspaceMinimap(pane->delivered.get(), std::size_t(line), end))
+            queueSelection(id, pane->editor);
     }
 
     bool applyReviewedDraftGroup(const QString &content)

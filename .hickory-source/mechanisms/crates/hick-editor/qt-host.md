@@ -159,6 +159,7 @@ public:
         std::size_t lastVisible = 0;
     };
     std::optional<WorkspaceView> workspaceView() const;
+    bool scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_t line, bool end = false);
     bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
                                   std::optional<WorkspaceView> viewport = std::nullopt);
     bool reveal(std::size_t offset);
@@ -2296,6 +2297,20 @@ bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selectio
         panHorizontal(std::min(viewport->column, longScroll_->maximum()), selected);
     else
         control_->horizontalScrollBar()->setValue(viewport->horizontal);
+    return true;
+}
+
+// The overview moves the existing projection. Native layout decides the
+// last scroll position, including a partial row or a wrapped final line.
+bool Editor::scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_t line, bool end) {
+    if (!workspaceView() || !hick_editor_snapshot_matches(source, snapshot_.get()) || line >= lineCount()) return false;
+    const auto cap = scroll_->maximum();
+    const auto top = softWrap_ != SoftWrap::Off && cap == 0 ? line : std::min(line, units(cap));
+    install(int(top), selection());
+    if (end) {
+        auto* vertical = control_->verticalScrollBar();
+        vertical->setValue(vertical->maximum());
+    }
     return true;
 }
 
@@ -4797,6 +4812,42 @@ void verifyWorkspaceLinkedFields() {
     require(QTest::qWaitFor([&] { return reported.size() == 6; }) && reported[3].batch.size() == 2 &&
             reported[3].caret == 7, "The workspace did not receive one native mirror batch.");
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
+}
+
+// A minimap jump moves the viewport while the source selection can stay parked
+// outside it. A jump from a previous draft cannot move the new viewport.
+void verifyWorkspaceMinimap() {
+    const QByteArray source = QByteArray("value = 1\r\n").repeated(630) + "tail\r\n";
+    Editor editor(source);
+    editor.resize(620, 676);
+    editor.show();
+    const auto snapshot = editor.captureSource();
+    require(editor.revealWorkspaceSelection(snapshot.get(), {9, 2}), "Could not set a reverse source selection.");
+    require(editor.scrollWorkspaceMinimap(snapshot.get(), editor.lineCount() - 1, true) &&
+            editor.workspaceView()->lastVisible == editor.lineCount() - 1,
+            "Minimap End did not reveal the final source line.");
+    require(editor.sourceSelection().anchor == 9 && editor.sourceSelection().caret == 2 &&
+            hick_editor_snapshot_matches(snapshot.get(), editor.captureSource().get()) && !editor.canUndo(),
+            "Minimap navigation changed the source selection, revision or history.");
+    require(editor.scrollWorkspaceMinimap(snapshot.get(), 0) && editor.workspaceView()->firstVisible == 0,
+            "Minimap Home did not reveal the first source line.");
+    require(editor.synchronizeWorkspaceSource(snapshot.get(), "# draft\n" + source, {17, 10}),
+            "Could not replace the minimap fixture's draft.");
+    require(!editor.scrollWorkspaceMinimap(snapshot.get(), editor.lineCount() - 1, true) &&
+            editor.workspaceView()->firstVisible == 0, "A stale minimap jump moved the new draft.");
+
+    Editor wrapped(QByteArray("a longer word ").repeated(180));
+    wrapped.resize(440, 180);
+    wrapped.show();
+    require(wrapped.setSoftWrap(Editor::SoftWrap::Prose), "Could not prepare a single soft-wrapped source line.");
+    const auto wrappedSnapshot = wrapped.captureSource();
+    auto* scrollbar = wrapped.textControl()->verticalScrollBar();
+    require(wrapped.scrollWorkspaceMinimap(wrappedSnapshot.get(), 0, true) &&
+            scrollbar->maximum() > 0 && scrollbar->value() == scrollbar->maximum(),
+            "Minimap End did not reach the bottom of a single wrapped source line.");
+    require(wrapped.scrollWorkspaceMinimap(wrappedSnapshot.get(), 0) && scrollbar->value() == 0,
+            "Minimap Home did not return to the top of a single wrapped source line.");
+    std::puts("Verified Qt minimap navigation, source selection, stale admission and soft wrap.");
 }
 
 // The web review owns focus when Apply is pressed. Native admission
@@ -8867,6 +8918,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--inlays-only")}) {
             verifyWorkspaceInlayHints();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--minimap-only")}) {
+            verifyWorkspaceMinimap();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--diagnostics-only")}) {

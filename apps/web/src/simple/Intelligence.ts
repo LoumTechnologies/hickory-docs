@@ -54,7 +54,7 @@ export function semanticLocations(result: unknown, defaultUri?: string, qualifyN
 }
 interface SourceOccurrence { from: number; to: number; kind: number }
 
-function sourcePositionReader(source: string, document = Text.of(source.split("\n"))) {
+export function sourcePositionReader(source: string, document = Text.of(source.split("\n"))) {
   return (point: LspPosition) => {
     if (!Number.isSafeInteger(point?.line) || point.line < 0 || point.line >= document.lines ||
         !Number.isSafeInteger(point.character) || point.character < 0) return undefined;

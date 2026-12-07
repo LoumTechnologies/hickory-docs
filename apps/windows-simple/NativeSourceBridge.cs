@@ -94,6 +94,7 @@ internal sealed class NativeSourceBridge
         if (!panes.TryGetValue(message.Id, out var pane) || pane.Page != message.Page)
         {
             if (message.Operation is "replace" or "applyCompletion") Reply(message, false);
+            if (message.Operation == "minimapDensity") ReplyMinimapDensity(message, null);
             if (message.Operation == "close" && pendingOpens.TryGetValue(message.Id, out var pending) && pending.Page == message.Page)
             {
                 pendingOpens.Remove(message.Id);
@@ -118,11 +119,19 @@ internal sealed class NativeSourceBridge
                 Place(pane.Editor, message);
                 UpdateOcclusion(pane);
                 PlaceCaretPopup(pane);
-                if (pane.Room is null) QueueCaret(message.Id, pane);
+                QueueCaret(message.Id, pane);
                 break;
             case "occlude":
                 pane.Occlusion = PixelBounds(message);
                 UpdateOcclusion(pane);
+                break;
+            case "minimapDensity":
+                ReplyMinimapDensity(message, CurrentMinimapRevision(pane, message.Revision)
+                    ? pane.Editor.ReadMinimapDensity(message.Width) : null);
+                break;
+            case "scrollMinimap":
+                if (pane.Editor.Visible && CurrentMinimapRevision(pane, message.Revision) &&
+                    pane.Editor.ScrollWorkspaceMinimap(message.Caret, message.Allow)) QueueCaret(message.Id, pane);
                 break;
             case "reveal":
                 Reply(message, RevealWorkspaceSelection(message, pane));
@@ -257,9 +266,9 @@ internal sealed class NativeSourceBridge
         if (!editor.RevealSourceOffset(message.Caret)) return false;
         var pane = new Pane(message.Page, editor);
         panes.Add(message.Id, pane);
+        editor.WorkspaceCaretChanged += () => QueueCaret(message.Id, pane);
         if (!live)
         {
-            editor.WorkspaceCaretChanged += () => QueueCaret(message.Id, pane);
             editor.WorkspaceCaretInvalidated += () => DismissCaret(message.Id, pane);
             editor.SetWorkspaceCaretKeyHandler(keys => HandleCaretKey(message.Id, pane, keys));
             editor.SetWorkspaceCaretTextHandler(text => CommitCaretCharacter(message.Id, pane, text));
@@ -291,8 +300,11 @@ internal sealed class NativeSourceBridge
         {
             _ = editor.Handle;
             pane.Room = new CancellationTokenSource();
-            editor.ReplicaSourceEdited += edits => Post(new { channel = Channel, kind = "roomEdit", message.Page, message.Id,
-                revision = pane.Revision++, edits });
+            editor.ReplicaSourceEdited += edits =>
+            {
+                Post(new { channel = Channel, kind = "roomEdit", message.Page, message.Id, revision = pane.Revision++, edits });
+                QueueCaret(message.Id, pane);
+            };
             _ = RunRoom(message, pane);
         }
         return true;
@@ -504,20 +516,28 @@ internal sealed class NativeSourceBridge
         pane.Editor.BeginInvoke(() =>
         {
             pane.LanguageQueued = false;
-            if (panes.TryGetValue(id, out var current) && current == pane) ReportCaret(id, pane);
+            if (!panes.TryGetValue(id, out var current) || current != pane) return;
+            if (pane.Room is null) ReportCaret(id, pane);
+            else ReportSourceView(id, pane, pane.Revision);
         });
+    }
+
+    private static bool CurrentMinimapRevision(Pane pane, long revision) =>
+        pane.Room is null ? pane.DeliveredRevision == revision && pane.Editor.WorkspaceRevision == revision : pane.Revision == revision;
+
+    private void ReportSourceView(Guid id, Pane pane, long revision)
+    {
+        if (pane.Editor.ReadWorkspaceView() is not { } reading || (pane.ViewRevision == revision && pane.LastView == reading)) return;
+        pane.ViewRevision = revision;
+        pane.LastView = reading;
+        Post(new { channel = Channel, kind = "sourceView", pane.Page, id, revision, view = reading });
     }
 
     private void ReportCaret(Guid id, Pane pane, string reason = "caret", string typed = "")
     {
         if (pane.Editor.WorkspaceRevision != pane.DeliveredRevision) return;
         var revision = pane.Editor.WorkspaceRevision;
-        if (pane.Editor.ReadWorkspaceView() is { } reading && (pane.ViewRevision != revision || pane.LastView != reading))
-        {
-            pane.ViewRevision = revision;
-            pane.LastView = reading;
-            Post(new { channel = Channel, kind = "sourceView", pane.Page, id, revision, view = reading });
-        }
+        ReportSourceView(id, pane, revision);
         if (pane.Editor.ReadWorkspaceCaret() is not { } native) { DismissCaret(id, pane); return; }
         if (reason == "caret" && pane.LanguageCaret == native.Offset && pane.LanguageRevision == revision)
         {
@@ -857,6 +877,9 @@ internal sealed class NativeSourceBridge
     private void Reply(Request request, bool accepted) =>
         Post(new { channel = Channel, kind = "reply", request.Page, request.Ticket, accepted });
 
+    private void ReplyMinimapDensity(Request request, HickoryEditor.MinimapDensity? density) =>
+        Post(new { channel = Channel, kind = "minimapDensity", request.Page, request.Ticket, density });
+
     private void Post(object message)
     {
         if (!owner.IsDisposed && !view.IsDisposed && isWorkspacePage(core.Source))
@@ -897,6 +920,11 @@ internal sealed class NativeSourceBridge
               replies.delete(data.ticket);
               callback?.(data.accepted === true);
             }
+            if (data.kind === 'minimapDensity') {
+              const callback = replies.get(data.ticket);
+              replies.delete(data.ticket);
+              callback?.(data.density);
+            }
           });
           function send(operation, id, fields = {}, done) {
             const next = ++ticket;
@@ -918,6 +946,8 @@ internal sealed class NativeSourceBridge
             replacePane: (id, revision, text, caret, done) => send('replace', id, {revision, text, caret}, done),
             placePane: (id, x, y, width, height) => send('place', id, {x, y, width, height, scale: devicePixelRatio}),
             occludePane: (id, x, y, width, height) => send('occlude', id, {x, y, width, height, scale: devicePixelRatio}),
+            readMinimapDensity: (id, revision, samples, done) => send('minimapDensity', id, {revision, width: samples}, done),
+            scrollMinimap: (id, revision, line, end) => send('scrollMinimap', id, {revision, caret: line, allow: end}),
             revealPane: (id, revision, anchor, caret, text, done) => send('reveal', id, {revision, anchor, caret, text}, done),
             applyReviewedDraft: (id, revision, anchor, caret, text, done) => send('applyReviewedDraft', id, {revision, anchor, caret, text}, done),
             applyReviewedDraftGroup: (text, done) => send('applyReviewedDraftGroup', page, {text}, done),

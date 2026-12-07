@@ -1477,6 +1477,39 @@ public sealed class HickoryEditor : UserControl
 
     public long SourceLineCount => snapshot.Lines;
 
+    // The minimap needs at most one bounded length per sample, even when
+    // RichEdit's document window or a single logical row is very large.
+    public sealed record MinimapDensity(long Lines, int[] Lengths);
+
+    public MinimapDensity? ReadMinimapDensity(int samples)
+    {
+        if (IsDisposed || samples is < 1 or > 512) return null;
+        var lines = snapshot.Lines;
+        var lengths = new int[(int)Math.Min(lines, samples)];
+        for (var row = 0; row < lengths.Length; row++)
+        {
+            var line = row * lines / lengths.Length;
+            if (snapshot.Line(line) is not { } span) return null;
+            var end = span.End;
+            if (line + 1 < lines && end > span.Start)
+            {
+                end--;
+                if (end > span.Start && snapshot.Read(new SourceSpan(end - 1, end)) == "\r") end--;
+            }
+            lengths[row] = (int)Math.Min(end - span.Start, 64);
+        }
+        return new MinimapDensity(lines, lengths);
+    }
+
+    public bool ScrollWorkspaceMinimap(long line, bool end = false)
+    {
+        if (line < 0 || line >= snapshot.Lines || ReadWorkspaceView() is not { } view) return false;
+        ScrollToSourceLine(line);
+        if (end) input.ShowLine(input.NativeLineCount - 1);
+        input.RestoreHorizontalPosition(view.Horizontal);
+        return true;
+    }
+
     public readonly record struct WorkspaceView(long Anchor, long Caret, int Top, long Origin,
         int Horizontal, int Column, bool BeforeWrap, long FirstVisible = 0, long LastVisible = 0);
 
@@ -3788,6 +3821,7 @@ text back to the original source window in one transaction.
         }
 
         internal int TopLine => (int)SendMessage(Handle, GetFirstVisibleLine, 0, 0);
+        internal int NativeLineCount => (int)SendMessage(Handle, GetLineCount, 0, 0);
 
         internal void HideDiagnosticTooltip()
         {
@@ -3849,7 +3883,7 @@ text back to the original source window in one transaction.
         internal LocalSpan VisibleCharacterRange(int length)
         {
             var line = TopLine;
-            var count = (int)SendMessage(Handle, GetLineCount, 0, 0);
+            var count = NativeLineCount;
             if (line < 0 || line >= count) return new LocalSpan(0, length);
             var first = GetFirstCharIndexFromLine(line);
             if (first < 0 || first > length) return new LocalSpan(0, length);

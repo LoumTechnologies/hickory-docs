@@ -6066,8 +6066,34 @@ receipts under `target/issue137-native-inline` and
 The focused Qt widget test checked real format ranges with overlapping
 authorship and semantic colors, plus delimiter and occurrence marks in
 the same viewport. The Rust-backed browser's focused inline-reading
-replay passed. The WinForms build passed. Live Windows painting and
-native desktop minimap landmarks still need work.
+replay passed. The WinForms build passed. Live Windows semantic and
+delimiter painting remains unverified.
+
+### Native desktop minimap landmarks and navigation
+
+KDE and WinForms render the same fixed-width document minimap as the browser
+beside the native source pane. The native editor samples up to 512 logical
+rows for density and reports the source rows visible on screen. Density and
+viewport updates use the delivered draft revision. The minimap gets landmarks
+from the current document's language provider and can display density before
+the provider replies. Pointer navigation and Home or End scroll the native
+editor while retaining the source selection. The native host rejects a jump
+when the delivered draft has changed or the editor is in IME composition.
+
+A 633-line CRLF Python file in mounted KDE returned basedpyright landmarks at
+zero-based rows 0, 2 and 630. Clicking the minimap moved the first visible row
+to 392 and changed the canvas viewport indicator. End revealed row 632 and
+Home returned to row 0. The reverse selection `{anchor: 9, caret: 2}` stayed
+in place. Typing `# draft` and Return moved the landmarks to 1, 3 and 631. A
+navigation request from revision 0 left the revision 8 viewport in place.
+The pane kept the same bounds and the disk bytes matched the original file.
+See `target/issue137-native-minimap/receipt.json` and the home and end captures.
+
+The focused Qt control replay covers source history, stale jumps, CRLF and
+Home and End on a single wrapped line. The browser's focused inline-reading
+replay passed with CodeMirror and the Rust editor. WinForms cross-builds on
+this host. Mounted WinForms and collaborative-room minimap behavior remain
+unverified.
 
 ### Inlay hints in native desktop panes
 

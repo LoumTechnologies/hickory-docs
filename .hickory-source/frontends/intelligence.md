@@ -98,7 +98,7 @@ including when each diagnostic carries its own source identity.
 <ui:copy id="simple-intelligence-browser-query">
 interface SourceOccurrence { from: number; to: number; kind: number }
 
-function sourcePositionReader(source: string, document = Text.of(source.split("\n"))) {
+export function sourcePositionReader(source: string, document = Text.of(source.split("\n"))) {
   return (point: LspPosition) => {
     if (!Number.isSafeInteger(point?.line) || point.line < 0 || point.line >= document.lines ||
         !Number.isSafeInteger(point.character) || point.character < 0) return undefined;

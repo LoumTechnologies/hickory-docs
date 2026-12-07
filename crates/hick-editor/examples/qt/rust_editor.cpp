@@ -1747,6 +1747,20 @@ bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selectio
     return true;
 }
 
+// The overview moves the existing projection. Native layout decides the
+// last scroll position, including a partial row or a wrapped final line.
+bool Editor::scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_t line, bool end) {
+    if (!workspaceView() || !hick_editor_snapshot_matches(source, snapshot_.get()) || line >= lineCount()) return false;
+    const auto cap = scroll_->maximum();
+    const auto top = softWrap_ != SoftWrap::Off && cap == 0 ? line : std::min(line, units(cap));
+    install(int(top), selection());
+    if (end) {
+        auto* vertical = control_->verticalScrollBar();
+        vertical->setValue(vertical->maximum());
+    }
+    return true;
+}
+
 std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
