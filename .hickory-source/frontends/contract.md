@@ -6084,6 +6084,23 @@ retained focus, viewport and scroll, and the saved file stayed unchanged.
 Replay with `--browser-completion-selection` and see the receipts under
 `target/issue137-browser-deferred-docs/`.
 
+### Completion inside authored file elements and assembled fragments
+
+Completion waits for the current authored projection before mapping the
+caret into the provider's document. In Chromium, both editor variants at
+`/` and `/simple.html` offered `priceCents` inside a nested Python file
+element and inside a copy fragment assembled by the same project entry.
+The provider saw the projected Python member at line 2, column 16. The
+browser kept the caret in Markdown and Tab accepted at UTF-16 offset 185
+in the nested file and 155 in the assembled fragment. Undo restored
+`book.pr` and offsets 177 and 147. Redo restored both accepted selections.
+The obsolete documentation reply left the selected row unchanged.
+The saved Markdown, surrounding tags and prose stayed exact, and the
+virtual Python output did not appear on disk. Both AppKit editors
+replayed the same authored cases, reaching the same offsets with Tab,
+Undo and Redo. Each Mac screenshot pair had identical bytes before and
+after the late reply. Receipts are under `target/issue137-authored-completion/`.
+
 ### Completion routing in the mounted macOS editors
 
 The AppKit and Rust-backed AppKit editors each passed the same 40 controlled

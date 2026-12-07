@@ -3484,6 +3484,7 @@ try {
           let declared = false;
           let narrowed = false;
           const documentationReplies = new Set();
+          const completionWire = [];
           function observe(socket) {
             const requests = new Map();
             const documentationRequests = new Map();
@@ -3492,6 +3493,7 @@ try {
               const frame = decode(payload);
               if (["hick/completion", "textDocument/completion"].includes(frame?.method)) {
                 requests.set(frame.id, frame.params.position);
+                if (request.layout) completionWire.push({ request: frame.params });
               } else if (frame?.method === "completionItem/resolve") {
                 documentationRequests.set(frame.id, frame.params.label);
               }
@@ -3509,6 +3511,7 @@ try {
               if (!position) return;
               requests.delete(frame.id);
               const items = Array.isArray(frame.result) ? frame.result : frame.result?.items;
+              if (request.layout) completionWire.push({ position, error: frame.error, labels: items?.map(item => item.label) });
               if (position.line === request.line && position.character === request.character + prefix.length &&
                 items?.some(item => item.label === label && item.detail === detail)) narrowed = true;
             });
@@ -3610,6 +3613,9 @@ try {
             await expect.poll(state).toEqual(accepted);
             expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
             value = { before: before.source, typed, accepted, selectedDocumentation };
+          } catch (error) {
+            if (request.layout) error.message += "\nCompletion wire " + JSON.stringify(completionWire.slice(-12));
+            throw error;
           } finally {
             page.off("websocket", observe);
           }

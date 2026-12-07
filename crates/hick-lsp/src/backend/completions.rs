@@ -439,6 +439,21 @@ fn superseded_completion_transport(error: &ChildLspError, source_current: bool, 
 }
 
 impl HickBackend {
+    async fn await_completion_projection(&self, origin: &Url) -> bool {
+        let (gate, hash) = {
+            let documents = self.documents.read().await;
+            let Some(entry) = documents.get(origin) else { return false; };
+            if !entry.preparing {
+                return true;
+            }
+            (entry.preparation.clone(), entry.source_hash.clone())
+        };
+        let _preparation = gate.lock().await;
+        self.documents.read().await.get(origin).is_some_and(|entry| {
+            !entry.preparing && entry.source_hash == hash && Arc::ptr_eq(&entry.preparation, &gate)
+        })
+    }
+
     pub(super) async fn provider_completion(
         &self,
         params: CompletionParams,
@@ -454,9 +469,12 @@ impl HickBackend {
         self.provider_completion_with_programs(params,programs).await
     }
     async fn provider_completion_with_programs(&self,params:CompletionParams,programs:Vec<u32>)->Result<Option<CompletionResponse>>{
-        let revision = self.provider_source_revision().await;
         let source = params.text_document_position;
         let origin = source.text_document.uri;
+        if !self.await_completion_projection(&origin).await {
+            return Ok(None);
+        }
+        let revision = self.provider_source_revision().await;
         let Some((virtual_uri, language, position)) =
             self.virtual_target(&origin, source.position).await
         else {

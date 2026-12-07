@@ -1450,6 +1450,14 @@ documentation. Add `--root-routed` for the main entry or `--rust-editor`
 for the Rust-backed field. The driver sees the obsolete reply reach the
 browser, and the Python harness verifies the child provider's reply order.
 
+Use `--nested-completion` or `--assembled-completion` to send those same
+gestures to authored Markdown. Add `--mac-completion-selection` or
+`--mac-rust-completion-selection` to mount an AppKit editor. Give the child provider
+the projected Python row and column, and give the browser the authored
+row and UTF-16 column. Writing through the primary completion must leave
+the surrounding tags, the other occurrence in prose and the saved source
+intact. The replay also checks that no output appears on disk.
+
 Use `--android-completion-selection` or `--android-rust-completion-selection`
 to replay deferred documentation. Physical arrow events select the held
 row, then wrap to the target offer. The target documentation must expand
@@ -1710,6 +1718,35 @@ def completion_selection_fixtures(root, folder):
     return cases, servers, events
 
 
+def authored_completion_fixtures(root, folder, layout):
+    cases, servers, events = completion_selection_fixtures(root, folder)
+    case = cases["python"]
+    output = case["path"]
+    body = case["source"]
+    # Only the Markdown owns these bytes. The engine opens an in-memory child.
+    (root / output).unlink()
+    heading = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Café 🐝\n\nRead about priceCents.\n\n'
+    if layout == "nested":
+        source = (heading + '<h:file path="outer.txt">\nOuter text.\n'
+                  + f'<h:file path="{output}">\n' + body + '</h:file>\n'
+                  + 'More outer text.\n</h:file>\n</h:doc>\n')
+    else:
+        source = (heading + '<h:project/>\n<h:copy id="members">' + body + '</h:copy>\n'
+                  + f'<h:file path="{output}"><h:paste select="#members"/></h:file>\n</h:doc>\n')
+    path = "project.md" if layout == "assembled" else "chapter.md"
+    (root / path).write_bytes(source.encode())
+    line_before = source[:source.index("book." + case["label"]) + len("book.")]
+    cases["python"] = {
+        **case, "path": path, "source": source, "layout": layout, "projectedPath": output,
+        "anchor": len(line_before.encode("utf-16-le")) // 2,
+        "line": line_before.count("\n"),
+        "character": len(line_before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2,
+        "projectedLine": case["line"], "projectedCharacter": case["character"],
+    }
+    (folder / "authored-routes.json").write_text(json.dumps(cases))
+    return cases, servers, events
+
+
 def verify_documentation_reply_order(observed):
     replies = [event["documentation_returned"] for event in observed if "documentation_returned" in event]
     assert replies[:2] == ["priceCents", "priceBeforeTax"], replies
@@ -1725,6 +1762,13 @@ def verify_routed_receipt(root, language, case, observed):
         assert any(event["context"].get("triggerCharacter") == case["trigger"][-1]
                    for event in offered if event["context"]), offered
     assert (root / case["path"]).read_bytes() == case["source"].encode()
+    if output := case.get("projectedPath"):
+        reached_member = [event for event in offered if event["prefix"] == case["prefix"]]
+        assert any(urllib.parse.urlsplit(event["uri"]).path.endswith("/" + output)
+                   and event["position"] == {"line": case["projectedLine"],
+                                             "character": case["projectedCharacter"] + len(case["prefix"])}
+                   for event in reached_member), reached_member
+        assert not (root / output).exists()
     return opened
 
 
@@ -1735,7 +1779,8 @@ def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installe
                    "HICKORY_EDITOR_COLLABORATION": "0",
                    "HICKORY_MAC_ROUTED_INSTALLED": str(int(installed is not None)),
                    "HICKORY_MAC_ROUTED_ENGINE": origin,
-                   "HICKORY_MAC_ROUTED_CASES": str(folder / "routes.json"),
+                   "HICKORY_MAC_ROUTED_CASES": str(folder / (
+                       "authored-routes.json" if (folder / "authored-routes.json").exists() else "routes.json")),
                    "HICKORY_MAC_ROUTED_RECEIPT": str(receipt_path)}
     if not environment.get("DEVELOPER_DIR"):
         environment["DEVELOPER_DIR"] = subprocess.check_output(
@@ -1794,11 +1839,15 @@ def routed_acceptance(driver, root, cases, events, *, rust):
             if selection:
                 receipt["documentationReplyOrder"] = verify_documentation_reply_order(observed)
             print(json.dumps({"language": language, "rust": rust, "provider": "controlled child LSP",
+                              "layout": case.get("layout", "plain"),
                               "entry": driver.url, "trigger": case["trigger"] or "Control+Space",
                               "opened": opened, **receipt}), flush=True)
         except (AssertionError, OSError) as error:
             failed.append(language)
-            print(json.dumps({"language": language, "rust": rust, "error": str(error)}), flush=True)
+            wire = ([json.loads(line) for line in events.read_text().splitlines() if line]
+                    if events.exists() else [])
+            print(json.dumps({"language": language, "rust": rust, "error": str(error),
+                              "providerEvents": wire[-16:]}), flush=True)
     assert not failed, "Unverified routed completions: " + ", ".join(failed)
 
 
@@ -2375,7 +2424,9 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        browser_selection = "--browser-completion-selection" in sys.argv
+        authored_layout = next((layout for layout in ("nested", "assembled")
+                                if f"--{layout}-completion" in sys.argv), None)
+        browser_selection = bool(authored_layout) or "--browser-completion-selection" in sys.argv
         rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)
         mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
         mac_selection = any(option in sys.argv for option in ("--mac-completion-selection", "--mac-rust-completion-selection"))
@@ -2401,7 +2452,9 @@ def main():
         installed_provider = None
         mac_providers = None
         events = None
-        if mac_selection or android_selection or browser_selection:
+        if authored_layout:
+            cases, servers, events = authored_completion_fixtures(root, folder, authored_layout)
+        elif mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:
             cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)

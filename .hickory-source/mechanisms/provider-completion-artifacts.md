@@ -471,6 +471,13 @@ The offer records whether its own child supports resolution. An editor can
 request deferred documentation for the selected row using the held token
 without building an edit plan or probing eager providers.
 
+An authored keystroke can temporarily remove the Python position map while
+the document is preparing. Wait on that document’s existing preparation lock
+before projecting the caret, and abandon the request if the source or document
+changed while it waited. This keeps a period or a narrowed prefix from losing
+its offer during the brief gap in the map. The browser replay exercises this
+with a nested file and a fragment assembled into a virtual Python file.
+
 Forward the actual completion context and capture that child's resolution capability. Normalize and project every item before publishing the response, bound each response to 2,048 items and retain up to 4,096 items for 120 seconds. Source/ownership changes across asynchronous work retire the answer.
 
 A saved import refresh can retire a child while its completion read is pending.
@@ -487,6 +494,21 @@ fn superseded_completion_transport(error: &ChildLspError, source_current: bool, 
 }
 
 impl HickBackend {
+    async fn await_completion_projection(&self, origin: &Url) -> bool {
+        let (gate, hash) = {
+            let documents = self.documents.read().await;
+            let Some(entry) = documents.get(origin) else { return false; };
+            if !entry.preparing {
+                return true;
+            }
+            (entry.preparation.clone(), entry.source_hash.clone())
+        };
+        let _preparation = gate.lock().await;
+        self.documents.read().await.get(origin).is_some_and(|entry| {
+            !entry.preparing && entry.source_hash == hash && Arc::ptr_eq(&entry.preparation, &gate)
+        })
+    }
+
     pub(super) async fn provider_completion(
         &self,
         params: CompletionParams,
@@ -502,9 +524,12 @@ impl HickBackend {
         self.provider_completion_with_programs(params,programs).await
     }
     async fn provider_completion_with_programs(&self,params:CompletionParams,programs:Vec<u32>)->Result<Option<CompletionResponse>>{
-        let revision = self.provider_source_revision().await;
         let source = params.text_document_position;
         let origin = source.text_document.uri;
+        if !self.await_completion_projection(&origin).await {
+            return Ok(None);
+        }
+        let revision = self.provider_source_revision().await;
         let Some((virtual_uri, language, position)) =
             self.virtual_target(&origin, source.position).await
         else {
