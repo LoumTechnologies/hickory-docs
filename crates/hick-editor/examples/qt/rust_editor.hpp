@@ -82,6 +82,8 @@ public:
     bool setSemanticStyles(std::shared_ptr<const SourceStyles> styles);
     struct InlayHint { std::size_t end; QString label; };
     bool setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints);
+    struct Diagnostic { HickEditorRange range; int severity; QString message; };
+    bool setDiagnostics(const HickEditorSnapshot* source, std::vector<Diagnostic> diagnostics);
     struct SourceBlock {
         std::size_t firstLine;
         std::size_t endLine;
@@ -280,6 +282,8 @@ private:
     std::shared_ptr<const SourceStyles> semanticStyles_;
     SourceSnapshot inlaySource_{nullptr, hick_editor_release};
     std::vector<InlayHint> inlayHints_;
+    SourceSnapshot diagnosticSource_{nullptr, hick_editor_release};
+    std::vector<Diagnostic> diagnostics_;
     bool styleRefreshPending_ = false;
     SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
     std::vector<Occurrence> occurrences_;

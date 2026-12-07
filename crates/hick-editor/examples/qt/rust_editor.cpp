@@ -51,6 +51,7 @@
 #include <QWebEngineView>
 #endif
 #include <QTextCursor>
+#include <QToolTip>
 #include <QTextDocument>
 #include <QTimer>
 #include <QWheelEvent>
@@ -445,6 +446,10 @@ protected:
                 owner_->install(top, selected, true);
             }
             if (!composing_) owner_->finishCompositionViewport();
+            if (owner_->diagnosticSource_) {
+                if (composing_) QToolTip::hideText();
+                owner_->refreshCaretMarks();
+            }
             return;
         }
         QPlainTextEdit::inputMethodEvent(event);
@@ -531,6 +536,27 @@ protected:
 
     bool viewportEvent(QEvent* event) override {
         if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide) stopDrag();
+        if (event->type() == QEvent::ToolTip && !composing_ && !owner_->installing_ && !owner_->repairSelection_ &&
+            hick_editor_snapshot_matches(owner_->diagnosticSource_.get(), owner_->snapshot_.get())) {
+            auto* help = static_cast<QHelpEvent*>(event);
+            auto cursor = cursorForPosition(help->pos());
+            const auto rect = cursorRect(cursor);
+            if (help->pos().x() < rect.left() && cursor.positionInBlock() > 0)
+                cursor.movePosition(QTextCursor::PreviousCharacter);
+            if (help->pos().y() >= rect.top() && help->pos().y() <= rect.bottom() && help->pos().x() <= rect.right() + 4) {
+                const auto at = owner_->window_.source(cursor.position());
+                QStringList messages;
+                for (const auto& [range, severity, message] : owner_->diagnostics_) {
+                    if (range.start > at || messages.size() == 4) break;
+                    if (range.end > at || range.start == at) messages.push_back(message.toHtmlEscaped().replace(u'\n', QStringLiteral("<br/>")));
+                }
+                if (!messages.empty()) {
+                    QToolTip::showText(help->globalPos(), QStringLiteral("<qt>") + messages.join(QStringLiteral("<hr/>"))
+                        + QStringLiteral("</qt>"), viewport());
+                    return true;
+                }
+            }
+        }
         return QPlainTextEdit::viewportEvent(event);
     }
 
@@ -1055,6 +1081,28 @@ bool Editor::setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHi
     return true;
 }
 
+// Use an independent snapshot for provider diagnostics. Their styles coexist
+// with caret marks and the tooltip resolves against the visible source window.
+bool Editor::setDiagnostics(const HickEditorSnapshot* source, std::vector<Diagnostic> diagnostics) {
+    if (!hick_editor_snapshot_matches(source, snapshot_.get()) || diagnostics.size() > 4096) return false;
+    for (const auto& [range, severity, message] : diagnostics) {
+        std::size_t line = 0;
+        if (range.start > range.end || severity < 1 || severity > 4 || message.isEmpty() ||
+            message.size() > 2048 || !message.isValidUtf16() ||
+            hick_editor_line_at(source, range.start, &line) != HICK_EDITOR_OK ||
+            hick_editor_line_at(source, range.end, &line) != HICK_EDITOR_OK ||
+            splitsCrlf(range.start) || splitsCrlf(range.end)) return false;
+    }
+    std::stable_sort(diagnostics.begin(), diagnostics.end(), [](const auto& a, const auto& b) {
+        return a.range.start < b.range.start;
+    });
+    if (diagnosticSource_) QToolTip::hideText();
+    diagnosticSource_ = diagnostics.empty() ? SourceSnapshot{nullptr, hick_editor_release} : captureSource();
+    diagnostics_ = std::move(diagnostics);
+    refreshCaretMarks();
+    return true;
+}
+
 void Editor::refreshStyles() {
     if (control_->composing()) { styleRefreshPending_ = true; return; }
     styleRefreshPending_ = false;
@@ -1062,6 +1110,12 @@ void Editor::refreshStyles() {
         inlaySource_.reset();
         inlayHints_.clear();
         control_->viewport()->update();
+    }
+    if (diagnosticSource_ && !hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get())) {
+        diagnosticSource_.reset();
+        diagnostics_.clear();
+        QToolTip::hideText();
+        refreshCaretMarks();
     }
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
@@ -1116,18 +1170,14 @@ void Editor::clearWorkspaceCaretMarks() {
     delimiters_.clear();
     if (!occurrenceSource_) return;
     occurrenceSource_.reset();
-    control_->setExtraSelections({});
+    refreshCaretMarks();
 }
 
 void Editor::refreshCaretMarks() {
-    if (!occurrenceSource_) return;
-    if (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get())) {
-        clearWorkspaceCaretMarks();
-        return;
-    }
     QList<QTextEdit::ExtraSelection> projected;
     const auto selected = selection();
-    if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) {
+    if (occurrenceSource_ && (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get()) ||
+        selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_)) {
         clearWorkspaceCaretMarks();
         return;
     }
@@ -1157,6 +1207,16 @@ void Editor::refreshCaretMarks() {
         format.setUnderlineColor(color);
         format.setUnderlineStyle(QTextCharFormat::SingleUnderline);
         appendMark(range, format);
+    }
+    if (hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get()) && !control_->composing()) {
+        for (const auto& [range, severity, message] : diagnostics_) {
+            if (range.start >= end) break;
+            QTextCharFormat format;
+            format.setUnderlineColor(severity == 1 ? QColor(216, 67, 83) : severity == 2 ? QColor(185, 129, 34)
+                                     : control_->palette().color(QPalette::Text));
+            format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+            appendMark(range, format);
+        }
     }
     control_->setExtraSelections(projected);
 }
@@ -2158,7 +2218,7 @@ void Editor::panHorizontal(int column, Selection selected) {
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -2214,7 +2274,7 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -2648,7 +2708,7 @@ Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpda
     if (result != ReplicaUpdate::Applied) return result;
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -2927,7 +2987,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             const auto token = hick_editor_replica_history_token(replica_.get(), true);
             if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
         scheduleMarkdownTables();
@@ -2952,7 +3012,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             if (receiver) receiver(std::move(edit));
         }, Qt::QueuedConnection);
     }
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -3178,7 +3238,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     }
     keyEditRun_.reset();
     beforeEdit_.reset();
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();

@@ -33,6 +33,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QWheelEvent>
+#include <QToolTip>
 #ifdef HICK_EDITOR_QT_KATEX
 #include <QPointer>
 #include <QSignalSpy>
@@ -188,6 +189,41 @@ void verifyWorkspaceInlayHints() {
             !editor.setInlayHints(source.get(), hints) && pixels() == blank,
             "An obsolete inlay remained after replacing the source.");
     std::puts("Verified Qt painted inlay hints, source boundaries, and preservation of selection and history.");
+}
+
+// Keep the diagnostic visible across caret changes, then replace the exact
+// source while its tooltip is showing and confirm both surfaces retire.
+void verifyWorkspaceDiagnostics() {
+    Editor editor("int amount = 1;\n");
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    require(editor.reveal(4), "The diagnostic fixture could not position the caret.");
+    const auto source = editor.captureSource();
+    const std::vector<Editor::Diagnostic> report{{{4, 10}, 2, QStringLiteral("Unused <amount>")}};
+    require(editor.setDiagnostics(source.get(), report), "The matching provider report was refused.");
+    auto visible = input->extraSelections();
+    require(visible.size() == 1 && visible[0].cursor.selectedText() == QStringLiteral("amount") &&
+            visible[0].format.underlineStyle() == QTextCharFormat::WaveUnderline && !editor.canUndo(),
+            "The warning did not underline the exact source.");
+    require(editor.reveal(0) && input->extraSelections().size() == 1, "Moving the caret cleared a source-bound diagnostic.");
+    QTextCursor hit(input->document());
+    hit.setPosition(6);
+    const QPoint point = input->cursorRect(hit).center();
+    QHelpEvent hover(QEvent::ToolTip, point, input->viewport()->mapToGlobal(point));
+    QApplication::sendEvent(input->viewport(), &hover);
+    require(QToolTip::text().contains(QStringLiteral("Unused &lt;amount&gt;")),
+            "The native tooltip did not show escaped provider text.");
+    QInputMethodEvent preedit(QStringLiteral("候"), {});
+    QApplication::sendEvent(input, &preedit);
+    require(input->extraSelections().empty(), "The diagnostic moved into the IME candidate text.");
+    QInputMethodEvent cancel;
+    QApplication::sendEvent(input, &cancel);
+    require(input->extraSelections().size() == 1, "Canceling preedit did not restore the diagnostic.");
+    require(editor.synchronizeWorkspaceSource(source.get(), "// draft\nint amount = 1;\n", {0, 0}) &&
+            input->extraSelections().empty() && !editor.setDiagnostics(source.get(), report),
+            "A previous source report remained after replacing the native draft.");
+    std::puts("Verified Qt diagnostic ranges, native hover, and stale report refusal.");
 }
 
 void verifyWorkspaceOccurrences() {
@@ -3457,6 +3493,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--inlays-only")}) {
             verifyWorkspaceInlayHints();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--diagnostics-only")}) {
+            verifyWorkspaceDiagnostics();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {

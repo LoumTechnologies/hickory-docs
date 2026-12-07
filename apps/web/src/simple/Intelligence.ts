@@ -1,6 +1,7 @@
 import { Text } from "@codemirror/state";
-import type { InlayHint, LspLocation, LspClient } from "../lsp/client";
+import type { InlayHint, LspDiagnostic, LspLocation, LspClient } from "../lsp/client";
 import { inlayText } from "../lsp/cmLspFeatures";
+import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
 import type { LspPosition, LspRange } from "../lsp/positions";
 import { decodeSemanticTokens, tokenRange, type SemanticLegend } from "../lsp/semanticTokens";
 export type SemanticLocation = LspLocation & { name?: string; kind?: number };
@@ -93,6 +94,26 @@ export function sourceInlayViewport(source: string) {
       return [...labels].sort(([a], [b]) => a - b).map(([line, label]) => ({ end: endOf(line), label }));
     } };
   };
+}
+
+export type SourceDiagnosticMark = { from: number; to: number; severity: number; message: string };
+
+export function sourceDiagnosticMarks(source: string, diagnostics: LspDiagnostic[], publicationSource?: string): SourceDiagnosticMark[] {
+  const current = diagnostics.slice(0, 4096).filter(diagnostic =>
+    (diagnosticBoundSource(diagnostic) ?? publicationSource) === source);
+  if (!current.length) return [];
+  const offset = sourcePositionReader(source);
+  const marks = current.flatMap(diagnostic => {
+    if (typeof diagnostic.message !== "string" || !diagnostic.message.trim() || !diagnostic.range?.start || !diagnostic.range.end) return [];
+    const from = offset(diagnostic.range.start), to = offset(diagnostic.range.end);
+    if (from === undefined || to === undefined || to < from) return [];
+    const severity = diagnostic.severity;
+    return [{
+      from, to, severity: typeof severity === "number" && Number.isInteger(severity) && severity >= 1 && severity <= 4 ? severity : 1,
+      message: diagnostic.message.trim().slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ""),
+    }];
+  });
+  return marks.sort((a, b) => a.from - b.from || a.severity - b.severity || a.to - b.to);
 }
 
 export const semanticColorSlots = ["keyword", "string", "number", "comment", "function", "type", "property"] as const;

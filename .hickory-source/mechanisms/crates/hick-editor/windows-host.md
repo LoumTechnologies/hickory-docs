@@ -1229,6 +1229,24 @@ public sealed class HickoryEditor : UserControl
     private int[] semanticPalette = [];
     private EditorBuffer.Snapshot? inlaySnapshot;
     private InlayHint[] inlayHints = [];
+    private EditorBuffer.Snapshot? diagnosticSnapshot;
+    private Diagnostic[] diagnostics = [];
+
+    public sealed record Diagnostic(long From, long To, int Severity, string Message);
+
+    /// <summary>Retain a positioned provider report only for the current RichEdit draft.</summary>
+    public void PresentDiagnostics(long revision, Diagnostic[] marks)
+    {
+        if (revision != WorkspaceRevision || marks.Length > 4096) return;
+        foreach (var mark in marks)
+            if (mark?.Message is not { Length: > 0 and <= 2048 } || mark.From > mark.To ||
+                mark.Severity is < 1 or > 4 || snapshot.LineAt(mark.From) is null || snapshot.LineAt(mark.To) is null ||
+                snapshot.SplitsCrlf(mark.From) || snapshot.SplitsCrlf(mark.To)) return;
+        diagnosticSnapshot = marks.Length == 0 ? null : snapshot;
+        diagnostics = marks.OrderBy(mark => mark.From).ToArray();
+        input.HideDiagnosticTooltip();
+        input.Invalidate();
+    }
 
     /// <summary>Draw labels after visible source rows without changing the RichEdit document.</summary>
     public sealed record InlayHint(long End, string Label);
@@ -1282,6 +1300,13 @@ public sealed class HickoryEditor : UserControl
     {
         if (input.Composing) { deferredSourceColors = true; return; }
         deferredSourceColors = false;
+        if (diagnosticSnapshot is not null && diagnosticSnapshot != snapshot)
+        {
+            diagnosticSnapshot = null;
+            diagnostics = [];
+            input.HideDiagnosticTooltip();
+            input.Invalidate();
+        }
         if (inlaySnapshot is not null && inlaySnapshot != snapshot)
         {
             inlaySnapshot = null;
@@ -2077,28 +2102,60 @@ updates never call the local update event.
 
         void Paint(Occurrence mark, bool delimiter)
         {
-            if (mark.To <= window.Start || mark.From >= window.End) return;
-            var range = window.Project(new WindowSelection(mark.From, mark.To));
-            var end = Math.Min(range.End, visible.End);
-            for (var start = Math.Max(range.Start, visible.Start); start < end;)
+            foreach (var clipped in VisibleMarkRectangles(mark.From, mark.To, visible))
+                if (delimiter) graphics.DrawLine(mark.Kind == 2 ? unmatched : paired,
+                    clipped.Left, clipped.Bottom - 1, clipped.Right - 1, clipped.Bottom - 1);
+                else graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
+        }
+    }
+
+    private bool HasCurrentDiagnostics() =>
+        diagnosticSnapshot == snapshot && !installing && !input.Composing && !pendingProjectionSelection.HasValue;
+
+    private void PaintDiagnostics(Graphics graphics)
+    {
+        if (!HasCurrentDiagnostics()) return;
+        var visible = input.VisibleCharacterRange(window.Text.Length);
+        var start = window.Source(visible.Start);
+        var end = window.Source(visible.End);
+        using var error = DiagnosticPen(Color.IndianRed);
+        using var warning = DiagnosticPen(Color.DarkGoldenrod);
+        using var information = DiagnosticPen(input.ForeColor);
+        foreach (var mark in diagnostics)
+        {
+            if (mark.From >= end) break;
+            if (mark.To <= start) continue;
+            var pen = mark.Severity == 1 ? error : mark.Severity == 2 ? warning : information;
+            foreach (var rect in VisibleMarkRectangles(mark.From, mark.To, visible))
+                graphics.DrawLine(pen, rect.Left, rect.Bottom - 2, rect.Right - 1, rect.Bottom - 2);
+        }
+
+        Pen DiagnosticPen(Color color) => new(SystemInformation.HighContrast ? input.ForeColor : color)
+        {
+            DashStyle = System.Drawing.Drawing2D.DashStyle.Dot
+        };
+    }
+
+    // RichEdit supplies hit coordinates for the current projection, including
+    // the visual row breaks inserted by the Rust-backed wrap window.
+    private IEnumerable<Rectangle> VisibleMarkRectangles(long from, long to, LocalSpan visible)
+    {
+        if (from == to || to <= window.Start || from >= window.End) yield break;
+        var range = window.Project(new WindowSelection(from, to));
+        var end = Math.Min(range.End, visible.End);
+        for (var start = Math.Max(range.Start, visible.Start); start < end;)
+        {
+            var newline = window.Text.IndexOf('\n', start, end - start);
+            var stop = newline < 0 ? end : newline;
+            if (stop > start)
             {
-                var newline = window.Text.IndexOf('\n', start, end - start);
-                var stop = newline < 0 ? end : newline;
-                if (stop > start)
-                {
-                    var left = input.GetPositionFromCharIndex(start);
-                    var right = input.GetPositionFromCharIndex(stop);
-                    var rect = new Rectangle(Math.Min(left.X, right.X), left.Y, Math.Abs(right.X - left.X), input.Font.Height);
-                    var clipped = Rectangle.Intersect(input.ClientRectangle, rect);
-                    if (clipped.Width > 0 && clipped.Height > 0)
-                    {
-                        if (delimiter) graphics.DrawLine(mark.Kind == 2 ? unmatched : paired,
-                            clipped.Left, clipped.Bottom - 1, clipped.Right - 1, clipped.Bottom - 1);
-                        else graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
-                    }
-                }
-                start = stop + 1;
+                var left = input.GetPositionFromCharIndex(start);
+                var right = input.GetPositionFromCharIndex(stop);
+                var rect = new Rectangle(Math.Min(left.X, right.X), left.Y, Math.Abs(right.X - left.X), input.Font.Height);
+                var clipped = Rectangle.Intersect(input.ClientRectangle, rect);
+                if (clipped.Width > 0 && clipped.Height > 0) yield return clipped;
             }
+            start = stop + 1;
         }
     }
 
@@ -3640,6 +3697,8 @@ text back to the original source window in one transaction.
         private CodeWrapHandle? wrapContext;
         private readonly Dictionary<(string Line, long? Origin), int[]> measuredBreaks = [];
         private int measuredUnits;
+        private ToolTip? diagnosticTooltip;
+        private Point? tooltipPoint;
         internal WindowSelection? CompositionSelection { get; private set; }
         internal bool Composing => CompositionSelection.HasValue;
         internal bool NativeTyping { get; private set; }
@@ -3658,6 +3717,50 @@ text back to the original source window in one transaction.
         }
 
         internal int TopLine => (int)SendMessage(Handle, GetFirstVisibleLine, 0, 0);
+
+        internal void HideDiagnosticTooltip()
+        {
+            if (tooltipPoint is null) return;
+            tooltipPoint = null;
+            diagnosticTooltip?.Hide(this);
+        }
+
+        protected override void OnMouseHover(EventArgs e)
+        {
+            base.OnMouseHover(e);
+            if (!owner.HasCurrentDiagnostics() || MouseButtons != MouseButtons.None) return;
+            var point = PointToClient(MousePosition);
+            var local = GetCharIndexFromPosition(point);
+            var glyph = GetPositionFromCharIndex(local);
+            if (!ClientRectangle.Contains(point) || point.Y < glyph.Y || point.Y >= glyph.Y + Font.Height ||
+                point.X > glyph.X + Font.Height) return;
+            var source = owner.window.Source(local);
+            var messages = owner.diagnostics.TakeWhile(mark => mark.From <= source)
+                .Where(mark => source < mark.To || source == mark.From).Take(4).Select(mark => mark.Message);
+            var label = string.Join("\n\n", messages);
+            if (label.Length == 0) return;
+            diagnosticTooltip ??= new ToolTip();
+            tooltipPoint = point;
+            diagnosticTooltip.Show(label, this, point.X, point.Y + Font.Height, 6000);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (tooltipPoint is { } point && point != e.Location) HideDiagnosticTooltip();
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            HideDiagnosticTooltip();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) diagnosticTooltip?.Dispose();
+            base.Dispose(disposing);
+        }
 
         internal Size ReadScrollPosition()
         {
@@ -3905,6 +4008,7 @@ text back to the original source window in one transaction.
             const int paint = 0x000f;
             const int printClient = 0x0318;
             if (message.Msg is mouseDown or imeStart or imeComposition or 0x0008) pendingCharacter = null;
+            if (message.Msg is mouseDown or imeStart or 0x0114 or 0x0115 or 0x020a) HideDiagnosticTooltip();
             if (message.Msg is mouseDown or imeStart) owner.WorkspaceCaretInvalidated?.Invoke();
             if (!owner.installing && !Composing && !ReadOnly && message.Msg == imeStart)
             {
@@ -3974,12 +4078,14 @@ text back to the original source window in one transaction.
             finally { NativeTyping = typing; }
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
-            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0 || owner.inlayHints.Length > 0) &&
+            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0 ||
+                 owner.inlayHints.Length > 0 || owner.diagnostics.Length > 0) &&
                 IsHandleCreated && (message.Msg is paint or printClient))
             {
                 using var graphics = message.Msg == printClient && message.WParam != 0
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
                 owner.PaintWorkspaceCaretMarks(graphics);
+                owner.PaintDiagnostics(graphics);
                 owner.PaintPeerCarets(graphics);
                 owner.PaintInlayHints(graphics);
             }

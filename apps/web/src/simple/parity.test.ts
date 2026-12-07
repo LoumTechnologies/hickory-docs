@@ -35,7 +35,8 @@ import { validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validat
 import changeCases from "../../../simple-contract/change-plan-cases.json";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import * as reviews from "../lib/reviews";
-import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences, sourceInlayViewport, sourceSemanticColors } from "./Intelligence";
+import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences, sourceDiagnosticMarks, sourceInlayViewport, sourceSemanticColors } from "./Intelligence";
+import { bindDiagnosticSource } from "../lsp/diagnosticRevision";
 import { openLocation, revealLine as queueReveal, claimReveal, claimRevealPosition, resetReveals } from "../lib/revealLine";
 import { useWorkspaceLsp } from "../lsp/useLsp";
 import { LspClient } from "../lsp/client";
@@ -1520,6 +1521,20 @@ describe("simple semantic navigation", () => {
       { position: { line: 2, character: 0 }, label: "another row" },
     ])).toEqual([{ end: 11, label: "count=  ·  : Thing" }]);
     expect(project(2, 3)).toBeUndefined();
+  });
+  it("positions only native diagnostics bound to the current source", () => {
+    const source = "🐝\r\nname\n";
+    const report = (line: number, from: number, to: number, message: string) => ({
+      range: { start: { line, character: from }, end: { line, character: to } }, message, severity: 2,
+    });
+    const stale = report(1, 0, 1, "another draft"), current = report(1, 0, 4, "current");
+    bindDiagnosticSource(stale, source + "changed");
+    expect(sourceDiagnosticMarks(source, [stale, current, report(0, 1, 2, "split scalar"),
+      report(0, 2, 3, "split CRLF"), report(1, 4, 1, "reversed")], source))
+      .toEqual([{ from: 4, to: 8, message: "current", severity: 2 }]);
+    expect(sourceDiagnosticMarks(source, [current])).toEqual([]);
+    bindDiagnosticSource(current, source);
+    expect(sourceDiagnosticMarks(source, [current], "other")).toHaveLength(1);
   });
   it("projects native semantic colors over exact UTF-16 ranges", () => {
     const legend = { tokenTypes: ["class", "parameter", "variable"], tokenModifiers: ["defaultLibrary"] };

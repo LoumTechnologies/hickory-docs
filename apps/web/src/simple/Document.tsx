@@ -7,7 +7,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceDiagnosticMarks, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation, type SourceDiagnosticMark } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -266,6 +266,7 @@ type DesktopSourceBridge = {
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
   presentInlayHints?(id: string, revision: number, rows: {end: number; label: string}[]): void;
+  presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
   closePane(id: string): void;
@@ -662,9 +663,10 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const colors = attachDesktopSourceColors(bridge, id, buffer, () => languageRef.current, sourceReading);
       const inlays = attachDesktopInlayHints(bridge, id, buffer, () => languageRef.current, sourceReading,
         () => desktop.view, element.ownerDocument.documentElement);
+      const diagnostics = attachDesktopDiagnostics(bridge, id, () => languageRef.current, sourceReading);
       bridge.sourceViewChanged?.connect(observeView);
-      const unsubscribe = buffer.subscribe(() => { synchronize(); inlays?.refresh(); });
-      const update = () => { synchronize(); colors?.refresh(); inlays?.refresh(); caretLanguage?.refresh(); };
+      const unsubscribe = buffer.subscribe(() => { synchronize(); inlays?.refresh(); diagnostics?.(); });
+      const update = () => { synchronize(); colors?.refresh(); inlays?.refresh(); diagnostics?.(); caretLanguage?.refresh(); };
       refresh.current = update;
       const observer = new ResizeObserver(place);
       const stopReveal = onRevealLine(reveal);
@@ -697,6 +699,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         place();
         synchronize();
         colors?.refresh();
+        diagnostics?.();
         reveal(buffer.file.path);
         if (bridge.openFind) attachFind(() => { bridge.openFind?.(id); return true; });
         if (bridge.requestCaretCompletion) {
@@ -4323,6 +4326,28 @@ function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
     onKeyDown={event => { if (event.key === "Home" || event.key === "End") { event.preventDefault(); jump(event.key === "Home" ? 0 : 1); } }} />;
 }
 type DesktopSourceReading = () => { revision: number; text: string; writable: boolean } | undefined;
+
+function attachDesktopDiagnostics(bridge: DesktopSourceBridge, id: string,
+  readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading) {
+  if (!bridge.presentDiagnostics) return;
+  const present = bridge.presentDiagnostics.bind(bridge);
+  let previous: { revision: number; diagnostics: LspDiagnostic[]; bound?: string; ready: boolean;
+    provider: ReturnType<typeof useSimpleLanguage>["client"] } | undefined;
+  return () => {
+    const source = readSource();
+    if (!source) { previous = undefined; return; }
+    const { diagnostics, diagnosticSource: bound, ready, client: provider } = readLanguage();
+    if (previous?.revision === source.revision && previous.diagnostics === diagnostics &&
+        previous.bound === bound && previous.ready === ready && previous.provider === provider) return;
+    const sameProvider = previous?.provider === provider;
+    previous = { revision: source.revision, diagnostics, bound, ready, provider };
+    const marks = ready ? sourceDiagnosticMarks(source.text, diagnostics, bound) : [];
+    // An unbound report can become positioned after its digest is checked.
+    // While it waits, retain the last proven report for the current draft.
+    if (sameProvider && ready && diagnostics.length && !marks.length && bound !== source.text) return;
+    present(id, source.revision, marks);
+  };
+}
 
 function attachDesktopInlayHints(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
   readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading,

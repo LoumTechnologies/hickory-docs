@@ -97,6 +97,8 @@ public:
     bool setSemanticStyles(std::shared_ptr<const SourceStyles> styles);
     struct InlayHint { std::size_t end; QString label; };
     bool setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints);
+    struct Diagnostic { HickEditorRange range; int severity; QString message; };
+    bool setDiagnostics(const HickEditorSnapshot* source, std::vector<Diagnostic> diagnostics);
     struct SourceBlock {
         std::size_t firstLine;
         std::size_t endLine;
@@ -295,6 +297,8 @@ private:
     std::shared_ptr<const SourceStyles> semanticStyles_;
     SourceSnapshot inlaySource_{nullptr, hick_editor_release};
     std::vector<InlayHint> inlayHints_;
+    SourceSnapshot diagnosticSource_{nullptr, hick_editor_release};
+    std::vector<Diagnostic> diagnostics_;
     bool styleRefreshPending_ = false;
     SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
     std::vector<Occurrence> occurrences_;
@@ -504,6 +508,7 @@ actual selection, syntax formatting and history intact.
 #include <QWebEngineView>
 #endif
 #include <QTextCursor>
+#include <QToolTip>
 #include <QTextDocument>
 #include <QTimer>
 #include <QWheelEvent>
@@ -984,6 +989,10 @@ protected:
                 owner_->install(top, selected, true);
             }
             if (!composing_) owner_->finishCompositionViewport();
+            if (owner_->diagnosticSource_) {
+                if (composing_) QToolTip::hideText();
+                owner_->refreshCaretMarks();
+            }
             return;
         }
         QPlainTextEdit::inputMethodEvent(event);
@@ -1070,6 +1079,27 @@ protected:
 
     bool viewportEvent(QEvent* event) override {
         if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide) stopDrag();
+        if (event->type() == QEvent::ToolTip && !composing_ && !owner_->installing_ && !owner_->repairSelection_ &&
+            hick_editor_snapshot_matches(owner_->diagnosticSource_.get(), owner_->snapshot_.get())) {
+            auto* help = static_cast<QHelpEvent*>(event);
+            auto cursor = cursorForPosition(help->pos());
+            const auto rect = cursorRect(cursor);
+            if (help->pos().x() < rect.left() && cursor.positionInBlock() > 0)
+                cursor.movePosition(QTextCursor::PreviousCharacter);
+            if (help->pos().y() >= rect.top() && help->pos().y() <= rect.bottom() && help->pos().x() <= rect.right() + 4) {
+                const auto at = owner_->window_.source(cursor.position());
+                QStringList messages;
+                for (const auto& [range, severity, message] : owner_->diagnostics_) {
+                    if (range.start > at || messages.size() == 4) break;
+                    if (range.end > at || range.start == at) messages.push_back(message.toHtmlEscaped().replace(u'\n', QStringLiteral("<br/>")));
+                }
+                if (!messages.empty()) {
+                    QToolTip::showText(help->globalPos(), QStringLiteral("<qt>") + messages.join(QStringLiteral("<hr/>"))
+                        + QStringLiteral("</qt>"), viewport());
+                    return true;
+                }
+            }
+        }
         return QPlainTextEdit::viewportEvent(event);
     }
 
@@ -1594,6 +1624,28 @@ bool Editor::setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHi
     return true;
 }
 
+// Use an independent snapshot for provider diagnostics. Their styles coexist
+// with caret marks and the tooltip resolves against the visible source window.
+bool Editor::setDiagnostics(const HickEditorSnapshot* source, std::vector<Diagnostic> diagnostics) {
+    if (!hick_editor_snapshot_matches(source, snapshot_.get()) || diagnostics.size() > 4096) return false;
+    for (const auto& [range, severity, message] : diagnostics) {
+        std::size_t line = 0;
+        if (range.start > range.end || severity < 1 || severity > 4 || message.isEmpty() ||
+            message.size() > 2048 || !message.isValidUtf16() ||
+            hick_editor_line_at(source, range.start, &line) != HICK_EDITOR_OK ||
+            hick_editor_line_at(source, range.end, &line) != HICK_EDITOR_OK ||
+            splitsCrlf(range.start) || splitsCrlf(range.end)) return false;
+    }
+    std::stable_sort(diagnostics.begin(), diagnostics.end(), [](const auto& a, const auto& b) {
+        return a.range.start < b.range.start;
+    });
+    if (diagnosticSource_) QToolTip::hideText();
+    diagnosticSource_ = diagnostics.empty() ? SourceSnapshot{nullptr, hick_editor_release} : captureSource();
+    diagnostics_ = std::move(diagnostics);
+    refreshCaretMarks();
+    return true;
+}
+
 void Editor::refreshStyles() {
     if (control_->composing()) { styleRefreshPending_ = true; return; }
     styleRefreshPending_ = false;
@@ -1601,6 +1653,12 @@ void Editor::refreshStyles() {
         inlaySource_.reset();
         inlayHints_.clear();
         control_->viewport()->update();
+    }
+    if (diagnosticSource_ && !hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get())) {
+        diagnosticSource_.reset();
+        diagnostics_.clear();
+        QToolTip::hideText();
+        refreshCaretMarks();
     }
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
@@ -1655,18 +1713,14 @@ void Editor::clearWorkspaceCaretMarks() {
     delimiters_.clear();
     if (!occurrenceSource_) return;
     occurrenceSource_.reset();
-    control_->setExtraSelections({});
+    refreshCaretMarks();
 }
 
 void Editor::refreshCaretMarks() {
-    if (!occurrenceSource_) return;
-    if (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get())) {
-        clearWorkspaceCaretMarks();
-        return;
-    }
     QList<QTextEdit::ExtraSelection> projected;
     const auto selected = selection();
-    if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) {
+    if (occurrenceSource_ && (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get()) ||
+        selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_)) {
         clearWorkspaceCaretMarks();
         return;
     }
@@ -1696,6 +1750,16 @@ void Editor::refreshCaretMarks() {
         format.setUnderlineColor(color);
         format.setUnderlineStyle(QTextCharFormat::SingleUnderline);
         appendMark(range, format);
+    }
+    if (hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get()) && !control_->composing()) {
+        for (const auto& [range, severity, message] : diagnostics_) {
+            if (range.start >= end) break;
+            QTextCharFormat format;
+            format.setUnderlineColor(severity == 1 ? QColor(216, 67, 83) : severity == 2 ? QColor(185, 129, 34)
+                                     : control_->palette().color(QPalette::Text));
+            format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+            appendMark(range, format);
+        }
     }
     control_->setExtraSelections(projected);
 }
@@ -2798,7 +2862,7 @@ void Editor::panHorizontal(int column, Selection selected) {
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -2854,7 +2918,7 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -3421,7 +3485,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             const auto token = hick_editor_replica_history_token(replica_.get(), true);
             if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
         }
-        if (sourceStyles_ || semanticStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
         scheduleMarkdownTables();
@@ -3446,7 +3510,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             if (receiver) receiver(std::move(edit));
         }, Qt::QueuedConnection);
     }
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -3672,7 +3736,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     }
     keyEditRun_.reset();
     beforeEdit_.reset();
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -3939,7 +4003,7 @@ Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpda
     if (result != ReplicaUpdate::Applied) return result;
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
-    if (sourceStyles_ || semanticStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -4533,6 +4597,7 @@ same sparse ranges and revision sequence an embedding workspace receives.
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QWheelEvent>
+#include <QToolTip>
 #ifdef HICK_EDITOR_QT_KATEX
 #include <QPointer>
 #include <QSignalSpy>
@@ -4688,6 +4753,41 @@ void verifyWorkspaceInlayHints() {
             !editor.setInlayHints(source.get(), hints) && pixels() == blank,
             "An obsolete inlay remained after replacing the source.");
     std::puts("Verified Qt painted inlay hints, source boundaries, and preservation of selection and history.");
+}
+
+// Keep the diagnostic visible across caret changes, then replace the exact
+// source while its tooltip is showing and confirm both surfaces retire.
+void verifyWorkspaceDiagnostics() {
+    Editor editor("int amount = 1;\n");
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    require(editor.reveal(4), "The diagnostic fixture could not position the caret.");
+    const auto source = editor.captureSource();
+    const std::vector<Editor::Diagnostic> report{{{4, 10}, 2, QStringLiteral("Unused <amount>")}};
+    require(editor.setDiagnostics(source.get(), report), "The matching provider report was refused.");
+    auto visible = input->extraSelections();
+    require(visible.size() == 1 && visible[0].cursor.selectedText() == QStringLiteral("amount") &&
+            visible[0].format.underlineStyle() == QTextCharFormat::WaveUnderline && !editor.canUndo(),
+            "The warning did not underline the exact source.");
+    require(editor.reveal(0) && input->extraSelections().size() == 1, "Moving the caret cleared a source-bound diagnostic.");
+    QTextCursor hit(input->document());
+    hit.setPosition(6);
+    const QPoint point = input->cursorRect(hit).center();
+    QHelpEvent hover(QEvent::ToolTip, point, input->viewport()->mapToGlobal(point));
+    QApplication::sendEvent(input->viewport(), &hover);
+    require(QToolTip::text().contains(QStringLiteral("Unused &lt;amount&gt;")),
+            "The native tooltip did not show escaped provider text.");
+    QInputMethodEvent preedit(QStringLiteral("候"), {});
+    QApplication::sendEvent(input, &preedit);
+    require(input->extraSelections().empty(), "The diagnostic moved into the IME candidate text.");
+    QInputMethodEvent cancel;
+    QApplication::sendEvent(input, &cancel);
+    require(input->extraSelections().size() == 1, "Canceling preedit did not restore the diagnostic.");
+    require(editor.synchronizeWorkspaceSource(source.get(), "// draft\nint amount = 1;\n", {0, 0}) &&
+            input->extraSelections().empty() && !editor.setDiagnostics(source.get(), report),
+            "A previous source report remained after replacing the native draft.");
+    std::puts("Verified Qt diagnostic ranges, native hover, and stale report refusal.");
 }
 
 void verifyWorkspaceOccurrences() {
@@ -8626,6 +8726,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--inlays-only")}) {
             verifyWorkspaceInlayHints();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--diagnostics-only")}) {
+            verifyWorkspaceDiagnostics();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {

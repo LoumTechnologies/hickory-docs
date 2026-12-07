@@ -621,6 +621,25 @@ public slots:
         pane->editor->setInlayHints(pane->delivered.get(), std::move(hints));
     }
 
+    void presentDiagnostics(const QString &id, int revision, const QVariantList &rows)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || !pane->languageEnabled || pane->revision != revision ||
+            !pane->delivered || rows.size() > 4096) return;
+        std::vector<hick_editor::Editor::Diagnostic> diagnostics;
+        diagnostics.reserve(std::size_t(rows.size()));
+        for (const auto& row : rows) {
+            const auto data = row.toMap();
+            bool fromValid = false, toValid = false;
+            const auto from = data.value(QStringLiteral("from")).toLongLong(&fromValid);
+            const auto to = data.value(QStringLiteral("to")).toLongLong(&toValid);
+            if (!fromValid || !toValid || from < 0 || to < from) return;
+            diagnostics.push_back({{std::size_t(from), std::size_t(to)}, data.value(QStringLiteral("severity")).toInt(),
+                                   data.value(QStringLiteral("message")).toString()});
+        }
+        pane->editor->setDiagnostics(pane->delivered.get(), std::move(diagnostics));
+    }
+
     void presentSemanticColors(const QString &id, int revision, const QVariantList &ranges)
     {
         auto pane = panes.find(id);

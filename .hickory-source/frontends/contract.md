@@ -6067,7 +6067,7 @@ The focused Qt widget test checked real format ranges with overlapping
 authorship and semantic colors, plus delimiter and occurrence marks in
 the same viewport. The Rust-backed browser's focused inline-reading
 replay passed. The WinForms build passed. Live Windows painting and
-native desktop diagnostics and minimap landmarks still need work.
+native desktop minimap landmarks still need work.
 
 ### Inlay hints in native desktop panes
 
@@ -6096,6 +6096,29 @@ a hint, rejects offsets within a surrogate pair or CRLF, and checks that clearin
 or retiring the hint leaves the selection and history intact. The web projection
 test checks multipart labels and exact UTF-16 bounds. The Windows build covers the
 RichEdit path. Live WinForms inlay painting still needs verification.
+
+### Positioned provider diagnostics in native desktop panes
+
+Qt and WinForms underline diagnostics only when the provider publication names
+the current draft. Hovering the range opens a native tooltip with provider text.
+Diagnostics and caret marks share the viewport. A source change retires the
+old ranges and tooltip, and a late unbound publication leaves the last proven
+report for the current draft intact. Unbound diagnostic text remains readable
+in Problems. Quick Fix review still needs a desktop selection and draft guard.
+
+In mounted KDE, basedpyright underlined the type error at UTF-16 range
+`[14,21)` and hovering the underlined string showed the provider's message.
+After typing `# draft\n`, the new report marked `[22,29)` at
+revision 8. Replaying the original provider publication kept the new mark.
+The source on disk and the pane bounds stayed the same. See
+`target/issue137-native-diagnostics/receipt.json` and `hover-tile.png` in that
+directory.
+
+The focused Qt widget test checks the highlighted word, escaped tooltip text,
+preedit and retirement on source replacement. A browser projection test checks a
+current per-diagnostic source identity, a conflicting identity and boundaries
+within a surrogate pair or CRLF. The WinForms build checks the bridge and
+RichEdit code paths. Live WinForms painting and hover remain unverified.
 
 ### Provider commit punctuation
 
