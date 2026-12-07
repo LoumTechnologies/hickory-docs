@@ -16,6 +16,7 @@
 #include <QTextOption>
 #include <QTimer>
 #include <QWidget>
+#include <QJsonValue>
 
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@
 class QWebSocket;
 #endif
 
+class QJsonArray;
 class QKeyEvent;
 class QScrollBar;
 
@@ -44,6 +46,11 @@ public:
 
     using SourceSnapshot = std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)>;
     struct SourceReplacement { HickEditorRange range; QString text; };
+    struct WorkspaceLinkedField : HickEditorLinkedFieldV2 {
+        QJsonValue transform;
+        bool editable() const { return transform.isNull(); }
+    };
+    static std::optional<std::vector<WorkspaceLinkedField>> readLinkedFields(const QJsonArray& fields);
     struct WorkspaceEdit {
         SourceSnapshot base;
         SourceSnapshot result;
@@ -65,7 +72,7 @@ public:
     bool moveToWorkspaceOccurrence(bool forward);
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
-        const std::vector<HickEditorLinkedFieldV2>& fields = {});
+        const std::vector<WorkspaceLinkedField>& fields = {});
     bool applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selection,
         const std::vector<SourceReplacement>& edits, Selection after);
     std::function<void()> prepareReviewedDraft(const HickEditorSnapshot* expected, Selection selection,
@@ -172,10 +179,11 @@ private:
         Selection after;
     };
     struct LinkedState {
-        std::vector<HickEditorLinkedFieldV2> fields;
+        std::vector<WorkspaceLinkedField> fields;
         std::size_t active;
     };
     using Linked = std::shared_ptr<const LinkedState>;
+    bool validateLinked(const LinkedState& state, const QByteArray& bytes = {}, std::size_t count = 0) const;
     struct BatchEdit {
         std::vector<SourceReplacement> forward;
         std::vector<SourceReplacement> inverse;
@@ -241,9 +249,9 @@ private:
     bool splitsCrlf(std::size_t offset) const;
     bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
     bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<HickEditorLinkedFieldV2>& fields);
+        const std::vector<WorkspaceLinkedField>& fields);
     std::optional<BatchEdit> prepareWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
-        const std::vector<HickEditorLinkedFieldV2>& fields) const;
+        const std::vector<WorkspaceLinkedField>& fields) const;
     static std::optional<QByteArray> packWorkspaceBatch(const std::vector<SourceReplacement>& edits);
     bool linkedContains(HickEditorRange range) const;
     bool linkedKey(const QKeyEvent& event, bool pressed);

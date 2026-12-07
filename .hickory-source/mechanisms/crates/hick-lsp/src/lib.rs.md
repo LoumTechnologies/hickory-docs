@@ -202,8 +202,8 @@ The parser returns text and editable positions without borrowing an editor or ch
 
 <storycode:copy id="snippet-plan-public-module">
 pub mod snippet;
-pub mod snippet_transform;
-pub mod snippet_case;
+pub use hick_snippet_transform as snippet_transform;
+pub use hick_snippet_transform::snippet_case;
 pub mod snippet_context;
 mod provider_refactors;
 </storycode:copy>

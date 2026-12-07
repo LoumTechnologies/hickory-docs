@@ -255,7 +255,7 @@ mod tests {
     }
 }
 </ui:copy>
-<ui:file path="crates/hick-lsp/src/snippet_case.rs"><ui:paste select="#snippet-case-engine"/></ui:file>
+<ui:file path="crates/hick-snippet-transform/src/snippet_case.rs"><ui:paste select="#snippet-case-engine"/></ui:file>
 
 ## Prove exact byte outcomes rather than canonically equivalent strings
 

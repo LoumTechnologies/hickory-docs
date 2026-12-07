@@ -8,7 +8,11 @@ using Microsoft.Win32.SafeHandles;
 namespace Hickory.Editor;
 
 public sealed record ReplicaSourceEdit(long Start, long End, string Text);
-public readonly record struct WorkspaceLinkedField(long From, long To, long Index, long Id = 0, long Parent = 0);
+public readonly record struct WorkspaceLinkedField(long From, long To, long Index, long Id = 0, long Parent = 0,
+    JsonElement? Transform = null)
+{
+    internal bool Editable => Transform is null || Transform.Value.ValueKind == JsonValueKind.Null;
+}
 
 internal readonly record struct SourceSpan(long Start, long End);
 
@@ -17,7 +21,10 @@ internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
     internal const int Limit = 4096;
 
     internal bool Contains(SourceSpan range) => Fields.Any(field =>
-        field.Index == Active && field.From <= range.Start && range.End <= field.To);
+        field.Editable && field.Index == Active && field.From <= range.Start && range.End <= field.To);
+
+    internal static readonly JsonSerializerOptions PlanJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    internal byte[]? Programs() => Fields.All(field => field.Editable) ? null : JsonSerializer.SerializeToUtf8Bytes(Fields, PlanJson);
 
     internal NativeLinkedField[] NativeFields() => Fields.Select((field, ordinal) => new NativeLinkedField
     {
@@ -248,6 +255,8 @@ internal sealed class EditorBuffer : IDisposable
 
         internal bool ValidateLinkedFields(LinkedState linked, byte[]? packed = null, nuint length = 0, nuint count = 0)
         {
+            if (linked.Programs() is { } programs)
+                return Native.hick_editor_validate_transformed_fields(Handle, packed, length, count, programs, (nuint)programs.Length);
             var fields = linked.NativeFields();
             return Native.hick_editor_validate_linked_fields_v2(Handle, packed, length, count, fields, (nuint)fields.Length);
         }
@@ -258,10 +267,11 @@ internal sealed class EditorBuffer : IDisposable
             byte[] utf8;
             try { utf8 = Utf8.GetBytes(text); }
             catch (EncoderFallbackException) { return null; }
+            var bounds = new NativeRange { Start = (nuint)range.Start, End = (nuint)range.End };
+            if (linked.Programs() is { } programs) return PlanTransformedEdit(linked, bounds, utf8, programs);
             var fields = linked.NativeFields();
             var next = new NativeLinkedField[fields.Length];
             var edits = new NativeLinkedReplacement[fields.Length];
-            var bounds = new NativeRange { Start = (nuint)range.Start, End = (nuint)range.End };
             var count = Native.hick_editor_plan_linked_edit_v2(Handle, fields, (nuint)fields.Length, (nuint)linked.Active,
                 bounds, utf8, (nuint)utf8.Length, next, out var retained, edits, out var caret);
             if (count == 0 || count > (nuint)fields.Length || retained > (nuint)fields.Length) return null;
@@ -275,6 +285,29 @@ internal sealed class EditorBuffer : IDisposable
             var updated = next.Take((int)retained).Select(field => new WorkspaceLinkedField(
                 (long)field.From, (long)field.To, (long)field.Index, (long)field.Id, (long)field.Parent)).ToArray();
             return (new LinkedState(updated, linked.Active), replacements, new WindowSelection((long)caret, (long)caret));
+        }
+
+        private sealed record TransformedReplacement(long From, long To, string Text);
+        private sealed record TransformedEdit(WorkspaceLinkedField[] Fields, TransformedReplacement[] Edits, long Caret);
+
+        private (LinkedState Next, ReplicaSourceEdit[] Edits, WindowSelection Selection)? PlanTransformedEdit(
+            LinkedState linked, NativeRange range, byte[] text, byte[] programs)
+        {
+            var plan = Native.hick_editor_plan_transformed_edit(Handle, programs, (nuint)programs.Length,
+                (nuint)linked.Active, range, text, (nuint)text.Length);
+            if (plan == 0) return null;
+            try
+            {
+                var data = Native.hick_editor_transformed_edit_json(plan, out var length);
+                if (data == 0 || Marshal.PtrToStringUTF8(data, checked((int)length)) is not { } json) return null;
+                var result = JsonSerializer.Deserialize<TransformedEdit>(json, LinkedState.PlanJson);
+                if (result is null) return null;
+                return (new LinkedState(result.Fields, linked.Active),
+                    result.Edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(),
+                    new WindowSelection(result.Caret, result.Caret));
+            }
+            catch (JsonException) { return null; }
+            finally { Native.hick_editor_transformed_edit_release(plan); }
         }
 
         internal CodeWrapHandle? IndexCode()
@@ -728,6 +761,21 @@ internal static class Native
     internal static extern nuint hick_editor_plan_linked_edit_v2(SnapshotHandle snapshot, NativeLinkedField[] fields,
         nuint fieldCount, nuint active, NativeRange range, byte[] text, nuint length,
         [Out] NativeLinkedField[] next, out nuint retained, [Out] NativeLinkedReplacement[] edits, out nuint caret);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_validate_transformed_fields(SnapshotHandle snapshot, byte[]? packed,
+        nuint length, nuint count, byte[] fields, nuint fieldLength);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_plan_transformed_edit(SnapshotHandle snapshot, byte[] fields, nuint fieldLength,
+        nuint active, NativeRange range, byte[] text, nuint length);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_transformed_edit_json(nint plan, out nuint length);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_transformed_edit_release(nint plan);
 }
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {

@@ -36277,6 +36277,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-linked-field-plan",
+        "editor-computed-field-plan",
         "editor-linked-field-plan-test"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
@@ -67665,7 +67666,16 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "native-bound-source-host-driver"
       ]
     },
-    "crates/hick-lsp/src/snippet_transform.rs": {
+    "crates/hick-snippet-transform/Cargo.toml": {
+      "source": ".hickory-source/mechanisms/snippet-transforms.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "build-and-assets",
+      "sha256": "e0f7ec18d8aa07b4eff567a0b8bbe88530fdbd7a047cde24bec0d1f4bc96e8bc",
+      "construction": "fragments",
+      "fragments": ["snippet-transform-manifest"]
+    },
+    "crates/hick-snippet-transform/src/lib.rs": {
       "source": ".hickory-source/mechanisms/snippet-transforms.md",
       "owner": "shared",
       "used_by": [],
@@ -67874,7 +67884,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "snippet-case-android"
       ]
     },
-    "crates/hick-lsp/src/snippet_case.rs": {
+    "crates/hick-snippet-transform/src/snippet_case.rs": {
       "source": ".hickory-source/mechanisms/snippet-case-policy.md",
       "owner": "shared",
       "used_by": [],
@@ -68588,7 +68598,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "snippet-regex-unicode-license"
       ]
     },
-    "crates/hick-lsp/src/snippet_transform_v3.rs": {
+    "crates/hick-snippet-transform/src/snippet_transform_v3.rs": {
       "source": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "owner": "shared",
       "used_by": [],

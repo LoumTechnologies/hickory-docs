@@ -63,15 +63,14 @@ export function planDesktopCompletion(uri: string, path: string, item: unknown, 
   const patch = draft.plan.patches[0];
   const after = patch?.after ?? snapshot.text;
   if (draft.fields.some(field => field.index > 0)) {
-    if (draft.fields.some(field => field.transform))
-      throw Error("This desktop editor cannot link computed fields.");
     const session = beginSnippet(after, draft.fields);
     const first = session?.fields.find(field => field.id === session.current);
     if (!session || !first) throw Error("The linked completion fields are invalid.");
     // Native validation checks both the range and the declared parent. Zero
     // represents a root, so even provider ID zero needs a nonzero wire ID.
-    const fields = session.fields.map(({ from, to, index, id, parent }) =>
-      ({ from, to, index, id: id! + 1, parent: parent == null ? 0 : parent + 1 })).sort((left, right) => left.from - right.from);
+    const fields = session.fields.map(({ from, to, index, id, parent, transform }) =>
+      ({ from, to, index, id: id! + 1, parent: parent == null ? 0 : parent + 1, ...(transform ? { transform } : {}) }))
+      .sort((left, right) => left.from - right.from);
     return { edits: patch?.edits ?? [], caret: first.to, typed: "", fields };
   }
   if (draft.selection.from !== draft.selection.to) throw Error("The completion selection requires a linked field.");

@@ -135,6 +135,17 @@ size_t hick_editor_plan_linked_edit_v2(const HickEditorSnapshot *base, const Hic
     size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
     HickEditorLinkedFieldV2 *next, size_t *next_count, HickEditorLinkedReplacement *edits, size_t *caret);
 
+/* Computed mirrors use the same field coordinates and carry a validated
+ * transform object in the JSON field row. The returned plan owns the bytes
+ * containing ordered edits, retained fields and a UTF-16 caret. */
+typedef struct HickEditorTransformedPlan HickEditorTransformedPlan;
+bool hick_editor_validate_transformed_fields(const HickEditorSnapshot *base, const uint8_t *input,
+    size_t len, size_t count, const uint8_t *fields, size_t fields_len);
+HickEditorTransformedPlan *hick_editor_plan_transformed_edit(const HickEditorSnapshot *base,
+    const uint8_t *fields, size_t fields_len, size_t active, HickEditorRange range, const uint8_t *input, size_t len);
+const uint8_t *hick_editor_transformed_edit_json(const HickEditorTransformedPlan *plan, size_t *len);
+void hick_editor_transformed_edit_release(HickEditorTransformedPlan *plan);
+
 /* These exports require Cargo features ffi and markdown. The UTF-8 JSON
  * byte slice belongs to the returned table index until it is closed. */
 typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;

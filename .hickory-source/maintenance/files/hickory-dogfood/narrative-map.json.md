@@ -142607,7 +142607,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
     },
     {
       "id": "snippet-transform-engine",
-      "output": "crates/hick-lsp/src/snippet_transform.rs",
+      "output": "crates/hick-snippet-transform/src/lib.rs",
       "page": ".hickory-source/mechanisms/snippet-transforms.md",
       "symbol": "snippet transform engine",
       "basis": "explained-behavior"
@@ -142789,7 +142789,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
     },
     {
       "id": "snippet-case-engine",
-      "output": "crates/hick-lsp/src/snippet_case.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_case.rs",
       "page": ".hickory-source/mechanisms/snippet-case-policy.md",
       "symbol": "snippet case engine",
       "basis": "explained-behavior"
@@ -143517,63 +143517,63 @@ The entry below owns this output. Its metadata is separate from semantic verific
     },
     {
       "id": "snippet-regex-v3-engine-api",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 engine api",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-lowering",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 lowering",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-sets",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 sets",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-bytecode",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 bytecode",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-format",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 format",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-reader",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 reader",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-matcher",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 matcher",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-formatter",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 formatter",
       "basis": "explained-behavior"
     },
     {
       "id": "snippet-regex-v3-engine-tests",
-      "output": "crates/hick-lsp/src/snippet_transform_v3.rs",
+      "output": "crates/hick-snippet-transform/src/snippet_transform_v3.rs",
       "page": ".hickory-source/mechanisms/snippet-regex-v3.md",
       "symbol": "snippet regex v3 engine tests",
       "basis": "explained-behavior"

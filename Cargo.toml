@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hick-coverage",
     "crates/hick-editor",
+    "crates/hick-snippet-transform",
     "crates/hick-profile",
     "crates/hick-case",
     "crates/hick-context-protocol",

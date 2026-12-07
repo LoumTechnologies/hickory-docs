@@ -499,14 +499,21 @@ Property aliases and v-mode intersection/subtraction operate on the frozen engin
 
 <ui:copy id="snippet-regex-v3-sets">
 //! Engine-side Unicode17 materialization. Hosts receive normalized ranges/strings.
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
+#[cfg(feature = "compiler")]
+use serde_json::json;
+use std::collections::BTreeMap;
+#[cfg(feature = "compiler")]
+use std::collections::BTreeSet;
+#[cfg(feature = "compiler")]
 type Range = (u32, u32);
+#[cfg(feature = "compiler")]
 #[derive(Clone, Default)]
 struct Set {
     ranges: Vec<Range>,
     strings: BTreeSet<Vec<u32>>,
 }
+#[cfg(feature = "compiler")]
 fn normalized(mut ranges: Vec<Range>) -> Vec<Range> {
     ranges.sort_unstable();
     let mut result: Vec<Range> = vec![];
@@ -524,10 +531,12 @@ fn normalized(mut ranges: Vec<Range>) -> Vec<Range> {
     }
     result
 }
+#[cfg(feature = "compiler")]
 fn has(ranges: &[Range], point: u32) -> bool {
     let index = ranges.partition_point(|(low, _)| *low <= point);
     index > 0 && point <= ranges[index - 1].1
 }
+#[cfg(feature = "compiler")]
 fn intersect(a: &[Range], b: &[Range]) -> Vec<Range> {
     let (mut x, mut y) = (0, 0);
     let mut result = vec![];
@@ -541,6 +550,7 @@ fn intersect(a: &[Range], b: &[Range]) -> Vec<Range> {
     }
     result
 }
+#[cfg(feature = "compiler")]
 fn subtract(a: &[Range], b: &[Range]) -> Vec<Range> {
     let mut result = vec![];
     let mut index = 0;
@@ -566,6 +576,7 @@ fn subtract(a: &[Range], b: &[Range]) -> Vec<Range> {
     }
     result
 }
+#[cfg(feature = "compiler")]
 impl Set {
     fn clean(mut self) -> Self {
         let singles = self
@@ -608,20 +619,26 @@ impl Set {
     }
 }
 pub struct UnicodeData {
+    #[cfg(feature = "compiler")]
     properties: Value,
+    #[cfg(feature = "compiler")]
     identifier_start: Vec<Range>,
+    #[cfg(feature = "compiler")]
     identifier_continue: Vec<Range>,
     fold_unicode: BTreeMap<u32, u32>,
     fold_legacy: BTreeMap<u32, u32>,
+    #[cfg(feature = "compiler")]
     unicode_groups: Vec<Vec<u32>>,
+    #[cfg(feature = "compiler")]
     legacy_groups: Vec<Vec<u32>>,
 }
 impl UnicodeData {
     pub fn new(properties: Value, case: &Value) -> Result<Self, String> {
-        if properties["unicode"] != "17.0.0" || case["unicode"] != "17.0.0" {
+        if case["unicode"] != "17.0.0" || (cfg!(feature = "compiler") && properties["unicode"] != "17.0.0") {
             return Err("Wrong regex Unicode data version".into());
         }
         let mut fold_unicode = BTreeMap::new();
+        #[cfg(feature = "compiler")]
         let mut unique = BTreeSet::new();
         for row in case["fold"]
             .as_array()
@@ -640,10 +657,13 @@ impl UnicodeData {
             for point in &group {
                 fold_unicode.insert(*point, group[0]);
             }
+            #[cfg(feature = "compiler")]
             unique.insert(group);
         }
+        #[cfg(feature = "compiler")]
         let unicode_groups = unique.into_iter().collect();
         let mut fold_legacy = BTreeMap::new();
+        #[cfg(feature = "compiler")]
         let mut groups: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for row in case["upper"]
             .as_array()
@@ -663,14 +683,19 @@ impl UnicodeData {
                 continue;
             }
             fold_legacy.insert(cp, canonical);
+            #[cfg(feature = "compiler")]
             let group = groups.entry(canonical).or_default();
+            #[cfg(feature = "compiler")]
             group.insert(cp);
+            #[cfg(feature = "compiler")]
             group.insert(canonical);
         }
+        #[cfg(feature = "compiler")]
         let legacy_groups = groups
             .into_values()
             .map(|group| group.into_iter().collect())
             .collect();
+        #[cfg(feature = "compiler")]
         let identifiers = |name: &str| {
             case[name]
                 .as_array()
@@ -680,15 +705,21 @@ impl UnicodeData {
                 .collect()
         };
         Ok(Self {
+            #[cfg(feature = "compiler")]
             identifier_start: identifiers("identifier_start"),
+            #[cfg(feature = "compiler")]
             identifier_continue: identifiers("identifier_continue"),
+            #[cfg(feature = "compiler")]
             properties,
             fold_unicode,
             fold_legacy,
+            #[cfg(feature = "compiler")]
             unicode_groups,
+            #[cfg(feature = "compiler")]
             legacy_groups,
         })
     }
+    #[cfg(feature = "compiler")]
     pub fn identifier_name(&self, name: &str) -> bool {
         let mut chars = name.chars();
         let Some(first) = chars.next() else {
@@ -710,6 +741,7 @@ impl UnicodeData {
             *self.fold_legacy.get(&cp).unwrap_or(&cp)
         }
     }
+    #[cfg(feature = "compiler")]
     fn folded(&self, mut set: Set, unicode: bool) -> Set {
         let groups = if unicode {
             &self.unicode_groups
@@ -736,6 +768,7 @@ impl UnicodeData {
             .collect();
         set
     }
+    #[cfg(feature = "compiler")]
     fn property(&self, name: &str, value: Option<&str>) -> Result<Set, String> {
         let raw = value.map_or_else(|| name.to_owned(), |value| format!("{name}={value}"));
         if let Some(data) = self.properties["strings"].get(&raw) {
@@ -765,6 +798,7 @@ impl UnicodeData {
             strings: BTreeSet::new(),
         })
     }
+    #[cfg(feature = "compiler")]
     fn ranges(raw: &Value) -> Result<Vec<Range>, String> {
         Ok(raw
             .as_array()
@@ -778,6 +812,7 @@ impl UnicodeData {
             })
             .collect())
     }
+    #[cfg(feature = "compiler")]
     fn raw_set(&self, node: &Value, flags: &str) -> Result<Set, String> {
         let unicode = flags.contains('u') || flags.contains('v');
         let insensitive = flags.contains('i');
@@ -904,6 +939,7 @@ impl UnicodeData {
         };
         Ok(result.clean())
     }
+    #[cfg(feature = "compiler")]
     pub fn instruction(&self, node: &Value, flags: &str) -> Result<Value, String> {
         let set = self.raw_set(node, flags)?;
         if set.ranges.len() + set.strings.len() > 65536 {
@@ -2639,18 +2675,20 @@ pub fn emit(
 Only explicitly negotiated version 3 compilation reaches this module. Table parsing is cached independently from program admission; a provider cannot change the frozen policy. Evaluation receives the same shared work counter as legacy derived occurrences, and returns one complete string or an error before any editor action is submitted.
 <ui:copy id="snippet-regex-v3-engine-api">
 //! Versioned ECMAScript data programs; legacy v2 remains in the owning module.
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "compiler")]
+use serde_json::json;
 use std::sync::OnceLock;
 fn unicode() -> &'static sets::UnicodeData {
     static DATA: OnceLock<sets::UnicodeData> = OnceLock::new();
     DATA.get_or_init(|| {
-        sets::UnicodeData::new(
-            serde_json::from_str(include_str!(
-                "../../../apps/simple-contract/snippet-regex-unicode17.json"
-            ))
-            .expect("Frozen Unicode17 properties"),
-            &case_json(),
-        )
+        #[cfg(feature = "compiler")]
+        let properties = serde_json::from_str(include_str!(
+            "../../../apps/simple-contract/snippet-regex-unicode17.json"
+        )).expect("Frozen Unicode17 properties");
+        #[cfg(not(feature = "compiler"))]
+        let properties = Value::Null;
+        sets::UnicodeData::new(properties, &case_json())
         .expect("Frozen Unicode17 property schema")
     })
 }
@@ -2664,6 +2702,7 @@ fn case() -> &'static formatter::CaseData {
     static DATA: OnceLock<formatter::CaseData> = OnceLock::new();
     DATA.get_or_init(|| formatter::CaseData::new(&case_json()))
 }
+#[cfg(feature = "compiler")]
 pub(super) fn compile(pattern: &str, format: &str, flags: &str) -> Result<Value, String> {
     if pattern.len() > 8192
         || format.len() > 8192
@@ -2683,6 +2722,7 @@ pub(super) fn compile(pattern: &str, format: &str, flags: &str) -> Result<Value,
     reader::read(&value)?;
     Ok(value)
 }
+#[cfg(all(test, feature = "compiler"))]
 pub(super) fn validate(raw: &Value) -> Result<(), String> {
     reader::read(raw).map(|_| ())
 }
@@ -2731,7 +2771,7 @@ pub(super) fn apply(raw: &Value, input: &str, work: &mut usize) -> Result<String
 }
 </ui:copy>
 <ui:copy id="snippet-regex-v3-engine-tests">
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     fn patterns() -> Value {
@@ -2843,7 +2883,8 @@ mod tests {
     }
 }
 </ui:copy>
-<ui:file path="crates/hick-lsp/src/snippet_transform_v3.rs"><ui:paste select="#snippet-regex-v3-engine-api"/>
+<ui:file path="crates/hick-snippet-transform/src/snippet_transform_v3.rs"><ui:paste select="#snippet-regex-v3-engine-api"/>
+#[cfg(feature = "compiler")]
 mod ast_lowering {
 <ui:paste select="#snippet-regex-v3-lowering"/>
 }
@@ -2852,10 +2893,12 @@ mod sets {
 <ui:paste select="#snippet-regex-v3-sets"/>
 }
 
+#[cfg(feature = "compiler")]
 mod bytecode {
 <ui:paste select="#snippet-regex-v3-bytecode"/>
 }
 
+#[cfg(feature = "compiler")]
 mod format {
 <ui:paste select="#snippet-regex-v3-format"/>
 }

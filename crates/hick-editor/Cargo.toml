@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Snapshot-based text engine for embeddable editors"
 
 [features]
-ffi = []
+ffi = ["dep:hick-snippet-transform", "dep:serde_json"]
 collaboration = ["dep:yrs"]
 markdown = ["dep:hick-lang", "dep:pulldown-cmark", "dep:serde_json"]
 
@@ -20,3 +20,4 @@ yrs = { version = "0.21", features = ["sync"], optional = true }
 pulldown-cmark = { version = "0.12", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 hick-lang = { path = "../hick-lang", optional = true }
+hick-snippet-transform = { path = "../hick-snippet-transform", optional = true }

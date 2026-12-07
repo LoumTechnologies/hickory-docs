@@ -887,27 +887,14 @@ public slots:
 
 private:
     // Explicit acceptance and native punctuation admit the same field data.
-    static std::optional<std::vector<HickEditorLinkedFieldV2>> readLinkedFields(const QJsonValue &value)
+    static std::optional<std::vector<hick_editor::Editor::WorkspaceLinkedField>> readLinkedFields(const QJsonValue &value)
     {
-        std::vector<HickEditorLinkedFieldV2> linked;
+        std::vector<hick_editor::Editor::WorkspaceLinkedField> linked;
         if (value.isUndefined()) return linked;
         if (!value.isArray()) return std::nullopt;
         const auto fields = value.toArray();
-        if (fields.isEmpty() || fields.size() > 4096) return std::nullopt;
-        linked.reserve(std::size_t(fields.size()));
-        for (const auto &entry : fields) {
-            const auto field = entry.toObject();
-            const auto from = field.value(QStringLiteral("from")).toInteger(-1);
-            const auto to = field.value(QStringLiteral("to")).toInteger(-1);
-            const auto index = field.value(QStringLiteral("index")).toInteger(-1);
-            const auto identity = field.value(QStringLiteral("id"));
-            const auto id = identity.isUndefined() ? qint64(linked.size() + 1) : identity.toInteger(-1);
-            const auto owner = field.value(QStringLiteral("parent"));
-            const auto parent = owner.isUndefined() ? 0 : owner.toInteger(-1);
-            if (from < 0 || to < from || index < 0 || id <= 0 || parent < 0) return std::nullopt;
-            linked.push_back({std::size_t(from), std::size_t(to), std::size_t(index), std::size_t(id), std::size_t(parent)});
-        }
-        return linked;
+        if (fields.isEmpty()) return std::nullopt;
+        return hick_editor::Editor::readLinkedFields(fields);
     }
 
     // Keep native layout and scroll coordinates while routing the covered
@@ -938,7 +925,7 @@ private:
     }
 
     bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {},
-                         const std::vector<HickEditorLinkedFieldV2> &fields = {})
+                         const std::vector<hick_editor::Editor::WorkspaceLinkedField> &fields = {})
     {
         const auto edits = readReplacements(batch);
         if (selected < 0 || !edits) return false;

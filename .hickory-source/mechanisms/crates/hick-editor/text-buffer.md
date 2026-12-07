@@ -40,7 +40,7 @@ repository.workspace = true
 description = "Snapshot-based text engine for embeddable editors"
 
 [features]
-ffi = []
+ffi = ["dep:hick-snippet-transform", "dep:serde_json"]
 collaboration = ["dep:yrs"]
 markdown = ["dep:hick-lang", "dep:pulldown-cmark", "dep:serde_json"]
 
@@ -52,6 +52,7 @@ yrs = { version = "0.21", features = ["sync"], optional = true }
 pulldown-cmark = { version = "0.12", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 hick-lang = { path = "../hick-lang", optional = true }
+hick-snippet-transform = { path = "../hick-snippet-transform", optional = true }
 </editor:copy>
 
 Cloning or restoring a snapshot can reuse the same rope root while the edit
@@ -220,9 +221,14 @@ fn cut(source: &Snapshot, at: usize) -> Option<usize> {
     (!crlf).then_some(byte)
 }
 
+struct FieldLayout {
+    ancestry: Vec<Vec<usize>>,
+    values: Vec<String>,
+}
+
 // Siblings occupy disjoint parts of a source range. A child may occupy
 // the same range as its parent, even when both are empty.
-fn validate(source: &Snapshot, fields: &[LinkedField]) -> Option<Vec<Vec<usize>>> {
+fn validate_layout(source: &Snapshot, fields: &[LinkedField]) -> Option<FieldLayout> {
     if fields.is_empty() || fields.len() > FIELD_LIMIT {
         return None;
     }
@@ -239,7 +245,7 @@ fn validate(source: &Snapshot, fields: &[LinkedField]) -> Option<Vec<Vec<usize>>
     let mut sibling_ends = HashMap::<usize, usize>::new();
     let mut exit = false;
     let mut text_budget = TEXT_BUDGET;
-    let mut mirrors = HashMap::<usize, String>::new();
+    let mut values = Vec::with_capacity(fields.len());
     for field in fields {
         let through = sibling_ends.entry(field.parent).or_default();
         if field.from < *through || field.to < field.from {
@@ -270,20 +276,22 @@ fn validate(source: &Snapshot, fields: &[LinkedField]) -> Option<Vec<Vec<usize>>
                 return None;
             }
             exit = true;
-        } else {
-            text_budget = text_budget.checked_sub(end - start)?;
-            let text: String = source.chunks(start..end)?.collect();
-            use std::collections::hash_map::Entry;
-            match mirrors.entry(field.index) {
-                Entry::Occupied(mirror) if mirror.get() != &text => return None,
-                Entry::Vacant(mirror) => {
-                    mirror.insert(text);
-                }
-                _ => {}
-            }
+        }
+        text_budget = text_budget.checked_sub(end - start)?;
+        values.push(source.chunks(start..end)?.collect());
+    }
+    (exit && fields.len() > 1).then_some(FieldLayout { ancestry, values })
+}
+
+fn validate(source: &Snapshot, fields: &[LinkedField]) -> Option<Vec<Vec<usize>>> {
+    let layout = validate_layout(source, fields)?;
+    let mut mirrors = HashMap::<usize, &str>::new();
+    for (field, value) in fields.iter().zip(&layout.values) {
+        if mirrors.insert(field.index, value).is_some_and(|previous| previous != value) {
+            return None;
         }
     }
-    (exit && !mirrors.is_empty()).then_some(ancestry)
+    Some(layout.ancestry)
 }
 
 pub(crate) fn fields_valid(source: &Snapshot, fields: &[LinkedField]) -> bool {
@@ -448,6 +456,417 @@ pub(crate) fn plan(
 The focused tests place a caret in the second mirror after an emoji, keep
 adjacent empty field ranges distinct, and refuse a split surrogate or an
 edit that would move a field boundary inside CRLF.
+
+When a provider attaches a program to a mirror, only its ordinary occurrences
+accept input. Evaluate the dependency groups against the prospective field text.
+The resulting text replacements and updated positions are one previewed plan.
+
+<editor:copy id="editor-computed-field-plan">
+#[cfg(feature = "ffi")]
+pub(crate) mod computed {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Clone)]
+    pub(crate) struct Field {
+        layout: LinkedField,
+        program: Option<Value>,
+    }
+
+    const METADATA_BUDGET: usize = 2 * TEXT_BUDGET;
+
+    pub(crate) fn read(bytes: &[u8]) -> Option<Vec<Field>> {
+        if bytes.len() > METADATA_BUDGET {
+            return None;
+        }
+        let rows: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+        if rows.is_empty() || rows.len() > FIELD_LIMIT {
+            return None;
+        }
+        let number = |row: &Value, key: &str| usize::try_from(row[key].as_u64()?).ok();
+        rows.into_iter()
+            .map(|row| {
+                Some(Field {
+                    layout: LinkedField {
+                        from: number(&row, "from")?,
+                        to: number(&row, "to")?,
+                        index: number(&row, "index")?,
+                        id: number(&row, "id")?,
+                        parent: number(&row, "parent")?,
+                    },
+                    program: row
+                        .get("transform")
+                        .filter(|value| !value.is_null())
+                        .cloned(),
+                })
+            })
+            .collect()
+    }
+
+    struct Group {
+        ordinary: Vec<usize>,
+        derived: Vec<usize>,
+    }
+
+    // A derived occurrence nested in another field contributes to that parent's
+    // input. Visit dependency groups first and reject cycles before editing.
+    fn groups(fields: &[Field], ancestry: &[Vec<usize>], keep: &[bool]) -> Option<Vec<Group>> {
+        let mut groups = BTreeMap::<usize, Group>::new();
+        let mut dependencies = BTreeMap::<usize, BTreeSet<usize>>::new();
+        let mut parents = BTreeMap::<usize, Vec<usize>>::new();
+        let mut edges = 0;
+        for (ordinal, field) in fields.iter().enumerate().filter(|(i, _)| keep[*i]) {
+            let index = field.layout.index;
+            if index == 0 {
+                if field.program.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let group = groups.entry(index).or_insert_with(|| Group {
+                ordinary: Vec::new(),
+                derived: Vec::new(),
+            });
+            if field.program.is_none() {
+                group.ordinary.push(ordinal);
+                continue;
+            }
+            group.derived.push(ordinal);
+            for &ancestor in ancestry[ordinal].iter().filter(|&&ancestor| keep[ancestor]) {
+                let parent = &fields[ancestor];
+                let target = parent.layout.index;
+                if parent.program.is_some() || target == index {
+                    return None;
+                }
+                if dependencies.entry(target).or_default().insert(index) {
+                    edges += 1;
+                    if edges > FIELD_LIMIT {
+                        return None;
+                    }
+                    parents.entry(index).or_default().push(target);
+                }
+            }
+        }
+        if groups.values().any(|group| group.ordinary.is_empty()) {
+            return None;
+        }
+        let mut ready: VecDeque<_> = groups
+            .keys()
+            .copied()
+            .filter(|key| !dependencies.contains_key(key))
+            .collect();
+        let expected = groups.len();
+        let mut ordered = Vec::with_capacity(expected);
+        while let Some(index) = ready.pop_front() {
+            ordered.push(groups.remove(&index)?);
+            for parent in parents.remove(&index).unwrap_or_default() {
+                let waiting = dependencies.get_mut(&parent)?;
+                waiting.remove(&index);
+                if waiting.is_empty() {
+                    ready.push_back(parent);
+                }
+            }
+        }
+        (ordered.len() == expected).then_some(ordered)
+    }
+
+    fn base(source: &Snapshot, fields: &[Field], work: &mut usize) -> Option<FieldLayout> {
+        let locations: Vec<_> = fields.iter().map(|field| field.layout).collect();
+        let layout = validate_layout(source, &locations)?;
+        for group in groups(fields, &layout.ancestry, &vec![true; fields.len()])? {
+            let sample = &layout.values[group.ordinary[0]];
+            if group.ordinary.iter().any(|&i| &layout.values[i] != sample) {
+                return None;
+            }
+            for i in group.derived {
+                let rendered = hick_snippet_transform::apply_with_budget(
+                    fields[i].program.as_ref()?,
+                    sample,
+                    work,
+                )
+                .ok()?;
+                if rendered != layout.values[i] {
+                    return None;
+                }
+            }
+        }
+        Some(layout)
+    }
+
+    pub(crate) fn valid(source: &Snapshot, fields: &[Field]) -> bool {
+        base(source, fields, &mut 0).is_some()
+    }
+
+    struct Piece {
+        from: usize,
+        to: usize,
+        field: usize,
+        text: String,
+    }
+
+    struct Edit {
+        from: usize,
+        to: usize,
+        text: String,
+        start: usize,
+        units: usize,
+        pieces: Vec<(usize, Range<usize>)>,
+    }
+
+    fn project(
+        source: &Snapshot,
+        field: LinkedField,
+        pieces: &[&Piece],
+        original: &str,
+    ) -> Option<String> {
+        let start = cut(source, field.from)?;
+        let mut result = String::with_capacity(original.len());
+        let mut through = 0;
+        for piece in pieces {
+            let from = cut(source, piece.from)?.checked_sub(start)?;
+            let to = cut(source, piece.to)?.checked_sub(start)?;
+            result.push_str(original.get(through..from)?);
+            result.push_str(&piece.text);
+            if result.len() > TEXT_BUDGET {
+                return None;
+            }
+            through = to;
+        }
+        result.push_str(original.get(through..)?);
+        (result.len() <= TEXT_BUDGET).then_some(result)
+    }
+
+    fn combine(mut pieces: Vec<Piece>) -> Option<Vec<Edit>> {
+        pieces.sort_by_key(|piece| (piece.from, piece.field));
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut before = 0;
+        let mut after = 0;
+        for piece in pieces {
+            if let Some(edit) = edits.last_mut().filter(|edit| edit.from == piece.from) {
+                if edit.to > edit.from && piece.to > piece.from {
+                    return None;
+                }
+                edit.to = edit.to.max(piece.to);
+                let end = edit.units + piece.text.encode_utf16().count();
+                edit.pieces.push((piece.field, edit.units..end));
+                edit.units = end;
+                edit.text.push_str(&piece.text);
+                before = edit.to;
+                after = edit.start + edit.units;
+            } else {
+                let start = after.checked_add(piece.from.checked_sub(before)?)?;
+                let units = piece.text.encode_utf16().count();
+                before = piece.to;
+                after = start + units;
+                edits.push(Edit {
+                    from: piece.from,
+                    to: piece.to,
+                    text: piece.text,
+                    start,
+                    units,
+                    pieces: vec![(piece.field, 0..units)],
+                });
+            }
+        }
+        Some(edits)
+    }
+
+    pub(crate) fn plan(
+        source: &Snapshot,
+        fields: &[Field],
+        active: usize,
+        range: Range<usize>,
+        text: &str,
+    ) -> Option<Vec<u8>> {
+        let mut work = 0;
+        let layout = base(source, fields, &mut work)?;
+        let owns = |parent: usize, child: usize| {
+            parent == child || layout.ancestry[child].contains(&parent)
+        };
+        if active == 0 || range.start > range.end {
+            return None;
+        }
+        let origin = fields.iter().position(|field| {
+            field.program.is_none()
+                && field.layout.index == active
+                && field.layout.from <= range.start
+                && range.end <= field.layout.to
+        })?;
+        let start = range.start - fields[origin].layout.from;
+        let stop = range.end - fields[origin].layout.from;
+        let unchanged = source
+            .chunks(cut(source, range.start)?..cut(source, range.end)?)?
+            .flat_map(str::bytes)
+            .eq(text.bytes());
+        let mut keep: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                unchanged
+                    || field.layout.index == 0
+                    || !layout.ancestry[i]
+                        .iter()
+                        .any(|&ancestor| fields[ancestor].layout.index == active)
+            })
+            .collect();
+        let ordinary: BTreeSet<_> = fields
+            .iter()
+            .enumerate()
+            .filter(|(i, field)| keep[*i] && field.program.is_none())
+            .map(|(_, field)| field.layout.index)
+            .collect();
+        for (i, field) in fields.iter().enumerate() {
+            keep[i] &= field.program.is_none() || ordinary.contains(&field.layout.index);
+        }
+
+        let mut budget = TEXT_BUDGET;
+        let mut pieces = Vec::new();
+        let mut append = |pieces: &mut Vec<Piece>, from, to, field, text: String| {
+            budget = budget.checked_sub(text.len())?;
+            pieces.push(Piece {
+                from,
+                to,
+                field,
+                text,
+            });
+            Some(())
+        };
+        for (i, field) in fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.program.is_none() && field.layout.index == active)
+        {
+            append(
+                &mut pieces,
+                field.layout.from + start,
+                field.layout.from + stop,
+                i,
+                text.to_owned(),
+            )?;
+        }
+
+        // Read a parent's projected value from every change under that occurrence.
+        // Keep unrelated source out of this work, including very large documents.
+        let mut projected_work = TEXT_BUDGET;
+        for group in groups(fields, &layout.ancestry, &keep)? {
+            if group.derived.is_empty() {
+                continue;
+            }
+            let mut value = None;
+            for i in group.ordinary {
+                let mut children: Vec<_> =
+                    pieces.iter().filter(|piece| owns(i, piece.field)).collect();
+                children.sort_by_key(|piece| (piece.from, piece.field));
+                projected_work = projected_work
+                    .checked_sub(layout.values[i].len())?
+                    .checked_sub(children.len())?;
+                let projected = project(source, fields[i].layout, &children, &layout.values[i])?;
+                if value.as_ref().is_some_and(|sample| sample != &projected) {
+                    return None;
+                }
+                value = Some(projected);
+            }
+            let value = value?;
+            for i in group.derived {
+                let field = &fields[i];
+                let derived = hick_snippet_transform::apply_with_budget(
+                    field.program.as_ref()?,
+                    &value,
+                    &mut work,
+                )
+                .ok()?;
+                if derived != layout.values[i] {
+                    append(&mut pieces, field.layout.from, field.layout.to, i, derived)?;
+                }
+            }
+        }
+
+        let edits = combine(pieces)?;
+        let caret = edits.iter().find_map(|edit| {
+            edit.pieces
+                .iter()
+                .find(|(i, _)| *i == origin)
+                .map(|(_, units)| edit.start + units.end)
+        })?;
+        let map = |i: usize, offset: usize, end: bool| -> Option<usize> {
+            let index = edits.partition_point(|edit| {
+                edit.to < offset || (edit.from < edit.to && edit.to == offset)
+            });
+            if let Some(edit) = edits.get(index).filter(|edit| edit.from <= offset) {
+                let related = |(owner, _): &&(usize, Range<usize>)| owns(i, *owner);
+                let range = if end {
+                    edit.pieces.iter().rfind(related)
+                } else {
+                    edit.pieces.iter().find(related)
+                };
+                let units = if let Some((_, range)) = range {
+                    if end { range.end } else { range.start }
+                } else if let Some((_, range)) = edit
+                    .pieces
+                    .iter()
+                    .rfind(|(owner, _)| fields[i].layout.index == 0 && owns(*owner, i))
+                {
+                    range.end
+                } else {
+                    edit.pieces
+                        .iter()
+                        .take_while(|(owner, _)| *owner < i)
+                        .last()
+                        .map_or(0, |(_, range)| range.end)
+                };
+                return Some(edit.start + units);
+            }
+            let Some(previous) = index.checked_sub(1).and_then(|i| edits.get(i)) else {
+                return Some(offset);
+            };
+            Some(previous.start + previous.units + offset - previous.to)
+        };
+
+        let next = fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(i, field)| {
+                let parent = layout.ancestry[i]
+                    .iter()
+                    .find(|&&p| keep[p])
+                    .map_or(0, |&p| fields[p].layout.id);
+                Some(Field {
+                    layout: LinkedField {
+                        from: map(i, field.layout.from, false)?,
+                        to: map(i, field.layout.to, true)?,
+                        parent,
+                        ..field.layout
+                    },
+                    program: field.program.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let preview_edits = edits
+            .iter()
+            .map(|edit| Some((cut(source, edit.from)?..cut(source, edit.to)?, &edit.text)))
+            .collect::<Option<Vec<_>>>()?;
+        let mut preview = Buffer {
+            current: source.clone(),
+        };
+        preview.replace_many(source, preview_edits).ok()?;
+        let after = preview.snapshot();
+        cut(&after, caret)?;
+        base(&after, &next, &mut work)?;
+
+        let fields: Vec<_> = next.into_iter().map(|field| {
+            let LinkedField { from, to, index, id, parent } = field.layout;
+            json!({ "from": from, "to": to, "index": index, "id": id, "parent": parent, "transform": field.program })
+        }).collect();
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|edit| json!({ "from": edit.from, "to": edit.to, "text": edit.text }))
+            .collect();
+        serde_json::to_vec(&json!({ "fields": fields, "edits": edits, "caret": caret })).ok()
+    }
+}
+</editor:copy>
 
 <editor:copy id="editor-linked-field-plan-test">
 #[cfg(test)]
@@ -639,10 +1058,112 @@ mod tests {
         invalid[0].parent = 99;
         assert!(!fields_valid(&source, &invalid));
     }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn computed_linked_fields_match_shared_input_and_dependency_cases() {
+        use serde_json::Value;
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../apps/simple-contract/snippet-derived-cases.json"
+        ))
+        .unwrap();
+        let position = |value: &Value| value.as_u64().unwrap() as usize;
+        for case in vectors["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let steps = case["steps"].as_array().unwrap();
+            // Native admission for accepting another completion while a linked
+            // session is active is outside the source-edit planner.
+            if steps
+                .iter()
+                .any(|step| matches!(step["action"].as_str(), Some("nest" | "complete")))
+            {
+                continue;
+            }
+            let mut rows = case["fields"].as_array().unwrap().clone();
+            for row in &mut rows {
+                row["id"] = (position(&row["id"]) + 1).into();
+                row["parent"] = row["parent"].as_u64().map_or(0, |parent| parent + 1).into();
+                if let Some(program) = row["transform"].as_str() {
+                    row["transform"] = vectors["programs"][program].clone();
+                }
+            }
+            let mut fields = computed::read(&serde_json::to_vec(&rows).unwrap()).unwrap();
+            let initial = case["source"].as_str().unwrap();
+            let mut source = Buffer::new(initial);
+            let valid = computed::valid(&source.snapshot(), &fields);
+            assert_eq!(valid, case["invalidBegin"] != true, "{name}");
+            if !valid {
+                continue;
+            }
+            let mut active = rows
+                .iter()
+                .filter(|row| row["transform"].is_null())
+                .map(|row| position(&row["index"]))
+                .filter(|&index| index != 0)
+                .min()
+                .unwrap();
+            for step in steps {
+                match step["action"].as_str().unwrap() {
+                    "next" => continue,
+                    "select" => {
+                        active = position(&step["index"]);
+                        continue;
+                    }
+                    "edit" => {}
+                    action => panic!("{name}: unexpected action {action}"),
+                }
+                let range = position(&step["from"])..position(&step["to"]);
+                let current = step["currentSource"]
+                    .as_str()
+                    .map_or_else(|| source.snapshot(), |text| Buffer::new(text).snapshot());
+                let result = computed::plan(
+                    &current,
+                    &fields,
+                    active,
+                    range,
+                    step["text"].as_str().unwrap(),
+                );
+                if step["refuse"] == true {
+                    assert!(result.is_none(), "{name}");
+                    continue;
+                }
+                let result: Value =
+                    serde_json::from_slice(&result.unwrap_or_else(|| panic!("{name}: no plan")))
+                        .unwrap();
+                let base = source.snapshot();
+                let edits = result["edits"].as_array().unwrap().iter().map(|edit| {
+                    (
+                        cut(&base, position(&edit["from"])).unwrap()
+                            ..cut(&base, position(&edit["to"])).unwrap(),
+                        edit["text"].as_str().unwrap(),
+                    )
+                });
+                source.replace_many(&base, edits).unwrap();
+                let after = source.snapshot();
+                let actual = after
+                    .chunks(0..after.len_bytes())
+                    .unwrap()
+                    .collect::<String>();
+                assert_eq!(Some(actual.as_str()), step["after"].as_str(), "{name}");
+                assert_eq!(result["caret"], step["selection"]["to"], "{name}");
+                if let Some(indices) = step["indices"].as_array() {
+                    let actual: Vec<_> = result["fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| &row["index"])
+                        .collect();
+                    assert_eq!(actual, indices.iter().collect::<Vec<_>>(), "{name}");
+                }
+                fields = computed::read(&serde_json::to_vec(&result["fields"]).unwrap()).unwrap();
+            }
+        }
+    }
+
 }
 </editor:copy>
 
-<editor:file path="crates/hick-editor/src/linked_fields.rs"><editor:paste select="#editor-linked-field-plan"/><editor:paste select="#editor-linked-field-plan-test"/></editor:file>
+<editor:file path="crates/hick-editor/src/linked_fields.rs"><editor:paste select="#editor-linked-field-plan"/><editor:paste select="#editor-computed-field-plan"/><editor:paste select="#editor-linked-field-plan-test"/></editor:file>
 
 <editor:copy id="editor-buffer-snapshots">
 #[cfg(feature = "collaboration")]

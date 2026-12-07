@@ -438,7 +438,7 @@ public sealed class HickoryEditor : UserControl
             if (fields.Length > LinkedState.Limit || fields.Any(field => field.From < 0 || field.To < field.From ||
                     field.Index < 0 || field.Id < 0 || field.Parent < 0))
                 return false;
-            var first = fields.Where(field => field.Index > 0).OrderBy(field => field.Index).FirstOrDefault();
+            var first = fields.Where(field => field.Editable && field.Index > 0).OrderBy(field => field.Index).FirstOrDefault();
             if (first.Index == 0 || first.To != selected) return false;
             selection = new WindowSelection(first.From, first.To);
             next = new LinkedState((WorkspaceLinkedField[])fields.Clone(), first.Index);
@@ -1757,7 +1757,7 @@ public sealed class HickoryEditor : UserControl
         FlushPendingProjection();
         if (!current.Contains(Selection().Range)) return false;
         var backward = keys != Keys.Tab;
-        var fields = current.Fields.Where(field => field.Index > 0);
+        var fields = current.Fields.Where(field => field.Editable && field.Index > 0);
         var next = backward ? fields.Where(field => field.Index < current.Active).OrderByDescending(field => field.Index).FirstOrDefault()
             : fields.Where(field => field.Index > current.Active).OrderBy(field => field.Index).FirstOrDefault();
         if (next.Index == 0)

@@ -5952,7 +5952,7 @@ undid and redid both operations, and traversed the fields in both
 directions. The pane kept its bounds and the file retained its saved bytes.
 See `target/issue137-kde-linked/receipt.json`. The WinForms host and
 native control cross-compiled with the native editor enabled. Mounted
-Windows acceptance and computed native desktop fields remain open.
+Mounted Windows acceptance remains open.
 
 Nested placeholders in one provider completion carry their parent IDs into
 the native text engine. Edits to a child update the matching children and
@@ -5968,6 +5968,23 @@ Redo restored `value(z, z, end)`. The editor bounds and saved file stayed
 the same. See `target/issue137-linked-nesting/receipt.json`. Focused Rust
 and Qt checks passed, and WinForms cross-compiled. Mounted Windows and
 inserting a second completion inside an already linked field remain open.
+
+Computed mirrors in a native completion use the provider's versioned
+transform program. The shared Rust reader evaluates it locally while the
+user edits the ordinary field. A derived occurrence stays out of Tab order.
+The native editor applies the ordinary and computed text in the same guarded
+history entry. A program that fails validation or exhausts its budget cannot
+publish a linked batch.
+
+In mounted KDE, a controlled provider completed `va` to
+`value(arg, ARG, end)` with an import and a version 3 uppercase mirror.
+Typing `x` changed `[17,20)` to `x` and `[22,25)` to `X` in one batch.
+Undo restored both `arg` and `ARG` and selected `[17,20)` again. Redo
+restored `x` and `X`. Tab skipped the computed occurrence, selected `end`
+and exited at the provider's final caret. The pane kept its bounds and the
+saved file retained `va`. See `target/issue137-computed/receipt.json`.
+Shared Rust vectors exercise chained transforms, Unicode, empty occurrences,
+stale text and budget refusal. The WinForms cross-build passed.
 
 Qt and WinForms also accept an advertised punctuation key for a prepared
 linked completion. The host validates the current row, caret and source

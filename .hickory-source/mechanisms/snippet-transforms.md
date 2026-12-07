@@ -7,11 +7,34 @@ The common expression language includes scalar literals, dot, ASCII character sh
 
 Explicitly negotiated program 3 uses the bounded ECMAScript machine in [the regex compiler and host reading](snippet-regex-v3.md). Existing program 2 keeps its frozen Unicode 16 behavior. The wrappers below preserve the apply interface so input adapters share their existing whole-action refusal and history paths. Admission checks the program version before any edit; advertising a reader alone does not prove the provider or template path.
 
+Keep the program reader in a small Rust crate shared by the language server
+and native editors. The language server enables the compiler. A host can run
+an already compiled program without linking the ECMAScript parser.
+
+<ui:copy id="snippet-transform-manifest">
+[package]
+name = "hick-snippet-transform"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+compiler = ["dep:oxc_allocator", "dep:oxc_regular_expression"]
+
+[dependencies]
+serde_json = "1"
+oxc_allocator = { version = "=0.110.0", optional = true }
+oxc_regular_expression = { version = "=0.110.0", optional = true }
+</ui:copy>
+
+<ui:file path="crates/hick-snippet-transform/Cargo.toml"><ui:paste select="#snippet-transform-manifest"/></ui:file>
+
 <ui:copy id="snippet-transform-engine">
 //! Bounded data-only snippet transforms shared with the pure host evaluators.
 #[path = "snippet_transform_v3.rs"]
 mod v3;
-use crate::snippet_case;
+pub mod snippet_case;
 use serde_json::{Value, json};
 const MAX_NODES: usize = 512;
 const MAX_STATES: usize = 1024;
@@ -422,6 +445,7 @@ impl FormatParser {
 /// Compile once in the engine; hosts accept only this versioned bounded program.
 /// The client must opt into a complete program evaluator; never fall back after a v3 error.
 pub fn validate_program_versions(programs:&[u32])->Result<(),String>{if programs.is_empty()||programs.len()>2||programs.iter().any(|n|![2,3].contains(n))||programs.iter().enumerate().any(|(i,n)|programs[..i].contains(n)){return Err("Unsupported snippet transform program versions".into())};Ok(())}
+#[cfg(feature = "compiler")]
 pub fn compile_supported(pattern:&str,format:&str,flags:&str,programs:&[u32])->Result<Value,String>{validate_program_versions(programs)?;if programs.contains(&3){v3::compile(pattern,format,flags)}else{compile(pattern,format,flags)}}
 pub fn compile(pattern: &str, format: &str, flags: &str) -> Result<Value, String> {
     if pattern.len() + format.len() > 8192 {
@@ -994,7 +1018,7 @@ mod tests {
     }
 }
 </ui:copy>
-<ui:file path="crates/hick-lsp/src/snippet_transform.rs"><ui:paste select="#snippet-transform-engine"/></ui:file>
+<ui:file path="crates/hick-snippet-transform/src/lib.rs"><ui:paste select="#snippet-transform-engine"/></ui:file>
 
 ## Evaluate the compiled program in browser source models
 

@@ -697,6 +697,49 @@ unsafe extern "C" fn hick_editor_plan_linked_edit_v2(
     }
     plan.edits.len()
 }
+
+// A computed plan may carry different UTF-8 text in each replacement. Keep
+// that data owned until the native host has copied the one validated action.
+struct TransformedPlan(Vec<u8>);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_validate_transformed_fields(
+    base: *const Snapshot, input: *const u8, len: usize, count: usize,
+    fields: *const u8, fields_len: usize,
+) -> bool {
+    let (Some(base), Some(fields)) = (unsafe { base.as_ref() }, unsafe { utf8(fields, fields_len) }) else { return false };
+    let Some(fields) = crate::linked_fields::computed::read(fields.as_bytes()) else { return false };
+    if count == 0 { return crate::linked_fields::computed::valid(base, &fields); }
+    if count > 10_000 { return false; }
+    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else { return false };
+    let mut preview = Buffer { current: base.clone() };
+    preview.replace_many(base, edits).is_ok()
+        && crate::linked_fields::computed::valid(&preview.snapshot(), &fields)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_plan_transformed_edit(
+    base: *const Snapshot, fields: *const u8, fields_len: usize, active: usize,
+    range: HickEditorRange, input: *const u8, len: usize,
+) -> *mut TransformedPlan {
+    let (Some(base), Some(fields), Some(text)) = (unsafe { base.as_ref() }, unsafe { utf8(fields, fields_len) },
+        unsafe { utf8(input, len) }) else { return ptr::null_mut() };
+    let Some(fields) = crate::linked_fields::computed::read(fields.as_bytes()) else { return ptr::null_mut() };
+    crate::linked_fields::computed::plan(base, &fields, active, range.start..range.end, text)
+        .map_or(ptr::null_mut(), |result| Box::into_raw(Box::new(TransformedPlan(result))))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_transformed_edit_json(plan: *const TransformedPlan, len: *mut usize) -> *const u8 {
+    let (Some(plan), Some(len)) = (unsafe { plan.as_ref() }, unsafe { len.as_mut() }) else { return ptr::null() };
+    *len = plan.0.len();
+    plan.0.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_transformed_edit_release(plan: *mut TransformedPlan) {
+    if !plan.is_null() { drop(unsafe { Box::from_raw(plan) }); }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

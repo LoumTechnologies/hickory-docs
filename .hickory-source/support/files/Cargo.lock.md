@@ -3230,6 +3230,7 @@ name = "hick-editor"
 version = "0.1.0"
 dependencies = [
  "hick-lang",
+ "hick-snippet-transform",
  "pulldown-cmark",
  "ropey",
  "serde_json",
@@ -3396,9 +3397,8 @@ dependencies = [
  "hick-lang",
  "hick-plugins",
  "hick-project-env",
+ "hick-snippet-transform",
  "hick-structure",
- "oxc_allocator",
- "oxc_regular_expression",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3545,6 +3545,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "tokio",
+]
+
+[[package]]
+name = "hick-snippet-transform"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_regular_expression",
+ "serde_json",
 ]
 
 [[package]]

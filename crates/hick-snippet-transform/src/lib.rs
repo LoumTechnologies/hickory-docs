@@ -1,7 +1,7 @@
 //! Bounded data-only snippet transforms shared with the pure host evaluators.
 #[path = "snippet_transform_v3.rs"]
 mod v3;
-use crate::snippet_case;
+pub mod snippet_case;
 use serde_json::{Value, json};
 const MAX_NODES: usize = 512;
 const MAX_STATES: usize = 1024;
@@ -412,6 +412,7 @@ impl FormatParser {
 /// Compile once in the engine; hosts accept only this versioned bounded program.
 /// The client must opt into a complete program evaluator; never fall back after a v3 error.
 pub fn validate_program_versions(programs:&[u32])->Result<(),String>{if programs.is_empty()||programs.len()>2||programs.iter().any(|n|![2,3].contains(n))||programs.iter().enumerate().any(|(i,n)|programs[..i].contains(n)){return Err("Unsupported snippet transform program versions".into())};Ok(())}
+#[cfg(feature = "compiler")]
 pub fn compile_supported(pattern:&str,format:&str,flags:&str,programs:&[u32])->Result<Value,String>{validate_program_versions(programs)?;if programs.contains(&3){v3::compile(pattern,format,flags)}else{compile(pattern,format,flags)}}
 pub fn compile(pattern: &str, format: &str, flags: &str) -> Result<Value, String> {
     if pattern.len() + format.len() > 8192 {
