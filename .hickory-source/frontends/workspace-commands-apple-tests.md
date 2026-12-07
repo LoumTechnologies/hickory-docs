@@ -56,6 +56,97 @@ import AppKit
         try await verifyMountedSelectionCommands(composer: true)
     }
 
+    func testAppleNativeDelimiterPairsRetainScopeSelectionAndHistory() throws {
+        _ = NSApplication.shared
+        let source = "Notes 🧪\r\n\r\n```python\r\n  call\r\n  # note\r\n```\r\n"
+        let workspace = Workspace()
+        workspace.openConversation()
+        let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+        conversation.prompt = source
+        let buffer = conversation.draft
+        let editor = MacEditor(buffer)
+        let text = editor.text
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.makeFirstResponder(text)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let history = try XCTUnwrap(text.undoManager)
+        history.groupsByEvent = false
+        let word = (source as NSString).range(of: "call")
+        let afterCall = NSRange(location: NSMaxRange(word), length: 0)
+        func type(_ value: String) {
+            history.beginUndoGrouping()
+            text.insertText(value, replacementRange: NSRange(location: NSNotFound, length: 0))
+            history.endUndoGrouping()
+        }
+
+        text.setSelectedRange(afterCall)
+        type("(")
+        let paired = source.replacingOccurrences(of: "call", with: "call()")
+        let inside = NSRange(location: afterCall.location + 1, length: 0)
+        XCTAssertTrue(exactUTF8(text.string, paired))
+        XCTAssertEqual(text.selectedRange(), inside)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(text.string, source))
+        XCTAssertEqual(text.selectedRange(), afterCall)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(exactUTF8(text.string, paired))
+        XCTAssertEqual(text.selectedRange(), inside)
+        XCTAssertTrue(buffer.undoSource?() == true)
+
+        type("(")
+        text.deleteBackward(nil)
+        XCTAssertTrue(exactUTF8(text.string, source))
+        XCTAssertEqual(text.selectedRange(), afterCall)
+        type("(")
+        type("y")
+        history.beginUndoGrouping()
+        text.deleteBackward(nil)
+        history.endUndoGrouping()
+        XCTAssertTrue(exactUTF8(text.string, paired))
+        XCTAssertEqual(text.selectedRange(), inside)
+        type("x")
+        type(")")
+        XCTAssertTrue(exactUTF8(text.string, source.replacingOccurrences(of: "call", with: "call(x)")))
+        XCTAssertEqual(text.selectedRange(), NSRange(location: afterCall.location + 3, length: 0))
+
+        text.setSelectedRange(word)
+        type("[")
+        XCTAssertTrue(text.string.contains("[call](x)"))
+        XCTAssertEqual(text.selectedRange(), NSRange(location: word.location + 1, length: word.length))
+        let comment = (text.string as NSString).range(of: "# note")
+        text.setSelectedRange(NSRange(location: NSMaxRange(comment), length: 0))
+        type("\"")
+        XCTAssertTrue(text.string.contains("# note\"\r\n"))
+        let heading = (text.string as NSString).range(of: "Notes 🧪")
+        text.setSelectedRange(NSRange(location: NSMaxRange(heading), length: 0))
+        type("(")
+        XCTAssertTrue(text.string.contains("Notes 🧪(\r\n"))
+
+        let call = (text.string as NSString).range(of: "(x)")
+        text.setSelectedRange(NSRange(location: NSMaxRange(call), length: 0))
+        let paste = NSPasteboard.withUniqueName()
+        paste.setString("(", forType: .string)
+        history.beginUndoGrouping()
+        XCTAssertTrue(text.readSelection(from: paste, type: .string))
+        history.endUndoGrouping()
+        XCTAssertTrue(text.string.contains("[call](x)(\r\n"))
+
+        let beforeQuotes = text.string as NSString
+        let quotedAt = NSMaxRange(beforeQuotes.range(of: "[call](x)("))
+        text.setSelectedRange(NSRange(location: quotedAt, length: 0))
+        let quoteKeys = ["\"", "\\", "\"", "\""]
+        let expectedQuotes = beforeQuotes.replacingCharacters(
+            in: NSRange(location: quotedAt, length: 0), with: quoteKeys.joined())
+        let initialQuotes = beforeQuotes.replacingCharacters(in: NSRange(location: quotedAt, length: 0), with: "\"\"")
+        type(quoteKeys[0])
+        XCTAssertEqual(text.string, initialQuotes)
+        for key in quoteKeys.dropFirst() { type(key) }
+        XCTAssertEqual(text.string, expectedQuotes)
+        XCTAssertEqual(text.selectedRange(), NSRange(location: quotedAt + 4, length: 0))
+    }
+
     func testAgentComposerLineCommentsUseFencedLanguageAndUndo() throws {
         _ = NSApplication.shared
         let source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n"

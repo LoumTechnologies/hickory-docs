@@ -526,6 +526,68 @@ extension UIKitParityAcceptanceTests {
         verifyMountedSyntaxSelection(composer: true)
     }
 
+    func testMountedUIKitAgentComposerTypesAndDeletesDelimiterPairs() {
+        let finished = expectation(description: "Mounted delimiter pair workflow finished")
+        let run = Task { @MainActor in
+            defer { finished.fulfill() }
+            do {
+                let source = "Notes 🧪\r\n\r\n```python\r\n  call\r\n  # note\r\n```\r\n"
+                let workspace = Workspace()
+                workspace.openConversation()
+                let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
+                conversation.prompt = source
+                let buffer = conversation.draft
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [UIKitSyntaxSelectionResponse.self]
+                workspace.engine = try Engine(address: "https://uikit-pairs.invalid", session: URLSession(configuration: configuration))
+                let mounted = try MountedIOSWorkspace(workspace: workspace)
+                defer { mounted.close() }
+                let editor = try await mounted.editor(buffer, alternativeLabel: "Message")
+                XCTAssertTrue(editor.becomeFirstResponder())
+                let word = (source as NSString).range(of: "call")
+                let caret = NSRange(location: NSMaxRange(word), length: 0)
+                XCTAssertTrue(buffer.selectSourceKeepingPresentation?(caret, source) == true)
+
+                editor.insertText("(")
+                let paired = source.replacingOccurrences(of: "call", with: "call()")
+                XCTAssertTrue(exactUTF8(buffer.text, paired))
+                XCTAssertEqual(editor.selectedRange, NSRange(location: caret.location + 1, length: 0))
+                XCTAssertTrue(buffer.undoSource?() == true)
+                XCTAssertTrue(exactUTF8(buffer.text, source))
+                XCTAssertEqual(editor.selectedRange, caret)
+                editor.insertText("(")
+                editor.deleteBackward()
+                XCTAssertTrue(exactUTF8(buffer.text, source))
+                XCTAssertEqual(editor.selectedRange, caret)
+
+                editor.insertText("(")
+                editor.insertText("y")
+                editor.deleteBackward()
+                XCTAssertTrue(exactUTF8(buffer.text, paired))
+                editor.insertText("x")
+                editor.insertText(")")
+                XCTAssertTrue(exactUTF8(buffer.text, source.replacingOccurrences(of: "call", with: "call(x)")))
+                XCTAssertEqual(editor.selectedRange, NSRange(location: caret.location + 3, length: 0))
+                let comment = (buffer.text as NSString).range(of: "# note")
+                XCTAssertTrue(buffer.selectSourceKeepingPresentation?(NSRange(location: NSMaxRange(comment), length: 0), buffer.text) == true)
+                editor.insertText("\"")
+                XCTAssertTrue(buffer.text.contains("# note\"\r\n"))
+                let call = (buffer.text as NSString).range(of: "call(x)")
+                let start = NSRange(location: NSMaxRange(call), length: 0)
+                XCTAssertTrue(buffer.selectSourceKeepingPresentation?(start, buffer.text) == true)
+                editor.setMarkedText("(", selectedRange: NSRange(location: 1, length: 0))
+                XCTAssertNotNil(editor.markedTextRange)
+                XCTAssertTrue(editor.text.contains("call(x)(\r\n"))
+                editor.unmarkText()
+                XCTAssertTrue(buffer.text.contains("call(x)(\r\n"))
+            } catch {
+                XCTFail("Mounted delimiter pair workflow failed: \(error)")
+            }
+        }
+        wait(for: [finished], timeout: 105)
+        run.cancel()
+    }
+
     func testMountedUIKitAgentComposerTogglesFencedLineComments() {
         let finished = expectation(description: "Mounted line comment workflow finished")
         let run = Task { @MainActor in

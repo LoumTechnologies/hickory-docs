@@ -2227,11 +2227,11 @@ Cocoa's default undo records each replacement's caret independently. An import a
 import Foundation
 import CryptoKit
 
-func lineCommentDraft(_ edit: NativeSourceEdit, path: String, source: String) -> ChangePlan? {
+func nativeEditorCommandDraft(_ edit: NativeSourceEdit, title: String, path: String, source: String) -> ChangePlan? {
     guard validSourceEdits([edit], length: source.utf16.count) else { return nil }
     let result = (source as NSString).replacingCharacters(in: edit.range, with: edit.text)
     let replacement = SourceReplacement(from: edit.range.location, to: NSMaxRange(edit.range), text: edit.text)
-    return ChangePlan(title: "Toggle Line Comment", patches: [
+    return ChangePlan(title: title, patches: [
         SourcePatch(path: path, before: source, after: result, edits: [replacement]),
     ])
 }
@@ -2310,10 +2310,10 @@ func lineCommentDraft(_ edit: NativeSourceEdit, path: String, source: String) ->
         return true
     }
     // Cocoa can undo the bytes of a replacement while selecting its full
-    // extent. Record the actual selection on both sides of this comment edit.
-    func commitLineComment(_ edit: NativeSourceEdit, source: String, before: NSRange, after: NSRange,
+    // extent. Record the actual selection on both sides of an editor command.
+    func commitEditorCommand(_ edit: NativeSourceEdit, title: String, source: String, before: NSRange, after: NSRange,
                            buffer: DocumentBuffer, manager: UndoManager?, apply: @escaping Apply) -> Bool {
-        guard let plan = lineCommentDraft(edit, path: buffer.file.path, source: source) else { return false }
+        guard let plan = nativeEditorCommandDraft(edit, title: title, path: buffer.file.path, source: source) else { return false }
         return commit(plan, path: buffer.file.path, before: source, selectionBefore: before, selectionAfter: after,
                       contextBefore: buffer.snippets.historyContext, contextAfter: nil as SourceSnippetHistoryContext?,
                       manager: manager, read: { [weak buffer] in buffer?.text ?? "" }, apply: apply,

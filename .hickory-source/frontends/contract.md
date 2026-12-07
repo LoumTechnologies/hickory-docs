@@ -4283,10 +4283,30 @@ from the saved source. Escape followed by Tab leaves the editor. Cmd/Ctrl-/
 toggles line comments on the selected rows in a single source batch.
 Selections across a Markdown region boundary keep their original text.
 
+The AppKit and UIKit text editors pair brackets and quotes in plain code
+and inside named Markdown fences and Hickory source bodies. A single-line
+selection stays selected inside its new delimiters. The editor skips a
+closer or deletes an empty pair only when it inserted that closer and its
+source still matches. A quote after an unescaped backslash stays literal.
+Pasted text, marked text, comments and Markdown prose keep their native
+input behavior. A pair insertion or deletion has one undo step with the
+selection recorded on both sides.
+
+The mounted AppKit and UIKit Agent composer tests typed `(` after
+`call` in a CRLF Python fence. The caret moved from 29 to 30 inside
+`call()`. Undo restored 29 and the original text. Backspace at 30
+removed both delimiters. After opening the pair again, the tests typed
+and erased `y`, then typed `x` and `)`. The result was `call(x)` with
+the caret at 32. AppKit also kept a single pasted opener literal and
+retained a selected word inside new brackets. UIKit kept a marked opener
+literal through composition commit.
+
 The Chromium replay types into plain CRLF C++ and Python files, into a
 Python fence, and into nested Python and C++ file elements. It checks the
 exact inserted text and selections, Undo and Redo, clipboard input, a
-simulated native marked-text sequence, and a focus exit. The explicit C++
+simulated native marked-text sequence, and a focus exit. It also types an
+escaped quote before a tracked Python closer and checks that the next
+unescaped quote skips the closer. The explicit C++
 save writes `int value() {\r\n    \r\n}\r\n`. The Python and Markdown
 fixtures retain their saved bytes. The basedpyright replay opens a
 newly paired call and moves the active argument from `amount` to

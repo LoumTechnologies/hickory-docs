@@ -1381,6 +1381,25 @@ struct SimpleWordSelection {
     }
 }
 
+// Pair proposals reuse source-command history. Preview ranges still belong
+// to their existing editor, so pairing never converts hidden text into input.
+@MainActor private func prepareVisibleApplePair(_ input: String?, source: String, selection: NSRange,
+                                                  buffer: DocumentBuffer, pairs: AppleSourcePairs,
+                                                  tables: [NSRange], folding: FoldLayout) -> AppleSourcePairs.Proposal? {
+    guard !buffer.applyingMulti, !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted,
+          buffer.multiRanges.count < 2, !buffer.snippets.isActive, exactUTF8(source, buffer.text) else { return nil }
+    func visible(_ range: NSRange) -> Bool {
+        !tableSourceEditHitsGrid(range, selection: selection, tables: tables) &&
+        !folding.ranges.contains { NSIntersectionRange($0, range).length > 0 || NSLocationInRange(range.location, $0) } &&
+        !folding.equations.contains { NSIntersectionRange($0.range, range).length > 0 ||
+            range.location > $0.range.location && NSLocationInRange(range.location, $0.range) }
+    }
+    guard visible(selection),
+          let plan = pairs.prepare(input, source: source, path: buffer.file.path, selection: selection) else { return nil }
+    if let edit = plan.edit, !visible(edit.range) { pairs.clear(); return nil }
+    return plan
+}
+
 #if os(macOS)
 import AppKit
 final class SimpleMacTextView: NSTextView {
@@ -1478,18 +1497,43 @@ final class SimpleMacTextView: NSTextView {
     }
 
     override func setMarkedText(_ value: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let prior = literalInsertion
+        literalInsertion = true
+        defer { literalInsertion = prior }
         performMarkedInput(start: replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange) {
             super.setMarkedText(value, selectedRange: selectedRange, replacementRange: replacementRange)
         }
     }
 
+    var pairedSourceInput: ((String?) -> Bool)?
+    private var literalInsertion = false
+
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        let prior = literalInsertion
+        literalInsertion = true
+        defer { literalInsertion = prior }
+        return super.readSelection(from: pboard, type: type)
+    }
+
     override func insertText(_ value: Any, replacementRange: NSRange) {
+        if isEditable, !literalInsertion, !hasMarkedText(), !performingMarkedInput, !ownsSnippetComposition,
+           replacementRange.location == NSNotFound || replacementRange == selectedRange(),
+           let input = value as? String, pairedSourceInput?(input) == true { return }
         performMarkedInput {
             super.insertText(value, replacementRange: replacementRange)
         }
     }
 
+    override func deleteBackward(_ sender: Any?) {
+        if isEditable, !literalInsertion, !hasMarkedText(), !performingMarkedInput, !ownsSnippetComposition,
+           pairedSourceInput?(nil) == true { return }
+        super.deleteBackward(sender)
+    }
+
     override func unmarkText() {
+        let prior = literalInsertion
+        literalInsertion = true
+        defer { literalInsertion = prior }
         performMarkedInput { super.unmarkText() }
     }
 }
@@ -1609,20 +1653,31 @@ private final class SimpleTextView: UITextView {
     }
 
     override func setMarkedText(_ value: String?, selectedRange: NSRange) {
+        let prior = literalInsertion
+        literalInsertion = true
+        defer { literalInsertion = prior }
         guard isEditable else { return }
         performMarkedInput(start: self.selectedRange) {
             super.setMarkedText(value, selectedRange: selectedRange)
         }
     }
 
+    var pairedSourceInput: ((String?) -> Bool)?
+    private var literalInsertion = false
+
     override func insertText(_ value: String) {
         // UIKeyInput can be called directly without consulting the delegate.
+        // Pasted text uses UITextPasteDelegate and never enters this hook.
         guard isEditable else { return }
+        if !literalInsertion, markedTextRange == nil, !performingMarkedInput, !ownsSnippetComposition,
+           pairedSourceInput?(value) == true { return }
         performMarkedInput { super.insertText(value) }
     }
 
     override func deleteBackward() {
         guard isEditable else { return }
+        if !literalInsertion, markedTextRange == nil, !performingMarkedInput, !ownsSnippetComposition,
+           pairedSourceInput?(nil) == true { return }
         super.deleteBackward()
     }
 
@@ -1632,6 +1687,9 @@ private final class SimpleTextView: UITextView {
     }
 
     override func unmarkText() {
+        let prior = literalInsertion
+        literalInsertion = true
+        defer { literalInsertion = prior }
         performMarkedInput { super.unmarkText() }
     }
 }
@@ -1951,6 +2009,7 @@ private struct EquationLayout: Equatable {
     let buffer: DocumentBuffer
     private let folding = FoldLayout()
     private let sourceDraftHistory=SourceDraftHistory()
+    private let sourcePairs = AppleSourcePairs()
     private var markedSnippet:CapturedMarkedSnippet?
     private var tableViewport: CGPoint?
     private var diagramSource = ""
@@ -2003,6 +2062,7 @@ private struct EquationLayout: Equatable {
         text.string = buffer.text; text.isEditable = !buffer.readOnly; text.allowsUndo = true
         text.setSelectedRange(buffer.selection)
         text.setAccessibilityLabel(buffer.file.path); text.delegate = self
+        text.pairedSourceInput = { [weak self] input in self?.applyPairedSourceInput(input) == true }
         text.toggleEquationAtPoint = { [weak self] point in
             guard let self, let manager = self.text.layoutManager, let container = self.text.textContainer else { return false }
             let origin = self.text.textContainerOrigin
@@ -2158,7 +2218,7 @@ private struct EquationLayout: Equatable {
         }
         buffer.applyLineComment = { [weak self] edit, source, before, after in
             guard let self else { return false }
-            return self.sourceDraftHistory.commitLineComment(edit, source: source, before: before, after: after,
+            return self.sourceDraftHistory.commitEditorCommand(edit, title: "Toggle Line Comment", source: source, before: before, after: after,
                 buffer: self.buffer, manager: self.text.undoManager) { [weak self] edits, expected, selection in
                     self?.applySourceEdits(edits, source: expected, resultSelection: selection, manageUndo: false) == true
                 }
@@ -2190,6 +2250,22 @@ private struct EquationLayout: Equatable {
         if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
+    private func applyPairedSourceInput(_ input: String?) -> Bool {
+        guard sourcePairs.mayHandle(input) else { return false }
+        let source = text.string, selection = text.selectedRange()
+        guard let plan = prepareVisibleApplePair(input, source: source, selection: selection, buffer: buffer,
+                                                 pairs: sourcePairs, tables: text.tableRanges, folding: folding) else { return false }
+        guard let edit = plan.edit else {
+            return selectSourceRange(plan.selection, source: source, revealStructure: false)
+        }
+        guard sourceDraftHistory.commitEditorCommand(edit, title: "Edit Delimiter Pair", source: source,
+                    before: selection, after: plan.selection, buffer: buffer, manager: text.undoManager,
+                    apply: { [weak self] edits, expected, selected in
+                        self?.applySourceEdits(edits, source: expected, resultSelection: selected, manageUndo: false) == true
+                    }) else { sourcePairs.clear(); return false }
+        return true
+    }
+
     func selectSourceRange(_ range: NSRange, source: String, revealStructure: Bool = true) -> Bool {
         guard exactUTF8(text.string,source), exactUTF8(buffer.text,source), !text.hasMarkedText(),
               validSourceEdits([NativeSourceEdit(range: range, text: "")], length: (source as NSString).length) else { return false }
@@ -2265,7 +2341,7 @@ private struct EquationLayout: Equatable {
         if !hidden,!text.hasMarkedText(),text.selectedRanges.count==1,let replacementString,buffer.snippets.active != nil,buffer.snippets.input(source:text.string,range:affectedCharRange,text:replacementString) != nil{return false}
         unfoldAll(); return !hidden
     }
-    func textDidChange(_ notification: Notification) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = text.selectedRange(); buffer.text = text.string; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: text.string) } ?? [], source: text.string); measureDebugLines() }
+    func textDidChange(_ notification: Notification) { sourcePairs.observe(text.string); if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = text.selectedRange(); buffer.text = text.string; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: text.string) } ?? [], source: text.string); measureDebugLines() }
     func textViewDidChangeSelection(_ notification: Notification) {
         if let equation = folding.equations.first(where: { text.selectedRange().location > $0.range.location && NSLocationInRange(text.selectedRange().location, $0.range) }) {
             buffer.sourceTable = buffer.inlineMarkup.equations.first { $0.renderedRange == equation.range }?.id
@@ -2867,6 +2943,7 @@ import UIKit
     private let sourceLayoutManager:NSLayoutManager
     private let folding = FoldLayout()
     private let sourceDraftHistory=SourceDraftHistory()
+    private let sourcePairs = AppleSourcePairs()
     private var markedSnippet:CapturedMarkedSnippet?
     private var tableViewport: CGPoint?
     private var diagramSource = ""
@@ -2920,6 +2997,7 @@ import UIKit
         text.text = buffer.text; text.isEditable = !buffer.readOnly; text.alwaysBounceVertical = true
         text.selectedRange = buffer.selection
         text.accessibilityLabel = buffer.file.path; text.delegate = self; text.pasteDelegate = self
+        text.pairedSourceInput = { [weak self] input in self?.applyPairedSourceInput(input) == true }
         let equationTap = UITapGestureRecognizer(target: self, action: #selector(restoreEquationPreview(_:)))
         equationTap.numberOfTapsRequired = 2
         equationTap.delegate = self
@@ -3056,7 +3134,7 @@ import UIKit
         }
         buffer.applyLineComment = { [weak self] edit, source, before, after in
             guard let self else { return false }
-            return self.sourceDraftHistory.commitLineComment(edit, source: source, before: before, after: after,
+            return self.sourceDraftHistory.commitEditorCommand(edit, title: "Toggle Line Comment", source: source, before: before, after: after,
                 buffer: self.buffer, manager: self.text.undoManager) { [weak self] edits, expected, selection in
                     self?.applySourceEdits(edits, source: expected, resultSelection: selection, manageUndo: false) == true
                 }
@@ -3084,6 +3162,22 @@ import UIKit
         paint(buffer.language?.tokens ?? [], source: buffer.text)
         measureDebugLines()
     }
+    private func applyPairedSourceInput(_ input: String?) -> Bool {
+        guard sourcePairs.mayHandle(input) else { return false }
+        let source = text.text ?? "", selection = text.selectedRange
+        guard let plan = prepareVisibleApplePair(input, source: source, selection: selection, buffer: buffer,
+                                                 pairs: sourcePairs, tables: text.tableRanges, folding: folding) else { return false }
+        guard let edit = plan.edit else {
+            return selectSourceRange(plan.selection, source: source, revealStructure: false)
+        }
+        guard sourceDraftHistory.commitEditorCommand(edit, title: "Edit Delimiter Pair", source: source,
+                    before: selection, after: plan.selection, buffer: buffer, manager: text.undoManager,
+                    apply: { [weak self] edits, expected, selected in
+                        self?.applySourceEdits(edits, source: expected, resultSelection: selected, manageUndo: false) == true
+                    }) else { sourcePairs.clear(); return false }
+        return true
+    }
+
     func selectSourceRange(_ range: NSRange, source: String, revealStructure: Bool = true) -> Bool {
         guard exactUTF8(text.text,source), exactUTF8(buffer.text,source), text.markedTextRange == nil,
               validSourceEdits([NativeSourceEdit(range: range, text: "")], length: (source as NSString).length) else { return false }
@@ -3328,7 +3422,7 @@ import UIKit
         }
         return UIMenu(children: [open] + suggestedActions)
     }
-    func textViewDidChange(_ textView: UITextView) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = textView.selectedRange; buffer.text = textView.text; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: textView.text) } ?? [], source: textView.text); measureDebugLines() }
+    func textViewDidChange(_ textView: UITextView) { sourcePairs.observe(textView.text ?? ""); if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = textView.selectedRange; buffer.text = textView.text; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: textView.text) } ?? [], source: textView.text); measureDebugLines() }
     func textViewDidChangeSelection(_ textView: UITextView) {
         if let equation = folding.equations.first(where: { textView.selectedRange.location > $0.range.location && NSLocationInRange(textView.selectedRange.location, $0.range) }) {
             buffer.sourceTable = buffer.inlineMarkup.equations.first { $0.renderedRange == equation.range }?.id
@@ -5522,7 +5616,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
         buffer.applyLineComment = { [weak self] edit, source, before, after in
             guard let self, let buffer = self.buffer, self.surface.sourceSelection == before,
-                  let plan = lineCommentDraft(edit, path: buffer.file.path, source: source) else { return false }
+                  let plan = nativeEditorCommandDraft(edit, title: "Toggle Line Comment", path: buffer.file.path, source: source) else { return false }
             return self.commitSourceDraft(plan, before: source, selection: after, session: nil)
         }
         buffer.applyCompletionDraft = { [weak self] draft, initial in

@@ -669,6 +669,16 @@ try {
           await undo();
           await expect(python).toHaveValue(py);
 
+          const quoteAt = py.length, quoteKeys = ['"', "\\", '"', '"'];
+          await place(python, quoteAt);
+          await page.keyboard.press(quoteKeys[0]);
+          await check(python, py + '""', quoteAt + 1);
+          for (const key of quoteKeys.slice(1)) await page.keyboard.press(key);
+          await check(python, py + quoteKeys.join(""), quoteAt + quoteKeys.length);
+          await place(python, quoteAt, quoteAt + quoteKeys.length);
+          await page.keyboard.press("Backspace");
+          await check(python, py, quoteAt);
+
           const block = py.indexOf("    text");
           const end = py.length;
           await place(python, block, end, "backward");

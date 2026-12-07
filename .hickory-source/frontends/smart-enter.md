@@ -1087,11 +1087,11 @@ Literal YAML bodies and unfinished strings retain their exact prefix.
 private struct EnterOpening { var token: String; var indent: String; var line: Int }
 private struct EnterResult { var indent: String; var split = ""; var literal = false }
 private final class EnterScanner {
-    var block = "", quoted = false, brackets: [EnterOpening] = [], keywords: [String] = []
+    var block = "", quoted = false, commented = false, brackets: [EnterOpening] = [], keywords: [String] = []
     var logical = "", logicalIndent = "", literal: String?, singleIndent: String?
     func clean(_ row: String, _ profile: EnterProfile) -> String {
         let text = row as NSString, rule = profile.rule
-        var code = "", index = 0; quoted = false
+        var code = "", index = 0; quoted = false; commented = false
         func has(_ mark: String) -> Bool { let size = mark.utf16.count; return index + size <= text.length && text.substring(with: NSRange(location: index, length: size)) == mark }
         while index < text.length {
             if !block.isEmpty {
@@ -1101,7 +1101,7 @@ private final class EnterScanner {
             let pair = rule.blocks.first { has($0[0]) }, multi = rule.multiline.first { has($0) }
             if let pair { block = pair[1]; index += pair[0].utf16.count; code += " "; continue }
             if let multi { block = multi; index += multi.utf16.count; code += " "; continue }
-            if rule.comments.contains(where: has) { break }
+            if rule.comments.contains(where: has) { commented = true; break }
             if rule.regexLiterals, text.character(at: index) == 47, enterCapture(#"(?:^|\b(?:return|throw|yield|case)|[=(:,!&|?;{}\[>])\s*$"#, code) != nil {
                 index += 1; var characterClass = false, closed = false
                 while index < text.length {
@@ -1183,6 +1183,12 @@ a nested payload restores the outer language and its indentation scanner.
 Fence and payload delimiter rows belong to Markdown. A comment selection that
 touches one of those rows leaves the entire draft unchanged.
 
+Pairing uses the same bounded scanner before opening a pair. Read the full
+current row to recognize a delimiter even if the caret splits it. Then
+read only the text before the caret for lexical state. The tracker owns
+only pairs inserted by the editor. An unexpected source change retires
+them, so the next key cannot skip or delete a closer from another edit.
+
 <ui:copy id="simple-enter-swift-proposal">
 private final class EditingRegion {
     var profile: EnterProfile?
@@ -1227,6 +1233,135 @@ private final class EditingRegion {
     private func reset(_ hint: String?) {
         profile = hint.flatMap(readProfile)
         scanner = EnterScanner()
+    }
+}
+
+private func applePairingProfile(_ source: NSString, selection: NSRange, path: String) -> EnterProfile? {
+    guard let rules = SimpleEnterRules.shared, selection.location <= rules.maxContext else { return nil }
+    let line = source.lineRange(for: NSRange(location: selection.location, length: 0))
+    guard line.length <= rules.maxLine else { return nil }
+    let end = NSMaxRange(selection)
+    let selectedText = source.substring(with: selection)
+    guard end <= NSMaxRange(line), selectedText.rangeOfCharacter(from: .newlines) == nil else { return nil }
+
+    let region = EditingRegion(path, readProfile: rules.profile)
+    for raw in source.substring(to: line.location).components(separatedBy: "\n") {
+        guard raw.utf16.count <= rules.maxLine else { return nil }
+        if !region.enter(raw), let profile = region.profile { _ = region.scanner.clean(raw, profile) }
+    }
+    guard !region.enter(source.substring(with: line)), let profile = region.profile else { return nil }
+    let prefix = source.substring(with: NSRange(location: line.location, length: selection.location - line.location))
+    _ = region.scanner.clean(prefix, profile)
+    guard region.scanner.block.isEmpty, !region.scanner.quoted, !region.scanner.commented else { return nil }
+    return profile
+}
+
+final class AppleSourcePairs {
+    struct Proposal {
+        var edit: NativeSourceEdit?
+        var selection: NSRange
+    }
+
+    private struct Pair {
+        var open: Int
+        var close: Int
+        var opening: String
+        var closing: String
+    }
+
+    private static let closing = ["(": ")", "[": "]", "{": "}"]
+    private var pairs: [Pair] = []
+    private var expected: String?
+    private var path: String?
+
+    func clear() {
+        pairs.removeAll()
+        expected = nil
+        path = nil
+    }
+
+    func observe(_ source: String) {
+        if let expected, !exactUTF8(expected, source) { clear() }
+    }
+
+    func mayHandle(_ input: String?) -> Bool {
+        if !pairs.isEmpty { return true }
+        guard let input else { return false }
+        return Self.closing[input] != nil || input == "\"" || input == "'"
+    }
+
+    func prepare(_ input: String?, source: String, path: String, selection: NSRange) -> Proposal? {
+        observe(source)
+        if let previous = self.path, !exactUTF8(previous, path) { clear() }
+        let bytes = source as NSString
+        guard selection.location >= 0, selection.location <= bytes.length, selection.length >= 0,
+              selection.length <= bytes.length - selection.location,
+              String.Index(utf16Offset: selection.location, in: source).samePosition(in: source.unicodeScalars) != nil,
+              String.Index(utf16Offset: NSMaxRange(selection), in: source).samePosition(in: source.unicodeScalars) != nil,
+              ![selection.location, NSMaxRange(selection)].contains(where: {
+                  $0 > 0 && $0 < bytes.length && bytes.character(at: $0 - 1) == 13 && bytes.character(at: $0) == 10
+              }) else {
+            clear(); return nil
+        }
+        let at = selection.location
+        if let input {
+            let quote = input == "\"" || input == "'"
+            var escapeStart = at
+            while quote, escapeStart > 0, bytes.character(at: escapeStart - 1) == 92 { escapeStart -= 1 }
+            let escapedQuote = (at - escapeStart) % 2 != 0
+            if !escapedQuote, selection.length == 0, let index = pairs.firstIndex(where: { $0.close == at && $0.closing == input }) {
+                pairs.remove(at: index)
+                if pairs.isEmpty { clear() }
+                return Proposal(edit: nil, selection: NSRange(location: at + 1, length: 0))
+            }
+            if let close = Self.closing[input] ?? (quote ? input : nil),
+               let profile = applePairingProfile(bytes, selection: selection, path: path) {
+                let removed = bytes.substring(with: selection)
+                let previous = at == 0 ? "" : bytes.substring(with: bytes.rangeOfComposedCharacterSequence(at: at - 1))
+                let end = NSMaxRange(selection)
+                let suffix = end == bytes.length ? "" : bytes.substring(with: bytes.rangeOfComposedCharacterSequence(at: end))
+                let quotes = profile.rule.id == "rust" ? profile.rule.quotes.replacingOccurrences(of: "'", with: "") : profile.rule.quotes
+                let quoteAllowed = !quote || quotes.contains(input) &&
+                    (removed.isEmpty ? enterCapture(#"[\p{ID_Continue}\\]$"#, previous) == nil : !removed.contains(input))
+                if quoteAllowed && (!removed.isEmpty || suffix.isEmpty || enterCapture(#"^[\s)\]}:,;]"#, suffix) != nil) {
+                    let edit = NativeSourceEdit(range: selection, text: input + removed + close)
+                    record(edit, source: bytes, path: path,
+                           adding: Pair(open: at, close: end + 1, opening: input, closing: close))
+                    return Proposal(edit: edit, selection: NSRange(location: at + 1, length: selection.length))
+                }
+            }
+            if !pairs.isEmpty { record(NativeSourceEdit(range: selection, text: input), source: bytes, path: path) }
+        } else if selection.length == 0, let pair = pairs.first(where: { $0.open == at - 1 && $0.close == at }),
+                  exactUTF8(bytes.substring(with: NSRange(location: pair.open, length: 2)), pair.opening + pair.closing) {
+            let edit = NativeSourceEdit(range: NSRange(location: pair.open, length: 2), text: "")
+            record(edit, source: bytes, path: path)
+            return Proposal(edit: edit, selection: NSRange(location: pair.open, length: 0))
+        } else if !pairs.isEmpty, at > 0 || selection.length > 0 {
+            // Preserve the closer through an ordinary correction. The native
+            // edit is still authoritative and any different result retires it.
+            let range = selection.length > 0 ? selection : bytes.rangeOfComposedCharacterSequence(at: at - 1)
+            record(NativeSourceEdit(range: range, text: ""), source: bytes, path: path)
+        }
+        return nil
+    }
+
+    private func record(_ edit: NativeSourceEdit, source: NSString, path: String, adding pair: Pair? = nil) {
+        let start = edit.range.location, end = NSMaxRange(edit.range)
+        let delta = edit.text.utf16.count - edit.range.length
+        pairs = pairs.compactMap { old in
+            if (start..<end).contains(old.open) || (start..<end).contains(old.close) { return nil }
+            var next = old
+            if next.open >= end { next.open += delta }
+            if next.close >= end { next.close += delta }
+            return next
+        }
+        if let pair {
+            if pairs.count == 256 { pairs.removeFirst() }
+            pairs.append(pair)
+        }
+        if pairs.isEmpty { clear(); return }
+        expected = source.replacingCharacters(in: edit.range, with: edit.text)
+        self.path = path
     }
 }
 

@@ -4366,10 +4366,16 @@ function rustInputPlanner(buffer: Buffer, pane: RustPane, unit: string): RustInp
       if (pair) return prepare({ at, removed: pair.opening + pair.closing, inserted: "" }, point(at));
     }
     if (kind === "insertText" && inserted.length === 1) {
-      const skip = !removed && pairs.find(pair => pair.close === at && pair.closing === inserted && text[at] === inserted);
+      const quote = inserted === "'" || inserted === '"';
+      // An odd run of backslashes escapes this quote. Insert it before the
+      // tracked closer and let the next unescaped quote skip that closer.
+      let escapeStart = at;
+      while (quote && text[escapeStart - 1] === "\\") escapeStart--;
+      const skip = !removed && (at - escapeStart) % 2 === 0 &&
+        pairs.find(pair => pair.close === at && pair.closing === inserted && text[at] === inserted);
       if (skip) return prepare(null, point(at + 1), undefined, skip);
       // Check lexical context only for characters that might open a pair.
-      const closing = rustOpeningPairs.get(inserted), quote = inserted === "'" || inserted === '"';
+      const closing = rustOpeningPairs.get(inserted);
       if (closing || quote) {
         const language = typingLanguage(text, at, file.path);
         const end = at + removed.length, suffix = text[end] ?? "";
