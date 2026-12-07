@@ -1920,6 +1920,10 @@ Markdown copy fragment and a separate open project entry. Build with
 Python fixture uses the same projected member and deferred documentation
 as the browser and mobile replays.
 
+If the workspace never reaches WebView2, read the visible WinForms status
+through UI Automation so the replay reports a host startup error even
+before the browser debugger can connect.
+
 <ui:copy id="windows-window-smoke">
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -1993,6 +1997,26 @@ const app = spawn(resolve("target/simple-windows/app/HickorySimple.exe"), [sourc
 const stopped = once(app, "exit");
 stopped.catch(() => {});
 let browser;
+
+function workspaceStartupStatus() {
+  if (!app.pid || app.exitCode !== null) return `WinForms exited with code ${app.exitCode}.`;
+  try {
+    return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+      $window = Get-Process -Id ${app.pid}
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+      $text = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Text)
+      foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $text)) {
+        $element.Current.Name
+      }
+    `], { encoding: "utf8", timeout: 10000 }).trim() || "WinForms had no visible status.";
+  } catch (error) {
+    return `Could not read WinForms status: ${error.stderr?.toString().trim() || error.message}`;
+  }
+}
 
 function sendNativeKeys(keys) {
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
@@ -2286,8 +2310,15 @@ async function verifyNativeContributor(page, tree, profile) {
 <ui:copy id="windows-window-replay">
 try {
   const debuggerOrigin = `http://127.0.0.1:${debug}`;
-  await eventually(() => fetch(`${debuggerOrigin}/json/version`, { signal: AbortSignal.timeout(1000) })
-    .then(response => response.ok).catch(() => false), "WebView2");
+  try {
+    await eventually(() => {
+      if (app.exitCode !== null) throw new Error("The app exited before WebView2 opened.");
+      return fetch(`${debuggerOrigin}/json/version`, { signal: AbortSignal.timeout(1000) })
+        .then(response => response.ok).catch(() => false);
+    }, "WebView2", 75000);
+  } catch (error) {
+    throw new Error(`${error.message} ${workspaceStartupStatus()}`, { cause: error });
+  }
   browser = await chromium.connectOverCDP(debuggerOrigin, { noDefaults: true });
   const page = await eventually(() => browser.contexts().flatMap(context => context.pages())
     .find(tab => new URL(tab.url()).pathname === "/simple.html"), "the WinForms workspace");
