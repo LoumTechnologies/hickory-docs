@@ -388,6 +388,13 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-diagnostic { border-block-end: 2px dotted light-dark(#af2336, #ff8794); }
 .simple-rust-diagnostic[data-severity="2"] { border-color: light-dark(#895800, #ffd17d); }
 .simple-rust-diagnostic:is([data-severity="3"], [data-severity="4"]) { border-color: var(--editor-property); }
+.simple-rust-hover {
+  position: absolute; z-index: 14; box-sizing: border-box; width: max-content;
+  max-width: min(340px, 100%); overflow: auto; overflow-wrap: anywhere;
+  border-radius: 4px; box-shadow: 0 2px 8px #0003;
+}
+.simple-rust-hover[data-above="true"] { transform: translateY(-100%); }
+.simple-rust-hover button { margin-inline-start: 6px; }
 .simple-rust-completion {
   position: absolute; z-index: 13; width: min(340px, 100%);
   background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 4px;

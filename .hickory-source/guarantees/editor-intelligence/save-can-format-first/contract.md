@@ -215,8 +215,11 @@ export interface FoldingRange {
 ### `CodeAction`
 
 <storycode:copy id="f-6bc953112fd0-CodeAction">
+// Keep the provider's preference with the choice so review can show it
+// without selecting or applying the action automatically.
 export interface CodeAction {
   title: string;
+  isPreferred?: boolean;
   data?: unknown;
   disabled?: { reason: string };
   kind?: string;

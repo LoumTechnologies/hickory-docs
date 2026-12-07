@@ -83,6 +83,8 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     history: surface.history,
     replay: surface.replayCommand,
     position: surface.position,
+    positionAt: surface.positionAt,
+    sourceOffsetAtPoint: surface.sourceOffsetAtPoint,
     offsetAt: surface.offsetAt,
     isComposing: surface.isComposing,
     reveal: surface.revealLocation,
@@ -1557,6 +1559,17 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     setWindowSelection({ start: Math.min(anchor, focus), end: Math.max(anchor, focus), direction: focus < anchor ? "backward" : "forward" });
   }
 
+  // Hover reads the same visible row as pointer selection. Coordinates outside
+  // the mounted source viewport have no authored position.
+  function sourceOffsetAtPoint(clientX: number, clientY: number) {
+    if (detached || composing) return;
+    const rect = viewport.getBoundingClientRect();
+    const x = clientX - rect.left, y = clientY - rect.top;
+    if (x < 0 || x >= viewport.clientWidth || y < 0 || y >= viewport.clientHeight) return;
+    const logicalY = verticalViewport.top + y;
+    return hitOffset(logicalAt(logicalY), clientX, logicalY);
+  }
+
   function hitOffset(row: number, clientX: number, clientY: number): number | undefined {
     const part = visualSliceAtY(row, clientY);
     if (!part) return undefined;
@@ -2203,7 +2216,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   // Native snapshots can locate a line without copying the document prefix.
   function position() {
     const selection = detached?.selection ?? selected();
-    const offset = selection.direction === "backward" ? selection.start : selection.end;
+    return positionAt(selection.direction === "backward" ? selection.start : selection.end);
+  }
+
+  function positionAt(offset: number) {
     const row = snapshot.lineAt(offset);
     const start = row === undefined ? undefined : snapshot.line(row)?.start;
     return row === undefined || start === undefined ? undefined : { line: row, character: offset - start };
@@ -2600,7 +2616,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     snapshot.close();
   }
   return {
-    suspend, resume, dispose, history, publishHistory, replayCommand, position, offsetAt, isComposing: () => composing,
+    suspend, resume, dispose, history, publishHistory, replayCommand, position, positionAt, sourceOffsetAtPoint, offsetAt, isComposing: () => composing,
     revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
     lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,

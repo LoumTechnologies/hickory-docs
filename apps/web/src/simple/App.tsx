@@ -1101,7 +1101,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       }}
     />}
     <SearchEverywhereView memberRequest={profileMemberSearch?.scope === overlayScope ? profileMemberSearch : undefined} visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
-    <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) editorForBuffer(buffer)?.view.focus(); }} />
+    <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) focusSourceEditor(buffer); }} />
     {newProjectScope !== null && newProjectScope === overlayScope && <NewProjectDialog
       key={newProjectScope} current={overlayCurrent}
       close={() => { setNewProjectScope(null); focusCurrent(); }}

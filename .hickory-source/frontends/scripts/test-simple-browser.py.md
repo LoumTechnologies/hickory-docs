@@ -41,6 +41,11 @@ JavaScript entry point set by `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`. It opens
 a plain Python file and checks the original bytes after moving between
 occurrences in the Rust textarea.
 
+The focused `--rust-hover-only` replay uses clangd for two diagnostics in a
+single plain C++ file. It holds one genuine hover reply in transit while the
+caret moves. The first quick fix is reviewed and applied to the draft. The
+second preparation is invalidated by native input. Saved bytes stay exact.
+
 The focused `--rust-inline-reading-only` replay holds semantic colours while
 the real Python provider reports parameter and type hints, diagnostics and
 minimap landmarks. Editing before those colours arrive checks the draft
@@ -1823,6 +1828,27 @@ if __name__ == "__main__":
         rust_room = "--rust-room-only" in sys.argv
         rust_occurrences = "--rust-occurrences-only" in sys.argv
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
+        rust_hover = "--rust-hover-only" in sys.argv
+        if rust_hover:
+            hover_path = "inline_hover.cpp"
+            hover_source = """struct Box {
+  /// The value in cents.
+  int value;
+  int count;
+};
+int first(Box box) {
+  return box.value
+}
+int second(Box box) {
+  return box.count
+}
+"""
+            (folder / hover_path).write_text(hover_source)
+            clangd = shutil.which("clangd")
+            if clangd is None:
+                raise RuntimeError("The Rust browser hover witness requires clangd on PATH.")
+            command = [clangd, "--background-index=false", "--log=error"]
+            (folder / ".hick-lsp.json").write_text(json.dumps({"servers": {"cpp": {"command": command}}}))
         if rust_inline_reading:
             reading_path = "inline_reading.py"
             reading_source = '''class Book:
@@ -2076,11 +2102,15 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_hover:
+                receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source)
+                assert (folder / hover_path).read_bytes() == hover_source.encode()
+                print(json.dumps(receipt))
             elif rust_inline_reading:
                 receipt = driver.act("rust-inline-reading", url=driver.url, path=reading_path, source=reading_source,
                                      badOffset=reading_source.index('"wrong"'), landmarks="0,2,72", shifted="1,3,73")

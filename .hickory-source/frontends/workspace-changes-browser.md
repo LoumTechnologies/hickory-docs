@@ -7,7 +7,17 @@ The existing Edit menu requests a rename, formatting or provider action. Capture
 
 Rename discovery acquires previously unopened reference targets through the existing workspace buffer loader. Their language sessions synchronize before a fresh reference query; the discovering answer cannot authorize edits against later-loaded text. Acquisition never activates a tab. Captured source snapshots remain immutable inputs to the final provider proposal, and complete draft-plan validation still precedes application. Native preparation retains its own fixed request-validity closure so an older reply cannot borrow a newer request's authority.
 
-Provider choices resolve through their captured provider before entering the same complete change-plan preview. A latest-choice ticket and the fixed preparation snapshot reject late answers or a replaced choice list. Disabled actions and complete edit-plus-command results refuse explicitly; resolving never applies an edit portion or saves source. The native view passes the rendered preparation identity so an old row index cannot select a newer list item.
+Provider choices resolve through their captured provider before entering the same complete change-plan preview. A Rust source selection or hovered diagnostic enters the same capture. The
+diagnostic preserves its provider payload and original authored range across
+re-queries. Preflight checks active Rust targets for composition and local draft
+ownership before a batch runs.
+
+The actions list keeps the provider order and labels preferred actions, so
+an alternative remains individually reviewable. The focused controller test
+keeps competing actions visible, then changes the diagnostic's originating
+capture before trying to choose an alternative.
+
+A latest-choice ticket and the fixed preparation snapshot reject late answers or a replaced choice list. Disabled actions and complete edit-plus-command results refuse explicitly; resolving never applies an edit portion or saves source. The native view passes the rendered preparation identity so an old row index cannot select a newer list item.
 
 Provider edit discovery uses the same bounded acquisition boundary. Newly loaded targets synchronize before the host re-queries actions at the captured selection and resolves a uniquely matching title and kind. Changed or ambiguous choices refuse instead of selecting an arbitrary replacement. Tokens from the discovering response never authorize the final plan. Engine-issued source hashes bind every edited preimage and the readonly contributor context to the original frozen snapshots; the acquisition policy grants write authority only to actual edit targets. Missing, stale or incomplete proofs refuse the complete action. Original draft snapshots remain fixed; only missing sources are added, and acquisition does not activate tabs.
 
@@ -39,7 +49,7 @@ import { createPortal } from "react-dom";
 import { isolateHistory } from "@codemirror/commands";
 import { type Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { editorForBuffer } from "./Document";
+import { captureRustSourceSelection, editorForBuffer, rustSourceCanAcceptDraft } from "./Document";
 import {codeActionMatchesKind,resolveCodeAction,type SourceActionKind} from "../lsp/codeActionResolution";
 import {acquireReferenceSources,acquireSourceProposal} from "./ReferenceSources";
 import {providerSourceProofPaths,validateProviderSourceProofs} from "./ProviderSourceProofs";
@@ -50,7 +60,7 @@ import type { CodeAction } from "../lsp/client";
 import type { Buffer, Buffers } from "./buffers";
 import { semanticLocations, semanticPath } from "./Intelligence";
 import { WorkspaceChangeHistory,type WorkspaceHistoryToken,providerActionPaths,validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validateChangePlan, type SourceSnapshot, type ChangePlan, type WorkspaceHistoryEntry } from "./ChangePlan";
-import {workspaceChangeEventName as eventName,type ChangeCommand} from "./WorkspaceChangeEvents";
+import {workspaceChangeEventName as eventName,type ChangeCommand,type ContextualAction} from "./WorkspaceChangeEvents";
 export type {ChangeCommand} from "./WorkspaceChangeEvents";
 function sourceActionScope(mode: string | null): SourceActionKind | undefined {
   switch (mode) {
@@ -80,6 +90,7 @@ export function applyWorkspacePlan(buffers: Buffers, plan: ChangePlan): void {
   const prepared: { buffer: Buffer; after: string; view?: EditorView; transaction?: Transaction }[] = [];
   for (const patch of plan.patches) {
     const buffer = buffers.values.get(patch.path)!, view = editorForBuffer(buffer)?.view;
+    if (!rustSourceCanAcceptDraft(buffer)) throw new Error(`Finish composition or restore current local source before applying: ${patch.path}`);
     if (view && (view.composing || authoredSource(view.state) !== patch.before || view.state.readOnly || !view.state.facet(EditorView.editable))) throw new Error(`Finish composition or restore current source before applying: ${patch.path}`);
     const transaction = view?.state.update({ ...authoredChanges(view.state,patch.edits.map(edit => ({ from: edit.from, to: edit.to, insert: edit.text }))), annotations: isolateHistory.of("full"), userEvent: "input.workspace", filter: false });
     if (transaction && authoredTransactionSource(transaction) !== patch.after) throw new Error(`Editor could not prepare the complete change: ${patch.path}`);
@@ -106,10 +117,13 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
   const entryScope=useRef(0);
   const [plan, setPlan] = useState<ChangePlan | null>(null), [choices, setChoices] = useState<CodeAction[]>([]);
   const [file, setFile] = useState(0), [page, setPage] = useState(0), [actionPage, setActionPage] = useState(0);
+  const contextualAction = useRef<ContextualAction>();
+  const activeSource = useRef(current);
+  activeSource.current = current;
   const resourceHistory=useRef<WorkspaceHistoryToken|null>(null),busy=useRef(false),ticket = useRef(0),choiceTicket=useRef(0);
   const captured = useRef<{ sources: Map<string, SourceSnapshot>; references: string[]; current: () => boolean;request:number;choices:CodeAction[];resolve:(action:CodeAction)=>Promise<CodeAction>;acquire:(path:string,requireWritable?:boolean)=>Promise<SourceSnapshot>;query?:()=>Promise<CodeAction[]> } | null>(null);
   const input = useRef<HTMLInputElement>(null), panel = useRef<HTMLDivElement>(null);
-  const close = () => { if(publishing)return;ticket.current++;entryScope.current++;setEntrySelection(null);setResource(null);setMode(null);focus(); };
+  const close = () => { if(publishing)return;contextualAction.current=undefined;ticket.current++;entryScope.current++;setEntrySelection(null);setResource(null);setMode(null);focus(); };
   async function acquireResource(path:string){const existing=buffers.values.get(path);if(existing)return existing;const response=await api.files();const find=(nodes:FileNode[]):FileNode|undefined=>{for(const file of nodes){if(!file.dir&&file.path===path)return file;const nested=find(file.children??[]);if(nested)return nested;}};const file=find(response.tree);if(!file)throw new Error("Current resource source is unavailable: "+path);return await buffers.open(file);}
   async function prepareHistory(token:WorkspaceHistoryToken,id:number){
     if(token.entry.kind!=="resource")return;setNotice("Preparing reviewed resource "+token.direction+"…");
@@ -194,8 +208,11 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
         }catch(error){detail.error=String(error);}
         return;
       }
-      const next = (event as CustomEvent).detail as ChangeCommand;
+      const action: ContextualAction | undefined = detail?.kind === "contextualAction" ? detail.action : undefined;
+      const next: ChangeCommand = action ? "actions" : detail;
       if (!["rename", "fixAll", "sourceActions", "organizeImports", "actions", "format", "cleanup", "entryMove", "undo", "redo"].includes(next)) return;
+      if (action && !action.current()) return;
+      contextualAction.current = action;
       if(busy.current)return;ticket.current++;const scope=++entryScope.current;setEntrySelection(null);resourceHistory.current=null; setResource(null);setMode(next); setPlan(null); setChoices([]); setName(""); setNotice(""); setActionPage(0);
       if(next==='entryMove'){void openEntryMove(scope);return;}
       if (next === "undo" || next === "redo") {
@@ -230,10 +247,27 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
       return;
     }
     const buffer = current(), view = buffer && editorForBuffer(buffer)?.view, session = buffer && lookup(buffer);
-    if (!buffer || !view || !session?.client || !session.ready || buffer.readonly) { setNotice("Choose writable source with a connected language provider, then prepare again."); return; }
-    const sourceRevision=buffer.sourceRevision;const source = buffer.text, selection = view.state.selection, client = session.client, id = ++ticket.current, sources = workspaceSnapshots(buffers);
-    const roster=captureResourceRoster(buffers);
-    const originCurrent = () => id === ticket.current && buffers.values.get(buffer.file.path)===buffer && buffer.sourceRevision===sourceRevision && buffer.text === source && authoredSource(view.state) === source && view.state.selection.eq(selection) && lookup(buffer).client === client && lookup(buffer).ready;
+    const rust = buffer && captureRustSourceSelection(buffer), selection = view?.state.selection;
+    const contextual = mode === "actions" ? contextualAction.current : undefined;
+    if (!buffer || !(rust || view && selection) || !session?.client || !session.ready || buffer.readonly || !rustSourceCanAcceptDraft(buffer)) {
+      setNotice("Choose writable source with a connected language provider, then prepare again."); return;
+    }
+    if (contextual && (contextual.buffer !== buffer || !contextual.current())) {
+      setNotice("The diagnostic location changed. Open its quick fixes again."); return;
+    }
+    const sourceRevision = buffer.sourceRevision, source = buffer.text, client = session.client;
+    const id = ++ticket.current, sources = workspaceSnapshots(buffers), path = buffer.file.path;
+    const roster = captureResourceRoster(buffers);
+    const offsets = rust ?? {
+      from: authoredOffset(view!.state, selection!.main.from), to: authoredOffset(view!.state, selection!.main.to),
+      head: authoredOffset(view!.state, selection!.main.head),
+    };
+    const selectionCurrent = () => rust ? rust.current() : editorForBuffer(buffer)?.view === view && view!.dom.isConnected &&
+      !view!.composing && authoredSource(view!.state) === source && view!.state.selection.eq(selection!);
+    const originCurrent = () => id === ticket.current && activeSource.current() === buffer &&
+      buffers.values.get(path) === buffer && buffer.file.path === path &&
+      buffer.sourceRevision === sourceRevision && buffer.text === source && selectionCurrent() && (!contextual || contextual.current()) &&
+      lookup(buffer).client === client && lookup(buffer).ready;
     const valid=()=>originCurrent()&&roster.current();
         const listed=new Map<string,FileNode>();const collect=(nodes:FileNode[])=>{for(const file of nodes){if(!file.dir)listed.set(file.path,file);collect(file.children??[]);}};collect(files);
     const acquire=async (path:string,requireWritable=true)=>{
@@ -249,19 +283,22 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
         };
     captured.current = { sources, references: [], current: valid,request:id,choices:[],resolve:action=>resolveCodeAction(client,action,session.uri),acquire }; setPlan(null); setChoices([]); setNotice("Preparing complete source changes…");
     try {
-      const uri = session.uri, position = utf16ToPosition(source, authoredOffset(view.state,selection.main.head));
+      const uri = session.uri, position = utf16ToPosition(source, offsets.head);
       const method = mode === "rename" ? "hick/rename" : mode === "format" ? "hick/formatting" : "textDocument/codeAction";
       const scope = sourceActionScope(mode);
       const params = {
         textDocument: {uri},
         ...(mode === "rename" ? {position, newName: name}
-          : mode === "format" ? {options: {tabSize: view.state.tabSize, insertSpaces: !/^\t/m.test(source)}}
+          : mode === "format" ? {options: {tabSize: view?.state.tabSize ?? 4, insertSpaces: !/^\t/m.test(source)}}
           : {
-            range: {
-              start: utf16ToPosition(source, scope ? 0 : authoredOffset(view.state, selection.main.from)),
-              end: utf16ToPosition(source, scope ? source.length : authoredOffset(view.state, selection.main.to)),
+            range: contextual?.range ?? {
+              start: utf16ToPosition(source, scope ? 0 : offsets.from),
+              end: utf16ToPosition(source, scope ? source.length : offsets.to),
             },
-            context: {diagnostics: [], ...(scope ? {only: [scope]} : {})},
+            context: {
+              diagnostics: contextual ? [contextual.diagnostic] : [],
+              ...(scope || contextual ? {only: [scope ?? "quickfix"]} : {}),
+            },
           }),
       };
       captured.current!.query=async()=>{const value=await client.request("textDocument/codeAction",params);return Array.isArray(value)?scopedProviderActions(value,mode):[];};
@@ -365,7 +402,7 @@ A fixed floating dialog uses the existing menu, restores editor focus when dismi
     {resource&&<section aria-label="Resource change preview"><strong>{resource.plan.title}</strong><p>{resource.patches.length} reviewed paths · saved sources and drafts</p><select aria-label="Resource preview source" value={file} onChange={event=>{setFile(Number(event.target.value));setPage(0);}}>{resource.patches.map((item,index)=><option key={item.path} value={index}>{item.path}</option>)}</select>
     {resource.patches.slice(file,file+1).map(item=><div key={item.path}><strong>Current draft</strong><pre>{item.before?.text.slice(page*16000,(page+1)*16000)??'Source absent'}</pre><strong>After draft</strong><pre>{item.after?.text.slice(page*16000,(page+1)*16000)??'Source absent'}</pre><strong>Current saved baseline</strong><pre>{resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.slice(page*16000,(page+1)*16000):'Source absent'}</pre><strong>After saved baseline</strong><pre>{resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.slice(page*16000,(page+1)*16000):'Source absent'}</pre><p>Text page {page+1} · 16,000 characters per side</p><button disabled={!page} title={!page ? "You’re on the first page." : undefined} onClick={()=>setPage(page-1)}>Previous text</button><button disabled={Math.max(item.before?.text.length??0,item.after?.text.length??0,resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.length:0,resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.length:0)<=(page+1)*16000} title={Math.max(item.before?.text.length??0,item.after?.text.length??0,resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.length:0,resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.length:0)<=(page+1)*16000 ? "You’re on the last page." : undefined} onClick={()=>setPage(page+1)}>Next text</button></div>)}
     <ResourceConsequencesView review={resource}/><button disabled={publishing} title={publishing ? "A reviewed resource change is being published." : undefined} onClick={()=>{void saveResources();}}>Save reviewed source resources</button></section>}
-    {choices.slice(actionPage * 100, (actionPage + 1) * 100).map((action, index) => <div key={index}><button onClick={() => {void choose(action);}}>{action.title}</button>{action.disabled && <small>{action.disabled.reason}</small>}</div>)}
+    {choices.slice(actionPage * 100, (actionPage + 1) * 100).map((action, index) => <div key={index}><button onClick={() => {void choose(action);}}>{action.title}</button>{action.isPreferred === true && <small>Preferred</small>}{action.disabled && <small>{action.disabled.reason}</small>}</div>)}
     {choices.length > 100 && <div><button disabled={!actionPage} title={!actionPage ? "You’re on the first page." : undefined} onClick={() => setActionPage(actionPage - 1)}>Previous actions</button><button disabled={(actionPage + 1) * 100 >= choices.length} title={(actionPage + 1) * 100 >= choices.length ? "You’re on the last page." : undefined} onClick={() => setActionPage(actionPage + 1)}>Next actions</button></div>}
     {plan && patch && <><p>{plan.title} · {plan.patches.length} source files</p>{mode === "rename" && <p>Reference targets: {new Set(captured.current?.references).size} files · project analysis scope not established</p>}<select aria-label="Preview source file" value={file} onChange={event => { setFile(Number(event.target.value)); setPage(0); }}>{plan.patches.map((patch, index) => <option key={patch.path} value={index}>{patch.path}</option>)}</select>
       <div><strong>Before · lines {selected * 100 + 1}–{Math.min(before.length, (selected + 1) * 100)}</strong><pre>{before.slice(selected * 100, (selected + 1) * 100).join("\n")}</pre><strong>After</strong><pre>{after.slice(selected * 100, (selected + 1) * 100).join("\n")}</pre></div>
@@ -401,13 +438,13 @@ import {EditorView} from '@codemirror/view';
 import {Buffer,Buffers} from './buffers';
 import {WorkspaceChanges,applyWorkspacePlan} from './WorkspaceChanges';
 import {WorkspaceChangeHistory} from './ChangePlan';
-import {requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
-const mocks=vi.hoisted(()=>({editor:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
+import {requestContextualAction,requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
+const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
 vi.mock('../api/client',()=>({api:{},request:(...args:unknown[])=>mocks.request(...args)}));
-vi.mock('./Document',()=>({editorForBuffer:mocks.editor}));
+vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true}));
 vi.mock('./WorkspaceLanguages',()=>({useWorkspaceLanguageLookup:()=>mocks.lookup,useWorkspaceOutlineReader:()=>mocks.outline,useWorkspaceSourcePreparation:()=>mocks.preparation}));
 let view:EditorView|undefined;
-afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();});
+afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();});
 const replacement={range:{start:{line:0,character:0},end:{line:0,character:3}},newText:'new'};
 function action(kind='source.fixAll.provider'){return {title:'Complete file fix',kind,data:{hickory_action:'fixture-held',hickory_sources:[{uri:'hick:///a.py',source_hash:'sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee'}]},edit:{changes:{'hick:///a.py':[replacement]}}};}
 function fixture(result:unknown){
@@ -480,6 +517,29 @@ it('does not renew cleanup authority after an edit and equal-byte Undo',async()=
 it('follows the original editor through Save metadata and a literal utility-like source name',async()=>{const {buffer,buffers}=fixture([action()]);await prepare();fireEvent.click(await screen.findByRole('button',{name:'Complete file fix'}));fireEvent.click(await screen.findByRole('button',{name:'Apply to source drafts'}));expect(buffer.text).toBe('new\n');buffer.base=buffer.text;buffer.hash='saved';buffer.saveGuard='confirmed-save';buffer.sourceRevision++;buffers.values.delete('a.py');buffer.file={path:'files',name:'files',dir:false};buffers.values.set('files',buffer);const replacement=new Buffer({path:'a.py',name:'a.py',dir:false},'new\n','base',()=>{});buffers.values.set('a.py',replacement);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(buffer.base).toBe('new\n');expect(replacement.text).toBe('new\n');act(()=>requestWorkspaceChange('redo'));expect(buffer.text).toBe('new\n');
  buffers.values.set('alias.py',buffer);act(()=>requestWorkspaceChange('undo'));await screen.findByText(/history no longer owns the original source editors/);expect(buffer.text).toBe('new\n');buffers.values.delete('alias.py');const foreign=new Buffer(buffer.file,buffer.text,buffer.hash,()=>{});buffers.values.set('files',foreign);act(()=>requestWorkspaceChange('undo'));expect(foreign.text).toBe('new\n');expect(buffer.text).toBe('new\n');buffers.values.set('files',buffer);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(foreign.text).toBe('new\n');expect(replacement.text).toBe('new\n');});
 
+it("keeps competing quick fixes and their preference tied to the diagnostic range", async () => {
+ const preferred = {...action("quickfix"), title:"Preferred fix", isPreferred:true};
+ const other = {...action("quickfix"), title:"Alternative fix"};
+ const {buffer,request} = fixture([other,preferred]);
+ const range = {start:{line:0,character:0},end:{line:0,character:3}};
+ const diagnostic = {range,message:"Replace old",data:{providerIdentity:7}};
+ let sourceCurrent = true;
+ mocks.editor.mockReturnValue(undefined);
+ mocks.rustSelection.mockReturnValue({from:2,to:2,head:2,current:()=>true});
+ act(()=>requestContextualAction({buffer,diagnostic,range,current:()=>sourceCurrent}));
+ fireEvent.click(screen.getByRole("button",{name:"Prepare provider actions"}));
+ await screen.findByRole("button",{name:"Preferred fix"});
+ expect(screen.getAllByRole("button").filter(button=>button.textContent?.endsWith("fix")).map(button=>button.textContent))
+   .toEqual(["Alternative fix","Preferred fix"]);
+ expect(screen.getByText("Preferred",{exact:true})).toBeTruthy();
+ expect(request).toHaveBeenCalledWith("textDocument/codeAction",{textDocument:{uri:"hick:///a.py"},range,
+   context:{diagnostics:[diagnostic],only:["quickfix"]}});
+ expect(buffer.text).toBe("old\n");
+ sourceCurrent = false;
+ fireEvent.click(screen.getByRole("button",{name:"Alternative fix"}));
+ await screen.findByText(/choices changed/);
+ expect(screen.queryByRole("button",{name:"Apply to source drafts"})).toBeNull();
+});
 it('reviews complete source cleanup without admitting positional or malformed families',async()=>{
  const {buffer,request}=fixture([action('source.organizeImports'),{title:'Single fix',kind:'quickfix'},{title:'Wrong family',kind:'sourceWrong'}]);act(()=>requestWorkspaceChange('sourceActions'));fireEvent.click(screen.getByRole('button',{name:'Prepare source actions'}));await screen.findByRole('button',{name:'Complete file fix'});expect(screen.queryByRole('button',{name:'Single fix'})).toBeNull();expect(screen.queryByRole('button',{name:'Wrong family'})).toBeNull();expect(request).toHaveBeenCalledWith('textDocument/codeAction',expect.objectContaining({range:{start:{line:0,character:0},end:{line:1,character:0}},context:{diagnostics:[],only:['source']}}));fireEvent.click(screen.getByRole('button',{name:'Complete file fix'}));await screen.findByRole('button',{name:'Apply to source drafts'});fireEvent.click(screen.getByRole('button',{name:'Apply to source drafts'}));expect(buffer.text).toBe('new\n');act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');
 });

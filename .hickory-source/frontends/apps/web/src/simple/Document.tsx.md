@@ -110,7 +110,7 @@ import { getStyleTags, tags as syntaxTags } from "@lezer/highlight";
 import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { completionKeymap, startCompletion } from "@codemirror/autocomplete";
 import { useSimpleLanguage, useHasWorkspaceLanguages } from "./WorkspaceLanguages";
-import { lspSupport, setLspDiagnostics, diagnosticRanges } from "../lsp/cmLsp";
+import { lspSupport, setLspDiagnostics, diagnosticRanges, hoverText } from "../lsp/cmLsp";
 import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel } from "../lsp/cmLspFeatures";
 import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
 import type { InlayHint } from "../lsp/client";
@@ -129,6 +129,9 @@ import {readCompletionAcceptance} from "../lsp/completionAcceptance";
 import { positionToUtf16, utf16ToPosition } from "../lsp/positions";
 import { sameDocumentUri,documentUri } from "../lsp/documentUri";
 import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
+import { renderHoverMarkdown } from "../lsp/hoverMarkdown";
+import type { LspDiagnostic } from "../lsp/client";
+import { requestContextualAction } from "./WorkspaceChangeEvents";
 import { Buffer } from "./buffers";
 import { hickLangReady, loadHickLang } from "../editor/hickLang";
 import { languageExtensions, languageFromPath, parserForLanguage } from "../editor/languages";
@@ -328,6 +331,27 @@ export function sourceEditorPosition(buffer: Buffer) {
   const view = editors.get(buffer)?.view;
   if (view) return utf16ToPosition(buffer.text, authoredOffset(view.state, view.state.selection.main.head));
 }
+export function captureRustSourceSelection(buffer: Buffer) {
+  const pane = currentRustSource(buffer);
+  if (!pane || pane.surface.isComposing()) return;
+  const { surface } = pane;
+  const { start, end, direction } = surface.selection();
+  const interaction = surface.interaction;
+  return {
+    from: start, to: end, head: direction === "backward" ? start : end,
+    current: () => {
+      if (currentRustSource(buffer) !== pane || surface.isComposing() || surface.interaction !== interaction) return false;
+      const selected = surface.selection();
+      return selected.start === start && selected.end === end && selected.direction === direction;
+    },
+  };
+}
+
+export function rustSourceCanAcceptDraft(buffer: Buffer) {
+  const pane = activeRustSources.get(buffer);
+  return !pane || currentRustSource(buffer) === pane && !pane.surface.isComposing() && !buffer.liveRoom;
+}
+
 export function sourceEditorActivity(buffer: Buffer): { readonly interaction: number } | undefined {
   const active = currentRustSource(buffer);
   if (active) return active.surface;
@@ -3103,7 +3127,181 @@ colour. Put hints after the existing source on their row to avoid shifting
 columns or covering code. A diagnostic needs current source evidence before
 it can mark a position.
 
+Hover uses the visible row hit test or the native caret with Shift-F1. Publish
+current diagnostics as soon as the reading opens. Enrich that reading with
+provider documentation only while its location is still current. Asking for a
+fix hands the original diagnostic and range to workspace review without changing
+the selection.
+
 <ui:copy id="simple-browser-rust-inline-language">
+type RustHoverReading = {
+  rect: NonNullable<ReturnType<RustSurface["caretRect"]>>;
+  maxHeight: number;
+  above: boolean;
+  text: string;
+  problems: LspDiagnostic[];
+  review?: (diagnostic: LspDiagnostic) => void;
+};
+
+function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const { client, ready, uri, diagnostics, diagnosticSource } = useSimpleLanguage(buffer);
+  const { text, sourceRevision, namespace } = buffer;
+  const path = buffer.file.path;
+  const latest = useRef({ diagnostics, diagnosticSource });
+  latest.current = { diagnostics, diagnosticSource };
+  const panel = useRef<HTMLDivElement>(null);
+  const dismiss = useRef<() => void>(() => {});
+  const [reading, setReading] = useState<RustHoverReading>();
+
+  useLayoutEffect(() => {
+    if (!client || !ready || !sameDocumentUri(uri, documentUri(path))) return;
+    const provider = client;
+    const { surface } = pane;
+    const { input, viewport } = surface;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let retired = false, ticket = 0;
+    let offset: number | undefined;
+    let keyboard = false;
+    let origin: ReturnType<RustSurface["selection"]> | undefined;
+
+    function clear() {
+      clearTimeout(timer);
+      ticket++;
+      offset = undefined;
+      origin = undefined;
+      keyboard = false;
+      setReading(undefined);
+    }
+    dismiss.current = clear;
+    const current = () => !retired && currentRustSource(buffer) === pane && !surface.isComposing() &&
+      buffer.sourceRevision === sourceRevision && buffer.file.path === path && buffer.namespace === namespace &&
+      !buffer.resourceDeleted;
+
+    function show(at: number, fromKeyboard: boolean) {
+      clearTimeout(timer);
+      offset = at;
+      keyboard = fromKeyboard;
+      const selection = surface.selection();
+      origin = selection;
+      const request = ++ticket;
+      const interaction = surface.interaction;
+      const valid = () => request === ticket && current() && selectionCurrent(selection) && surface.interaction === interaction;
+      timer = setTimeout(async () => {
+        if (!valid()) return;
+        const position = surface.positionAt(at), rect = surface.caretRect(at);
+        if (!position || !rect) { setReading(undefined); return; }
+        const reported = latest.current;
+        const problems = reported.diagnostics.filter(diagnostic => {
+          if ((diagnosticBoundSource(diagnostic) ?? reported.diagnosticSource) !== text) return false;
+          const start = surface.offsetAt(diagnostic.range.start), end = surface.offsetAt(diagnostic.range.end);
+          return start !== undefined && end !== undefined && start <= at && (at < end || at === start && start === end);
+        }).slice(0, 8);
+        const below = viewport.clientHeight - rect.y - rect.height;
+        const above = below < 180 && rect.y > below;
+        const review = !buffer.readonly && !buffer.liveRoom && provider.serverCapabilities?.codeActionProvider
+          ? (diagnostic: LspDiagnostic) => {
+            if (!current() || !selectionCurrent(selection) || surface.interaction !== interaction || buffer.readonly || buffer.liveRoom) return;
+            requestContextualAction({
+              buffer, diagnostic, range: diagnostic.range,
+              current: () => current() && selectionCurrent(selection) && surface.interaction === interaction,
+            });
+            clear();
+          } : undefined;
+        const base = { rect, above, maxHeight: Math.min(240, Math.max(0, above ? rect.y : below)), problems, review };
+        setReading(problems.length ? { ...base, text: "" } : undefined);
+        if (!provider.serverCapabilities?.hoverProvider) return;
+        const answer = await provider.hover(uri, position).catch(() => null);
+        if (!valid()) return;
+        const documentation = hoverText(answer?.contents).trim().slice(0, 16000);
+        if (documentation) setReading({ ...base, text: documentation });
+      }, fromKeyboard ? 0 : 280);
+    }
+    function move(event: PointerEvent) {
+      if (event.pointerType !== "mouse" || event.buttons || !current()) return;
+      const at = surface.sourceOffsetAtPoint(event.clientX, event.clientY);
+      if (at === undefined) clear();
+      else if (at !== offset) show(at, false);
+    }
+    function leave(event: PointerEvent | FocusEvent) {
+      if (event.relatedTarget instanceof Node && panel.current?.contains(event.relatedTarget)) return;
+      clear();
+    }
+    function selectionCurrent(expected: ReturnType<RustSurface["selection"]>) {
+      const selected = surface.selection();
+      return expected.start === selected.start && expected.end === selected.end && expected.direction === selected.direction;
+    }
+    function selectionChanged() {
+      if (origin && !selectionCurrent(origin)) clear();
+    }
+    function focusAction(event: KeyboardEvent) {
+      if (!keyboard || event.key !== "Tab" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+      const action = panel.current?.querySelector("button");
+      if (!action) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      action.focus();
+    }
+    function key(event: KeyboardEvent) {
+      if (event.key === "F1" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && current()) {
+        const position = surface.position();
+        const at = position && surface.offsetAt(position);
+        if (at !== undefined) {
+          event.preventDefault();
+          show(at, true);
+        }
+      } else if (event.key !== "Tab") clear();
+    }
+    const invalidators = ["input", "compositionstart", "pointerdown"];
+    for (const event of invalidators) input.addEventListener(event, clear);
+    viewport.addEventListener("pointermove", move);
+    viewport.addEventListener("pointerleave", leave);
+    viewport.addEventListener("scroll", clear);
+    input.addEventListener("blur", leave);
+    input.addEventListener("select", selectionChanged);
+    input.addEventListener("selectionchange", selectionChanged);
+    input.addEventListener("keydown", focusAction, true);
+    input.addEventListener("keydown", key);
+    const observer = new ResizeObserver(clear);
+    observer.observe(viewport);
+    return () => {
+      retired = true;
+      clear();
+      observer.disconnect();
+      for (const event of invalidators) input.removeEventListener(event, clear);
+      viewport.removeEventListener("pointermove", move);
+      viewport.removeEventListener("pointerleave", leave);
+      viewport.removeEventListener("scroll", clear);
+      input.removeEventListener("blur", leave);
+      input.removeEventListener("select", selectionChanged);
+      input.removeEventListener("selectionchange", selectionChanged);
+      input.removeEventListener("keydown", focusAction, true);
+      input.removeEventListener("keydown", key);
+    };
+  }, [buffer, pane, client, ready, uri, text, sourceRevision, namespace, path]);
+
+  if (!reading) return null;
+  const { rect, maxHeight, above, problems, review } = reading;
+  return <div className="cm-lsp-hover simple-rust-hover" ref={panel}
+    aria-label="Source information" role="region" data-above={above}
+    style={{ left: `min(${rect.x}px, max(0px, calc(100% - 340px)))`, top: above ? rect.y : rect.y + rect.height, maxHeight }}
+    onPointerLeave={event => { if (!panel.current?.contains(document.activeElement) && event.relatedTarget !== pane.surface.input) dismiss.current(); }}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) dismiss.current(); }}
+    onKeyDown={event => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      dismiss.current();
+      focusSourceEditor(buffer);
+    }}>
+    {problems.map((diagnostic, index) => <div key={index}>
+      <span className={diagnostic.severity === 1 ? "cm-lsp-hover-error" : diagnostic.severity === 2 ? "cm-lsp-hover-warn" : "cm-lsp-hover-note"}>
+        {diagnostic.message}{diagnostic.source ? ` (${diagnostic.source})` : ""}
+      </span>
+      {review && <button onPointerDown={event => event.preventDefault()} onClick={() => review(diagnostic)}>Review quick fixes</button>}
+    </div>)}
+    {reading.text && <div ref={node => { if (node) node.replaceChildren(renderHoverMarkdown(reading.text)); }} />}
+  </div>;
+}
+
 function RustInlineLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   const session = useSimpleLanguage(buffer);
   const { client, ready, uri, diagnostics, diagnosticSource } = session;
@@ -3409,6 +3607,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
       <div className="simple-rust-source-host" ref={host}>
         {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
         {active && <RustInlineLanguage buffer={buffer} pane={active} />}
+        {active && <RustHover buffer={buffer} pane={active} />}
         {active && <RustDelimiters buffer={buffer} pane={active} />}
         {active && <RustOccurrences buffer={buffer} pane={active} />}
         {active && <RustCaretLanguage buffer={buffer} pane={active} />}

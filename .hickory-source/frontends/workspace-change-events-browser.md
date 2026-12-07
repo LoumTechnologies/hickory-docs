@@ -5,7 +5,25 @@ For maintainers changing workspace services independently of the editor renderer
 
 Capabilities request a command or offer a source-bound proposal through one small event boundary. This module owns no editor, preview layout or history. Synchronous acceptance means that the existing controller prepared a reviewable preview; absent or refusing controllers return an explicit error. Source changes still require the preview’s guarded apply action.
 
+A diagnostic can pass its authored range and original provider context to the
+same review without moving the editor selection. The controller rechecks the
+origin before preparing and applying its result.
+
 <ui:copy id="workspace-change-browser-events">
+import type { LspDiagnostic } from "../lsp/client";
+import type { LspRange } from "../lsp/positions";
+import type { Buffer } from "./buffers";
+
+export type ContextualAction = {
+  buffer: Buffer;
+  diagnostic: LspDiagnostic;
+  range: LspRange;
+  current: () => boolean;
+};
+export function requestContextualAction(action: ContextualAction) {
+  window.dispatchEvent(new CustomEvent(workspaceChangeEventName, { detail: { kind: "contextualAction", action } }));
+}
+
 export type ChangeCommand = "rename" | "fixAll" | "sourceActions" | "organizeImports" | "actions" | "format" | "cleanup" | "entryMove" | "undo" | "redo";
 export const workspaceChangeEventName = "hickory:simple:workspace-change";
 export function requestWorkspaceChange(command:ChangeCommand){window.dispatchEvent(new CustomEvent(workspaceChangeEventName,{detail:command}));}

@@ -7,13 +7,13 @@ import {EditorView} from '@codemirror/view';
 import {Buffer,Buffers} from './buffers';
 import {WorkspaceChanges,applyWorkspacePlan} from './WorkspaceChanges';
 import {WorkspaceChangeHistory} from './ChangePlan';
-import {requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
-const mocks=vi.hoisted(()=>({editor:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
+import {requestContextualAction,requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
+const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
 vi.mock('../api/client',()=>({api:{},request:(...args:unknown[])=>mocks.request(...args)}));
-vi.mock('./Document',()=>({editorForBuffer:mocks.editor}));
+vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true}));
 vi.mock('./WorkspaceLanguages',()=>({useWorkspaceLanguageLookup:()=>mocks.lookup,useWorkspaceOutlineReader:()=>mocks.outline,useWorkspaceSourcePreparation:()=>mocks.preparation}));
 let view:EditorView|undefined;
-afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();});
+afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();});
 const replacement={range:{start:{line:0,character:0},end:{line:0,character:3}},newText:'new'};
 function action(kind='source.fixAll.provider'){return {title:'Complete file fix',kind,data:{hickory_action:'fixture-held',hickory_sources:[{uri:'hick:///a.py',source_hash:'sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee'}]},edit:{changes:{'hick:///a.py':[replacement]}}};}
 function fixture(result:unknown){
@@ -86,6 +86,29 @@ it('does not renew cleanup authority after an edit and equal-byte Undo',async()=
 it('follows the original editor through Save metadata and a literal utility-like source name',async()=>{const {buffer,buffers}=fixture([action()]);await prepare();fireEvent.click(await screen.findByRole('button',{name:'Complete file fix'}));fireEvent.click(await screen.findByRole('button',{name:'Apply to source drafts'}));expect(buffer.text).toBe('new\n');buffer.base=buffer.text;buffer.hash='saved';buffer.saveGuard='confirmed-save';buffer.sourceRevision++;buffers.values.delete('a.py');buffer.file={path:'files',name:'files',dir:false};buffers.values.set('files',buffer);const replacement=new Buffer({path:'a.py',name:'a.py',dir:false},'new\n','base',()=>{});buffers.values.set('a.py',replacement);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(buffer.base).toBe('new\n');expect(replacement.text).toBe('new\n');act(()=>requestWorkspaceChange('redo'));expect(buffer.text).toBe('new\n');
  buffers.values.set('alias.py',buffer);act(()=>requestWorkspaceChange('undo'));await screen.findByText(/history no longer owns the original source editors/);expect(buffer.text).toBe('new\n');buffers.values.delete('alias.py');const foreign=new Buffer(buffer.file,buffer.text,buffer.hash,()=>{});buffers.values.set('files',foreign);act(()=>requestWorkspaceChange('undo'));expect(foreign.text).toBe('new\n');expect(buffer.text).toBe('new\n');buffers.values.set('files',buffer);act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');expect(foreign.text).toBe('new\n');expect(replacement.text).toBe('new\n');});
 
+it("keeps competing quick fixes and their preference tied to the diagnostic range", async () => {
+ const preferred = {...action("quickfix"), title:"Preferred fix", isPreferred:true};
+ const other = {...action("quickfix"), title:"Alternative fix"};
+ const {buffer,request} = fixture([other,preferred]);
+ const range = {start:{line:0,character:0},end:{line:0,character:3}};
+ const diagnostic = {range,message:"Replace old",data:{providerIdentity:7}};
+ let sourceCurrent = true;
+ mocks.editor.mockReturnValue(undefined);
+ mocks.rustSelection.mockReturnValue({from:2,to:2,head:2,current:()=>true});
+ act(()=>requestContextualAction({buffer,diagnostic,range,current:()=>sourceCurrent}));
+ fireEvent.click(screen.getByRole("button",{name:"Prepare provider actions"}));
+ await screen.findByRole("button",{name:"Preferred fix"});
+ expect(screen.getAllByRole("button").filter(button=>button.textContent?.endsWith("fix")).map(button=>button.textContent))
+   .toEqual(["Alternative fix","Preferred fix"]);
+ expect(screen.getByText("Preferred",{exact:true})).toBeTruthy();
+ expect(request).toHaveBeenCalledWith("textDocument/codeAction",{textDocument:{uri:"hick:///a.py"},range,
+   context:{diagnostics:[diagnostic],only:["quickfix"]}});
+ expect(buffer.text).toBe("old\n");
+ sourceCurrent = false;
+ fireEvent.click(screen.getByRole("button",{name:"Alternative fix"}));
+ await screen.findByText(/choices changed/);
+ expect(screen.queryByRole("button",{name:"Apply to source drafts"})).toBeNull();
+});
 it('reviews complete source cleanup without admitting positional or malformed families',async()=>{
  const {buffer,request}=fixture([action('source.organizeImports'),{title:'Single fix',kind:'quickfix'},{title:'Wrong family',kind:'sourceWrong'}]);act(()=>requestWorkspaceChange('sourceActions'));fireEvent.click(screen.getByRole('button',{name:'Prepare source actions'}));await screen.findByRole('button',{name:'Complete file fix'});expect(screen.queryByRole('button',{name:'Single fix'})).toBeNull();expect(screen.queryByRole('button',{name:'Wrong family'})).toBeNull();expect(request).toHaveBeenCalledWith('textDocument/codeAction',expect.objectContaining({range:{start:{line:0,character:0},end:{line:1,character:0}},context:{diagnostics:[],only:['source']}}));fireEvent.click(screen.getByRole('button',{name:'Complete file fix'}));await screen.findByRole('button',{name:'Apply to source drafts'});fireEvent.click(screen.getByRole('button',{name:'Apply to source drafts'}));expect(buffer.text).toBe('new\n');act(()=>requestWorkspaceChange('undo'));expect(buffer.text).toBe('old\n');
 });

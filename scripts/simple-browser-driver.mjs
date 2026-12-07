@@ -259,6 +259,104 @@ try {
           value = await state();
           break;
         }
+        case "rust-hover": {
+          let releaseHover, holdHover = true;
+          const decode = message => typeof message !== "string" && message[0] === 2
+            ? JSON.parse(message.subarray(1).toString()) : undefined;
+          await page.routeWebSocket(/.*/, route => {
+            const server = route.connectToServer(), reads = new Set();
+            route.onMessage(message => {
+              const frame = decode(message);
+              if (frame?.method === "textDocument/hover") reads.add(frame.id);
+              server.send(message);
+            });
+            server.onMessage(message => {
+              const frame = decode(message);
+              if (frame && reads.delete(frame.id) && holdHover && frame.result) {
+                holdHover = false;
+                releaseHover = () => route.send(message);
+              } else route.send(message);
+            });
+          });
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await observeRustEditor();
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(field).toHaveValue(request.source);
+          const original = await field.elementHandle();
+          const select = at => field.evaluate((input, offset) => {
+            input.focus();
+            input.setSelectionRange(offset, offset);
+            input.dispatchEvent(new Event("select"));
+          }, at);
+          const state = () => field.evaluate(input => {
+            const viewport = input.closest(".rust-editor");
+            return { range: [input.selectionStart, input.selectionEnd], focus: input === document.activeElement,
+              width: viewport.clientWidth, height: viewport.clientHeight, top: viewport.scrollTop };
+          });
+          const hover = page.getByRole("region", { name: "Source information" });
+          const preview = page.getByRole("dialog", { name: "Workspace change preview" });
+          const first = request.source.indexOf("}", request.source.indexOf("return box.value"));
+          const second = request.source.indexOf("}", request.source.indexOf("return box.count"));
+          const mark = offset => page.locator(`.simple-rust-diagnostic[data-start="${offset}"]`).first();
+          await expect(mark(first)).toBeVisible({ timeout: 20_000 });
+          await expect(mark(second)).toBeVisible();
+          const symbol = request.source.indexOf("int value") + 5;
+          await select(symbol);
+          const baseline = await state();
+          await field.press("Shift+F1");
+          await expect.poll(() => !!releaseHover).toBe(true);
+          await select(first);
+          releaseHover();
+          await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await expect(hover).toHaveCount(0);
+
+          await select(symbol);
+          await field.press("Shift+F1");
+          await expect(hover).toContainText("The value in cents.");
+          expect(await state()).toEqual(baseline);
+          await field.press("Escape");
+          const at = await mark(first).boundingBox();
+          await page.mouse.move(at.x + at.width / 4, at.y + at.height / 2);
+          await expect(hover).toContainText("after return statement");
+          expect(await state()).toEqual(baseline);
+          await hover.getByRole("button", { name: "Review quick fixes" }).click();
+          await preview.getByRole("button", { name: "Prepare provider actions" }).click();
+          await expect(preview.getByText("Preferred", { exact: true })).toBeVisible();
+          await preview.getByRole("button", { name: "insert ';'", exact: true }).click();
+          await expect(preview.getByRole("button", { name: "Apply to source drafts" })).toBeVisible();
+          await expect(field).toHaveValue(request.source);
+          await preview.getByRole("button", { name: "Apply to source drafts" }).click();
+          const draft = request.source.replace("return box.value", "return box.value;");
+          await expect(field).toHaveValue(draft);
+          await preview.getByRole("button", { name: "Close change preview" }).click();
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          await expect(mark(first)).toHaveCount(0);
+          await expect(mark(second + 1)).toBeVisible();
+          expect(await state()).toEqual(baseline);
+
+          await select(second + 1);
+          await field.press("Shift+F1");
+          await expect(hover).toContainText("after return statement");
+          await field.press("Tab");
+          await expect(hover.getByRole("button", { name: "Review quick fixes" })).toBeFocused();
+          await page.keyboard.press("Enter");
+          await preview.getByRole("button", { name: "Prepare provider actions" }).click();
+          await preview.getByRole("button", { name: "insert ';'", exact: true }).click();
+          const apply = preview.getByRole("button", { name: "Apply to source drafts" });
+          await expect(apply).toBeVisible();
+          await select(0);
+          await page.keyboard.insertText("// draft\n");
+          await apply.click();
+          await expect(preview.getByRole("status")).toContainText("changed");
+          await expect(field).toHaveValue("// draft\n" + draft);
+          value = { provider: "clangd", delayedHoverRetired: true, firstFix: "insert missing semicolon", preferred: true,
+            subsequentFixRefused: true, editorRetained: true, before: request.source, after: "// draft\n" + draft };
+          break;
+        }
         case "rust-inline-reading": {
           let held, holding = true;
           const decode = message => typeof message !== "string" && message[0] === 2

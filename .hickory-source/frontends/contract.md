@@ -4227,6 +4227,20 @@ Wheel input retains its document recipient across successive gestures while the 
 
 Every document has an interactive fixed-width minimap. Language services attach independently after readable text. Browser, Apple and Android use the existing engine LSP channel for semantic colors and completions. Native **Edit → Language tools** (Ctrl-Space) exposes diagnostics, hover, signatures and inlay information. Source, selection and connection guards reject obsolete replies. Native diagnostics without a matching version remain readable messages without navigation positions. Unsupported capabilities fail independently. Edits retain semantic colors on unchanged regions while background refresh runs; native UTF-16 caches resize a token containing a single-line edit and discard spans crossed by a replacement. Pending, null and failed semantic reads do not blank the cache. Cached language-tool results remain readable, but stale diagnostic navigation and completion edits are disabled and still guarded at application time. Fresh replies replace only their own capability. The browser already maps semantic decorations through editor transactions. Code-model bulk indexing can supply compiler facts for static TypeScript exports, but is not a cross-language replacement for this live LSP cache. Later completion and semantic-change extensions below provide retained resolution, import edits, navigation, rename and code actions. Snippet field interaction remains required.
 
+The Rust-backed Simple Browser source editor reads documentation and
+current diagnostics under a mouse pointer or at the caret with Shift-F1.
+From a keyboard-opened reading, Tab reaches its quick-fix action. Review
+keeps the provider's choice order and marks its preferred fix. An explicit
+Apply updates source drafts through the existing workspace change preview.
+The Chromium witness with Apple clangd 21 holds the documentation for
+`Box::value` while the caret moves, then reads it at the correct caret. It
+uses two missing return semicolons to verify an anchored pointer diagnostic,
+a keyboard diagnostic, a preferred fix, an unchanged selection and viewport,
+retained textarea identity and refusal after a second proposal becomes stale.
+The first semicolon enters the draft and the saved C++ file retains its
+original bytes. This witness covers a plain C++ file in the Rust browser
+variant. The controller witness covers competing choices.
+
 All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.

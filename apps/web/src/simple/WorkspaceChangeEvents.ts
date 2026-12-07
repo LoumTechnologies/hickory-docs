@@ -1,3 +1,17 @@
+import type { LspDiagnostic } from "../lsp/client";
+import type { LspRange } from "../lsp/positions";
+import type { Buffer } from "./buffers";
+
+export type ContextualAction = {
+  buffer: Buffer;
+  diagnostic: LspDiagnostic;
+  range: LspRange;
+  current: () => boolean;
+};
+export function requestContextualAction(action: ContextualAction) {
+  window.dispatchEvent(new CustomEvent(workspaceChangeEventName, { detail: { kind: "contextualAction", action } }));
+}
+
 export type ChangeCommand = "rename" | "fixAll" | "sourceActions" | "organizeImports" | "actions" | "format" | "cleanup" | "entryMove" | "undo" | "redo";
 export const workspaceChangeEventName = "hickory:simple:workspace-change";
 export function requestWorkspaceChange(command:ChangeCommand){window.dispatchEvent(new CustomEvent(workspaceChangeEventName,{detail:command}));}
