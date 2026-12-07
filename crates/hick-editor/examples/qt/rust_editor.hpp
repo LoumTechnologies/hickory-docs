@@ -57,6 +57,11 @@ public:
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
     struct WorkspaceCaret { std::size_t offset; QRect rect; };
     std::optional<WorkspaceCaret> workspaceCaret() const;
+    struct Occurrence { HickEditorRange range; int kind; };
+    bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
+    void clearWorkspaceOccurrences();
+    std::optional<std::size_t> workspaceOccurrence(bool forward) const;
+    bool moveToWorkspaceOccurrence(bool forward);
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
         const std::vector<HickEditorLinkedField>& fields = {});
@@ -218,6 +223,7 @@ private:
     Linked linked_;
     bool replay(bool backward);
     void refreshStyles();
+    void refreshOccurrences();
     void scheduleBlocks();
     void refreshBlocks();
     void clearBlocks(bool reflow = false);
@@ -255,6 +261,9 @@ private:
     std::function<void(WorkspaceEdit)> workspaceEdit_;
     std::size_t workspaceGeneration_ = 0;
     std::shared_ptr<const SourceStyles> sourceStyles_;
+    SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
+    std::vector<Occurrence> occurrences_;
+    std::size_t occurrenceCaret_ = 0;
     std::unique_ptr<StyleHighlighter> highlighter_;
     struct ProjectedBlock {
         SourceBlock source;

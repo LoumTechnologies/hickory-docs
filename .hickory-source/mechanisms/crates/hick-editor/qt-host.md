@@ -72,6 +72,11 @@ public:
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
     struct WorkspaceCaret { std::size_t offset; QRect rect; };
     std::optional<WorkspaceCaret> workspaceCaret() const;
+    struct Occurrence { HickEditorRange range; int kind; };
+    bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
+    void clearWorkspaceOccurrences();
+    std::optional<std::size_t> workspaceOccurrence(bool forward) const;
+    bool moveToWorkspaceOccurrence(bool forward);
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
         const std::vector<HickEditorLinkedField>& fields = {});
@@ -233,6 +238,7 @@ private:
     Linked linked_;
     bool replay(bool backward);
     void refreshStyles();
+    void refreshOccurrences();
     void scheduleBlocks();
     void refreshBlocks();
     void clearBlocks(bool reflow = false);
@@ -270,6 +276,9 @@ private:
     std::function<void(WorkspaceEdit)> workspaceEdit_;
     std::size_t workspaceGeneration_ = 0;
     std::shared_ptr<const SourceStyles> sourceStyles_;
+    SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
+    std::vector<Occurrence> occurrences_;
+    std::size_t occurrenceCaret_ = 0;
     std::unique_ptr<StyleHighlighter> highlighter_;
     struct ProjectedBlock {
         SourceBlock source;
@@ -415,6 +424,10 @@ An active completion field sends committed input to Rust before publishing
 the edit. Rust returns the replacements and their new source ranges. Qt
 projects every mirror together and records the field selection with the
 batch. Uncommitted input stays in the native control.
+
+Occurrence marks use QTextEdit extra selections bound to the retained
+source and caret. Qt paints them over the projected text and keeps the
+actual selection, syntax formatting and history intact.
 
 <qthost:copy id="editor-qt-edit-span">
 #include "rust_editor.hpp"
@@ -1401,6 +1414,13 @@ void Editor::mount() {
     connect(control_, &QPlainTextEdit::updateRequest, this, &Editor::scheduleBlocks);
     connect(control_, &QPlainTextEdit::cursorPositionChanged, this, &Editor::scheduleBlocks);
     connect(control_, &QPlainTextEdit::selectionChanged, this, &Editor::scheduleBlocks);
+    const auto verifyOccurrenceCaret = [this] {
+        if (installing_ || occurrences_.empty()) return;
+        const auto selected = selection();
+        if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) clearWorkspaceOccurrences();
+    };
+    connect(control_, &QPlainTextEdit::cursorPositionChanged, this, verifyOccurrenceCaret);
+    connect(control_, &QPlainTextEdit::selectionChanged, this, verifyOccurrenceCaret);
     resizeRange();
     install(0, {0, 0}, true);
 }
@@ -1493,6 +1513,94 @@ void Editor::refreshStyles() {
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     QScopedValueRollback guard(installing_, true);
     highlighter_->rehighlight();
+}
+
+bool Editor::setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret,
+                                     std::vector<Occurrence> marks) {
+    const auto native = workspaceCaret();
+    if (!native || native->offset != caret || marks.size() > 4000 ||
+        !hick_editor_snapshot_matches(source, snapshot_.get())) return false;
+    for (const auto& [range, kind] : marks) {
+        std::size_t line = 0;
+        if (range.start >= range.end || kind < 1 || kind > 3 ||
+            hick_editor_line_at(source, range.start, &line) != HICK_EDITOR_OK ||
+            hick_editor_line_at(source, range.end, &line) != HICK_EDITOR_OK ||
+            splitsCrlf(range.start) || splitsCrlf(range.end)) return false;
+    }
+    if (marks.empty()) {
+        clearWorkspaceOccurrences();
+        return true;
+    }
+    std::stable_sort(marks.begin(), marks.end(), [](const Occurrence& left, const Occurrence& right) {
+        return left.range.start < right.range.start;
+    });
+    occurrenceSource_ = captureSource();
+    occurrenceCaret_ = caret;
+    occurrences_ = std::move(marks);
+    refreshOccurrences();
+    return true;
+}
+
+void Editor::clearWorkspaceOccurrences() {
+    if (occurrences_.empty()) return;
+    occurrences_.clear();
+    occurrenceSource_.reset();
+    control_->setExtraSelections({});
+}
+
+void Editor::refreshOccurrences() {
+    if (occurrences_.empty()) return;
+    if (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get())) {
+        clearWorkspaceOccurrences();
+        return;
+    }
+    QList<QTextEdit::ExtraSelection> projected;
+    const auto selected = selection();
+    if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) {
+        clearWorkspaceOccurrences();
+        return;
+    }
+    const auto start = window_.start;
+    const auto end = window_.source(window_.text.size());
+    for (const auto& [range, kind] : occurrences_) {
+        if (range.end <= start) continue;
+        if (range.start >= end) break;
+        const auto from = window_.local(std::max(start, range.start));
+        const auto to = window_.local(std::min(end, range.end), true);
+        if (!from || !to || *to <= *from) continue;
+        QTextCursor cursor(control_->document());
+        cursor.setPosition(*from);
+        cursor.setPosition(*to, QTextCursor::KeepAnchor);
+        auto color = kind == 3 ? QColor(190, 125, 55) : control_->palette().color(QPalette::Highlight);
+        color.setAlpha(kind == 1 ? 40 : 65);
+        QTextCharFormat format;
+        format.setBackground(color);
+        projected.push_back({cursor, format});
+    }
+    control_->setExtraSelections(projected);
+}
+
+std::optional<std::size_t> Editor::workspaceOccurrence(bool forward) const {
+    const auto native = workspaceCaret();
+    if (!native || native->offset != occurrenceCaret_ ||
+        !hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get())) return std::nullopt;
+    std::optional<std::size_t> wrap, previous;
+    for (const auto& mark : occurrences_) {
+        const auto& range = mark.range;
+        if (range.start <= occurrenceCaret_ && occurrenceCaret_ < range.end) continue;
+        if (forward && range.start > occurrenceCaret_) return range.start;
+        if (!wrap || !forward) wrap = range.start;
+        if (range.start < occurrenceCaret_) previous = range.start;
+    }
+    return !forward && previous ? previous : wrap;
+}
+
+bool Editor::moveToWorkspaceOccurrence(bool forward) {
+    const auto target = workspaceOccurrence(forward);
+    if (!target) return false;
+    clearWorkspaceOccurrences();
+    installNearSelection({*target, *target});
+    return true;
 }
 
 bool Editor::setSourceBlocks(const HickEditorSnapshot* source, std::vector<SourceBlock> blocks) {
@@ -2528,6 +2636,7 @@ void Editor::panHorizontal(int column, Selection selected) {
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
+        refreshOccurrences();
     }
     if (const auto local = window_.local(origin)) {
         QTextCursor cursor(control_->document());
@@ -2583,6 +2692,7 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
+        refreshOccurrences();
     }
     auto nativeTop = top - window_.first;
     if (!window_.seams.empty()) {
@@ -2925,6 +3035,7 @@ void Editor::commit(int offset, int removed, int added) {
     }
     const auto next = nativeWindowText();
     if (next == window_.text) return;
+    clearWorkspaceOccurrences();
     if (parked_) {
         // A native insertion path may bypass keyboard and menu dispatch. It
         // cannot commit a local substitution for a selection outside the window.
@@ -4376,6 +4487,61 @@ void verifyWorkspaceLinkedFields() {
     require(QTest::qWaitFor([&] { return reported.size() == 6; }) && reported[3].batch.size() == 2 &&
             reported[3].caret == 7, "The workspace did not receive one native mirror batch.");
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
+}
+
+void verifyWorkspaceOccurrences() {
+    const auto text = QStringLiteral("# 🐝\r\nvalue = 1\r\nprint(value)\r\nvalue = 2\r\n");
+    const auto first = std::size_t(text.indexOf(QStringLiteral("value")));
+    const auto last = std::size_t(text.lastIndexOf(QStringLiteral("value")));
+    const auto read = std::size_t(text.indexOf(QStringLiteral("value"), qsizetype(first + 1)));
+    const std::vector<Editor::Occurrence> marks{{{first, first + 5}, 3}, {{read, read + 5}, 2}, {{last, last + 5}, 3}};
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(first + 2), "Occurrence caret could not be revealed.");
+    require(QTest::qWaitFor([&] { return editor.workspaceCaret().has_value(); }), "Occurrence caret did not gain focus.");
+    const auto source = editor.captureSource();
+    const auto geometry = input->geometry();
+    const auto top = editor.documentScrollBar()->value();
+    require(editor.setWorkspaceOccurrences(source.get(), first + 2, marks), "Valid occurrence reading was refused.");
+    const auto extra = input->extraSelections();
+    require(extra.size() == 3 && extra[0].cursor.selectionStart() == int(first - 1) &&
+            extra[1].cursor.selectionStart() == int(read - 2) && extra[2].cursor.selectionStart() == int(last - 3) &&
+            std::all_of(extra.begin(), extra.end(), [](const auto& entry) { return entry.cursor.selectedText() == QStringLiteral("value"); }) &&
+            extra[0].format.background() != extra[1].format.background(), "Projected marks missed exact read or write ranges.");
+    require(editor.sourceSelection().caret == first + 2 && input->geometry() == geometry &&
+            editor.documentScrollBar()->value() == top && !editor.canUndo(), "Occurrence reading changed editor state.");
+    require(editor.workspaceOccurrence(true) == read && editor.workspaceOccurrence(false) == last &&
+            editor.moveToWorkspaceOccurrence(true) && editor.sourceSelection().caret == read &&
+            input->extraSelections().isEmpty(), "Occurrence navigation did not retire the old projection.");
+    require(!editor.setWorkspaceOccurrences(source.get(), first + 2, marks) &&
+            !editor.setWorkspaceOccurrences(source.get(), read, {{{3, 4}, 2}}), "Old caret or split scalar reading was accepted.");
+    QTest::keyClick(input, Qt::Key_X);
+    require(editor.reveal(read) && !editor.setWorkspaceOccurrences(source.get(), read, marks),
+            "A retired source revision restored marks.");
+
+    const auto longSource = QByteArray("value = 1\r\n") + QByteArray("pass\r\n").repeated(140) + "print(value)\r\n";
+    const auto distant = std::size_t(longSource.lastIndexOf("value"));
+    Editor scrollable(longSource);
+    scrollable.resize(620, 260);
+    scrollable.show();
+    scrollable.activateWindow();
+    scrollable.textControl()->setFocus();
+    require(scrollable.reveal(2) && QTest::qWaitFor([&] { return scrollable.workspaceCaret().has_value(); }),
+            "Offscreen occurrence fixture did not gain focus.");
+    const auto longSnapshot = scrollable.captureSource();
+    require(scrollable.setWorkspaceOccurrences(longSnapshot.get(), 2, {{{0, 5}, 3}, {{distant, distant + 5}, 2}}),
+            "Occurrence reading with a distant match was refused.");
+    auto* bar = scrollable.documentScrollBar();
+    bar->setValue(bar->maximum());
+    const auto visible = scrollable.textControl()->extraSelections();
+    require(visible.size() == 1 && visible.first().cursor.selectedText() == QStringLiteral("value") &&
+            visible.first().format.background() == extra[1].format.background() && scrollable.sourceSelection().caret == 2,
+            "Scrolling did not reproject the distant occurrence with its original caret.");
+    std::puts("Verified Qt occurrence paint, exact UTF-16 projection, navigation, and stale replies.");
 }
 
 void verifyFind(const QByteArray& blazor) {
@@ -8194,6 +8360,10 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
+            verifyWorkspaceOccurrences();
             return 0;
         }
 #ifdef HICK_EDITOR_QT_ROOMS

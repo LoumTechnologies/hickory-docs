@@ -35,7 +35,7 @@ import { validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validat
 import changeCases from "../../../simple-contract/change-plan-cases.json";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import * as reviews from "../lib/reviews";
-import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem } from "./Intelligence";
+import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences } from "./Intelligence";
 import { openLocation, revealLine as queueReveal, claimReveal, claimRevealPosition, resetReveals } from "../lib/revealLine";
 import { useWorkspaceLsp } from "../lsp/useLsp";
 import { LspClient } from "../lsp/client";
@@ -1497,6 +1497,16 @@ describe("simple semantic navigation", () => {
     for (const uri of ["hick:/main.py", "hick:///a?", "file:///etc/passwd", "hick-output:///main.py", "hick://host/main.py", "hick:///../secret", "hick:///%2e%2e/secret", "hick:///a%5Cb", "hick:///a%00b", "hick:///a?context=old", "hick:///a#old"]) expect(semanticPath(uri), uri).toBeNull();
     const location = { uri: "hick:///a.py", range: { start: { line: 2, character: 4 }, end: { line: 2, character: 4 } } };
     expect(semanticLocations([location, location, { ...location, range: { ...location.range, start: { line: -1, character: 0 } } }])).toEqual([location]);
+  });
+  it("projects exact provider occurrences without admitting split UTF-16 boundaries", () => {
+    const source = "#🐝\r\nvalue=1\r\nuse(value)\r\n";
+    const mark = (line: number, from: number, to: number, kind?: number) => ({
+      range: { start: { line, character: from }, end: { line, character: to } }, kind,
+    });
+    expect(sourceOccurrences(source, [
+      mark(2, 4, 9, 2), mark(1, 0, 5), mark(1, 0, 5, 3),
+      mark(0, 2, 3), mark(0, 3, 4), mark(12, 0, 1), mark(2, 9, 4),
+    ])).toEqual([{ from: 5, to: 10, kind: 3 }, { from: 18, to: 23, kind: 2 }]);
   });
   it("queries the real bridge protocol and refuses obsolete locations without replacing the editor", async () => {
     // Contract: .hickory-source/frontends/contract.md

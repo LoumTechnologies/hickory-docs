@@ -592,10 +592,28 @@ public slots:
         if (pane == panes.end() || content.size() > 1024 * 1024 || !currentCaret(*pane, revision, sequence)) return;
         const auto reading = QJsonDocument::fromJson(content.toUtf8());
         if (!reading.isObject()) return;
+        const auto packet = reading.object();
+        const auto occurrences = packet.value(QStringLiteral("occurrences"));
+        if (occurrences.isArray()) {
+            const auto ranges = occurrences.toArray();
+            if (ranges.size() > 4000) return;
+            std::vector<hick_editor::Editor::Occurrence> marks;
+            marks.reserve(std::size_t(ranges.size()));
+            for (const auto& entry : ranges) {
+                const auto range = entry.toObject();
+                const auto from = range.value(QStringLiteral("from")).toInteger(-1);
+                const auto to = range.value(QStringLiteral("to")).toInteger(-1);
+                const auto kind = range.value(QStringLiteral("kind")).toInt(-1);
+                if (from < 0 || to <= from) return;
+                marks.push_back({{std::size_t(from), std::size_t(to)}, kind});
+            }
+            if (!pane->editor->setWorkspaceOccurrences(pane->delivered.get(), *pane->languageCaret, std::move(marks))) return;
+            if (!packet.contains(QStringLiteral("rows"))) return;
+        }
         if (!pane->popup) pane->popup = new CaretLanguagePopup(pane->editor, [this, id](int index) {
             if (auto current = panes.find(id); current != panes.end()) chooseCaretRow(id, *current, index, true);
         });
-        pane->popup->present(reading.object());
+        pane->popup->present(packet);
         placeCaretPopup(*pane);
     }
 
@@ -759,6 +777,7 @@ private:
 
     void dismissCaret(const QString &id, Pane &pane)
     {
+        pane.editor->clearWorkspaceOccurrences();
         if (pane.popup) pane.popup->hide();
         if (!pane.languageCaret) return;
         pane.languageCaret.reset();
@@ -772,6 +791,7 @@ private:
         const auto caret = nativeCaret(pane);
         if (!caret) { dismissCaret(id, pane); return; }
         if (pane.languageRevision == pane.revision && pane.languageCaret == caret->offset && reason == QStringLiteral("caret")) return;
+        pane.editor->clearWorkspaceOccurrences();
         if (pane.popup) {
             pane.popup->present({});
             pane.popup->hide();
@@ -808,12 +828,22 @@ private:
     {
         if (!pane.languageEnabled) return false;
         const auto modifiers = key->modifiers() & ~Qt::KeypadModifier;
-        if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Space) {
+        if (modifiers == (Qt::ControlModifier | Qt::AltModifier) && (key->key() == Qt::Key_Up || key->key() == Qt::Key_Down)) {
+            const bool forward = key->key() == Qt::Key_Down;
+            if (!pane.editor->workspaceOccurrence(forward)) return false;
+            if (pressed && pane.editor->moveToWorkspaceOccurrence(forward)) {
+                dismissCaret(id, pane);
+                queueSelection(id, pane.editor);
+            }
+        } else if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Space) {
             if (pane.editor->textControl()->isReadOnly() || !nativeCaret(pane)) return false;
             if (pressed) reportCaret(id, pane, QStringLiteral("explicit"));
         } else if (modifiers == Qt::NoModifier && key->key() == Qt::Key_Escape &&
                    (pane.offerRequested || (pane.popup && pane.popup->isVisible()))) {
-            if (pressed) dismissCaret(id, pane);
+            if (pressed) {
+                dismissCaret(id, pane);
+                queueSelection(id, pane.editor);
+            }
         } else if (pressed && (modifiers == Qt::NoModifier || modifiers == Qt::ShiftModifier) &&
                    key->count() == 1 && commitCaretCharacter(id, pane, key->text())) {
             // The prepared batch already contains the key's input.

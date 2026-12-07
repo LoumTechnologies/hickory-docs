@@ -1162,6 +1162,11 @@ snapshot and previews the complete edit. While RichEdit delivers a text
 change, defer the projection of the new window until that callback
 finishes. The workspace receives one batch for all mirrored replacements.
 
+Occurrence marks live with the source snapshot that supplied their
+positions. Paint the visible ranges using RichEdit's character coordinates
+without changing its selection or character formatting. The same source
+ranges drive occurrence navigation even when the destination is offscreen.
+
 <winhost:copy id="editor-windows-mount">
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -1180,6 +1185,9 @@ public sealed class HickoryEditor : UserControl
     private readonly EditorBuffer buffer;
     private readonly EditHistory history = new();
     private LinkedState? linked;
+    private Occurrence[] occurrences = [];
+    private EditorBuffer.Snapshot? occurrenceSource;
+    private long occurrenceCaret;
     private EditorBuffer.Snapshot snapshot;
     private readonly NativeText input;
     private readonly VScrollBar scroll = new() { Dock = DockStyle.Right };
@@ -1349,6 +1357,55 @@ public sealed class HickoryEditor : UserControl
     }
 
     public void FocusWorkspaceSource() => input.Focus();
+
+    public readonly record struct Occurrence(long From, long To, int Kind);
+
+    public bool SetWorkspaceOccurrences(long revision, long caret, Occurrence[] marks)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceCaret()?.Offset != caret ||
+            marks.Length > 4000 || marks.Any(mark => mark.To <= mark.From || mark.Kind is < 1 or > 3 ||
+                snapshot.LineAt(mark.From) is null || snapshot.LineAt(mark.To) is null ||
+                snapshot.SplitsCrlf(mark.From) || snapshot.SplitsCrlf(mark.To))) return false;
+        if (marks.Length == 0)
+        {
+            ClearWorkspaceOccurrences();
+            return true;
+        }
+        occurrences = marks.OrderBy(mark => mark.From).ToArray();
+        occurrenceSource = snapshot;
+        occurrenceCaret = caret;
+        input.Invalidate();
+        return true;
+    }
+
+    public void ClearWorkspaceOccurrences()
+    {
+        if (occurrences.Length == 0) return;
+        occurrences = [];
+        occurrenceSource = null;
+        input.Invalidate();
+    }
+
+    public bool MoveToWorkspaceOccurrence(bool forward)
+    {
+        if (occurrenceSource != snapshot || ReadWorkspaceCaret()?.Offset != occurrenceCaret) return false;
+        long? wrap = null, previous = null, next = null;
+        foreach (var mark in occurrences)
+        {
+            if (mark.From <= occurrenceCaret && occurrenceCaret < mark.To) continue;
+            if (forward && mark.From > occurrenceCaret)
+            {
+                next = mark.From;
+                break;
+            }
+            if (wrap is null || !forward) wrap = mark.From;
+            if (mark.From < occurrenceCaret) previous = mark.From;
+        }
+        if ((forward ? next ?? wrap : previous ?? wrap) is not long target) return false;
+        ClearWorkspaceOccurrences();
+        RevealHistorySelection(new WindowSelection(target, target));
+        return true;
+    }
 
     public bool CompleteWorkspaceSource(long revision, long caret, IReadOnlyList<ReplicaSourceEdit> edits, long selected,
         WorkspaceLinkedField[]? fields = null)
@@ -1843,6 +1900,39 @@ updates never call the local update event.
             };
             using var brush = new SolidBrush(color);
             graphics.FillRectangle(brush, Rectangle.Intersect(input.ClientRectangle, caret));
+        }
+    }
+
+    private void PaintWorkspaceOccurrences(Graphics graphics)
+    {
+        if (occurrenceSource != snapshot || installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        var selected = Selection();
+        if (selected.Start != occurrenceCaret || selected.End != occurrenceCaret) return;
+        var visible = input.VisibleCharacterRange(window.Text.Length);
+        using var text = new SolidBrush(Color.FromArgb(28, SystemColors.Highlight));
+        using var read = new SolidBrush(Color.FromArgb(48, SystemColors.Highlight));
+        using var write = new SolidBrush(Color.FromArgb(66, SystemInformation.HighContrast ? SystemColors.Highlight : Color.Peru));
+        foreach (var mark in occurrences)
+        {
+            if (mark.To <= window.Start) continue;
+            if (mark.From >= window.End) break;
+            var range = window.Project(new WindowSelection(mark.From, mark.To));
+            var end = Math.Min(range.End, visible.End);
+            for (var start = Math.Max(range.Start, visible.Start); start < end;)
+            {
+                var newline = window.Text.IndexOf('\n', start, end - start);
+                var stop = newline < 0 ? end : newline;
+                if (stop > start)
+                {
+                    var left = input.GetPositionFromCharIndex(start);
+                    var right = input.GetPositionFromCharIndex(stop);
+                    var rect = new Rectangle(Math.Min(left.X, right.X), left.Y, Math.Abs(right.X - left.X), input.Font.Height);
+                    var clipped = Rectangle.Intersect(input.ClientRectangle, rect);
+                    if (clipped.Width > 0 && clipped.Height > 0)
+                        graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
+                }
+                start = stop + 1;
+            }
         }
     }
 
@@ -3692,10 +3782,12 @@ text back to the original source window in one transaction.
             finally { NativeTyping = typing; }
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
-            if (owner.peerCarets.Count > 0 && IsHandleCreated && (message.Msg is paint or printClient))
+            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0) &&
+                IsHandleCreated && (message.Msg is paint or printClient))
             {
                 using var graphics = message.Msg == printClient && message.WParam != 0
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
+                owner.PaintWorkspaceOccurrences(graphics);
                 owner.PaintPeerCarets(graphics);
             }
         }

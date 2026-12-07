@@ -5954,6 +5954,35 @@ See `target/issue137-kde-linked/receipt.json`. The WinForms host and
 native control cross-compiled with the native editor enabled. Mounted
 Windows acceptance and nested or computed native desktop fields remain open.
 
+### Caret occurrences in native desktop and browser editors
+
+The Qt and WinForms editors ask for occurrences through the workspace's
+language service when their focused caret changes. The reply carries the
+delivered source revision and caret sequence. A different caret, changed
+draft, extended selection or lost focus retires that reading. Read and
+write marks use different tints. Ctrl+Alt+Up and Ctrl+Alt+Down move to
+another occurrence, wrapping at the ends of the current set.
+
+With basedpyright on the mounted Qt workspace, the outer Python binding
+marked UTF-16 ranges `[18,23)`, `[38,43)`, `[49,54)` and `[142,147)`.
+The nested parameter marked `[74,79)` and `[97,102)`. The same-spelled
+string and comment were clear. The adjacent function marked its own
+`[169,174)` and `[190,195)` ranges. Native occurrence shortcuts moved
+between the outer declaration and first read. Extending the selection
+cleared the marks. The pane kept its bounds and the file retained its
+saved bytes.
+
+A controlled provider released the old outer reading after the nested
+reading arrived. The old response could no longer publish marks. The
+focused Qt witness verified native paint ranges through CRLF and an
+emoji, distinct read and write styles, and refusal after a caret or
+source revision change. Both browser entry points and the Rust-backed
+Simple Browser replayed the genuine Python fixture with the same ranges.
+See the captures and receipts under `target/issue137-kde-occurrences`
+and `target/issue137-kde-occurrences-genuine`. The WinForms build passed.
+Live WinForms painting and project-wide Find References in the two native
+desktop panes still need verification and integration respectively.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

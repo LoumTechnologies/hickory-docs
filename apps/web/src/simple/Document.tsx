@@ -7,7 +7,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticPath, semanticLocations, querySemanticLocations, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -4238,7 +4238,7 @@ function attachDesktopCaretLanguage(
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
-    present(id, revision, sequence, "{}");
+    present(id, revision, sequence, '{"rows":[],"occurrences":[]}');
     if (!ready || !provider || caret < 0 || caret > source.text.length || reason === "dismiss" ||
       beforeSplitScalar(source.text, caret) !== caret || (source.text[caret - 1] === "\r" && source.text[caret] === "\n")) return;
     const { text } = source;
@@ -4346,6 +4346,9 @@ function attachDesktopCaretLanguage(
 
     timer = setTimeout(() => {
       if (!current()) return;
+      void provider.documentHighlight(uri, position).catch(() => []).then(highlights => {
+        if (current()) present(id, revision, sequence, JSON.stringify({ occurrences: sourceOccurrences(text, highlights) }));
+      });
       void provider.signatureHelp(uri, position).catch(() => null).then(help => {
         if (!help || !current()) return;
         const label = signatureLabel(help);

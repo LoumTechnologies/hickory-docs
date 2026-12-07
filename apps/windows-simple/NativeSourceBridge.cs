@@ -258,7 +258,8 @@ internal sealed class NativeSourceBridge
 
     private sealed record CaretRow(string Label, string Detail, string Info);
     private sealed record CaretHint(string Label, int[]? Active);
-    private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null);
+    private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null,
+        HickoryEditor.Occurrence[]? Occurrences = null);
     private sealed record CompletionEdit(long From, long To, string Text);
     private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed);
     private sealed record CaretCommits(int Index, Dictionary<string, CompletionBatch>? Plans);
@@ -425,6 +426,7 @@ internal sealed class NativeSourceBridge
 
     private void DismissCaret(Guid id, Pane pane)
     {
+        pane.Editor.ClearWorkspaceOccurrences();
         pane.Popup?.Hide();
         if (pane.LanguageCaret is null) return;
         pane.LanguageCaret = null;
@@ -454,6 +456,7 @@ internal sealed class NativeSourceBridge
             PlaceCaretPopup(pane);
             return;
         }
+        pane.Editor.ClearWorkspaceOccurrences();
         if (pane.Popup is { } popup)
         {
             popup.Present(new(null, null));
@@ -474,6 +477,11 @@ internal sealed class NativeSourceBridge
         try { reading = JsonSerializer.Deserialize<CaretReading>(content, Json); }
         catch (JsonException) { return; }
         if (reading is null || reading.Rows is { Length: > 160 } || reading.Rows?.Any(row => row?.Label is null) == true) return;
+        if (reading.Occurrences is { } marks)
+        {
+            if (!pane.Editor.SetWorkspaceOccurrences(request.Revision, pane.LanguageCaret!.Value, marks) || reading.Rows is null)
+                return;
+        }
         pane.Popup ??= new CaretLanguagePopup(pane.Editor, index => ChooseCaretRow(request.Id, pane, index, insert: true));
         pane.Popup.Present(reading);
         PlaceCaretPopup(pane);
@@ -543,6 +551,13 @@ internal sealed class NativeSourceBridge
 
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
     {
+        if (keys == (Keys.Control | Keys.Alt | Keys.Down) || keys == (Keys.Control | Keys.Alt | Keys.Up))
+        {
+            if (!pane.Editor.MoveToWorkspaceOccurrence((keys & Keys.KeyCode) == Keys.Down)) return false;
+            DismissCaret(id, pane);
+            QueueCaret(id, pane);
+            return true;
+        }
         if (keys == (Keys.Control | Keys.Space))
         {
             if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
@@ -552,6 +567,7 @@ internal sealed class NativeSourceBridge
         if (keys == Keys.Escape && (pane.OfferRequested || pane.Popup?.Visible == true))
         {
             DismissCaret(id, pane);
+            QueueCaret(id, pane);
             return true;
         }
         if (pane.Popup is { Visible: true } popup && popup.Contains(popup.Index) &&

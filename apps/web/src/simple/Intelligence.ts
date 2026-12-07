@@ -1,4 +1,6 @@
+import { Text } from "@codemirror/state";
 import type { LspLocation, LspClient } from "../lsp/client";
+import type { LspPosition, LspRange } from "../lsp/positions";
 export type SemanticLocation = LspLocation & { name?: string; kind?: number };
 export const semanticQueries = [
   { kind: "definition", label: "Go to definition" },
@@ -47,6 +49,32 @@ export function semanticLocations(result: unknown, defaultUri?: string, qualifyN
   };
   visit(result, 0); return locations;
 }
+interface SourceOccurrence { from: number; to: number; kind: number }
+
+export function sourceOccurrences(source: string, highlights: readonly { range: LspRange; kind?: number }[]): SourceOccurrence[] {
+  if (!highlights.length) return [];
+  const document = Text.of(source.split("\n"));
+  function offset(point: LspPosition) {
+    if (!Number.isSafeInteger(point?.line) || point.line < 0 || point.line >= document.lines ||
+        !Number.isSafeInteger(point.character) || point.character < 0) return undefined;
+    const row = document.line(point.line + 1);
+    const length = row.length - (point.line + 1 < document.lines && source[row.to - 1] === "\r" ? 1 : 0);
+    if (point.character > length) return undefined;
+    const at = row.from + point.character;
+    if (/[\uD800-\uDBFF]/.test(source[at - 1] ?? "") && /[\uDC00-\uDFFF]/.test(source[at] ?? "")) return undefined;
+    return at;
+  }
+  const ranges = new Map<string, SourceOccurrence>();
+  for (const highlight of highlights) {
+    const from = offset(highlight.range.start), to = offset(highlight.range.end);
+    if (from === undefined || to === undefined || from >= to) continue;
+    const key = `${from}:${to}`;
+    const kind = highlight.kind === 3 || highlight.kind === 2 ? highlight.kind : 1;
+    if ((ranges.get(key)?.kind ?? 0) < kind) ranges.set(key, { from, to, kind });
+  }
+  return [...ranges.values()].sort((left, right) => left.from - right.from || left.to - right.to);
+}
+
 export async function querySemanticLocations(client: LspClient, uri: string, position: { line: number; character: number }, kind: SemanticQuery, text = "", current = () => true): Promise<SemanticLocation[]> {
   const params = { textDocument: { uri }, position, ...(kind === "references" ? { context: { includeDeclaration: true } } : {}) };
   if (kind === "symbols") return semanticLocations(await client.request("workspace/symbol", { query: text }));

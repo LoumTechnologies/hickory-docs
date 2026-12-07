@@ -155,6 +155,61 @@ void verifyWorkspaceLinkedFields() {
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
 }
 
+void verifyWorkspaceOccurrences() {
+    const auto text = QStringLiteral("# 🐝\r\nvalue = 1\r\nprint(value)\r\nvalue = 2\r\n");
+    const auto first = std::size_t(text.indexOf(QStringLiteral("value")));
+    const auto last = std::size_t(text.lastIndexOf(QStringLiteral("value")));
+    const auto read = std::size_t(text.indexOf(QStringLiteral("value"), qsizetype(first + 1)));
+    const std::vector<Editor::Occurrence> marks{{{first, first + 5}, 3}, {{read, read + 5}, 2}, {{last, last + 5}, 3}};
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(first + 2), "Occurrence caret could not be revealed.");
+    require(QTest::qWaitFor([&] { return editor.workspaceCaret().has_value(); }), "Occurrence caret did not gain focus.");
+    const auto source = editor.captureSource();
+    const auto geometry = input->geometry();
+    const auto top = editor.documentScrollBar()->value();
+    require(editor.setWorkspaceOccurrences(source.get(), first + 2, marks), "Valid occurrence reading was refused.");
+    const auto extra = input->extraSelections();
+    require(extra.size() == 3 && extra[0].cursor.selectionStart() == int(first - 1) &&
+            extra[1].cursor.selectionStart() == int(read - 2) && extra[2].cursor.selectionStart() == int(last - 3) &&
+            std::all_of(extra.begin(), extra.end(), [](const auto& entry) { return entry.cursor.selectedText() == QStringLiteral("value"); }) &&
+            extra[0].format.background() != extra[1].format.background(), "Projected marks missed exact read or write ranges.");
+    require(editor.sourceSelection().caret == first + 2 && input->geometry() == geometry &&
+            editor.documentScrollBar()->value() == top && !editor.canUndo(), "Occurrence reading changed editor state.");
+    require(editor.workspaceOccurrence(true) == read && editor.workspaceOccurrence(false) == last &&
+            editor.moveToWorkspaceOccurrence(true) && editor.sourceSelection().caret == read &&
+            input->extraSelections().isEmpty(), "Occurrence navigation did not retire the old projection.");
+    require(!editor.setWorkspaceOccurrences(source.get(), first + 2, marks) &&
+            !editor.setWorkspaceOccurrences(source.get(), read, {{{3, 4}, 2}}), "Old caret or split scalar reading was accepted.");
+    QTest::keyClick(input, Qt::Key_X);
+    require(editor.reveal(read) && !editor.setWorkspaceOccurrences(source.get(), read, marks),
+            "A retired source revision restored marks.");
+
+    const auto longSource = QByteArray("value = 1\r\n") + QByteArray("pass\r\n").repeated(140) + "print(value)\r\n";
+    const auto distant = std::size_t(longSource.lastIndexOf("value"));
+    Editor scrollable(longSource);
+    scrollable.resize(620, 260);
+    scrollable.show();
+    scrollable.activateWindow();
+    scrollable.textControl()->setFocus();
+    require(scrollable.reveal(2) && QTest::qWaitFor([&] { return scrollable.workspaceCaret().has_value(); }),
+            "Offscreen occurrence fixture did not gain focus.");
+    const auto longSnapshot = scrollable.captureSource();
+    require(scrollable.setWorkspaceOccurrences(longSnapshot.get(), 2, {{{0, 5}, 3}, {{distant, distant + 5}, 2}}),
+            "Occurrence reading with a distant match was refused.");
+    auto* bar = scrollable.documentScrollBar();
+    bar->setValue(bar->maximum());
+    const auto visible = scrollable.textControl()->extraSelections();
+    require(visible.size() == 1 && visible.first().cursor.selectedText() == QStringLiteral("value") &&
+            visible.first().format.background() == extra[1].format.background() && scrollable.sourceSelection().caret == 2,
+            "Scrolling did not reproject the distant occurrence with its original caret.");
+    std::puts("Verified Qt occurrence paint, exact UTF-16 projection, navigation, and stale replies.");
+}
+
 void verifyFind(const QByteArray& blazor) {
     const auto boundary = QByteArray(65'534, 'x');
     const auto needle = QStringLiteral("🐝Marker");
@@ -3302,6 +3357,10 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
+            verifyWorkspaceOccurrences();
             return 0;
         }
 #ifdef HICK_EDITOR_QT_ROOMS

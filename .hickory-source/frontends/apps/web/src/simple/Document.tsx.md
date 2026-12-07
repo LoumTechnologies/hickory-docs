@@ -91,7 +91,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticPath, semanticLocations, querySemanticLocations, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -5105,7 +5105,10 @@ The native source control covers the workspace WebView. Keep provider requests
 in the workspace and draw their results in the native control. A source revision
 identifies the delivered draft. A separate caret sequence invalidates pending
 work on movement, dismissal and focus loss without changing that draft.
-Fetch signature help independently of completion. After resolving a choice,
+Fetch occurrences and signature help independently of completion. An
+occurrence reply carries only marks so it cannot repaint the completion
+popup. It uses the same caret and source proof as the other replies.
+After resolving a choice,
 pass the guarded edit plan back to the native history as a single batch.
 Resolve documentation for the highlighted row with its original provider token.
 Only acceptance binds the editor's snippet context and can request clipboard
@@ -5142,7 +5145,7 @@ function attachDesktopCaretLanguage(
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
-    present(id, revision, sequence, "{}");
+    present(id, revision, sequence, '{"rows":[],"occurrences":[]}');
     if (!ready || !provider || caret < 0 || caret > source.text.length || reason === "dismiss" ||
       beforeSplitScalar(source.text, caret) !== caret || (source.text[caret - 1] === "\r" && source.text[caret] === "\n")) return;
     const { text } = source;
@@ -5250,6 +5253,9 @@ function attachDesktopCaretLanguage(
 
     timer = setTimeout(() => {
       if (!current()) return;
+      void provider.documentHighlight(uri, position).catch(() => []).then(highlights => {
+        if (current()) present(id, revision, sequence, JSON.stringify({ occurrences: sourceOccurrences(text, highlights) }));
+      });
       void provider.signatureHelp(uri, position).catch(() => null).then(help => {
         if (!help || !current()) return;
         const label = signatureLabel(help);
