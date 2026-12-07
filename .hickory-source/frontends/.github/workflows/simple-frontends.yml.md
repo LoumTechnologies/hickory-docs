@@ -7,7 +7,7 @@ Each platform job runs the same focused recipe available locally. Pull requests 
 The native Windows run uses the same installed shell, locates the Rust-backed
 field via Windows accessibility, and drives the large-file jump and Save keys.
 A manual dispatch runs the focused WinForms contributor completion or
-signature replay.
+signature replay on the selected GitHub-hosted Windows image.
 It builds the Rust-backed editor and uses Python for the controlled language
 server, so maintainers can exercise Windows input without a local Windows host.
 
@@ -31,6 +31,11 @@ on:
         type: choice
         options: [completion, signature]
         default: completion
+      windows_image:
+        description: Hosted Windows image for the focused replay
+        type: choice
+        options: [windows-latest, windows-2022]
+        default: windows-latest
 jobs:
   changes:
     if: github.event_name == 'pull_request'
@@ -100,7 +105,7 @@ jobs:
   windows:
     needs: [changes]
     if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
-    runs-on: windows-latest
+    runs-on: ${{ inputs.windows_image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
