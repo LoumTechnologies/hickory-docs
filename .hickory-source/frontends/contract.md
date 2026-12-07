@@ -6155,6 +6155,26 @@ for the mounted popup. See the traces under `target/issue137-ios-installed-rust-
 `target/issue137-ios-installed-rust-mixed-final` and
 `target/issue137-ios-installed-rust-prepared`.
 
+### Completion selection in the mounted iOS editors
+
+The caret popup displays the focused offer's detail and inline documentation.
+Up and Down move its highlight and scroll the suggestion list. Escape dismisses
+the popup, and Tab or Return uses the selected offer's guarded edit. A new
+source, selection or explicit request starts with the first ranked row.
+
+Both UIKit replays typed `book.pr` in a fixture with five offers. The
+first captures showed `pricePerItem` and its documentation. After dismissal,
+explicit reopen and four Down keys, the second capture showed the scrolled
+list with `priceCents` selected and “Unit price in cents.” Tab accepted at
+UTF-16 offset 37. Undo restored the prefix and caret at 29, Redo restored
+the accepted member and caret, and the editor retained focus, frame and
+scroll. The saved file bytes were unchanged. Replay with
+`scripts/test-ios-parity.py --workflow completion-selection`. Add `--rust-editor`
+for the Rust-backed widget. See the receipts and screenshots under
+`target/issue137-ios-popup-stock-final/` and `target/issue137-ios-popup-rust-final/`.
+The latter also records the installed basedpyright replay, where `pC` narrowed
+to `priceCents` and Tab accepted at 159.
+
 ### Completion routing in the mounted Android editors
 
 The Rust-backed Android editor opens language suggestions at the native

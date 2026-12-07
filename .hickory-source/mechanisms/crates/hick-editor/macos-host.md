@@ -8658,6 +8658,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     public var handleTypedSourceInput: ((String?) -> Bool)?
     public var completionKeyAvailable: (() -> Bool)?
     public var handleCompletionKey: ((String) -> Bool)?
+    /// Navigate an open host popup without passing arrows or Escape to source input.
+    public var handleCompletionControl: ((String) -> Void)?
     /// Called after native and marked input settle, while the retained source
     /// still holds the bytes that preceded the edit.
     public var handleCommittedSourceInput: ((NSRange, String, NSRange) -> Bool)?
@@ -10211,11 +10213,21 @@ private final class RustEditorTextView: UITextView {
     override var keyCommands: [UIKeyCommand]? {
         guard !hasMarkedInput else { return super.keyCommands }
         if surface?.completionKeyAvailable?() == true {
-            let commands = ["\t", "\r"].map { input in
+            var commands = ["\t", "\r"].map { input in
                 let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(insertCompletionKey(_:)))
                 command.discoverabilityTitle = "Accept completion"
                 command.wantsPriorityOverSystemBehavior = true
                 return command
+            }
+            if surface?.handleCompletionControl != nil {
+                for (input, title) in [(UIKeyCommand.inputUpArrow, "Previous completion"),
+                                       (UIKeyCommand.inputDownArrow, "Next completion"),
+                                       (UIKeyCommand.inputEscape, "Dismiss completions")] {
+                    let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(controlCompletion(_:)))
+                    command.discoverabilityTitle = title
+                    command.wantsPriorityOverSystemBehavior = true
+                    commands.append(command)
+                }
             }
             return commands + (super.keyCommands ?? [])
         }
@@ -10233,6 +10245,11 @@ private final class RustEditorTextView: UITextView {
         guard !hasMarkedInput else { return }
         let text = command.input == "\r" ? "\n" : "\t"
         if surface?.handleCompletionKey?(text) != true { insertText(text) }
+    }
+
+    @objc private func controlCompletion(_ command: UIKeyCommand) {
+        guard !hasMarkedInput, let input = command.input else { return }
+        surface?.handleCompletionControl?(input)
     }
 
     @objc private func nextField() { if surface?.handleFieldCommand?(.next) != true { insertText("\t") } }

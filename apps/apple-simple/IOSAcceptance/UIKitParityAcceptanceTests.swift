@@ -396,6 +396,7 @@ extension UIKitParityAcceptanceTests {
         let prefix: String
         let trigger: String
         let anchor: Int
+        let alternateLabels: [String]?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -461,6 +462,45 @@ extension UIKitParityAcceptanceTests {
                     buffer.mobileCompletionKeyAvailable?() == true
             }
             let frame = editor.frame, scroll = editor.contentOffset
+            if let alternateLabels = fixture.alternateLabels {
+                func invokePopupKey(_ input: String, title: String) throws {
+                    let command = try XCTUnwrap(editor.keyCommands?.first {
+                        $0.input == input && $0.discoverabilityTitle == title && $0.modifierFlags.isEmpty
+                    })
+                    XCTAssertTrue(command.wantsPriorityOverSystemBehavior)
+                    _ = editor.perform(command.action, with: command)
+                    XCTAssertEqual(buffer.text, typed)
+                    XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret)
+                    XCTAssertTrue(editor.isFirstResponder)
+                    XCTAssertEqual(editor.frame, frame)
+                    XCTAssertEqual(editor.contentOffset, scroll)
+                }
+                func capture(_ name: String) async throws {
+                    try await Task.sleep(for: .milliseconds(180))
+                    let bounds = mounted.window.bounds
+                    let image = UIGraphicsImageRenderer(bounds: bounds).image { _ in
+                        _ = mounted.window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+                    }
+                    let attachment = XCTAttachment(image: image)
+                    attachment.name = name
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                }
+                try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                try invokePopupKey(UIKeyCommand.inputUpArrow, title: "Previous completion")
+                try await capture("Completion first row")
+                try invokePopupKey(UIKeyCommand.inputEscape, title: "Dismiss completions")
+                XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Next completion" } == true)
+                XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
+                try mounted.command("editor.complete")
+                try await mounted.wait("Explicit completion did not reopen the list") {
+                    buffer.mobileCompletionKeyAvailable?() == true
+                }
+                for _ in alternateLabels {
+                    try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                }
+                try await capture("Completion selected row")
+            }
             let input = fixture.trigger.isEmpty ? "\r" : "\t"
             let key = try XCTUnwrap(editor.keyCommands?.first {
                 $0.input == input && $0.discoverabilityTitle == "Accept completion" && $0.modifierFlags.isEmpty

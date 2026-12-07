@@ -140,6 +140,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
     @ObservationIgnored var mobileCompletionKeyAvailable: (() -> Bool)?
     @ObservationIgnored var mobileCompletionInput: ((String, NSRange) -> String?)?
+    @ObservationIgnored var mobileCompletionControl: ((String) -> Void)?
     @ObservationIgnored var mobileCompletionInputOwner: UUID?
     var mobileCompletionRequest = UUID()
     #endif

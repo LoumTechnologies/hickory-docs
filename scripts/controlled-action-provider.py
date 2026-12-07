@@ -36,11 +36,19 @@ def routed_completion(params):
         return []
     event({"route_completion": language, "uri": uri, "position": position, "prefix": actual,
            "context": params.get("context")})
-    return [{
-        "label": route["label"], "detail": "Controlled " + language,
-        "textEdit": {"range": {"start": {"line": line, "character": start}, "end": position},
-                     "newText": route["label"]},
-    }]
+    labels = [*route.get("alternateLabels", []), route["label"]]
+    items = []
+    for label in labels:
+        item = {
+            "label": label, "detail": "Controlled " + language,
+            "textEdit": {"range": {"start": {"line": line, "character": start}, "end": position},
+                         "newText": label},
+        }
+        if route.get("alternateLabels"):
+            item["documentation"] = ({"kind": "plaintext", "value": "Unit price in cents."}
+                                     if label == route["label"] else f"Documentation for {label}.")
+        items.append(item)
+    return items
 
 while True:
     headers={}

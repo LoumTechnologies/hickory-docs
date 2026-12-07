@@ -29,6 +29,13 @@ linked editing context. A paste into an active template field still updates
 the linked fields, and a paste across multiple carets keeps their coordinated
 selections together.
 
+While a current UIKit completion list is open, the hardware arrows change its
+selected row and Escape dismisses it. The same guarded row supplies the detail
+and documentation shown in the caret popup and the edit accepted by Return or
+Tab. Scrolling the list keeps the selected row visible without scrolling the
+editor. Dismissal hides pending results for the same caret until typing or an
+explicit completion request starts a new query.
+
 Plain paste history records exact UTF-16 replacements against the editor's
 owned text storage. Apply and replay those replacements directly after checking
 the source and every scalar boundary. UIKit's interactive text ranges depend on
@@ -1576,6 +1583,7 @@ private final class SimpleTextView: UITextView {
     var snippetCommand:((Int)->Bool)?
     var completionKeyAvailable: (() -> Bool)?
     var handleCompletionKey: ((String) -> Bool)?
+    var handleCompletionControl: ((String) -> Void)?
     var linkAtCaret: (() -> InlineLink?)?
     var openLink: ((InlineLink) -> Bool)?
     // UIKit retains native input and composition; hardware arrows only change selection.
@@ -1601,6 +1609,14 @@ private final class SimpleTextView: UITextView {
             for input in ["\t", "\r"] {
                 let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(insertCompletionKey(_:)))
                 command.discoverabilityTitle = "Accept completion"
+                command.wantsPriorityOverSystemBehavior = true
+                commands.append(command)
+            }
+            for (input, title) in [(UIKeyCommand.inputUpArrow, "Previous completion"),
+                                   (UIKeyCommand.inputDownArrow, "Next completion"),
+                                   (UIKeyCommand.inputEscape, "Dismiss completions")] {
+                let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(controlCompletion(_:)))
+                command.discoverabilityTitle = title
                 command.wantsPriorityOverSystemBehavior = true
                 commands.append(command)
             }
@@ -1634,6 +1650,10 @@ private final class SimpleTextView: UITextView {
         guard markedTextRange == nil else { return }
         let text = command.input == "\r" ? "\n" : "\t"
         if handleCompletionKey?(text) != true { insertText(text) }
+    }
+    @objc private func controlCompletion(_ command: UIKeyCommand) {
+        guard markedTextRange == nil, let input = command.input else { return }
+        handleCompletionControl?(input)
     }
     @objc private func moveIdentifier(_ command: UIKeyCommand) {
         guard markedTextRange == nil else { return }
@@ -3069,6 +3089,7 @@ import UIKit
         text.snippetActive={ [weak self] in self?.buffer.snippets.isActive == true }
         text.completionKeyAvailable = { [weak buffer] in buffer?.mobileCompletionKeyAvailable?() == true }
         text.handleCompletionKey = { [weak buffer] input in buffer?.acceptMobileCompletionKey(input) == true }
+        text.handleCompletionControl = { [weak buffer] input in buffer?.mobileCompletionControl?(input) }
         text.snippetCommand={ [weak self] direction in guard let self else{return false};return direction==0 ? self.buffer.snippets.finish():self.buffer.snippets.move(direction) }
 
         buffer.navigate = { [weak self] fraction in
@@ -5598,6 +5619,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         surface.handleTypedSourceInput = { [weak self] input in self?.applyPairedSourceInput(input) == true }
         surface.completionKeyAvailable = { [weak buffer] in buffer?.mobileCompletionKeyAvailable?() == true }
         surface.handleCompletionKey = { [weak buffer] input in buffer?.acceptMobileCompletionKey(input) == true }
+        surface.handleCompletionControl = { [weak buffer] input in buffer?.mobileCompletionControl?(input) }
         surface.handleCommittedSourceInput = { [weak self] range, text, selection in
             guard let self, let buffer = self.buffer, self.canEdit, let snippet = buffer.snippets.active else { return false }
             let caret = selection.length == 0 ? selection.location : nil
@@ -6459,6 +6481,7 @@ private struct MobileCaretLanguage: View {
     let acceptsCompletionKeys: Bool
     @State private var previous: Capture?
     @State private var offers: [NativeCompletion] = []
+    @State private var selected = 0
     @State private var hint: NativeParameterHint?
     @State private var shown: Context?
     @State private var inputOwner = UUID()
@@ -6487,10 +6510,24 @@ private struct MobileCaretLanguage: View {
     }
 
     private var activeOffer: NativeCompletion? {
-        guard shown == context, let item = offers.first, canRestore(item),
+        guard shown == context, offers.indices.contains(selected),
               buffer.selection.length == 0, buffer.multiRanges.count < 2,
               buffer.mobileCaretFrame?() != nil else { return nil }
-        return item
+        let item = offers[selected]
+        return canRestore(item) ? item : nil
+    }
+
+    private func control(_ input: String) {
+        guard acceptsCompletionKeys, activeOffer != nil else { return }
+        switch input {
+        case UIKeyCommand.inputUpArrow: selected = (selected + offers.count - 1) % offers.count
+        case UIKeyCommand.inputDownArrow: selected = (selected + 1) % offers.count
+        case UIKeyCommand.inputEscape:
+            shown = nil
+            offers = []
+            hint = nil
+        default: break
+        }
     }
 
     // An empty replacement consumes the input while the guarded provider
@@ -6532,11 +6569,21 @@ private struct MobileCaretLanguage: View {
 
     var body: some View {
         let key = context
+        let offer = activeOffer
+        let highlighted = offer?.id
+        let detail = offer?.detail
+        let showsDetail = detail?.isEmpty == false && detail != "Language server"
+        let rawDocumentation = offer?.original?["documentation"]
+        let documentation = (rawDocumentation as? String ?? (rawDocumentation as? [String: Any])?["value"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         GeometryReader { geometry in
             if shown == key, (!offers.isEmpty || hint != nil), let caret = buffer.mobileCaretFrame?(),
                caret.maxY > 0, caret.minY < geometry.size.height {
                 let width = min(280, geometry.size.width)
-                let height = CGFloat(min(offers.count, 4) * 34 + (hint == nil ? 0 : 40) + 8)
+                let fixedHeight = CGFloat((hint == nil ? 0 : 40) + (showsDetail ? 32 : 0) +
+                                          (documentation?.isEmpty == false ? 56 : 0) + 8)
+                let listHeight = min(CGFloat(min(offers.count, 4) * 34), max(0, geometry.size.height - fixedHeight))
+                let height = listHeight + fixedHeight
                 VStack(alignment: .leading, spacing: 0) {
                     if let hint {
                         let emphasized = hint.active.map { active in
@@ -6545,21 +6592,46 @@ private struct MobileCaretLanguage: View {
                         emphasized.font(.system(.caption, design: .monospaced)).lineLimit(2)
                             .frame(height: 40, alignment: .leading).allowsHitTesting(false)
                     }
-                    ScrollView {
-                        ForEach(offers) { item in
-                            Button {
-                                guard context == key, buffer.mobileCaretFrame?() != nil else { return }
-                                offers = []
-                                Task { _ = await buffer.language?.accept(item, insertAtCaret: true) }
-                            } label: {
-                                HStack {
-                                    Text(item.label).font(.system(.body, design: .monospaced))
-                                    if !item.detail.isEmpty { Text(item.detail).font(.caption).foregroundStyle(.secondary) }
-                                    Spacer(minLength: 0)
-                                }.lineLimit(1).frame(height: 34).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                    ScrollViewReader { list in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(offers) { item in
+                                    Button {
+                                        guard shown == key, context == key, canRestore(item),
+                                              buffer.mobileCaretFrame?() != nil else { return }
+                                        offers = []
+                                        Task { _ = await buffer.language?.accept(item, insertAtCaret: true) }
+                                    } label: {
+                                        Text(item.label).font(.system(.callout, design: .monospaced))
+                                            .foregroundStyle(.primary).lineLimit(1)
+                                            .padding(.horizontal, 6)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .frame(height: 34).contentShape(Rectangle())
+                                            .background(item.id == highlighted ? Color.accentColor.opacity(0.22) : .clear)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(item.id == highlighted ? .isSelected : [])
+                                    .id(item.id)
+                                }
+                            }
                         }
-                    }.frame(height: CGFloat(min(offers.count, 4) * 34))
+                        .frame(height: listHeight)
+                        .onChange(of: highlighted) { _, item in
+                            if let item { list.scrollTo(item) }
+                        }
+                    }
+                    if showsDetail, let detail {
+                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 32)
+                    }
+                    if let documentation, !documentation.isEmpty {
+                        Text(documentation).font(.caption).lineLimit(3)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 56, alignment: .center)
+                    }
                 }
                 .padding(4).frame(width: max(0, width))
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
@@ -6572,6 +6644,7 @@ private struct MobileCaretLanguage: View {
             buffer.mobileCompletionInputOwner = inputOwner
             buffer.mobileCompletionKeyAvailable = { acceptsCompletionKeys && activeOffer != nil }
             buffer.mobileCompletionInput = prepareInput
+            buffer.mobileCompletionControl = control
             buffer.showCaretCompletions = {
                 guard buffer.language != nil, !buffer.readOnly, !buffer.saving,
                       !buffer.resourceDeleted, buffer.sourceEditorState?()?.composing == false else { return false }
@@ -6589,6 +6662,7 @@ private struct MobileCaretLanguage: View {
                 buffer.mobileCompletionInputOwner = nil
                 buffer.mobileCompletionKeyAvailable = nil
                 buffer.mobileCompletionInput = nil
+                buffer.mobileCompletionControl = nil
                 buffer.showCaretCompletions = nil
             }
         }
@@ -6597,6 +6671,7 @@ private struct MobileCaretLanguage: View {
             let now = Capture(context: key, source: buffer.sourceRevision, caret: buffer.selection)
             previous = now
             offers = []
+            selected = 0
             shown = key
             guard let language = buffer.language, now.caret.length == 0, !buffer.readOnly, !buffer.saving,
                   buffer.mobileCaretFrame?() != nil else { return }
@@ -6622,7 +6697,7 @@ private struct MobileCaretLanguage: View {
             let identifier = typed?.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" } == true
             guard explicit || trigger != nil || identifier, !buffer.snippets.isActive else { return }
             let result = await language.complete(atCaret: true, trigger: trigger)
-            guard !Task.isCancelled, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            guard !Task.isCancelled, shown == key, context == key, buffer.mobileCaretFrame?() != nil else { return }
             offers = result ?? []
         }
         .task(id: key) {
@@ -6630,7 +6705,7 @@ private struct MobileCaretLanguage: View {
             guard let language = buffer.language, buffer.selection.length == 0,
                   buffer.mobileCaretFrame?() != nil else { return }
             let result = await language.caretSignature()
-            guard !Task.isCancelled, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            guard !Task.isCancelled, shown == key, context == key, buffer.mobileCaretFrame?() != nil else { return }
             hint = result
         }
     }

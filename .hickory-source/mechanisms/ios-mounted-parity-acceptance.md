@@ -429,6 +429,7 @@ extension UIKitParityAcceptanceTests {
         let prefix: String
         let trigger: String
         let anchor: Int
+        let alternateLabels: [String]?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -494,6 +495,45 @@ extension UIKitParityAcceptanceTests {
                     buffer.mobileCompletionKeyAvailable?() == true
             }
             let frame = editor.frame, scroll = editor.contentOffset
+            if let alternateLabels = fixture.alternateLabels {
+                func invokePopupKey(_ input: String, title: String) throws {
+                    let command = try XCTUnwrap(editor.keyCommands?.first {
+                        $0.input == input && $0.discoverabilityTitle == title && $0.modifierFlags.isEmpty
+                    })
+                    XCTAssertTrue(command.wantsPriorityOverSystemBehavior)
+                    _ = editor.perform(command.action, with: command)
+                    XCTAssertEqual(buffer.text, typed)
+                    XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret)
+                    XCTAssertTrue(editor.isFirstResponder)
+                    XCTAssertEqual(editor.frame, frame)
+                    XCTAssertEqual(editor.contentOffset, scroll)
+                }
+                func capture(_ name: String) async throws {
+                    try await Task.sleep(for: .milliseconds(180))
+                    let bounds = mounted.window.bounds
+                    let image = UIGraphicsImageRenderer(bounds: bounds).image { _ in
+                        _ = mounted.window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+                    }
+                    let attachment = XCTAttachment(image: image)
+                    attachment.name = name
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                }
+                try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                try invokePopupKey(UIKeyCommand.inputUpArrow, title: "Previous completion")
+                try await capture("Completion first row")
+                try invokePopupKey(UIKeyCommand.inputEscape, title: "Dismiss completions")
+                XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Next completion" } == true)
+                XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
+                try mounted.command("editor.complete")
+                try await mounted.wait("Explicit completion did not reopen the list") {
+                    buffer.mobileCompletionKeyAvailable?() == true
+                }
+                for _ in alternateLabels {
+                    try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                }
+                try await capture("Completion selected row")
+            }
             let input = fixture.trigger.isEmpty ? "\r" : "\t"
             let key = try XCTUnwrap(editor.keyCommands?.first {
                 $0.input == input && $0.discoverabilityTitle == "Accept completion" && $0.modifierFlags.isEmpty
@@ -4585,6 +4625,13 @@ Add `--rust-editor` for the Rust-backed editor build, which keeps separate
 simulator build products. The receipt records each child, exact draft,
 caret, viewport and restored history.
 
+Use `--workflow completion-selection` for five ranked Python offers sharing the
+typed prefix. Drive both arrows and Escape through the mounted responder. Each
+gesture must leave the original text, caret, focus and editor viewport in
+place. Reopen the list, select the last row and verify Tab applies that row as
+one undoable edit. Compare the attached images for the first and last rows to
+check the highlight, popup scroll and the selected provider documentation.
+
 Run `--workflow installed-completions` to exercise the same mounted input and
 history with basedpyright, SourceKit-LSP, TypeScript Language Server, csharp-ls
 and clangd. UIKit and AppKit share the [installed fixtures and wire checks](source-completion-acceptance.md).
@@ -4718,8 +4765,11 @@ LIVE_STARTUP_AUTHORITY = {'startup-authority-live', 'startup-authority-live-retr
 RECORDED_CONSTRUCTION_SIDES = {'recorded-construction': 'assistant', 'recorded-construction-user': 'user'}
 RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-assistant': 'assistant'}
 INSTALLED_COMPLETION_LANGUAGES = ('python', 'swift', 'typescriptreact', 'csharp', 'cpp')
+CONTROLLED_COMPLETION_WORKFLOWS = {'routed-completions', 'completion-selection'}
+COMPLETION_WORKFLOWS = CONTROLLED_COMPLETION_WORKFLOWS | {'installed-completions'}
 WORKFLOWS = {
     'routed-completions': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
+    'completion-selection': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
     'installed-completions': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
@@ -5267,11 +5317,15 @@ def collect_coverage_fixture(origin, case='test_app.py::test_reading'):
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None,
                      completion_languages=INSTALLED_COMPLETION_LANGUAGES):
     workspace.mkdir()
-    if workflow in {'routed-completions', 'installed-completions'}:
+    if workflow in COMPLETION_WORKFLOWS:
         routed = load_script('test-source-completion-browser')
         folder = workspace.parent
-        if workflow == 'routed-completions':
-            cases, servers, _ = routed.routed_fixtures(workspace, folder)
+        if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
+            languages = ('python',) if workflow == 'completion-selection' else None
+            cases, servers, _ = routed.routed_fixtures(workspace, folder, languages=languages)
+            if workflow == 'completion-selection':
+                cases['python']['alternateLabels'] = ['pricePerItem', 'priceBeforeTax', 'priceAfterTax', 'priceDisplay']
+                (folder/'routes.json').write_text(json.dumps(cases))
         else:
             cases, servers, providers = routed.installed_completion_fixtures(
                 workspace, folder, completion_languages,
@@ -5491,7 +5545,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
-        if workflow in {'routed-completions', 'installed-completions'}:
+        if workflow in COMPLETION_WORKFLOWS:
             metadata['HICKORY_IOS_ROUTED_PROFILES'] = (folder/'routes.json').read_text()
             metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow == 'specification-freshness':
@@ -5647,25 +5701,27 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     'asserted_milestones': markers, 'keyboard_input_verified': False,
                     'physical_input_verified': False, 'accessibility_verified': False,
                 }
-                if workflow in {'routed-completions', 'installed-completions'}:
+                if workflow in COMPLETION_WORKFLOWS:
                     cases = json.loads((folder/'routes.json').read_text())
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
                     routed = load_script('test-source-completion-browser')
-                    if workflow == 'routed-completions':
+                    if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
                         wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
                     else:
                         providers = json.loads((folder/'installed-providers.json').read_text())
                     for row in rows:
                         language = row['language']
                         assert row['rust'] == rust_editor
-                        if workflow == 'routed-completions':
+                        if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
                             row['opened'] = routed.verify_routed_receipt(workspace, language, cases[language], wire)
                         else:
                             row['provider'] = routed.check_installed_completion(workspace, language, cases[language], providers[language])
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
+                    if workflow == 'completion-selection':
+                        payload['mounted_popup_navigation_verified'] = True
                 if workflow == 'proposal-save':
                     payload['saved_namespace_restored'] = True
                 elif workflow in MANAGED_MOVE_WORKFLOWS:
@@ -5716,8 +5772,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             finally:
                 configured.unlink(missing_ok=True)
         finally:
-            if workflow == 'routed-completions' and (folder/'routes.jsonl').is_file():
-                shutil.copyfile(folder/'routes.jsonl', receipt/'routed-completions-provider.jsonl')
+            if workflow in CONTROLLED_COMPLETION_WORKFLOWS and (folder/'routes.jsonl').is_file():
+                shutil.copyfile(folder/'routes.jsonl', receipt/f'{workflow}-provider.jsonl')
             if workflow == 'installed-completions':
                 for pattern in ('*-provider.jsonl', '*-provider.stderr.log'):
                     for trace in folder.glob(pattern):

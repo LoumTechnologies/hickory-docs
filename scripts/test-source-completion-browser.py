@@ -206,13 +206,13 @@ ROUTED_CASES = {
 }
 
 
-def routed_fixtures(root, folder):
+def routed_fixtures(root, folder, *, languages=None):
     generated = (ROOT / "apps/web/src/editor/generated/languages.ts").read_text()
     names = generated.split("export const ROUTED_LANGUAGE_IDS:", 1)[1].split("];", 1)[0]
     routed = set(re.findall(r'"([a-z]+)"', names))
     assert set(ROUTED_CASES) == routed, (routed - ROUTED_CASES.keys(), ROUTED_CASES.keys() - routed)
     selected = os.environ.get("HICKORY_SIMPLE_TEST_ROUTED_IDS")
-    requested = set(selected.split(",")) if selected else routed
+    requested = set(languages) if languages is not None else set(selected.split(",")) if selected else routed
     assert requested <= routed, requested - routed
     cases = {}
     for language in sorted(requested):
