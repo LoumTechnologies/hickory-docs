@@ -1947,7 +1947,8 @@ source control before SendKeys delivers typing, Undo and Redo. The optional
 Markdown copy fragment and a separate open project entry. Build with
 `HICKORY_RUST_EDITOR=1` and run that flag with the same setting. Its
 Python fixture uses the same projected member and deferred documentation
-as the browser and mobile replays.
+as the browser and mobile replays. Wait for that contributor's native
+viewport and focus it through the guarded reveal action before sending keys.
 
 The `--native-contributor-signature-only` replay continues from that
 completion into a call. A held first-argument answer must leave the
@@ -2056,19 +2057,21 @@ function workspaceStartupStatus() {
   }
 }
 
-function sendNativeKeys(keys) {
+function sendNativeKeys(keys, { focusEditor = true } = {}) {
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
     $window = Get-Process -Id ${app.pid}
     $shell = New-Object -ComObject WScript.Shell
     if (!$shell.AppActivate($window.Id)) { throw 'The WinForms workspace did not take focus.' }
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-    $name = [System.Windows.Automation.PropertyCondition]::new(
-      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
-    $editor = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
-    if ($null -eq $editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
-    $editor.SetFocus()
+    if (${focusEditor ? "$true" : "$false"}) {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+      $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
+      $editor = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
+      if ($null -eq $editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
+      $editor.SetFocus()
+    }
     [System.Windows.Forms.SendKeys]::SendWait('${keys}')
   `], { timeout: 20000 });
 }
@@ -2274,9 +2277,14 @@ async function verifyNativeContributor(page, tree, profile) {
   });
   await page.reload();
   await expect(pane).toBeVisible({ timeout: 25000 });
-  await page.evaluate(async () => {
+  await page.evaluate(async source => {
     const bridge = await window.hickoryWinFormsSource;
     const trace = window.winContributor = { edits: [], views: [], packets: [] };
+    const open = bridge.openPane.bind(bridge);
+    bridge.openPane = (id, text, ...args) => {
+      if (text === source) trace.contributor = id;
+      return open(id, text, ...args);
+    };
     const present = bridge.presentCaretLanguage.bind(bridge);
     bridge.presentCaretLanguage = (id, revision, sequence, text) => {
       trace.packets.push({ id, revision, sequence, data: JSON.parse(text) });
@@ -2285,20 +2293,24 @@ async function verifyNativeContributor(page, tree, profile) {
     bridge.sourceFocused.connect(id => { trace.focus = id; });
     bridge.sourceEdited.connect((id, _revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
     bridge.sourceBatchEdited.connect((id, _revision, edits) => trace.edits.push({ id, edits }));
-    bridge.sourceViewChanged.connect((id, _revision, view) => trace.views.push({ id, ...view }));
-  });
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+  }, profile.source);
   await tree.getByTitle(profile.path, { exact: true }).click();
   await expect(page.getByRole("tab").filter({ hasText: profile.path })).toHaveAttribute("aria-selected", "true");
   await expect(pane).toBeVisible();
   const trace = () => page.evaluate(() => window.winContributor);
   const bounds = await pane.boundingBox();
   const end = profile.anchor + profile.label.length;
-  sendNativeKeys(`^{HOME}{RIGHT ${end}}`);
-  const id = await eventually(async () => {
+  const nativeView = await eventually(async () => {
     const reading = await trace();
-    const view = reading.views.findLast(view => view.id === reading.focus);
-    return view?.anchor === end && view.caret === end ? reading.focus : null;
-  }, "native contributor focus and caret");
+    return reading.views.findLast(view => view.id === reading.contributor);
+  }, "native contributor viewport");
+  const { id, revision } = nativeView;
+  assert.equal(await page.evaluate(async ({ id, revision, end }) => {
+    const bridge = await window.hickoryWinFormsSource;
+    return new Promise(resolve => bridge.revealPane(id, revision, end, end, "", resolve));
+  }, { id, revision, end }), true, "The native contributor could not reveal the target member.");
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
   const state = async () => {
     const reading = await trace();
     let source = profile.source;
@@ -2317,13 +2329,13 @@ async function verifyNativeContributor(page, tree, profile) {
   const labels = [...profile.alternateLabels, profile.label];
 
   await expectState(profile.source, end);
-  sendNativeKeys(`{BACKSPACE ${end - from}}`);
+  key(`{BACKSPACE ${end - from}}`);
   await expectState(profile.source.slice(0, from) + suffix, from);
-  sendNativeKeys(profile.trigger);
+  key(profile.trigger);
   await expectState(profile.source.slice(0, profile.anchor) + suffix, profile.anchor);
   await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label)).toEqual(labels);
   const triggerOffer = await offer();
-  sendNativeKeys(profile.prefix);
+  key(profile.prefix);
   const typed = profile.source.slice(0, profile.anchor) + profile.prefix + suffix;
   const typedCaret = profile.anchor + profile.prefix.length;
   await expectState(typed, typedCaret);
@@ -2331,9 +2343,9 @@ async function verifyNativeContributor(page, tree, profile) {
     const current = await offer();
     return current?.sequence > triggerOffer.sequence ? current.data.rows?.map(row => row.label) : null;
   }).toEqual(labels);
-  sendNativeKeys("{DOWN}");
+  key("{DOWN}");
   await eventually(() => stat(join(temp, "routed-release.held")).then(() => true, () => false), "held provider documentation");
-  sendNativeKeys("{DOWN 3}");
+  key("{DOWN 3}");
   const documentation = profile.deferredDocumentation[profile.label];
   await expect.poll(async () => (await offer())?.data.rows?.at(-1)?.info).toContain(documentation);
   const selected = await offer();
@@ -2342,11 +2354,11 @@ async function verifyNativeContributor(page, tree, profile) {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.deepEqual(await offer(), selected);
   await expectState(typed, typedCaret);
-  sendNativeKeys("{TAB}");
+  key("{TAB}");
   await expectState(profile.source, end);
-  sendNativeKeys("^z");
+  key("^z");
   await expectState(typed, typedCaret);
-  sendNativeKeys("^+z");
+  key("^+z");
   await expectState(profile.source, end);
   const signatures = [];
   if (profile.callParameters) {
@@ -2365,7 +2377,7 @@ async function verifyNativeContributor(page, tree, profile) {
         if ($null -ne $signature -and !$signature.Current.IsOffscreen) { $signature.Current.HelpText }
       `], { encoding: "utf8", timeout: 10000 }).trim();
     }
-    sendNativeKeys(`{BACKSPACE ${profile.label.length}}checkout{(}`);
+    key(`{BACKSPACE ${profile.label.length}}checkout{(}`);
     const closer = await eventually(async () => {
       const observed = await state();
       const caret = profile.anchor + opening.length;
@@ -2387,16 +2399,16 @@ async function verifyNativeContributor(page, tree, profile) {
     }
     signatures.push(await readArgument(opening, call.first));
     await expect.poll(nativeParameter).toBe(call.first);
-    sendNativeKeys(call.typed);
+    key(call.typed);
     const second = opening + call.typed;
     signatures.push(await readArgument(second, call.second));
     await expect.poll(nativeParameter).toBe(call.second);
     holdSignature = true;
     await writeFile(join(temp, "routed-release.signature-armed"), "");
-    sendNativeKeys(`{LEFT ${call.typed.length}}`);
+    key(`{LEFT ${call.typed.length}}`);
     await eventually(() => stat(join(temp, "routed-release.signature-held")).then(() => true, () => false),
       "held first-argument reply");
-    sendNativeKeys(`{RIGHT ${call.typed.length}}2`);
+    key(`{RIGHT ${call.typed.length}}2`);
     const changed = second + "2";
     await readArgument(changed, call.second);
     await writeFile(join(temp, "routed-release.signature"), "");
@@ -2405,7 +2417,7 @@ async function verifyNativeContributor(page, tree, profile) {
     await expect.poll(nativeParameter).toBe(call.second);
     // Restore the fixture through the mounted editor so the ordinary
     // Close Window action can succeed without a dirty-draft confirmation.
-    sendNativeKeys(`${closer.text ? "{DELETE}" : ""}{BACKSPACE ${changed.length}}${profile.label}`);
+    key(`${closer.text ? "{DELETE}" : ""}{BACKSPACE ${changed.length}}${profile.label}`);
     await expectState(profile.source, end);
   }
   assert.deepEqual(await pane.boundingBox(), bounds);
