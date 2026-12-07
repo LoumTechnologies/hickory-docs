@@ -4313,6 +4313,22 @@ one opener before pairing and received ordinary typing once per key.
 The same editor preserved single-character paste and composition commits
 as literal source.
 
+The Android Compose and Rust-backed editors use the bundled code-region
+rules for delimiter pairing. The Compose field matches the native change
+to an unmarked typing or Backspace event at the same draft revision and
+selection. The Rust-backed editor uses the same pair model against its
+retained source snapshot. The focused Android cases check backward
+selection in a nested Python element, exact replacement and selection
+offsets, literal escaped quotes, and refusal at Markdown prose, comments
+and split CRLF boundaries.
+
+On the Android API 36 emulator, both editors turned `result = call` into
+`result = call()`. Typing `x` placed it between the delimiters, and
+typing `)` skipped the closer. Typing `y()` next and pressing Backspace
+left `result = call(x)y`. The Compose single-line replay also undid and
+redid the first pair as one edit. The retained editor replay used a
+CRLF file. The original saved bytes stayed unchanged.
+
 The Chromium replay types into plain CRLF C++ and Python files, into a
 Python fence, and into nested Python and C++ file elements. It checks the
 exact inserted text and selections, Undo and Redo, clipboard input, a

@@ -1004,6 +1004,8 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     val context = androidx.compose.ui.platform.LocalContext.current
     val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
     val enterRules = remember(context.assets) { SimpleEnterRules.load(context.assets) }
+    val sourcePairs = remember(buffer) { AndroidSourcePairs() }
+    val pairInput = remember(buffer) { AndroidPairInput() }
     var enterIndent by remember { mutableStateOf(editorPreferences.getString("enterIndent", "smart") ?: "smart") }
     var controlArrow by remember { mutableStateOf(editorPreferences.getString("controlArrow", "native") ?: "native") }
     var altArrow by remember { mutableStateOf(editorPreferences.getString("altArrow", "native") ?: "native") }
@@ -1349,11 +1351,13 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
             Box(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
             val selectionColors = androidx.compose.foundation.text.selection.TextSelectionColors(editorPalette.foreground, editorPalette.selection)
             CompositionLocalProvider(androidx.compose.foundation.text.selection.LocalTextSelectionColors provides selectionColors) {
-            SourceSnippetInputSession(buffer) {
+            SourceSnippetInputSession(buffer, pairInput) {
             BasicTextField(state = buffer.state, readOnly = buffer.readOnly,
                 scrollState = scroll,
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(editorPalette.foreground),
                 inputTransformation = InputTransformation {
+                    val pairKey = pairInput.take(originalSelection, buffer.sourceRevision)
+                    var pairApplied = false
                     if (changes.changeCount == 1 && originalSelection.collapsed && !buffer.snippets.inMarkedInput &&
                         buffer.state.composition == null && service != null && buffer.multiRanges.size < 2) {
                         val old = changes.getOriginalRange(0)
@@ -1432,7 +1436,23 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         val original = changes.getOriginalRange(0)
                         val changed = changes.getRange(0)
                         val inserted = asCharSequence().subSequence(changed.min, changed.max).toString()
-                        if (inserted == "\n" && original == originalSelection) {
+                        val nativeEdit = NativeSourceEdit(original.min, original.max, inserted)
+                        val pairing = if (enterRules != null && !buffer.saving && !buffer.resourceDeleted &&
+                            !buffer.snippets.isActive && pairKey?.matches(originalSelection, nativeEdit) == true &&
+                            sourcePairs.mayHandle(inserted.takeUnless(String::isEmpty))) {
+                            sourcePairs.prepare(originalText.toString(), buffer.file.path, originalSelection, nativeEdit, enterRules)
+                        } else null
+                        val pairEdit = pairing?.edit
+                        if (pairing != null && (pairEdit == null ||
+                                hiddenRanges.none { pairEdit.from < it.to && pairEdit.to > it.from } &&
+                                renderedEquations.none { pairEdit.from < it.renderedTo && pairEdit.to > it.renderedFrom })) {
+                            revertAllChanges()
+                            if (pairEdit != null) replace(pairEdit.from, pairEdit.to, pairEdit.text)
+                            this.selection = pairing.selection
+                            pairApplied = true
+                        } else if (pairing != null) {
+                            sourcePairs.clear()
+                        } else if (inserted == "\n" && original == originalSelection) {
                             val source = originalText.toString()
                             val plan = smartEnter(source, original.min, original.max, buffer.file.path, simpleIndent(source), enterIndent, enterRules)
                             if (hiddenRanges.none { plan.from < it.to && plan.to > it.from || plan.from == plan.to && plan.from in it.from until it.to }) {
@@ -1446,19 +1466,20 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         }
                     }
                     }
-                    if (changes.changeCount > 0 || selection != originalSelection) {
+                    if (changes.changeCount > 0 || this.selection != originalSelection) {
                         buffer.advanceSourceRevision(false)
                         scope.launch { buffer.publishSourceRevision() }
                     }
                     if (changes.changeCount == 1 && !buffer.snippets.isActive) {
                         val original = changes.getOriginalRange(0)
                         val range = changes.getRange(0)
-                        val typed = asCharSequence().subSequence(range.min, range.max).toString()
+                        val typed = if (pairApplied) (pairKey as? AndroidPairKey.Insert)?.text.orEmpty()
+                            else asCharSequence().subSequence(range.min, range.max).toString()
                         val trigger = nativeCaretTrigger(typed, service?.completionTriggers.orEmpty())
                         if (original.min == originalSelection.min && original.max == originalSelection.max &&
                             (trigger != null || isNativeCompletionPrefix(typed))) {
                             val draft = asCharSequence().toString()
-                            val caret = TextRange(range.max)
+                            val caret = if (pairApplied) this.selection else TextRange(range.max)
                             val inputRevision = buffer.sourceRevision
                             scope.launch {
                                 kotlinx.coroutines.yield()
@@ -1653,7 +1674,23 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     } else if (buffer.multiSource == source && buffer.multiRanges.size > 1 && event.type == KeyEventType.KeyDown && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && key.device?.isVirtual == false && key.unicodeChar > 0 && buffer.state.composition == null) {
                         val typed=String(Character.toChars(key.unicodeChar))
                         buffer.snippets.inputParallel(typed) || buffer.replaceMultiple(typed)
-                    } else false
+                    } else {
+                        if (event.type == KeyEventType.KeyDown && !event.isCtrlPressed && !event.isMetaPressed &&
+                            buffer.state.composition == null) {
+                            val unicode = key.unicodeChar
+                            val pairKey = when {
+                                key.keyCode == android.view.KeyEvent.KEYCODE_DEL -> AndroidPairKey.Backspace
+                                Character.isValidCodePoint(unicode) && !Character.isISOControl(unicode) ->
+                                    AndroidPairKey.Insert(String(Character.toChars(unicode)))
+                                else -> null
+                            }
+                            if (pairKey != null) {
+                                val offered = pairInput.offer(selected, buffer.sourceRevision, pairKey)
+                                scope.launch { kotlinx.coroutines.yield(); pairInput.retire(offered) }
+                            }
+                        }
+                        false
+                    }
                 }.drawWithContent {
                     val layout = textLayout
                     if (layout?.layoutInput?.text?.text == display) {

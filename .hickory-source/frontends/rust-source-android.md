@@ -153,6 +153,7 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -208,6 +209,8 @@ internal fun WorkspaceFileEditor(
     val palette = LocalIDEEditorPalette.current
     val scope = rememberCoroutineScope()
     val caretLanguage = remember(buffer, scope) { RustCaretLanguage(buffer, scope) }
+    val assets = LocalContext.current.assets
+    val pairRules = remember(assets) { SimpleEnterRules.load(assets) }
 
     LaunchedEffect(binding) {
         val existing = buffer.liveSource as? RustWorkspaceRoom
@@ -342,14 +345,17 @@ internal fun WorkspaceFileEditor(
                 editor.handleSourceKeyDown = { event -> caretLanguage.key(editor, event) }
                 caretLanguage.focused = editor.hasFocus()
                 editor.commitSelectionInput = { entered ->
-                    if (buffer.multiRanges.size < 2) null else binding.replaceSelections(entered)
+                    if (buffer.multiRanges.size > 1) binding.replaceSelections(entered)
+                    else binding.pairInput(entered, pairRules) { caretLanguage.typed(editor, entered) }
                 }
                 editor.onNativeCompositionStart = {
                     buffer.clearMulti()
                     caretLanguage.dismiss()
                 }
                 editor.deleteSelectionInput = { backward ->
-                    if (buffer.multiRanges.size < 2) null else binding.deleteSelections(backward)
+                    if (buffer.multiRanges.size > 1) binding.deleteSelections(backward)
+                    else if (backward) binding.pairInput(null, pairRules) {}
+                    else null
                 }
                 editor.onSourceSelectionGroupChange = binding::restoreSelectionGroup
                 editor.setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -773,7 +779,10 @@ change the workspace can still compute the position from its own draft.
 The floating Find panel uses the mounted snapshot for navigation and replay.
 A text change invalidates the result. Selection and scroll changes alone keep
 it usable. Before applying an edit, the mount checks workspace authority and
-the editor independently verifies its revision and composition state.
+the editor independently verifies its revision and composition state. The
+pairing adapter reads through the caret row and tracked closers in the
+retained source. It submits a single replacement with the directed result
+selection. A skipped closer needs only the snapshot-bound selection call.
 
 <ui:copy id="android-rust-source-binding">
 
@@ -991,6 +1000,7 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
     private var workspaceText: CharSequence? = null
     private var workspaceSelection = TextRange.Zero
     private var synchronizing = false
+    private val sourcePairs = AndroidSourcePairs()
     var projectMarkdown: ((List<SourceChange>) -> Unit)? = null
     var contentRevision by mutableStateOf(0L)
         private set
@@ -1122,6 +1132,44 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         val draft = retained
         return if (draft != null) buffer.retainedDraft === draft && view != null && draft.view === view
             else buffer.retainedDraft == null && (buffer.state.text === workspaceText || buffer.text == mirror)
+    }
+
+    // Read through the current row and any tracked closer, including when the
+    // workspace draft only has a retained snapshot. Writes use that same base.
+    fun pairInput(text: String?, rules: SimpleEnterRules?, typed: () -> Unit): Boolean? {
+        val editor = view ?: return null
+        if (rules == null || !sourcePairs.mayHandle(text) || buffer.readOnly || buffer.saving ||
+            buffer.resourceDeleted || buffer.snippets.isActive || buffer.state.composition != null || !currentText()) return null
+        val selection = buffer.sourceSelection
+        if (selection != editor.sourceSelection().asTextRange()) return null
+        return editor.sourceSnapshot().use { base ->
+            val limit = (rules.maxContext + rules.maxLine).toLong()
+            val wanted = minOf(base.length, limit, maxOf(
+                sourcePairs.trackedPrefixUnits.toLong(), selection.max.toLong() + rules.maxLine + 2,
+            ))
+            if (selection.max > wanted || sourcePairs.trackedPrefixUnits > wanted) return@use null
+            val source = base.read(0, wanted) ?: (wanted.takeIf { it > 0 }?.let { base.read(0, it - 1) })
+                ?: return@use null
+            if (selection.max > source.length || sourcePairs.trackedPrefixUnits > source.length ||
+                (base.length > source.length && source.indexOf('\n', selection.max) < 0)) return@use null
+            val from = if (text == null && selection.collapsed) {
+                if (selection.min == 0) return@use null
+                Character.offsetByCodePoints(source, selection.min, -1)
+            } else selection.min
+            val proposal = sourcePairs.prepare(source, buffer.file.path, selection,
+                NativeSourceEdit(from, selection.max, text.orEmpty()), rules) ?: return@use null
+            val result = proposal.selection.asSourceSelection()
+            val edit = proposal.edit
+            val applied = if (edit == null) editor.selectSource(base, result) else editor.replaceSourceMany(
+                base, listOf(SourceReplacement(edit.from.toLong(), edit.to.toLong(), edit.text)), result,
+            )
+            if (!applied) {
+                sourcePairs.clear()
+                return@use null
+            }
+            if (edit != null && text != null && proposal.selection.collapsed) typed()
+            true
+        }
     }
 
     fun sourcePosition(offset: Int): Pair<Long, Long>? {

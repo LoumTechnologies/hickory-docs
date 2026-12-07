@@ -177,8 +177,11 @@ internal fun changedMarkedSource(before: String, after: String): NativeSourceEdi
 
 Keep one stable Compose interceptor with the existing text field. It observes
 mark, commit and close events, including nested input batches. Ordinary input
-still flows through the existing transformation. The interceptor accepts no
-provider commands and owns no source authority beyond the captured draft.
+still flows through the existing transformation. For a single unmarked edit,
+the interceptor supplies a one-shot typing event at the original selection
+and revision. Composition, context menu actions and compound batches retire
+the event, leaving the stock field to apply its native edit. The interceptor
+owns no source authority beyond the captured draft.
 
 <ui:copy id="android-marked-snippet-connection">
 package com.hickorydocs.simple
@@ -197,13 +200,17 @@ import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-internal fun SourceSnippetInputSession(buffer: DocumentBuffer, content: @Composable () -> Unit) {
+internal fun SourceSnippetInputSession(
+    buffer: DocumentBuffer,
+    pairInput: AndroidPairInput,
+    content: @Composable () -> Unit,
+) {
     // A stable interceptor keeps Compose's input session attached when field
     // context, diagnostics or the rest of the editor recomposes.
-    val interceptor = remember(buffer) {
+    val interceptor = remember(buffer, pairInput) {
         PlatformTextInputInterceptor { original, next ->
             val request = PlatformTextInputMethodRequest { attributes ->
-                MarkedSnippetConnection(original.createInputConnection(attributes), buffer.snippets)
+                MarkedSnippetConnection(original.createInputConnection(attributes), buffer, pairInput)
             }
             next.startInputMethod(request)
         }
@@ -213,8 +220,12 @@ internal fun SourceSnippetInputSession(buffer: DocumentBuffer, content: @Composa
 
 private class MarkedSnippetConnection(
     target: InputConnection,
-    private val snippets: SourceSnippetController,
+    private val buffer: DocumentBuffer,
+    private val pairInput: AndroidPairInput,
 ) : InputConnectionWrapper(target, false) {
+    private val snippets get() = buffer.snippets
+    private var batchOffer: AndroidPairInput.Offer? = null
+    private var batchHasEdit = false
     private val identity = Any()
     private var batchDepth = 0
     private var markedBatch = false
@@ -227,7 +238,10 @@ private class MarkedSnippetConnection(
         body: () -> Boolean,
     ): Boolean {
         if (Looper.myLooper() != Looper.getMainLooper()) return body()
-        if (markedEvent && batchDepth > 0) markedBatch = true
+        if (markedEvent && batchDepth > 0) {
+            markedBatch = true
+            invalidateBatchOffer()
+        }
         if (markedEvent) snippets.enteringMarkedEvent()
         val accepted = try {
             before()
@@ -238,6 +252,34 @@ private class MarkedSnippetConnection(
         if (batchDepth == 0) snippets.settleMarkedInput(identity)
         return accepted
     }
+
+    private fun invalidateBatchOffer() {
+        batchHasEdit = true
+        pairInput.retire(batchOffer)
+        batchOffer = null
+    }
+
+    private inline fun typed(key: AndroidPairKey?, body: () -> Boolean): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) return body()
+        val eligible = key?.takeIf { !markedBatch && !snippets.inMarkedInput && buffer.state.composition == null }
+        if (batchDepth > 0 && (batchHasEdit || eligible == null)) {
+            invalidateBatchOffer()
+            return body()
+        }
+        val offered = eligible?.let { pairInput.offer(buffer.state.selection, buffer.sourceRevision, it) }
+        if (batchDepth > 0) {
+            batchHasEdit = true
+            batchOffer = offered
+            return body()
+        }
+        return try { body() } finally { pairInput.retire(offered) }
+    }
+
+    private fun inserted(text: CharSequence?, newCursorPosition: Int): AndroidPairKey? =
+        text?.toString()?.takeIf { it.isNotEmpty() && newCursorPosition == 1 }?.let { AndroidPairKey.Insert(it) }
+
+    private fun deleted(before: Int, after: Int): AndroidPairKey? =
+        AndroidPairKey.Backspace.takeIf { before == 1 && after == 0 && buffer.state.selection.collapsed }
 
     private fun starts() = snippets.beginMarkedInput(identity)
     private fun startsRegion(start: Int, end: Int) =
@@ -258,14 +300,29 @@ private class MarkedSnippetConnection(
         native(markedEvent = true, before = { startsRegion(start, end) }) { super.setComposingRegion(start, end, textAttribute) }
 
     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean =
-        native(before = { snippets.markCommitRequested(identity) }) { super.commitText(text, newCursorPosition) }
+        typed(inserted(text, newCursorPosition)) {
+            native(before = { snippets.markCommitRequested(identity) }) { super.commitText(text, newCursorPosition) }
+        }
 
     @RequiresApi(33)
     override fun commitText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean =
-        native(before = { snippets.markCommitRequested(identity) }) { super.commitText(text, newCursorPosition, textAttribute) }
+        typed(inserted(text, newCursorPosition)) {
+            native(before = { snippets.markCommitRequested(identity) }) { super.commitText(text, newCursorPosition, textAttribute) }
+        }
+
+    override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+        typed(deleted(beforeLength, afterLength)) { super.deleteSurroundingText(beforeLength, afterLength) }
+
+    override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+        typed(deleted(beforeLength, afterLength)) { super.deleteSurroundingTextInCodePoints(beforeLength, afterLength) }
+
+    override fun performContextMenuAction(id: Int): Boolean =
+        typed(null) { super.performContextMenuAction(id) }
 
     override fun finishComposingText(): Boolean =
-        native(before = { snippets.markCommitRequested(identity) }) { super.finishComposingText() }
+        typed(null) {
+            native(before = { snippets.markCommitRequested(identity) }) { super.finishComposingText() }
+        }
 
     override fun beginBatchEdit(): Boolean {
         val accepted = super.beginBatchEdit()
@@ -277,13 +334,23 @@ private class MarkedSnippetConnection(
         if (Looper.myLooper() != Looper.getMainLooper()) return super.endBatchEdit()
         if (batchDepth > 0) batchDepth--
         val marked = markedBatch
-        if (batchDepth == 0) markedBatch = false
-        return native(markedEvent = marked) { super.endBatchEdit() }
+        if (batchDepth > 0) return native(markedEvent = marked) { super.endBatchEdit() }
+        markedBatch = false
+        return try {
+            native(markedEvent = marked) { super.endBatchEdit() }
+        } finally {
+            pairInput.retire(batchOffer)
+            batchOffer = null
+            batchHasEdit = false
+        }
     }
 
     override fun closeConnection() {
         super.closeConnection()
-        if (Looper.myLooper() == Looper.getMainLooper()) snippets.settleMarkedInput(identity, closing = true)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            pairInput.retire(batchOffer)
+            snippets.settleMarkedInput(identity, closing = true)
+        }
     }
 }
 </ui:copy>

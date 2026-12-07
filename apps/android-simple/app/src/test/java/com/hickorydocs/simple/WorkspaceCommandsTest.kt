@@ -23,6 +23,80 @@ class WorkspaceCommandsTest {
         assertNotNull(commandReason("unknown",context));assertNotNull(commandReason("back",context));assertNotNull(commandReason("multi",context))
     }
 }
+class AndroidPairInputTest {
+    private val rules = SimpleEnterRules(checkNotNull(javaClass.classLoader?.getResourceAsStream("enter-rules.json"))
+        .bufferedReader().use { it.readText() })
+
+    @Test fun nestedCodePairsKeepDirectedSelectionsAndSkipMatchingClosers() {
+        val source = "Notes 🧪\r\n<hickory:file path=\"calc.py\">\r\ncall(item)\r\n</hickory:file>\r\n"
+        val pairs = AndroidSourcePairs()
+        val start = source.indexOf("item")
+        val selected = TextRange(start + 4, start)
+        val wrap = checkNotNull(pairs.prepare(source, "notes.md", selected, NativeSourceEdit(start, start + 4, "["), rules))
+        assertEquals(NativeSourceEdit(start, start + 4, "[item]"), wrap.edit)
+        assertEquals(TextRange(start + 5, start + 1), wrap.selection)
+        val wrapped = source.replaceRange(start, start + 4, "[item]") + "A later edit\r\n"
+        val skip = checkNotNull(pairs.prepare(wrapped, "notes.md", TextRange(start + 5),
+            NativeSourceEdit(start + 5, start + 5, "]"), rules))
+        assertNull(skip.edit)
+        assertEquals(TextRange(start + 6), skip.selection)
+        assertNull(pairs.prepare(wrapped, "notes.md", TextRange(start + 5), NativeSourceEdit(start + 5, start + 5, "]"), rules))
+    }
+
+    @Test fun onlyEmptyTrackedPairsDeleteTogetherAndEscapedQuotesStayLiteral() {
+        val source = "call"
+        val path = "calc.py"
+        val pairs = AndroidSourcePairs()
+        val open = NativeSourceEdit(4, 4, "(")
+        assertEquals(NativeSourceEdit(4, 4, "()"), pairs.prepare(source, path, TextRange(4), open, rules)?.edit)
+        val backspace = NativeSourceEdit(4, 5, "")
+        assertNull(pairs.prepare("name()", path, TextRange(5), backspace, rules))
+        assertNotNull(pairs.prepare(source, path, TextRange(4), open, rules))
+        val removed = checkNotNull(pairs.prepare("call()", path, TextRange(5), backspace, rules))
+        assertEquals(NativeSourceEdit(4, 6, ""), removed.edit)
+        assertEquals(TextRange(4), removed.selection)
+
+        assertNotNull(pairs.prepare("", path, TextRange(0), NativeSourceEdit(0, 0, "\""), rules))
+        assertNull(pairs.prepare("\"\"", path, TextRange(1), NativeSourceEdit(1, 1, "\\"), rules))
+        assertNull(pairs.prepare("\"\\\"", path, TextRange(2), NativeSourceEdit(2, 2, "\""), rules))
+        val skipped = checkNotNull(pairs.prepare("\"\\\"\"", path, TextRange(3), NativeSourceEdit(3, 3, "\""), rules))
+        assertNull(skipped.edit)
+        assertEquals(TextRange(4), skipped.selection)
+    }
+
+    @Test fun pairingDeclinesProseCommentsRustApostrophesAndSplitCrLf() {
+        for ((path, source) in listOf("notes.md" to "Notes", "calc.py" to "x = 0 # note", "style.css" to "/* note")) {
+            val at = source.length
+            assertNull(AndroidSourcePairs().prepare(source, path, TextRange(at), NativeSourceEdit(at, at, "("), rules))
+        }
+        val pairs = AndroidSourcePairs()
+        assertNull(pairs.prepare("", "main.rs", TextRange(0), NativeSourceEdit(0, 0, "'"), rules))
+        val source = "```python\r\ncall\r\n```\r\n"
+        val split = source.indexOf('\n')
+        assertNull(pairs.prepare(source, "notes.md", TextRange(split), NativeSourceEdit(split, split, "("), rules))
+        val across = TextRange(source.indexOf("call"), source.lastIndexOf("```"))
+        assertNull(pairs.prepare(source, "notes.md", across, NativeSourceEdit(across.min, across.max, "("), rules))
+    }
+
+    @Test fun typingOfferBindsNativeEditToOneRevisionAndSelection() {
+        val input = AndroidPairInput()
+        val selected = TextRange(6, 2)
+        val key = AndroidPairKey.Insert("[")
+        input.offer(selected, 3, key)
+        assertNull(input.take(TextRange(2, 6), 3))
+        input.offer(selected, 3, key)
+        assertNull(input.take(selected, 4))
+        val retired = input.offer(selected, 4, key)
+        input.offer(selected, 4, key)
+        input.retire(retired)
+        val accepted = checkNotNull(input.take(selected, 4))
+        assertTrue(accepted.matches(selected, NativeSourceEdit(2, 6, "[")))
+        assertFalse(accepted.matches(selected, NativeSourceEdit(2, 6, "[]")))
+        assertFalse(accepted.matches(selected, NativeSourceEdit(2, 5, "[")))
+        assertNull(input.take(selected, 4))
+    }
+}
+
 class AndroidLineCommandTest {
     @Test fun selectionCommandsRequestTheDraftAndPreserveBackwardSelection() = verifySelectionCommands(composer = false)
 
