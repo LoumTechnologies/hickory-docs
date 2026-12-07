@@ -56,3 +56,17 @@
   width: 2px;
   height: 18px;
 }
+
+.rust-editor-secondary-selection {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  height: 18px;
+  background: Highlight;
+  opacity: 0.35;
+}
+
+.rust-editor-secondary-selection[data-kind="caret"] {
+  background: FieldText;
+  opacity: 1;
+}

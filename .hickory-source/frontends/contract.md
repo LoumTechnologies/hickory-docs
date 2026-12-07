@@ -4607,20 +4607,21 @@ unterminated final line and preserve the saved baseline.
 
 Every editor needs multiple selections for editing repeated text. The
 CodeMirror browser variants use their rectangular and multi-cursor commands.
-The Rust-backed Simple Browser still needs grouped editing. Apple and Android
-offer Select all matches in Find and column selection and additional cursors
+Apple and Android offer Select all matches in Find and column selection and additional cursors
 above or below in Edit, bounded to 256 selections. Apple broadcasts ordinary
 typing through one native undo transaction. Android broadcasts physical-keyboard
 typing and offers Apply to selections for touch input.
 
-The Qt and WinForms local source panes select up to 256 Find matches or use
-the existing Edit menu to select a column or add a cursor above or below.
+The Qt, WinForms and Rust-backed Simple Browser local source panes select
+up to 256 Find matches or use the existing Edit menu to select a column or
+add a cursor above or below.
 Typing, pasting, Backspace and Delete apply through one native history step.
 Undo and Redo restore the group. Column and adjacent-caret commands use
 UTF-16 columns on logical source rows. They clamp before a short row's
 line ending or a scalar that crosses the requested column. An adjacent caret
 on a short row retains the requested column for the next longer row. IME
-composition on Apple, Android, Qt and WinForms retires secondary selections.
+composition on Apple, Android, Qt, WinForms and the Rust-backed Simple
+Browser retires secondary selections.
 
 The mounted Qt verifier opens Find on a CRLF source with
 `call(alpha, alpha)`. It shows the secondary selection, types `call(x, x)`
@@ -4634,6 +4635,16 @@ test checks the clamped short row and recovery of the longer-row column.
 The WinForms managed verifier checks bounded matching, grapheme-safe edits
 and the same column boundaries through the Rust ABI. The desktop Edit
 menu and RichEdit input fixture still need mounted application runs.
+
+The mounted Rust-backed Simple Browser witness uses the real engine and
+Wasm editor in Chromium, Firefox and WebKit. Find turns `call(alpha, alpha)`
+into `call(x, x)` through one two-edit transaction. Undo restores the second
+highlight and Redo restores both carets. The test inserts and deletes a
+clipboard emoji at each caret, checks a regex match spanning CRLF, and
+refuses a 257-match search. Column selection and adjacent cursors clamp
+on a short row and avoid splitting 🙂. The save preserves the fixture's
+mixed LF and CRLF. Chromium's browser IME sends preedit and commits `犬`
+at the primary caret after retiring the secondary carets.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
 

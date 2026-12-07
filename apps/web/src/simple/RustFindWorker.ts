@@ -5,12 +5,14 @@ export type RustRegexRequest = Common & (
   | { kind: "find"; selection: Span; backward: boolean; skipEmpty: boolean }
   | { kind: "replace"; replacement: string; selection: Span }
   | { kind: "replaceAll"; replacement: string }
+  | { kind: "selectAll" }
 );
 
 export type RegexChange = { at: number; removed: string; inserted: string };
 export type RustRegexResult =
   | { kind: "match"; range?: Span }
   | { kind: "replacements"; matches: number; changes: RegexChange[] }
+  | { kind: "selections"; ranges: Span[] }
   | { kind: "error"; message: string }
   | { kind: "cancelled" };
 
@@ -105,6 +107,14 @@ function run(request: RustRegexRequest): RustRegexResult {
   const { source } = request;
   const logical = logicalText(source);
   if (request.kind === "find") return { kind: "match", range: find(pattern, logical, request) };
+  if (request.kind === "selectAll") {
+    const ranges: Span[] = [];
+    for (let match = next(pattern, logical.text); match; match = next(pattern, logical.text)) {
+      if (ranges.length === 256) return { kind: "error", message: "Too many matches. Narrow your search." };
+      ranges.push(sourceRange(logical, match));
+    }
+    return { kind: "selections", ranges };
+  }
 
   const newline = source.charCodeAt(source.indexOf("\n") - 1) === 13 ? "\r\n" : "\n";
   const changes: RegexChange[] = [];

@@ -78,6 +78,7 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     update(name: string, readonly: boolean) {
       input.setAttribute("aria-label", name);
       input.readOnly = readonly;
+      if (readonly) surface.clearSelectionGroup();
       surface.publishHistory();
     },
     history: surface.history,
@@ -95,6 +96,10 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     setProseParagraphs: surface.setProseParagraphs,
     get softWrap() { return surface.softWrap; },
     selectRange: surface.selectRange,
+    selectMatches: surface.selectMatches,
+    selectRectangle: surface.selectRectangle,
+    addCursor: surface.addCursor,
+    groupActive: surface.groupActive,
     replaceMatch: surface.replaceMatch,
     replaceMatches: surface.replaceMatches,
     setSourceInput: surface.setSourceInput,
@@ -120,6 +125,12 @@ interface Selection extends Span {
 }
 
 type SelectionTarget = Span & Partial<Pick<Selection, "direction" | "upstream">>;
+interface SelectionGroup {
+  ranges: readonly Selection[];
+  primary: number;
+  goalColumn?: number;
+}
+const SOURCE_SELECTION_LIMIT = 256;
 
 interface SourceChange { at: number; removed: string; inserted: string }
 
@@ -128,6 +139,8 @@ interface SourceEdit {
   before: Selection;
   after: Selection;
   onReplay?: (backward: boolean) => void;
+  groupBefore?: SelectionGroup;
+  groupAfter?: SelectionGroup;
 }
 
 type InputPlan = {
@@ -405,6 +418,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let snapshot = buffer.snapshot();
   let window = windowAt(snapshot, 0, 1);
   let parked: Selection | undefined;
+  let selectionGroup: SelectionGroup | undefined;
   let composing = false;
   let compositionSelection: { source: Selection; local?: Span } | undefined;
   let verticalGoal: { column: number; x?: number; inSource: boolean } | undefined;
@@ -444,7 +458,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let inlineMeasure: HTMLSpanElement | undefined;
   let measuredInline: { window: TextWindow; row: number; node: Text } | undefined;
   const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
-  overlay.append(measure, wrapMeasure, fontProbe);
+  const groupMarks = document.createElement("div");
+  overlay.append(measure, wrapMeasure, fontProbe, groupMarks);
   spacer.append(overlay);
   let fontProbeWidth = fontProbe.getBoundingClientRect().width;
   const presence = buffer.remoteCarets ? overlay : undefined;
@@ -561,7 +576,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const breaks = group?.breaks ?? wrapRows?.breaks.get(row) ?? [];
     const part = Math.max(0, Math.min(breaks.length, Math.floor((y - layoutTop(group?.first ?? row)) / ROW_HEIGHT)));
     return { start: breaks[part - 1]?.at ?? group?.start ?? line.start,
-      end: breaks[part]?.at ?? group?.end ?? contentEnd(line), continuation: part > 0 };
+      end: breaks[part]?.at ?? group?.end ?? contentEnd(line),
+      y: layoutTop(group?.first ?? row) + part * ROW_HEIGHT, continuation: part > 0 };
   }
 
   function paragraphAt(line: number) {
@@ -1407,6 +1423,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function setWindowSelection(selection: Selection) {
+    if (selectionGroup && !sameGroupPrimary(selectionGroup, selection)) clearSelectionGroup();
     const collapsed = selection.start === selection.end;
     const upstream = collapsed && selection.upstream && selection.start > window.start;
     const start = window.local(selection.start, upstream);
@@ -1419,7 +1436,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function scheduleCarets() {
-    if (detached || (!presence && !buffer.publishCaret) || caretFrame !== undefined) return;
+    if (detached || (!selectionGroup && !presence && !buffer.publishCaret) || caretFrame !== undefined) return;
     caretFrame = requestAnimationFrame(() => {
       caretFrame = undefined;
       if (hasCaret && !composing) {
@@ -1427,7 +1444,47 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         buffer.publishCaret?.(snapshot, selection.direction === "backward" ? selection.start : selection.end);
       }
       paintCarets();
+      paintSelectionGroup();
     });
+  }
+
+  function paintSelectionGroup() {
+    if (input.value !== window.text) return;
+    const group = activeSelectionGroup();
+    if (!group) return;
+    const marks = document.createDocumentFragment();
+    const top = verticalViewport.top;
+    const bottom = top + viewport.clientHeight;
+    for (const [index, range] of group.ranges.entries()) {
+      if (index === group.primary) continue;
+      const row = snapshot.lineAt(range.start);
+      if (row === undefined) continue;
+      const first = visualSlice(row, range.start);
+      if (!first || first.y >= bottom) continue;
+      if (range.start === range.end) {
+        paint(range);
+        continue;
+      }
+      for (let y = Math.max(first.y, top); y < bottom;) {
+        const part = visualSliceAtY(logicalAt(y), y);
+        if (!part || part.start >= range.end) break;
+        const start = Math.max(part.start, range.start), end = Math.min(part.end, range.end);
+        if (start < end) paint({ start, end });
+        y = Math.max(y + 1, part.y + ROW_HEIGHT);
+      }
+    }
+    groupMarks.replaceChildren(marks);
+
+    function paint(range: Span) {
+      const rect = sourceInlineRect(range);
+      if (!rect) return;
+      const marker = document.createElement("span");
+      marker.className = "rust-editor-secondary-selection";
+      marker.dataset.kind = range.start === range.end ? "caret" : "range";
+      marker.style.width = `${Math.max(2, rect.width)}px`;
+      marker.style.transform = `translate(${rect.x + viewport.scrollLeft}px, ${rect.y + viewport.scrollTop}px)`;
+      marks.append(marker);
+    }
   }
 
   function paintCarets() {
@@ -1500,6 +1557,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function pointer(event: PointerEvent) {
+    clearSelectionGroup();
     historyRun = undefined;
     interaction++;
     parked = undefined;
@@ -1668,6 +1726,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function key(event: KeyboardEvent) {
+    if (selectionGroup && /^(Arrow|Home$|End$|Page|Escape$|Tab$)/.test(event.key)) clearSelectionGroup();
     if (!geckoHistory && /^(Arrow|Home$|End$|Page|Escape$|Tab$)/.test(event.key)) historyRun = undefined;
     interaction++;
     if (goToDocumentBoundary(event)) {
@@ -1696,6 +1755,12 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         return;
       }
       if (["c", "x", "v"].includes(key)) return; // Clipboard events own these commands.
+    }
+    if (selectionGroup && !composing && !event.isComposing && !event.altKey && !event.metaKey &&
+      !event.ctrlKey && (event.key === "Backspace" || event.key === "Delete")) {
+      event.preventDefault();
+      editSelectionGroup("", event.key === "Backspace" ? -1 : 1);
+      return;
     }
     if (parked && parked.start !== parked.end) {
       if (!composing && !event.isComposing && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
@@ -1918,6 +1983,19 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       }
       return;
     }
+    if (selectionGroup) {
+      const kind = event.inputType;
+      const typing = kind === "insertText" || kind === "insertLineBreak" || kind === "insertParagraph";
+      const deleting = kind === "deleteContentBackward" || kind === "deleteContentForward";
+      if (event.cancelable && (deleting || typing && (kind !== "insertText" || event.data !== null))) {
+        event.preventDefault();
+        pending = undefined;
+        editSelectionGroup(deleting ? "" : kind === "insertText" ? event.data! : "\n",
+          deleting ? kind === "deleteContentBackward" ? -1 : 1 : undefined);
+        return;
+      }
+      if (!typing && !deleting) clearSelectionGroup();
+    }
     if (parked && parked.start !== parked.end) {
       pending = undefined;
       if (!event.cancelable || composing || event.isComposing) return;
@@ -1989,6 +2067,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       return;
     }
     if (window.text === input.value) return;
+    if (applyObservedGroupInput(kind ?? prior?.kind)) return;
+    clearSelectionGroup();
     if (parked) {
       // Some insertions only report the observed input, with no cancelable beforeinput.
       if (parked.start === parked.end || !change || change.isComposing || !replaceOutsideWindow(parked, change)) {
@@ -2108,7 +2188,9 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     snapshot.close();
     snapshot = buffer.snapshot();
     renewWrapIndex(provisional);
-    showSelection(edit.after, revealCaret);
+    restoreSelectionGroup(edit.groupAfter);
+    const target = edit.groupAfter ? normalizeCrlfSelection(edit.after) : edit.after;
+    showSelection(selectionGroup?.ranges[selectionGroup.primary] ?? target, revealCaret);
     publishHistory();
     return true;
   }
@@ -2181,7 +2263,9 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     event.preventDefault();
     if (input.readOnly || composing) return;
     const text = event.clipboardData.getData("text/plain");
-    if (text) replaceSelection(selected(), text);
+    if (!text) return;
+    if (selectionGroup) editSelectionGroup(text);
+    else replaceSelection(selected(), text);
   }
 
   function replay(backward: boolean, fallback = selected()) {
@@ -2232,7 +2316,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     snapshot = buffer.snapshot();
     renewWrapIndex(provisional);
     const selection = backward ? edit.before : edit.after;
-    showSelection(selection, true);
+    const savedGroup = backward ? edit.groupBefore : edit.groupAfter;
+    restoreSelectionGroup(savedGroup);
+    const target = savedGroup ? normalizeCrlfSelection(selection) : selection;
+    showSelection(selectionGroup?.ranges[selectionGroup.primary] ?? target, true);
     publishHistory();
     edit.onReplay?.(backward);
     return true;
@@ -2413,12 +2500,199 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (detached || composing || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
       || range.start < 0 || range.end < range.start || range.end > snapshot.length
       || snapshot.lineAt(range.start) === undefined || snapshot.lineAt(range.end) === undefined) return false;
+    clearSelectionGroup();
     interaction++;
     verticalGoal = undefined;
     const direction = range.direction ?? "forward";
     showSelection({ ...range, direction }, true);
     buffer.publishCaret?.(snapshot, direction === "backward" ? range.start : range.end);
     return true;
+  }
+
+  function canSelectGroup() {
+    return !detached && !composing && !input.readOnly && !buffer.localHistory && !!buffer.replaceMany;
+  }
+
+  function sameGroupPrimary(group: SelectionGroup, selection: Selection) {
+    const primary = group.ranges[group.primary];
+    return primary.start === selection.start && primary.end === selection.end &&
+      (primary.start === primary.end || (primary.direction === "backward") === (selection.direction === "backward"));
+  }
+
+  function activeSelectionGroup() {
+    if (selectionGroup && (!canSelectGroup() || !sameGroupPrimary(selectionGroup, selected()))) clearSelectionGroup();
+    return selectionGroup;
+  }
+
+  function groupSelectionChanged() {
+    // A projected selection can emit events while the textarea is still
+    // installing its value. Observe the settled selection on the next frame.
+    if (selectionGroup) scheduleCarets();
+  }
+
+  function clearSelectionGroup() {
+    if (!selectionGroup) return;
+    selectionGroup = undefined;
+    groupMarks.replaceChildren();
+  }
+
+  function showSelectionGroup(group: SelectionGroup) {
+    clearSelectionGroup();
+    selectionGroup = group.ranges.length > 1 ? group : undefined;
+    interaction++;
+    historyRun = undefined;
+    verticalGoal = undefined;
+    showSelection(group.ranges[group.primary], true);
+  }
+
+  function splitsCrlf(at: number) {
+    return at > 0 && at < snapshot.length && snapshot.read({ start: at - 1, end: at + 1 }) === "\r\n";
+  }
+
+  function normalizeCrlfSelection(selection: Selection) {
+    const { start, end } = selection;
+    return { ...selection, start: start + Number(splitsCrlf(start)), end: end + Number(splitsCrlf(end)) };
+  }
+
+  function restoreSelectionGroup(group: SelectionGroup | undefined) {
+    clearSelectionGroup();
+    if (!group || !canSelectGroup()) return;
+    const ranges: Selection[] = [];
+    let primary = 0;
+    for (const [index, original] of group.ranges.entries()) {
+      const range = normalizeCrlfSelection(original);
+      const previous = ranges.at(-1);
+      if (!previous || previous.start !== range.start || previous.end !== range.end) ranges.push(range);
+      if (index === group.primary) primary = ranges.length - 1;
+    }
+    if (ranges.length > 1) selectionGroup = { ...group, ranges, primary };
+  }
+
+  function selectMatches(matches: readonly Span[]) {
+    if (!canSelectGroup() || !matches.length || matches.length > SOURCE_SELECTION_LIMIT) return false;
+    const ranges: Selection[] = [];
+    const selection = selected();
+    const origin = selection.direction === "backward" ? selection.start : selection.end;
+    let primary = -1, previous: Span | undefined;
+    for (const { start, end } of matches) {
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start ||
+        (previous && (start < previous.end || start === previous.start)) || splitsCrlf(start) || splitsCrlf(end) ||
+        snapshot.lineAt(start) === undefined || snapshot.lineAt(end) === undefined) return false;
+      if (primary < 0 && (end > origin || start === origin)) primary = ranges.length;
+      previous = { start, end };
+      ranges.push({ start, end, direction: start === end ? "none" : "forward" });
+    }
+    showSelectionGroup({ ranges, primary: Math.max(0, primary) });
+    return true;
+  }
+
+  function clampedColumn(line: number, column: number) {
+    const row = snapshot.line(line);
+    if (!row) return;
+    const point = Math.min(row.start + column, contentEnd(row));
+    if (snapshot.lineAt(point) !== undefined) return point;
+    if (point > row.start) return point - 1;
+  }
+
+  function selectRectangle() {
+    if (!canSelectGroup()) return false;
+    const selection = selected();
+    const first = positionAt(selection.start), last = positionAt(selection.end);
+    if (!first || !last || last.line <= first.line || last.line - first.line >= SOURCE_SELECTION_LIMIT) return false;
+    const left = Math.min(first.character, last.character), right = Math.max(first.character, last.character);
+    const ranges: Selection[] = [];
+    for (let line = first.line; line <= last.line; line++) {
+      const start = clampedColumn(line, left), end = clampedColumn(line, right);
+      if (start === undefined || end === undefined) return false;
+      ranges.push({ start, end, direction: start === end ? "none" : selection.direction === "backward" ? "backward" : "forward" });
+    }
+    showSelectionGroup({ ranges, primary: selection.direction === "backward" ? 0 : ranges.length - 1 });
+    return true;
+  }
+
+  function addCursor(direction: -1 | 1) {
+    if (!canSelectGroup()) return false;
+    const active = activeSelectionGroup();
+    const ranges = active?.ranges ?? [selected()];
+    if (ranges.length >= SOURCE_SELECTION_LIMIT) return false;
+    const outer = direction < 0 ? ranges[0] : ranges[ranges.length - 1];
+    const head = positionAt(outer.direction === "backward" ? outer.start : outer.end);
+    const line = snapshot.lineAt(direction < 0 ? outer.start : outer.end);
+    if (!head || line === undefined || line + direction < 0 || line + direction >= snapshot.lines) return false;
+    const goalColumn = active?.goalColumn ?? head.character;
+    const at = clampedColumn(line + direction, goalColumn);
+    if (at === undefined) return false;
+    const added = { start: at, end: at, direction: "none" as const };
+    showSelectionGroup(direction < 0 ? { ranges: [added, ...ranges], primary: 0, goalColumn }
+      : { ranges: [...ranges, added], primary: ranges.length, goalColumn });
+    return true;
+  }
+
+  function adjacentGrapheme(at: number, direction: -1 | 1): Span | undefined {
+    if (direction < 0 ? at === 0 : at === snapshot.length) return { start: at, end: at };
+    const row = snapshot.lineAt(at);
+    let line = row === undefined ? undefined : snapshot.line(row);
+    if (direction < 0 && row !== undefined && row > 0 && line?.start === at) line = snapshot.line(row - 1);
+    if (!line || line.end - line.start > MAX_WINDOW_UNITS) return;
+    const text = snapshot.read(line);
+    if (!text) return;
+    const neighbor = at - line.start - Number(direction < 0);
+    const cluster = graphemes?.segment(text).containing(neighbor);
+    if (cluster) return { start: line.start + cluster.index, end: line.start + cluster.index + cluster.segment.length };
+    const paired = text[neighbor] === "\n" && text[neighbor - 1] === "\r";
+    const start = neighbor - Number(paired || isInsidePair(text, neighbor));
+    const end = start + (text.slice(start, start + 2) === "\r\n" || isInsidePair(text, start + 1) ? 2 : 1);
+    if (start >= 0 && end <= text.length) return { start: line.start + start, end: line.start + end };
+  }
+
+  // Some browsers report committed text only through input. Require the
+  // observed change to target the old primary range before replaying it.
+  function applyObservedGroupInput(kind?: string) {
+    if (!selectionGroup || !canSelectGroup() || compositionSelection) return false;
+    const primary = selectionGroup.ranges[selectionGroup.primary];
+    const typing = kind === "insertText" || kind === "insertLineBreak" || kind === "insertParagraph";
+    const direction = kind === "deleteContentBackward" ? -1 : kind === "deleteContentForward" ? 1 : undefined;
+    if (!typing && !direction) return false;
+    const source = direction && primary.start === primary.end ? adjacentGrapheme(primary.start, direction) : primary;
+    if (!source) return false;
+    const start = window.local(source.start), end = window.local(source.end, start !== undefined && source.start !== source.end);
+    if (start === undefined || end === undefined) return false;
+    const edit = changedSpan(window.text, input.value, { start, end });
+    if (edit.old.start !== start || edit.old.end !== end || (direction && edit.text)) return false;
+    install(primary, true);
+    editSelectionGroup(edit.text, direction);
+    return true;
+  }
+
+  function editSelectionGroup(text: string, direction?: -1 | 1) {
+    const group = activeSelectionGroup();
+    if (!group) return false;
+    const changes: SourceChange[] = [];
+    const ranges: Selection[] = [];
+    let shift = 0, through = 0, primary = 0;
+    for (const [index, selectedRange] of group.ranges.entries()) {
+      const range = direction && selectedRange.start === selectedRange.end
+        ? adjacentGrapheme(selectedRange.start, direction) : selectedRange;
+      if (!range || range.start < through) return false;
+      through = range.end;
+      const removed = snapshot.read(range);
+      if (removed === undefined) return false;
+      let inserted = text;
+      if (text.includes("\n")) {
+        const row = snapshot.lineAt(range.start), line = row === undefined ? undefined : snapshot.line(row);
+        const eol = line && line.end - contentEnd(line) === 2 ? "\r\n" : "\n";
+        inserted = text.replace(/\r?\n/g, eol);
+      }
+      if (removed !== inserted) changes.push({ at: range.start, removed, inserted });
+      const at = range.start + inserted.length + shift;
+      shift += inserted.length - removed.length;
+      if (ranges.at(-1)?.end !== at) ranges.push({ start: at, end: at, direction: "none" });
+      if (index === group.primary) primary = ranges.length - 1;
+    }
+    const after = { ranges, primary };
+    if (!changes.length) { showSelectionGroup(after); return true; }
+    return commit({ changes, before: group.ranges[group.primary], after: ranges[primary],
+      groupBefore: group, groupAfter: after }, true);
   }
 
   function replaceMatch(range: Span, expected: string, replacement: string, reveal = true) {
@@ -2479,6 +2753,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       undo.length = redo.length = 0;
       historyRun = undefined;
       verticalGoal = undefined;
+      clearSelectionGroup();
       cancelDrag();
       snapshot.close();
       snapshot = buffer.snapshot();
@@ -2507,6 +2782,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   });
   const compositionStart = () => {
     if (composing) return;
+    clearSelectionGroup();
     historyRun = undefined;
     // Subsequent beforeinput events address the marked draft. Retain the
     // original window range so the final diff cannot reinterpret a folded CRLF.
@@ -2554,6 +2830,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   view.addEventListener("pointercancel", dragStop, true);
   view.addEventListener("blur", cancelDrag);
   input.addEventListener("keydown", key);
+  input.addEventListener("selectionchange", groupSelectionChanged);
+  input.addEventListener("select", groupSelectionChanged);
   input.addEventListener("beforeinput", beforeInput);
   input.addEventListener("input", update);
   input.addEventListener("dragstart", beginNativeMove);
@@ -2590,6 +2868,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     // Uncommitted IME input cannot be carried into a different tab focus.
     if (!saved) return false;
     detached = saved;
+    clearSelectionGroup();
     pending = undefined;
     cancelLongWrap();
     releaseCodeContext();
@@ -2649,6 +2928,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     view.removeEventListener("pointercancel", dragStop, true);
     view.removeEventListener("blur", cancelDrag);
     input.removeEventListener("keydown", key);
+    input.removeEventListener("selectionchange", groupSelectionChanged);
+    input.removeEventListener("select", groupSelectionChanged);
     input.removeEventListener("beforeinput", beforeInput);
     input.removeEventListener("input", update);
     input.removeEventListener("dragstart", beginNativeMove);
@@ -2680,7 +2961,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
-    selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput, setInputPlanner,
+    selection: selected, selectRange, selectMatches, selectRectangle, addCursor,
+    groupActive: () => !!selectionGroup && canSelectGroup(), clearSelectionGroup, replaceMatch, replaceMatches, setSourceInput, setInputPlanner,
     get interaction() { return interaction; },
     session: () => detached && { viewport: detached, undo, redo },
   };

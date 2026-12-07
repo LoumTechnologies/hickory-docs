@@ -2056,7 +2056,8 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
     const writable = () => !buffer.readonly && !buffer.saving && !buffer.resourceDeleted && !buffer.transient && !buffer.liveRoom;
     const caretAt = () => {
       if (currentRustSource(buffer) !== pane || buffer.file.path !== path || buffer.namespace !== namespace ||
-        input.ownerDocument.activeElement !== input || surface.isComposing() || buffer.resourceDeleted || buffer.transient) return;
+        input.ownerDocument.activeElement !== input || surface.isComposing() || surface.groupActive() ||
+        buffer.resourceDeleted || buffer.transient) return;
       const { start, end } = surface.selection();
       if (start === end) return start;
     };
@@ -3497,6 +3498,23 @@ async function findRustLiteral(source: string, query: string, selection: Span, b
   }
 }
 
+async function selectRustLiteralMatches(source: string, query: string, matchCase: boolean, isCurrent: () => boolean) {
+  const pattern = rustLiteralPattern(query, matchCase);
+  const ranges: Span[] = [];
+  if (!pattern) return { kind: "selections" as const, ranges };
+  let through = 0;
+  for await (const { first, last, chunk } of rustFindChunks(source, query, [[0, source.length, source.length]], false, isCurrent)) {
+    pattern.lastIndex = Math.max(0, through - first);
+    for (let match = pattern.exec(chunk); match && first + match.index < last; match = pattern.exec(chunk)) {
+      if (ranges.length === 256) return { kind: "error" as const, message: "Too many matches. Narrow your search." };
+      const start = first + match.index;
+      through = start + match[0].length;
+      ranges.push({ start, end: through });
+    }
+  }
+  return { kind: "selections" as const, ranges };
+}
+
 async function planRustReplacements(source: string, query: string, replacement: string, matchCase: boolean,
                                     selection: Span, isCurrent: () => boolean) {
   const changes: { at: number; removed: string; inserted: string }[] = [];
@@ -3631,6 +3649,22 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
     setStatus(location ? `Match ending at line ${location.line + 1}, column ${location.character + 1}.` : "Match selected.");
   }
 
+  async function selectAll() {
+    if (!query || readonly || buffer.liveRoom || buffer.saving || currentRustSource(buffer) !== pane) return;
+    const job = beginSearch();
+    setMatch(undefined);
+    setStatus("Finding matches…");
+    const result = regex
+      ? await runRustRegex({ kind: "selectAll", source: job.source, pattern: query, matchCase }, job.signal)
+      : await selectRustLiteralMatches(job.source, query, matchCase, job.current);
+    if (!job.mayApply() || buffer.readonly || buffer.resourceDeleted || buffer.saving) return;
+    if (result.kind === "error") { setStatus(result.message); return; }
+    if (result.kind !== "selections") return;
+    if (!result.ranges.length) { setStatus("No matches."); return; }
+    if (!pane.surface.selectMatches(result.ranges)) { setStatus("Finish the current edit, then find again."); return; }
+    close();
+  }
+
   async function replaceAll() {
     if (!query || readonly || currentRustSource(buffer) !== pane) return;
     const job = beginSearch();
@@ -3698,6 +3732,8 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
     <div>
       <label><input type="checkbox" checked={matchCase} onChange={event => { invalidate(); setMatchCase(event.target.checked); }} />Match case</label>
       <label><input type="checkbox" checked={regex} onChange={event => { invalidate(); setRegex(event.target.checked); }} />Regular expression</label>
+      {!readonly && !buffer.liveRoom && <button type="button" disabled={!query || buffer.saving}
+        onClick={() => void selectAll()}>Select all matches</button>}
       {!readonly && <>
         <input aria-label="Replace" placeholder="Replace" value={replacement} onChange={event => { stopSearch(); setReplacement(event.target.value); setStatus(""); }} />
         <button type="button" disabled={!replaceable} onClick={() => void replace()}>Replace match</button>
@@ -4051,6 +4087,11 @@ export function runEditorCommand(buffer: Buffer,command: MultiSelectionCommand|"
       return editRustLineComments(buffer, rust.surface, rust.surface.selection());
     }
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
+    if (isMultiSelectionCommand(command)) {
+      if (buffer.readonly || buffer.saving || buffer.resourceDeleted) return false;
+      rust.surface.input.focus({ preventScroll: true });
+      return command === "rectangle" ? rust.surface.selectRectangle() : rust.surface.addCursor(command === "cursorAbove" ? -1 : 1);
+    }
     if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
       rust.surface.input.focus({ preventScroll: true });
       return rustEditorCommands.get(rust.surface)?.(command) ?? false;

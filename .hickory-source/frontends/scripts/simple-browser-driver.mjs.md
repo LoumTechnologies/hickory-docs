@@ -626,6 +626,113 @@ try {
           value = { receipts, saved: moved };
           break;
         }
+        case "rust-grouped-editing": {
+          await observeRustEditor();
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const source = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(source).toBeEditable({ timeout: 20000 });
+          const marks = page.locator(".rust-editor-secondary-selection");
+          const find = page.getByRole("dialog", { name: "Find in document" });
+          const query = find.getByRole("textbox", { name: "Find", exact: true });
+          const base = request.source.replaceAll("\r\n", "\n");
+          await expect(source).toHaveValue(base);
+          const select = async (start, end) => {
+            await source.focus();
+            await source.evaluate((node, range) => node.setSelectionRange(range.start, range.end, "forward"), { start, end });
+          };
+
+          await menu("Edit", "Find and replace");
+          await query.fill("alpha");
+          await find.getByRole("button", { name: "Select all matches" }).click();
+          await expect(find).toHaveCount(0);
+          await expect(source).toBeFocused();
+          await expect(marks, "Find paints the second match").toHaveCount(1);
+          await page.keyboard.type("x");
+          await expect(source).toHaveValue(base.replace("alpha, alpha", "x, x"));
+          await expect.poll(() => page.evaluate(() => window.rustReplacementBatches.at(-1))).toBe(2);
+          await menu("Edit", "Undo text edit");
+          await expect(source).toHaveValue(base);
+          await expect(marks.and(page.locator("[data-kind=range]")), "Undo paints the restored range").toHaveCount(1);
+          await menu("Edit", "Redo text edit");
+          await expect(marks.and(page.locator("[data-kind=caret]")), "Redo paints the restored caret").toHaveCount(1);
+          await source.evaluate(node => {
+            const data = new DataTransfer();
+            data.setData("text/plain", "🧪");
+            const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+            if (event.clipboardData?.getData("text/plain") !== "🧪" || !event.clipboardData.types.includes("text/plain")) {
+              // Gecko ignores initializer data on a synthetic ClipboardEvent.
+              Object.defineProperty(event, "clipboardData", { value: { types: ["text/plain"], getData: () => "🧪" } });
+            }
+            node.dispatchEvent(event);
+          });
+          await expect(source).toHaveValue(base.replace("alpha, alpha", "x🧪, x🧪"));
+          await source.press("Backspace");
+          await expect(source).toHaveValue(base.replace("alpha, alpha", "x, x"));
+          await source.press("Escape");
+          await expect(marks).toHaveCount(0);
+          await page.keyboard.type("Z");
+          await expect(source).toHaveValue(base.replace("alpha, alpha", "xZ, x"));
+
+          await menu("Edit", "Find and replace");
+          await find.getByLabel("Regular expression").check();
+          // Regex search sees one logical newline across the source CRLF.
+          await query.fill("s\\nuv(?=wx)");
+          await find.getByRole("button", { name: "Select all matches" }).click();
+          await expect(find).toHaveCount(0);
+          await expect.poll(() => source.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd))).toBe("s\nuv");
+          await menu("Edit", "Find and replace");
+          await query.fill("a");
+          await find.getByRole("button", { name: "Select all matches" }).click();
+          await expect(find.getByRole("status")).toHaveText("Too many matches. Narrow your search.");
+          await query.press("Escape");
+
+          const last = base.indexOf("uvwx");
+          await select(4, last + 3);
+          await menu("Edit", "Column selection");
+          await expect(marks).toHaveCount(2);
+          await page.keyboard.type("Z");
+          await expect(source).toHaveValue(base.replace("pq🙂xy\ns\nuvwx", "pqZxy\nsZ\nuvwZ").replace("alpha, alpha", "xZ, x"));
+          await menu("Edit", "Undo text edit");
+          await source.press("Escape");
+          await select(4, 4);
+          await menu("Edit", "Add cursor below");
+          await menu("Edit", "Add cursor below");
+          await expect.poll(() => source.evaluate(node => node.selectionStart)).toBe(last + 4);
+          await page.keyboard.type("Q");
+          await expect(source).toHaveValue(base.replace("pq🙂xy\ns\nuvwx", "pq🙂Qxy\nsQ\nuvwxQ").replace("alpha, alpha", "xZ, x"));
+          await menu("Edit", "Undo text edit");
+          if ((process.env.HICKORY_SIMPLE_BROWSER ?? "chromium") === "chromium") {
+            const ime = await page.context().newCDPSession(page);
+            try {
+              await source.focus();
+              await expect(marks).toHaveCount(2);
+              await ime.send("Input.imeSetComposition", { text: "候", selectionStart: 1, selectionEnd: 1 });
+              await expect(marks).toHaveCount(0);
+              await ime.send("Input.insertText", { text: "犬" });
+              await expect(source).toHaveValue(base.replace("uvwx", "uvwx犬").replace("alpha, alpha", "xZ, x"));
+              await menu("Edit", "Undo text edit");
+            } finally {
+              await ime.detach();
+            }
+          }
+          await source.press("Escape");
+          await select(last + 3, last + 3);
+          await menu("Edit", "Add cursor above");
+          await menu("Edit", "Add cursor above");
+          await expect.poll(() => source.evaluate(node => node.selectionStart)).toBe(2);
+          await page.keyboard.type("Y");
+          await expect(source).toHaveValue(base.replace("pq🙂xy\ns\nuvwx", "pqY🙂xy\nsY\nuvwYx").replace("alpha, alpha", "xZ, x"));
+          const saved = page.waitForResponse(response => response.request().method() === "PUT" &&
+            new URL(response.url()).pathname === "/api/source-history/file");
+          await menu("File", "Save");
+          expect((await saved).ok()).toBe(true);
+          value = { groupedBatch: 2, shortRowColumn: last + 4, scalarSafeColumn: 2 };
+          break;
+        }
         case "rust-everyday": {
           const url = new URL(request.url);
           url.searchParams.set("source-editor", "rust");

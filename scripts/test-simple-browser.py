@@ -1664,6 +1664,11 @@ if __name__ == "__main__":
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
+        rust_grouped = "--rust-grouped-editing-only" in sys.argv
+        if rust_grouped:
+            grouped_path = "rust-grouped.txt"
+            grouped_source = "pq🙂xy\r\ns\r\nuvwx\ncall(alpha, alpha)\r\n" + "a" * 257 + "\r\n"
+            (folder / grouped_path).write_bytes(grouped_source.encode())
         rust_everyday = "--rust-everyday-only" in sys.argv
         root_entry = "--browser-root" in sys.argv
         editor_commands = "--editor-commands-only" in sys.argv
@@ -1990,7 +1995,7 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + ("/" if root_entry else "/simple.html"), navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not editor_commands and not any(
+            driver = BrowserDriver(origin(vite) + ("/" if root_entry else "/simple.html"), navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not rust_grouped and not editor_commands and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
@@ -2010,6 +2015,11 @@ raise RuntimeError('wrong assistant fence')
                 assert receipt["staleRefused"]
                 assert not (folder / "conversation").exists()
                 print(json.dumps(receipt, ensure_ascii=False))
+            elif rust_grouped:
+                receipt = driver.act("rust-grouped-editing", url=driver.url, path=grouped_path, source=grouped_source)
+                expected = grouped_source.replace("pq🙂xy\r\ns\r\nuvwx", "pqY🙂xy\r\nsY\r\nuvwYx").replace("alpha, alpha", "xZ, x")
+                eventually((folder / grouped_path).read_bytes, expected.encode())
+                print(json.dumps(receipt))
             elif rust_everyday:
                 receipt = driver.act("rust-everyday", url=driver.url, sources=everyday_sources)
                 assert (folder / "rust_edit.cpp").read_bytes() == receipt["savedCpp"].encode()

@@ -561,6 +561,11 @@ export function runEditorCommand(buffer: Buffer,command: MultiSelectionCommand|"
       return editRustLineComments(buffer, rust.surface, rust.surface.selection());
     }
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
+    if (isMultiSelectionCommand(command)) {
+      if (buffer.readonly || buffer.saving || buffer.resourceDeleted) return false;
+      rust.surface.input.focus({ preventScroll: true });
+      return command === "rectangle" ? rust.surface.selectRectangle() : rust.surface.addCursor(command === "cursorAbove" ? -1 : 1);
+    }
     if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
       rust.surface.input.focus({ preventScroll: true });
       return rustEditorCommands.get(rust.surface)?.(command) ?? false;
@@ -3428,7 +3433,8 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
     const writable = () => !buffer.readonly && !buffer.saving && !buffer.resourceDeleted && !buffer.transient && !buffer.liveRoom;
     const caretAt = () => {
       if (currentRustSource(buffer) !== pane || buffer.file.path !== path || buffer.namespace !== namespace ||
-        input.ownerDocument.activeElement !== input || surface.isComposing() || buffer.resourceDeleted || buffer.transient) return;
+        input.ownerDocument.activeElement !== input || surface.isComposing() || surface.groupActive() ||
+        buffer.resourceDeleted || buffer.transient) return;
       const { start, end } = surface.selection();
       if (start === end) return start;
     };
@@ -4924,8 +4930,10 @@ gaps in the rope and out of the transfer and undo payloads. Group touching
 literal matches into one source replacement per run. Split a run after a
 match containing a selection endpoint so the existing caret translation
 still lands after that match. Count changed matches independently of runs.
-Mount the controls above the editor so opening Find cannot shift
-the document or scroll position.
+Select all matches applies the same revision and interaction proof, then
+hands at most 256 separate ranges to the textarea surface. A regex match
+keeps its original source boundaries when it crosses CRLF. Mount the
+controls above the editor so opening Find cannot shift the document.
 
 <ui:copy id="simple-browser-rust-find">
 import type { RustRegexRequest, RustRegexResult } from "./RustFindWorker";
@@ -4988,6 +4996,23 @@ async function findRustLiteral(source: string, query: string, selection: Span, b
     }
     if (found) return found;
   }
+}
+
+async function selectRustLiteralMatches(source: string, query: string, matchCase: boolean, isCurrent: () => boolean) {
+  const pattern = rustLiteralPattern(query, matchCase);
+  const ranges: Span[] = [];
+  if (!pattern) return { kind: "selections" as const, ranges };
+  let through = 0;
+  for await (const { first, last, chunk } of rustFindChunks(source, query, [[0, source.length, source.length]], false, isCurrent)) {
+    pattern.lastIndex = Math.max(0, through - first);
+    for (let match = pattern.exec(chunk); match && first + match.index < last; match = pattern.exec(chunk)) {
+      if (ranges.length === 256) return { kind: "error" as const, message: "Too many matches. Narrow your search." };
+      const start = first + match.index;
+      through = start + match[0].length;
+      ranges.push({ start, end: through });
+    }
+  }
+  return { kind: "selections" as const, ranges };
 }
 
 async function planRustReplacements(source: string, query: string, replacement: string, matchCase: boolean,
@@ -5124,6 +5149,22 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
     setStatus(location ? `Match ending at line ${location.line + 1}, column ${location.character + 1}.` : "Match selected.");
   }
 
+  async function selectAll() {
+    if (!query || readonly || buffer.liveRoom || buffer.saving || currentRustSource(buffer) !== pane) return;
+    const job = beginSearch();
+    setMatch(undefined);
+    setStatus("Finding matches…");
+    const result = regex
+      ? await runRustRegex({ kind: "selectAll", source: job.source, pattern: query, matchCase }, job.signal)
+      : await selectRustLiteralMatches(job.source, query, matchCase, job.current);
+    if (!job.mayApply() || buffer.readonly || buffer.resourceDeleted || buffer.saving) return;
+    if (result.kind === "error") { setStatus(result.message); return; }
+    if (result.kind !== "selections") return;
+    if (!result.ranges.length) { setStatus("No matches."); return; }
+    if (!pane.surface.selectMatches(result.ranges)) { setStatus("Finish the current edit, then find again."); return; }
+    close();
+  }
+
   async function replaceAll() {
     if (!query || readonly || currentRustSource(buffer) !== pane) return;
     const job = beginSearch();
@@ -5191,6 +5232,8 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
     <div>
       <label><input type="checkbox" checked={matchCase} onChange={event => { invalidate(); setMatchCase(event.target.checked); }} />Match case</label>
       <label><input type="checkbox" checked={regex} onChange={event => { invalidate(); setRegex(event.target.checked); }} />Regular expression</label>
+      {!readonly && !buffer.liveRoom && <button type="button" disabled={!query || buffer.saving}
+        onClick={() => void selectAll()}>Select all matches</button>}
       {!readonly && <>
         <input aria-label="Replace" placeholder="Replace" value={replacement} onChange={event => { stopSearch(); setReplacement(event.target.value); setStatus(""); }} />
         <button type="button" disabled={!replaceable} onClick={() => void replace()}>Replace match</button>
@@ -5506,12 +5549,14 @@ export type RustRegexRequest = Common & (
   | { kind: "find"; selection: Span; backward: boolean; skipEmpty: boolean }
   | { kind: "replace"; replacement: string; selection: Span }
   | { kind: "replaceAll"; replacement: string }
+  | { kind: "selectAll" }
 );
 
 export type RegexChange = { at: number; removed: string; inserted: string };
 export type RustRegexResult =
   | { kind: "match"; range?: Span }
   | { kind: "replacements"; matches: number; changes: RegexChange[] }
+  | { kind: "selections"; ranges: Span[] }
   | { kind: "error"; message: string }
   | { kind: "cancelled" };
 
@@ -5606,6 +5651,14 @@ function run(request: RustRegexRequest): RustRegexResult {
   const { source } = request;
   const logical = logicalText(source);
   if (request.kind === "find") return { kind: "match", range: find(pattern, logical, request) };
+  if (request.kind === "selectAll") {
+    const ranges: Span[] = [];
+    for (let match = next(pattern, logical.text); match; match = next(pattern, logical.text)) {
+      if (ranges.length === 256) return { kind: "error", message: "Too many matches. Narrow your search." };
+      ranges.push(sourceRange(logical, match));
+    }
+    return { kind: "selections", ranges };
+  }
 
   const newline = source.charCodeAt(source.indexOf("\n") - 1) === 13 ? "\r\n" : "\n";
   const changes: RegexChange[] = [];
