@@ -467,6 +467,10 @@ fn map_completion_item(
 
 ## Bind each offered item to its own context
 
+The offer records whether its own child supports resolution. An editor can
+request deferred documentation for the selected row using the held token
+without building an edit plan or probing eager providers.
+
 Forward the actual completion context and capture that child's resolution capability. Normalize and project every item before publishing the response, bound each response to 2,048 items and retain up to 4,096 items for 120 seconds. Source/ownership changes across asynchronous work retire the answer.
 
 A saved import refresh can retire a child while its completion read is pending.
@@ -599,8 +603,12 @@ impl HickBackend {
                 },
             );
             *item = mapped;
-            item["data"] =
-                json!({"hickory_completion":token,"hickory_context":source_capture.proof(&origin),"hickory_transform_program_versions":programs});
+            item["data"] = json!({
+                "hickory_completion": token,
+                "hickory_context": source_capture.proof(&origin),
+                "hickory_transform_program_versions": programs,
+                "hickory_can_resolve": resolve,
+            });
         }
         drop(held);
         self.require_provider_revision(&revision).await?;

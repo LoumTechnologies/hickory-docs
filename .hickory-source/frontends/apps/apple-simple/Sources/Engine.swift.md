@@ -777,6 +777,19 @@ struct NativeCompletion: Identifiable {
     var original:[String:Any]?=nil
     var sourceIdentity:UUID?=nil
     var selectionIdentity:UUID?=nil
+
+    var documentation: String? { Self.documentation(in: original) }
+
+    static func documentation(in item: [String: Any]?) -> String? {
+        let raw = item?["documentation"]
+        let text = raw as? String ?? (raw as? [String: Any])?["value"] as? String
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    var canResolveDocumentation: Bool {
+        (original?["data"] as? [String: Any])?["hickory_can_resolve"] as? Bool == true
+    }
 }
 func languageURI(_ path: String) -> String {
     var parts = URLComponents(); parts.scheme = "hick"; parts.host = ""; parts.path = "/" + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1502,6 +1515,16 @@ command, stale proof or mixed group leaves the original draft intact.
             throw EngineError(message:"Provider did not resolve this completion. Request again.")
         }
         return value
+    }
+    // Use the held item for a read-only preview. Acceptance still builds and
+    // checks its own edit plan with the current editor context.
+    func resolveCompletionDocumentation(_ offer: NativeCompletion) async -> String? {
+        guard offer.canResolveDocumentation, let item = offer.original, let buffer,
+              offer.sourceIdentity == buffer.sourceEditIdentity,
+              offer.selectionIdentity == buffer.selectionIdentity, buffer.language === self,
+              let resolved = try? await requestResolvedCompletion(item), !Task.isCancelled,
+              exactUTF8(resolved["label"] as? String, offer.label) else { return nil }
+        return NativeCompletion.documentation(in: resolved)
     }
     func resolveCompletion(_ item:[String:Any]) async throws->[String:Any] {
         if item["data"]==nil || item["data"] is NSNull{return item}

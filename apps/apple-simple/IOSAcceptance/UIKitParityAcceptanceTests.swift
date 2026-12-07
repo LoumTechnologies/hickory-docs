@@ -496,10 +496,29 @@ extension UIKitParityAcceptanceTests {
                 try await mounted.wait("Explicit completion did not reopen the list") {
                     buffer.mobileCompletionKeyAvailable?() == true
                 }
-                for _ in alternateLabels {
+                let release = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
+                func waitForDocumentation(_ phase: String) async throws {
+                    let clock = ContinuousClock(), deadline = clock.now + .seconds(5)
+                    while clock.now < deadline {
+                        let (_, response) = try await URLSession.shared.data(from: release.appendingPathComponent(phase))
+                        if (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    throw EngineError(message: "The provider did not reach documentation phase \(phase).")
+                }
+                try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                try await waitForDocumentation("held")
+                for _ in alternateLabels.dropFirst() {
                     try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
                 }
+                try await waitForDocumentation("selected")
                 try await capture("Completion selected row")
+                var releaseRequest = URLRequest(url: release)
+                releaseRequest.httpMethod = "POST"
+                let (_, response) = try await URLSession.shared.data(for: releaseRequest)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+                try await waitForDocumentation("finished")
+                try await capture("Completion after late reply")
             }
             let input = fixture.trigger.isEmpty ? "\r" : "\t"
             let key = try XCTUnwrap(editor.keyCommands?.first {

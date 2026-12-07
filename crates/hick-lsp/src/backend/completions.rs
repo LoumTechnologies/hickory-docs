@@ -555,8 +555,12 @@ impl HickBackend {
                 },
             );
             *item = mapped;
-            item["data"] =
-                json!({"hickory_completion":token,"hickory_context":source_capture.proof(&origin),"hickory_transform_program_versions":programs});
+            item["data"] = json!({
+                "hickory_completion": token,
+                "hickory_context": source_capture.proof(&origin),
+                "hickory_transform_program_versions": programs,
+                "hickory_can_resolve": resolve,
+            });
         }
         drop(held);
         self.require_provider_revision(&revision).await?;

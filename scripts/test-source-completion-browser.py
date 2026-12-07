@@ -234,7 +234,7 @@ def routed_fixtures(root, folder, *, languages=None):
     events = folder / "routes.jsonl"
     provider = ROOT / "scripts/controlled-action-provider.py"
     servers = {language: {"command": [sys.executable, str(provider), language, str(events),
-                                       str(folder / "unused-release"), str(profiles)]} for language in cases}
+                                       str(folder / "routed-release"), str(profiles)]} for language in cases}
     return cases, servers, events
 
 

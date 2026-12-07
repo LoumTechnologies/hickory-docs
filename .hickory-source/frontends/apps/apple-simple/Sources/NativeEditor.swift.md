@@ -35,6 +35,9 @@ and documentation shown in the caret popup and the edit accepted by Return or
 Tab. Scrolling the list keeps the selected row visible without scrolling the
 editor. Dismissal hides pending results for the same caret until typing or an
 explicit completion request starts a new query.
+The selected row may ask its producing provider for deferred documentation.
+Bind that read to the popup context and the selected row. An old reply must
+not replace the documentation for another row or reopen a dismissed list.
 
 Plain paste history records exact UTF-16 replacements against the editor's
 owned text storage. Apply and replay those replacements directly after checking
@@ -6482,6 +6485,7 @@ private struct MobileCaretLanguage: View {
     @State private var previous: Capture?
     @State private var offers: [NativeCompletion] = []
     @State private var selected = 0
+    @State private var resolvedDocumentation: (request: DocumentationRequest, text: String)?
     @State private var hint: NativeParameterHint?
     @State private var shown: Context?
     @State private var inputOwner = UUID()
@@ -6497,6 +6501,10 @@ private struct MobileCaretLanguage: View {
         let context: Context
         let source: ExactSourceText
         let caret: NSRange
+    }
+    private struct DocumentationRequest: Equatable {
+        let context: Context
+        let row: Int
     }
     private var context: Context {
         Context(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
@@ -6573,9 +6581,12 @@ private struct MobileCaretLanguage: View {
         let highlighted = offer?.id
         let detail = offer?.detail
         let showsDetail = detail?.isEmpty == false && detail != "Language server"
-        let rawDocumentation = offer?.original?["documentation"]
-        let documentation = (rawDocumentation as? String ?? (rawDocumentation as? [String: Any])?["value"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let documentationRequest = offer.flatMap { item in
+            item.documentation == nil && item.canResolveDocumentation
+                ? DocumentationRequest(context: key, row: item.id) : nil
+        }
+        let documentation = offer?.documentation ?? (resolvedDocumentation?.request == documentationRequest
+            ? resolvedDocumentation?.text : nil)
         GeometryReader { geometry in
             if shown == key, (!offers.isEmpty || hint != nil), let caret = buffer.mobileCaretFrame?(),
                caret.maxY > 0, caret.minY < geometry.size.height {
@@ -6665,6 +6676,16 @@ private struct MobileCaretLanguage: View {
                 buffer.mobileCompletionControl = nil
                 buffer.showCaretCompletions = nil
             }
+        }
+        .task(id: documentationRequest) {
+            guard let request = documentationRequest, resolvedDocumentation?.request != request,
+                  let offer, let language = buffer.language else { return }
+            // Passing over a row while navigating need not resolve that item.
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard !Task.isCancelled, context == request.context, activeOffer?.id == request.row,
+                  let text = await language.resolveCompletionDocumentation(offer), !Task.isCancelled,
+                  context == request.context, activeOffer?.id == request.row else { return }
+            resolvedDocumentation = (request, text)
         }
         .task(id: key) {
             let last = previous

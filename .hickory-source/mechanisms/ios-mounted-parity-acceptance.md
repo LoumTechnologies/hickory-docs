@@ -529,10 +529,29 @@ extension UIKitParityAcceptanceTests {
                 try await mounted.wait("Explicit completion did not reopen the list") {
                     buffer.mobileCompletionKeyAvailable?() == true
                 }
-                for _ in alternateLabels {
+                let release = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
+                func waitForDocumentation(_ phase: String) async throws {
+                    let clock = ContinuousClock(), deadline = clock.now + .seconds(5)
+                    while clock.now < deadline {
+                        let (_, response) = try await URLSession.shared.data(from: release.appendingPathComponent(phase))
+                        if (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    throw EngineError(message: "The provider did not reach documentation phase \(phase).")
+                }
+                try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
+                try await waitForDocumentation("held")
+                for _ in alternateLabels.dropFirst() {
                     try invokePopupKey(UIKeyCommand.inputDownArrow, title: "Next completion")
                 }
+                try await waitForDocumentation("selected")
                 try await capture("Completion selected row")
+                var releaseRequest = URLRequest(url: release)
+                releaseRequest.httpMethod = "POST"
+                let (_, response) = try await URLSession.shared.data(for: releaseRequest)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+                try await waitForDocumentation("finished")
+                try await capture("Completion after late reply")
             }
             let input = fixture.trigger.isEmpty ? "\r" : "\t"
             let key = try XCTUnwrap(editor.keyCommands?.first {
@@ -4629,8 +4648,9 @@ Use `--workflow completion-selection` for five ranked Python offers sharing the
 typed prefix. Drive both arrows and Escape through the mounted responder. Each
 gesture must leave the original text, caret, focus and editor viewport in
 place. Reopen the list, select the last row and verify Tab applies that row as
-one undoable edit. Compare the attached images for the first and last rows to
-check the highlight, popup scroll and the selected provider documentation.
+one undoable edit. Hold documentation for the second row while the last row's
+documentation arrives, then release the old reply. Compare the attached images
+to confirm scroll, highlight and documentation agree before and after release.
 
 Run `--workflow installed-completions` to exercise the same mounted input and
 history with basedpyright, SourceKit-LSP, TypeScript Language Server, csharp-ls
@@ -4897,11 +4917,19 @@ while message := receive():
 '''
 
 @contextmanager
-def startup_gate(folder):
+def fixture_gate(folder, *, marker_name='startup-diagnostic-release', observed=()):
     release_path = '/' + uuid.uuid4().hex
-    marker = folder/'startup-diagnostic-release'
+    marker = folder/marker_name
 
     class Release(BaseHTTPRequestHandler):
+        def do_GET(self):
+            for phase in observed:
+                if self.path == release_path + '/' + phase and marker.with_suffix('.' + phase).is_file():
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+            self.send_error(404)
+
         def do_POST(self):
             if self.path == release_path:
                 marker.touch()
@@ -5325,6 +5353,10 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
             cases, servers, _ = routed.routed_fixtures(workspace, folder, languages=languages)
             if workflow == 'completion-selection':
                 cases['python']['alternateLabels'] = ['pricePerItem', 'priceBeforeTax', 'priceAfterTax', 'priceDisplay']
+                cases['python']['deferredDocumentation'] = {
+                    'priceBeforeTax': 'Price before tax is applied.', 'priceCents': 'Unit price in cents.',
+                }
+                cases['python']['heldDocumentation'] = 'priceBeforeTax'
                 (folder/'routes.json').write_text(json.dumps(cases))
         else:
             cases, servers, providers = routed.installed_completion_fixtures(
@@ -5548,6 +5580,10 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         if workflow in COMPLETION_WORKFLOWS:
             metadata['HICKORY_IOS_ROUTED_PROFILES'] = (folder/'routes.json').read_text()
             metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
+        if workflow == 'completion-selection':
+            metadata['HICKORY_IOS_COMPLETION_GATE'] = cleanup.enter_context(fixture_gate(
+                folder, marker_name='routed-release', observed=('held', 'selected', 'finished'),
+            ))
         if workflow == 'specification-freshness':
             metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
         if workflow == 'specification-hickory':
@@ -5564,7 +5600,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             metadata['HICKORY_IOS_CONSTRUCTION_SIDE'] = RECORDED_CONSTRUCTION_SIDES[workflow]
         if workflow == 'startup':
             metadata['HICKORY_IOS_STARTUP_PATH'] = STARTUP_PATH
-            metadata['HICKORY_STARTUP_DIAGNOSTIC_GATE'] = cleanup.enter_context(startup_gate(folder))
+            metadata['HICKORY_STARTUP_DIAGNOSTIC_GATE'] = cleanup.enter_context(fixture_gate(folder))
         if python_definition:
             metadata.update(HICKORY_IOS_PYTHON_CALLER=PYTHON_CALLER, HICKORY_IOS_PYTHON_DEFINITION=PYTHON_DEFINITION)
         if workflow == 'editing' and slow_debug:
@@ -5721,6 +5757,9 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
                     if workflow == 'completion-selection':
+                        replies = [event['documentation_returned'] for event in wire if 'documentation_returned' in event]
+                        assert replies[:2] == ['priceCents', 'priceBeforeTax'], replies
+                        payload['documentation_reply_order'] = replies
                         payload['mounted_popup_navigation_verified'] = True
                 if workflow == 'proposal-save':
                     payload['saved_namespace_restored'] = True
@@ -5804,7 +5843,7 @@ def appkit_startup(receipt):
         engine = fixture.start(engine_command(workspace), env=environment)
         try:
             environment.update(HICKORY_APPKIT_STARTUP_ORIGIN=fixture.origin(engine), HICKORY_OPEN_FILE=STARTUP_PATH)
-            environment['HICKORY_STARTUP_DIAGNOSTIC_GATE'] = cleanup.enter_context(startup_gate(folder))
+            environment['HICKORY_STARTUP_DIAGNOSTIC_GATE'] = cleanup.enter_context(fixture_gate(folder))
             log = receipt/'appkit-startup.log'
             with log.open('w') as output:
                 run(['swift', 'test', '--package-path', 'apps/apple-simple', '--scratch-path',

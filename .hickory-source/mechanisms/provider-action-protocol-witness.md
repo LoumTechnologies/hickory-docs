@@ -55,6 +55,7 @@ def routed_completion(params):
     event({"route_completion": language, "uri": uri, "position": position, "prefix": actual,
            "context": params.get("context")})
     labels = [*route.get("alternateLabels", []), route["label"]]
+    deferred = route.get("deferredDocumentation", {})
     items = []
     for label in labels:
         item = {
@@ -62,7 +63,10 @@ def routed_completion(params):
             "textEdit": {"range": {"start": {"line": line, "character": start}, "end": position},
                          "newText": label},
         }
-        if route.get("alternateLabels"):
+        if label in deferred:
+            item["data"] = {"uri": uri, "label": label}
+            issued_completions[(uri, label)] = item
+        elif route.get("alternateLabels"):
             item["documentation"] = ({"kind": "plaintext", "value": "Unit price in cents."}
                                      if label == route["label"] else f"Documentation for {label}.")
         items.append(item)
@@ -88,10 +92,38 @@ while True:
     if method == "initialize" and route is not None:
         trigger = route["trigger"]
         result = {"capabilities": {
-            "textDocumentSync": 1, "completionProvider": {"triggerCharacters": [trigger[-1]] if trigger else []},
+            "textDocumentSync": 1, "completionProvider": {"triggerCharacters": [trigger[-1]] if trigger else [],
+                "resolveProvider": bool(route.get("deferredDocumentation"))},
         }}
     elif method == "textDocument/completion" and route is not None:
         result = routed_completion(params)
+    elif method == "completionItem/resolve" and route is not None:
+        data = params.get("data", {})
+        label = data.get("label")
+        original = issued_completions.get((data.get("uri"), label))
+        if original is None or params != original:
+            send({"jsonrpc": "2.0", "id": identity, "error": {"code": -32602, "message": "Changed routed completion"}})
+            continue
+        result = {**original, "documentation": {"kind": "plaintext", "value": route["deferredDocumentation"][label]}}
+        event({"documentation_requested": label})
+        if label == route.get("heldDocumentation"):
+            def release_documentation(identity=identity, result=result, label=label):
+                Path(gate + ".held").touch()
+                deadline = time.monotonic() + 10
+                while not os.path.exists(gate) and time.monotonic() < deadline:
+                    time.sleep(.02)
+                if os.path.exists(gate):
+                    send({"jsonrpc": "2.0", "id": identity, "result": result})
+                    event({"documentation_returned": label})
+                    Path(gate + ".finished").touch()
+                else:
+                    send({"jsonrpc": "2.0", "id": identity, "error": {"code": -32603, "message": "Documentation gate timed out"}})
+            threading.Thread(target=release_documentation, daemon=True).start()
+            continue
+        send({"jsonrpc": "2.0", "id": identity, "result": result})
+        event({"documentation_returned": label})
+        Path(gate + ".selected").touch()
+        continue
     elif method=="initialize":result={"capabilities":{"textDocumentSync":1,"documentSymbolProvider":True,"typeHierarchyProvider":True,"completionProvider":{"resolveProvider":language=="python","triggerCharacters":["."]},"codeActionProvider":{"resolveProvider":language=="python"}}}
 </ui:copy>
 

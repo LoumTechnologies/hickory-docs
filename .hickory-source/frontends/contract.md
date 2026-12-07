@@ -6175,6 +6175,19 @@ for the Rust-backed widget. See the receipts and screenshots under
 The latter also records the installed basedpyright replay, where `pC` narrowed
 to `priceCents` and Tab accepted at 159.
 
+When the provider defers documentation, UIKit reads it for the selected
+offer. The preview follows the current source, caret, provider and row. Tab
+and Return still request a guarded edit plan for the selected offer.
+
+Both UIKit replays held the documentation for `priceBeforeTax` and moved to
+`priceCents`. The provider answered the newer request first. Releasing the
+older reply left the selected row, “Unit price in cents.” and the caret
+unchanged. The stock before and after captures have identical image bytes. Tab
+accepted `priceCents` at offset 37 after the reply arrived. See the provider
+traces, receipts and screenshots under `target/issue137-ios-lazy-docs-stock/`
+and `target/issue137-ios-lazy-docs-rust/`. The Rust-backed editor also passed
+the installed basedpyright member replay in the same simulator run.
+
 ### Completion routing in the mounted Android editors
 
 The Rust-backed Android editor opens language suggestions at the native
