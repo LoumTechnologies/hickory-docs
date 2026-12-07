@@ -4326,6 +4326,22 @@ start of the document was refused. The pane and saved bytes stayed intact.
 The focused native scenario is `scripts/test-simple-linux.mjs --native-lines-only`.
 The WinForms cross-build passed. Live WinForms line commands remain unverified.
 
+The KDE and WinForms Edit menus also expand and shrink the native selection.
+**Ctrl+I** expands using the workspace grammar service, with local word, line
+or document growth when a syntax range is unavailable. Shrink returns through
+the accepted selections without writing a draft. The host retires a pending
+selection command as soon as the native selection leaves the recorded span,
+even if it returns before the response arrives.
+
+Mounted KDE selected `(alpha, beta)` in plain Python, a Python fence and a
+nested Python file. In the nested file the backward selection went from
+anchor 188 and caret 183 to anchor 195 and caret 182, then returned through
+the Edit menu's Shrink selection. A grammar reply held across a round trip
+to the document start was refused at the original span. The draft stayed
+at revision 0, the pane bounds stayed fixed and the saved bytes matched.
+The focused scenario is `scripts/test-simple-linux.mjs --native-selection-only`.
+The WinForms cross-build passed. Its live selection commands remain unverified.
+
 The Apple and Android Edit menus expand the current source selections
 against one draft using the server's bundled grammar. Each selection uses
 word, line and document boundaries when the parser supplies no enclosing

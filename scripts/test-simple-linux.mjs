@@ -16,11 +16,13 @@ const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
 const nativeRich = process.argv.includes("--native-rich-only");
 const nativeLines = process.argv.includes("--native-lines-only");
+const nativeSelection = process.argv.includes("--native-selection-only");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
 if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
 if (nativeRich) assert.ok(nativeEditor && !nativeRoom, "Native rich checks require the standalone Rust editor.");
 if (nativeLines) assert.ok(nativeEditor && !nativeRoom, "Native line checks require the standalone Rust editor.");
+if (nativeSelection) assert.ok(nativeEditor && !nativeRoom, "Native selection checks require the standalone Rust editor.");
 if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
 const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
@@ -34,9 +36,12 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
+const callSource = "note = '🧪'; total = combine(alpha, beta)\r\n";
+const literateSelectionSource = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n# Sample\r\n\r\n' +
+  '```python\r\n' + callSource + '```\r\n\r\n<h:file path="sample.py">\r\n    ' + callSource + '</h:file>\r\n</h:doc>\r\n';
 const profileSource = [
   "# Workload", '<hick:file path="app.py">', "def hot():", "    return 1",
   "for _ in range(3):", "    hot()", "</hick:file>", "",
@@ -63,10 +68,12 @@ if (dotnetProfile) {
 }
 const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
+  : nativeSelection ? Buffer.from(callSource)
   : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+if (nativeSelection) await writeFile(join(project, "literate.md"), literateSelectionSource);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
 const clipboardSource = "café 😀\r\nline β\r\n";
 if (nativeEditor) await writeFile(join(project, "clipboard.txt"), clipboardSource);
@@ -215,6 +222,103 @@ async function verifyNativeLines(page, xdotool = args => run("xdotool", args, { 
   assert.deepEqual(await readFile(source), fixture);
   if (artifacts) await writeFile(join(artifacts, "line-commands.json"), JSON.stringify({ changes, reply, bounds }, null, 2));
   console.log("Native KDE line moves, Edit menu, exact history and stale selection refusal passed.");
+}
+
+async function verifyNativeSelection(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const trace = window.syntaxSelections = { views: [], replies: [], edits: 0, reads: [], hold: false };
+    const fetch = window.fetch;
+    window.restoreSelectionFetch = () => { window.fetch = fetch; };
+    window.fetch = async (url, init) => {
+      const response = await fetch(url, init);
+      if (typeof url === "string" && new URL(url, location.href).pathname === "/api/structure/selection") {
+        trace.reads.push({ input: JSON.parse(init.body), result: await response.clone().json() });
+        if (trace.hold) await new Promise(resolve => { window.releaseSyntaxSelection = resolve; });
+      }
+      return response;
+    };
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.sourceEdited.connect(() => trace.edits++);
+    bridge.sourceBatchEdited.connect(() => trace.edits++);
+    const apply = bridge.applySelectionCommand.bind(bridge);
+    bridge.applySelectionCommand = (id, revision, ticket, anchor, caret, done) =>
+      apply(id, revision, ticket, anchor, caret, epoch => {
+        trace.replies.push({ id, revision, anchor, caret, epoch });
+        done(epoch);
+      });
+  });
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const window = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(pid), "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  await xdotool(["windowfocus", "--sync", window]);
+  const key = value => xdotool(["key", "--clearmodifiers", value]);
+  const trace = () => page.evaluate(() => window.syntaxSelections);
+  const positions = [];
+  let id, bounds;
+  async function open(path) {
+    const previous = id;
+    await page.locator("[aria-label=Files]").getByTitle(path, { exact: true }).click();
+    await expect(pane).toBeVisible();
+    bounds = await pane.boundingBox();
+    assert.ok(bounds);
+    await xdotool(["mousemove", "--window", window, String(Math.round(bounds.x + 30)), String(Math.round(bounds.y + 12)), "click", "1"]);
+    id = (await until(async () => (await trace()).views.findLast(view => view.id !== previous), `the native ${path} pane`)).id;
+  }
+  async function reveal(anchor, caret) {
+    assert.ok(await page.evaluate(async ({ id, anchor, caret }) => new Promise(async resolve =>
+      (await window.hickoryQtSource).revealPane(id, 0, anchor, caret, "", resolve)), { id, anchor, caret }));
+    await until(async () => {
+      const current = (await trace()).views.at(-1);
+      return current?.id === id && current.anchor === anchor && current.caret === caret;
+    }, "the exact requested selection");
+  }
+  async function checkSelection(anchor, caret, count) {
+    await until(async () => {
+      const { views, replies } = await trace();
+      return replies.length === count && replies.at(-1).epoch >= 0 && views.at(-1)?.id === id &&
+        views.at(-1).anchor === anchor && views.at(-1).caret === caret;
+    }, `native selection ${anchor}, ${caret}`);
+    assert.deepEqual(await pane.boundingBox(), bounds);
+  }
+  try {
+    for (const [path, text] of [["plain.py", callSource], ["literate.md", literateSelectionSource]]) {
+      await open(path);
+      for (const match of text.matchAll(/alpha/g)) {
+        const start = match.index, end = start + match[0].length;
+        const count = (await trace()).replies.length;
+        await reveal(end, start);
+        await key("ctrl+i");
+        await checkSelection(end + 7, start - 1, count + 1);
+        assert.deepEqual((await trace()).reads.at(-1), { input: { path, source: text, from: start, to: end }, result: { range: { from: start - 1, to: end + 7 } } });
+        await menu(page, "Edit", "Shrink selection");
+        await checkSelection(end, start, count + 2);
+        positions.push({ path, original: [end, start], expanded: [end + 7, start - 1] });
+      }
+      assert.equal(await readFile(join(project, path), "utf8"), text);
+    }
+    const { original: [anchor, caret] } = positions.at(-1);
+    const count = (await trace()).replies.length;
+    await page.evaluate(() => { window.syntaxSelections.hold = true; });
+    await key("ctrl+i");
+    await until(() => page.evaluate(() => !!window.releaseSyntaxSelection), "the held real syntax reply");
+    await key("ctrl+Home");
+    await until(async () => {
+      const current = (await trace()).views.at(-1);
+      return current?.id === id && current.anchor === 0 && current.caret === 0;
+    }, "the native caret at document start");
+    await reveal(anchor, caret);
+    await page.evaluate(() => window.releaseSyntaxSelection());
+    const refused = await until(async () => (await trace()).replies[count], "the retired selection ticket");
+    assert.equal(refused.epoch, -1);
+    const final = await trace(), current = final.views.at(-1);
+    assert.deepEqual([current.id, current.revision, current.anchor, current.caret], [id, 0, anchor, caret]);
+    assert.equal(final.edits, 0);
+    assert.deepEqual(await pane.boundingBox(), bounds);
+    if (artifacts) await writeFile(join(artifacts, "selection-commands.json"), JSON.stringify({ positions, refused, bounds }, null, 2));
+    console.log("Native KDE syntax expansion, shrink and return-to-selection refusal passed.");
+  } finally {
+    await page.evaluate(() => { window.releaseSyntaxSelection?.(); window.restoreSelectionFetch(); });
+  }
 }
 
 async function verifyNativeEditor(page) {
@@ -724,6 +828,7 @@ try {
   else if (profileOnly) await verifyQtProfiler(page);
   else if (nativeRich) await verifyNativeRich(page);
   else if (nativeLines) await verifyNativeLines(page);
+  else if (nativeSelection) await verifyNativeSelection(page);
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);

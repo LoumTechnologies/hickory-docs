@@ -277,7 +277,9 @@ type DesktopSourceBridge = {
   presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
-  requestLineCommand?(id: string, command: LineCommand): void;
+  requestSourceCommand?(id: string, command: EverydayCommand): void;
+  applySelectionCommand?(id: string, revision: number, ticket: number, anchor: number, caret: number,
+    done: (epoch: number | false) => void): void;
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
@@ -285,7 +287,7 @@ type DesktopSourceBridge = {
   sourceViewChanged?: DesktopSignal<[string, number, DesktopViewport]>;
   historyRequested?: DesktopSignal<[string, number]>;
   sourceFocused?: DesktopSignal<[string]>;
-  lineCommandRequested?: DesktopSignal<[string, number, number, number, string]>;
+  sourceCommandRequested?: DesktopSignal<[string, number, number, number, string, number, number]>;
   saveRequested: DesktopSignal<[string]>;
 } & Partial<DesktopLanguageBridge>;
 type DesktopRoomBridge = DesktopSourceBridge & {
@@ -308,7 +310,7 @@ type DesktopDraft = {
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
-  lineCommand(command: LineCommand): boolean;
+  sourceCommand(command: EverydayCommand): boolean;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
   apply(patch: SourcePatch): Promise<boolean>;
   prepareDraft(patch: SourcePatch): DesktopDraft | undefined;
@@ -713,9 +715,10 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const desktop: DesktopSource = {
         get view() { return readable() && viewed?.revision === revision ? viewed.viewport : undefined; },
         get interaction() { return interaction; },
-        lineCommand(command) {
-          if (!readable() || !allowed() || buffer.saving || review || !bridge.requestLineCommand) return false;
-          bridge.requestLineCommand(id, command);
+        sourceCommand(command) {
+          if (!readable() || !bridge.requestSourceCommand ||
+              (isLineCommand(command) && (!allowed() || buffer.saving || review))) return false;
+          bridge.requestSourceCommand(id, command);
           return true;
         },
         reveal(anchor, caret, viewport) {
@@ -805,13 +808,47 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (previous instanceof HTMLElement) previous.blur();
         sourceFocus.current?.();
       };
+      let selectionHistory: { revision: number; epoch: number; steps: ReadonlyArray<readonly [number, number]> } | undefined;
+      let selectionRequest = 0;
+      // The host's epoch detects a selection that went away and came back.
+      // Only a successful native selection advances the shrink sequence.
+      const select = (base: number, anchor: number, caret: number, command: SelectionCommand, epoch: number, ticket: number) => {
+        const apply = bridge.applySelectionCommand;
+        if (!apply || !Number.isSafeInteger(epoch) || !Number.isSafeInteger(ticket)) return;
+        const request = ++selectionRequest;
+        const source = text, path = buffer.file.path, file = buffer.file;
+        const current = () => request === selectionRequest && readable() && revision === base && text === source && buffer.file === file;
+        const steps = selectionHistory?.revision === base && selectionHistory.epoch === epoch ? selectionHistory.steps : [];
+        const reveal = (target: readonly [number, number], remaining: typeof steps) => {
+          if (!current()) return;
+          apply.call(bridge, id, base, ticket, ...target, next => {
+            if (next !== false && Number.isSafeInteger(next) && next >= 0 && current())
+              selectionHistory = { revision: base, epoch: next, steps: remaining };
+          });
+        };
+        if (command === "shrinkSelection") {
+          const prior = steps.at(-1);
+          if (prior) reveal(prior, steps.slice(0, -1));
+          return;
+        }
+        const start = Math.min(anchor, caret), end = Math.max(anchor, caret);
+        const expand = (range?: { from: number; to: number } | null) => {
+          if (!current()) return;
+          const proposed = range && validEditorOffset(source, range.from) && validEditorOffset(source, range.to) &&
+            range.from <= start && range.to >= end && (range.from < start || range.to > end)
+            ? { start: range.from, end: range.to } : widerSourceRange(source, { start, end }, authoredLineMap(source));
+          if (proposed) reveal(anchor > caret ? [proposed.end, proposed.start] : [proposed.start, proposed.end],
+            [...steps, [anchor, caret]]);
+        };
+        if (source.length > 512 * 1024 || new TextEncoder().encode(source).length > 512 * 1024) expand();
+        else void api.syntaxSelection(path, source, start, end).then(reply => expand(reply?.range), () => expand());
+      };
       // The native key or menu handler captures this selection before sending
       // it. Recheck that exact selection when the batch returns to the host.
-      const lineCommand = (pane: string, base: number, anchor: number, caret: number, command: string) => {
-        if (pane !== id || !readable() || !allowed() || buffer.saving || review || base !== revision ||
-            !bridge.applyReviewedDraft || !isLineCommand(command) || ![anchor, caret].every(at =>
-              Number.isSafeInteger(at) && at >= 0 && at <= text.length && beforeSplitScalar(text, at) === at &&
-              !(text[at - 1] === "\r" && text[at] === "\n"))) return;
+      const sourceCommand = (pane: string, base: number, anchor: number, caret: number, command: string, epoch: number, ticket: number) => {
+        if (pane !== id || !readable() || base !== revision || !validEditorOffset(text, anchor) || !validEditorOffset(text, caret)) return;
+        if (isSelectionCommand(command)) { select(base, anchor, caret, command, epoch, ticket); return; }
+        if (!allowed() || buffer.saving || review || !bridge.applyReviewedDraft || !isLineCommand(command)) return;
         const backward = anchor > caret;
         const plan = lineCommandEdit(text, { start: Math.min(anchor, caret), end: Math.max(anchor, caret),
           direction: backward ? "backward" : "forward" }, authoredLineMap(text), command);
@@ -842,7 +879,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.connect(selected);
       bridge.historyRequested?.connect(history);
       bridge.sourceFocused?.connect(focus);
-      bridge.lineCommandRequested?.connect(lineCommand);
+      bridge.sourceCommandRequested?.connect(sourceCommand);
       bridge.saveRequested.connect(save);
       const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
@@ -876,7 +913,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         bridge.sourceViewChanged?.disconnect(observeView);
         bridge.historyRequested?.disconnect(history);
         bridge.sourceFocused?.disconnect(focus);
-        bridge.lineCommandRequested?.disconnect(lineCommand);
+        bridge.sourceCommandRequested?.disconnect(sourceCommand);
         bridge.saveRequested.disconnect(save);
         bridge.closePane(id);
       };
@@ -2931,6 +2968,15 @@ function isLineCommand(command: string): command is LineCommand {
   return Object.hasOwn(lineCommands, command);
 }
 
+function isSelectionCommand(command: string): command is SelectionCommand {
+  return command === "expandSelection" || command === "shrinkSelection";
+}
+
+function validEditorOffset(source: string, at: number) {
+  return Number.isSafeInteger(at) && at >= 0 && at <= source.length && beforeSplitScalar(source, at) === at &&
+    !(source[at - 1] === "\r" && source[at] === "\n");
+}
+
 // Keep carriage returns in the coordinate space. The shared planner uses
 // row bodies for rearrangement and copies each separator from the draft.
 function authoredLineMap(source: string): LineMap {
@@ -3885,7 +3931,7 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
 export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|EverydayCommand) {
   if (command === "tools" && openDesktopCompletion.get(buffer)?.()) return true;
   const desktop = desktopSources.get(buffer);
-  if (desktop && isLineCommand(command)) return desktop.lineCommand(command);
+  if (desktop && (isLineCommand(command) || isSelectionCommand(command))) return desktop.sourceCommand(command);
   const rust = currentRustSource(buffer);
   if (rust) {
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;

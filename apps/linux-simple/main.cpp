@@ -519,6 +519,7 @@ public slots:
                 std::size_t(origin), data.value(QStringLiteral("horizontal")).toInt(-1), data.value(QStringLiteral("column")).toInt(-1)};
         }
         if (!pane->editor->revealWorkspaceSelection(pane->delivered.get(), selection, viewport)) return false;
+        observeCommandSelection(*pane, pane->editor->sourceSelection());
         dismissCaret(id, *pane);
         pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
         queueSelection(id, pane->editor);
@@ -656,17 +657,32 @@ public slots:
         if (pane != panes.cend() && pane->editor->isVisible()) pane->editor->openFind();
     }
 
-    bool requestLineCommand(const QString &id, const QString &command)
+    bool requestSourceCommand(const QString &id, const QString &command)
     {
-        const auto pane = panes.constFind(id);
-        if (pane == panes.cend() || !pane->languageEnabled || !pane->editor->isVisible() ||
-            pane->editor->textControl()->isReadOnly()) return false;
+        auto pane = panes.find(id);
+        const bool selection = command == QStringLiteral("expandSelection") || command == QStringLiteral("shrinkSelection");
+        if (pane == panes.end() || !pane->languageEnabled || !pane->editor->isVisible() ||
+            (!selection && pane->editor->textControl()->isReadOnly())) return false;
         const auto view = pane->editor->workspaceView();
         if (!view) return false;
         pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        observeCommandSelection(*pane, view->selection);
+        pane->selectionPendingTicket = selection ? ++pane->selectionCommandTicket : 0;
         emit sourceFocused(id);
-        emit lineCommandRequested(id, pane->revision, double(view->selection.anchor), double(view->selection.caret), command);
+        emit sourceCommandRequested(id, pane->revision, double(view->selection.anchor), double(view->selection.caret),
+            command, pane->selectionEpoch, pane->selectionPendingTicket);
         return true;
+    }
+
+    int applySelectionCommand(const QString &id, int revision, int ticket, int anchor, int caret)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->revision != revision || ticket <= 0 || pane->selectionPendingTicket != ticket) return -1;
+        const auto view = pane->editor->workspaceView();
+        pane->selectionPendingTicket = 0;
+        if (!view || pane->commandAnchor != view->selection.anchor || pane->commandCaret != view->selection.caret ||
+            !revealPane(id, revision, anchor, caret, {})) return -1;
+        return pane->selectionEpoch;
     }
 
     void requestCaretCompletion(const QString &id)
@@ -869,6 +885,7 @@ protected:
                 if (widget != text && widget != text->viewport()) continue;
                 if (type == QEvent::FocusIn || type == QEvent::MouseButtonPress) emit sourceFocused(pane.key());
                 if (type != QEvent::FocusIn) {
+                    pane->selectionPendingTicket = 0;
                     clearHover(pane.key(), *pane);
                     dismissCaret(pane.key(), *pane);
                 }
@@ -908,7 +925,8 @@ signals:
     void sourceViewChanged(const QString &id, int base, const QVariantMap &view);
     void sourceFocused(const QString &id);
     void historyRequested(const QString &id, int direction);
-    void lineCommandRequested(const QString &id, int revision, double anchor, double caret, const QString &command);
+    void sourceCommandRequested(const QString &id, int revision, double anchor, double caret, const QString &command,
+                                int epoch, int ticket);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
     void sourceHoverChanged(const QString &id, int revision, int ticket, double offset);
     void caretLanguageChanged(const QString &id, int revision, int sequence, double caret, const QString &reason, const QString &typed);
@@ -1081,15 +1099,17 @@ private:
             return false;
         }
         if (pressed) clearHover(id, pane);
-        QString lineCommand;
-        if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Up) lineCommand = QStringLiteral("moveLinesUp");
-        else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Down) lineCommand = QStringLiteral("moveLinesDown");
+        if (pressed && key->key() == Qt::Key_Escape) pane.selectionPendingTicket = 0;
+        QString sourceCommand;
+        if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_I) sourceCommand = QStringLiteral("expandSelection");
+        else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Up) sourceCommand = QStringLiteral("moveLinesUp");
+        else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Down) sourceCommand = QStringLiteral("moveLinesDown");
         else if (modifiers == (Qt::AltModifier | Qt::ShiftModifier) && key->key() == Qt::Key_Down)
-            lineCommand = QStringLiteral("duplicateLines");
+            sourceCommand = QStringLiteral("duplicateLines");
         else if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && key->key() == Qt::Key_K)
-            lineCommand = QStringLiteral("deleteLines");
-        if (!lineCommand.isEmpty()) {
-            if (pressed && !requestLineCommand(id, lineCommand)) return false;
+            sourceCommand = QStringLiteral("deleteLines");
+        if (!sourceCommand.isEmpty()) {
+            if (pressed && !requestSourceCommand(id, sourceCommand)) return false;
             key->accept();
             return true;
         }
@@ -1222,6 +1242,15 @@ private:
         });
     }
 
+    static void observeCommandSelection(Pane &pane, hick_editor::Editor::Selection selection)
+    {
+        if (pane.commandAnchor == selection.anchor && pane.commandCaret == selection.caret) return;
+        pane.commandAnchor = selection.anchor;
+        pane.commandCaret = selection.caret;
+        pane.selectionPendingTicket = 0;
+        ++pane.selectionEpoch;
+    }
+
     void watchSelection(const QString &id, hick_editor::Editor *editor)
     {
         editor->textControl()->viewport()->setMouseTracking(true);
@@ -1229,8 +1258,12 @@ private:
             if (auto pane = panes.find(id); pane != panes.end()) clearHover(id, *pane);
             queueSelection(id, editor);
         };
-        connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
-        connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
+        const auto selectionChanged = [this, id, editor, observe] {
+            if (auto pane = panes.find(id); pane != panes.end()) observeCommandSelection(*pane, editor->sourceSelection());
+            observe();
+        };
+        connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, selectionChanged);
+        connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, selectionChanged);
         const auto reposition = [this, id, observe] {
             if (const auto pane = panes.constFind(id); pane != panes.cend()) placeCaretPopup(*pane);
             observe();
@@ -1293,6 +1326,11 @@ private:
         std::shared_ptr<HickEditorSnapshot> delivered;
         bool selectionPending = false;
         int viewRevision = -1;
+        std::size_t commandAnchor = 0;
+        std::size_t commandCaret = 0;
+        int selectionEpoch = 0;
+        int selectionCommandTicket = 0;
+        int selectionPendingTicket = 0;
         int hoverTicket = 0;
         std::optional<HoverProbe> hover;
         QVariantMap lastView;

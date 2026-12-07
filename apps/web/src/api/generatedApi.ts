@@ -84,6 +84,8 @@ export function generatedApi(request: typeof Request) { return {
   saveSettingsUi: (settings: Parameters<ApiRoutes["saveSettingsUi"]>[0]) => request<Response<"saveSettingsUi">>("PUT", "/api/settings/ui", settings),
 /** Definitions and references across this session's generated files. */
   structure: () => request<Response<"structure">>("GET", "/api/structure"),
+/** The enclosing syntax range in an authored workspace draft. */
+  syntaxSelection: (path: Parameters<ApiRoutes["syntaxSelection"]>[0], source: Parameters<ApiRoutes["syntaxSelection"]>[1], from: Parameters<ApiRoutes["syntaxSelection"]>[2], to: Parameters<ApiRoutes["syntaxSelection"]>[3]) => request<Response<"syntaxSelection">>("POST", "/api/structure/selection", { path, source, from, to }),
 /** Every formula in a grid, computed.
    *
    * The host resolves references and works out the order before any backend

@@ -125,6 +125,8 @@ types; no second response schema is maintained here.
   saveSettingsUi(settings: Partial<Types.UiSettings>): PUT<"/api/settings/ui", Types.UiSettings, "settings">;
 /** Definitions and references across this session's generated files. */
   structure(): GET<"/api/structure", Types.StructureResponse>;
+/** The enclosing syntax range in an authored workspace draft. */
+  syntaxSelection(path: string, source: string, from: number, to: number): POST<"/api/structure/selection", { range: { from: number; to: number } | null }>;
 /** Every formula in a grid, computed.
    *
    * The host resolves references and works out the order before any backend

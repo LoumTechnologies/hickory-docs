@@ -741,6 +741,10 @@ internal sealed class NativeSourceBridge
         public bool LanguageLinked { get; set; }
         public long LanguageRevision { get; set; } = -1;
         public long ViewRevision { get; set; } = -1;
+        public (long Anchor, long Caret) CommandSelection { get; set; }
+        public int SelectionEpoch { get; set; }
+        public int SelectionCommandTicket { get; set; }
+        public int SelectionPendingTicket { get; set; }
         public int HoverTicket { get; set; }
         public HoverProbe? Hover { get; set; }
         public HickoryEditor.WorkspaceView? LastView { get; set; }
@@ -803,6 +807,7 @@ internal sealed class NativeSourceBridge
         {
             if (message.Operation is "replace" or "applyCompletion") Reply(message, false);
             if (message.Operation == "minimapDensity") ReplyMinimapDensity(message, null);
+            if (message.Operation == "applySelectionCommand") ReplySelectionCommand(message, -1);
             if (message.Operation == "close" && pendingOpens.TryGetValue(message.Id, out var pending) && pending.Page == message.Page)
             {
                 pendingOpens.Remove(message.Id);
@@ -873,8 +878,11 @@ internal sealed class NativeSourceBridge
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
                 break;
-            case "requestLineCommand":
-                if (message.Query is { } command) RequestLineCommand(message.Id, pane, command);
+            case "requestSourceCommand":
+                if (message.Query is { } command) RequestSourceCommand(message.Id, pane, command);
+                break;
+            case "applySelectionCommand":
+                ReplySelectionCommand(message, ApplySelectionCommand(message, pane));
                 break;
             case "requestCompletion":
                 if (pane.Room is null && pane.Editor.Visible && !pane.Editor.ReadOnly)
@@ -989,6 +997,7 @@ internal sealed class NativeSourceBridge
         editor.Enter += (_, _) => Post(new { channel = Channel, kind = "sourceFocused", pane.Page, message.Id });
         editor.WorkspaceCaretChanged += () =>
         {
+            if (editor.ReadWorkspaceView() is { } view) ObserveCommandSelection(pane, view);
             ClearHover(message.Id, pane);
             QueueCaret(message.Id, pane);
         };
@@ -996,6 +1005,7 @@ internal sealed class NativeSourceBridge
         {
             editor.WorkspaceCaretInvalidated += () =>
             {
+                pane.SelectionPendingTicket = 0;
                 ClearHover(message.Id, pane);
                 DismissCaret(message.Id, pane);
             };
@@ -1218,6 +1228,7 @@ internal sealed class NativeSourceBridge
             catch (JsonException) { return false; }
         }
         if (!pane.Editor.RevealWorkspaceSelection(request.Revision, request.Anchor, request.Caret, reading)) return false;
+        if (pane.Editor.ReadWorkspaceView() is { } after) ObserveCommandSelection(pane, after);
         DismissCaret(request.Id, pane);
         pane.Editor.FocusWorkspaceSource();
         QueueCaret(request.Id, pane);
@@ -1492,14 +1503,38 @@ internal sealed class NativeSourceBridge
         return true;
     }
 
-    private bool RequestLineCommand(Guid id, Pane pane, string command)
+    private static void ObserveCommandSelection(Pane pane, HickoryEditor.WorkspaceView view)
     {
-        if (pane.Room is not null || pane.Editor.ReadOnly || !pane.Editor.Visible ||
+        if (pane.CommandSelection == (view.Anchor, view.Caret)) return;
+        pane.CommandSelection = (view.Anchor, view.Caret);
+        pane.SelectionPendingTicket = 0;
+        pane.SelectionEpoch++;
+    }
+
+    private int ApplySelectionCommand(Request request, Pane pane)
+    {
+        if (pane.Room is not null || !pane.Editor.Visible || request.Revision != pane.DeliveredRevision ||
+            request.Sequence <= 0 || pane.SelectionPendingTicket != request.Sequence) return -1;
+        pane.SelectionPendingTicket = 0;
+        if (pane.Editor.ReadWorkspaceView() is not { } before || pane.CommandSelection != (before.Anchor, before.Caret) ||
+            !pane.Editor.RevealWorkspaceSelection(request.Revision, request.Anchor, request.Caret, null)) return -1;
+        if (pane.Editor.ReadWorkspaceView() is { } after) ObserveCommandSelection(pane, after);
+        DismissCaret(request.Id, pane);
+        QueueCaret(request.Id, pane);
+        return pane.SelectionEpoch;
+    }
+
+    private bool RequestSourceCommand(Guid id, Pane pane, string command)
+    {
+        var selection = command is "expandSelection" or "shrinkSelection";
+        if (pane.Room is not null || (!selection && pane.Editor.ReadOnly) || !pane.Editor.Visible ||
             pane.Editor.WorkspaceRevision != pane.DeliveredRevision || pane.Editor.ReadWorkspaceView() is not { } view) return false;
         pane.Editor.FocusWorkspaceSource();
+        ObserveCommandSelection(pane, view);
+        pane.SelectionPendingTicket = selection ? ++pane.SelectionCommandTicket : 0;
         Post(new { channel = Channel, kind = "sourceFocused", pane.Page, id });
-        Post(new { channel = Channel, kind = "lineCommand", pane.Page, id, command,
-            revision = pane.DeliveredRevision, view.Anchor, view.Caret });
+        Post(new { channel = Channel, kind = "sourceCommand", pane.Page, id, command,
+            revision = pane.DeliveredRevision, view.Anchor, view.Caret, epoch = pane.SelectionEpoch, sequence = pane.SelectionPendingTicket });
         return true;
     }
 
@@ -1507,15 +1542,17 @@ internal sealed class NativeSourceBridge
     {
         if (keys == (Keys.Shift | Keys.F1)) return RequestHover(id, pane, pointer: false);
         ClearHover(id, pane);
-        var lineCommand = keys switch
+        if (keys == Keys.Escape) pane.SelectionPendingTicket = 0;
+        var sourceCommand = keys switch
         {
+            Keys.Control | Keys.I => "expandSelection",
             Keys.Alt | Keys.Up => "moveLinesUp",
             Keys.Alt | Keys.Down => "moveLinesDown",
             Keys.Alt | Keys.Shift | Keys.Down => "duplicateLines",
             Keys.Control | Keys.Shift | Keys.K => "deleteLines",
             _ => null,
         };
-        if (lineCommand is not null) return RequestLineCommand(id, pane, lineCommand);
+        if (sourceCommand is not null) return RequestSourceCommand(id, pane, sourceCommand);
         if (keys == (Keys.Control | Keys.OemPeriod))
         {
             if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
@@ -1689,6 +1726,9 @@ internal sealed class NativeSourceBridge
     private void ReplyMinimapDensity(Request request, HickoryEditor.MinimapDensity? density) =>
         Post(new { channel = Channel, kind = "minimapDensity", request.Page, request.Ticket, density });
 
+    private void ReplySelectionCommand(Request request, int epoch) =>
+        Post(new { channel = Channel, kind = "selectionCommandReply", request.Page, request.Ticket, epoch });
+
     private void Post(object message)
     {
         if (!owner.IsDisposed && !view.IsDisposed && isWorkspacePage(core.Source))
@@ -1709,7 +1749,7 @@ internal sealed class NativeSourceBridge
               emit: (...args) => listeners.forEach(listener => listener(...args)) };
           }
           const sourceEdited = signal(), sourceBatchEdited = signal(), sourceViewChanged = signal(), historyRequested = signal(), saveRequested = signal(),
-            lineCommandRequested = signal(), sourceFocused = signal(),
+            sourceCommandRequested = signal(), sourceFocused = signal(),
             caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
             sourceHoverChanged = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
@@ -1720,7 +1760,7 @@ internal sealed class NativeSourceBridge
             if (data.kind === 'sourceView') sourceViewChanged.emit(data.id, data.revision, data.view);
             if (data.kind === 'sourceFocused') sourceFocused.emit(data.id);
             if (data.kind === 'historyRequested') historyRequested.emit(data.id, data.direction);
-            if (data.kind === 'lineCommand') lineCommandRequested.emit(data.id, data.revision, data.anchor, data.caret, data.command);
+            if (data.kind === 'sourceCommand') sourceCommandRequested.emit(data.id, data.revision, data.anchor, data.caret, data.command, data.epoch, data.sequence);
             if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
             if (data.kind === 'hoverChanged') sourceHoverChanged.emit(data.id, data.revision, data.ticket, data.offset);
             if (data.kind === 'completionSelected') caretCompletionSelected.emit(data.id, data.revision, data.sequence, data.index);
@@ -1739,6 +1779,11 @@ internal sealed class NativeSourceBridge
               replies.delete(data.ticket);
               callback?.(data.density);
             }
+            if (data.kind === 'selectionCommandReply') {
+              const callback = replies.get(data.ticket);
+              replies.delete(data.ticket);
+              callback?.(data.epoch);
+            }
           });
           function send(operation, id, fields = {}, done) {
             const next = ++ticket;
@@ -1750,7 +1795,7 @@ internal sealed class NativeSourceBridge
             }
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, sourceViewChanged, historyRequested, saveRequested, roomEdited, roomAdmission, roomState,
-            lineCommandRequested, sourceFocused,
+            sourceCommandRequested, sourceFocused,
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen, sourceHoverChanged,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
@@ -1772,7 +1817,8 @@ internal sealed class NativeSourceBridge
             presentInlayHints: (id, revision, hints) => send('inlayHints', id, {revision, hints}),
             presentDiagnostics: (id, revision, diagnostics) => send('diagnostics', id, {revision, diagnostics}),
             openFind: id => send('find', id),
-            requestLineCommand: (id, query) => send('requestLineCommand', id, {query}),
+            requestSourceCommand: (id, query) => send('requestSourceCommand', id, {query}),
+            applySelectionCommand: (id, revision, sequence, anchor, caret, done) => send('applySelectionCommand', id, {revision, sequence, anchor, caret}, done),
             requestCaretCompletion: id => send('requestCompletion', id),
             requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),
             presentCaretLanguage: (id, revision, sequence, text) => send('caretLanguage', id, {revision, sequence, text}),
