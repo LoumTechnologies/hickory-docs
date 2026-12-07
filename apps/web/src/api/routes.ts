@@ -94,6 +94,8 @@ export interface ApiRoutes {
   structure(): GET<"/api/structure", Types.StructureResponse>;
 /** The enclosing syntax range in an authored workspace draft. */
   syntaxSelection(path: string, source: string, from: number, to: number): POST<"/api/structure/selection", { range: { from: number; to: number } | null }>;
+/** Preserve the order of independently mapped ranges for a multi-selection. */
+  syntaxSelections(path: string, source: string, ranges: readonly { from: number; to: number }[]): POST<"/api/structure/selection", { ranges: ({ from: number; to: number } | null)[] }>;
 /** Every formula in a grid, computed.
    *
    * The host resolves references and works out the order before any backend

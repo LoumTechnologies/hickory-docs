@@ -1,7 +1,9 @@
 import descriptors from "../../../simple-contract/commands.json";
-export interface CommandContext {editor:boolean;writable:boolean;dirty:boolean;saving:boolean;back:boolean;forward:boolean;tab:boolean;groups:number;snippet?:boolean;snippetChoices?:boolean;sourceUndo?:boolean;sourceRedo?:boolean;separateFiles?:boolean}
+export interface CommandContext {editor:boolean;writable:boolean;dirty:boolean;saving:boolean;back:boolean;forward:boolean;tab:boolean;groups:number;snippet?:boolean;snippetChoices?:boolean;sourceUndo?:boolean;sourceRedo?:boolean;separateFiles?:boolean;selectionEditor?:boolean}
 export interface WorkspaceCommand {id:string;label:string;group:string;reason:string|null;run:()=>void}
-export function commandReason(requires:string,context:CommandContext):string|null {
+export function commandReason(requires:string,context:CommandContext,id?:string):string|null {
+  if (requires === "editor" && context.selectionEditor &&
+      (id === "editor.expandSelection" || id === "editor.shrinkSelection")) return null;
   if(!["always","editor","writable","save","back","forward","tab","multi","template","templateChoice","sourceUndo","sourceRedo","separateFiles"].includes(requires))return "Command unavailable. Reinstall the app.";
   if(["editor","writable","save","template","templateChoice","sourceUndo","sourceRedo"].includes(requires) && !context.editor)return "Open a source file first.";
   if(["writable","save","templateChoice","sourceUndo","sourceRedo"].includes(requires) && !context.writable)return "Choose an authored, editable source file.";
@@ -17,5 +19,5 @@ export function commandReason(requires:string,context:CommandContext):string|nul
   return null;
 }
 export function workspaceCommands(context:()=>CommandContext,handlers:Record<string,(()=>void)|undefined>):WorkspaceCommand[] {
-  return descriptors.map(item=>({id:item.id,label:item.label,group:item.group,reason:handlers[item.id]?commandReason(item.requires,context()):"Unavailable on this platform.",run:()=>{if(handlers[item.id] && commandReason(item.requires,context())===null)handlers[item.id]!();}}));
+  return descriptors.map(item=>({id:item.id,label:item.label,group:item.group,reason:handlers[item.id]?commandReason(item.requires,context(),item.id):"Unavailable on this platform.",run:()=>{if(handlers[item.id] && commandReason(item.requires,context(),item.id)===null)handlers[item.id]!();}}));
 }

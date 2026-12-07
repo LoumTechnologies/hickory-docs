@@ -4311,6 +4311,22 @@ preserve the viewport and editor identity. The explicit Rust-editor save
 retains the mixed separators and the exact emoji bytes. These replays
 exercise the two Simple Browser editors.
 
+Both browser editor variants read exact authored syntax ranges from the
+workspace grammar service for Markdown code. The Edit menu also reaches the
+Agent composer. In a mounted browser, the composer selected `(alpha, beta)`
+in a CRLF Python fence next to an emoji. Shrink restored the backward span
+from anchor 46 to head 41. Two selections in the same argument list merged
+when expanded and returned with their original primary selection on Shrink.
+A response held across a selection move and return left the original span
+intact. No Agent turn was submitted, and the composer stayed mounted at the
+same bounds. Run `python3 scripts/test-simple-browser.py --agent-selection-only`
+to replay it.
+
+The focused `--editor-commands-only` replay also expanded and shrank a nested
+Python file in both CodeMirror and Rust-backed browser editors. The backward
+anchor and head moved from 115 and 110 to 122 and 109, then back. The saved
+Markdown retained its exact CRLF and emoji bytes.
+
 KDE and WinForms use that same line planner for the Edit menu and native
 shortcuts. The host captures the selection when the command starts, then
 checks it again with the source revision and write permission before

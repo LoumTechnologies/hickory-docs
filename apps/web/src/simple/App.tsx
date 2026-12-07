@@ -1048,7 +1048,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     setHiddenFilesPane(collapsedFilesPane ? null : separateFilesPane);
     if (!collapsedFilesPane && focused === separateFilesPane && visibleDocumentPane) setFocused(visibleDocumentPane.id);
   }
-  const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
+  const selectionTarget = buffer ?? (active && isAgentTab(active) ? (conversations.get(active) ?? agent).draft : undefined);
+  const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
   const contextRef=useRef(context);contextRef.current=context;
   const handlers:Record<string,()=>void>={
     "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.newProject":()=>{if(overlayCurrent())setNewProjectScope(overlayScope);},"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
@@ -1063,7 +1064,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     "view.files":()=>openTab("files"),"view.toggleFiles":toggleFilesPane,"view.agent":()=>openConversation(),"view.agentHistory":()=>openTab("agent-history"),"view.terminal":()=>{void openTerminal();},"view.splitRight":()=>divide("horizontal"),"view.splitBelow":()=>divide("vertical"),"view.move":nextGroup,
   };
   for(const query of semanticQueries)handlers[`semantic.${query.kind}`]=()=>{if(buffer){const text=query.kind==="symbols"?window.prompt("Search workspace symbols",""):"";if(text!==null)openSemanticQuery(buffer,query.kind,text);}};
-  for(const command of ["tools","undo","redo","rectangle","cursorBelow","cursorAbove","snippetNext","snippetPrevious","snippetChoices","snippetFinish","expandSelection","shrinkSelection","moveLinesUp","moveLinesDown","duplicateLines","deleteLines"] as const)handlers[`editor.${command}`]=()=>{if(buffer&&!runEditorCommand(buffer,command))setNotice("Editor command unavailable. Wait for the editor or language service, then retry.");};
+  for(const command of ["tools","undo","redo","rectangle","cursorBelow","cursorAbove","snippetNext","snippetPrevious","snippetChoices","snippetFinish","moveLinesUp","moveLinesDown","duplicateLines","deleteLines"] as const)handlers[`editor.${command}`]=()=>{if(buffer&&!runEditorCommand(buffer,command))setNotice("Editor command unavailable. Wait for the editor or language service, then retry.");};
+  for (const command of ["expandSelection", "shrinkSelection"] as const) handlers[`editor.${command}`] = () => {
+    if (selectionTarget && !runEditorCommand(selectionTarget, command)) setNotice("Selection command unavailable. Focus the editor, then retry.");
+  };
   const handlersRef=useRef(handlers);handlersRef.current=handlers;
   const commands=workspaceCommands(()=>contextRef.current,Object.fromEntries(Object.keys(handlers).map(id=>[id,()=>handlersRef.current[id]?.()])));
   const focusCurrent = () => { if (buffer) focusSourceEditor(buffer); };

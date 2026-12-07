@@ -1859,10 +1859,17 @@ if __name__ == "__main__":
         rust_navigation = "--rust-navigation-only" in sys.argv
         rust_everyday = "--rust-everyday-only" in sys.argv
         editor_commands = "--editor-commands-only" in sys.argv
+        agent_selection = "--agent-selection-only" in sys.argv
         if editor_commands:
             command_path = "editor_commands.py"
             command_source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
             (folder / command_path).write_bytes(command_source.encode())
+            command_literate_path = "editor_commands.md"
+            command_literate_source = ('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n'
+                                       '<h:file path="direct.py">\r\n'
+                                       "    note = '🧪'; total = combine(alpha, beta)\r\n"
+                                       '</h:file>\r\n</h:doc>\r\n')
+            (folder / command_literate_path).write_bytes(command_literate_source.encode())
         if rust_everyday:
             everyday_sources = {
                 "rust_edit.cpp": "int value() \r\n",
@@ -2174,9 +2181,16 @@ raise RuntimeError('wrong assistant fence')
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
             elif editor_commands:
-                receipt = driver.act("editor-commands", url=driver.url, path=command_path, source=command_source)
+                receipt = driver.act("editor-commands", url=driver.url, path=command_path, source=command_source,
+                                     literatePath=command_literate_path, literateSource=command_literate_source)
                 assert (folder / command_path).read_bytes() == receipt["saved"].encode()
+                assert (folder / command_literate_path).read_bytes() == command_literate_source.encode()
                 print(json.dumps(receipt))
+            elif agent_selection:
+                receipt = driver.act("agent-selection")
+                assert receipt["staleRefused"]
+                assert not (folder / "conversation").exists()
+                print(json.dumps(receipt, ensure_ascii=False))
             elif rust_everyday:
                 receipt = driver.act("rust-everyday", url=driver.url, sources=everyday_sources)
                 assert (folder / "rust_edit.cpp").read_bytes() == receipt["savedCpp"].encode()

@@ -317,6 +317,91 @@ try {
           value = await state();
           break;
         }
+        case "agent-selection": {
+          let hold = false, release;
+          const reads = [], submissions = [];
+          const readSelection = "**/api/structure/selection";
+          const onRequest = outgoing => {
+            if (outgoing.method() === "POST" && new URL(outgoing.url()).pathname === "/api/docs/workspace/agent") submissions.push(outgoing.url());
+          };
+          page.on("request", onRequest);
+          await page.route(readSelection, async route => {
+            const response = await route.fetch();
+            reads.push({ input: route.request().postDataJSON(), result: await response.json() });
+            if (hold) await new Promise(resolve => { release = resolve; });
+            await route.fulfill({ response });
+          });
+          try {
+            await menu("View", "Agent");
+            const draft = editor("conversation/draft.md");
+            await expect(draft).toBeVisible();
+            const source = "# Draft 🧪\r\n\r\n```python\r\ntotal = combine(alpha, beta)\r\n```\r\n";
+            await draft.focus();
+            await draft.evaluate((node, source) => {
+              const clipboardData = new DataTransfer();
+              clipboardData.setData("text/plain", source);
+              node.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+            }, source);
+            const original = await draft.elementHandle();
+            const bounds = await draft.boundingBox();
+            const modifier = process.platform === "darwin" ? "Meta" : "Control";
+            const select = (ranges, primary = 0) => draft.evaluate(async (node, { ranges, primary }) => {
+              const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+              const { editorOffset } = await import("/src/simple/SourceText.ts");
+              const view = EditorView.findFromDOM(node);
+              const EditorSelection = view.state.selection.constructor;
+              view.dispatch({ selection: EditorSelection.create(ranges.map(({anchor, head}) =>
+                EditorSelection.range(editorOffset(view.state, anchor), editorOffset(view.state, head))), primary), userEvent: "select" });
+              view.focus();
+            }, { ranges, primary });
+            const read = () => draft.evaluate(async node => {
+              const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+              const { authoredSource, authoredSelection } = await import("/src/simple/SourceText.ts");
+              const { state } = EditorView.findFromDOM(node);
+              return { source: authoredSource(state), ranges: authoredSelection(state), primary: state.selection.mainIndex };
+            });
+            const check = (ranges, primary = 0) => expect.poll(read).toEqual({ source, ranges, primary });
+            const alpha = source.indexOf("alpha"), beta = source.indexOf("beta");
+            const token = { anchor: alpha + 5, head: alpha };
+            const argumentList = { anchor: beta + 5, head: alpha - 1 };
+            await select([token]);
+            await draft.press(`${modifier}+i`);
+            await check([argumentList]);
+            expect(reads.at(-1)).toEqual({ input: { path: "conversation/draft.md", source, from: alpha, to: alpha + 5 },
+              result: { range: { from: alpha - 1, to: beta + 5 } } });
+            await menu("Edit", "Shrink selection");
+            await check([token]);
+
+            const two = [token, { anchor: beta + 4, head: beta }];
+            await select(two, 1);
+            await menu("Edit", "Expand selection");
+            await check([argumentList]);
+            expect(reads.at(-1).input.ranges).toEqual([{ from: alpha, to: alpha + 5 }, { from: beta, to: beta + 4 }]);
+            await menu("Edit", "Shrink selection");
+            await check(two, 1);
+
+            await select([token]);
+            hold = true;
+            await draft.press(`${modifier}+i`);
+            await expect.poll(() => !!release).toBe(true);
+            await draft.press("ArrowLeft");
+            await select([token]);
+            const response = page.waitForResponse(readSelection);
+            release();
+            await (await response).finished();
+            await draft.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            await check([token]);
+            expect(await draft.evaluate((node, saved) => node === saved, original)).toBe(true);
+            expect(await draft.boundingBox()).toEqual(bounds);
+            expect(submissions).toEqual([]);
+            value = { source, token, argumentList, two, staleRefused: true, bounds };
+          } finally {
+            release?.();
+            await page.unroute(readSelection);
+            page.off("request", onRequest);
+          }
+          break;
+        }
         case "editor-commands": {
           const url = new URL(request.url);
           const source = request.source, path = request.path;
@@ -335,7 +420,7 @@ try {
             await page.goto(url.href);
             if (rust) await page.waitForFunction(() => window.rustEditorInstantiated === true);
             await page.getByRole("button", { name: path, exact: true }).click();
-            const field = rust
+            let field = rust
               ? page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"))
               : editor(path);
             await expect(field).toBeVisible();
@@ -469,7 +554,21 @@ try {
               await menu("File", "Save");
               await expect(page.getByText("Saved", { exact: true })).toBeVisible();
             }
-            receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport });
+            const { literatePath, literateSource } = request;
+            await page.getByRole("button", { name: literatePath, exact: true }).click();
+            field = rust
+              ? page.getByRole("textbox", { name: literatePath, exact: true }).and(page.locator("textarea.rust-editor-field"))
+              : editor(literatePath);
+            await expect(field).toBeVisible();
+            const embedded = literateSource.indexOf("alpha"), before = { anchor: embedded + 5, head: embedded };
+            const after = { anchor: embedded + 12, head: embedded - 1 };
+            await select(before, literateSource);
+            await menu("Edit", "Expand selection");
+            await expect.poll(() => read(literateSource)).toEqual(after);
+            await menu("Edit", "Shrink selection");
+            await expect.poll(() => read(literateSource)).toEqual(before);
+            receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport,
+              nested: { before, after } });
           }
           value = { receipts, saved: moved };
           break;

@@ -799,6 +799,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           const expansion = browserExpansions.get(update.view);
           if (update.docChanged || authoredSource(update.startState) !== authoredSource(update.state) || update.view.composing) expansion?.clear();
           else if (update.selectionSet) expansion?.observe(update.state.selection);
+          if (update.focusChanged && !update.view.hasFocus) pendingBrowserExpansion.delete(update.view);
           if(update.selectionSet){const held=editors.get(buffer);if(held)held.interaction++;}
           if (update.selectionSet || update.docChanged) {
             const caret = authoredOffset(update.state, update.state.selection.main.head);
@@ -2185,16 +2186,13 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
           return;
         }
         const start = Math.min(anchor, caret), end = Math.max(anchor, caret);
-        const expand = (range?: { from: number; to: number } | null) => {
+        const expand = (range?: SyntaxSelection | null) => {
           if (!current()) return;
-          const proposed = range && validEditorOffset(source, range.from) && validEditorOffset(source, range.to) &&
-            range.from <= start && range.to >= end && (range.from < start || range.to > end)
-            ? { start: range.from, end: range.to } : widerSourceRange(source, { start, end }, authoredLineMap(source));
+          const proposed = syntaxGrowth(source, start, end, range) ?? widerSourceRange(source, { start, end }, authoredLineMap(source));
           if (proposed) reveal(anchor > caret ? [proposed.end, proposed.start] : [proposed.start, proposed.end],
             [...steps, [anchor, caret]]);
         };
-        if (source.length > 512 * 1024 || new TextEncoder().encode(source).length > 512 * 1024) expand();
-        else void api.syntaxSelection(path, source, start, end).then(reply => expand(reply?.range), () => expand());
+        void readSyntaxGrowth(path, source, [{ from: start, to: end }]).then(result => expand(result?.[0]));
       };
       // The native key or menu handler captures this selection before sending
       // it. Recheck that exact selection when the batch returns to the host.
@@ -4436,6 +4434,27 @@ function validEditorOffset(source: string, at: number) {
     !(source[at - 1] === "\r" && source[at] === "\n");
 }
 
+type SyntaxSelection = { from: number; to: number };
+
+function syntaxGrowth(source: string, start: number, end: number, range?: SyntaxSelection | null): Span | undefined {
+  if (range && validEditorOffset(source, range.from) && validEditorOffset(source, range.to) &&
+      range.from <= start && range.to >= end && (range.from < start || range.to > end))
+    return { start: range.from, end: range.to };
+}
+
+async function readSyntaxGrowth(path: string, source: string, ranges: readonly SyntaxSelection[]) {
+  const limit = 512 * 1024;
+  if (ranges.length > 256 || source.length > limit || new TextEncoder().encode(source).length > limit) return;
+  try {
+    if (ranges.length === 1) {
+      const [{ from, to }] = ranges;
+      return [(await api.syntaxSelection(path, source, from, to))?.range];
+    }
+    const reply = await api.syntaxSelections(path, source, ranges);
+    if (reply?.ranges?.length === ranges.length) return reply.ranges;
+  } catch { /* Local word and line growth stays available without the engine. */ }
+}
+
 // Keep carriage returns in the coordinate space. The shared planner uses
 // row bodies for rearrangement and copies each separator from the draft.
 function authoredLineMap(source: string): LineMap {
@@ -4591,6 +4610,7 @@ function widerSourceRange(source: string, selection: Span, lines: LineMap, tree?
 
 const rustEditorCommands = new WeakMap<RustSurface, (command: EverydayCommand) => boolean>();
 const browserExpansions = new WeakMap<EditorView, SelectionExpansion<EditorSelection>>();
+const pendingBrowserExpansion = new WeakMap<EditorView, symbol>();
 const sameNativeSelection = (a: RustNativeSelection, b: RustNativeSelection) =>
   a.start === b.start && a.end === b.end && (a.start === a.end || a.direction === b.direction);
 
@@ -4628,7 +4648,38 @@ function runCodeMirrorEverydayCommand(buffer: Buffer, view: EditorView, command:
   }
   let steps = browserExpansions.get(view);
   if (!steps) { steps = new SelectionExpansion((a, b) => a.eq(b)); browserExpansions.set(view, steps); }
-  return steps.move(state.selection, command === "expandSelection", () => {
+  const apply = (selection: EditorSelection) => {
+    view.dispatch({ selection, scrollIntoView: true, userEvent: "select" });
+    return view.state.selection.eq(selection);
+  };
+  pendingBrowserExpansion.delete(view);
+  if (command === "shrinkSelection") return steps.move(state.selection, false, () => undefined, apply);
+  if (usesLiteratePresentation(buffer)) {
+    const owner = editors.get(buffer);
+    if (!owner || owner.view !== view) return false;
+    const ticket = Symbol(), mount = owner.mount, interaction = owner.interaction;
+    const intent = readSourceEditorIntent(state), source = authoredSource(state);
+    const { sourceRevision, file, namespace } = buffer;
+    const ranges = state.selection.ranges.map(range => ({ from: authoredOffset(state, range.from), to: authoredOffset(state, range.to) }));
+    pendingBrowserExpansion.set(view, ticket);
+    const expansion = steps;
+    void readSyntaxGrowth(file.path, source, ranges).then(result => {
+      if (pendingBrowserExpansion.get(view) !== ticket || editors.get(buffer) !== owner || owner.mount !== mount ||
+          owner.interaction !== interaction || !view.hasFocus || view.composing || !view.dom.isConnected ||
+          readSourceEditorIntent(view.state) !== intent || buffer.text !== source || buffer.sourceRevision !== sourceRevision ||
+          buffer.file !== file || buffer.namespace !== namespace || buffer.resourceDeleted) return;
+      const lines = authoredLineMap(source);
+      expansion.move(state.selection, true, () => EditorSelection.create(ranges.map(({ from, to }, index) => {
+        const widened = syntaxGrowth(source, from, to, result?.[index]) ?? widerSourceRange(source, { start: from, end: to }, lines);
+        const initial = state.selection.ranges[index];
+        if (!widened) return initial;
+        const start = editorOffset(view.state, widened.start), end = editorOffset(view.state, widened.end);
+        return initial.anchor > initial.head ? EditorSelection.range(end, start) : EditorSelection.range(start, end);
+      }), state.selection.mainIndex), apply);
+    });
+    return true;
+  }
+  return steps.move(state.selection, true, () => {
     const source = state.doc.toString();
     const through = state.selection.ranges.at(-1)!.to + 10_000;
     const tree = readEditorStructure(view, source, buffer.file.path, through)?.tree;
@@ -4639,10 +4690,7 @@ function runCodeMirrorEverydayCommand(buffer: Buffer, view: EditorView, command:
         : EditorSelection.range(wider.start, wider.end);
     });
     return EditorSelection.create(ranges, state.selection.mainIndex);
-  }, selection => {
-    view.dispatch({ selection, scrollIntoView: true, userEvent: "select" });
-    return view.state.selection.eq(selection);
-  });
+  }, apply);
 }
 
 const browserEverydayKeys = (buffer: Buffer) => [
@@ -4663,6 +4711,7 @@ function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) 
     const unit = simpleIndent(buffer.base);
     surface.setInputPlanner(rustInputPlanner(buffer, pane, unit));
     const expansions = new SelectionExpansion(sameNativeSelection), lines = rustLineMap(surface);
+    let expansionRequest = 0;
     let revision = buffer.sourceRevision, path = buffer.file.path;
     const observe = () => {
       if (buffer.sourceRevision !== revision || buffer.file.path !== path || surface.isComposing()) {
@@ -4682,11 +4731,23 @@ function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) 
         const { change, target } = edit;
         return change.removed === change.inserted ? surface.selectRange(target) : surface.replaceMatches([change], target);
       }
-      return expansions.move(selection, command === "expandSelection", () => {
-        const tree = readEditorStructure(surface, text, path, selection.end + 10_000)?.tree;
-        const wider = widerSourceRange(text, selection, lines, tree);
+      const request = ++expansionRequest;
+      const apply = (target: RustNativeSelection) => surface.selectRange(target);
+      const literate = usesLiteratePresentation(buffer);
+      const expand = (range?: SyntaxSelection | null) => expansions.move(selection, true, () => {
+        const tree = literate ? undefined : readEditorStructure(surface, text, path, selection.end + 10_000)?.tree;
+        const wider = syntaxGrowth(text, selection.start, selection.end, range) ?? widerSourceRange(text, selection, lines, tree);
         if (wider) return { ...wider, direction: selection.direction === "backward" ? "backward" : "forward" };
-      }, target => surface.selectRange(target));
+      }, apply);
+      if (command === "shrinkSelection") return expansions.move(selection, false, () => undefined, apply);
+      if (!literate) return expand();
+      const active = captureRustSourceSelection(buffer), { sourceRevision, file, namespace } = buffer;
+      void readSyntaxGrowth(path, text, [{ from: selection.start, to: selection.end }]).then(result => {
+        if (request === expansionRequest && active?.current() && buffer.sourceRevision === sourceRevision &&
+            buffer.file === file && buffer.namespace === namespace && buffer.text === text && !buffer.resourceDeleted &&
+            input.ownerDocument.activeElement === input) expand(result?.[0]);
+      });
+      return true;
     };
     rustEditorCommands.set(surface, run);
     const selectionEvents = ["select", "selectionchange", "compositionstart"];

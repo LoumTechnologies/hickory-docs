@@ -86,6 +86,8 @@ export function generatedApi(request: typeof Request) { return {
   structure: () => request<Response<"structure">>("GET", "/api/structure"),
 /** The enclosing syntax range in an authored workspace draft. */
   syntaxSelection: (path: Parameters<ApiRoutes["syntaxSelection"]>[0], source: Parameters<ApiRoutes["syntaxSelection"]>[1], from: Parameters<ApiRoutes["syntaxSelection"]>[2], to: Parameters<ApiRoutes["syntaxSelection"]>[3]) => request<Response<"syntaxSelection">>("POST", "/api/structure/selection", { path, source, from, to }),
+/** Preserve the order of independently mapped ranges for a multi-selection. */
+  syntaxSelections: (path: Parameters<ApiRoutes["syntaxSelections"]>[0], source: Parameters<ApiRoutes["syntaxSelections"]>[1], ranges: Parameters<ApiRoutes["syntaxSelections"]>[2]) => request<Response<"syntaxSelections">>("POST", "/api/structure/selection", { path, source, ranges }),
 /** Every formula in a grid, computed.
    *
    * The host resolves references and works out the order before any backend
