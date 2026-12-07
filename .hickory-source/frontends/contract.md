@@ -4241,6 +4241,18 @@ The first semicolon enters the draft and the saved C++ file retains its
 original bytes. This witness covers a plain C++ file in the Rust browser
 variant. The controller witness covers competing choices.
 
+Touch users can open the caret reading with Edit → Language tools or tap
+the diagnostic action in the existing right gutter. Where a diagnostic and
+document previews share a display row, the three-dot trigger opens their
+actions in one grid. The browser replay opens the clangd quick fix with
+touch while retaining a nonempty selection, input focus and the next
+gutter action's frame. Keyboard activation moves focus into the reading
+and Escape returns it to the trigger. A controlled Markdown diagnostic
+shares a grid with two equation actions. Its neighboring equation and
+editor keep their exact frames when the diagnostic opens. Chromium
+dispatches touch events for this replay. Both fixture files keep their
+original saved bytes.
+
 All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.

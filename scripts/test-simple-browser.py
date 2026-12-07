@@ -1678,6 +1678,9 @@ int second(Box box) {
 }
 """
             (folder / hover_path).write_text(hover_source)
+            overlap_path = "rail_overlap.md"
+            overlap_source = "Read $a^2$ and $b^2$.\n# Next $c^2$.\n\n```cpp\nint example() { return 0 }\n```\n"
+            (folder / overlap_path).write_text(overlap_source)
             clangd = shutil.which("clangd")
             if clangd is None:
                 raise RuntimeError("The Rust browser hover witness requires clangd on PATH.")
@@ -1942,8 +1945,10 @@ raise RuntimeError('wrong assistant fence')
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
             elif rust_hover:
-                receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source)
+                receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source,
+                                     overlapPath=overlap_path, overlapSource=overlap_source)
                 assert (folder / hover_path).read_bytes() == hover_source.encode()
+                assert (folder / overlap_path).read_bytes() == overlap_source.encode()
                 print(json.dumps(receipt))
             elif rust_inline_reading:
                 receipt = driver.act("rust-inline-reading", url=driver.url, path=reading_path, source=reading_source,

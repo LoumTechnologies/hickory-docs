@@ -260,6 +260,8 @@ try {
           break;
         }
         case "rust-hover": {
+          await page.close();
+          page = await browser.newPage({ viewport: { width: 1100, height: 750 }, hasTouch: true });
           let releaseHover, holdHover = true;
           const decode = message => typeof message !== "string" && message[0] === 2
             ? JSON.parse(message.subarray(1).toString()) : undefined;
@@ -272,6 +274,17 @@ try {
             });
             server.onMessage(message => {
               const frame = decode(message);
+              if (frame?.method === "textDocument/publishDiagnostics" && frame.params.uri.endsWith("/" + request.overlapPath)) {
+                const diagnostic = frame.params.diagnostics.find(item => item.data?.hickory?.source_hash);
+                if (diagnostic) {
+                  // The engine proves this Markdown revision. Add a controlled
+                  // reading beside its first equation to exercise mixed actions.
+                  frame.params.diagnostics.push({ ...diagnostic, message: "Controlled equation-row diagnostic",
+                    range: { start: { line: 0, character: 5 }, end: { line: 0, character: 10 } } });
+                  route.send(Buffer.concat([Buffer.from([2]), Buffer.from(JSON.stringify(frame))]));
+                  return;
+                }
+              }
               if (frame && reads.delete(frame.id) && holdHover && frame.result) {
                 holdHover = false;
                 releaseHover = () => route.send(message);
@@ -287,11 +300,11 @@ try {
           const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
           await expect(field).toHaveValue(request.source);
           const original = await field.elementHandle();
-          const select = at => field.evaluate((input, offset) => {
+          const select = (start, end = start) => field.evaluate((input, [from, to]) => {
             input.focus();
-            input.setSelectionRange(offset, offset);
+            input.setSelectionRange(from, to);
             input.dispatchEvent(new Event("select"));
-          }, at);
+          }, [start, end]);
           const state = () => field.evaluate(input => {
             const viewport = input.closest(".rust-editor");
             return { range: [input.selectionStart, input.selectionEnd], focus: input === document.activeElement,
@@ -305,7 +318,7 @@ try {
           await expect(mark(first)).toBeVisible({ timeout: 20_000 });
           await expect(mark(second)).toBeVisible();
           const symbol = request.source.indexOf("int value") + 5;
-          await select(symbol);
+          await select(symbol, symbol + 3);
           const baseline = await state();
           await field.press("Shift+F1");
           await expect.poll(() => !!releaseHover).toBe(true);
@@ -314,8 +327,13 @@ try {
           await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           await expect(hover).toHaveCount(0);
 
-          await select(symbol);
+          await select(symbol, symbol + 3);
           await field.press("Shift+F1");
+          await expect(hover).toContainText("The value in cents.");
+          expect(await state()).toEqual(baseline);
+          await field.press("Escape");
+          await page.locator("nav").getByText("Edit", { exact: true }).tap();
+          await page.getByRole("button", { name: "Language tools", exact: true }).tap();
           await expect(hover).toContainText("The value in cents.");
           expect(await state()).toEqual(baseline);
           await field.press("Escape");
@@ -323,7 +341,27 @@ try {
           await page.mouse.move(at.x + at.width / 4, at.y + at.height / 2);
           await expect(hover).toContainText("after return statement");
           expect(await state()).toEqual(baseline);
-          await hover.getByRole("button", { name: "Review quick fixes" }).click();
+          await field.press("Escape");
+          const gutter = line => page.getByRole("button", { name: `Diagnostics on line ${line}`, exact: true });
+          const firstLine = request.source.slice(0, first).split("\n").length;
+          const secondLine = request.source.slice(0, second).split("\n").length;
+          const firstGutter = gutter(firstLine), secondGutter = gutter(secondLine);
+          const beforePositions = [await firstGutter.boundingBox(), await secondGutter.boundingBox()];
+          // The same targets support native touch and keyboard activation of the right rail.
+          await firstGutter.tap();
+          await expect(hover).toContainText("after return statement");
+          await expect(firstGutter).toHaveAttribute("aria-expanded", "true");
+          expect(await state()).toEqual(baseline);
+          expect([await firstGutter.boundingBox(), await secondGutter.boundingBox()]).toEqual(beforePositions);
+          await firstGutter.tap();
+          await expect(hover).toHaveCount(0);
+          await firstGutter.press("Enter");
+          await expect(hover).toBeFocused();
+          await page.keyboard.press("Escape");
+          await expect(firstGutter).toBeFocused();
+          await select(symbol, symbol + 3);
+          await firstGutter.tap();
+          await hover.getByRole("button", { name: "Review quick fixes" }).tap();
           await preview.getByRole("button", { name: "Prepare provider actions" }).click();
           await expect(preview.getByText("Preferred", { exact: true })).toBeVisible();
           await preview.getByRole("button", { name: "insert ';'", exact: true }).click();
@@ -353,8 +391,29 @@ try {
           await apply.click();
           await expect(preview.getByRole("status")).toContainText("changed");
           await expect(field).toHaveValue("// draft\n" + draft);
+          await preview.getByRole("button", { name: "Close change preview" }).click();
+          await page.getByRole("button", { name: request.overlapPath, exact: true }).click();
+          const document = page.getByRole("textbox", { name: request.overlapPath, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(document).toHaveValue(request.overlapSource);
+          const overflow = page.getByRole("button", { name: "More gutter actions on line 1", exact: true });
+          const following = page.getByRole("button", { name: "Preview equation on line 2", exact: true });
+          await expect(overflow).toBeVisible({ timeout: 20_000 });
+          const followingBefore = await following.boundingBox();
+          const editorBefore = await document.boundingBox();
+          await overflow.tap();
+          const grid = page.getByRole("dialog", { name: "More gutter actions", exact: true });
+          await expect(grid.getByRole("button", { name: /^Preview equation/ })).toHaveCount(2);
+          await grid.getByRole("button", { name: "Diagnostics", exact: true }).tap();
+          await expect(hover).toContainText("Controlled equation-row diagnostic");
+          await expect(grid).toBeHidden();
+          expect(await following.boundingBox()).toEqual(followingBefore);
+          expect(await document.boundingBox()).toEqual(editorBefore);
+          await expect(document).toHaveValue(request.overlapSource);
+          await overflow.tap();
+          await expect(hover).toBeHidden();
+
           value = { provider: "clangd", delayedHoverRetired: true, firstFix: "insert missing semicolon", preferred: true,
-            subsequentFixRefused: true, editorRetained: true, before: request.source, after: "// draft\n" + draft };
+            subsequentFixRefused: true, editorRetained: true, touchGutter: true, touchMenu: true, gutterKeyboardFocus: true, sharedOverflow: true, before: request.source, after: "// draft\n" + draft };
           break;
         }
         case "rust-inline-reading": {

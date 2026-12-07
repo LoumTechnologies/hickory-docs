@@ -43,8 +43,12 @@ occurrences in the Rust textarea.
 
 The focused `--rust-hover-only` replay uses clangd for two diagnostics in a
 single plain C++ file. It holds one genuine hover reply in transit while the
-caret moves. The first quick fix is reviewed and applied to the draft. The
-second preparation is invalidated by native input. Saved bytes stay exact.
+caret moves. Chromium touch input opens the first gutter diagnostic without
+moving the selection or the next line's action. Keyboard activation enters
+the reading and Escape restores focus. A tap reaches the first guarded fix
+and applies it to the draft. Native input invalidates the second preparation.
+A controlled diagnostic on the Markdown equation line exercises the
+shared overflow grid. Both documents retain their saved bytes.
 
 The focused `--rust-inline-reading-only` replay holds semantic colours while
 the real Python provider reports parameter and type hints, diagnostics and
@@ -1844,6 +1848,9 @@ int second(Box box) {
 }
 """
             (folder / hover_path).write_text(hover_source)
+            overlap_path = "rail_overlap.md"
+            overlap_source = "Read $a^2$ and $b^2$.\n# Next $c^2$.\n\n```cpp\nint example() { return 0 }\n```\n"
+            (folder / overlap_path).write_text(overlap_source)
             clangd = shutil.which("clangd")
             if clangd is None:
                 raise RuntimeError("The Rust browser hover witness requires clangd on PATH.")
@@ -2108,8 +2115,10 @@ raise RuntimeError('wrong assistant fence')
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
             elif rust_hover:
-                receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source)
+                receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source,
+                                     overlapPath=overlap_path, overlapSource=overlap_source)
                 assert (folder / hover_path).read_bytes() == hover_source.encode()
+                assert (folder / overlap_path).read_bytes() == overlap_source.encode()
                 print(json.dumps(receipt))
             elif rust_inline_reading:
                 receipt = driver.act("rust-inline-reading", url=driver.url, path=reading_path, source=reading_source,

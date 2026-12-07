@@ -927,12 +927,23 @@ function hasExactRustTable(entries: RustRichEntries, expected: RustTable) {
   return false;
 }
 
-function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurface }) {
+type RustDiagnosticAction = {
+  kind: "diagnostics";
+  from: number;
+  diagnostics: LspDiagnostic[];
+};
+type OpenRustDiagnostics = (trigger: HTMLButtonElement, action: RustDiagnosticAction, focus: boolean) => void;
+type RustRailRow = RustVisibleRow & { items: (RustRichItem | RustDiagnosticAction)[] };
+
+function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagnosticOffset }: {
+  buffer: Buffer; surface: RustSurface; diagnostics: ReadonlyMap<number, LspDiagnostic[]>;
+  openDiagnostics: OpenRustDiagnostics; openDiagnosticOffset?: number;
+}) {
   const { text, sourceRevision } = buffer;
   const { path } = buffer.file;
   const [reading, setReading] = useState<RustRichIndex & { revision: number; path: string; source: string; opening: boolean; paragraphs?: Span[] }>();
   const [viewportRows, setViewportRows] = useState<{ revision: number; path: string; opening: boolean; rows: RustVisibleRow[];
-    visible: ReturnType<typeof visibleRustItems<RustRichItem>>;
+    visible: RustRailRow[];
     equations: { span: RustEquation; rect: EquationRect }[];
     marks: { span: RustMark; rect: NonNullable<EquationRect> }[] }>();
   const [panel, setPanel] = useState<{ anchor: number; selected?: number; revision: number }>();
@@ -973,7 +984,10 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
     const current = reading?.path === path ? reading : undefined;
     const stale = current != null && current.revision !== sourceRevision;
     const change = stale ? richSourceChange(current.source, text) : undefined;
-    if (!table && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) return;
+    if (!table && !diagnostics.size && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) {
+      setViewportRows(undefined);
+      return;
+    }
     const viewport = surface.viewport;
     let pending = 0;
     const measure = () => {
@@ -982,7 +996,7 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
       const authored = visibleRustItems<RustRichItem>(rows, current?.items, undefined, change);
       const offsets = surface.visiblePreviewOffsets();
       if (offsets) authored.push(...visibleRustItems<RustEquation>(rows, current?.inlines, offsets, change));
-      const byVisualRow = new Map<number, typeof authored[number]>();
+      const byVisualRow = new Map<number, RustRailRow>();
       for (const { items, ...row } of authored) {
         for (const item of items) {
           const y = surface.sourceY(item.from);
@@ -992,8 +1006,27 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
           else byVisualRow.set(y, { ...row, y, items: [item] });
         }
       }
+      // Keep the existing row trigger when a diagnostic arrives beside a preview.
+      for (const row of byVisualRow.values()) row.items.sort((a, b) => a.from - b.from);
+      if (!surface.isComposing()) for (const row of rows) {
+        for (const diagnostic of diagnostics.get(row.line) ?? []) {
+          const from = surface.offsetAt(diagnostic.range.start);
+          const end = surface.offsetAt(diagnostic.range.end);
+          if (from === undefined || end === undefined || from > end ||
+            beforeSplitScalar(text, from) !== from || beforeSplitScalar(text, end) !== end) continue;
+          const y = surface.sourceY(from);
+          if (y === undefined || y < 0 || y + 18 > viewport.clientHeight) continue;
+          let projected = byVisualRow.get(y);
+          if (!projected) {
+            projected = { ...row, y, items: [] };
+            byVisualRow.set(y, projected);
+          }
+          const action = projected.items.find(item => item.kind === "diagnostics");
+          if (action) action.diagnostics.push(diagnostic);
+          else projected.items.push({ kind: "diagnostics", from, diagnostics: [diagnostic] });
+        }
+      }
       const visible = [...byVisualRow.values()].sort((a, b) => a.y - b.y);
-      for (const row of visible) row.items.sort((a, b) => a.from - b.from);
       const equations = authored.flatMap(({ items }) => items.flatMap(span => {
         if (span.kind !== "equation") return [];
         const range = { start: span.from, end: span.to };
@@ -1021,7 +1054,7 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
       for (const event of events) surface.input.removeEventListener(event, onViewport);
       forgetPresence?.();
     };
-  }, [reading, path, sourceRevision, surface, table?.item.from]);
+  }, [reading, path, sourceRevision, surface, table?.item.from, diagnostics, text]);
   const layout = viewportRows?.revision === sourceRevision && viewportRows.path === path ? viewportRows : undefined;
   const rows = layout?.rows ?? [];
   const exactIndex = reading?.revision === table?.revision && reading?.path === table?.path && !reading?.opening
@@ -1046,27 +1079,47 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
     {layout?.visible.map(row => {
       const first = row.items[0];
       const open = panel?.anchor === first.from && panel.revision === sourceRevision ? panel : undefined;
-      const span = row.items.find(item => item.from === open?.selected);
+      const span = row.items.find(item => item.kind !== "diagnostics" && item.from === open?.selected);
       const multiple = row.items.length > 1;
-      const label = multiple ? row.items.every(item => item.kind === "equation") ? "Equations" : "Document previews"
-        : `Preview ${first.kind}`;
-      return <div className="simple-rust-equation-row" key={row.items[0].from} style={{ top: row.y }}>
-        <button type="button" aria-expanded={!!open || table?.line === row.line} aria-label={`${label} on line ${row.line + 1}`}
-          onClick={() => {
+      const diagnostic = row.items.find(item => item.kind === "diagnostics");
+      const diagnosticOpen = diagnostic !== undefined && diagnostic.from === openDiagnosticOffset;
+      const label = multiple
+        ? diagnostic ? "More gutter actions" : row.items.every(item => item.kind === "equation") ? "Equations" : "Document previews"
+        : first.kind === "diagnostics" ? "Diagnostics" : `Preview ${first.kind}`;
+      const activateDiagnostics = (trigger: HTMLButtonElement, action: RustDiagnosticAction, focus: boolean) => {
+        setPanel(undefined);
+        setTable(undefined);
+        openDiagnostics(trigger, action, focus);
+      };
+      return <div className="simple-rust-equation-row" key={first.from} style={{ top: row.y }}>
+        <button type="button" aria-expanded={!!open || table?.line === row.line || diagnosticOpen}
+          aria-label={`${label} on line ${row.line + 1}`}
+          onPointerDown={event => { if (diagnostic) event.preventDefault(); }}
+          onClick={event => {
             if (open || table?.line === row.line) { close(); return; }
             setTable(undefined);
-            if (!multiple && first.kind === "table") openTable(first, row);
+            if (diagnostic && (!multiple || diagnosticOpen)) activateDiagnostics(event.currentTarget, diagnostic, event.detail === 0);
+            else if (!multiple && first.kind === "table") openTable(first, row);
             else setPanel({ anchor: first.from, selected: multiple ? undefined : first.from, revision: sourceRevision });
           }}>
-          {multiple ? "⋯" : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : "∑"}
+          {multiple ? "⋯" : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : first.kind === "diagnostics" ? "!" : "∑"}
         </button>
         {open && <div className={span?.kind === "diagram" ? "simple-rust-equation-popover simple-rust-table-popover" : "simple-rust-equation-popover"}
           role="dialog" aria-label={multiple ? label : first.kind === "diagram" ? "Diagram preview" : "Equations"}
           data-above={row.y > surface.viewport.clientHeight / 2}>
           {multiple && <div className="simple-rust-equation-choices">{row.items.map((item, index) =>
-            <button type="button" key={item.from} aria-label={`Preview ${item.kind} ${index + 1}`} aria-pressed={item.from === open.selected}
-              onClick={() => item.kind === "table" ? openTable(item, row) : setPanel({ ...open, selected: item.from })}>
-              {item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : "∑"}</button>)}</div>}
+            <button type="button" key={`${item.kind}:${item.from}`}
+              aria-label={item.kind === "diagnostics" ? "Diagnostics" : `Preview ${item.kind} ${index + 1}`}
+              aria-pressed={item.kind !== "diagnostics" && item.from === open.selected}
+              onPointerDown={event => { if (item.kind === "diagnostics") event.preventDefault(); }}
+              onClick={event => {
+                if (item.kind === "diagnostics") {
+                  const trigger = event.currentTarget.closest(".simple-rust-equation-row")?.querySelector("button");
+                  if (trigger) activateDiagnostics(trigger, item, event.detail === 0);
+                } else if (item.kind === "table") openTable(item, row);
+                else setPanel({ ...open, selected: item.from });
+              }}>
+              {item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : item.kind === "diagnostics" ? "!" : "∑"}</button>)}</div>}
           {span?.kind === "diagram" && <>
             <RenderedRustDiagram key={`${sourceRevision}:${span.from}`} span={span} buffer={buffer} surface={surface}
               path={path} revision={sourceRevision} source={text} opening={layout?.opening === true} />
@@ -1842,11 +1895,20 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
   </div></>;
 }
 
+const inspectRustCaret = new WeakMap<Buffer, () => boolean>();
+
+type RustGutterReading = {
+  trigger: HTMLButtonElement;
+  action: RustDiagnosticAction;
+  focus: boolean;
+};
+
 type RustHoverReading = {
   rect: NonNullable<ReturnType<RustSurface["caretRect"]>>;
   maxHeight: number;
   above: boolean;
   text: string;
+  gutter?: RustGutterReading;
   problems: LspDiagnostic[];
   review?: (diagnostic: LspDiagnostic) => void;
 };
@@ -1857,9 +1919,25 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   const path = buffer.file.path;
   const latest = useRef({ diagnostics, diagnosticSource });
   latest.current = { diagnostics, diagnosticSource };
+  const byLine = useMemo(() => {
+    const rows = new Map<number, LspDiagnostic[]>();
+    for (const diagnostic of diagnostics.slice(0, 4096)) {
+      if ((diagnosticBoundSource(diagnostic) ?? diagnosticSource) !== text) continue;
+      const line = diagnostic.range.start.line;
+      const found = rows.get(line);
+      if (found) found.push(diagnostic);
+      else rows.set(line, [diagnostic]);
+    }
+    return rows;
+  }, [diagnostics, diagnosticSource, text]);
   const panel = useRef<HTMLDivElement>(null);
+  const openGutter = useRef<OpenRustDiagnostics>(() => {});
   const dismiss = useRef<() => void>(() => {});
   const [reading, setReading] = useState<RustHoverReading>();
+  const focusGutterReading = reading?.gutter?.focus ? reading.gutter.trigger : undefined;
+  useLayoutEffect(() => {
+    if (focusGutterReading) panel.current?.focus({ preventScroll: true });
+  }, [focusGutterReading]);
 
   useLayoutEffect(() => {
     if (!client || !ready || !sameDocumentUri(uri, documentUri(path))) return;
@@ -1870,6 +1948,7 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
     let retired = false, ticket = 0;
     let offset: number | undefined;
     let keyboard = false;
+    let gutterTrigger: HTMLButtonElement | undefined;
     let origin: ReturnType<RustSurface["selection"]> | undefined;
 
     function clear() {
@@ -1878,6 +1957,7 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
       offset = undefined;
       origin = undefined;
       keyboard = false;
+      gutterTrigger = undefined;
       setReading(undefined);
     }
     dismiss.current = clear;
@@ -1885,10 +1965,12 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
       buffer.sourceRevision === sourceRevision && buffer.file.path === path && buffer.namespace === namespace &&
       !buffer.resourceDeleted;
 
-    function show(at: number, fromKeyboard: boolean) {
+    function show(at: number, fromKeyboard: boolean, gutter?: RustGutterReading) {
+      if (!current()) return;
       clearTimeout(timer);
       offset = at;
       keyboard = fromKeyboard;
+      gutterTrigger = gutter?.trigger;
       const selection = surface.selection();
       origin = selection;
       const request = ++ticket;
@@ -1896,16 +1978,21 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
       const valid = () => request === ticket && current() && selectionCurrent(selection) && surface.interaction === interaction;
       timer = setTimeout(async () => {
         if (!valid()) return;
-        const position = surface.positionAt(at), rect = surface.caretRect(at);
-        if (!position || !rect) { setReading(undefined); return; }
+        const position = surface.positionAt(at);
+        const anchor = gutter?.trigger.getBoundingClientRect();
+        const bounds = anchor && viewport.getBoundingClientRect();
+        const rect = anchor && bounds ? { x: anchor.left - bounds.left, y: anchor.top - bounds.top,
+          width: anchor.width, height: anchor.height } : surface.caretRect(at);
+        if (!position || !rect || gutter && !gutter.trigger.isConnected) { clear(); return; }
         const reported = latest.current;
-        const problems = reported.diagnostics.filter(diagnostic => {
+        const problems = gutter ? gutter.action.diagnostics.filter(diagnostic => reported.diagnostics.includes(diagnostic)) : reported.diagnostics.filter(diagnostic => {
           if ((diagnosticBoundSource(diagnostic) ?? reported.diagnosticSource) !== text) return false;
           const start = surface.offsetAt(diagnostic.range.start), end = surface.offsetAt(diagnostic.range.end);
           return start !== undefined && end !== undefined && start <= at && (at < end || at === start && start === end);
         }).slice(0, 8);
-        const below = viewport.clientHeight - rect.y - rect.height;
-        const above = below < 180 && rect.y > below;
+        const below = viewport.clientHeight - rect.y - (gutter ? 0 : rect.height);
+        const aboveSpace = rect.y + (gutter ? rect.height : 0);
+        const above = below < 180 && aboveSpace > below;
         const review = !buffer.readonly && !buffer.liveRoom && provider.serverCapabilities?.codeActionProvider
           ? (diagnostic: LspDiagnostic) => {
             if (!current() || !selectionCurrent(selection) || surface.interaction !== interaction || buffer.readonly || buffer.liveRoom) return;
@@ -1915,22 +2002,33 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
             });
             clear();
           } : undefined;
-        const base = { rect, above, maxHeight: Math.min(240, Math.max(0, above ? rect.y : below)), problems, review };
+        const base = { rect, above, gutter, maxHeight: Math.min(240, Math.max(0, above ? aboveSpace : below)), problems, review };
+        if (gutter && !problems.length) { clear(); return; }
         setReading(problems.length ? { ...base, text: "" } : undefined);
-        if (!provider.serverCapabilities?.hoverProvider) return;
+        if (gutter || !provider.serverCapabilities?.hoverProvider) return;
         const answer = await provider.hover(uri, position).catch(() => null);
         if (!valid()) return;
         const documentation = hoverText(answer?.contents).trim().slice(0, 16000);
         if (documentation) setReading({ ...base, text: documentation });
-      }, fromKeyboard ? 0 : 280);
+      }, gutter || fromKeyboard ? 0 : 280);
+    }
+    openGutter.current = (trigger, action, focus) => {
+      if (gutterTrigger === trigger) clear();
+      else show(action.from, false, { trigger, action, focus });
+    };
+    function outside(event: PointerEvent) {
+      if (!gutterTrigger || !(event.target instanceof Node) ||
+        gutterTrigger.contains(event.target) || panel.current?.contains(event.target)) return;
+      clear();
     }
     function move(event: PointerEvent) {
-      if (event.pointerType !== "mouse" || event.buttons || !current()) return;
+      if (gutterTrigger || event.pointerType !== "mouse" || event.buttons || !current()) return;
       const at = surface.sourceOffsetAtPoint(event.clientX, event.clientY);
       if (at === undefined) clear();
       else if (at !== offset) show(at, false);
     }
     function leave(event: PointerEvent | FocusEvent) {
+      if (gutterTrigger && event.type === "pointerleave") return;
       if (event.relatedTarget instanceof Node && panel.current?.contains(event.relatedTarget)) return;
       clear();
     }
@@ -1949,14 +2047,19 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
       event.stopImmediatePropagation();
       action.focus();
     }
+    function inspectCaret() {
+      if (!current()) return false;
+      const position = surface.position();
+      const at = position && surface.offsetAt(position);
+      if (at === undefined) return false;
+      input.focus({ preventScroll: true });
+      show(at, true);
+      return true;
+    }
+    inspectRustCaret.set(buffer, inspectCaret);
     function key(event: KeyboardEvent) {
-      if (event.key === "F1" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && current()) {
-        const position = surface.position();
-        const at = position && surface.offsetAt(position);
-        if (at !== undefined) {
-          event.preventDefault();
-          show(at, true);
-        }
+      if (event.key === "F1" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && inspectCaret()) {
+        event.preventDefault();
       } else if (event.key !== "Tab") clear();
     }
     const invalidators = ["input", "compositionstart", "pointerdown"];
@@ -1969,11 +2072,15 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
     input.addEventListener("selectionchange", selectionChanged);
     input.addEventListener("keydown", focusAction, true);
     input.addEventListener("keydown", key);
+    input.ownerDocument.addEventListener("pointerdown", outside, true);
     const observer = new ResizeObserver(clear);
     observer.observe(viewport);
     return () => {
       retired = true;
       clear();
+      openGutter.current = () => {};
+      if (inspectRustCaret.get(buffer) === inspectCaret) inspectRustCaret.delete(buffer);
+      input.ownerDocument.removeEventListener("pointerdown", outside, true);
       observer.disconnect();
       for (const event of invalidators) input.removeEventListener(event, clear);
       viewport.removeEventListener("pointermove", move);
@@ -1987,18 +2094,32 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
     };
   }, [buffer, pane, client, ready, uri, text, sourceRevision, namespace, path]);
 
-  if (!reading) return null;
-  const { rect, maxHeight, above, problems, review } = reading;
+  const rail = <RustRichRail buffer={buffer} surface={pane.surface} diagnostics={byLine}
+    openDiagnostics={(trigger, action, focus) => openGutter.current(trigger, action, focus)}
+    openDiagnosticOffset={reading?.gutter?.action.from} />;
+  return <>{rail}{reading && <RustHoverPanel reading={reading} panel={panel} dismiss={dismiss.current} buffer={buffer} pane={pane} />}</>;
+}
+
+function RustHoverPanel({ reading, panel, dismiss, buffer, pane }: {
+  reading: RustHoverReading; panel: React.RefObject<HTMLDivElement>; dismiss: () => void; buffer: Buffer; pane: RustPane;
+}) {
+  const { rect, maxHeight, above, problems, review, gutter } = reading;
   return <div className="cm-lsp-hover simple-rust-hover" ref={panel}
-    aria-label="Source information" role="region" data-above={above}
-    style={{ left: `min(${rect.x}px, max(0px, calc(100% - 340px)))`, top: above ? rect.y : rect.y + rect.height, maxHeight }}
-    onPointerLeave={event => { if (!panel.current?.contains(document.activeElement) && event.relatedTarget !== pane.surface.input) dismiss.current(); }}
-    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) dismiss.current(); }}
+    aria-label="Source information" role="region" data-above={above} tabIndex={gutter ? -1 : undefined}
+    style={gutter
+      ? { right: `calc(100% - ${rect.x - 4}px)`, top: above ? rect.y + rect.height : rect.y,
+        maxWidth: Math.min(340, Math.max(0, rect.x - 4)), maxHeight }
+      : { left: `min(${rect.x}px, max(0px, calc(100% - 340px)))`, top: above ? rect.y : rect.y + rect.height, maxHeight }}
+    onPointerLeave={event => {
+      if (!gutter && !panel.current?.contains(document.activeElement) && event.relatedTarget !== pane.surface.input) dismiss();
+    }}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) dismiss(); }}
     onKeyDown={event => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
-      dismiss.current();
-      focusSourceEditor(buffer);
+      dismiss();
+      if (gutter?.focus && gutter.trigger.isConnected) gutter.trigger.focus({ preventScroll: true });
+      else focusSourceEditor(buffer);
     }}>
     {problems.map((diagnostic, index) => <div key={index}>
       <span className={diagnostic.severity === 1 ? "cm-lsp-hover-error" : diagnostic.severity === 2 ? "cm-lsp-hover-warn" : "cm-lsp-hover-note"}>
@@ -2302,7 +2423,6 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
         {active && <RustDelimiters buffer={buffer} pane={active} />}
         {active && <RustOccurrences buffer={buffer} pane={active} />}
         {active && <RustCaretLanguage buffer={buffer} pane={active} />}
-        {active && <RustRichRail buffer={buffer} surface={active.surface} />}
       </div>
       {!buffer.transient && (active ? <Minimap buffer={buffer} rust={active} /> : <div className="minimap" aria-hidden="true" />)}
     </div>
@@ -2860,6 +2980,7 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
 export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo") {
   const rust = currentRustSource(buffer);
   if (rust) {
+    if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
     return (command === "undo" || command === "redo") && !buffer.readonly && !buffer.resourceDeleted
       && !(buffer.liveRoom && buffer.saving) && rust.surface.replay(command === "undo");
   }
