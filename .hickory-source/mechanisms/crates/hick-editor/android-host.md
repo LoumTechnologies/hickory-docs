@@ -1120,6 +1120,12 @@ and project a caret for every replacement, including unchanged ranges. A
 caret between a newly joined CRLF pair advances past the separator. Local
 history publishes the saved group only after its source changes commit.
 
+For deletion, use the exact selected range or one whole grapheme beside
+each caret. Inspect the previous authored row when Backspace starts at
+a line boundary so it removes a CRLF as one character. Merge intersecting
+or touching deletions before committing, and preserve the original group
+separately so Undo can restore selections whose edits merged.
+
 <androideditor:copy id="editor-android-view">
 // The loaded window records its actual coverage after the UTF-16 cap.
 class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditText(context) {
@@ -1308,9 +1314,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     var onSourceTransaction: ((List<SourceChange>) -> Unit)? = null
     /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
     var commitSelectionInput: ((String) -> Boolean?)? = null
+    /** Use the same admission result for an unmodified backward or forward delete. */
+    var deleteSelectionInput: ((backward: Boolean) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
-    /** The exact group restored by a committed local Undo or Redo, in authored offsets. */
-    var onSourceSelectionGroupReplay: ((List<SourceSelection>) -> Unit)? = null
+    /** The exact group after a source transaction, in authored offsets. */
+    var onSourceSelectionGroupChange: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -1571,23 +1579,70 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection? = null,
-    ): Boolean = replaceSourceMany(base, replacements, resultSelection, grouped = false)
+    ): Boolean = replaceSourceMany(base, replacements, resultSelection, groupBefore = null)
 
     /** Replace the current primary and secondary selections with one local history entry. */
-    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean =
-        replaceSourceMany(base, replacements, resultSelection = null, grouped = true)
+    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean {
+        if (replacements.size !in 2..256) return false
+        val primary = sourceSelection()
+        val first = replacements.first()
+        if (selectionRange(primary) != SourceSpan(first.start, first.end)) return false
+        val original = listOf(primary) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
+        return replaceSourceMany(base, replacements, resultSelection = null, groupBefore = original)
+    }
+
+    fun deleteSourceSelections(base: EditorSnapshot, selections: List<SourceSelection>, backward: Boolean): Boolean {
+        if (!canUseSnapshot(base) || !canEditSource() || selections.size !in 2..256 ||
+            selections.first() != sourceSelection()) return false
+        val graphemes = BreakIterator.getCharacterInstance()
+        var segmentedRow: SourceSpan? = null
+        val deletions = ArrayList<SourceSpan>(selections.size)
+        var through = 0L
+        for (selected in selections) {
+            val span = selectionRange(selected)
+            if (span.start < through || !visibleBoundary(span.start) || !visibleBoundary(span.end)) return false
+            through = span.end
+            if (span.start != span.end) {
+                deletions.add(span)
+                continue
+            }
+            val at = span.start
+            val line = snapshot.lineAt(at) ?: return false
+            val containing = snapshot.line(line) ?: return false
+            val row = if (backward && at == containing.start && line > 0) snapshot.line(line - 1) ?: return false
+                      else containing
+            if (row != segmentedRow) {
+                graphemes.setText(snapshot.read(row) ?: return false)
+                segmentedRow = row
+            }
+            val position = (at - row.start).toInt()
+            val onBoundary = graphemes.isBoundary(position)
+            val start = if (backward || !onBoundary) graphemes.preceding(position) else position
+            val end = if (!backward || !onBoundary) graphemes.following(position) else position
+            deletions.add(if (start == BreakIterator.DONE || end == BreakIterator.DONE) span
+                          else SourceSpan(row.start + start, row.start + end))
+        }
+        if (deletions.all { it.start == it.end }) return true
+        val merged = ArrayList<SourceReplacement>(deletions.size)
+        for (span in deletions.sortedBy { it.start }) {
+            val previous = merged.lastOrNull()
+            if (previous != null && span.start <= previous.end) {
+                merged[merged.lastIndex] = previous.copy(end = maxOf(previous.end, span.end))
+            } else {
+                merged.add(SourceReplacement(span.start, span.end, ""))
+            }
+        }
+        return replaceSourceMany(base, merged, resultSelection = null, groupBefore = selections.toList())
+    }
 
     private fun replaceSourceMany(
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection?,
-        grouped: Boolean,
+        groupBefore: List<SourceSelection>?,
     ): Boolean {
         if (!canUseSnapshot(base) || !canEditSource()) return false
         val before = sourceSelection()
-        if (grouped && (replacements.size !in 2..256 ||
-            replacements.first().start != minOf(before.anchor, before.caret) ||
-            replacements.first().end != maxOf(before.anchor, before.caret))) return false
         val changes = ArrayList<SourceChange>(replacements.size)
         var through = 0L
         for (replacement in replacements) {
@@ -1599,22 +1654,20 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         }
         val first = changes.firstOrNull()
         if (first == null) {
-            val selected = if (grouped) replacementCarets(replacements).first() else resultSelection
+            val selected = if (groupBefore != null) replacementCarets(replacements).first() else resultSelection
             return selected == null || selectSource(base, selected)
         }
         if (!writeSourceChanges(changes)) return false
         val caret = first.start + first.inserted.length
         val boundary = if (splitsCrlf(caret)) caret + 1 else caret
-        val group = if (grouped) {
-            val original = listOf(before) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
-            SelectionGroupChange(original, replacementCarets(replacements))
-        } else null
+        val group = groupBefore?.let { SelectionGroupChange(it, replacementCarets(replacements)) }
         val requested = group?.after?.first() ?: resultSelection
         val after = requested?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
             ?: SourceSelection(boundary, boundary)
         record(SourceEdit(changes, before, after, group))
         installNearSelection(after)
         publishSourceChanges(changes)
+        group?.let { publishSelectionGroup(it.after) }
         return true
     }
 
@@ -2136,7 +2189,7 @@ permit a peer refresh or background layout to force composition to commit.
     }
 
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean =
-        handleSelectionKey(event) || super.onKeyPreIme(keyCode, event)
+        routeSelectionDelete(event) || handleSelectionKey(event) || super.onKeyPreIme(keyCode, event)
 
     private fun flushWrapProjection() {
         val saved = pendingWrapSelection ?: return
@@ -2342,6 +2395,7 @@ permit a peer refresh or background layout to force composition to commit.
         if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
+            if (routeSelectionDelete(event)) return true
             if (handleWrapKey(event)) return true
         }
         if (handleSelectionKey(event)) {
@@ -2557,13 +2611,15 @@ permit a peer refresh or background layout to force composition to commit.
                 editComposition { super.setComposingRegion(start, end, textAttribute) }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
-                if (parked?.let { it.anchor != it.caret } == true) false
+                trySelectionDelete(beforeLength, afterLength)
+                ?: if (parked?.let { it.anchor != it.caret } == true) false
                 else preservingInputSelection {
                     deleteOneAtSeam(beforeLength, afterLength) || super.deleteSurroundingText(beforeLength, afterLength)
                 }
 
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
-                if (parked?.let { it.anchor != it.caret } == true) false
+                trySelectionDelete(beforeLength, afterLength)
+                ?: if (parked?.let { it.anchor != it.caret } == true) false
                 else preservingInputSelection {
                     deleteOneAtSeam(beforeLength, afterLength) || super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
                 }
@@ -2573,6 +2629,23 @@ permit a peer refresh or background layout to force composition to commit.
     private fun trySelectionInput(text: String): Boolean? {
         if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
         return commitSelectionInput?.invoke(text)
+    }
+
+    private fun routeSelectionDelete(event: KeyEvent): Boolean {
+        if (!active || event.action != KeyEvent.ACTION_DOWN || !event.hasNoModifiers()) return false
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> trySelectionDelete(1, 0) != null
+            KeyEvent.KEYCODE_FORWARD_DEL -> trySelectionDelete(0, 1) != null
+            else -> false
+        }
+    }
+
+    private fun trySelectionDelete(before: Int, after: Int): Boolean? {
+        val delete = deleteSelectionInput ?: return null
+        if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
+        if (!((before == 1 && after == 0) || (before == 0 && after == 1))) return null
+        flushWrapProjection()
+        return delete(before == 1)
     }
 
     private inline fun editComposition(action: () -> Boolean): Boolean {
@@ -2768,6 +2841,9 @@ permit a peer refresh or background layout to force composition to commit.
 
     private fun publishSourceChange(change: SourceChange) = withSourceCallback { didChangeSource(change) }
 
+    private fun publishSelectionGroup(group: List<SourceSelection>) =
+        withSourceCallback { onSourceSelectionGroupChange?.invoke(group) }
+
     private inline fun <T> withSourceCallback(action: () -> T): T {
         inSourceCallback = true
         return try { action() } finally { inSourceCallback = false }
@@ -2815,10 +2891,7 @@ permit a peer refresh or background layout to force composition to commit.
         historyPosition += if (undo) -1 else 1
         installNearSelection(if (undo) edit.before else edit.after, restoreDirection = edit.selectionGroup != null)
         publishSourceChanges(changes)
-        edit.selectionGroup?.let { group ->
-            val restored = if (undo) group.before else group.after
-            withSourceCallback { onSourceSelectionGroupReplay?.invoke(restored) }
-        }
+        edit.selectionGroup?.let { publishSelectionGroup(if (undo) it.before else it.after) }
         return true
     }
 
@@ -4588,6 +4661,7 @@ rendering rather than counting a missing frame callback as success.
                 "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
                 "secondary-selections" -> sourceCommandResult = verifySecondarySelections(rust)
                 "grouped-input" -> sourceCommandResult = verifyGroupedInput(rust)
+                "grouped-delete" -> sourceCommandResult = verifyGroupedDeletion(rust)
                 "batch" -> sourceCommandResult = retainedSource?.let {
                     rust.replaceSourceMany(it, listOf(
                         SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
@@ -4689,20 +4763,53 @@ rendering rather than counting a missing frame callback as success.
             view.sourceSnapshot().use { view.replaceSourceSelections(it, replacements) }
         }
         view.onNativeCompositionStart = { compositions++ }
-        view.onSourceSelectionGroupReplay = { restored.add(it) }
+        view.onSourceSelectionGroupChange = { restored.add(it) }
         try {
             if (!input.commitText("🐝", 1) || groupedCommits != 1 || source() != replaced ||
                 view.sourceSelection() != SourceSelection(2, 2)) return false
             if (!view.undoSource() || source() != original || view.sourceSelection() != originalGroup.first() ||
                 !view.redoSource() || source() != replaced || view.sourceSelection() != replacedGroup.first() ||
                 !view.undoSource() || source() != original ||
-                restored != listOf(originalGroup, replacedGroup, originalGroup)) return false
+                restored != listOf(replacedGroup, originalGroup, replacedGroup, originalGroup)) return false
             if (!input.setComposingText("候", 1) || compositions != 1 || source() != original) return false
             return input.commitText("候", 1) && groupedCommits == 1 && source() == "候😀\r\nsecond café\r\n"
         } finally {
             view.commitSelectionInput = null
             view.onNativeCompositionStart = null
-            view.onSourceSelectionGroupReplay = null
+            view.onSourceSelectionGroupChange = null
+        }
+    }
+
+    private fun verifyGroupedDeletion(view: RustEditorView): Boolean {
+        val original = "A👩‍💻\r\nBe\u0301!\r\n"
+        val beforeBackspace = listOf(SourceSelection(6, 6), SourceSelection(8, 8), SourceSelection(10, 10), SourceSelection(11, 11))
+        val afterBackspace = listOf(SourceSelection(1, 1), SourceSelection(2, 2))
+        val beforeForwardDelete = listOf(SourceSelection(1, 1), SourceSelection(9, 9))
+        val afterForwardDelete = listOf(SourceSelection(1, 1), SourceSelection(4, 4))
+        fun source(): String? = view.sourceSnapshot().use { it.read(0, it.length) }
+        fun select(group: List<SourceSelection>): Boolean =
+            view.sourceSnapshot().use { view.selectSource(it, group.first()) }
+        if (!view.sourceSnapshot().use { view.replaceSource(it, 0, it.length, original) } ||
+            !select(beforeBackspace)) return false
+        var group = beforeBackspace
+        view.deleteSelectionInput = { backward ->
+            view.sourceSnapshot().use { view.deleteSourceSelections(it, group, backward) }
+        }
+        view.onSourceSelectionGroupChange = { group = it }
+        try {
+            if (!view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)) ||
+                source() != "AB!\r\n" || group != afterBackspace ||
+                !view.undoSource() || source() != original || group != beforeBackspace ||
+                !view.redoSource() || source() != "AB!\r\n" || group != afterBackspace ||
+                !view.undoSource() || !select(beforeForwardDelete)) return false
+            group = beforeForwardDelete
+            val input = view.onCreateInputConnection(EditorInfo()) ?: return false
+            if (!input.deleteSurroundingTextInCodePoints(0, 1) ||
+                source() != "A\r\nB!\r\n" || group != afterForwardDelete) return false
+            return view.undoSource() && source() == original && group == beforeForwardDelete
+        } finally {
+            view.deleteSelectionInput = null
+            view.onSourceSelectionGroupChange = null
         }
     }
 
@@ -6151,6 +6258,10 @@ def main():
             assert result["sourceCommandResult"], result
             (args.output / "grouped-input.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             print("Verified grouped IME commit, one-step native history and primary-only marked composition.")
+            deleted = record("host-grouped-delete", "--es", "sourceCommand", "grouped-delete")
+            assert deleted["sourceCommandResult"], deleted
+            (args.output / "grouped-delete.json").write_text(json.dumps(deleted, ensure_ascii=False, indent=2) + "\n")
+            print("Verified grouped Backspace and IME Forward Delete across graphemes and CRLF.")
             return
         if args.secondary_selection_only:
             assert activate("host")["source"] == "a😀\r\nsecond café\r\n"

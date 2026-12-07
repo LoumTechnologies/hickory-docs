@@ -222,7 +222,10 @@ internal fun WorkspaceFileEditor(
                     if (buffer.multiRanges.size < 2) null else binding.replaceSelections(entered)
                 }
                 editor.onNativeCompositionStart = buffer::clearMulti
-                editor.onSourceSelectionGroupReplay = binding::restoreSelectionGroup
+                editor.deleteSelectionInput = { backward ->
+                    if (buffer.multiRanges.size < 2) null else binding.deleteSelections(backward)
+                }
+                editor.onSourceSelectionGroupChange = binding::restoreSelectionGroup
                 editor.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 editor.onFocusChangeListener = android.view.View.OnFocusChangeListener { _, focused ->
                     if (focused) currentFocus()
@@ -836,8 +839,9 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         view?.onSourceSelectionChange = null
         view?.onSourceTransaction = null
         view?.commitSelectionInput = null
+        view?.deleteSelectionInput = null
         view?.onNativeCompositionStart = null
-        view?.onSourceSelectionGroupReplay = null
+        view?.onSourceSelectionGroupChange = null
         view?.admitReplicaHistoryReplay = { false }
         view?.onReplicaHistoryReplay = null
         if (retained?.view === view) retained?.view = null
@@ -993,9 +997,26 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         }
     }
 
+    fun deleteSelections(backward: Boolean): Boolean {
+        val editor = view ?: return false
+        val group = buffer.multiRanges
+        val selected = buffer.sourceSelection
+        val primary = editor.sourceSelection()
+        if (synchronizing || buffer.readOnly || buffer.saving || buffer.state.composition != null ||
+            !currentText() || !buffer.matchesSource(buffer.multiSource) || group.size < 2 ||
+            primary.asTextRange() != selected || group.first().from != selected.min ||
+            group.first().to != selected.max) return false
+        val selections = listOf(primary) + group.drop(1).map { SourceSelection(it.from.toLong(), it.to.toLong()) }
+        return editor.sourceSnapshot().use { editor.deleteSourceSelections(it, selections, backward) }
+    }
+
     fun restoreSelectionGroup(group: List<SourceSelection>) {
-        if (synchronizing || group.size < 2 || !currentText() ||
+        if (synchronizing || buffer.applyingMulti || group.isEmpty() || !currentText() ||
             group.first().asTextRange() != buffer.sourceSelection) return
+        if (group.size == 1) {
+            buffer.clearMulti()
+            return
+        }
         buffer.multiSource = buffer.text
         buffer.multiRanges = group.map { selection ->
             val range = selection.asTextRange()

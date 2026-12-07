@@ -1175,6 +1175,10 @@ def main():
             assert result["sourceCommandResult"], result
             (args.output / "grouped-input.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             print("Verified grouped IME commit, one-step native history and primary-only marked composition.")
+            deleted = record("host-grouped-delete", "--es", "sourceCommand", "grouped-delete")
+            assert deleted["sourceCommandResult"], deleted
+            (args.output / "grouped-delete.json").write_text(json.dumps(deleted, ensure_ascii=False, indent=2) + "\n")
+            print("Verified grouped Backspace and IME Forward Delete across graphemes and CRLF.")
             return
         if args.secondary_selection_only:
             assert activate("host")["source"] == "a😀\r\nsecond café\r\n"

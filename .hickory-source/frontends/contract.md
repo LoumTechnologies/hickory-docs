@@ -4373,6 +4373,19 @@ to `combine(xyz, xyz)`. Three keyboard undos restore the original search
 ranges, so typing `v` replaces both words with `v`. Disk still holds the
 original CRLF bytes. See `target/issue137-android/app-grouped-history.log`.
 
+In the mounted Android Rust fixture, one Backspace removes a joined emoji,
+the adjacent CRLF, and one combining-accent grapheme from four carets.
+The overlapping and touching deletions leave two carets in `AB!\r\n`.
+One Undo restores the exact input and all four carets. An uncomposed IME
+Forward Delete also removes both full graphemes in one transaction. See
+`target/issue137-android/fixture-delete/grouped-delete.json`.
+In the running app, Backspace removes both Find matches in
+`combine(alpha, alpha)`, and typing `x` afterward produces `combine(x, x)`.
+Keyboard Undo restores both original selections for Forward Delete. A second
+Forward Delete removes the comma and closing parenthesis at the resulting
+carets. The saved file retains its original CRLF bytes. See
+`target/issue137-android/app-grouped-delete.log`.
+
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python
 fixture has a supplementary character on the same line and a CRLF ending.

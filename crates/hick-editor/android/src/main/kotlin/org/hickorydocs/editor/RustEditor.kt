@@ -467,9 +467,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     var onSourceTransaction: ((List<SourceChange>) -> Unit)? = null
     /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
     var commitSelectionInput: ((String) -> Boolean?)? = null
+    /** Use the same admission result for an unmodified backward or forward delete. */
+    var deleteSelectionInput: ((backward: Boolean) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
-    /** The exact group restored by a committed local Undo or Redo, in authored offsets. */
-    var onSourceSelectionGroupReplay: ((List<SourceSelection>) -> Unit)? = null
+    /** The exact group after a source transaction, in authored offsets. */
+    var onSourceSelectionGroupChange: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -730,23 +732,70 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection? = null,
-    ): Boolean = replaceSourceMany(base, replacements, resultSelection, grouped = false)
+    ): Boolean = replaceSourceMany(base, replacements, resultSelection, groupBefore = null)
 
     /** Replace the current primary and secondary selections with one local history entry. */
-    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean =
-        replaceSourceMany(base, replacements, resultSelection = null, grouped = true)
+    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean {
+        if (replacements.size !in 2..256) return false
+        val primary = sourceSelection()
+        val first = replacements.first()
+        if (selectionRange(primary) != SourceSpan(first.start, first.end)) return false
+        val original = listOf(primary) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
+        return replaceSourceMany(base, replacements, resultSelection = null, groupBefore = original)
+    }
+
+    fun deleteSourceSelections(base: EditorSnapshot, selections: List<SourceSelection>, backward: Boolean): Boolean {
+        if (!canUseSnapshot(base) || !canEditSource() || selections.size !in 2..256 ||
+            selections.first() != sourceSelection()) return false
+        val graphemes = BreakIterator.getCharacterInstance()
+        var segmentedRow: SourceSpan? = null
+        val deletions = ArrayList<SourceSpan>(selections.size)
+        var through = 0L
+        for (selected in selections) {
+            val span = selectionRange(selected)
+            if (span.start < through || !visibleBoundary(span.start) || !visibleBoundary(span.end)) return false
+            through = span.end
+            if (span.start != span.end) {
+                deletions.add(span)
+                continue
+            }
+            val at = span.start
+            val line = snapshot.lineAt(at) ?: return false
+            val containing = snapshot.line(line) ?: return false
+            val row = if (backward && at == containing.start && line > 0) snapshot.line(line - 1) ?: return false
+                      else containing
+            if (row != segmentedRow) {
+                graphemes.setText(snapshot.read(row) ?: return false)
+                segmentedRow = row
+            }
+            val position = (at - row.start).toInt()
+            val onBoundary = graphemes.isBoundary(position)
+            val start = if (backward || !onBoundary) graphemes.preceding(position) else position
+            val end = if (!backward || !onBoundary) graphemes.following(position) else position
+            deletions.add(if (start == BreakIterator.DONE || end == BreakIterator.DONE) span
+                          else SourceSpan(row.start + start, row.start + end))
+        }
+        if (deletions.all { it.start == it.end }) return true
+        val merged = ArrayList<SourceReplacement>(deletions.size)
+        for (span in deletions.sortedBy { it.start }) {
+            val previous = merged.lastOrNull()
+            if (previous != null && span.start <= previous.end) {
+                merged[merged.lastIndex] = previous.copy(end = maxOf(previous.end, span.end))
+            } else {
+                merged.add(SourceReplacement(span.start, span.end, ""))
+            }
+        }
+        return replaceSourceMany(base, merged, resultSelection = null, groupBefore = selections.toList())
+    }
 
     private fun replaceSourceMany(
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection?,
-        grouped: Boolean,
+        groupBefore: List<SourceSelection>?,
     ): Boolean {
         if (!canUseSnapshot(base) || !canEditSource()) return false
         val before = sourceSelection()
-        if (grouped && (replacements.size !in 2..256 ||
-            replacements.first().start != minOf(before.anchor, before.caret) ||
-            replacements.first().end != maxOf(before.anchor, before.caret))) return false
         val changes = ArrayList<SourceChange>(replacements.size)
         var through = 0L
         for (replacement in replacements) {
@@ -758,22 +807,20 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         }
         val first = changes.firstOrNull()
         if (first == null) {
-            val selected = if (grouped) replacementCarets(replacements).first() else resultSelection
+            val selected = if (groupBefore != null) replacementCarets(replacements).first() else resultSelection
             return selected == null || selectSource(base, selected)
         }
         if (!writeSourceChanges(changes)) return false
         val caret = first.start + first.inserted.length
         val boundary = if (splitsCrlf(caret)) caret + 1 else caret
-        val group = if (grouped) {
-            val original = listOf(before) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
-            SelectionGroupChange(original, replacementCarets(replacements))
-        } else null
+        val group = groupBefore?.let { SelectionGroupChange(it, replacementCarets(replacements)) }
         val requested = group?.after?.first() ?: resultSelection
         val after = requested?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
             ?: SourceSelection(boundary, boundary)
         record(SourceEdit(changes, before, after, group))
         installNearSelection(after)
         publishSourceChanges(changes)
+        group?.let { publishSelectionGroup(it.after) }
         return true
     }
 
@@ -1256,7 +1303,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean =
-        handleSelectionKey(event) || super.onKeyPreIme(keyCode, event)
+        routeSelectionDelete(event) || handleSelectionKey(event) || super.onKeyPreIme(keyCode, event)
 
     private fun flushWrapProjection() {
         val saved = pendingWrapSelection ?: return
@@ -1462,6 +1509,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
+            if (routeSelectionDelete(event)) return true
             if (handleWrapKey(event)) return true
         }
         if (handleSelectionKey(event)) {
@@ -1677,13 +1725,15 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 editComposition { super.setComposingRegion(start, end, textAttribute) }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
-                if (parked?.let { it.anchor != it.caret } == true) false
+                trySelectionDelete(beforeLength, afterLength)
+                ?: if (parked?.let { it.anchor != it.caret } == true) false
                 else preservingInputSelection {
                     deleteOneAtSeam(beforeLength, afterLength) || super.deleteSurroundingText(beforeLength, afterLength)
                 }
 
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
-                if (parked?.let { it.anchor != it.caret } == true) false
+                trySelectionDelete(beforeLength, afterLength)
+                ?: if (parked?.let { it.anchor != it.caret } == true) false
                 else preservingInputSelection {
                     deleteOneAtSeam(beforeLength, afterLength) || super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
                 }
@@ -1693,6 +1743,23 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     private fun trySelectionInput(text: String): Boolean? {
         if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
         return commitSelectionInput?.invoke(text)
+    }
+
+    private fun routeSelectionDelete(event: KeyEvent): Boolean {
+        if (!active || event.action != KeyEvent.ACTION_DOWN || !event.hasNoModifiers()) return false
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> trySelectionDelete(1, 0) != null
+            KeyEvent.KEYCODE_FORWARD_DEL -> trySelectionDelete(0, 1) != null
+            else -> false
+        }
+    }
+
+    private fun trySelectionDelete(before: Int, after: Int): Boolean? {
+        val delete = deleteSelectionInput ?: return null
+        if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
+        if (!((before == 1 && after == 0) || (before == 0 && after == 1))) return null
+        flushWrapProjection()
+        return delete(before == 1)
     }
 
     private inline fun editComposition(action: () -> Boolean): Boolean {
@@ -1888,6 +1955,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
 
     private fun publishSourceChange(change: SourceChange) = withSourceCallback { didChangeSource(change) }
 
+    private fun publishSelectionGroup(group: List<SourceSelection>) =
+        withSourceCallback { onSourceSelectionGroupChange?.invoke(group) }
+
     private inline fun <T> withSourceCallback(action: () -> T): T {
         inSourceCallback = true
         return try { action() } finally { inSourceCallback = false }
@@ -1935,10 +2005,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         historyPosition += if (undo) -1 else 1
         installNearSelection(if (undo) edit.before else edit.after, restoreDirection = edit.selectionGroup != null)
         publishSourceChanges(changes)
-        edit.selectionGroup?.let { group ->
-            val restored = if (undo) group.before else group.after
-            withSourceCallback { onSourceSelectionGroupReplay?.invoke(restored) }
-        }
+        edit.selectionGroup?.let { publishSelectionGroup(if (undo) it.before else it.after) }
         return true
     }
 

@@ -902,6 +902,7 @@ class FixtureActivity : ComponentActivity() {
                 "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
                 "secondary-selections" -> sourceCommandResult = verifySecondarySelections(rust)
                 "grouped-input" -> sourceCommandResult = verifyGroupedInput(rust)
+                "grouped-delete" -> sourceCommandResult = verifyGroupedDeletion(rust)
                 "batch" -> sourceCommandResult = retainedSource?.let {
                     rust.replaceSourceMany(it, listOf(
                         SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
@@ -1003,20 +1004,53 @@ class FixtureActivity : ComponentActivity() {
             view.sourceSnapshot().use { view.replaceSourceSelections(it, replacements) }
         }
         view.onNativeCompositionStart = { compositions++ }
-        view.onSourceSelectionGroupReplay = { restored.add(it) }
+        view.onSourceSelectionGroupChange = { restored.add(it) }
         try {
             if (!input.commitText("🐝", 1) || groupedCommits != 1 || source() != replaced ||
                 view.sourceSelection() != SourceSelection(2, 2)) return false
             if (!view.undoSource() || source() != original || view.sourceSelection() != originalGroup.first() ||
                 !view.redoSource() || source() != replaced || view.sourceSelection() != replacedGroup.first() ||
                 !view.undoSource() || source() != original ||
-                restored != listOf(originalGroup, replacedGroup, originalGroup)) return false
+                restored != listOf(replacedGroup, originalGroup, replacedGroup, originalGroup)) return false
             if (!input.setComposingText("候", 1) || compositions != 1 || source() != original) return false
             return input.commitText("候", 1) && groupedCommits == 1 && source() == "候😀\r\nsecond café\r\n"
         } finally {
             view.commitSelectionInput = null
             view.onNativeCompositionStart = null
-            view.onSourceSelectionGroupReplay = null
+            view.onSourceSelectionGroupChange = null
+        }
+    }
+
+    private fun verifyGroupedDeletion(view: RustEditorView): Boolean {
+        val original = "A👩‍💻\r\nBe\u0301!\r\n"
+        val beforeBackspace = listOf(SourceSelection(6, 6), SourceSelection(8, 8), SourceSelection(10, 10), SourceSelection(11, 11))
+        val afterBackspace = listOf(SourceSelection(1, 1), SourceSelection(2, 2))
+        val beforeForwardDelete = listOf(SourceSelection(1, 1), SourceSelection(9, 9))
+        val afterForwardDelete = listOf(SourceSelection(1, 1), SourceSelection(4, 4))
+        fun source(): String? = view.sourceSnapshot().use { it.read(0, it.length) }
+        fun select(group: List<SourceSelection>): Boolean =
+            view.sourceSnapshot().use { view.selectSource(it, group.first()) }
+        if (!view.sourceSnapshot().use { view.replaceSource(it, 0, it.length, original) } ||
+            !select(beforeBackspace)) return false
+        var group = beforeBackspace
+        view.deleteSelectionInput = { backward ->
+            view.sourceSnapshot().use { view.deleteSourceSelections(it, group, backward) }
+        }
+        view.onSourceSelectionGroupChange = { group = it }
+        try {
+            if (!view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)) ||
+                source() != "AB!\r\n" || group != afterBackspace ||
+                !view.undoSource() || source() != original || group != beforeBackspace ||
+                !view.redoSource() || source() != "AB!\r\n" || group != afterBackspace ||
+                !view.undoSource() || !select(beforeForwardDelete)) return false
+            group = beforeForwardDelete
+            val input = view.onCreateInputConnection(EditorInfo()) ?: return false
+            if (!input.deleteSurroundingTextInCodePoints(0, 1) ||
+                source() != "A\r\nB!\r\n" || group != afterForwardDelete) return false
+            return view.undoSource() && source() == original && group == beforeForwardDelete
+        } finally {
+            view.deleteSelectionInput = null
+            view.onSourceSelectionGroupChange = null
         }
     }
 
