@@ -237,8 +237,14 @@ final class AppleSourcePairs {
         path = nil
     }
 
+    var trackedPrefixUnits: Int { expected?.utf16.count ?? 0 }
+
     func observe(_ source: String) {
-        if let expected, !exactUTF8(expected, source) { clear() }
+        observe(matchingPrefix: { source.utf8.starts(with: $0.utf8) })
+    }
+
+    func observe(matchingPrefix matches: (String) -> Bool) {
+        if let expected, !matches(expected) { clear() }
     }
 
     func mayHandle(_ input: String?) -> Bool {
@@ -316,8 +322,16 @@ final class AppleSourcePairs {
             if pairs.count == 256 { pairs.removeFirst() }
             pairs.append(pair)
         }
-        if pairs.isEmpty { clear(); return }
-        expected = source.replacingCharacters(in: edit.range, with: edit.text)
+        guard let last = pairs.map(\.close).max(), let rules = SimpleEnterRules.shared,
+              last < rules.maxContext + rules.maxLine else { clear(); return }
+        let through = last + 1
+        if start >= through {
+            expected = source.substring(to: through)
+        } else {
+            let before = source.substring(to: max(end, through - delta)) as NSString
+            let after = before.replacingCharacters(in: edit.range, with: edit.text) as NSString
+            expected = after.substring(to: through)
+        }
         self.path = path
     }
 }

@@ -4301,6 +4301,18 @@ the caret at 32. AppKit also kept a single pasted opener literal and
 retained a selected word inside new brackets. UIKit kept a marked opener
 literal through composition commit.
 
+The Rust-backed Apple editors use the same pairing rules. They read
+bounded source through the current row and tracked closers from the
+retained snapshot. The mounted macOS test started with `result = call`
+in a 10,000,015-unit document. It inserted `()`, moved the caret from
+13 to 14, and restored the original selection on Undo. After typing
+`x` inside the pair and separately appending a line at the end of the
+document, the typed closer still skipped to 16. The mounted UIKit Rust
+test used a CRLF Python fence. A controlled completion handler claimed
+one opener before pairing and received ordinary typing once per key.
+The same editor preserved single-character paste and composition commits
+as literal source.
+
 The Chromium replay types into plain CRLF C++ and Python files, into a
 Python fence, and into nested Python and C++ file elements. It checks the
 exact inserted text and selections, Undo and Redo, clipboard input, a

@@ -1186,8 +1186,10 @@ touches one of those rows leaves the entire draft unchanged.
 Pairing uses the same bounded scanner before opening a pair. Read the full
 current row to recognize a delimiter even if the caret splits it. Then
 read only the text before the caret for lexical state. The tracker owns
-only pairs inserted by the editor. An unexpected source change retires
-them, so the next key cannot skip or delete a closer from another edit.
+only pairs inserted by the editor. It retains the source prefix through
+the last tracked closer and retires its pairs when that prefix changes
+unexpectedly. Retained editors can verify this prefix without loading the
+full source or moving the mounted editor.
 
 <ui:copy id="simple-enter-swift-proposal">
 private final class EditingRegion {
@@ -1280,8 +1282,14 @@ final class AppleSourcePairs {
         path = nil
     }
 
+    var trackedPrefixUnits: Int { expected?.utf16.count ?? 0 }
+
     func observe(_ source: String) {
-        if let expected, !exactUTF8(expected, source) { clear() }
+        observe(matchingPrefix: { source.utf8.starts(with: $0.utf8) })
+    }
+
+    func observe(matchingPrefix matches: (String) -> Bool) {
+        if let expected, !matches(expected) { clear() }
     }
 
     func mayHandle(_ input: String?) -> Bool {
@@ -1359,8 +1367,16 @@ final class AppleSourcePairs {
             if pairs.count == 256 { pairs.removeFirst() }
             pairs.append(pair)
         }
-        if pairs.isEmpty { clear(); return }
-        expected = source.replacingCharacters(in: edit.range, with: edit.text)
+        guard let last = pairs.map(\.close).max(), let rules = SimpleEnterRules.shared,
+              last < rules.maxContext + rules.maxLine else { clear(); return }
+        let through = last + 1
+        if start >= through {
+            expected = source.substring(to: through)
+        } else {
+            let before = source.substring(to: max(end, through - delta)) as NSString
+            let after = before.replacingCharacters(in: edit.range, with: edit.text) as NSString
+            expected = after.substring(to: through)
+        }
         self.path = path
     }
 }

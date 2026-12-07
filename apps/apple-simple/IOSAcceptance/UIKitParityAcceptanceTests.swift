@@ -2369,6 +2369,75 @@ extension UIKitParityAcceptanceTests {
         XCTAssertEqual(surface.topVisibleSourceOffset, top)
     }
 
+    func testMountedRustWorkspacePairsDelimitersAndKeepsLiteralInput() async throws {
+        let source = "Notes 🧪\r\n\r\n```python\r\n  call\r\n  # note\r\n```\r\n"
+        let path = "nested.md"
+        let file = FileNode(name: path, path: path, dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "fixture"))
+        buffer.usesMobileRustEditor = true
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        for _ in 0..<100 where buffer.mobileRustEditor?.surface.editor.window !== window {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let editor = surface.editor
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let end = NSMaxRange((source as NSString).range(of: "call"))
+        let caret = NSRange(location: end, length: 0)
+        XCTAssertTrue(surface.showSelection(caret))
+        let prepareCompletion = surface.prepareSourceInput
+        var offered = 0
+        surface.prepareSourceInput = { _, input in
+            offered += 1
+            return input == "[" ? "" : nil
+        }
+        defer { surface.prepareSourceInput = prepareCompletion }
+        editor.insertText("[")
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(offered, 1, "Completion owns the typed opener before pairing")
+        editor.insertText("(")
+        XCTAssertEqual(offered, 2)
+        let paired = source.replacingOccurrences(of: "call", with: "call()")
+        XCTAssertTrue(surface.snapshot.matchesText(paired))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: end + 1, length: 0))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, caret)
+
+        editor.insertText("(")
+        editor.deleteBackward()
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        editor.insertText("(")
+        let beforeCorrection = offered
+        editor.insertText("y")
+        XCTAssertEqual(offered, beforeCorrection + 1, "Native insertion does not offer the key twice")
+        editor.deleteBackward()
+        editor.insertText("x")
+        editor.insertText(")")
+        let called = source.replacingOccurrences(of: "call", with: "call(x)")
+        XCTAssertTrue(surface.snapshot.matchesText(called))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: end + 3, length: 0))
+
+        editor.paste(itemProviders: [NSItemProvider(object: "(" as NSString)])
+        let pasted = source.replacingOccurrences(of: "call", with: "call(x)(")
+        for _ in 0..<100 where !surface.snapshot.matchesText(pasted) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(surface.snapshot.matchesText(pasted))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: end + 4, length: 0))
+
+        editor.setMarkedText("[", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertNotNil(editor.markedTextRange)
+        editor.unmarkText()
+        XCTAssertTrue(surface.snapshot.matchesText(source.replacingOccurrences(of: "call", with: "call(x)([")))
+    }
+
     func testMountedRustWorkspaceCompletionMirrorsLinkedFieldsAndRestoresHistory() async throws {
         let source = "va\n"
         let file = FileNode(name: "fields.py", path: "fields.py", dir: false)

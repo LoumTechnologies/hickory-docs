@@ -1358,6 +1358,30 @@ struct SimpleWordSelection {
     }
 }
 
+#if canImport(HickoryRustEditor) && (os(macOS) || (os(iOS) && HICKORY_IOS_RUST_EDITOR))
+// Read complete current rows for region ownership, but extract no suffix of
+// the retained document beyond the rows and tracked closers the command needs.
+@MainActor private func prepareRetainedApplePair(_ input: String?, buffer: DocumentBuffer, pairs: AppleSourcePairs,
+                                               snapshot: RustEditorSnapshot, selection: NSRange) -> AppleSourcePairs.Proposal? {
+    guard !buffer.applyingMulti, buffer.multiRanges.count < 2, !buffer.snippets.isActive,
+          let rules = SimpleEnterRules.shared, let row = snapshot.line(at: selection.location),
+          let bounds = snapshot.line(row), bounds.count <= rules.maxLine,
+          selection.location <= rules.maxContext + rules.maxLine,
+          NSMaxRange(selection) <= bounds.upperBound else { return nil }
+    let through = max(bounds.upperBound, pairs.trackedPrefixUnits)
+    guard through <= rules.maxContext + rules.maxLine,
+          let prefix = snapshot.string(in: 0..<through) else { return nil }
+    return pairs.prepare(input, source: prefix, path: buffer.file.path, selection: selection)
+}
+
+private func observeRetainedApplePairs(_ pairs: AppleSourcePairs, snapshot: RustEditorSnapshot) {
+    pairs.observe(matchingPrefix: { prior in
+        snapshot.string(in: 0..<prior.utf16.count)?.utf8.elementsEqual(prior.utf8) == true
+    })
+}
+
+#endif
+
 // Pair proposals reuse source-command history. Preview ranges still belong
 // to their existing editor, so pairing never converts hidden text into input.
 @MainActor private func prepareVisibleApplePair(_ input: String?, source: String, selection: NSRange,
@@ -4295,6 +4319,7 @@ private struct RustMarkupProjection: Sendable {
     private weak var buffer: DocumentBuffer?
     private let identity = UUID()
     private let sourceDraftHistory = SourceDraftHistory()
+    private let sourcePairs = AppleSourcePairs()
     private var revision: UUID
     private var multiSelectionRevision: UUID?
     private var caretLanguage: MacCaretLanguage?
@@ -4420,6 +4445,7 @@ private struct RustMarkupProjection: Sendable {
             guard let edits = try? checkedWorkspaceEdits(patch) else { return false }
             return self.applyWorkspaceDraft(edits, before: before, after: after, modelCommitted: false)
         }
+        editor.handleTypedSourceInput = { [weak self] input in self?.applyPairedSourceInput(input) == true }
         editor.handleSourceInput = { [weak self] range, text, caret in
             self?.handleSourceInput(range, text: text, caret: caret) == true
         }
@@ -4494,6 +4520,7 @@ private struct RustMarkupProjection: Sendable {
 
     private func captureEditorChange(_ snapshot: RustEditorSnapshot, _ selection: NSRange) {
         guard let buffer else { return }
+        observeRetainedApplePairs(sourcePairs, snapshot: snapshot)
         let draft: ExactSourceText
         if snapshot.length > Self.retainedDraftThreshold || source.isRetained {
             draft = ExactSourceText(snapshot)
@@ -4819,6 +4846,20 @@ private struct RustMarkupProjection: Sendable {
 
     private func historyContext(_ snippet: SnippetSession) -> SourceSnippetHistoryContext {
         SourceSnippetHistoryContext(fields: snippet.fields, active: snippet.active, current: snippet.current, scopes: snippet.scopes)
+    }
+
+    private func applyPairedSourceInput(_ input: String?) -> Bool {
+        guard sourcePairs.mayHandle(input), let buffer, canEdit else { return false }
+        let editor = surface.editor
+        let snapshot = editor.document.snapshot()
+        guard let plan = prepareRetainedApplePair(input, buffer: buffer, pairs: sourcePairs,
+                                                  snapshot: snapshot, selection: editor.sourceSelection) else { return false }
+        guard let edit = plan.edit else { return editor.setSelection(plan.selection) }
+        let replacement = EditorReplacement(range: edit.range.location..<NSMaxRange(edit.range), text: edit.text)
+        guard editor.replaceBatch([replacement], in: snapshot, selection: plan.selection) else {
+            sourcePairs.clear(); return false
+        }
+        return true
     }
 
     private func handleSourceInput(_ range: Range<Int>, text: String, caret: Int?) -> Bool {
@@ -5278,6 +5319,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
 }
 
 @MainActor final class MobileRustWorkspaceEditor {
+    private let sourcePairs = AppleSourcePairs()
     private var theme = IDEEditorTheme()
     private var inlinePalette: [[NSAttributedString.Key: Any]] { MobileRustInlineStyle.allCases.map { $0.attributes(in: theme) } }
     let surface: RustEditorSurface
@@ -5463,6 +5505,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
         surface.prepareSourceInput = { [weak buffer] range, text in buffer?.mobileCompletionInput?(text, range) }
+        surface.handleTypedSourceInput = { [weak self] input in self?.applyPairedSourceInput(input) == true }
         surface.completionKeyAvailable = { [weak buffer] in buffer?.mobileCompletionKeyAvailable?() == true }
         surface.handleCompletionKey = { [weak buffer] input in buffer?.acceptMobileCompletionKey(input) == true }
         surface.handleCommittedSourceInput = { [weak self] range, text, selection in
@@ -5587,8 +5630,22 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         return surface.replaceBatch(replacements, in: current)
     }
 
+    private func applyPairedSourceInput(_ input: String?) -> Bool {
+        guard sourcePairs.mayHandle(input), let buffer, canEdit else { return false }
+        let snapshot = surface.snapshot
+        guard let plan = prepareRetainedApplePair(input, buffer: buffer, pairs: sourcePairs,
+                                                  snapshot: snapshot, selection: surface.sourceSelection) else { return false }
+        guard let edit = plan.edit else { return surface.showSelection(plan.selection) }
+        let replacement = EditorReplacement(range: edit.range.location..<NSMaxRange(edit.range), text: edit.text)
+        guard surface.replaceBatch([replacement], in: snapshot, selection: plan.selection) else {
+            sourcePairs.clear(); return false
+        }
+        return true
+    }
+
     private func captureEdit(_ snapshot: RustEditorSnapshot, selection: NSRange) {
         guard let buffer, revision == buffer.sourceEditIdentity else { return }
+        observeRetainedApplePairs(sourcePairs, snapshot: snapshot)
         if !buffer.applyingMulti { buffer.clearMulti() }
         #if HICKORY_EDITOR_COLLABORATION
         if room != nil { buffer.liveRoomPending = true }

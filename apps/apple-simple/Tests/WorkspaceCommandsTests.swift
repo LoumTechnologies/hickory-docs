@@ -309,6 +309,69 @@ import AppKit
     }
 
     #if canImport(HickoryRustEditor)
+    func testRustBackedDelimiterPairsStayLocalToRetainedSource() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
+        _ = NSApplication.shared
+        let line = "result = call"
+        let rest = "\r\n" + String(repeating: "# retained text 🧪\r\n", count: 500_000)
+        let source = line + rest
+        let path = "large.py"
+        let file = FileNode(name: path, path: path, dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "base"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        window.makeFirstResponder(editor)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let history = try XCTUnwrap(editor.undoManager)
+        history.groupsByEvent = false
+        let end = line.utf16.count
+        let caret = NSRange(location: end, length: 0)
+        let inside = NSRange(location: end + 1, length: 0)
+        func type(_ text: String) {
+            history.beginUndoGrouping()
+            editor.insertText(text)
+            history.endUndoGrouping()
+        }
+        XCTAssertTrue(editor.setSelection(caret))
+        type("(")
+        XCTAssertEqual(editor.document.snapshot().string(in: end..<(end + 2)), "()")
+        XCTAssertEqual(editor.sourceSelection, inside)
+        XCTAssertTrue(buffer.sourceRevision.isRetained)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        XCTAssertEqual(editor.sourceSelection, caret)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertEqual(editor.sourceSelection, inside)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        type("(")
+        history.beginUndoGrouping()
+        editor.deleteBackward(nil)
+        history.endUndoGrouping()
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        type("(")
+        type("x")
+
+        // A separately committed suffix edit never needs to flatten the
+        // retained source or invalidate the still-authored closer.
+        let snapshot = editor.document.snapshot(), tail = snapshot.length
+        XCTAssertTrue(editor.replaceBatch([.init(range: tail..<tail, text: "# appended\r\n")],
+                                          in: snapshot, selection: editor.sourceSelection))
+        type(")")
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: end + 3, length: 0))
+        XCTAssertTrue(editor.document.snapshot().matchesText(line + "(x)" + rest + "# appended\r\n"))
+
+        editor.setMarkedText("(", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: editor.sourceSelection)
+        XCTAssertTrue(editor.isComposingText)
+        history.beginUndoGrouping()
+        editor.unmarkText()
+        history.endUndoGrouping()
+        XCTAssertEqual(editor.document.snapshot().string(in: end..<(end + 4)), "(x)(")
+    }
+
     func testRustBackedLineCommentsInNestedFilesKeepSourceAndSelection() throws {
         guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
         _ = NSApplication.shared

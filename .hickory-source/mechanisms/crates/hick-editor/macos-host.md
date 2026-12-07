@@ -3691,6 +3691,9 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     public var permitsEdit: (() -> Bool)? { didSet { refreshEditingAppearance() } }
     package var privatePasteboard: NSPasteboard?
     public var didEdit: ((RustEditorSnapshot, NSRange) -> Void)?
+    /// Offer keyboard input before it edits source. A nil value is Backspace.
+    /// Paste, drop and marked-text commit keep their existing input paths.
+    public var handleTypedSourceInput: ((String?) -> Bool)?
     public var handleSourceInput: ((Range<Int>, String, Int?) -> Bool)?
     public var handleInputCommand: ((Selector) -> Bool)?
     #if HICKORY_EDITOR_COLLABORATION
@@ -5627,6 +5630,11 @@ the paragraph on the draft snapshot. The paint, candidate rectangle, pointer
 and accessibility queries share those visual rows. Map untouched inline
 widgets to draft offsets so they follow the composition without remounting.
 
+Host pairing has a separate entry point for committed typing and
+Backspace. The general source edit callback also accepts paste, drop,
+and IME commits. Keeping that callback independent lets those operations
+retain their literal text and existing history.
+
 <host:copy id="editor-swiftui-composition">
     private struct CompositionLayout {
         let preview: RustEditorSnapshot
@@ -5868,6 +5876,9 @@ widgets to draft offsets so they follow the composition without remounting.
         let preview = inputSnapshot
         guard editingAllowed, let text = inputText(value), let range = replacementRange(requested, in: preview) else { return }
         guard let draft = composition else {
+            let selection = sourceSelection
+            if range == selection.location..<NSMaxRange(selection),
+               handleTypedSourceInput?(text) == true { return }
             applySourceInput(range, in: preview, text: text)
             return
         }
@@ -6451,7 +6462,10 @@ All uses the snapshot length and can select a large file without reading it.
         return board.setString(text, forType: .string)
     }
 
-    public override func deleteBackward(_ sender: Any?) { deleteAdjacent(before: true) }
+    public override func deleteBackward(_ sender: Any?) {
+        if editingAllowed, !isComposingText, handleTypedSourceInput?(nil) == true { return }
+        deleteAdjacent(before: true)
+    }
     public override func deleteForward(_ sender: Any?) { deleteAdjacent(before: false) }
 
     private func deleteAdjacent(before: Bool) {
@@ -7872,6 +7886,12 @@ the write, so a range that crosses a native window or scalar boundary can
 fail without changing the buffer. Store whether the edit kept the viewport
 so source Undo can return the bytes while the reader stays at the widget.
 
+UIKit can accept a key through UIKeyInput without calling its delegate.
+Offer the key to completion and pairing before handing it to UIKit.
+When UIKit subsequently asks for delegate approval, keep the completion
+decision from that same key. The copied and marked text paths stay
+separate.
+
 <host:copy id="editor-swiftui-uikit">
 #endif // os(macOS)
 #if os(iOS)
@@ -7968,6 +7988,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     /// Let the host handle a committed caret gesture after admission and before native insertion.
     public var prepareSourceInput: ((NSRange, String) -> String?)?
+    /// Offer committed typing and Backspace before the mounted input edits.
+    public var handleTypedSourceInput: ((String?) -> Bool)?
     public var completionKeyAvailable: (() -> Bool)?
     public var handleCompletionKey: ((String) -> Bool)?
     /// Called after native and marked input settle, while the retained source
@@ -8943,7 +8965,7 @@ through the replica as single operations.
         if range.location >= 0, range.location <= mountedUnits,
            range.length >= 0, range.length <= mountedUnits - range.location {
             let sourceRange = NSRange(location: origin + range.location, length: range.length)
-            if let replacement = prepareSourceInput?(sourceRange, replacementText) {
+            if !input.preparedTypedSourceInput, let replacement = prepareSourceInput?(sourceRange, replacementText) {
                 if !replacement.isEmpty { _ = replaceMountedInput(range, with: replacement) }
                 return false
             }
@@ -8951,6 +8973,25 @@ through the replica as single operations.
         if handleOversizedInput(in: range, text: replacementText) { return false }
         proposedInputEdit = .init(range: range, replacement: replacementText)
         return true
+    }
+
+    fileprivate func consumeTypedSourceInput(_ text: String?) -> Bool {
+        guard let handleTypedSourceInput, !installing, selectionIsMounted, editingAllowed, !input.hasMarkedInput,
+              input.text?.utf8.elementsEqual(self.text.utf8) == true else { return false }
+        let local = input.selectedRange
+        guard local.location >= 0, local.location <= mountedUnits, local.length >= 0,
+              local.length <= mountedUnits - local.location,
+              NSRange(location: origin + local.location, length: local.length) == sourceSelection else { return false }
+        if let text, let prepareSourceInput {
+            // Completion can own a punctuation key. Consult it before pairing
+            // and remember that this UIKeyInput call already offered the key.
+            input.preparedTypedSourceInput = true
+            if let replacement = prepareSourceInput(sourceSelection, text) {
+                if !replacement.isEmpty { _ = replaceMountedInput(local, with: replacement) }
+                return true
+            }
+        }
+        return handleTypedSourceInput(text)
     }
 
     fileprivate func permitsMarkedInput(in range: NSRange, with replacement: String) -> Bool {
@@ -9453,6 +9494,7 @@ private final class RustEditorTextView: UITextView {
     private var settingMark = false
     weak var surface: RustEditorSurface?
     private(set) var activeInsertion: InputEdit?
+    var preparedTypedSourceInput = false
     private(set) var originalMarkedRange: NSRange?
     fileprivate let history: RustEditorUndoManager = {
         let manager = RustEditorUndoManager()
@@ -9541,6 +9583,8 @@ private final class RustEditorTextView: UITextView {
         }
         if text == "\t", surface?.handleFieldCommand?(.next) == true { return }
         if surface?.handleOversizedInput(in: selectedRange, text: text) == true { return }
+        defer { preparedTypedSourceInput = false }
+        if surface?.consumeTypedSourceInput(text) == true { return }
         // UIKeyInput can edit without calling the delegate's should-change method.
         activeInsertion = InputEdit(range: selectedRange, replacement: text)
         defer { activeInsertion = nil }
@@ -9551,6 +9595,7 @@ private final class RustEditorTextView: UITextView {
         if let surface, surface.hasLargeSelection { surface.replaceLargeSelection(with: ""); return }
         guard revealInputSelection?() ?? false else { return }
         if hasMarkedInput { updateMarkedInput { super.deleteBackward() }; return }
+        if surface?.consumeTypedSourceInput(nil) == true { return }
         // When UIKit bypasses should-change, retain the actual deletion
         // target. A diff alone can choose the wrong end of a repeated word.
         let selected = selectedRange
