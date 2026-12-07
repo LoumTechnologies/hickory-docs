@@ -372,10 +372,16 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         canvas.restoreToCount(saved)
     }
     internal fun ownsBuffer(candidate: EditorBuffer): Boolean = active && buffer === candidate
+    internal data class SelectionGroupChange(
+        val before: List<SourceSelection>,
+        val after: List<SourceSelection>,
+    )
+
     internal data class SourceEdit(
         val changes: List<SourceChange>,
         val before: SourceSelection,
         val after: SourceSelection,
+        val selectionGroup: SelectionGroupChange? = null,
     ) {
         fun inverse(): List<SourceChange> {
             var shift = 0L
@@ -462,6 +468,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
     var commitSelectionInput: ((String) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
+    /** The exact group restored by a committed local Undo or Redo, in authored offsets. */
+    var onSourceSelectionGroupReplay: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -722,8 +730,23 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection? = null,
+    ): Boolean = replaceSourceMany(base, replacements, resultSelection, grouped = false)
+
+    /** Replace the current primary and secondary selections with one local history entry. */
+    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean =
+        replaceSourceMany(base, replacements, resultSelection = null, grouped = true)
+
+    private fun replaceSourceMany(
+        base: EditorSnapshot,
+        replacements: List<SourceReplacement>,
+        resultSelection: SourceSelection?,
+        grouped: Boolean,
     ): Boolean {
         if (!canUseSnapshot(base) || !canEditSource()) return false
+        val before = sourceSelection()
+        if (grouped && (replacements.size !in 2..256 ||
+            replacements.first().start != minOf(before.anchor, before.caret) ||
+            replacements.first().end != maxOf(before.anchor, before.caret))) return false
         val changes = ArrayList<SourceChange>(replacements.size)
         var through = 0L
         for (replacement in replacements) {
@@ -733,17 +756,35 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             if (removed != text) changes.add(SourceChange(start, removed, text))
             through = end
         }
-        val first = changes.firstOrNull() ?: return resultSelection == null || selectSource(base, resultSelection)
-        val before = sourceSelection()
+        val first = changes.firstOrNull()
+        if (first == null) {
+            val selected = if (grouped) replacementCarets(replacements).first() else resultSelection
+            return selected == null || selectSource(base, selected)
+        }
         if (!writeSourceChanges(changes)) return false
         val caret = first.start + first.inserted.length
         val boundary = if (splitsCrlf(caret)) caret + 1 else caret
-        val after = resultSelection?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
+        val group = if (grouped) {
+            val original = listOf(before) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
+            SelectionGroupChange(original, replacementCarets(replacements))
+        } else null
+        val requested = group?.after?.first() ?: resultSelection
+        val after = requested?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
             ?: SourceSelection(boundary, boundary)
-        record(SourceEdit(changes, before, after))
+        record(SourceEdit(changes, before, after, group))
         installNearSelection(after)
         publishSourceChanges(changes)
         return true
+    }
+
+    private fun replacementCarets(replacements: List<SourceReplacement>): List<SourceSelection> {
+        var delta = 0L
+        return replacements.map { replacement ->
+            val at = replacement.start + delta + replacement.text.length
+            delta += replacement.text.length - (replacement.end - replacement.start)
+            val boundary = if (splitsCrlf(at)) at + 1 else at
+            SourceSelection(boundary, boundary)
+        }.distinct()
     }
 
     private fun canUseSnapshot(base: EditorSnapshot): Boolean =
@@ -1892,8 +1933,12 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             !writeSourceChanges(changes)
         ) return false
         historyPosition += if (undo) -1 else 1
-        installNearSelection(if (undo) edit.before else edit.after)
+        installNearSelection(if (undo) edit.before else edit.after, restoreDirection = edit.selectionGroup != null)
         publishSourceChanges(changes)
+        edit.selectionGroup?.let { group ->
+            val restored = if (undo) group.before else group.after
+            withSourceCallback { onSourceSelectionGroupReplay?.invoke(restored) }
+        }
         return true
     }
 

@@ -988,27 +988,35 @@ class FixtureActivity : ComponentActivity() {
     private fun verifyGroupedInput(view: RustEditorView): Boolean {
         val original = "a😀\r\nsecond café\r\n"
         val replaced = "🐝😀\r\n🐝 café\r\n"
+        val originalGroup = listOf(SourceSelection(1, 0), SourceSelection(5, 11))
+        val replacedGroup = listOf(SourceSelection(2, 2), SourceSelection(8, 8))
         fun source(): String? = view.sourceSnapshot().use { it.read(0, it.length) }
-        if (source() != original || !view.sourceSnapshot().use { view.selectSource(it, SourceSelection(0, 1)) }) return false
+        if (source() != original ||
+            !view.sourceSnapshot().use { view.selectSource(it, originalGroup.first()) }) return false
         val input = view.onCreateInputConnection(EditorInfo()) ?: return false
         var groupedCommits = 0
         var compositions = 0
+        val restored = mutableListOf<List<SourceSelection>>()
         view.commitSelectionInput = { text ->
             groupedCommits++
             val replacements = listOf(SourceReplacement(0, 1, text), SourceReplacement(5, 11, text))
-            view.sourceSnapshot().use { view.replaceSourceMany(it, replacements, SourceSelection(text.length.toLong(), text.length.toLong())) }
+            view.sourceSnapshot().use { view.replaceSourceSelections(it, replacements) }
         }
         view.onNativeCompositionStart = { compositions++ }
+        view.onSourceSelectionGroupReplay = { restored.add(it) }
         try {
             if (!input.commitText("🐝", 1) || groupedCommits != 1 || source() != replaced ||
                 view.sourceSelection() != SourceSelection(2, 2)) return false
-            if (!view.undoSource() || source() != original || !view.redoSource() || source() != replaced ||
-                !view.undoSource() || source() != original) return false
+            if (!view.undoSource() || source() != original || view.sourceSelection() != originalGroup.first() ||
+                !view.redoSource() || source() != replaced || view.sourceSelection() != replacedGroup.first() ||
+                !view.undoSource() || source() != original ||
+                restored != listOf(originalGroup, replacedGroup, originalGroup)) return false
             if (!input.setComposingText("候", 1) || compositions != 1 || source() != original) return false
             return input.commitText("候", 1) && groupedCommits == 1 && source() == "候😀\r\nsecond café\r\n"
         } finally {
             view.commitSelectionInput = null
             view.onNativeCompositionStart = null
+            view.onSourceSelectionGroupReplay = null
         }
     }
 

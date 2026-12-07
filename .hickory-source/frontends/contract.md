@@ -4364,6 +4364,14 @@ events leave two visible carets in `total = combine(xy, xy)`. Two Edit
 menu undos restore `combine(x, x)` and then both original words. Two
 redos restore the same intermediate and final drafts. The saved CRLF
 file stays byte-identical. See `target/issue137-android/app-grouped-typing.log`.
+The local history fixture also checks the whole selection group after
+Undo and Redo. Undo restores the backward primary range and the second
+range. Redo restores both collapsed UTF-16 carets after the emoji. See
+`target/issue137-android/fixture-history/grouped-input.json`.
+In the running app, typing `z` after Redo changes `combine(xy, xy)`
+to `combine(xyz, xyz)`. Three keyboard undos restore the original search
+ranges, so typing `v` replaces both words with `v`. Disk still holds the
+original CRLF bytes. See `target/issue137-android/app-grouped-history.log`.
 
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python

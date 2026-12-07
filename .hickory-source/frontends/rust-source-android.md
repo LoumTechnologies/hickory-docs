@@ -62,7 +62,10 @@ Send ordinary hardware keys and committed input to the mounted view as a
 single replacement batch for the exact selection set. The view admits each
 change and records one native history entry. Its callback mirrors the result
 and the workspace projects the new carets. Edit Undo and Redo read that same
-native history. Opening an IME composition retires the secondary selections
+native history. A local grouped history entry retains the directed primary
+and every secondary range on both sides of the edit. Restore the workspace
+roster after the native source notification advances the mirror and only
+while the primary still agrees. Opening an IME composition retires the secondary selections
 while Android continues to own the marked text at the primary caret.
 
 Build JNI with HICKORY_EDITOR_COLLABORATION=1 and pass
@@ -319,6 +322,7 @@ internal fun WorkspaceFileEditor(
                     if (buffer.multiRanges.size < 2) null else binding.replaceSelections(entered)
                 }
                 editor.onNativeCompositionStart = buffer::clearMulti
+                editor.onSourceSelectionGroupReplay = binding::restoreSelectionGroup
                 editor.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 editor.onFocusChangeListener = android.view.View.OnFocusChangeListener { _, focused ->
                     if (focused) currentFocus()
@@ -951,6 +955,7 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         view?.onSourceTransaction = null
         view?.commitSelectionInput = null
         view?.onNativeCompositionStart = null
+        view?.onSourceSelectionGroupReplay = null
         view?.admitReplicaHistoryReplay = { false }
         view?.onReplicaHistoryReplay = null
         if (retained?.view === view) retained?.view = null
@@ -1096,14 +1101,23 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         val selected = buffer.sourceSelection
         if (selected.min != primary.from || selected.max != primary.to) return false
         val replacements = plan.edits.map { SourceReplacement(it.from.toLong(), it.to.toLong(), it.text) }
-        val target = plan.carets.first().from.toLong()
         buffer.applyingMulti = true
         try {
-            if (!editor.sourceSnapshot().use { editor.replaceSourceMany(it, replacements, SourceSelection(target, target)) }) return false
+            if (!editor.sourceSnapshot().use { editor.replaceSourceSelections(it, replacements) }) return false
             buffer.finishMultipleReplacement(plan.carets)
             return true
         } finally {
             buffer.applyingMulti = false
+        }
+    }
+
+    fun restoreSelectionGroup(group: List<SourceSelection>) {
+        if (synchronizing || group.size < 2 || !currentText() ||
+            group.first().asTextRange() != buffer.sourceSelection) return
+        buffer.multiSource = buffer.text
+        buffer.multiRanges = group.map { selection ->
+            val range = selection.asTextRange()
+            NativeSourceEdit(range.min, range.max, "")
         }
     }
 

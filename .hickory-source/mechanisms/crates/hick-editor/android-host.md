@@ -1114,6 +1114,12 @@ window generation and directed selection. Source installs and new key, touch or
 wheel navigation cancel it; an intervening edit or selection makes it obsolete.
 Do not recreate the editor or add a history action to preserve a viewport.
 
+A grouped replacement stores its before and after selections in the same
+bounded journal entry as the source edits. Use the original authored ranges
+and project a caret for every replacement, including unchanged ranges. A
+caret between a newly joined CRLF pair advances past the separator. Local
+history publishes the saved group only after its source changes commit.
+
 <androideditor:copy id="editor-android-view">
 // The loaded window records its actual coverage after the UTF-16 cap.
 class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditText(context) {
@@ -1207,10 +1213,16 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         canvas.restoreToCount(saved)
     }
     internal fun ownsBuffer(candidate: EditorBuffer): Boolean = active && buffer === candidate
+    internal data class SelectionGroupChange(
+        val before: List<SourceSelection>,
+        val after: List<SourceSelection>,
+    )
+
     internal data class SourceEdit(
         val changes: List<SourceChange>,
         val before: SourceSelection,
         val after: SourceSelection,
+        val selectionGroup: SelectionGroupChange? = null,
     ) {
         fun inverse(): List<SourceChange> {
             var shift = 0L
@@ -1297,6 +1309,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
     var commitSelectionInput: ((String) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
+    /** The exact group restored by a committed local Undo or Redo, in authored offsets. */
+    var onSourceSelectionGroupReplay: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -1557,8 +1571,23 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         base: EditorSnapshot,
         replacements: List<SourceReplacement>,
         resultSelection: SourceSelection? = null,
+    ): Boolean = replaceSourceMany(base, replacements, resultSelection, grouped = false)
+
+    /** Replace the current primary and secondary selections with one local history entry. */
+    fun replaceSourceSelections(base: EditorSnapshot, replacements: List<SourceReplacement>): Boolean =
+        replaceSourceMany(base, replacements, resultSelection = null, grouped = true)
+
+    private fun replaceSourceMany(
+        base: EditorSnapshot,
+        replacements: List<SourceReplacement>,
+        resultSelection: SourceSelection?,
+        grouped: Boolean,
     ): Boolean {
         if (!canUseSnapshot(base) || !canEditSource()) return false
+        val before = sourceSelection()
+        if (grouped && (replacements.size !in 2..256 ||
+            replacements.first().start != minOf(before.anchor, before.caret) ||
+            replacements.first().end != maxOf(before.anchor, before.caret))) return false
         val changes = ArrayList<SourceChange>(replacements.size)
         var through = 0L
         for (replacement in replacements) {
@@ -1568,17 +1597,35 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             if (removed != text) changes.add(SourceChange(start, removed, text))
             through = end
         }
-        val first = changes.firstOrNull() ?: return resultSelection == null || selectSource(base, resultSelection)
-        val before = sourceSelection()
+        val first = changes.firstOrNull()
+        if (first == null) {
+            val selected = if (grouped) replacementCarets(replacements).first() else resultSelection
+            return selected == null || selectSource(base, selected)
+        }
         if (!writeSourceChanges(changes)) return false
         val caret = first.start + first.inserted.length
         val boundary = if (splitsCrlf(caret)) caret + 1 else caret
-        val after = resultSelection?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
+        val group = if (grouped) {
+            val original = listOf(before) + replacements.drop(1).map { SourceSelection(it.start, it.end) }
+            SelectionGroupChange(original, replacementCarets(replacements))
+        } else null
+        val requested = group?.after?.first() ?: resultSelection
+        val after = requested?.takeIf { visibleBoundary(it.anchor) && visibleBoundary(it.caret) }
             ?: SourceSelection(boundary, boundary)
-        record(SourceEdit(changes, before, after))
+        record(SourceEdit(changes, before, after, group))
         installNearSelection(after)
         publishSourceChanges(changes)
         return true
+    }
+
+    private fun replacementCarets(replacements: List<SourceReplacement>): List<SourceSelection> {
+        var delta = 0L
+        return replacements.map { replacement ->
+            val at = replacement.start + delta + replacement.text.length
+            delta += replacement.text.length - (replacement.end - replacement.start)
+            val boundary = if (splitsCrlf(at)) at + 1 else at
+            SourceSelection(boundary, boundary)
+        }.distinct()
     }
 
     private fun canUseSnapshot(base: EditorSnapshot): Boolean =
@@ -2766,8 +2813,12 @@ permit a peer refresh or background layout to force composition to commit.
             !writeSourceChanges(changes)
         ) return false
         historyPosition += if (undo) -1 else 1
-        installNearSelection(if (undo) edit.before else edit.after)
+        installNearSelection(if (undo) edit.before else edit.after, restoreDirection = edit.selectionGroup != null)
         publishSourceChanges(changes)
+        edit.selectionGroup?.let { group ->
+            val restored = if (undo) group.before else group.after
+            withSourceCallback { onSourceSelectionGroupReplay?.invoke(restored) }
+        }
         return true
     }
 
@@ -4623,27 +4674,35 @@ rendering rather than counting a missing frame callback as success.
     private fun verifyGroupedInput(view: RustEditorView): Boolean {
         val original = "a😀\r\nsecond café\r\n"
         val replaced = "🐝😀\r\n🐝 café\r\n"
+        val originalGroup = listOf(SourceSelection(1, 0), SourceSelection(5, 11))
+        val replacedGroup = listOf(SourceSelection(2, 2), SourceSelection(8, 8))
         fun source(): String? = view.sourceSnapshot().use { it.read(0, it.length) }
-        if (source() != original || !view.sourceSnapshot().use { view.selectSource(it, SourceSelection(0, 1)) }) return false
+        if (source() != original ||
+            !view.sourceSnapshot().use { view.selectSource(it, originalGroup.first()) }) return false
         val input = view.onCreateInputConnection(EditorInfo()) ?: return false
         var groupedCommits = 0
         var compositions = 0
+        val restored = mutableListOf<List<SourceSelection>>()
         view.commitSelectionInput = { text ->
             groupedCommits++
             val replacements = listOf(SourceReplacement(0, 1, text), SourceReplacement(5, 11, text))
-            view.sourceSnapshot().use { view.replaceSourceMany(it, replacements, SourceSelection(text.length.toLong(), text.length.toLong())) }
+            view.sourceSnapshot().use { view.replaceSourceSelections(it, replacements) }
         }
         view.onNativeCompositionStart = { compositions++ }
+        view.onSourceSelectionGroupReplay = { restored.add(it) }
         try {
             if (!input.commitText("🐝", 1) || groupedCommits != 1 || source() != replaced ||
                 view.sourceSelection() != SourceSelection(2, 2)) return false
-            if (!view.undoSource() || source() != original || !view.redoSource() || source() != replaced ||
-                !view.undoSource() || source() != original) return false
+            if (!view.undoSource() || source() != original || view.sourceSelection() != originalGroup.first() ||
+                !view.redoSource() || source() != replaced || view.sourceSelection() != replacedGroup.first() ||
+                !view.undoSource() || source() != original ||
+                restored != listOf(originalGroup, replacedGroup, originalGroup)) return false
             if (!input.setComposingText("候", 1) || compositions != 1 || source() != original) return false
             return input.commitText("候", 1) && groupedCommits == 1 && source() == "候😀\r\nsecond café\r\n"
         } finally {
             view.commitSelectionInput = null
             view.onNativeCompositionStart = null
+            view.onSourceSelectionGroupReplay = null
         }
     }
 
