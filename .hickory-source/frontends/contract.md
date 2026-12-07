@@ -6162,6 +6162,23 @@ and the editor kept focus and bounds. See
 `target/issue137-compose-genuine-tsx.log` and
 `target/issue137-rust-genuine-tsx.log`.
 
+Both mounted Android editors also passed the installed clangd and csharp-ls
+member replays. Typing `.` then `pr` offered `priceCents`. Tab accepted
+`book.priceCents` at UTF-16 offset 194 in C++ and 226 in C#. Undo restored
+`book.pr` at 186 and 218 respectively. Redo restored the accepted text and
+caret. Focus, editor bounds, and saved bytes were preserved. Use
+`--android-cpp` and `--android-csharp`, with `rust-` after `android-` to
+replay the retained Rust editor.
+
+Both mounted Android editors also passed the nested Swift package fixture
+with SourceKit-LSP from Swift 6.4. SourceKit offered three members after
+`book.` and narrowed to `priceCents` after `pr`. Tab accepted at UTF-16
+offset 202. Undo and Redo restored offsets 194 and 202 and retained the same
+editor bounds and saved bytes. In an earlier Compose run, SourceKit returned
+the same three members at line 7, column 14, but the popup assertion timed
+out. The replay passed on the same APK on retry. Receipts are under
+`target/issue137-android-genuine-members/`.
+
 ### Completion and call hints in the native desktop editors
 
 Mounted KDE passed the 40 controlled provider routes. Native keys supplied

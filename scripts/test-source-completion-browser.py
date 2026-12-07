@@ -23,7 +23,7 @@ TYPESCRIPT_COMPLETION = (
     "export const result = hickUniqueAnswer\n"
 )
 
-def member_fixtures(root, mode):
+def member_fixtures(root, mode, *, only=None):
     if mode == "--tsx":
         provider = Path(os.environ["HICKORY_SIMPLE_TEST_TYPESCRIPT_PROVIDER"]).resolve(strict=True)
         (root / "tsconfig.json").write_text(json.dumps({"compilerOptions": {"jsx": "preserve"}}))
@@ -76,12 +76,16 @@ int main() {
 ''', "scope.cpp": '''namespace Prices { constexpr int priceCents = 799; }
 int main() { return Prices::priceCents; }
 '''}
+        if only:
+            suffix = {"swift": ".swift", "cpp": ".cpp"}[only]
+            sources = {path: source for path, source in sources.items() if path.endswith(suffix)}
         servers = {language: {"command": [subprocess.check_output(["xcrun", "--find", binary], text=True).strip()]}
-                   for language, binary in [("swift", "sourcekit-lsp"), ("cpp", "clangd")]}
+                   for language, binary in [("swift", "sourcekit-lsp"), ("cpp", "clangd")]
+                   if only is None or language == only}
     for path, source in sources.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_bytes(source.encode())
-    if mode == "--swift-cpp":
+    if "swift" in servers:
         subprocess.run(["swift", "build", "--package-path", str(root), "--scratch-path", str(root.parent / "swift-build")],
                        check=True, timeout=120)
     return sources, servers
@@ -360,7 +364,7 @@ def android_provider_fixture(root, folder, language):
             "price = book.priceCents\n"
         )
         (root / path).write_bytes(source.encode())
-    else:
+    elif language == "typescriptreact":
         name = "typescript-language-server"
         sources, servers = member_fixtures(root, "--tsx")
         path, label, trigger, prefix = "view.tsx", "PriceBadge", "<", "PB"
@@ -370,8 +374,27 @@ def android_provider_fixture(root, folder, language):
         assert (compiler / "lib" / "tsserver.js").is_file(), compiler
         (root / "node_modules").mkdir()
         (root / "node_modules" / "typescript").symlink_to(compiler, target_is_directory=True)
-    package = json.loads((server.parent.parent / "package.json").read_text())
-    assert package["name"] == name, package["name"]
+    else:
+        if language == "csharp":
+            name, path = "csharp-ls", "Program.cs"
+            sources, servers = member_fixtures(root, "--csharp")
+        else:
+            name, path = {"swift": ("SourceKit-LSP", "Sources/Reader/main.swift"),
+                          "cpp": ("clangd", "reader.cpp")}[language]
+            sources, servers = member_fixtures(root, "--swift-cpp", only=language)
+        source = sources[path]
+        label, trigger, prefix = "priceCents", ".", "pr"
+        provider = servers[language]["command"]
+        server = Path(provider[0]).resolve(strict=True)
+        version_command = ["xcrun", "swift"] if language == "swift" else provider
+        version = subprocess.check_output([*version_command, "--version"], text=True, timeout=10).splitlines()[0]
+
+    if language in {"python", "typescriptreact"}:
+        package = json.loads((server.parent.parent / "package.json").read_text())
+        assert package["name"] == name, package["name"]
+        version = package["version"]
+        provider = ["node", str(server), "--stdio"]
+
     anchor = source.rindex(label)
     preceding = source[:anchor]
     case = {
@@ -382,11 +405,11 @@ def android_provider_fixture(root, folder, language):
     command = [
         sys.executable, "-c",
         "import os, sys; from pathlib import Path; "
-        "Path(sys.argv[1]).write_text(str(Path(sys.argv[3]).resolve())); os.execvp(sys.argv[2], sys.argv[2:])",
-        str(launch), "node", str(server), "--stdio",
+        "Path(sys.argv[1]).write_text(sys.argv[2]); os.execvp(sys.argv[3], sys.argv[3:])",
+        str(launch), str(server), *provider,
     ]
     return {language: case}, {language: {"command": command}}, launch, {
-        "name": name, "version": package["version"], "server": str(server),
+        "name": name, "version": version, "server": str(server),
     }
 
 
@@ -405,8 +428,15 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
 
     def tree():
         for _ in range(3):
-            if b"dumped to" in shell("uiautomator", "dump", dump):
-                return list(ET.fromstring(device("exec-out", "cat", dump)).iter("node"))
+            try:
+                if b"dumped to" in shell("uiautomator", "dump", dump):
+                    return list(ET.fromstring(device("exec-out", "cat", dump)).iter("node"))
+            except subprocess.CalledProcessError as error:
+                # A killed accessibility dump has no tree to read. Run
+                # the dump again before inspecting its output file.
+                if error.returncode != 137:
+                    raise
+                time.sleep(.2)
         raise AssertionError("Could not read the mounted Android editor")
 
     def editor(nodes):
@@ -640,11 +670,10 @@ def main():
         mac_rust_routed = "--mac-rust-routed" in sys.argv
         mac_routed = mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
+        android_languages = {"python": "python", "tsx": "typescriptreact", "swift": "swift", "cpp": "cpp", "csharp": "csharp"}
         android_providers = {
-            "--android-python": ("python", False),
-            "--android-rust-python": ("python", True),
-            "--android-tsx": ("typescriptreact", False),
-            "--android-rust-tsx": ("typescriptreact", True),
+            f"--android-{'rust-' if rust else ''}{option}": (language, rust)
+            for option, language in android_languages.items() for rust in (False, True)
         }
         android_language, android_rust_provider = next(
             (provider for option, provider in android_providers.items() if option in sys.argv), (None, False)
