@@ -2033,6 +2033,7 @@ function RustOccurrences({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
 type RustCompletionReading = {
   choices: CompletionItem[];
   index: number;
+  documentation?: string;
   rect: NonNullable<ReturnType<RustSurface["caretRect"]>>;
   above: boolean;
   accept: (index: number, insert: boolean, punctuation?: string) => void;
@@ -2066,6 +2067,7 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
     let current: (() => boolean) | undefined;
     let resolving = false;
     let options: RustCompletionReading | undefined;
+    let documentationTicket = 0;
     let pending: { at: number; text: string; valid: () => boolean } | undefined;
     let fields = rustSnippetContext.get(surface);
     if (!fields) {
@@ -2099,6 +2101,7 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
     }
 
     function hide() {
+      documentationTicket++;
       options = undefined;
       setReading(undefined);
     }
@@ -2118,6 +2121,19 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
       if (!rect) { hide(); return; }
       options = { ...options, rect, above: rect.y + rect.height + 190 > viewport.clientHeight && rect.y > 190 };
       setReading(options);
+    }
+
+    function readSelectedDocumentation() {
+      if (!options) return;
+      options = { ...options, documentation: undefined };
+      const proof = ++documentationTicket;
+      const offer = options.choices[options.index];
+      void resolveCompletionDocumentation(provider, uri, offer).then(documentation => {
+        if (documentation && proof === documentationTicket && options && current?.()) {
+          options = { ...options, documentation };
+          publish();
+        }
+      });
     }
 
     function replayContext(next: SnippetSession | null) {
@@ -2243,6 +2259,7 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
         options = { choices, index: 0, rect, above: false, accept: (index, insert, punctuation) => {
           if (valid() && choices[index]) void accept(choices[index], source, word.from, caret, valid, insert, punctuation);
         } };
+        readSelectedDocumentation();
         publish();
       }, explicit ? 0 : 75);
       return true;
@@ -2275,7 +2292,9 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
       if (!options || !current?.() || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const { index, choices, accept } = options;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        options.index = (index + choices.length + (event.key === "ArrowDown" ? 1 : -1)) % choices.length;
+        const next = (index + choices.length + (event.key === "ArrowDown" ? 1 : -1)) % choices.length;
+        options = { ...options, index: next };
+        readSelectedDocumentation();
         publish();
       } else if (event.key === "Tab" || event.key === "Enter") {
         accept(index, event.key === "Enter");
@@ -2361,8 +2380,8 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
     {hint.active ? <>{hint.label.slice(0, hint.active[0])}<strong>{hint.label.slice(...hint.active)}</strong>{hint.label.slice(hint.active[1])}</> : hint.label}
   </div>;
   if (!reading) return signature || null;
-  const { choices, index, rect, above, accept } = reading;
-  const { info } = completionPresentation(choices[index]);
+  const { choices, index, rect, above, accept, documentation } = reading;
+  const { info } = completionPresentation(choices[index], documentation);
   return <>{signature}<div className="simple-rust-completion" data-above={above}
     style={{ left: `min(${rect.x}px, max(0px, calc(100% - 340px)))`, top: above ? rect.y : rect.y + rect.height }}>
     <div role="listbox" aria-label="Completions" id={listID}>
@@ -3763,7 +3782,7 @@ import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel
 import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
 import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
-import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
+import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, resolveCompletionDocumentation, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
 import { desktopLinkedContext, planCompletion, planDesktopCompletion, planDesktopLinkedCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";

@@ -1,5 +1,6 @@
 import { chromium, expect, firefox, webkit } from "../apps/web/node_modules/@playwright/test/index.mjs";
 import { createInterface } from "node:readline";
+import { stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 let browser, page, nativeTable;
 let templateHeldRoute,templateHoldHandler;
@@ -3425,18 +3426,26 @@ try {
             : editor(path);
           let declared = false;
           let narrowed = false;
+          const documentationReplies = new Set();
           function observe(socket) {
             const requests = new Map();
+            const documentationRequests = new Map();
             const decode = data => typeof data !== "string" && data[0] === 2 ? JSON.parse(data.subarray(1).toString()) : null;
             socket.on("framesent", ({ payload }) => {
               const frame = decode(payload);
               if (["hick/completion", "textDocument/completion"].includes(frame?.method)) {
                 requests.set(frame.id, frame.params.position);
+              } else if (frame?.method === "completionItem/resolve") {
+                documentationRequests.set(frame.id, frame.params.label);
               }
             });
             socket.on("framereceived", ({ payload }) => {
               const frame = decode(payload);
               if (!frame) return;
+              if (documentationRequests.has(frame.id)) {
+                if (frame.result?.documentation) documentationReplies.add(documentationRequests.get(frame.id));
+                documentationRequests.delete(frame.id);
+              }
               if (frame.method === "hick/serverCapabilities" &&
                 frame.params?.capabilities?.completionProvider?.triggerCharacters?.includes(trigger.at(-1))) declared = true;
               const position = requests.get(frame.id);
@@ -3501,16 +3510,39 @@ try {
             }
             await expect.poll(() => narrowed, { timeout: 8_000 }).toBe(true);
             await expect(option).toBeVisible();
-            const [target, current] = await choices.evaluateAll((rows, detail) => [
-              rows.findIndex(row => row.textContent.includes(detail)),
-              rows.findIndex(row => row.getAttribute("aria-selected") === "true"),
-            ], detail);
-            expect(target).toBeGreaterThanOrEqual(0);
-            expect(current).toBeGreaterThanOrEqual(0);
-            for (let step = current; step !== target; step += Math.sign(target - current)) {
-              await page.keyboard.press(target > current ? "ArrowDown" : "ArrowUp");
+            async function selectOption(label) {
+              const [target, current] = await choices.evaluateAll((rows, label) => [
+                rows.findIndex(row => row.textContent.includes(label)),
+                rows.findIndex(row => row.getAttribute("aria-selected") === "true"),
+              ], label);
+              expect(target).toBeGreaterThanOrEqual(0);
+              expect(current).toBeGreaterThanOrEqual(0);
+              for (let step = current; step !== target; step += Math.sign(target - current)) {
+                await page.keyboard.press(target > current ? "ArrowDown" : "ArrowUp");
+              }
+              await expect(choices.nth(target)).toHaveAttribute("aria-selected", "true");
             }
-            await expect(option).toHaveAttribute("aria-selected", "true");
+            let selectedDocumentation;
+            if (request.documentationGate) {
+              const info = page.locator(".simple-rust-completion-info, .cm-provider-completion-info");
+              await expect(info).toContainText("Documentation for pricePerItem.");
+              await selectOption(request.heldDocumentation);
+              await expect.poll(() => stat(request.documentationGate + ".held").then(() => true, () => false)).toBe(true);
+              await selectOption(label);
+              selectedDocumentation = request.deferredDocumentation[label];
+              await expect(info).toContainText(selectedDocumentation);
+              expect(await state()).toEqual({ ...before, source: typed, selection: [caret, caret] });
+              const selectedInfo = await info.elementHandle();
+              await writeFile(request.documentationGate, "");
+              await expect.poll(() => documentationReplies.has(request.heldDocumentation)).toBe(true);
+              await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              await expect(info).toContainText(selectedDocumentation);
+              expect(await info.evaluate((node, original) => node === original, selectedInfo)).toBe(true);
+              await expect(choices.filter({ hasText: label })).toHaveAttribute("aria-selected", "true");
+              expect(await state()).toEqual({ ...before, source: typed, selection: [caret, caret] });
+            } else {
+              await selectOption(detail);
+            }
             await page.keyboard.press("Tab");
             const accepted = { ...before, selection: [end, end] };
             await expect.poll(state).toEqual(accepted);
@@ -3520,7 +3552,7 @@ try {
             await page.keyboard.press(mod + "+Shift+z");
             await expect.poll(state).toEqual(accepted);
             expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
-            value = { before: before.source, typed, accepted };
+            value = { before: before.source, typed, accepted, selectedDocumentation };
           } finally {
             page.off("websocket", observe);
           }

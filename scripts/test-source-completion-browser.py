@@ -323,12 +323,16 @@ def routed_acceptance(driver, root, cases, events, *, rust):
     for language, case in cases.items():
         offset = events.stat().st_size if events.exists() else 0
         try:
+            selection = "heldDocumentation" in case
+            documentation_gate = {"documentationGate": str(root.parent / "routed-release")} if selection else {}
             receipt = driver.act("routed-language-completion", url=driver.url, rust=rust,
-                                 detail="Controlled " + language, **case)
+                                 detail="Controlled " + language, **documentation_gate, **case)
             with events.open() as wire:
                 wire.seek(offset)
                 observed = [json.loads(line) for line in wire]
             opened = verify_routed_receipt(root, language, case, observed)
+            if selection:
+                receipt["documentationReplyOrder"] = verify_documentation_reply_order(observed)
             print(json.dumps({"language": language, "rust": rust, "provider": "controlled child LSP",
                               "entry": driver.url, "trigger": case["trigger"] or "Control+Space",
                               "opened": opened, **receipt}), flush=True)
@@ -911,7 +915,8 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        rust_routed = "--rust-routed" in sys.argv
+        browser_selection = "--browser-completion-selection" in sys.argv
+        rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)
         mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
         mac_selection = any(option in sys.argv for option in ("--mac-completion-selection", "--mac-rust-completion-selection"))
         mac_rust_routed = any(option in sys.argv for option in
@@ -930,13 +935,13 @@ def main():
         android_selection = android_rust_selection or "--android-completion-selection" in sys.argv
         android_rust_routed = android_rust_provider or android_rust_selection or "--android-rust-routed" in sys.argv
         android_routed = bool(android_language) or android_selection or android_rust_routed or "--android-routed" in sys.argv
-        routed = android_routed or mac_routed or root_routed or rust_routed or "--routed" in sys.argv
+        routed = android_routed or mac_routed or root_routed or rust_routed or browser_selection or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         installed_provider = None
         mac_providers = None
         events = None
-        if mac_selection or android_selection:
+        if mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:
             cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)
@@ -1001,8 +1006,9 @@ book
             if mac_routed:
                 mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed, installed=mac_providers)
                 return
-            config = "vite.config.ts" if root_routed else "vite.simple.config.ts"
-            mode = ["--mode", "test"] if root_routed else []
+            main_vite = root_routed and not rust_routed
+            config = "vite.config.ts" if main_vite else "vite.simple.config.ts"
+            mode = ["--mode", "test"] if main_vite else []
             vite = fixture.start(
                 ["node", "node_modules/vite/bin/vite.js", "--config", config,
                  "--host", "127.0.0.1", "--port", str(port), "--strictPort", *mode],

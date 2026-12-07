@@ -6074,6 +6074,16 @@ application. The 40 CodeMirror cases also passed at `/` through the main web
 configuration, following retirement of the separate legacy UI. Replay with
 `--root-routed`. See `target/issue137-root-routed-receipt.log`.
 
+In Chromium, both CodeMirror and the Rust-backed editor displayed selected
+documentation at `/` and `/simple.html`. The child withheld the reply for
+`priceBeforeTax`. “Unit price in cents.” appeared after the user selected
+`priceCents` and stayed in the same tooltip when the older reply reached the
+browser. Tab accepted at UTF-16 offset 37. Undo restored the prefix and
+offset 29. Redo restored the accepted member and caret. The same editor
+retained focus, viewport and scroll, and the saved file stayed unchanged.
+Replay with `--browser-completion-selection` and see the receipts under
+`target/issue137-browser-deferred-docs/`.
+
 ### Completion routing in the mounted macOS editors
 
 The AppKit and Rust-backed AppKit editors each passed the same 40 controlled

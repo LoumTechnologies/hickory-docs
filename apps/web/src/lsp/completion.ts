@@ -218,23 +218,44 @@ export function lspCompletion(item: CompletionItem): Completion {
     label: item.label,
     apply: item.insertText ?? item.label,
     detail,
-    info: info ? () => {
-      const element = document.createElement("div");
-      element.className = "cm-provider-completion-info";
-      element.style.whiteSpace = "pre-wrap";
-      element.textContent = info;
-      return element;
-    } : undefined,
+    info: info ? () => completionInfoElement(info) : undefined,
     type: item.kind ? (LSP_KINDS[item.kind] ?? "text") : "text",
     boost: 0,
     section: { name: "In scope", rank: 0 },
   };
 }
 
-export function completionPresentation(item: CompletionItem) {
-  const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
-  const documentation = typeof item.documentation === "string" ? item.documentation :
+function completionInfoElement(info: string): HTMLElement {
+  const element = document.createElement("div");
+  element.className = "cm-provider-completion-info";
+  element.style.whiteSpace = "pre-wrap";
+  element.textContent = info;
+  return element;
+}
+
+function completionDocumentation(item: CompletionItem): string | undefined {
+  const text = typeof item.documentation === "string" ? item.documentation :
     (item.documentation as { value?: unknown } | undefined)?.value;
+  return typeof text === "string" && text.trim() ? text : undefined;
+}
+
+function hasDeferredCompletionDocumentation(item: CompletionItem): boolean {
+  return !completionDocumentation(item) &&
+    (item.data as { hickory_can_resolve?: unknown } | undefined)?.hickory_can_resolve === true;
+}
+
+export async function resolveCompletionDocumentation(
+  provider: LspClient, uri: string, item: CompletionItem,
+): Promise<string | undefined> {
+  if (!hasDeferredCompletionDocumentation(item)) return undefined;
+  const reply = await provider.request("completionItem/resolve", {
+    ...item, textDocument: { uri },
+  }).catch(() => undefined) as CompletionItem | undefined;
+  return reply?.label === item.label ? completionDocumentation(reply) : undefined;
+}
+
+export function completionPresentation(item: CompletionItem, documentation = completionDocumentation(item)) {
+  const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
   const info = [item.detail, details?.detail, details?.description, documentation]
     .filter((value): value is string => typeof value === "string" && !!value).join("\n\n");
   return { detail: [details?.detail, details?.description, item.detail].filter(value => typeof value === "string").join(" "), info };
@@ -286,7 +307,16 @@ export function completionSource(options: CompletionOptions): CompletionSource {
         ? providerCompletionMatches(item, word.text, position)
         : completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label);
       if (!matches) continue;
-      completions.push(options.lspItem?.(item, context, word.from) ?? lspCompletion(item));
+      const choice = options.lspItem?.(item, context, word.from) ?? lspCompletion(item);
+      const provider = options.lsp;
+      if (provider && hasDeferredCompletionDocumentation(item)) {
+        choice.info = async () => {
+          const documentation = await resolveCompletionDocumentation(provider.client, provider.uri, item);
+          const { info } = completionPresentation(item, documentation);
+          return info ? completionInfoElement(info) : null;
+        };
+      }
+      completions.push(choice);
     }
     for (const suggestion of projectItems) {
       // A name the language server already offered is the same name. Showing
