@@ -36890,6 +36890,18 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
+    "crates/hick-editor/examples/android/src/main/res/xml/fixture_keyboard.xml": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "b328fd59e65b95dcdcc937b8e2aa796d9604b6a6fe2a04c955479dfad4cb9bff",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-fixture-keyboard"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-editor/examples/android/verify.py": {
       "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
       "owner": "shared",

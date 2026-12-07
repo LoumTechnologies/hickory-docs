@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Build
+import android.inputmethodservice.InputMethodService
 import java.security.MessageDigest
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityManager
@@ -59,6 +60,10 @@ import org.hickorydocs.editor.configureSourceEdit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+class FixtureKeyboard : InputMethodService() {
+    override fun onEvaluateInputViewShown(): Boolean = false
+}
 
 class FixtureActivity : ComponentActivity() {
     private var buffer: EditorBuffer? = null

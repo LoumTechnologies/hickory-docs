@@ -3646,8 +3646,11 @@ android.useAndroidX=true
 org.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8
 </androideditor:copy>
 
-Only the fixture Activity is exported. The source and capture data live
-in its application sandbox.
+The source and capture data live in the fixture's application sandbox.
+Android can also bind its optional test keyboard through the system IME
+permission. The test keyboard has no input view. On an owned emulator it
+lets hardware key events reach Compose without the regular input method
+consuming them. The replay restores the original keyboard at exit.
 
 <androideditor:copy id="editor-android-fixture-manifest">
 <?xml version="1.0" encoding="utf-8"?>
@@ -3663,8 +3666,18 @@ in its application sandbox.
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <service android:name=".FixtureKeyboard" android:exported="true"
+                 android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/fixture_keyboard"/>
+        </service>
     </application>
 </manifest>
+</androideditor:copy>
+
+<androideditor:copy id="editor-android-fixture-keyboard">
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:supportsSwitchingToNextInputMethod="false"/>
 </androideditor:copy>
 
 ## Replay the same native input events through both hosts
@@ -3701,6 +3714,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Build
+import android.inputmethodservice.InputMethodService
 import java.security.MessageDigest
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityManager
@@ -3751,6 +3765,10 @@ import org.hickorydocs.editor.configureSourceEdit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+class FixtureKeyboard : InputMethodService() {
+    override fun onEvaluateInputViewShown(): Boolean = false
+}
 
 class FixtureActivity : ComponentActivity() {
     private var buffer: EditorBuffer? = null
@@ -6446,6 +6464,7 @@ if __name__ == "__main__":
 <androideditor:file path="crates/hick-editor/examples/android/build.gradle.kts"><androideditor:paste select="#editor-android-gradle-build"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/gradle.properties"><androideditor:paste select="#editor-android-gradle-properties"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/src/main/AndroidManifest.xml"><androideditor:paste select="#editor-android-fixture-manifest"/></androideditor:file>
+<androideditor:file path="crates/hick-editor/examples/android/src/main/res/xml/fixture_keyboard.xml"><androideditor:paste select="#editor-android-fixture-keyboard"/></androideditor:file>
 The fixture shares the math renderer with the workspace. Supply the light
 preview defaults locally so the fixture can build without the workspace shell.
 

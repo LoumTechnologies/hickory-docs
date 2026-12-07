@@ -5879,10 +5879,16 @@ providers and injected platform key events. Run
 the Rust-backed app installed in an owned emulator. The eight-case
 receipt is in `target/issue137-android-rust-completion-receipt.log`.
 
-In Compose, Show Completions opened the rendered BATS offer at the
-caret in a fixture containing `run ec ready`. The draft stayed at
-`run ec ready` after injected Enter and after a tap on the offer. The
-typing and acceptance replays still need a passing witness on this variant.
+In Compose, typing `ec` opened the BATS offer. Escape dismissed it, and
+Show Completions reopened it. Enter completed `echo` at UTF-16 offset
+28. A touch replay accepted the same offer in a fixture with the prefix
+already in place. In C, typing `->` opened the members, typing `pr`
+narrowed the offer, and Tab completed `priceCents` at offset 92. Thirteen
+controlled language cases verified exact Undo and Redo, focus, editor
+bounds and saved bytes. See `target/issue137-compose-fix-receipt.json`.
+The replay uses the Android editor fixture's optional test keyboard to
+keep injected keys on the native editor path. The packaged fixture replay
+restored the emulator's previous input method at exit.
 
 ### Inline reading in the Rust-backed browser
 

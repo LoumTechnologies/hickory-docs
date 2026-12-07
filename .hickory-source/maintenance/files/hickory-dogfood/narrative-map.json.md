@@ -621,6 +621,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-android-fixture-keyboard",
+      "output": "crates/hick-editor/examples/android/src/main/res/xml/fixture_keyboard.xml",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Declare the test-only Android input method",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-android-fixture-math-appearance",
       "output": "crates/hick-editor/examples/android/src/main/kotlin/com/hickorydocs/simple/FixtureMathAppearance.kt",
       "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",

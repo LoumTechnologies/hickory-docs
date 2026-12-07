@@ -1446,21 +1446,30 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         }
                     }
                     }
-                    if (changes.changeCount == 1 && selection.collapsed && !buffer.snippets.isActive) {
+                    if (changes.changeCount > 0 || selection != originalSelection) {
+                        buffer.advanceSourceRevision(false)
+                        scope.launch { buffer.publishSourceRevision() }
+                    }
+                    if (changes.changeCount == 1 && !buffer.snippets.isActive) {
+                        val original = changes.getOriginalRange(0)
                         val range = changes.getRange(0)
                         val typed = asCharSequence().subSequence(range.min, range.max).toString()
                         val trigger = nativeCaretTrigger(typed, service?.completionTriggers.orEmpty())
-                        if (selection.start == range.max && (trigger != null || isNativeCompletionPrefix(typed))) {
+                        if (original.min == originalSelection.min && original.max == originalSelection.max &&
+                            (trigger != null || isNativeCompletionPrefix(typed))) {
                             val draft = asCharSequence().toString()
-                            val caret = selection
+                            val caret = TextRange(range.max)
+                            val inputRevision = buffer.sourceRevision
                             scope.launch {
                                 kotlinx.coroutines.yield()
-                                if (buffer.text == draft && buffer.state.selection == caret && buffer.state.composition == null)
+                                if (buffer.sourceRevision == inputRevision && buffer.text == draft &&
+                                    buffer.state.selection == caret && buffer.state.composition == null &&
+                                    !buffer.snippets.inMarkedInput) {
                                     completionInput = Triple(draft, caret, trigger)
+                                }
                             }
                         }
                     }
-                    if(changes.changeCount>0||selection!=originalSelection){buffer.advanceSourceRevision(false);scope.launch{buffer.publishSourceRevision()}}
                     if(buffer.snippets.retainsMarkedInput) buffer.snippets.observeMarkedInput(asCharSequence().toString())
                     else buffer.snippets.finishTextChange(snippetBefore,asCharSequence(),selection)
                     // Retire display state after the input transaction, outside its receiver.

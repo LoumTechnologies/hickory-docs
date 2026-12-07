@@ -405,13 +405,13 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
                               "status": [n.get("text") for n in nodes if n.get("text", "").startswith("Ln ")]})
 
     def keys(key, count=1):
-        if count:
-            shell("input", "keyevent", *([key] * count))
+        for begin in range(0, count, 16):
+            shell("input", "keyevent", *([key] * min(16, count - begin)))
 
     def chord(key):
         shell("input", "keycombination", "KEYCODE_CTRL_LEFT", key)
 
-    def focus_compose(mounted, source):
+    def focus_compose(mounted, source, target):
         left, top, right, bottom = bounds(mounted)
         for y in ((top + bottom) // 2, min(top + 42, bottom - 1), min(top + 84, bottom - 1)):
             shell("input", "tap", str((left + right) // 2), str(y))
@@ -422,12 +422,42 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
                                 for node in nodes if node.get("text", "").startswith("Ln "))
                 row, column = int(position[1]) - 1, int(position[2]) - 1
                 offset = sum(len(line) for line in source.splitlines(keepends=True)[:row]) + column
-                keys("KEYCODE_DPAD_LEFT", offset)
+                delta = target - offset
+                keys("KEYCODE_DPAD_LEFT" if delta < 0 else "KEYCODE_DPAD_RIGHT", abs(delta))
                 return
         raise AssertionError("The Compose source field did not take focus")
 
     def observed():
         return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+
+    def popup_frame(expected=True):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            windows = shell("dumpsys", "window", "windows").decode()
+            for window in re.split(r"^  Window #", windows, flags=re.M)[1:]:
+                if ("Pop-Up Window" not in window.splitlines()[0] or "package=" + app not in window
+                        or not all(state in window for state in ("NOT_FOCUSABLE", "HAS_DRAWN", "isVisible=true"))):
+                    continue
+                frame = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", window)
+                if frame:
+                    if expected:
+                        return tuple(map(int, frame.groups()))
+                    break
+            else:
+                if not expected:
+                    return None
+            time.sleep(.15)
+        raise AssertionError("The completion popup did not " + ("open" if expected else "dismiss"))
+
+    def await_editor_window_focus():
+        deadline = time.monotonic() + 10
+        marker = app + "/" + app + ".MainActivity"
+        while time.monotonic() < deadline:
+            displays = shell("dumpsys", "window", "displays").decode()
+            if any(marker in line for line in displays.splitlines() if "mCurrentFocus=" in line):
+                return
+            time.sleep(.15)
+        raise AssertionError("The editor window did not regain keyboard focus")
 
     def await_offer(language, prefix, trigger=None, since=0):
         deadline = time.monotonic() + 15
@@ -435,13 +465,24 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
             if any(row.get("route_completion") == language and row["prefix"] == prefix and
                    (trigger is None or (row.get("context") or {}).get("triggerCharacter") == trigger)
                    for row in observed()[since:]):
-                # Finish delivery through the engine WebSocket and the mounted popup.
-                time.sleep(.2)
                 return
             time.sleep(.1)
         raise AssertionError({"language": language, "prefix": prefix, "trigger": trigger, "wire": observed()})
 
+    fixture_ime = "org.hickorydocs.editor/.fixture.FixtureKeyboard"
+    previous_ime = None
+    disable_fixture = False
     try:
+        if not rust and os.environ.get("HICKORY_ANDROID_TEST_KEYBOARD_FIXTURE") == "1":
+            selected = shell("settings", "get", "secure", "default_input_method").decode().strip()
+            if selected != fixture_ime:
+                assert "/" in selected, "The emulator needs an input method to restore after the replay"
+                previous_ime = selected
+                enabled = shell("ime", "list", "-s").decode().splitlines()
+                disable_fixture = fixture_ime not in enabled
+                shell("ime", "enable", fixture_ime)
+                shell("ime", "set", fixture_ime)
+                assert shell("settings", "get", "secure", "default_input_method").decode().strip() == fixture_ime
         for language, case in cases.items():
             source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
             at, row, column = case["anchor"], case["line"], case["character"]
@@ -456,26 +497,30 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
             if rust:
                 tap(mounted)
                 chord("KEYCODE_MOVE_HOME")
+                keys("KEYCODE_DPAD_RIGHT", start)
             else:
-                focus_compose(mounted, source)
-                visible(source, 0, 0)
-            keys("KEYCODE_DPAD_RIGHT", start)
+                focus_compose(mounted, source, start)
             visible(source, row, column - len(trigger))
             keys("KEYCODE_FORWARD_DEL", end - start)
             visible(source[:start] + source[end:], row, column - len(trigger))
             if trigger:
                 shell("input", "text", trigger)
+                visible(source[:at] + source[end:], row, column)
                 await_offer(language, "", trigger[-1])
+                popup_frame()
             shell("input", "text", prefix)
             typed = source[:at] + prefix + source[end:]
             before = visible(typed, row, column + len(prefix))
+            await_offer(language, prefix)
+            popup = popup_frame()
             if not trigger:
                 keys("KEYCODE_ESCAPE")
+                popup_frame(expected=False)
                 offset = len(observed())
                 command("Show Completions")
                 await_offer(language, prefix, since=offset)
-            else:
-                await_offer(language, prefix)
+                await_editor_window_focus()
+                popup = popup_frame()
             key = "KEYCODE_TAB" if trigger else "KEYCODE_ENTER"
             keys(key)
             after = visible(source, row, column + len(label))
@@ -487,10 +532,16 @@ def android_routed_acceptance(root, cases, events, origin, *, rust):
             opened = verify_routed_receipt(root, language, case, observed())
             print(json.dumps({"language": language, "rust": rust, "key": key, "opened": opened,
                               "typed": typed, "accepted": source, "selection": [end, end],
-                              "bounds": after.get("bounds")}), flush=True)
+                              "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
     finally:
-        shell("am", "force-stop", app)
-        shell("rm", "-f", dump)
+        try:
+            shell("am", "force-stop", app)
+            shell("rm", "-f", dump)
+        finally:
+            if previous_ime is not None:
+                shell("ime", "set", previous_ime)
+                if disable_fixture:
+                    shell("ime", "disable", fixture_ime)
 
 
 def main():
