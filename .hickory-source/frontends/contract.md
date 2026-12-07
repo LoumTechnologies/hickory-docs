@@ -5732,9 +5732,9 @@ opens the project-wide results. [Issue 137](https://github.com/LoumTechnologies/
   behavior. Touch, IME and assistive-technology flows still need mounted
   acceptance.
 
-The Windows and KDE webview paths share the browser implementation. Native
-runtime acceptance for those shells, full editor workflow coverage and the
-40-language fixture matrix remain open.
+The Windows and KDE webview fallback paths share the browser implementation.
+The mounted native editor receipts below record coverage separately for each
+host and provider. Full editor workflow coverage remains open.
 
 The Rust-backed Simple Browser textarea uses the existing workspace language
 session for occurrence highlights. In a mounted Chromium replay with
@@ -5909,6 +5909,23 @@ and the editor kept focus and bounds. See
 `target/issue137-rust-genuine-tsx.log`.
 
 ### Completion and call hints in the native desktop editors
+
+Mounted KDE passed the 40 controlled provider routes. Native keys supplied
+32 language-specific triggers and eight Ctrl+Space requests. Tab accepted
+the completion at the expected caret. Undo restored the typed prefix and
+caret, and Redo restored the accepted text and caret. The pane bounds,
+viewport position and file bytes stayed in place. The CSS case accepted
+`azure` at UTF-16 offset 20 and returned to offset 17 on Undo. C accepted
+`priceCents` after `->` at offset 92. Both Less `@accent` and SCSS `$accent`
+landed at offset 38. See `target/issue137-kde-routed/receipt.json`.
+
+In the first CSS replay, the provider offered `azure` at draft revision 4
+while the workspace still held the selection from revision 2. Rapid key
+input had queued cursor events before their source deliveries. Queuing a view
+reading after each delivery lets it report the latest acknowledged source.
+Stale view readings still fail the snapshot check. The completed matrix
+observed the current native selection for every prefix. Windows still needs
+a mounted routing replay.
 
 Standalone Qt and WinForms source panes request providers from the workspace
 after delivering the native edit. The local popup follows the caret and

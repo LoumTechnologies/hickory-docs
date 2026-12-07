@@ -273,6 +273,10 @@ private:
             if (pane == panes.end() || pane->editor != editor) return;
             pane->delivered = std::shared_ptr<HickEditorSnapshot>(std::move(edit.result));
             const auto base = pane->revision++;
+            // Cursor signals may run ahead of the delivered draft during a
+            // key burst. Recheck the view now that this source is available
+            // to the workspace so the final selection is published as well.
+            queueSelection(id, editor);
             if (edit.batch.empty()) {
                 emit sourceEdited(id, base, double(edit.replaced.start), double(edit.replaced.end), edit.inserted);
                 reportCaret(id, *pane, edit.keyboard ? QStringLiteral("typed") : QStringLiteral("caret"), edit.inserted);
