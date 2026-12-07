@@ -5348,16 +5348,10 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
     if workflow in COMPLETION_WORKFLOWS:
         routed = load_script('test-source-completion-browser')
         folder = workspace.parent
-        if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
-            languages = ('python',) if workflow == 'completion-selection' else None
-            cases, servers, _ = routed.routed_fixtures(workspace, folder, languages=languages)
-            if workflow == 'completion-selection':
-                cases['python']['alternateLabels'] = ['pricePerItem', 'priceBeforeTax', 'priceAfterTax', 'priceDisplay']
-                cases['python']['deferredDocumentation'] = {
-                    'priceBeforeTax': 'Price before tax is applied.', 'priceCents': 'Unit price in cents.',
-                }
-                cases['python']['heldDocumentation'] = 'priceBeforeTax'
-                (folder/'routes.json').write_text(json.dumps(cases))
+        if workflow == 'completion-selection':
+            cases, servers, _ = routed.completion_selection_fixtures(workspace, folder)
+        elif workflow in CONTROLLED_COMPLETION_WORKFLOWS:
+            cases, servers, _ = routed.routed_fixtures(workspace, folder)
         else:
             cases, servers, providers = routed.installed_completion_fixtures(
                 workspace, folder, completion_languages,
@@ -5757,9 +5751,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
                     if workflow == 'completion-selection':
-                        replies = [event['documentation_returned'] for event in wire if 'documentation_returned' in event]
-                        assert replies[:2] == ['priceCents', 'priceBeforeTax'], replies
-                        payload['documentation_reply_order'] = replies
+                        payload['documentation_reply_order'] = routed.verify_documentation_reply_order(wire)
                         payload['mounted_popup_navigation_verified'] = True
                 if workflow == 'proposal-save':
                     payload['saved_namespace_restored'] = True

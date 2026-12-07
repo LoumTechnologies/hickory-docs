@@ -270,6 +270,7 @@ extension MacCaretCompletionTests {
         let prefix: String
         let trigger: String
         let anchor: Int
+        let alternateLabels: [String]?
     }
 
     func testLiveRoutedCompletions() async throws {
@@ -279,7 +280,9 @@ extension MacCaretCompletionTests {
               let output = environment["HICKORY_MAC_ROUTED_RECEIPT"] else {
             throw XCTSkip("Run the routed completion fixture with --mac-routed.")
         }
-        let cases = try JSONDecoder().decode([String: RoutedCase].self, from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let profiles = URL(fileURLWithPath: input)
+        let cases = try JSONDecoder().decode([String: RoutedCase].self, from: Data(contentsOf: profiles))
+        let release = profiles.deletingLastPathComponent().appendingPathComponent("routed-release")
         let engine = try Engine(address: origin)
         let files = try await engine.files().tree
         let rust = environment["HICKORY_RUST_EDITOR"] == "1"
@@ -303,7 +306,7 @@ extension MacCaretCompletionTests {
                 let file = try XCTUnwrap(findFile(fixture.path, in: files), fixture.path)
                 receipts[language] = try await replayRoutedCompletion(fixture, file: file, language: language,
                                                                       engine: engine, window: window,
-                                                                      rust: rust, installed: installed)
+                                                                      rust: rust, installed: installed, release: release)
             } catch {
                 receipts[language] = ["error": error.localizedDescription]
                 XCTFail("\(language): \(error.localizedDescription)")
@@ -313,7 +316,8 @@ extension MacCaretCompletionTests {
     }
 
     private func replayRoutedCompletion(_ fixture: RoutedCase, file: FileNode, language: String,
-                                        engine: Engine, window: NSWindow, rust: Bool, installed: Bool) async throws -> [String: Any] {
+                                        engine: Engine, window: NSWindow, rust: Bool, installed: Bool,
+                                        release: URL) async throws -> [String: Any] {
         func require(_ condition: Bool, _ message: String) throws {
             if !condition { throw EngineError(message: message) }
         }
@@ -382,7 +386,8 @@ extension MacCaretCompletionTests {
         let viewport = scroll.contentView.bounds
         func offered() -> Bool {
             guard let item = popup.offers.first else { return false }
-            return item.label.trimmingCharacters(in: .whitespaces) == fixture.label &&
+            let first = fixture.alternateLabels?.first ?? fixture.label
+            return item.label.trimmingCharacters(in: .whitespaces) == first &&
                 (installed || item.detail == "Controlled " + language)
         }
         func triggerOffered() -> Bool { installed ? !popup.offers.isEmpty : offered() }
@@ -402,6 +407,42 @@ extension MacCaretCompletionTests {
         await settle { offered() && popup.offers.first?.selection == prefixCaret }
         try require(offered() && popup.offers.first?.selection == prefixCaret,
                     "The provider did not offer the current prefix: \(service.caretCompletionMessage)")
+        var documentation: String?
+        if let alternateLabels = fixture.alternateLabels {
+            func moveDown() throws {
+                try require(popup.route(try key("\u{F701}", code: 125)), "The popup did not handle Down.")
+                try require(buffer.text == typed && input.selectedRange() == prefixCaret,
+                            "Moving through offers changed source or the caret.")
+            }
+            func waitForPhase(_ phase: String) async throws {
+                let path = release.appendingPathExtension(phase).path
+                await settle { FileManager.default.fileExists(atPath: path) }
+                try require(FileManager.default.fileExists(atPath: path), "The provider did not reach documentation phase \(phase).")
+            }
+            func capture(_ name: String) async throws {
+                try await Task.sleep(for: .milliseconds(180))
+                scroll.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(scroll.bitmapImageRepForCachingDisplay(in: scroll.bounds))
+                scroll.cacheDisplay(in: scroll.bounds, to: bitmap)
+                let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                try png.write(to: release.deletingLastPathComponent().appendingPathComponent(name))
+            }
+            try require(popup.selectedDocumentation == "Documentation for pricePerItem.", "Inline documentation was missing.")
+            try moveDown()
+            try await waitForPhase("held")
+            for _ in alternateLabels.dropFirst() { try moveDown() }
+            try await waitForPhase("selected")
+            await settle { popup.selectedDocumentation == "Unit price in cents." }
+            documentation = popup.selectedDocumentation
+            try require(documentation == "Unit price in cents.", "Deferred documentation did not arrive for the selected row.")
+            try await capture("completion-selected.png")
+            try Data().write(to: release, options: .atomic)
+            try await waitForPhase("finished")
+            try await capture("completion-after-late-reply.png")
+            try require(popup.selectedDocumentation == documentation && popup.offers.indices.contains(popup.selected) &&
+                        popup.offers[popup.selected].label == fixture.label,
+                        "A late documentation reply changed the current offer.")
+        }
         try require(popup.route(try key("\t", code: 48)), "Tab did not accept the provider offer.")
         let completedCaret = NSRange(location: end, length: 0)
         await settle { buffer.text == fixture.source && input.selectedRange() == completedCaret }
@@ -416,6 +457,7 @@ extension MacCaretCompletionTests {
         var receipt: [String: Any] = ["typed": typed, "accepted": buffer.text, "selection": [end, end],
                                       "viewport": [viewport.width, viewport.height],
                                       "scroll": [viewport.minX, viewport.minY]]
+        if let documentation { receipt["selectedDocumentation"] = documentation }
         let callFixture: (arguments: String, parameters: [String])?
         switch language {
         case "python": callFixture = ("1, ", ["amount: int", "currency: str"])

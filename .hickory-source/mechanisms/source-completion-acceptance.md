@@ -1400,6 +1400,10 @@ The shared provider trace forwards JSON-RPC bytes and records the selected
 method. Match each member to the child, file, trigger and typed caret before
 crediting a mounted acceptance. The C# fixture builds its own .NET 10 project
 before either host opens it.
+Use `--mac-completion-selection` or `--mac-rust-completion-selection` for
+the shared held-documentation fixture. The AppKit window checks the selected
+documentation before and after the older reply and then applies the offer.
+Set `HICKORY_MAC_COMPLETION_ARTIFACTS` to keep the two mounted captures.
 
 Use `--android-routed` or `--android-rust-routed`
 with the matching app installed in an owned emulator. Set
@@ -1450,6 +1454,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -1682,6 +1687,23 @@ def routed_fixtures(root, folder, *, languages=None):
     return cases, servers, events
 
 
+def completion_selection_fixtures(root, folder):
+    cases, servers, events = routed_fixtures(root, folder, languages=("python",))
+    cases["python"].update({
+        "alternateLabels": ["pricePerItem", "priceBeforeTax", "priceAfterTax", "priceDisplay"],
+        "deferredDocumentation": {"priceBeforeTax": "Price before tax is applied.", "priceCents": "Unit price in cents."},
+        "heldDocumentation": "priceBeforeTax",
+    })
+    (folder / "routes.json").write_text(json.dumps(cases))
+    return cases, servers, events
+
+
+def verify_documentation_reply_order(observed):
+    replies = [event["documentation_returned"] for event in observed if "documentation_returned" in event]
+    assert replies[:2] == ["priceCents", "priceBeforeTax"], replies
+    return replies
+
+
 def verify_routed_receipt(root, language, case, observed):
     opened = [event for event in observed if event.get("route_open") == language]
     offered = [event for event in observed if event.get("route_completion") == language]
@@ -1728,11 +1750,19 @@ def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installe
                             "opened": verify_routed_receipt(root, language, case, observed)}
             else:
                 provider = {"provider": check_installed_completion(root, language, case, installed[language])}
+            if "heldDocumentation" in case:
+                provider["documentationReplyOrder"] = verify_documentation_reply_order(observed)
             print(json.dumps({"language": language, "host": host, **provider,
                               "trigger": case["trigger"] or "Complete", **receipt}), flush=True)
         except (AssertionError, KeyError, OSError) as error:
             failed.append(language)
             print(json.dumps({"language": language, "host": host, "error": str(error)}), flush=True)
+    artifacts = os.environ.get("HICKORY_MAC_COMPLETION_ARTIFACTS")
+    if artifacts and any("heldDocumentation" in case for case in cases.values()):
+        destination = Path(artifacts)
+        destination.mkdir(parents=True, exist_ok=True)
+        for image in folder.glob("completion-*.png"):
+            shutil.copyfile(image, destination / image.name)
     assert completed.returncode == 0 and not failed, f"Unverified {host} completions: " + ", ".join(failed)
 
 
@@ -2272,9 +2302,11 @@ def main():
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
         rust_routed = "--rust-routed" in sys.argv
-        mac_installed = "--mac-installed" in sys.argv or "--mac-rust-installed" in sys.argv
-        mac_rust_routed = "--mac-rust-routed" in sys.argv or "--mac-rust-installed" in sys.argv
-        mac_routed = mac_installed or mac_rust_routed or "--mac-routed" in sys.argv
+        mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
+        mac_selection = any(option in sys.argv for option in ("--mac-completion-selection", "--mac-rust-completion-selection"))
+        mac_rust_routed = any(option in sys.argv for option in
+                             ("--mac-rust-routed", "--mac-rust-installed", "--mac-rust-completion-selection"))
+        mac_routed = mac_installed or mac_selection or mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
         android_languages = {"python": "python", "tsx": "typescriptreact", "swift": "swift", "cpp": "cpp", "csharp": "csharp"}
         android_providers = {
@@ -2292,7 +2324,9 @@ def main():
         installed_provider = None
         mac_providers = None
         events = None
-        if mac_installed:
+        if mac_selection:
+            cases, servers, events = completion_selection_fixtures(root, folder)
+        elif mac_installed:
             cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)
         elif android_language:
             cases, servers, events, installed_provider = installed_member_fixture(root, folder, android_language)

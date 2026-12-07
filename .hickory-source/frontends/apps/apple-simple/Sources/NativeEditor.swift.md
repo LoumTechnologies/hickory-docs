@@ -8162,6 +8162,12 @@ existing draft-history checks. Retire a reply when its source, selection,
 provider, focus or popup request changes. Keep signature help in its own
 presentation so an opening parenthesis can show its arguments.
 
+A deferred documentation reply belongs to one selected row in one AppKit
+popup. Cancel the old preview when selection changes or the popup closes.
+Only the current row's documentation affects the popup's height. A preview
+reads the held provider item and leaves the independently guarded acceptance
+path intact.
+
 <ui:copy id="simple-mac-caret-language">
 #if os(macOS)
 /// The provider and guarded edits are shared by both Mac editor surfaces.
@@ -8173,6 +8179,8 @@ presentation so an opening parenthesis can show its arguments.
     private var observers: [NSObjectProtocol] = []
     private var work: Task<Void, Never>?
     private var callWork: Task<Void, Never>?
+    private var documentationWork: Task<Void, Never>?
+    private var resolvedDocumentation: String?
     private var request = UUID()
     private var accepting = false
     private var heldPunctuation: (String, NativeCompletion)?
@@ -8225,6 +8233,7 @@ presentation so an opening parenthesis can show its arguments.
     deinit {
         work?.cancel()
         callWork?.cancel()
+        documentationWork?.cancel()
         if let monitor { NSEvent.removeMonitor(monitor) }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
@@ -8253,6 +8262,9 @@ presentation so an opening parenthesis can show its arguments.
         work = nil
         callWork?.cancel()
         callWork = nil
+        documentationWork?.cancel()
+        documentationWork = nil
+        resolvedDocumentation = nil
         pending = nil
         heldPunctuation = nil
         offering = false
@@ -8304,8 +8316,12 @@ presentation so an opening parenthesis can show its arguments.
         if modifiers.isEmpty && offering && !offers.isEmpty && host?.isHidden == false {
             switch key {
             case 125, 126:
-                selected = (selected + (key == 125 ? 1 : -1) + offers.count) % offers.count
-                render()
+                let next = (selected + (key == 125 ? 1 : -1) + offers.count) % offers.count
+                if next != selected {
+                    selected = next
+                    requestSelectedDocumentation()
+                    render()
+                }
                 return true
             case 36, 48, 76:
                 accept(selected, insertAtCaret: key != 48)
@@ -8390,6 +8406,37 @@ presentation so an opening parenthesis can show its arguments.
             self.selected = 0
             if self.offers.isEmpty && !explicit && !self.showingSignature { self.dismiss(); return }
             self.hint = self.offers.isEmpty ? language.caretCompletionMessage : nil
+            self.requestSelectedDocumentation()
+            self.render()
+        }
+    }
+
+    var selectedDocumentation: String? {
+        guard let buffer, offers.indices.contains(selected) else { return nil }
+        let offer = offers[selected]
+        guard offer.sourceIdentity == buffer.sourceEditIdentity,
+              offer.selectionIdentity == buffer.selectionIdentity else { return nil }
+        return offer.documentation ?? resolvedDocumentation
+    }
+
+    private func requestSelectedDocumentation() {
+        documentationWork?.cancel()
+        documentationWork = nil
+        resolvedDocumentation = nil
+        guard let buffer, let language = buffer.language, offers.indices.contains(selected) else { return }
+        let offer = offers[selected]
+        guard offer.documentation == nil, offer.canResolveDocumentation else { return }
+        let ticket = request
+        let row = selected
+        documentationWork = Task { [weak self, weak buffer, weak language] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard self?.request == ticket, self?.selected == row, let language,
+                  let documentation = await language.resolveCompletionDocumentation(offer),
+                  !Task.isCancelled, let self, let buffer, self.request == ticket,
+                  self.selected == row, self.focused, buffer.language === language,
+                  offer.sourceIdentity == buffer.sourceEditIdentity,
+                  offer.selectionIdentity == buffer.selectionIdentity else { return }
+            self.resolvedDocumentation = documentation
             self.render()
         }
     }
@@ -8464,8 +8511,7 @@ presentation so an opening parenthesis can show its arguments.
         if host.superview == nil { scroll.addSubview(host, positioned: .above, relativeTo: scroll.contentView) }
         guard let frame = popupFrame() else { host.isHidden = true; return }
         let highlighted = selected
-        let raw = offers.indices.contains(highlighted) ? offers[highlighted].original?["documentation"] : nil
-        let documentation = raw as? String ?? (raw as? [String: Any])?["value"] as? String
+        let documentation = selectedDocumentation
         let reserved = (documentation?.isEmpty == false ? 42 : 0) + (signature == nil ? 0 : 48)
         let visibleRows = max(1, (Int(frame.height) - 6 - reserved) / 24)
         let start = max(0, highlighted - visibleRows + 1)
@@ -8528,7 +8574,7 @@ presentation so an opening parenthesis can show its arguments.
         guard rect.height > 0 else { return nil }
         let caret = scroll.convert(window.convertFromScreen(rect), from: nil)
         let viewport = scroll.convert(scroll.contentView.bounds, from: scroll.contentView)
-        let notes = offers.indices.contains(selected) && offers[selected].original?["documentation"] != nil ? 42 : 0
+        let notes = selectedDocumentation == nil ? 0 : 42
         let rows = offers.isEmpty && hint != nil ? 44 : min(8, offers.count) * 24 + 6 + notes
         let height = CGFloat(rows + (signature == nil ? 0 : 48))
         let size = CGSize(width: 326, height: height)

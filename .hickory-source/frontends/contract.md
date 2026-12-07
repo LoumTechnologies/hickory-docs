@@ -6108,6 +6108,16 @@ to `currency: str` at offsets 158 and 161. SourceKit-LSP moved from
 and viewport through both positions. See `stock-signatures.log` and
 `rust-signatures.log` in the same directory.
 
+Both AppKit editors resolve deferred documentation for the highlighted member.
+The controlled replay held `priceBeforeTax` and moved the highlight to
+`priceCents`. When the older reply arrived, the popup still showed `priceCents`
+and “Unit price in cents.” The two captures in each editor are byte-identical.
+Tab accepted the current member at UTF-16 offset 37. Undo and Redo restored
+the exact drafts and carets while focus, viewport, scroll and saved bytes stayed
+unchanged. Replay with `--mac-completion-selection` or
+`--mac-rust-completion-selection`. See the captures and receipts under
+`target/issue137-appkit-lazy-docs-stock/` and `target/issue137-appkit-lazy-docs-rust/`.
+
 ### Completion routing in the mounted iOS editors
 
 The UIKit and Rust-backed UIKit editors each passed all 40 controlled
