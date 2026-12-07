@@ -9,6 +9,7 @@ const pageErrors = [];
 const debugWire=[];
 const behaviorRequests=[];
 const proposalReports=[];
+const routedRustPages = new WeakSet();
 const lines = createInterface({ input: process.stdin });
 async function menu(name, action) {
   await page.locator("nav").getByText(name, { exact: true }).click();
@@ -3139,6 +3140,122 @@ try {
           else if(!request.keepSelection){await page.keyboard.press(process.platform==="darwin"?"Meta+ArrowUp":"Control+Home");for(let count=0;count<request.offset;count++)await page.keyboard.press("ArrowRight");}
           await page.keyboard.press("Control+Space");
           const choices=page.locator(".cm-tooltip-autocomplete li");await choices.first().waitFor({timeout:1500}).catch(()=>{});value=await choices.allTextContents();break;
+        }
+        case "routed-language-completion": {
+          const { path, trigger, label, prefix, detail, rust } = request;
+          const url = new URL(request.url);
+          if (rust) {
+            url.searchParams.set("source-editor", "rust");
+            if (!routedRustPages.has(page)) {
+              await observeRustEditor();
+              routedRustPages.add(page);
+            }
+          } else url.searchParams.set("path", path);
+          const content = rust
+            ? page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"))
+            : editor(path);
+          let declared = false;
+          let narrowed = false;
+          function observe(socket) {
+            const requests = new Map();
+            const decode = data => typeof data !== "string" && data[0] === 2 ? JSON.parse(data.subarray(1).toString()) : null;
+            socket.on("framesent", ({ payload }) => {
+              const frame = decode(payload);
+              if (["hick/completion", "textDocument/completion"].includes(frame?.method)) {
+                requests.set(frame.id, frame.params.position);
+              }
+            });
+            socket.on("framereceived", ({ payload }) => {
+              const frame = decode(payload);
+              if (!frame) return;
+              if (frame.method === "hick/serverCapabilities" &&
+                frame.params?.capabilities?.completionProvider?.triggerCharacters?.includes(trigger.at(-1))) declared = true;
+              const position = requests.get(frame.id);
+              if (!position) return;
+              requests.delete(frame.id);
+              const items = Array.isArray(frame.result) ? frame.result : frame.result?.items;
+              if (position.line === request.line && position.character === request.character + prefix.length &&
+                items?.some(item => item.label === label && item.detail === detail)) narrowed = true;
+            });
+          }
+          page.on("websocket", observe);
+          try {
+            await page.goto(url.href);
+            if (rust) {
+              await page.waitForFunction(() => window.rustEditorInstantiated === true);
+              await page.getByRole("button", { name: path, exact: true }).click();
+            }
+            await content.waitFor();
+            if (trigger) await expect.poll(() => declared, { timeout: 12_000 }).toBe(true);
+            await content.focus();
+            const original = await content.elementHandle();
+            const state = () => content.evaluate((node, sourceEditor) => {
+              const view = sourceEditor ? null : node.cmTile.root.view;
+              const viewport = view?.scrollDOM ?? node.closest(".rust-editor");
+              return {
+                source: view ? view.state.doc.toString() : node.value,
+                selection: view ? [view.state.selection.main.anchor, view.state.selection.main.head]
+                  : [node.selectionStart, node.selectionEnd],
+                viewport: [viewport.clientWidth, viewport.clientHeight],
+                scroll: [viewport.scrollLeft, viewport.scrollTop],
+                focus: node.ownerDocument.activeElement === node,
+              };
+            }, rust);
+            const before = await state();
+            expect(before.source).toBe(request.source);
+            const start = request.anchor, end = start + label.length;
+            expect(before.source.slice(start, end)).toBe(label);
+            const from = start - trigger.length;
+            const typed = before.source.slice(0, start) + prefix + before.source.slice(end);
+            const caret = start + prefix.length;
+            await content.evaluate((node, { rust, anchor, head }) => {
+              if (rust) {
+                node.setSelectionRange(anchor, head);
+                node.dispatchEvent(new Event("select"));
+              } else node.cmTile.root.view.dispatch({ selection: { anchor, head } });
+            }, { rust, anchor: from, head: end });
+            await expect.poll(async () => (await state()).selection).toEqual([from, end]);
+            const choices = page.getByRole("option");
+            const option = choices.filter({ hasText: detail }).first();
+            if (trigger) {
+              await page.keyboard.type(trigger);
+              await expect(option).toBeVisible({ timeout: 8_000 });
+            }
+            await page.keyboard.type(prefix);
+            await expect.poll(async () => (await state()).source).toBe(typed);
+            if (!trigger) {
+              await page.keyboard.press("Escape");
+              await expect.poll(async () => {
+                await page.keyboard.press("Control+Space");
+                return option.waitFor({ timeout: 1_000 }).then(() => true, () => false);
+              }, { timeout: 10_000 }).toBe(true);
+            }
+            await expect.poll(() => narrowed, { timeout: 8_000 }).toBe(true);
+            await expect(option).toBeVisible();
+            const [target, current] = await choices.evaluateAll((rows, detail) => [
+              rows.findIndex(row => row.textContent.includes(detail)),
+              rows.findIndex(row => row.getAttribute("aria-selected") === "true"),
+            ], detail);
+            expect(target).toBeGreaterThanOrEqual(0);
+            expect(current).toBeGreaterThanOrEqual(0);
+            for (let step = current; step !== target; step += Math.sign(target - current)) {
+              await page.keyboard.press(target > current ? "ArrowDown" : "ArrowUp");
+            }
+            await expect(option).toHaveAttribute("aria-selected", "true");
+            await page.keyboard.press("Tab");
+            const accepted = { ...before, selection: [end, end] };
+            await expect.poll(state).toEqual(accepted);
+            const mod = process.platform === "darwin" ? "Meta" : "Control";
+            await page.keyboard.press(mod + "+z");
+            await expect.poll(state).toEqual({ ...before, source: typed, selection: [caret, caret] });
+            await page.keyboard.press(mod + "+Shift+z");
+            await expect.poll(state).toEqual(accepted);
+            expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
+            value = { before: before.source, typed, accepted };
+          } finally {
+            page.off("websocket", observe);
+          }
+          break;
         }
         case "member-and-call-completion": {
           const content = editor(request.path);

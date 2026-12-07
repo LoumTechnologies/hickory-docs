@@ -1376,6 +1376,15 @@ Then run `python3 scripts/test-source-completion-browser.py --snippet-group`
 to check two ordinal expansions, one shared import, linked typing and
 restored fields through the existing popup and the controlled child.
 
+Use `--routed` or `--rust-routed` to run a language-specific completion
+on every currently routed language in the two Simple Browser editors.
+The fixture table must agree with the generated inventory. A child
+reports the language identifier it received and the prefix observed on
+the wire. The browser then checks Tab acceptance, exact Undo and Redo,
+editor identity and viewport. The Python driver compares saved bytes.
+This test uses a controlled reply, so it cannot establish the analysis
+capabilities of an installed language server.
+
 <ui:copy id="source-completion-browser-engine-witness">
 """Exercise the completion popup through the actual engine and child providers."""
 import importlib.util
@@ -1461,6 +1470,108 @@ int main() { return Prices::priceCents; }
         subprocess.run(["swift", "build", "--package-path", str(root), "--scratch-path", str(root.parent / "swift-build")],
                        check=True, timeout=120)
     return sources, servers
+
+
+ROUTED_CASES = {
+    "bats": ("smoke.bats", '@test "message" {\n  run echo ready\n}\n', "echo", ""),
+    "c": ("reader.c", "struct Book { int priceCents; };\nint read_price(struct Book *book) { return book->priceCents; }\n", "priceCents", "->"),
+    "cpp": ("prices.cpp", "namespace Prices { int cents = 42; }\nint price() { return Prices::cents; }\n", "cents", "::"),
+    "csharp": ("Reader.cs", "Console.WriteLine(book.PriceCents);\n", "PriceCents", "."),
+    "css": ("badge.css", ".badge { color:azure; }\n", "azure", ":"),
+    "dart": ("reader.dart", "int readPrice(Book book) => book.priceCents;\n", "priceCents", "."),
+    "dockerfile": ("Dockerfile", "FROM alpine:3\nWORKDIR /app\n", "WORKDIR", ""),
+    "elixir": ("reader.ex", "defmodule Reader do\n  def first(items), do: Enum.at(items, 0)\nend\n", "at", "."),
+    "fsharp": ("Reader.fs", "module Reader\nlet prices = List.map ((*) 2) [1; 2]\n", "map", "."),
+    "go": ("reader.go", 'package reader\nimport "fmt"\nfunc show() { fmt.Println("ready") }\n', "Println", "."),
+    "groovy": ("reader.groovy", 'def name = "Hickory"\nprintln name.toUpperCase()\n', "toUpperCase", "."),
+    "haskell": ("Reader.hs", 'module Reader where\nname = take 4 "Hickory"\n', "take", ""),
+    "html": ("reader.html", "<main><article>Ready</article></main>\n", "article", "<"),
+    "java": ("Reader.java", 'class Reader { void run() { System.out.println("ready"); } }\n', "println", "."),
+    "javascript": ("reader.js", "const names = words.map(word => word.trim());\n", "trim", "."),
+    "javascriptreact": ("reader.jsx", "const view = <PriceBadge />;\n", "PriceBadge", "<"),
+    "json": ("settings.json", '{"ready":true}\n', "true", ":"),
+    "kotlin": ("Reader.kt", "fun readPrice(book: Book) = book.priceCents\n", "priceCents", "."),
+    "less": ("reader.less", "@accent: #036;\n.badge { color: @accent; }\n", "accent", "@"),
+    "lua": ("reader.lua", "local count = math.floor(4.2)\n", "floor", "."),
+    "markdown": ("README.md", "# Reader\n\nSee the [guide](guide.md).\n", "guide.md", ""),
+    "nix": ("reader.nix", "{ inherit (builtins) attrNames; }\n", "attrNames", ""),
+    "php": ("reader.php", "<?php\nfunction readPrice($book) { return $book->priceCents; }\n", "priceCents", "->"),
+    "python": ("reader.py", "book = Book()\nprice = book.priceCents\n", "priceCents", "."),
+    "r": ("reader.r", "answer <- stats::median(c(3, 4, 9))\n", "median", "::"),
+    "ruby": ("reader.rb", "message = words.join(', ')\n", "join", "."),
+    "rust": ("reader.rs", "fn price() -> u32 { Prices::DEFAULT_CENTS }\n", "DEFAULT_CENTS", "::"),
+    "scala": ("Reader.scala", "val names = items.map(_.name)\n", "name", "."),
+    "scss": ("reader.scss", "$accent: #036;\n.badge { color: $accent; }\n", "accent", "$"),
+    "shellscript": ("reader.sh", 'printf "%s\\n" "$HOME"\n', "HOME", "$"),
+    "sql": ("reader.sql", "SELECT price_cents FROM books WHERE id = 42;\n", "WHERE", ""),
+    "swift": ("Reader.swift", "let price: Int = book.priceCents\n", "priceCents", "."),
+    "terraform": ("main.tf", 'variable "price" { default = 42 }\noutput "price" { value = var.price }\n', "price", "."),
+    "toml": ("reader.toml", '[package]\nname = "reader"\nversion = "0.1.0"\n', "version", ""),
+    "typescript": ("reader.ts", "const price: number = book.priceCents;\n", "priceCents", "."),
+    "typescriptreact": ("reader.tsx", "export const view = <PriceBadge />;\n", "PriceBadge", "<"),
+    "vb": ("Reader.vb", "Module Reader\n  Sub Main()\n    Console.WriteLine(42)\n  End Sub\nEnd Module\n", "WriteLine", "."),
+    "xml": ("reader.xml", "<book><price>42</price></book>\n", "price", "<"),
+    "yaml": ("reader.yaml", "book:\n  price_cents: 42\n  available: true\n", "available", ""),
+    "zig": ("reader.zig", 'const std = @import("std");\nconst maximum = std.math.maxInt(u32);\n', "maxInt", "."),
+}
+
+
+def routed_fixtures(root, folder):
+    generated = (ROOT / "apps/web/src/editor/generated/languages.ts").read_text()
+    names = generated.split("export const ROUTED_LANGUAGE_IDS:", 1)[1].split("];", 1)[0]
+    routed = set(re.findall(r'"([a-z]+)"', names))
+    assert set(ROUTED_CASES) == routed, (routed - ROUTED_CASES.keys(), ROUTED_CASES.keys() - routed)
+    selected = os.environ.get("HICKORY_SIMPLE_TEST_ROUTED_IDS")
+    requested = set(selected.split(",")) if selected else routed
+    assert requested <= routed, requested - routed
+    cases = {}
+    for language in sorted(requested):
+        path, source, label, trigger = ROUTED_CASES[language]
+        before, match, _ = source.rpartition(label)
+        # Closing names and repeated declarations can share the same spelling.
+        if trigger and not before.endswith(trigger):
+            index = source.index(trigger + label) + len(trigger)
+            before, match = source[:index], label
+        assert match == label and before.endswith(trigger), (language, before)
+        cases[language] = {
+            "path": path, "source": source, "label": label, "trigger": trigger,
+            "prefix": label[:min(2, len(label) - 1)], "anchor": len(before.encode("utf-16-le")) // 2,
+            "line": before.count("\n"), "character": len(before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2,
+        }
+        (root / path).write_bytes(source.encode())
+    profiles = folder / "routes.json"
+    profiles.write_text(json.dumps(cases))
+    events = folder / "routes.jsonl"
+    provider = ROOT / "scripts/controlled-action-provider.py"
+    servers = {language: {"command": [sys.executable, str(provider), language, str(events),
+                                       str(folder / "unused-release"), str(profiles)]} for language in cases}
+    return cases, servers, events
+
+
+def routed_acceptance(driver, root, cases, events, *, rust):
+    failed = []
+    for language, case in cases.items():
+        offset = events.stat().st_size if events.exists() else 0
+        try:
+            receipt = driver.act("routed-language-completion", url=driver.url, rust=rust,
+                                 detail="Controlled " + language, **case)
+            with events.open() as wire:
+                wire.seek(offset)
+                observed = [json.loads(line) for line in wire]
+            opened = [event for event in observed if event.get("route_open") == language]
+            offered = [event for event in observed if event.get("route_completion") == language]
+            assert opened and all(event["languageId"] == language for event in opened), opened
+            assert any(event["prefix"] == case["prefix"] for event in offered), offered
+            if case["trigger"]:
+                assert any(event["context"].get("triggerCharacter") == case["trigger"][-1]
+                           for event in offered if event["context"]), offered
+            assert (root / case["path"]).read_bytes() == case["source"].encode()
+            print(json.dumps({"language": language, "rust": rust, "provider": "controlled child LSP",
+                              "trigger": case["trigger"] or "Control+Space", "opened": opened, **receipt}), flush=True)
+        except (AssertionError, OSError) as error:
+            failed.append(language)
+            print(json.dumps({"language": language, "rust": rust, "error": str(error)}), flush=True)
+    assert not failed, "Unverified routed completions: " + ", ".join(failed)
 
 
 def member_acceptance(driver, root, saved):
@@ -1587,9 +1698,13 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
+        rust_routed = "--rust-routed" in sys.argv
+        routed = rust_routed or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
-        if members:
+        if routed:
+            cases, servers, events = routed_fixtures(root, folder)
+        elif members:
             saved, servers = member_fixtures(root, members)
         elif typescript:
             path = TYPESCRIPT_PATH
@@ -1625,7 +1740,10 @@ book
             ui=f"http://127.0.0.1:{port}"
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
-            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not (members or rust_snippet or rust_python))
+            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not (members or rust_snippet or rust_python or routed))
+            if routed:
+                routed_acceptance(driver, root, cases, events, rust=rust_routed)
+                return
             if members:
                 member_acceptance(driver, root, saved)
                 return

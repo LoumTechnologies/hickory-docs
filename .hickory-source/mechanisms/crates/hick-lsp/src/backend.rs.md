@@ -3561,6 +3561,12 @@ impl LanguageServer for HickBackend {
                         "'".into(),
                         "/".into(),
                         "<".into(),
+                        // The client first sees the workspace capability.
+                        // Forward these characters only when the active child
+                        // declares them in its own completion capability.
+                        ">".into(),
+                        "@".into(),
+                        "$".into(),
                     ]),
                     // Documentation and full text edits arrive on resolve; a
                     // client that is not told we resolve never asks.

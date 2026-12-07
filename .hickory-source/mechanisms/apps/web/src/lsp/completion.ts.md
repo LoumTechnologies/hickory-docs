@@ -334,6 +334,12 @@ single result after its providers settle.
 
 An optional source-editor adapter prepares rich choices without changing projection-editor behavior. Its source-bound results are queried again after typing rather than reused through validFor. Project-only suggestions retain their ordinary word reuse.
 
+A provider can start its insertion after a sigil that the local identifier
+scanner includes. For a same-line edit that starts within the current word,
+match the provider's filter text against the suffix it actually replaces.
+The source adapter still checks the complete edit and current revision before
+anything is applied. Choices without that range keep ordinary word matching.
+
 <storycode:copy id="f-4123a128ce4a-completionSource">
 type CompletionOptions = {
   lsp?: {
@@ -377,7 +383,10 @@ export function completionSource(options: CompletionOptions): CompletionSource {
     const completions: Completion[] = [];
     for (const item of lspItems) {
       seen.add(item.label);
-      if (!completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label)) continue;
+      const matches = options.lspItem
+        ? providerCompletionMatches(item, word.text, position)
+        : completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label);
+      if (!matches) continue;
       completions.push(options.lspItem?.(item, context, word.from) ?? lspCompletion(item));
     }
     for (const suggestion of projectItems) {
@@ -391,6 +400,14 @@ export function completionSource(options: CompletionOptions): CompletionSource {
     if (lspItems.length && !options.project) return { from: word.from, options: completions, filter: false };
     return { from: word.from, options: completions, validFor: /^[A-Za-z0-9_]*$/ };
   };
+}
+
+export function providerCompletionMatches(item: CompletionItem, word: string, caret: LspPosition | null | undefined): boolean {
+  const edit = item.textEdit as { insert?: { start: LspPosition }; range?: { start: LspPosition } } | undefined;
+  const start = (edit?.insert ?? edit?.range)?.start;
+  const trim = caret && start?.line === caret.line ? start.character - (caret.character - word.length) : 0;
+  const prefix = Number.isSafeInteger(trim) && trim > 0 && trim <= word.length ? word.slice(trim) : word;
+  return completionMatches(prefix, typeof item.filterText === "string" ? item.filterText : item.label);
 }
 
 export function completionMatches(prefix: string, label: string): boolean {
@@ -649,6 +666,20 @@ describe('source-bound Unicode and provider trigger contexts',()=>{
  it('does not return the tail of a truncated long identifier as a replacement range',()=>{expect(wordBefore(contextAt('a'.repeat(500),500,true))).toBeNull();});
  it('queries at an empty explicit cursor with standard invoked context',async()=>{const calls:unknown[][]=[];const client={completion:async(...args:unknown[])=>{calls.push(args);return[{label:'available'}]},serverCapabilities:null} as never;const result=await completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:()=>({line:0,character:0})}})(contextAt('',0,true));expect(result?.from).toBe(0);expect(result?.options[0].label).toBe('available');expect(calls).toEqual([['hick:///a.ts',{line:0,character:0},{triggerKind:1}]]);});
  it('uses only the producing provider advertised trigger characters',async()=>{const calls:unknown[][]=[];const client={completion:async(...args:unknown[])=>{calls.push(args);return[{label:'member'}]},serverCapabilities:{completionProvider:{triggerCharacters:['.']}}} as never;const source=completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:(offset)=>({line:0,character:offset})}});expect((await source(contextAt('obj.',4)))?.from).toBe(4);expect(calls[0]).toEqual(['hick:///a.ts',{line:0,character:4},{triggerKind:2,triggerCharacter:'.'}]);expect(await source(contextAt('obj:',4))).toBeNull();expect(calls).toHaveLength(1);});
+ it('can filter after a sigil when the edit excludes it', async () => {
+  const client = { serverCapabilities: { completionProvider: { triggerCharacters: ['$'] } },
+   completion: async (_: string, end: { line: number; character: number }) => [
+    { label: 'accent', textEdit: { newText: 'accent', range: { start: { line: 0, character: 1 }, end } } },
+    { label: 'active', textEdit: { newText: 'active', range: { start: { line: 0, character: 0 }, end } } },
+   ],
+  } as never;
+  const source = completionSource({
+   lsp: { client, uri: 'hick:///style.scss', positionAt: character => ({ line: 0, character }) },
+   lspItem: item => ({ label: item.label }),
+  });
+  expect((await source(contextAt('$', 1)))?.options.map(item => item.label)).toEqual(['accent']);
+  expect((await source(contextAt('$ac', 3)))?.options.map(item => item.label)).toEqual(['accent']);
+ });
  it('retains the captured trigger while capability data changes and drops retired contexts',async()=>{let release!:(items:{label:string}[])=>void;const calls:unknown[][]=[];const capabilities={completionProvider:{triggerCharacters:['.']}};const client={completion:(...args:unknown[])=>{calls.push(args);return new Promise<{label:string}[]>(resolve=>{release=resolve})},get serverCapabilities(){return capabilities}} as never;const context=contextAt('obj.',4),pending=completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:()=>({line:0,character:4})}})(context);capabilities.completionProvider.triggerCharacters=[':'];Object.defineProperty(context,'aborted',{value:true});release([{label:'retired'}]);expect(await pending).toBeNull();expect(calls[0][2]).toEqual({triggerKind:2,triggerCharacter:'.'});});
 });
 </storycode:copy>

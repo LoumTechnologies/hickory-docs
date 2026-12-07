@@ -5796,6 +5796,25 @@ The browser displayed the signature with its default first-argument emphasis.
 Replay with `python3 scripts/test-source-completion-browser.py` and the
 `--swift-cpp`, `--tsx`, `--css` or `--csharp` option.
 
+### Completion routing across the current language inventory
+
+The mounted Chromium replay passed for all 40 routed language IDs in both
+Simple Browser editors. Each controlled child recorded the expected LSP
+language ID, received the typed prefix and supplied the selected completion.
+Each editor passed 32 automatic trigger cases and eight Ctrl-Space cases.
+Tab, Undo and Redo retained exact draft text and selections, editor identity,
+viewport and scroll. The standalone workspace files kept their saved bytes.
+
+The workspace now advertises `>`, `@` and `$`, while the engine checks the
+active child's individual trigger declaration. C completed after `->`, Less
+after `@`, and SCSS and shell after `$`. An edit starting after `$` matches
+the provider's token while preserving the sigil. In both editors the SCSS
+fixture accepted `$accent` at UTF-16 offset 38, and the shell fixture accepted
+`$HOME` at 20. Replay with `--routed` and `--rust-routed`. Receipts are in
+`target/issue137-routed-receipt-cm.log` and `target/issue137-routed-receipt-rust.log`.
+The controlled replies establish routing and completion interaction. Installed
+provider analysis and additional hosts require their own observations.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

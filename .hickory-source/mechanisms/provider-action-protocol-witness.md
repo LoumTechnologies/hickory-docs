@@ -9,15 +9,23 @@ These controlled child providers test protocol behavior, not Python or TypeScrip
 
 Speak actual Content-Length LSP framing and retain separate original values for actions, types and completions. Capability declarations distinguish lazy Python from eager TypeScript behavior; event and gate files live outside the source workspace.
 
+The routed-language replay supplies a fixture profile per child. Record the
+language identifier that actually arrived with the open document, and offer
+the fixture token only at its authored line and prefix. This exercises
+the engine's real routing without treating a controlled reply as language
+analysis.
+
 <ui:copy id="controlled-action-provider">
 """Controlled child LSP for routing/opaque-action tests, not language semantics."""
 import json
 import os
+from pathlib import Path
 import sys
 import threading
 import time
 language,events=sys.argv[1:3]
 gate=sys.argv[3] if len(sys.argv)>3 else events+".release"
+route = json.loads(Path(sys.argv[4]).read_text())[language] if len(sys.argv) > 4 else None
 output_lock=threading.Lock()
 documents={}
 issued={}
@@ -30,6 +38,28 @@ def event(value):
     descriptor=os.open(events,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
     try:os.write(descriptor,(json.dumps(value)+"\n").encode())
     finally:os.close(descriptor)
+
+def routed_completion(params):
+    uri = params["textDocument"]["uri"]
+    position = params["position"]
+    line = position["line"]
+    start = route["character"]
+    end = position["character"]
+    prefix = route["label"][:end - start]
+    rows = documents.get(uri, "").split("\n")
+    if line != route["line"] or line >= len(rows) or end < start:
+        return []
+    actual = rows[line].encode("utf-16-le")[2 * start:2 * end].decode("utf-16-le", errors="replace")
+    if actual != prefix or not uri.endswith("/" + route["path"]):
+        return []
+    event({"route_completion": language, "uri": uri, "position": position, "prefix": actual,
+           "context": params.get("context")})
+    return [{
+        "label": route["label"], "detail": "Controlled " + language,
+        "textEdit": {"range": {"start": {"line": line, "character": start}, "end": position},
+                     "newText": route["label"]},
+    }]
+
 while True:
     headers={}
     while True:
@@ -38,11 +68,23 @@ while True:
         if line in (b"\r\n",b"\n"):break
         key,value=line.decode().split(":",1);headers[key.lower()]=value.strip()
     message=json.loads(sys.stdin.buffer.read(int(headers["content-length"])));method=message.get("method");params=message.get("params",{});identity=message.get("id")
-    if method=="textDocument/didOpen":documents[params["textDocument"]["uri"]]=params["textDocument"]["text"];continue
+    if method == "textDocument/didOpen":
+        document = params["textDocument"]
+        documents[document["uri"]] = document["text"]
+        if route is not None:
+            event({"route_open": language, "uri": document["uri"], "languageId": document["languageId"]})
+        continue
     if method=="textDocument/didChange":documents[params["textDocument"]["uri"]]=params["contentChanges"][-1]["text"];continue
     if method=="exit":sys.exit(0)
     if identity is None:continue
-    if method=="initialize":result={"capabilities":{"textDocumentSync":1,"documentSymbolProvider":True,"typeHierarchyProvider":True,"completionProvider":{"resolveProvider":language=="python","triggerCharacters":["."]},"codeActionProvider":{"resolveProvider":language=="python"}}}
+    if method == "initialize" and route is not None:
+        trigger = route["trigger"]
+        result = {"capabilities": {
+            "textDocumentSync": 1, "completionProvider": {"triggerCharacters": [trigger[-1]] if trigger else []},
+        }}
+    elif method == "textDocument/completion" and route is not None:
+        result = routed_completion(params)
+    elif method=="initialize":result={"capabilities":{"textDocumentSync":1,"documentSymbolProvider":True,"typeHierarchyProvider":True,"completionProvider":{"resolveProvider":language=="python","triggerCharacters":["."]},"codeActionProvider":{"resolveProvider":language=="python"}}}
 </ui:copy>
 
 ## Witness standards-expanded completion items

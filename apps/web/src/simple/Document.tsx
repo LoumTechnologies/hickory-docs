@@ -1860,7 +1860,7 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
         }
         if (!valid()) return;
         const choices = supplied.filter(item => typeof item?.label === "string" &&
-          completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label)).slice(0, 160);
+          providerCompletionMatches(item, word.text, position)).slice(0, 160);
         const rect = surface.caretRect(caret);
         if (!choices.length || !rect) { current = undefined; return; }
         options = { choices, index: 0, rect, above: false, accept: (index, insert, punctuation) => {
@@ -3234,7 +3234,7 @@ import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel
 import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
 import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
-import { completionMatches, completionPresentation, completions, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
+import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
 import { planCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";

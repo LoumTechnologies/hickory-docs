@@ -282,7 +282,10 @@ export function completionSource(options: CompletionOptions): CompletionSource {
     const completions: Completion[] = [];
     for (const item of lspItems) {
       seen.add(item.label);
-      if (!completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label)) continue;
+      const matches = options.lspItem
+        ? providerCompletionMatches(item, word.text, position)
+        : completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label);
+      if (!matches) continue;
       completions.push(options.lspItem?.(item, context, word.from) ?? lspCompletion(item));
     }
     for (const suggestion of projectItems) {
@@ -296,6 +299,14 @@ export function completionSource(options: CompletionOptions): CompletionSource {
     if (lspItems.length && !options.project) return { from: word.from, options: completions, filter: false };
     return { from: word.from, options: completions, validFor: /^[A-Za-z0-9_]*$/ };
   };
+}
+
+export function providerCompletionMatches(item: CompletionItem, word: string, caret: LspPosition | null | undefined): boolean {
+  const edit = item.textEdit as { insert?: { start: LspPosition }; range?: { start: LspPosition } } | undefined;
+  const start = (edit?.insert ?? edit?.range)?.start;
+  const trim = caret && start?.line === caret.line ? start.character - (caret.character - word.length) : 0;
+  const prefix = Number.isSafeInteger(trim) && trim > 0 && trim <= word.length ? word.slice(trim) : word;
+  return completionMatches(prefix, typeof item.filterText === "string" ? item.filterText : item.label);
 }
 
 export function completionMatches(prefix: string, label: string): boolean {

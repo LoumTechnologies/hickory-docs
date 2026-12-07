@@ -136,5 +136,19 @@ describe('source-bound Unicode and provider trigger contexts',()=>{
  it('does not return the tail of a truncated long identifier as a replacement range',()=>{expect(wordBefore(contextAt('a'.repeat(500),500,true))).toBeNull();});
  it('queries at an empty explicit cursor with standard invoked context',async()=>{const calls:unknown[][]=[];const client={completion:async(...args:unknown[])=>{calls.push(args);return[{label:'available'}]},serverCapabilities:null} as never;const result=await completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:()=>({line:0,character:0})}})(contextAt('',0,true));expect(result?.from).toBe(0);expect(result?.options[0].label).toBe('available');expect(calls).toEqual([['hick:///a.ts',{line:0,character:0},{triggerKind:1}]]);});
  it('uses only the producing provider advertised trigger characters',async()=>{const calls:unknown[][]=[];const client={completion:async(...args:unknown[])=>{calls.push(args);return[{label:'member'}]},serverCapabilities:{completionProvider:{triggerCharacters:['.']}}} as never;const source=completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:(offset)=>({line:0,character:offset})}});expect((await source(contextAt('obj.',4)))?.from).toBe(4);expect(calls[0]).toEqual(['hick:///a.ts',{line:0,character:4},{triggerKind:2,triggerCharacter:'.'}]);expect(await source(contextAt('obj:',4))).toBeNull();expect(calls).toHaveLength(1);});
+ it('can filter after a sigil when the edit excludes it', async () => {
+  const client = { serverCapabilities: { completionProvider: { triggerCharacters: ['$'] } },
+   completion: async (_: string, end: { line: number; character: number }) => [
+    { label: 'accent', textEdit: { newText: 'accent', range: { start: { line: 0, character: 1 }, end } } },
+    { label: 'active', textEdit: { newText: 'active', range: { start: { line: 0, character: 0 }, end } } },
+   ],
+  } as never;
+  const source = completionSource({
+   lsp: { client, uri: 'hick:///style.scss', positionAt: character => ({ line: 0, character }) },
+   lspItem: item => ({ label: item.label }),
+  });
+  expect((await source(contextAt('$', 1)))?.options.map(item => item.label)).toEqual(['accent']);
+  expect((await source(contextAt('$ac', 3)))?.options.map(item => item.label)).toEqual(['accent']);
+ });
  it('retains the captured trigger while capability data changes and drops retired contexts',async()=>{let release!:(items:{label:string}[])=>void;const calls:unknown[][]=[];const capabilities={completionProvider:{triggerCharacters:['.']}};const client={completion:(...args:unknown[])=>{calls.push(args);return new Promise<{label:string}[]>(resolve=>{release=resolve})},get serverCapabilities(){return capabilities}} as never;const context=contextAt('obj.',4),pending=completionSource({lsp:{client,uri:'hick:///a.ts',positionAt:()=>({line:0,character:4})}})(context);capabilities.completionProvider.triggerCharacters=[':'];Object.defineProperty(context,'aborted',{value:true});release([{label:'retired'}]);expect(await pending).toBeNull();expect(calls[0][2]).toEqual({triggerKind:2,triggerCharacter:'.'});});
 });
