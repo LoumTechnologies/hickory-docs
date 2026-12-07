@@ -498,7 +498,7 @@ private class RustCaretLanguage(private val buffer: DocumentBuffer, private val 
         val anchor = rect ?: return
         Popup(offset = IntOffset(anchor.left, anchor.bottom), onDismissRequest = ::dismiss,
             properties = PopupProperties(focusable = false)) {
-            NativeCaretCompletionRows(items, selected, hint) { choose(view, it) }
+            NativeCaretCompletionRows(items, selected, hint, service) { choose(view, it) }
         }
     }
 }

@@ -1429,7 +1429,8 @@ Use `--android-python` or `--android-rust-python` with
 script. This replay checks a genuine class member and the `pC`
 abbreviation through the mounted editor. It records the provider launch,
 then checks the accepted text and native history. Type the first call
-argument and wait for the signature popup at the next argument. Set
+argument and wait for the signature popup at the next argument, with the
+caret before the automatically paired closer. Set
 `HICKORY_ANDROID_TEST_ARTIFACTS` to retain the frame for visual inspection.
 Use `--android-tsx` or `--android-rust-tsx` with
 `HICKORY_SIMPLE_TEST_TYPESCRIPT_PROVIDER` set to TypeScript Language
@@ -1444,6 +1445,13 @@ the wire. The browser then checks Tab acceptance, exact Undo and Redo,
 editor identity and viewport. The Python driver compares saved bytes.
 This test uses a controlled reply, so it cannot establish the analysis
 capabilities of an installed language server.
+
+Use `--android-completion-selection` or `--android-rust-completion-selection`
+to replay deferred documentation. Physical arrow events select the held
+row, then wrap to the target offer. The target documentation must expand
+the popup while the earlier reply is pending. Compare the on-screen popup
+pixels after the obsolete reply arrives, then accept by Tab and check native
+Undo and Redo with the same source and caret assertions as the other routes.
 
 <ui:copy id="source-completion-browser-engine-witness">
 """Exercise the completion popup through the actual engine and child providers."""
@@ -2117,7 +2125,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
     def observed():
         return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
 
-    def popup_frame(expected=True, *, timeout=12):
+    def popup_frame(expected=True, *, timeout=12, taller_than=0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             windows = shell("dumpsys", "window", "windows").decode()
@@ -2127,14 +2135,68 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                     continue
                 frame = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", window)
                 if frame:
-                    if expected:
-                        return tuple(map(int, frame.groups()))
+                    bounds = tuple(map(int, frame.groups()))
+                    if expected and bounds[3] - bounds[1] > taller_than:
+                        return bounds
                     break
             else:
                 if not expected:
                     return None
             time.sleep(.15)
         raise AssertionError("The completion popup did not " + ("open" if expected else "dismiss"))
+
+    def replay_selected_documentation(initial_popup):
+        gate = root.parent / "routed-release"
+
+        def await_gate(stage):
+            marker = gate.with_suffix("." + stage)
+            deadline = time.monotonic() + 7
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert marker.exists(), (stage, observed())
+
+        def pixels(frame):
+            # API 36 screencap returns an RGBA8888 display buffer with a 16-byte header.
+            from struct import unpack_from
+
+            raw = device("exec-out", "screencap")
+            width, height, format, _ = unpack_from("<4I", raw)
+            left, top, right, bottom = frame
+            assert format == 1 and len(raw) == 16 + 4 * width * height
+            assert 0 <= left < right <= width and 0 <= top < bottom <= height
+            return b"".join(raw[16 + 4 * (y * width + left):16 + 4 * (y * width + right)]
+                            for y in range(top, bottom))
+
+        def save(stage):
+            if folder := os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS"):
+                destination = Path(folder)
+                destination.mkdir(parents=True, exist_ok=True)
+                variant = "rust" if rust else "compose"
+                (destination / f"{variant}-completion-{stage}.png").write_bytes(device("exec-out", "screencap", "-p"))
+
+        keys("KEYCODE_DPAD_DOWN")
+        await_gate("held")
+        height = initial_popup[3] - initial_popup[1]
+        deadline = time.monotonic() + 3
+        held = popup_frame()
+        while held[3] - held[1] >= height and time.monotonic() < deadline:
+            time.sleep(.05)
+            held = popup_frame()
+        held_height = held[3] - held[1]
+        assert held_height < height, (initial_popup, held)
+        keys("KEYCODE_DPAD_UP", 2)  # Wrap past the first offer to priceCents.
+        await_gate("selected")
+        selected = popup_frame(taller_than=held_height)
+        time.sleep(.2)
+        selected_pixels = pixels(selected)
+        gate.touch()
+        await_gate("finished")
+        time.sleep(.4)
+        assert popup_frame() == selected
+        assert pixels(selected) == selected_pixels, "The late reply changed the selected popup."
+        save("after-late-reply")
+        return {"documentation_reply_order": verify_documentation_reply_order(observed()),
+                "held_popup": held, "selected_popup": selected, "late_reply_left_popup_intact": True}
 
     def await_editor_window_focus():
         deadline = time.monotonic() + 10
@@ -2193,6 +2255,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             await_offer(language, prefix, since=offset)
             await_editor_window_focus()
             popup = popup_frame()
+        documentation = replay_selected_documentation(popup) if "heldDocumentation" in case else {}
         key = "KEYCODE_TAB" if trigger else "KEYCODE_ENTER"
         keys(key)
         after = visible(source, row, column + len(label))
@@ -2207,17 +2270,20 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             assert events.read_text() == installed_provider["server"]
             assert (root / case["path"]).read_bytes() == source.encode()
             provider = {"provider": installed_provider}
-        print(json.dumps({"language": language, "rust": rust, "key": key, **provider,
+        print(json.dumps({"language": language, "rust": rust, "key": key, **provider, **documentation,
                           "typed": typed, "accepted": source, "selection": [end, end],
                           "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
         if installed_provider is not None and language == "python":
             call = "book.checkout(1, "
             keys("KEYCODE_DPAD_RIGHT", len(source) - end)
             shell("input", "text", call.replace(" ", "%s"))
-            visible(source + call, source.count("\n"), len(call))
+            draft = source + call + ")"
+            field = visible(draft, source.count("\n"), len(call))
+            assert field.get("focused") == "true" and field.get("bounds") == after.get("bounds")
+            caret = len(source) + len(call)
             frame = popup_frame()
             assert (root / case["path"]).read_bytes() == source.encode()
-            receipt = {"call": call, "signature_frame": frame}
+            receipt = {"call": call, "source": draft, "selection": [caret, caret], "signature_frame": frame}
             artifacts = os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS")
             if artifacts:
                 folder = Path(artifacts)
@@ -2316,15 +2382,17 @@ def main():
         android_language, android_rust_provider = next(
             (provider for option, provider in android_providers.items() if option in sys.argv), (None, False)
         )
-        android_rust_routed = android_rust_provider or "--android-rust-routed" in sys.argv
-        android_routed = bool(android_language) or android_rust_routed or "--android-routed" in sys.argv
+        android_rust_selection = "--android-rust-completion-selection" in sys.argv
+        android_selection = android_rust_selection or "--android-completion-selection" in sys.argv
+        android_rust_routed = android_rust_provider or android_rust_selection or "--android-rust-routed" in sys.argv
+        android_routed = bool(android_language) or android_selection or android_rust_routed or "--android-routed" in sys.argv
         routed = android_routed or mac_routed or root_routed or rust_routed or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         installed_provider = None
         mac_providers = None
         events = None
-        if mac_selection:
+        if mac_selection or android_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:
             cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)

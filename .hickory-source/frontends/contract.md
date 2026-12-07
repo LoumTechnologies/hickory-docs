@@ -6280,6 +6280,16 @@ column 23. After `amount: 1, ` it emphasized `currency: String` at column 34.
 The caret stayed before the tracked closer. See the `compose-swift-signature-*.png`
 and `rust-swift-signature-*.png` captures in the same receipt directory.
 
+The Compose and Rust-backed Android popups read deferred documentation for
+the selected offer. In both mounted API 36 replays, the provider held
+`priceBeforeTax` and returned “Unit price in cents.” for `priceCents` first.
+The popup grew to show that text. Releasing the older reply left the popup
+pixels identical. Tab replaced `book.pr` with `book.priceCents` at UTF-16
+offset 37. Undo returned to offset 29 with the original prefix, and Redo
+restored the accepted text. The editor kept focus and bounds, and the saved
+bytes stayed unchanged. The receipts and screenshots are under
+`target/issue137-android-deferred-docs/`.
+
 ### Completion and call hints in the native desktop editors
 
 Mounted KDE passed the 40 controlled provider routes. Native keys supplied

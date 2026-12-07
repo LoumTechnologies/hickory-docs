@@ -1063,7 +1063,11 @@ the existing selection-editing dialog, including linked template input, so the
 first source lines and their accessibility bounds stay visible.
 
 The Compose and Rust editors render the same completion rows and documentation.
-Keep provider order when moving the selected row. Decode the last committed
+Keep provider order when moving the selected row. Read inline documentation
+immediately. When the selected row has deferred documentation, launch a
+request scoped to that row and provider. A move, dismissal or changed provider
+retires the effect and its result. The popup can grow while the editor keeps
+native focus and its existing caret anchor. Decode the last committed
 character for a trigger so a coalesced insertion such as `->` can use the
 provider's `>` trigger. Read ordinary identifier input through the same
 completion service.
@@ -1109,8 +1113,20 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     activeOffers: List<NativeLanguageCompletion>,
     completionRow: Int,
     callHint: NativeCallHint?,
+    language: NativeLanguage?,
     chooseCompletion: (NativeLanguageCompletion) -> Unit,
 ) {
+    val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
+    val offer = activeOffers.getOrNull(row)
+    val provider = language?.caretProviderVersion
+    var documentation by remember(language, provider, offer) {
+        mutableStateOf(offer?.original?.let(::nativeCompletionDocumentation))
+    }
+    LaunchedEffect(language, provider, offer) {
+        if (documentation == null && language != null && offer != null) {
+            documentation = language.resolveCompletionDocumentation(offer)
+        }
+    }
     Surface(tonalElevation = 6.dp, shadowElevation = 4.dp, modifier = Modifier.width(280.dp).semantics { contentDescription = "Language suggestions at caret" }) {
         Column(Modifier.padding(4.dp)) {
             callHint?.let { hint ->
@@ -1120,7 +1136,6 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                 }
                 Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
             }
-            val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
             if (activeOffers.isNotEmpty()) {
                 val rows = androidx.compose.foundation.lazy.rememberLazyListState()
                 LaunchedEffect(row) {
@@ -1139,10 +1154,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     }
                 }
             }
-            activeOffers.getOrNull(row)?.original?.opt("documentation")?.let { raw ->
-                val notes = raw as? String ?: (raw as? JSONObject)?.optString("value")
-                if (!notes.isNullOrBlank()) Text(notes, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3)
-            }
+            documentation?.let { Text(it, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3) }
         }
     }
 }
@@ -1914,7 +1926,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     offset = offset, onDismissRequest = { completionInput = null },
                     properties = androidx.compose.ui.window.PopupProperties(focusable = false),
                 ) {
-                    NativeCaretCompletionRows(activeOffers, completionRow, callHint) { chooseCompletion(it) }
+                    NativeCaretCompletionRows(activeOffers, completionRow, callHint, service) { chooseCompletion(it) }
                 }
             }
             // Values were evaluated in this stopped frame. Keep them out of

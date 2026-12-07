@@ -954,8 +954,20 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     activeOffers: List<NativeLanguageCompletion>,
     completionRow: Int,
     callHint: NativeCallHint?,
+    language: NativeLanguage?,
     chooseCompletion: (NativeLanguageCompletion) -> Unit,
 ) {
+    val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
+    val offer = activeOffers.getOrNull(row)
+    val provider = language?.caretProviderVersion
+    var documentation by remember(language, provider, offer) {
+        mutableStateOf(offer?.original?.let(::nativeCompletionDocumentation))
+    }
+    LaunchedEffect(language, provider, offer) {
+        if (documentation == null && language != null && offer != null) {
+            documentation = language.resolveCompletionDocumentation(offer)
+        }
+    }
     Surface(tonalElevation = 6.dp, shadowElevation = 4.dp, modifier = Modifier.width(280.dp).semantics { contentDescription = "Language suggestions at caret" }) {
         Column(Modifier.padding(4.dp)) {
             callHint?.let { hint ->
@@ -965,7 +977,6 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                 }
                 Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
             }
-            val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
             if (activeOffers.isNotEmpty()) {
                 val rows = androidx.compose.foundation.lazy.rememberLazyListState()
                 LaunchedEffect(row) {
@@ -984,10 +995,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     }
                 }
             }
-            activeOffers.getOrNull(row)?.original?.opt("documentation")?.let { raw ->
-                val notes = raw as? String ?: (raw as? JSONObject)?.optString("value")
-                if (!notes.isNullOrBlank()) Text(notes, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3)
-            }
+            documentation?.let { Text(it, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3) }
         }
     }
 }
@@ -1759,7 +1767,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     offset = offset, onDismissRequest = { completionInput = null },
                     properties = androidx.compose.ui.window.PopupProperties(focusable = false),
                 ) {
-                    NativeCaretCompletionRows(activeOffers, completionRow, callHint) { chooseCompletion(it) }
+                    NativeCaretCompletionRows(activeOffers, completionRow, callHint, service) { chooseCompletion(it) }
                 }
             }
             // Values were evaluated in this stopped frame. Keep them out of

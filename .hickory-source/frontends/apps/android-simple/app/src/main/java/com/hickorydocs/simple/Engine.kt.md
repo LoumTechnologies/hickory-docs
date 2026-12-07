@@ -2163,6 +2163,12 @@ private fun matchesNativeCompletion(prefix: String, label: String): Boolean {
     return index == prefix.length
 }
 data class NativeLanguageDiagnostic(val message: String, val from: Int?, val to: Int?, val severity: Int = 1, val location: SemanticLocation? = null)
+internal fun nativeCompletionDocumentation(item: JSONObject): String? {
+    val raw = item.opt("documentation")
+    return (raw as? String ?: (raw as? JSONObject)?.opt("value") as? String)
+        ?.takeUnless(String::isBlank)
+}
+
 data class NativeLanguageCompletion(val label: String, val detail: String, val edit: NativeSourceEdit, val source: String, val selection: androidx.compose.ui.text.TextRange,val original:JSONObject?=null,val sourceRevision:Long?=null,val group:NativeCompletionGroupCapture?=null)
 data class NativeCompletionGroupCapture(val ranges:List<NativeSourceEdit>,val revision:Long,val file:FileNode,val epoch:Int,val snippetIntent:Int)
 
@@ -2664,6 +2670,11 @@ status. An unsupported ordinary selection count still needs its own message.
 
 Retain each offered provider item and its source/selection. Resolve before planning, keep a latest acceptance identity and reject changed source, selection, provider, saving or permissions. Dismissal retires pending acceptance. Commit the complete source/import edit and resulting selection through the existing editor batch boundary; no command or save is executed. Source-local legacy suggestions retain their guarded eager path.
 
+Use the same held-item request to read deferred documentation. Check the
+selected offer against the live source, provider and suggestion set before
+and after the request. The preview reads only documentation from the reply.
+Acceptance still resolves its own edit and negotiates any snippet context.
+
 A multi-caret choice captures the logical roster when the popup receives
 the primary offer. Resolve the exact matching offer at each peer's head.
 Every token must be distinct and bound to the same source hash and
@@ -2683,12 +2694,40 @@ the completion format on its first reply.
     private var acceptingCompletion=0
     private var completionPending=false
     fun cancelCompletion(){acceptingCompletion++;if(completionPending)completionNotice="Completion cancelled.";completionPending=false}
+    private suspend fun requestResolvedCompletion(item: JSONObject): JSONObject {
+        val result = request("completionItem/resolve", JSONObject(item.toString()).put("textDocument", doc()))
+        check(result is JSONObject && result.opt("label") is String) {
+            "Provider did not resolve this completion. Request again."
+        }
+        return result
+    }
+
+    internal suspend fun resolveCompletionDocumentation(offer: NativeLanguageCompletion): String? {
+        val item = offer.original ?: return null
+        if (item.optJSONObject("data")?.opt("hickory_can_resolve") != true) return null
+        val owner = buffer.file
+        val provider = caretProviderVersion
+        val query = completion
+        fun current() = opened && buffer.file === owner && caretProviderVersion == provider &&
+            completion == query && suggestions.any { it === offer } && canAcceptCompletion(offer)
+        if (!current()) return null
+        val resolved = try {
+            requestResolvedCompletion(item)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        if (!current() || resolved.opt("label") != offer.label) return null
+        return nativeCompletionDocumentation(resolved)
+    }
+
     suspend fun resolveCompletion(item:JSONObject):JSONObject {
         if(item.isNull("data"))return item
         check(opened&&!buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted){"Choose writable source with a connected language provider."}
         sync();val source=buffer.text;val selection=buffer.state.selection;val identity=epoch;val revision=buffer.sourceRevision;val acceptance=acceptingCompletion;val owner=buffer.file
         fun current()=opened&&epoch==identity&&acceptingCompletion==acceptance&&buffer.file===owner&&buffer.sourceRevision==revision&&!buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted&&languageURI(buffer.file.path)==uri&&buffer.text==source&&buffer.state.selection==selection
-        return resolveSnippetCompletion(item,source,selection.min,selection.max,::current,request={item->val result=request("completionItem/resolve",JSONObject(item.toString()).put("textDocument",doc()));check(result is JSONObject&&result.opt("label") is String){"Provider did not resolve this completion. Request again."};result},clipboard=engine.snippetClipboardReader)
+        return resolveSnippetCompletion(item,source,selection.min,selection.max,::current,request=::requestResolvedCompletion,clipboard=engine.snippetClipboardReader)
     }
     internal fun canAcceptCompletion(item:NativeLanguageCompletion):Boolean {
         val group=item.group
