@@ -1577,6 +1577,20 @@ import CryptoKit
         }
         return id
     }
+    // UIKit's bounded editor owns its own undo stack. Give each native batch
+    // the same bounded context storage used by Cocoa history.
+    static func onReplay<Context>(
+        before: Context, after: Context, cost: (Context) -> Int,
+        restore: @escaping (Context) -> Void, discard: @escaping () -> Void
+    ) -> (Bool) -> Void {
+        let undo = hold(before, cost: cost(before), restore: restore)
+        let redo = hold(after, cost: cost(after), restore: restore)
+        return { forward in
+            if let entry = contexts[forward ? redo : undo] { entry.restore() }
+            else { discard() }
+        }
+    }
+
     private var retirementObservers:[ObjectIdentifier:NSObjectProtocol]=[:]
     private func retire(_ manager:UndoManager) {
         guard manager.isUndoing || manager.isRedoing else{manager.removeAllActions();return}

@@ -287,6 +287,21 @@ fn completion_items(value: &mut Value) -> Result<&mut Vec<Value>> {
     }
     Ok(items)
 }
+fn completion_sort_text(item: &Value) -> Option<&str> {
+    item.get("sortText").and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+fn rank_completion_items(items: &mut [Value]) {
+    if items.iter().any(|item| completion_sort_text(item).is_some()) {
+        fn key(item: &Value) -> &str {
+            completion_sort_text(item)
+                .or_else(|| item.get("label").and_then(Value::as_str))
+                .unwrap_or_default()
+        }
+        items.sort_by(|left, right| key(left).cmp(key(right)));
+    }
+}
+
 fn map_completion_item(
     original: &Value,
     primary: &Url,
@@ -512,6 +527,7 @@ impl HickBackend {
         // Ordinary items and opaque deferred items need no snippet compilation.
         // Only legacy inline snippets are admitted before their edits reach an older host.
         if !programs.contains(&3){let mut admission_budget=crate::snippet::SnippetExpansionBudget::default();let mut syntax_bytes=0usize;let mut allowed=Vec::with_capacity(items.len());for item in items.iter(){let keep=if let Some(syntax)=completion_snippet_syntax(item)?{syntax_bytes=syntax_bytes.checked_add(syntax.len()).filter(|n|*n<=1_048_576).ok_or_else(||completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))?;{let result=crate::snippet::requested_variables_with_programs_and_budget(syntax,&programs,&mut admission_budget);if admission_budget.exhausted(){return Err(completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))};result.is_ok()}}else{true};if keep{allowed.push(item.clone())}};*items=allowed;}
+        rank_completion_items(items);
         let originals = items.clone();
         let mapped = originals
             .iter()
@@ -726,6 +742,27 @@ mod tests {
         assert!(completion_query_context(Some(context(99, ".")), &declared).is_err());
         assert!(completion_query_context(None, &declared).unwrap().is_none());
     }
+    #[test]
+    fn completion_ranking_uses_sort_text_and_retains_equal_import_candidates() {
+        let candidates = vec![
+            json!({"label":"Duration","sortText":"2","detail":"from library"}),
+            json!({"label":"Duration","sortText":"1","detail":"from project"}),
+            json!({"label":"Duration","sortText":"1","detail":"from workspace"}),
+            json!({"label":"0default","detail":"fallback label"}),
+        ];
+        let mut ranked = candidates.clone();
+        rank_completion_items(&mut ranked);
+        assert_eq!(
+            ranked,
+            vec![candidates[3].clone(), candidates[1].clone(), candidates[2].clone(), candidates[0].clone()]
+        );
+
+        let mut without_rank = vec![json!({"label":"z"}), json!({"label":"a","sortText":""})];
+        let original = without_rank.clone();
+        rank_completion_items(&mut without_rank);
+        assert_eq!(without_rank, original);
+    }
+
     #[test]
     fn completion_defaults_expand_before_retaining_the_provider_item() {
         let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":3}});

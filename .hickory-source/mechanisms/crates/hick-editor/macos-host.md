@@ -7576,6 +7576,12 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     /// Let the host handle a committed caret gesture after admission and before native insertion.
     public var prepareSourceInput: ((NSRange, String) -> String?)?
+    /// Called after native and marked input settle, while the retained source
+    /// still holds the bytes that preceded the edit.
+    public var handleCommittedSourceInput: ((NSRange, String, NSRange) -> Bool)?
+    public enum FieldCommand { case next, previous, finish }
+    public var fieldCommandsAvailable: (() -> Bool)?
+    public var handleFieldCommand: ((FieldCommand) -> Bool)?
     public var sourceForegroundColor: UIColor? { didSet { refreshStyles() } }
     public var sourceParagraphStyle: NSParagraphStyle? { didSet { refreshStyles() } }
 
@@ -7841,7 +7847,10 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     /// Commit source-relative ranges together, including matches outside the mounted text.
     @discardableResult
-    public func replaceBatch(_ edits: [EditorReplacement], in source: RustEditorSnapshot, selection: NSRange? = nil) -> Bool {
+    public func replaceBatch(
+        _ edits: [EditorReplacement], in source: RustEditorSnapshot, selection: NSRange? = nil,
+        onReplay: ((Bool) -> Void)? = nil
+    ) -> Bool {
         guard !installing, !input.hasMarkedInput, editingAllowed, source.matches(base), !edits.isEmpty else { return false }
         var forward: [EditorReplacement] = [], inverse: [EditorReplacement] = []
         var through = 0, shift = 0
@@ -7857,11 +7866,12 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
             inverse.append(EditorReplacement(range: start..<end, text: removed))
             shift = end - edit.range.upperBound
         }
-        guard let first = inverse.first else { return true }
+        guard let first = inverse.first else { return selection.map(showSelection) ?? true }
         let before = sourceSelection
         return commitBatch(forward, selecting: selection ?? NSRange(location: first.range.upperBound, length: 0),
                            advancePastCRLF: selection == nil) { after in
-            self.recordLocalHistory(.batch(SourceBatch(forward: forward, inverse: inverse, before: before, after: after)))
+            self.recordLocalHistory(.batch(SourceBatch(forward: forward, inverse: inverse, before: before, after: after,
+                                                      onReplay: onReplay)))
         }
     }
 
@@ -8583,6 +8593,9 @@ through the replica as single operations.
               input.text?.utf8.elementsEqual(text.utf8) == true else { return false }
         let start = origin + range.location
         let selection = NSRange(location: start + replacement.utf16.count, length: 0)
+        if handleCommittedSourceInput?(NSRange(location: start, length: range.length), replacement, selection) == true {
+            return true
+        }
         return replaceSource(start..<(start + range.length), in: base, with: replacement,
                              selection: selection, keepingViewport: false)
     }
@@ -8630,6 +8643,14 @@ through the replica as single operations.
 
         let edit = inputEdit(to: next, selection: selection)
         let end = edit.start + edit.removed.utf16.count
+        if handleCommittedSourceInput?(NSRange(location: edit.start, length: end - edit.start), edit.inserted, selection) == true {
+            // A refused linked edit also consumes the event. In that case
+            // the native text still shows the unadmitted single-field edit.
+            if input.text?.utf8.elementsEqual(text.utf8) != true {
+                installText(selection: sourceSelection)
+            }
+            return
+        }
         guard let update = document.replace(edit.start..<end, in: base, with: edit.inserted) else {
             installText(selection: sourceSelection)
             return
@@ -8698,6 +8719,7 @@ through the replica as single operations.
         let inverse: [EditorReplacement]
         let before: NSRange
         let after: NSRange
+        let onReplay: ((Bool) -> Void)?
     }
 
     private enum HistoryEdit {
@@ -8751,8 +8773,10 @@ through the replica as single operations.
             guard zip(edits, expected).allSatisfy({ edit, prior in
                 current.string(in: edit.range)?.utf8.elementsEqual(prior.text.utf8) == true
             }) else { return }
-            _ = commitBatch(edits, selecting: redo ? batch.after : batch.before) { _ in
+            if commitBatch(edits, selecting: redo ? batch.after : batch.before, record: { _ in
                 self.moveHistory(entry, redo: redo)
+            }) {
+                batch.onReplay?(redo)
             }
             return
         }
@@ -9078,6 +9102,21 @@ private final class RustEditorTextView: UITextView {
         surface.replaceLargeSelection(with: replacement)
     }
 
+    override var keyCommands: [UIKeyCommand]? {
+        guard !hasMarkedInput, surface?.fieldCommandsAvailable?() == true else { return super.keyCommands }
+        let commands = [
+            UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(nextField)),
+            UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(previousField)),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(finishFields)),
+        ]
+        for command in commands { command.wantsPriorityOverSystemBehavior = true }
+        return commands + (super.keyCommands ?? [])
+    }
+
+    @objc private func nextField() { if surface?.handleFieldCommand?(.next) != true { insertText("\t") } }
+    @objc private func previousField() { _ = surface?.handleFieldCommand?(.previous) }
+    @objc private func finishFields() { _ = surface?.handleFieldCommand?(.finish) }
+
     override func insertText(_ text: String) {
         if let surface, surface.hasLargeSelection { surface.replaceLargeSelection(with: text); return }
         guard revealInputSelection?() ?? false else { return }
@@ -9086,6 +9125,7 @@ private final class RustEditorTextView: UITextView {
             updateMarkedInput { super.insertText(text) }
             return
         }
+        if text == "\t", surface?.handleFieldCommand?(.next) == true { return }
         if surface?.handleOversizedInput(in: selectedRange, text: text) == true { return }
         // UIKeyInput can edit without calling the delegate's should-change method.
         activeInsertion = InputEdit(range: selectedRange, replacement: text)
@@ -9096,8 +9136,18 @@ private final class RustEditorTextView: UITextView {
     override func deleteBackward() {
         if let surface, surface.hasLargeSelection { surface.replaceLargeSelection(with: ""); return }
         guard revealInputSelection?() ?? false else { return }
-        if hasMarkedInput { updateMarkedInput { super.deleteBackward() } }
-        else { super.deleteBackward() }
+        if hasMarkedInput { updateMarkedInput { super.deleteBackward() }; return }
+        // When UIKit bypasses should-change, retain the actual deletion
+        // target. A diff alone can choose the wrong end of a repeated word.
+        let selected = selectedRange
+        let units = (text ?? "") as NSString
+        if selected.length > 0, NSMaxRange(selected) <= units.length {
+            activeInsertion = InputEdit(range: selected, replacement: "")
+        } else if selected.location > 0, selected.location <= units.length {
+            activeInsertion = InputEdit(range: units.rangeOfComposedCharacterSequence(at: selected.location - 1), replacement: "")
+        }
+        defer { activeInsertion = nil }
+        super.deleteBackward()
     }
 
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {

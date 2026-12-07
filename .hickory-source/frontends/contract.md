@@ -5582,6 +5582,18 @@ acceptance preserved focus and viewport. The Apple and Android draft
 witnesses check an opening parenthesis already present immediately before
 a linked field. Both iOS variants built for the arm64 simulator.
 
+### Linked fields in the Rust-backed iOS editor
+
+In mounted UIKit, a controlled completion replaced `va\n` with an import
+and `value(arg, arg)`. The first field was selected at UTF-16 offsets
+15–18. Undo returned to `va\n` at offset 2. Redo restored the field
+selection. Typing `cat` changed both fields together. The provisional marked
+text `候` left both fields at `cat` in the retained source. Committing `犬`
+changed both fields, and Undo and Redo restored the corresponding text and
+linked field state. After moving to the next field and back, typing `aaa` and
+deleting backward at offset 16 left `value(aa, aa)` with the caret at 15.
+The test observed editor focus and the unchanged saved baseline.
+
 ## Retained completion provider context
 
 Completion offers now use the same installed source/ownership revision model as actions and type relationships. Each token retains the actual producing child, original query cursor and standards-expanded provider item. List defaults materialize explicit edits and opaque data before retention; caller mutations cannot select another provider or alter its payload. Resolution handles eager providers without an unsupported RPC, retains complete import edits and refuses stale/foreign artifacts or late source changes. Only known edit fields are projected, so range-shaped opaque data remains untouched. Primary replacements must contain the original cursor on one line; exact source projection refuses edits crossing fragments or authored owners.

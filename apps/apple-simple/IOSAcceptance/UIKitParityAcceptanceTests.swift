@@ -2034,6 +2034,91 @@ extension UIKitParityAcceptanceTests {
         XCTAssertEqual(surface.topVisibleSourceOffset, top)
     }
 
+    func testMountedRustWorkspaceCompletionMirrorsLinkedFieldsAndRestoresHistory() async throws {
+        let source = "va\n"
+        let file = FileNode(name: "fields.py", path: "fields.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        buffer.usesMobileRustEditor = true
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        for _ in 0..<100 where buffer.mobileRustEditor?.surface.editor.window !== window {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let editor = surface.editor
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let caret = NSRange(location: 2, length: 0)
+        XCTAssertTrue(surface.showSelection(caret))
+        let zero = ["line": 0, "character": 0]
+        let item: [String: Any] = [
+            "label": "value", "insertTextFormat": 2, "insertText": "value(${1:arg}, $1) + ${2:tail}$0",
+            "additionalTextEdits": [["range": ["start": zero, "end": zero], "newText": "# import\n"]],
+        ]
+        let fields = [
+            SnippetField(index: 1, from: 6, to: 9, choices: [], id: 0),
+            SnippetField(index: 1, from: 11, to: 14, choices: [], id: 1),
+            SnippetField(index: 2, from: 18, to: 22, choices: [], id: 2),
+            SnippetField(index: 0, from: 22, to: 22, choices: [], id: 3),
+        ]
+        let expansion = CompletionExpansion(text: "value(arg, arg) + tail",
+            selection: CompletionSelection(from: 6, to: 9), fields: fields)
+        let draft = try planCompletion(languageURI(file.path), item: item, snapshot: SourceSnapshot(text: source, writable: true),
+            from: 0, to: caret.location, expansion: expansion)
+        let apply = try XCTUnwrap(buffer.applyCompletionDraft)
+        let initial = "# import\nvalue(arg, arg) + tail\n"
+        XCTAssertTrue(apply(draft, caret))
+        XCTAssertTrue(surface.snapshot.matchesText(initial))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 15, length: 3))
+        XCTAssertFalse(apply(draft, caret))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, caret)
+        XCTAssertFalse(buffer.snippets.isActive)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(initial))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 15, length: 3))
+        XCTAssertEqual(buffer.snippets.active?.active, 1)
+
+        editor.insertText("cat")
+        let typed = "# import\nvalue(cat, cat) + tail\n"
+        XCTAssertTrue(surface.snapshot.matchesText(typed))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 18, length: 0))
+        XCTAssertTrue(surface.showSelection(NSRange(location: 15, length: 3)))
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(surface.isComposingText)
+        XCTAssertTrue(surface.snapshot.matchesText(typed))
+        editor.setMarkedText("犬", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(surface.snapshot.matchesText(typed))
+        editor.unmarkText()
+        let committed = "# import\nvalue(犬, 犬) + tail\n"
+        XCTAssertTrue(surface.snapshot.matchesText(committed))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 16, length: 0))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(typed))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 15, length: 3))
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(committed))
+        XCTAssertEqual(buffer.snippets.active?.active, 1)
+
+        editor.insertText("\t")
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 23, length: 4))
+        XCTAssertEqual(buffer.snippets.active?.active, 2)
+        XCTAssertTrue(buffer.snippets.move(-1))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 15, length: 1))
+        editor.insertText("aaa")
+        XCTAssertTrue(surface.showSelection(NSRange(location: 16, length: 0)))
+        editor.deleteBackward()
+        XCTAssertTrue(surface.snapshot.matchesText("# import\nvalue(aa, aa) + tail\n"))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: 15, length: 0))
+        XCTAssertTrue(editor.isFirstResponder && editor.window === window)
+        XCTAssertEqual(buffer.base, source)
+    }
+
     func testMountedRustWorkspaceReplacesDistantFindMatchesInOneUndoStep() async throws {
         let head = String(repeating: "ordinary authored source\r\n", count: 2_500)
         let filler = String(repeating: "unchanged source stays readable during indexing\r\n", count: 620_000)

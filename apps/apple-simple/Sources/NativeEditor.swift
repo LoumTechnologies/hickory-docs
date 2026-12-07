@@ -5324,6 +5324,20 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
         surface.prepareSourceInput = { [weak buffer] range, text in buffer?.mobileCompletionInput?(text, range) }
+        surface.handleCommittedSourceInput = { [weak self] range, text, selection in
+            guard let self, let buffer = self.buffer, self.canEdit, let snippet = buffer.snippets.active else { return false }
+            let caret = selection.length == 0 ? selection.location : nil
+            return buffer.snippets.input(source: snippet.source, range: range, text: text, caret: caret) != nil
+        }
+        surface.fieldCommandsAvailable = { [weak buffer] in buffer?.snippets.isActive == true }
+        surface.handleFieldCommand = { [weak self] command in
+            guard let self, let buffer = self.buffer, self.canEdit else { return false }
+            switch command {
+            case .next: return buffer.snippets.move(1)
+            case .previous: return buffer.snippets.move(-1)
+            case .finish: return buffer.snippets.finish()
+            }
+        }
         buffer.renderOccurrences = { [weak self] marks in
             guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
             self.surface.presentOccurrences(marks.map { ($0.range, $0.write) }, in: self.surface.snapshot)
@@ -5367,13 +5381,18 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             guard let self, let buffer = self.buffer, self.canEdit, !self.surface.isComposingText,
                   self.surface.sourceSelection == initial, buffer.sourceRevision.matches(draft.before),
                   exactUTF8(draft.path, buffer.file.path), draft.caretBatch == nil,
-                  draft.fields.isEmpty, draft.continuing == nil, !buffer.snippets.isActive,
-                  let patch = draft.plan.patches.first, draft.plan.patches.count == 1,
-                  let edits = try? checkedWorkspaceEdits(patch) else { return false }
+                  buffer.multiRanges.isEmpty, draft.selection.from >= 0, draft.selection.to >= draft.selection.from else { return false }
             let selected = NSRange(location: draft.selection.from, length: draft.selection.to - draft.selection.from)
-            return self.surface.replaceBatch(edits.map {
-                EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text)
-            }, in: self.surface.snapshot, selection: selected)
+            let after = draft.plan.patches.first?.after ?? draft.before
+            let snippet = draft.continuing ?? beginSnippet(after, fields: draft.fields)
+            if snippet == nil && draft.fields.contains(where: { $0.index > 0 }) { return false }
+            return self.commitSourceDraft(draft.plan, before: draft.before, selection: selected, session: snippet)
+        }
+        buffer.snippets.commit = { [weak self] input, before in
+            guard let self, let buffer = self.buffer,
+                  let plan = snippetChangePlan(path: buffer.file.path, before: before.source, input: input) else { return false }
+            let selected = NSRange(location: input.selection.from, length: input.selection.to - input.selection.from)
+            return self.commitSourceDraft(plan, before: before.source, selection: selected, session: input.session)
         }
         buffer.canUndoSource = { [weak self] in self?.surface.editor.undoManager?.canUndo == true }
         buffer.canRedoSource = { [weak self] in self?.surface.editor.undoManager?.canRedo == true }
@@ -5387,6 +5406,23 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             undo.redo()
             return true
         }
+    }
+
+    private func commitSourceDraft(_ plan: ChangePlan, before: String, selection: NSRange, session: SnippetSession?) -> Bool {
+        guard let buffer, canEdit, !surface.isComposingText, surface.editor.window != nil,
+              buffer.sourceRevision.matches(before), plan.patches.count <= 1 else { return false }
+        if let patch = plan.patches.first {
+            guard exactUTF8(patch.path, buffer.file.path), exactUTF8(patch.before, before),
+                  let edits = try? checkedWorkspaceEdits(patch) else { return false }
+            let after = session.map { SourceSnippetHistoryContext(fields: $0.fields, active: $0.active, current: $0.current, scopes: $0.scopes) }
+            let replay = SourceDraftHistory.onReplay(before: buffer.snippets.historyContext, after: after,
+                cost: snippetHistoryCost, restore: { [weak buffer] in buffer?.snippets.restoreHistory($0) },
+                discard: { [weak buffer] in _ = buffer?.snippets.finish() })
+            let replacements = edits.map { EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text) }
+            guard surface.replaceBatch(replacements, in: surface.snapshot, selection: selection, onReplay: replay) else { return false }
+        } else if !surface.showSelection(selection) { return false }
+        buffer.snippets.restore(session)
+        return true
     }
 
     private func applyFindEdits(_ edits: [NativeSourceEdit], in expected: RustEditorSnapshot) -> Bool {
