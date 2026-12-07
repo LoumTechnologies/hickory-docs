@@ -124,6 +124,16 @@ public:
     std::size_t lineCount() const;
     std::optional<QString> readLine(std::size_t line) const;
     Selection sourceSelection() const;
+    struct WorkspaceView {
+        Selection selection;
+        int top;
+        std::size_t origin;
+        int horizontal;
+        int column;
+    };
+    std::optional<WorkspaceView> workspaceView() const;
+    bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
+                                  std::optional<WorkspaceView> viewport = std::nullopt);
     bool reveal(std::size_t offset);
     void openFind();
     void selectAll();

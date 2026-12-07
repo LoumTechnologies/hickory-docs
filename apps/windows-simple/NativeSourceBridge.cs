@@ -34,10 +34,13 @@ internal sealed class NativeSourceBridge
         public long DeliveredRevision { get; set; }
         public long? LanguageCaret { get; set; }
         public long LanguageRevision { get; set; } = -1;
+        public long ViewRevision { get; set; } = -1;
+        public HickoryEditor.WorkspaceView? LastView { get; set; }
         public int LanguageSequence { get; set; }
         public bool LanguageQueued { get; set; }
         public bool OfferRequested { get; set; }
         public bool ChoicePending { get; set; }
+        public bool Navigating { get; set; }
         public (long Revision, string Text)? BatchContinuation { get; set; }
         public CaretLanguagePopup? Popup { get; set; }
     }
@@ -45,7 +48,7 @@ internal sealed class NativeSourceBridge
     private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
         string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
         int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow,
-        long[][]? Ranges, int Sequence);
+        long[][]? Ranges, int Sequence, string? Query, long Anchor);
 
     public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
 
@@ -107,6 +110,10 @@ internal sealed class NativeSourceBridge
             case "place":
                 Place(pane.Editor, message);
                 PlaceCaretPopup(pane);
+                if (pane.Room is null) QueueCaret(message.Id, pane);
+                break;
+            case "reveal":
+                Reply(message, RevealWorkspaceSelection(message, pane));
                 break;
             case "readOnly":
                 if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
@@ -128,6 +135,14 @@ internal sealed class NativeSourceBridge
                 break;
             case "caretLanguage":
                 PresentCaretLanguage(message, pane);
+                break;
+            case "requestNavigation":
+                if (pane.Room is null && pane.Editor.Visible && message.Query is { Length: <= 32 } query &&
+                    message.Text is { Length: <= 4096 } text)
+                {
+                    pane.Editor.FocusWorkspaceSource();
+                    ReportCaret(message.Id, pane, "navigation:" + query, text);
+                }
                 break;
             case "applyCompletion":
                 Reply(message, ApplyCaretCompletion(message, pane));
@@ -259,7 +274,7 @@ internal sealed class NativeSourceBridge
     private sealed record CaretRow(string Label, string Detail, string Info);
     private sealed record CaretHint(string Label, int[]? Active);
     private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null,
-        HickoryEditor.Occurrence[]? Occurrences = null);
+        HickoryEditor.Occurrence[]? Occurrences = null, bool Navigation = false);
     private sealed record CompletionEdit(long From, long To, string Text);
     private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed);
     private sealed record CaretCommits(int Index, Dictionary<string, CompletionBatch>? Plans);
@@ -291,6 +306,8 @@ internal sealed class NativeSourceBridge
 
         public void Present(CaretReading reading)
         {
+            offers.AccessibleName = reading.Navigation ? "Source locations" : "Completions";
+            signature.AccessibleName = reading.Navigation ? "Location query status" : "Call signature";
             commits = reading.Commits;
             var next = reading.Rows ?? [];
             if (!rows.SequenceEqual(next))
@@ -414,6 +431,23 @@ internal sealed class NativeSourceBridge
         pane.LanguageRevision == revision && pane.LanguageSequence == sequence && pane.LanguageCaret is long caret &&
         pane.Editor.ReadWorkspaceCaret()?.Offset == caret;
 
+    private bool RevealWorkspaceSelection(Request request, Pane pane)
+    {
+        if (pane.Room is not null || !pane.Editor.Visible || request.Revision != pane.DeliveredRevision ||
+            request.Text is not { Length: <= 1024 } saved) return false;
+        HickoryEditor.WorkspaceView? reading = null;
+        if (saved.Length != 0)
+        {
+            try { reading = JsonSerializer.Deserialize<HickoryEditor.WorkspaceView>(saved, Json); }
+            catch (JsonException) { return false; }
+        }
+        if (!pane.Editor.RevealWorkspaceSelection(request.Revision, request.Anchor, request.Caret, reading)) return false;
+        DismissCaret(request.Id, pane);
+        pane.Editor.FocusWorkspaceSource();
+        QueueCaret(request.Id, pane);
+        return true;
+    }
+
     private static void PlaceCaretPopup(Pane pane)
     {
         if (pane.Popup is null) return;
@@ -431,6 +465,7 @@ internal sealed class NativeSourceBridge
         if (pane.LanguageCaret is null) return;
         pane.LanguageCaret = null;
         pane.ChoicePending = pane.OfferRequested = false;
+        pane.Navigating = false;
         Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
             revision = pane.Editor.WorkspaceRevision, sequence = ++pane.LanguageSequence, caret = -1, reason = "dismiss", typed = "" });
     }
@@ -449,8 +484,14 @@ internal sealed class NativeSourceBridge
     private void ReportCaret(Guid id, Pane pane, string reason = "caret", string typed = "")
     {
         if (pane.Editor.WorkspaceRevision != pane.DeliveredRevision) return;
-        if (pane.Editor.ReadWorkspaceCaret() is not { } native) { DismissCaret(id, pane); return; }
         var revision = pane.Editor.WorkspaceRevision;
+        if (pane.Editor.ReadWorkspaceView() is { } reading && (pane.ViewRevision != revision || pane.LastView != reading))
+        {
+            pane.ViewRevision = revision;
+            pane.LastView = reading;
+            Post(new { channel = Channel, kind = "sourceView", pane.Page, id, revision, view = reading });
+        }
+        if (pane.Editor.ReadWorkspaceCaret() is not { } native) { DismissCaret(id, pane); return; }
         if (reason == "caret" && pane.LanguageCaret == native.Offset && pane.LanguageRevision == revision)
         {
             PlaceCaretPopup(pane);
@@ -466,6 +507,7 @@ internal sealed class NativeSourceBridge
         pane.LanguageRevision = revision;
         pane.ChoicePending = false;
         pane.OfferRequested = reason != "caret";
+        pane.Navigating = reason.StartsWith("navigation:", StringComparison.Ordinal);
         Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
             revision, sequence = ++pane.LanguageSequence, caret = native.Offset, reason, typed });
     }
@@ -491,7 +533,8 @@ internal sealed class NativeSourceBridge
     {
         var revision = pane.Editor.WorkspaceRevision;
         var sequence = pane.LanguageSequence;
-        if (pane.Popup is not { } popup || !popup.Contains(index) || pane.ChoicePending || pane.Editor.ReadOnly ||
+        if (pane.Popup is not { } popup || !popup.Contains(index) || pane.ChoicePending ||
+            (!pane.Navigating && pane.Editor.ReadOnly) ||
             !CurrentCaret(pane, revision, sequence)) return;
         pane.ChoicePending = true;
         popup.Present(new(null, null));
@@ -501,7 +544,7 @@ internal sealed class NativeSourceBridge
 
     private bool ApplyCaretCompletion(Request request, Pane pane)
     {
-        if (!pane.ChoicePending || request.Text is not { Length: <= 8_388_608 } content ||
+        if (!pane.ChoicePending || pane.Navigating || request.Text is not { Length: <= 8_388_608 } content ||
             !CurrentCaret(pane, request.Revision, request.Sequence)) return false;
         pane.ChoicePending = false;
         CompletionEdit[]? edits;
@@ -541,7 +584,7 @@ internal sealed class NativeSourceBridge
 
     private bool CommitCaretCharacter(Guid id, Pane pane, char character)
     {
-        if (pane.ChoicePending || pane.Popup is not { Visible: true } popup || popup.CommitPlan(character) is not { } plan)
+        if (pane.ChoicePending || pane.Navigating || pane.Popup is not { Visible: true } popup || popup.CommitPlan(character) is not { } plan)
             return false;
         var revision = pane.Editor.WorkspaceRevision;
         var typed = character.ToString();
@@ -551,6 +594,21 @@ internal sealed class NativeSourceBridge
 
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
     {
+        if (keys == (Keys.Control | Keys.Alt | Keys.Left) || keys == (Keys.Control | Keys.Alt | Keys.Right))
+        {
+            if (pane.Editor.ReadWorkspaceView() is null) return false;
+            Post(new { channel = Channel, kind = "historyRequested", pane.Page, id,
+                direction = (keys & Keys.KeyCode) == Keys.Left ? -1 : 1 });
+            return true;
+        }
+        if (keys == Keys.F12 || keys == (Keys.Shift | Keys.F12) || keys == (Keys.Control | Keys.F12))
+        {
+            if (pane.Editor.ReadWorkspaceCaret() is null) return false;
+            var query = keys == (Keys.Shift | Keys.F12) ? "references"
+                : keys == (Keys.Control | Keys.F12) ? "outline" : "definition";
+            ReportCaret(id, pane, "navigation:" + query);
+            return true;
+        }
         if (keys == (Keys.Control | Keys.Alt | Keys.Down) || keys == (Keys.Control | Keys.Alt | Keys.Up))
         {
             if (!pane.Editor.MoveToWorkspaceOccurrence((keys & Keys.KeyCode) == Keys.Down)) return false;
@@ -695,13 +753,15 @@ internal sealed class NativeSourceBridge
             return { connect: listener => listeners.add(listener), disconnect: listener => listeners.delete(listener),
               emit: (...args) => listeners.forEach(listener => listener(...args)) };
           }
-          const sourceEdited = signal(), sourceBatchEdited = signal(), saveRequested = signal(),
+          const sourceEdited = signal(), sourceBatchEdited = signal(), sourceViewChanged = signal(), historyRequested = signal(), saveRequested = signal(),
             caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
           transport.addEventListener('message', ({data}) => {
             if (data?.channel !== channel || data.page !== page) return;
             if (data.kind === 'edit') sourceEdited.emit(data.id, data.baseRevision, data.start, data.end, data.text);
             if (data.kind === 'batchEdit') sourceBatchEdited.emit(data.id, data.baseRevision, data.edits, data.caret);
+            if (data.kind === 'sourceView') sourceViewChanged.emit(data.id, data.revision, data.view);
+            if (data.kind === 'historyRequested') historyRequested.emit(data.id, data.direction);
             if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
             if (data.kind === 'completionSelected') caretCompletionSelected.emit(data.id, data.revision, data.sequence, data.index);
             if (data.kind === 'completionChosen') caretCompletionChosen.emit(data.id, data.revision, data.sequence, data.index, data.insert);
@@ -724,7 +784,7 @@ internal sealed class NativeSourceBridge
               done?.(false);
             }
           }
-          window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, saveRequested, roomEdited, roomAdmission, roomState,
+          window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, sourceViewChanged, historyRequested, saveRequested, roomEdited, roomAdmission, roomState,
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
@@ -733,10 +793,12 @@ internal sealed class NativeSourceBridge
             decideRoomAdmission: (id, admission, allow) => send('admitRoom', id, {admission, allow}),
             replacePane: (id, revision, text, caret, done) => send('replace', id, {revision, text, caret}, done),
             placePane: (id, x, y, width, height) => send('place', id, {x, y, width, height, scale: devicePixelRatio}),
+            revealPane: (id, revision, anchor, caret, text, done) => send('reveal', id, {revision, anchor, caret, text}, done),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             openFind: id => send('find', id),
             requestCaretCompletion: id => send('requestCompletion', id),
+            requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),
             presentCaretLanguage: (id, revision, sequence, text) => send('caretLanguage', id, {revision, sequence, text}),
             applyCaretCompletion: (id, revision, sequence, text, caret, done) => send('applyCompletion', id, {revision, sequence, text, caret}, done),
             closePane: id => send('close', id)

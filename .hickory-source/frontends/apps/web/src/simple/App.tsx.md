@@ -106,8 +106,8 @@ import type { TestSourcePoint } from "../api/testSources";
 import { workspaceCommands, type CommandContext } from "./WorkspaceCommands";
 import { SearchEverywhereView } from "./SearchEverywhereView";
 import { WorkspaceAnalysis as WorkspaceAnalysisModel } from "./WorkspaceAnalysis";
-import { captureRustSourceNavigationView, focusSourceEditor, restoreRustSourceNavigationView, runEditorCommand,
-  sourceEditorActivity, sourceEditorPosition, sourceSnippetContext, type RustSourceNavigationView } from "./Document";
+import { captureSourceNavigationView, focusSourceEditor, onDesktopHistoryRequest, releaseDesktopFocusAnchor, restoreSourceNavigationView, runEditorCommand,
+  sourceEditorActivity, sourceEditorPosition, sourceSnippetContext, type SourceNavigationView } from "./Document";
 import { WorkspaceChanges, requestWorkspaceChange, requestWorkspaceProposal } from "./WorkspaceChanges";
 import { WorkspaceAnalysisView, requestWorkspaceAnalysis } from "./WorkspaceAnalysisView";
 import { WorkspaceSearch } from "./WorkspaceSearch";
@@ -284,7 +284,7 @@ type OpenFileOptions = {
   verify?: (buffer: Buffer) => Promise<void>;
 };
 type OpenedFile = {buffer: Buffer; current: () => boolean};
-type NavigationPoint = SemanticLocation & { view?: RustSourceNavigationView };
+type NavigationPoint = SemanticLocation & { view?: SourceNavigationView };
 export function App() {
   const [connection, setConnection] = useState<"opening" | "welcome" | "opened">(() =>
     new URLSearchParams(location.search).has("blank-window") ? "welcome" : "opening");
@@ -779,6 +779,9 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       // Admit the origin before handing the reveal to its destination.
       if (!admitted() || !originCurrent()) return null;
       startup?.observe(owner);
+      // Releasing a native pane may briefly return focus to the WebView.
+      // Clear its old focus anchor before replacing that pane.
+      if (buffer && owner !== buffer && foreground()) releaseDesktopFocusAnchor(buffer);
       setLayout(layout => admitted() ? activate(layout, target, tab) : layout);
       const current = () => admitted() && foreground();
       if (current()) setStatus(status => current() ? owner.file.generated_by ? "Generated file · read-only" : path : status);
@@ -794,7 +797,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   function currentLocation(): NavigationPoint | null {
     const start = buffer && sourceEditorPosition(buffer);
     if (!buffer || !start) return null;
-    return { uri: documentUri(buffer.file.path), range: { start, end: start }, view: captureRustSourceNavigationView(buffer) };
+    return { uri: documentUri(buffer.file.path), range: { start, end: start }, view: captureSourceNavigationView(buffer) };
   }
   function captureProblemOrigin() {
     const focus = focusEpoch.current, layout = liveLayout.current;
@@ -853,17 +856,20 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       const current = () => opened.current() && move.current() && opened.buffer.sourceRevision === revision;
       const { line, character } = location.range.start;
       revealLine(file.path, line + 1, character, { source, current,
-        restoreView: saved ? () => {
-          if (restoreRustSourceNavigationView(opened.buffer, saved)) return true;
+        restoreView: saved ? async () => {
+          if (await restoreSourceNavigationView(opened.buffer, saved)) return true;
           refuse();
           return false;
         } : undefined,
-        onRevealed: () => { if (move.accept()) refreshTrail(value => value + 1); },
+        onRevealed: () => { if (current() && move.accept()) refreshTrail(value => value + 1); },
       });
     } catch {
       if (move.current() && original.editorCurrent()) refuse();
     }
   }
+  useEffect(() => {
+    if (buffer) return onDesktopHistoryRequest(buffer, direction => { void navigateHistory(direction); });
+  });
   useEffect(() => {
     function navigate(location: OpenLocation) {
       if (workspaceLookup === "opening" && buffer && buffer.startupWorkspace !== undefined &&

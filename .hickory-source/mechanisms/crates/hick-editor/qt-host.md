@@ -139,6 +139,16 @@ public:
     std::size_t lineCount() const;
     std::optional<QString> readLine(std::size_t line) const;
     Selection sourceSelection() const;
+    struct WorkspaceView {
+        Selection selection;
+        int top;
+        std::size_t origin;
+        int horizontal;
+        int column;
+    };
+    std::optional<WorkspaceView> workspaceView() const;
+    bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
+                                  std::optional<WorkspaceView> viewport = std::nullopt);
     bool reveal(std::size_t offset);
     void openFind();
     void selectAll();
@@ -2060,6 +2070,44 @@ bool Editor::setSoftWrap(SoftWrap policy) {
 QScrollBar* Editor::documentScrollBar() const { return scroll_; }
 QScrollBar* Editor::longLineScrollBar() const { return longScroll_; }
 Editor::Selection Editor::sourceSelection() const { return selection(); }
+
+std::optional<Editor::WorkspaceView> Editor::workspaceView() const {
+    if (installing_ || repairSelection_ || control_->composing()) return std::nullopt;
+    const auto top = scroll_->value();
+    HickEditorRange row{};
+    if (hick_editor_line_utf16(snapshot_.get(), units(top), &row) != HICK_EDITOR_OK) return std::nullopt;
+    const auto origin = window_.seams.empty() ? row.start
+        : window_.source(control_->cursorForPosition(QPoint(0, 0)).position());
+    return WorkspaceView{selection(), top, origin,
+        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0};
+}
+
+bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
+                                      std::optional<WorkspaceView> viewport) {
+    if (installing_ || repairSelection_ || control_->composing() ||
+        !hick_editor_snapshot_matches(source, snapshot_.get())) return false;
+    const auto lineAt = [this, source](std::size_t offset) -> std::optional<std::size_t> {
+        std::size_t line = 0;
+        if (hick_editor_line_at(source, offset, &line) != HICK_EDITOR_OK || splitsCrlf(offset)) return std::nullopt;
+        return line;
+    };
+    if (!lineAt(selected.anchor) || !lineAt(selected.caret)) return false;
+    if (viewport && (viewport->top < 0 || viewport->horizontal < 0 || viewport->column < 0 ||
+        lineAt(viewport->origin) != units(viewport->top))) return false;
+    selectionGoalX_.reset();
+    clearWorkspaceOccurrences();
+    if (!viewport) {
+        installNearSelection(selected);
+        return !parked_;
+    }
+    resizeRange();
+    install(std::min(viewport->top, scroll_->maximum()), selected, true, false, viewport->origin);
+    if (horizontalRow_)
+        panHorizontal(std::min(viewport->column, longScroll_->maximum()), selected);
+    else
+        control_->horizontalScrollBar()->setValue(viewport->horizontal);
+    return true;
+}
 
 std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
@@ -4542,6 +4590,38 @@ void verifyWorkspaceOccurrences() {
             visible.first().format.background() == extra[1].format.background() && scrollable.sourceSelection().caret == 2,
             "Scrolling did not reproject the distant occurrence with its original caret.");
     std::puts("Verified Qt occurrence paint, exact UTF-16 projection, navigation, and stale replies.");
+}
+
+void verifyWorkspaceNavigation() {
+    const auto row = QByteArray("value = 1 # ") + QByteArray(200, 'x') + "\r\n";
+    const auto original = row.repeated(180);
+    Editor editor(original);
+    editor.resize(640, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    const auto source = editor.captureSource();
+    const auto start = std::size_t(row.size()) * 42;
+    require(editor.revealWorkspaceSelection(source.get(), {start + 4, start + 23}),
+            "The exact source selection could not be revealed.");
+    editor.documentScrollBar()->setValue(40);
+    input->horizontalScrollBar()->setValue(90);
+    const auto departed = editor.workspaceView();
+    require(departed && departed->selection.anchor == start + 4 && departed->selection.caret == start + 23 &&
+            departed->top == 40 && departed->horizontal == 90, "Could not capture the departure caret and viewport.");
+    const auto target = std::size_t(row.size()) * 140 + 1;
+    require(editor.revealWorkspaceSelection(source.get(), {target, target}) &&
+            editor.sourceSelection().caret == target, "The destination caret did not arrive on its source boundary.");
+    require(editor.revealWorkspaceSelection(source.get(), departed->selection, departed), "The captured viewport did not restore.");
+    const auto restored = editor.workspaceView();
+    require(restored && restored->selection.anchor == departed->selection.anchor &&
+            restored->selection.caret == departed->selection.caret && restored->top == departed->top &&
+            restored->origin == departed->origin && restored->horizontal == departed->horizontal &&
+            !editor.canUndo(), "Returning to the origin changed the selection, viewport, or history.");
+    require(editor.replaceSource(source.get(), {0, 0}, QStringLiteral("#")) &&
+            !editor.revealWorkspaceSelection(source.get(), departed->selection, departed), "A retired source restored its viewport.");
+    std::puts("Verified Qt source navigation, exact viewport history, and obsolete-source refusal.");
 }
 
 void verifyFind(const QByteArray& blazor) {
@@ -8364,6 +8444,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
             verifyWorkspaceOccurrences();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {
+            verifyWorkspaceNavigation();
             return 0;
         }
 #ifdef HICK_EDITOR_QT_ROOMS

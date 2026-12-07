@@ -1543,6 +1543,44 @@ QScrollBar* Editor::documentScrollBar() const { return scroll_; }
 QScrollBar* Editor::longLineScrollBar() const { return longScroll_; }
 Editor::Selection Editor::sourceSelection() const { return selection(); }
 
+std::optional<Editor::WorkspaceView> Editor::workspaceView() const {
+    if (installing_ || repairSelection_ || control_->composing()) return std::nullopt;
+    const auto top = scroll_->value();
+    HickEditorRange row{};
+    if (hick_editor_line_utf16(snapshot_.get(), units(top), &row) != HICK_EDITOR_OK) return std::nullopt;
+    const auto origin = window_.seams.empty() ? row.start
+        : window_.source(control_->cursorForPosition(QPoint(0, 0)).position());
+    return WorkspaceView{selection(), top, origin,
+        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0};
+}
+
+bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
+                                      std::optional<WorkspaceView> viewport) {
+    if (installing_ || repairSelection_ || control_->composing() ||
+        !hick_editor_snapshot_matches(source, snapshot_.get())) return false;
+    const auto lineAt = [this, source](std::size_t offset) -> std::optional<std::size_t> {
+        std::size_t line = 0;
+        if (hick_editor_line_at(source, offset, &line) != HICK_EDITOR_OK || splitsCrlf(offset)) return std::nullopt;
+        return line;
+    };
+    if (!lineAt(selected.anchor) || !lineAt(selected.caret)) return false;
+    if (viewport && (viewport->top < 0 || viewport->horizontal < 0 || viewport->column < 0 ||
+        lineAt(viewport->origin) != units(viewport->top))) return false;
+    selectionGoalX_.reset();
+    clearWorkspaceOccurrences();
+    if (!viewport) {
+        installNearSelection(selected);
+        return !parked_;
+    }
+    resizeRange();
+    install(std::min(viewport->top, scroll_->maximum()), selected, true, false, viewport->origin);
+    if (horizontalRow_)
+        panHorizontal(std::min(viewport->column, longScroll_->maximum()), selected);
+    else
+        control_->horizontalScrollBar()->setValue(viewport->horizontal);
+    return true;
+}
+
 std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;

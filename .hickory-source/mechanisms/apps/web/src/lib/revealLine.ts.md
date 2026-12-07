@@ -59,7 +59,7 @@ type RevealGuard = {
   accepts?: (editor: HTMLElement) => boolean;
   onRevealed?: () => void;
   // History may carry an exact native view for this source instead of a line jump.
-  restoreView?: () => boolean;
+  restoreView?: () => boolean | Promise<boolean>;
   selectionEnd?: {line: number; character: number};
 };
 const pending = new Map<string, {line: number; character?: number; guard?: RevealGuard}>();

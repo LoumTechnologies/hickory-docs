@@ -210,6 +210,38 @@ void verifyWorkspaceOccurrences() {
     std::puts("Verified Qt occurrence paint, exact UTF-16 projection, navigation, and stale replies.");
 }
 
+void verifyWorkspaceNavigation() {
+    const auto row = QByteArray("value = 1 # ") + QByteArray(200, 'x') + "\r\n";
+    const auto original = row.repeated(180);
+    Editor editor(original);
+    editor.resize(640, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    const auto source = editor.captureSource();
+    const auto start = std::size_t(row.size()) * 42;
+    require(editor.revealWorkspaceSelection(source.get(), {start + 4, start + 23}),
+            "The exact source selection could not be revealed.");
+    editor.documentScrollBar()->setValue(40);
+    input->horizontalScrollBar()->setValue(90);
+    const auto departed = editor.workspaceView();
+    require(departed && departed->selection.anchor == start + 4 && departed->selection.caret == start + 23 &&
+            departed->top == 40 && departed->horizontal == 90, "Could not capture the departure caret and viewport.");
+    const auto target = std::size_t(row.size()) * 140 + 1;
+    require(editor.revealWorkspaceSelection(source.get(), {target, target}) &&
+            editor.sourceSelection().caret == target, "The destination caret did not arrive on its source boundary.");
+    require(editor.revealWorkspaceSelection(source.get(), departed->selection, departed), "The captured viewport did not restore.");
+    const auto restored = editor.workspaceView();
+    require(restored && restored->selection.anchor == departed->selection.anchor &&
+            restored->selection.caret == departed->selection.caret && restored->top == departed->top &&
+            restored->origin == departed->origin && restored->horizontal == departed->horizontal &&
+            !editor.canUndo(), "Returning to the origin changed the selection, viewport, or history.");
+    require(editor.replaceSource(source.get(), {0, 0}, QStringLiteral("#")) &&
+            !editor.revealWorkspaceSelection(source.get(), departed->selection, departed), "A retired source restored its viewport.");
+    std::puts("Verified Qt source navigation, exact viewport history, and obsolete-source refusal.");
+}
+
 void verifyFind(const QByteArray& blazor) {
     const auto boundary = QByteArray(65'534, 'x');
     const auto needle = QStringLiteral("🐝Marker");
@@ -3361,6 +3393,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
             verifyWorkspaceOccurrences();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {
+            verifyWorkspaceNavigation();
             return 0;
         }
 #ifdef HICK_EDITOR_QT_ROOMS

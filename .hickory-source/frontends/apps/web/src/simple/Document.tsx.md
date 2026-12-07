@@ -91,7 +91,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -445,7 +445,11 @@ export function focusSourceEditor(buffer: Buffer) {
   if (rust) rust.surface.input.focus({ preventScroll: true });
   else editors.get(buffer)?.view.focus();
 }
+export function releaseDesktopFocusAnchor(buffer: Buffer) {
+  if (desktopSources.has(buffer) && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+}
 export function sourceEditorPosition(buffer: Buffer) {
+  if (desktopSources.has(buffer)) return utf16ToPosition(buffer.text, buffer.caretOffset);
   const rust = currentRustSource(buffer);
   if (rust) return rust.surface.position();
   const suspended = suspendedRustSources.get(buffer);
@@ -453,20 +457,32 @@ export function sourceEditorPosition(buffer: Buffer) {
   const view = editors.get(buffer)?.view;
   if (view) return utf16ToPosition(buffer.text, authoredOffset(view.state, view.state.selection.main.head));
 }
-export type RustSourceNavigationView = {
+export type SourceNavigationView = {
   sourceId: string;
   revision: number;
-  viewport: NonNullable<ReturnType<RustSurface["captureNavigationViewport"]>>;
-};
+} & ({kind: "rust"; viewport: NonNullable<ReturnType<RustSurface["captureNavigationViewport"]>>}
+  | {kind: "desktop"; viewport: DesktopViewport});
 
-export function captureRustSourceNavigationView(buffer: Buffer): RustSourceNavigationView | undefined {
+export function captureSourceNavigationView(buffer: Buffer): SourceNavigationView | undefined {
+  const desktop = desktopSources.get(buffer)?.view;
+  if (desktop) return { kind: "desktop", sourceId: buffer.sourceId, revision: buffer.sourceRevision, viewport: desktop };
   const viewport = currentRustSource(buffer)?.surface.captureNavigationViewport();
-  if (viewport) return { sourceId: buffer.sourceId, revision: buffer.sourceRevision, viewport };
+  if (viewport) return { kind: "rust", sourceId: buffer.sourceId, revision: buffer.sourceRevision, viewport };
 }
 
-export function restoreRustSourceNavigationView(buffer: Buffer, saved: RustSourceNavigationView) {
-  return buffer.sourceId === saved.sourceId && buffer.sourceRevision === saved.revision &&
-    currentRustSource(buffer)?.surface.restoreNavigationViewport(saved.viewport) === true;
+const desktopHistoryCommands = new WeakMap<Buffer, (direction: -1 | 1) => void>();
+export function onDesktopHistoryRequest(buffer: Buffer, callback: (direction: -1 | 1) => void) {
+  desktopHistoryCommands.set(buffer, callback);
+  return () => { if (desktopHistoryCommands.get(buffer) === callback) desktopHistoryCommands.delete(buffer); };
+}
+
+export function restoreSourceNavigationView(buffer: Buffer, saved: SourceNavigationView): boolean | Promise<boolean> {
+  if (buffer.sourceId !== saved.sourceId || buffer.sourceRevision !== saved.revision) return false;
+  if (saved.kind === "desktop") {
+    const {anchor, caret} = saved.viewport;
+    return desktopSources.get(buffer)?.reveal(anchor, caret, saved.viewport) ?? false;
+  }
+  return currentRustSource(buffer)?.surface.restoreNavigationViewport(saved.viewport) === true;
 }
 
 export function captureRustSourceSelection(buffer: Buffer) {
@@ -491,6 +507,8 @@ export function rustSourceCanAcceptDraft(buffer: Buffer) {
 }
 
 export function sourceEditorActivity(buffer: Buffer): { readonly interaction: number } | undefined {
+  const desktop = desktopSources.get(buffer);
+  if (desktop) return desktop;
   const active = currentRustSource(buffer);
   if (active) return active.surface;
   const suspended = suspendedRustSources.get(buffer);
@@ -880,7 +898,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     const reveal = () => {
       const position = claimRevealPosition(buffer.file.path,authoredSource(view.state)); if (!position) return;
       if (position.restoreView) {
-        if (position.restoreView()) position.onRevealed?.();
+        void Promise.resolve(position.restoreView()).then(restored => { if (restored) position.onRevealed?.(); });
         return;
       }
       if (position.character === undefined) { revealLine(view, position.line - 1); position.onRevealed?.(); return; }
@@ -1397,8 +1415,14 @@ closed pane or edited source. Convert valid provider ranges through the Rust
 line index and measure only visible ranges. The marks sit over the native
 text without taking input, moving the caret, or changing scroll geometry.
 
+Native desktop panes report selection and viewport together. Retain the
+reported view only while its delivered draft is current. A navigation
+destination is a reveal of that draft, and Back advances only after the
+native pane acknowledges the restored view.
+
 <ui:copy id="simple-browser-rust-source">
 import type { EditorBuffer, EditorDocument, EditorSnapshot, SourceReplacement, Span } from "../../examples/rust-editor/buffer";
+import { sourceChangeOffset } from "./ChangePlan";
 
 type RustSourceHost = typeof import("../../examples/rust-editor/Editor");
 type OpenRustSource = Awaited<ReturnType<typeof import("../../examples/rust-editor/buffer").loadEditor>>;
@@ -1523,11 +1547,14 @@ type DesktopLanguageBridge = {
   presentCaretLanguage(id: string, revision: number, sequence: number, content: string): void;
   applyCaretCompletion(id: string, revision: number, sequence: number, edits: string, selection: number,
     done: (accepted: boolean) => void): void;
+  requestCaretNavigation(id: string, query: SemanticQuery, text: string): void;
 };
 type DesktopSourceBridge = {
   openPane(id: string, source: string, caret: number, readOnly: boolean, markdown: boolean, done: (accepted: boolean) => void): void;
   replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
   placePane(id: string, x: number, y: number, width: number, height: number): void;
+  revealPane?(id: string, revision: number, anchor: number, caret: number, viewport: string,
+    done: (accepted: boolean) => void): void;
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   openFind?(id: string): void;
@@ -1536,6 +1563,8 @@ type DesktopSourceBridge = {
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
   sourceSelectionChanged?: DesktopSignal<[string, number, number, number]>;
+  sourceViewChanged?: DesktopSignal<[string, number, DesktopViewport]>;
+  historyRequested?: DesktopSignal<[string, number]>;
   saveRequested: DesktopSignal<[string]>;
 } & Partial<DesktopLanguageBridge>;
 type DesktopRoomBridge = DesktopSourceBridge & {
@@ -1546,6 +1575,13 @@ type DesktopRoomBridge = DesktopSourceBridge & {
   roomEdited: DesktopSignal<[string, number, SourceReplacement[]]>;
   roomState: DesktopSignal<[string, string]>;
 };
+type DesktopViewport = {anchor: number; caret: number; top: number; origin: number; horizontal: number; column: number; beforeWrap: boolean};
+type DesktopSource = {
+  readonly view: DesktopViewport | undefined;
+  readonly interaction: number;
+  reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
+};
+const desktopSources = new WeakMap<Buffer, DesktopSource>();
 const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
 const openDesktopFind = new WeakMap<Buffer, () => boolean>();
 const openDesktopCompletion = new WeakMap<Buffer, () => boolean>();
@@ -1808,6 +1844,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
           revision++;
           text = next;
           synchronize();
+          reveal(buffer.file.path);
         });
       };
       const edited = (pane: string, base: number, start: number, end: number, inserted: string) => {
@@ -1848,8 +1885,58 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (disposed || conflict || pending || pane !== id || lease.current?.() === false) return;
         applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor, caret });
       };
+      const readable = () => opened && !disposed && !conflict && !pending && buffer.text === text && lease.current?.() !== false;
+      let viewed: { revision: number; viewport: DesktopViewport } | undefined;
+      let interaction = 0;
+      const desktop: DesktopSource = {
+        get view() { return readable() && viewed?.revision === revision ? viewed.viewport : undefined; },
+        get interaction() { return interaction; },
+        reveal(anchor, caret, viewport) {
+          return new Promise(resolve => {
+            if (!readable() || !bridge.revealPane) { resolve(false); return; }
+            const expected = revision;
+            bridge.revealPane(id, revision, anchor, caret, viewport ? JSON.stringify(viewport) : "",
+              accepted => resolve(accepted && expected === revision && readable()));
+          });
+        },
+      };
+      const observeView = (pane: string, base: number, viewport: DesktopViewport) => {
+        if (pane !== id || !readable() || !viewport ||
+            ![viewport.top, viewport.origin, viewport.horizontal, viewport.column].every(value => Number.isSafeInteger(value) && value >= 0) ||
+            viewport.origin > text.length || typeof viewport.beforeWrap !== "boolean") return;
+        if (!applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor: viewport.anchor, caret: viewport.caret })) return;
+        const before = viewed?.revision === revision ? viewed.viewport : undefined;
+        if (before && before.anchor === viewport.anchor && before.caret === viewport.caret && before.top === viewport.top &&
+            before.origin === viewport.origin && before.horizontal === viewport.horizontal && before.column === viewport.column &&
+            before.beforeWrap === viewport.beforeWrap) return;
+        viewed = { revision, viewport };
+        interaction++;
+      };
+      const reveal = (path: string) => {
+        if (path !== buffer.file.path || !readable() || !bridge.revealPane) return;
+        const position = claimRevealPosition(path, text, element);
+        if (!position) return;
+        if (position.restoreView) {
+          void Promise.resolve(position.restoreView()).then(restored => { if (restored) position.onRevealed?.(); });
+          return;
+        }
+        try {
+          const anchor = sourceChangeOffset(text, {line: position.line - 1, character: position.character ?? 0});
+          const end = position.selectionEnd;
+          const caret = end ? Math.max(anchor, sourceChangeOffset(text, {line: end.line - 1, character: end.character})) : anchor;
+          void desktop.reveal(anchor, caret).then(accepted => {
+            if (accepted) position.onRevealed?.();
+            else if (readable()) buffer.setCompletionNotice("The native source moved. Query the location again.");
+          });
+        } catch {
+          buffer.setCompletionNotice("The reported location no longer fits the source. Query again.");
+        }
+      };
       const save = (pane: string) => {
         if (pane === id && opened && !disposed && !conflict && !pending && allowed() && buffer.text === text) void buffer.save();
+      };
+      const history = (pane: string, direction: number) => {
+        if (pane === id && readable() && (direction === -1 || direction === 1)) desktopHistoryCommands.get(buffer)?.(direction);
       };
       const place = () => {
         const rect = element.getBoundingClientRect();
@@ -1857,16 +1944,20 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       };
       bridge.sourceEdited.connect(edited);
       bridge.sourceBatchEdited?.connect(batchEdited);
-      bridge.sourceSelectionChanged?.connect(selected);
+      if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.connect(selected);
+      bridge.sourceViewChanged?.connect(observeView);
+      bridge.historyRequested?.connect(history);
       bridge.saveRequested.connect(save);
       const unsubscribe = buffer.subscribe(synchronize);
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, () =>
-        opened && !disposed && !conflict && !pending && buffer.text === text && lease.current?.() !== false
-          ? { revision, text, writable: allowed() && !buffer.saving } : undefined);
+        readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined);
       const update = () => { synchronize(); caretLanguage?.refresh(); };
       refresh.current = update;
       const observer = new ResizeObserver(place);
+      const stopReveal = onRevealLine(reveal);
       disconnect = () => {
+        stopReveal();
+        if (desktopSources.get(buffer) === desktop) desktopSources.delete(buffer);
         observer.disconnect();
         window.removeEventListener("scroll", place, true);
         unsubscribe();
@@ -1874,7 +1965,9 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         caretLanguage?.dispose();
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
-        bridge.sourceSelectionChanged?.disconnect(selected);
+        if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.disconnect(selected);
+        bridge.sourceViewChanged?.disconnect(observeView);
+        bridge.historyRequested?.disconnect(history);
         bridge.saveRequested.disconnect(save);
         bridge.closePane(id);
       };
@@ -1883,10 +1976,12 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         window.clearTimeout(timer);
         if (!accepted || !element.isConnected) { disconnect(); setState("fallback"); return; }
         opened = true;
+        desktopSources.set(buffer, desktop);
         observer.observe(element);
         window.addEventListener("scroll", place, true);
         place();
         synchronize();
+        reveal(buffer.file.path);
         if (bridge.openFind) attachFind(() => { bridge.openFind?.(id); return true; });
         if (bridge.requestCaretCompletion) {
           const action = () => !disposed && opened && !conflict && (bridge.requestCaretCompletion?.(id), true);
@@ -1894,6 +1989,19 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
           const cleanup = disconnect;
           disconnect = () => {
             if (openDesktopCompletion.get(buffer) === action) openDesktopCompletion.delete(buffer);
+            cleanup();
+          };
+        }
+        if (bridge.requestCaretNavigation) {
+          const command = (query: SemanticQuery, value = "") => {
+            if (!disposed && opened && !conflict && !pending && lease.current?.() !== false) {
+              bridge.requestCaretNavigation?.(id, query, value);
+            }
+          };
+          semanticCommands.set(buffer, command);
+          const cleanup = disconnect;
+          disconnect = () => {
+            if (semanticCommands.get(buffer) === command) semanticCommands.delete(buffer);
             cleanup();
           };
         }
@@ -4307,9 +4415,11 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
       const position = claimRevealPosition(path, buffer.text, active.surface.input);
       if (!position) return;
       const end = position.selectionEnd;
-      const revealed = position.restoreView
-        ? position.restoreView()
-        : active.surface.reveal(position.line - 1, position.character, end && {row: end.line - 1, character: end.character});
+      if (position.restoreView) {
+        void Promise.resolve(position.restoreView()).then(restored => { if (restored) position.onRevealed?.(); });
+        return;
+      }
+      const revealed = active.surface.reveal(position.line - 1, position.character, end && {row: end.line - 1, character: end.character});
       if (revealed) position.onRevealed?.();
     };
     const stop = onRevealLine(reveal);
@@ -5108,6 +5218,10 @@ work on movement, dismissal and focus loss without changing that draft.
 Fetch occurrences and signature help independently of completion. An
 occurrence reply carries only marks so it cannot repaint the completion
 popup. It uses the same caret and source proof as the other replies.
+Explicit navigation queries use the native popup at the captured caret.
+The workspace retains the provider locations; each native row returns
+an index. A selected destination goes through the same guarded workspace
+open and navigation history as a browser result.
 After resolving a choice,
 pass the guarded edit plan back to the native history as a single batch.
 Resolve documentation for the highlighted row with its original provider token.
@@ -5145,7 +5259,10 @@ function attachDesktopCaretLanguage(
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
-    present(id, revision, sequence, '{"rows":[],"occurrences":[]}');
+    const navigation = semanticQueries.find(query => reason === "navigation:" + query.kind);
+    present(id, revision, sequence, JSON.stringify({ rows: [], occurrences: [],
+      ...(navigation ? { navigation: true, hint: { label: ready ? "Searching…" : "Language services are still opening." } } : {}),
+    }));
     if (!ready || !provider || caret < 0 || caret > source.text.length || reason === "dismiss" ||
       beforeSplitScalar(source.text, caret) !== caret || (source.text[caret - 1] === "\r" && source.text[caret] === "\n")) return;
     const { text } = source;
@@ -5158,6 +5275,37 @@ function attachDesktopCaretLanguage(
     const trigger = reason === "typed" ? providerCompletionTrigger(provider, typed) : undefined;
     const shouldComplete = writable && word && (reason === "explicit" || reason === "typed" && (!!word.text || !!trigger));
     const position = utf16ToPosition(text, caret);
+    if (navigation) {
+      const show = (rows: {label: string; detail: string; info: string}[], message: string) => {
+        if (current()) present(id, revision, sequence, JSON.stringify({ rows, navigation: true, hint: { label: message } }));
+      };
+      void querySemanticLocations(provider, uri, position, navigation.kind, typed, current).then(locations => {
+        if (!current()) return;
+        const targets = locations.flatMap(location => {
+          const path = semanticPath(location.uri);
+          return path ? [{path, location}] : [];
+        });
+        const visible = targets.slice(0, 160);
+        const lines = text.split("\n");
+        choose = index => {
+          const entry = visible[index];
+          if (!entry || !current()) return;
+          const {path, location} = entry;
+          openProviderLocation(path, location.range.start.line + 1, location.range.start.character, current,
+            semanticLocationName(location));
+        };
+        show(visible.map(({path, location}) => {
+          const {line, character} = location.range.start;
+          return {
+            label: (location.name ?? path).slice(0, 512),
+            detail: `${location.name ? path + ":" : ""}${line + 1}:${character + 1}`.slice(0, 512),
+            info: path === file.path ? lines.slice(Math.max(0, line - 1), line + 2).join("\n").slice(0, 4096) : "",
+          };
+        }), visible.length ? `${navigation.label} · ${visible.length}${visible.length < targets.length ? " shown" : ""}`
+          : "No workspace locations found.");
+      }).catch(() => show([], "The language service could not find locations. Try again."));
+      return;
+    }
     let rows: { label: string; detail: string; info: string }[] = [];
     let hint: { label: string; active?: [number, number] } | undefined;
     let commits: { index: number; plans: Record<string, ReturnType<typeof planDesktopCompletion>> } | undefined;

@@ -280,6 +280,9 @@ public:
 
     void present(const QJsonObject &content)
     {
+        const auto navigating = content.value(QStringLiteral("navigation")).toBool();
+        offers->setAccessibleName(navigating ? QStringLiteral("Source locations") : QStringLiteral("Completions"));
+        signature->setAccessibleName(navigating ? QStringLiteral("Location query status") : QStringLiteral("Call signature"));
         commits = content.value(QStringLiteral("commits")).toObject();
         const auto next = content.value(QStringLiteral("rows")).toArray();
         if (next != rows) {
@@ -531,6 +534,30 @@ public slots:
         placeCaretPopup(*pane);
     }
 
+    bool revealPane(const QString &id, int revision, int anchor, int caret, const QString &saved)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->languageEnabled || pane->revision != revision ||
+            !pane->editor->isVisible() || anchor < 0 || caret < 0 || saved.size() > 1024) return false;
+        hick_editor::Editor::Selection selection{std::size_t(anchor), std::size_t(caret)};
+        std::optional<hick_editor::Editor::WorkspaceView> viewport;
+        if (!saved.isEmpty()) {
+            const auto packet = QJsonDocument::fromJson(saved.toUtf8());
+            if (!packet.isObject()) return false;
+            const auto data = packet.object();
+            const auto origin = data.value(QStringLiteral("origin")).toInteger(-1);
+            if (origin < 0) return false;
+            selection.beforeWrap = data.value(QStringLiteral("beforeWrap")).toBool();
+            viewport = hick_editor::Editor::WorkspaceView{selection, data.value(QStringLiteral("top")).toInt(-1),
+                std::size_t(origin), data.value(QStringLiteral("horizontal")).toInt(-1), data.value(QStringLiteral("column")).toInt(-1)};
+        }
+        if (!pane->editor->revealWorkspaceSelection(pane->delivered.get(), selection, viewport)) return false;
+        dismissCaret(id, *pane);
+        pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        queueSelection(id, pane->editor);
+        return true;
+    }
+
     void presentAuthorship(const QString &id, int revision, const QVariantList &ranges)
     {
         auto pane = panes.find(id);
@@ -586,6 +613,15 @@ public slots:
         reportCaret(id, *pane, QStringLiteral("explicit"));
     }
 
+    void requestCaretNavigation(const QString &id, const QString &query, const QString &text)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->languageEnabled || !pane->editor->isVisible() ||
+            query.size() > 32 || text.size() > 4096) return;
+        pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        reportCaret(id, *pane, QStringLiteral("navigation:") + query, text);
+    }
+
     void presentCaretLanguage(const QString &id, int revision, int sequence, const QString &content)
     {
         auto pane = panes.find(id);
@@ -620,7 +656,7 @@ public slots:
     bool applyCaretCompletion(const QString &id, int revision, int sequence, const QString &payload, int selected)
     {
         auto pane = panes.find(id);
-        if (pane == panes.end() || selected < 0 || payload.size() > 8 * 1024 * 1024 || !pane->choicePending ||
+        if (pane == panes.end() || selected < 0 || payload.size() > 8 * 1024 * 1024 || !pane->choicePending || pane->navigating ||
             !currentCaret(*pane, revision, sequence)) return false;
         pane->choicePending = false;
         const auto reading = QJsonDocument::fromJson(payload.toUtf8());
@@ -734,6 +770,8 @@ protected:
 signals:
     void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
     void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
+    void sourceViewChanged(const QString &id, int base, const QVariantMap &view);
+    void historyRequested(const QString &id, int direction);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
     void caretLanguageChanged(const QString &id, int revision, int sequence, double caret, const QString &reason, const QString &typed);
     void caretCompletionSelected(const QString &id, int revision, int sequence, int index);
@@ -782,6 +820,7 @@ private:
         if (!pane.languageCaret) return;
         pane.languageCaret.reset();
         pane.choicePending = pane.offerRequested = false;
+        pane.navigating = false;
         emit caretLanguageChanged(id, pane.revision, ++pane.languageSequence, -1, QStringLiteral("dismiss"), {});
     }
 
@@ -800,12 +839,14 @@ private:
         pane.languageCaret = caret->offset;
         pane.choicePending = false;
         pane.offerRequested = reason != QStringLiteral("caret");
+        pane.navigating = reason.startsWith(QStringLiteral("navigation:"));
         emit caretLanguageChanged(id, pane.revision, ++pane.languageSequence, double(caret->offset), reason, typed);
     }
 
     void chooseCaretRow(const QString &id, Pane &pane, int index, bool insert)
     {
-        if (!pane.popup || !pane.popup->containsRow(index) || pane.choicePending || pane.editor->textControl()->isReadOnly() ||
+        if (!pane.popup || !pane.popup->containsRow(index) || pane.choicePending ||
+            (!pane.navigating && pane.editor->textControl()->isReadOnly()) ||
             !currentCaret(pane, pane.revision, pane.languageSequence)) return;
         pane.choicePending = true;
         pane.popup->present({});
@@ -815,7 +856,7 @@ private:
 
     bool commitCaretCharacter(const QString &id, Pane &pane, const QString &character)
     {
-        if (character.size() != 1 || pane.choicePending || !pane.popup || !pane.popup->isVisible()) return false;
+        if (character.size() != 1 || pane.choicePending || pane.navigating || !pane.popup || !pane.popup->isVisible()) return false;
         const auto plan = pane.popup->commitPlan(character);
         if (plan.isEmpty() || !currentCaret(pane, pane.revision, pane.languageSequence)) return false;
         const auto edits = plan.value(QStringLiteral("edits"));
@@ -828,7 +869,19 @@ private:
     {
         if (!pane.languageEnabled) return false;
         const auto modifiers = key->modifiers() & ~Qt::KeypadModifier;
-        if (modifiers == (Qt::ControlModifier | Qt::AltModifier) && (key->key() == Qt::Key_Up || key->key() == Qt::Key_Down)) {
+        if (modifiers == (Qt::ControlModifier | Qt::AltModifier) &&
+            (key->key() == Qt::Key_Left || key->key() == Qt::Key_Right)) {
+            if (!pane.editor->workspaceView()) return false;
+            if (pressed) emit historyRequested(id, key->key() == Qt::Key_Left ? -1 : 1);
+        } else if (key->key() == Qt::Key_F12 &&
+            (modifiers == Qt::NoModifier || modifiers == Qt::ShiftModifier || modifiers == Qt::ControlModifier)) {
+            if (!nativeCaret(pane)) return false;
+            if (pressed) {
+                const auto query = modifiers == Qt::ShiftModifier ? QStringLiteral("references")
+                    : modifiers == Qt::ControlModifier ? QStringLiteral("outline") : QStringLiteral("definition");
+                reportCaret(id, pane, QStringLiteral("navigation:") + query);
+            }
+        } else if (modifiers == (Qt::ControlModifier | Qt::AltModifier) && (key->key() == Qt::Key_Up || key->key() == Qt::Key_Down)) {
             const bool forward = key->key() == Qt::Key_Down;
             if (!pane.editor->workspaceOccurrence(forward)) return false;
             if (pressed && pane.editor->moveToWorkspaceOccurrence(forward)) {
@@ -920,6 +973,17 @@ private:
             if (!pane->delivered || !hick_editor_snapshot_matches(source.get(), pane->delivered.get())) return;
             const auto selected = retained->sourceSelection();
             emit sourceSelectionChanged(id, pane->revision, double(selected.anchor), double(selected.caret));
+            if (const auto view = retained->workspaceView()) {
+                const QVariantMap reading{{QStringLiteral("anchor"), double(view->selection.anchor)},
+                    {QStringLiteral("caret"), double(view->selection.caret)}, {QStringLiteral("top"), view->top},
+                    {QStringLiteral("origin"), double(view->origin)}, {QStringLiteral("horizontal"), view->horizontal},
+                    {QStringLiteral("column"), view->column}, {QStringLiteral("beforeWrap"), view->selection.beforeWrap}};
+                if (pane->viewRevision != pane->revision || pane->lastView != reading) {
+                    pane->viewRevision = pane->revision;
+                    pane->lastView = reading;
+                    emit sourceViewChanged(id, pane->revision, reading);
+                }
+            }
             reportCaret(id, *pane);
         });
     }
@@ -929,8 +993,9 @@ private:
         const auto observe = [this, id, editor] { queueSelection(id, editor); };
         connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
         connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
-        const auto reposition = [this, id] {
+        const auto reposition = [this, id, editor] {
             if (const auto pane = panes.constFind(id); pane != panes.cend()) placeCaretPopup(*pane);
+            queueSelection(id, editor);
         };
         for (auto *bar : {editor->documentScrollBar(), editor->longLineScrollBar(),
                 editor->textControl()->horizontalScrollBar(), editor->textControl()->verticalScrollBar()})
@@ -982,6 +1047,8 @@ private:
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
         bool selectionPending = false;
+        int viewRevision = -1;
+        QVariantMap lastView;
         int authorshipRevision = -1;
         QVariantList authorshipRanges;
         CaretLanguagePopup *popup = nullptr;
@@ -991,6 +1058,7 @@ private:
         bool languageEnabled = false;
         bool choicePending = false;
         bool offerRequested = false;
+        bool navigating = false;
         std::optional<std::pair<int, QString>> batchContinuation;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;

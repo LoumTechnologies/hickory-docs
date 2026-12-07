@@ -164,7 +164,7 @@ public sealed class HickoryEditor : UserControl
         input.SelectionChanged += (_, _) => { RefreshMarkdownViews(); WorkspaceCaretChanged?.Invoke(); };
         input.GotFocus += (_, _) => WorkspaceCaretChanged?.Invoke();
         input.LostFocus += (_, _) => WorkspaceCaretInvalidated?.Invoke();
-        scroll.Scroll += (_, args) => Install(args.NewValue, Selection());
+        scroll.Scroll += (_, args) => { Install(args.NewValue, Selection()); WorkspaceCaretChanged?.Invoke(); };
         input.HandleCreated += (_, _) => { RefreshViewport(); ScheduleMarkdown(); };
         input.SizeChanged += (_, _) => { RefreshViewport(); findPanel?.Place(); };
         input.FontChanged += (_, _) => RefreshViewport();
@@ -173,6 +173,39 @@ public sealed class HickoryEditor : UserControl
     }
 
     public long SourceLineCount => snapshot.Lines;
+
+    public readonly record struct WorkspaceView(long Anchor, long Caret, int Top, long Origin,
+        int Horizontal, int Column, bool BeforeWrap);
+
+    public WorkspaceView? ReadWorkspaceView()
+    {
+        if (IsDisposed || installing || input.Composing || pendingProjectionSelection is not null || !input.IsHandleCreated)
+            return null;
+        var selected = Selection();
+        var top = scroll.Value;
+        if (snapshot.Line(top) is not { } row) return null;
+        return new WorkspaceView(selected.Start, selected.End, top, VisibleOrigin() ?? row.Start,
+            input.ReadScrollPosition().Width, 0, selected.BeforeWrap);
+    }
+
+    public bool RevealWorkspaceSelection(long revision, long anchor, long caret, WorkspaceView? viewport)
+    {
+        if (IsDisposed || installing || input.Composing || pendingProjectionSelection is not null ||
+            revision != WorkspaceRevision || anchor > caret || snapshot.LineAt(anchor) is null ||
+            snapshot.LineAt(caret) is null || snapshot.SplitsCrlf(anchor) || snapshot.SplitsCrlf(caret)) return false;
+        if (viewport is { } saved && (saved.Top < 0 || saved.Horizontal < 0 ||
+            snapshot.LineAt(saved.Origin) != saved.Top || snapshot.SplitsCrlf(saved.Origin))) return false;
+        var selection = new WindowSelection(anchor, caret, viewport?.BeforeWrap == true);
+        ClearWorkspaceOccurrences();
+        if (viewport is not { } view)
+        {
+            RevealHistorySelection(selection);
+            return parked is null;
+        }
+        Install(Math.Min(view.Top, MaximumTop), selection, topOffset: view.Origin);
+        input.RestoreHorizontalPosition(view.Horizontal);
+        return true;
+    }
 
     public (long Offset, Rectangle Bounds)? ReadWorkspaceCaret()
     {
@@ -1666,6 +1699,19 @@ public sealed class HickoryEditor : UserControl
         }
 
         internal int TopLine => (int)SendMessage(Handle, GetFirstVisibleLine, 0, 0);
+
+        internal Size ReadScrollPosition()
+        {
+            var point = new NativeSize();
+            SendMessage(Handle, 0x04dd, 0, ref point); // EM_GETSCROLLPOS
+            return new Size(point.Width, point.Height);
+        }
+
+        internal void RestoreHorizontalPosition(int horizontal)
+        {
+            var point = new NativeSize { Width = horizontal, Height = ReadScrollPosition().Height };
+            SendMessage(Handle, 0x04de, 0, ref point); // EM_SETSCROLLPOS
+        }
 
         internal LocalSpan VisibleCharacterRange(int length)
         {

@@ -5980,8 +5980,39 @@ source revision change. Both browser entry points and the Rust-backed
 Simple Browser replayed the genuine Python fixture with the same ranges.
 See the captures and receipts under `target/issue137-kde-occurrences`
 and `target/issue137-kde-occurrences-genuine`. The WinForms build passed.
-Live WinForms painting and project-wide Find References in the two native
-desktop panes still need verification and integration respectively.
+Live WinForms painting still needs verification.
+
+### Project-wide navigation in the native desktop panes
+
+The Edit menu sends semantic queries from the retained native caret.
+F12 opens definition results, Shift+F12 opens references, and Ctrl+F12
+opens the file outline. The floating source popup shows workspace paths
+and exact line and column addresses. Selecting a result in the current
+file previews the surrounding source. Enter or a pointer click follows
+the result. Ctrl+Alt+Left and Ctrl+Alt+Right step through workspace
+history. The native pane acknowledges the restored source selection and
+viewport before the history advances.
+
+In the mounted Qt app, basedpyright resolved `value` at line 87,
+column 9 in `navigation.py` to line 1, column 13 in
+`semantic_target.py`. Back restored UTF-16 offset 1572 and viewport
+origin 1240. Forward returned to the definition. Find usages from the
+Edit menu returned the import, the read and the declaration. Both
+keyboard acceptance and a pointer click on the read landed at line 87,
+column 7. The pane kept its bounds and both
+files retained their saved bytes.
+
+A controlled provider held the original Find References reply until
+results for a second binding were visible. Releasing the old reply left
+the second set actionable. See the mounted receipts in
+`target/issue137-native-navigation` and `target/issue137-native-navigation-held`.
+The focused Qt control test also restored the original horizontal and
+vertical scroll and refused to restore a view tied to a changed source
+revision. The Rust-backed browser passed its focused navigation replay
+with basedpyright and clangd, including exact history and obsolete-source
+refusal. See `target/issue137-native-navigation-browser.log`. The
+WinForms build passed. Live Windows navigation still needs verification,
+and the optional collaborative native panes still need this integration.
 
 ### Inline reading in the Rust-backed browser
 
