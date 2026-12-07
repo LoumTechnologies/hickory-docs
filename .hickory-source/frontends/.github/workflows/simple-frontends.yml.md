@@ -6,7 +6,8 @@ For maintainers iterating on the Apple, Android, Windows, KDE and browser editor
 Each platform job runs the same focused recipe available locally. Pull requests use the shared path selector. Every master push runs the jobs below. Windows builds the actual app folder and opens it in WebView2.
 The native Windows run uses the same installed shell, locates the Rust-backed
 field via Windows accessibility, and drives the large-file jump and Save keys.
-A manual dispatch runs the focused WinForms contributor completion replay.
+A manual dispatch runs the focused WinForms contributor completion or
+signature replay.
 It builds the Rust-backed editor and uses Python for the controlled language
 server, so maintainers can exercise Windows input without a local Windows host.
 
@@ -24,6 +25,12 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      contributor_replay:
+        description: WinForms contributor replay
+        type: choice
+        options: [completion, signature]
+        default: completion
 jobs:
   changes:
     if: github.event_name == 'pull_request'
@@ -117,14 +124,15 @@ jobs:
       - uses: actions/setup-python@v5
         if: github.event_name == 'workflow_dispatch'
         with: { python-version: '3.12' }
-      - name: Verify native WinForms contributor completion
+      - name: Verify native WinForms contributor editing
         if: github.event_name == 'workflow_dispatch'
         env:
           HICKORY_RUST_EDITOR: '1'
+          HICKORY_WINDOWS_CONTRIBUTOR_REPLAY: ${{ inputs.contributor_replay }}
         shell: bash
         run: |
           just simple-build windows
-          node scripts/test-simple-windows.mjs --native-contributor-completion-only
+          node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
   linux:
     needs: [changes]
     if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')

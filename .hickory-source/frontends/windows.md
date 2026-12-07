@@ -1117,6 +1117,7 @@ internal sealed class NativeSourceBridge
 
             signature.Clear();
             signature.Text = reading.Hint?.Label ?? "";
+            signature.AccessibleDescription = "";
             signature.SelectAll();
             signature.SelectionFont = signature.Font;
             signature.Select(0, 0);
@@ -1126,6 +1127,7 @@ internal sealed class NativeSourceBridge
                 using var emphasis = new Font(signature.Font, FontStyle.Bold);
                 signature.SelectionFont = emphasis;
                 signature.Select(0, 0);
+                signature.AccessibleDescription = signature.Text.Substring(start, end - start);
             }
             signature.BackColor = BackColor;
         }
@@ -1920,6 +1922,10 @@ Markdown copy fragment and a separate open project entry. Build with
 Python fixture uses the same projected member and deferred documentation
 as the browser and mobile replays.
 
+The `--native-contributor-signature-only` replay continues from that
+completion into a call. A held first-argument answer must leave the
+second argument active in the native reading after the draft changes.
+
 If the workspace never reaches WebView2, read the visible WinForms status
 through UI Automation so the replay reports a host startup error even
 before the browser debugger can connect. Include the end of the local
@@ -1951,7 +1957,8 @@ async function eventually(probe, label, timeout = 45000) {
 
 const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
 const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
-const nativeContributor = process.argv.includes("--native-contributor-completion-only");
+const nativeContributorSignature = process.argv.includes("--native-contributor-signature-only");
+const nativeContributor = nativeContributorSignature || process.argv.includes("--native-contributor-completion-only");
 const focusedNative = nativeGrouped || nativeContributor;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
 assert.ok(!nativeContributor || !nativeGrouped, "Select one focused native replay.");
@@ -2186,7 +2193,8 @@ fixtures = runpy.run_path(sys.argv[1])
 folder = Path(sys.argv[2])
 root = folder / "workspace"
 if sys.argv[3] == "prepare":
-    cases, servers, _ = fixtures["authored_completion_fixtures"](root, folder, "contributor", ascii_only=True)
+    cases, servers, _ = fixtures["authored_completion_fixtures"](
+        root, folder, "contributor", ascii_only=True, call=sys.argv[4] == "signature")
     (root / ".hick-lsp.json").write_text(json.dumps({"servers": servers}), encoding="utf-8")
     result = cases["python"]
 else:
@@ -2199,7 +2207,8 @@ else:
 print(json.dumps(result))
 `;
   return JSON.parse(execFileSync(process.env.HICKORY_SIMPLE_TEST_PYTHON ?? "python",
-    ["-c", program, resolve("scripts/test-source-completion-browser.py"), temp, action],
+    ["-c", program, resolve("scripts/test-source-completion-browser.py"), temp, action,
+      nativeContributorSignature ? "signature" : "completion"],
     { encoding: "utf8", timeout: 20000 }));
 }
 
@@ -2207,6 +2216,9 @@ async function verifyNativeContributor(page, tree, profile) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   const replyIds = new Set();
   const documentationReplies = new Set();
+  let holdSignature = false;
+  let heldSignatureId;
+  let retiredSignatureReply = false;
   page.on("websocket", socket => {
     function lsp(payload) {
       return Buffer.isBuffer(payload) && payload[0] === 2
@@ -2217,10 +2229,17 @@ async function verifyNativeContributor(page, tree, profile) {
       if (request?.method === "completionItem/resolve" && request.params.label === profile.heldDocumentation) {
         replyIds.add(request.id);
       }
+      if (holdSignature && heldSignatureId === undefined && request?.method === "textDocument/signatureHelp" &&
+          request.params.position.line === profile.line && request.params.position.character === profile.character + "checkout(".length) {
+        heldSignatureId = request.id;
+      }
     });
     socket.on("framereceived", ({ payload }) => {
       const reply = lsp(payload);
       if (replyIds.has(reply?.id) && reply.result?.documentation) documentationReplies.add(reply.id);
+      if (heldSignatureId !== undefined && reply?.id === heldSignatureId && reply.result === null) {
+        retiredSignatureReply = true;
+      }
     });
   });
   await page.reload();
@@ -2264,7 +2283,7 @@ async function verifyNativeContributor(page, tree, profile) {
   const expectState = (source, caret) => expect.poll(state).toEqual({ source, selection: [caret, caret], focus: id });
   const from = profile.anchor - profile.trigger.length;
   const suffix = profile.source.slice(end);
-  const offer = async () => (await trace()).packets.filter(packet => packet.id === id).at(-1);
+  const offer = async () => (await trace()).packets.findLast(packet => packet.id === id && Array.isArray(packet.data.rows));
   const labels = [...profile.alternateLabels, profile.label];
 
   await expectState(profile.source, end);
@@ -2299,11 +2318,67 @@ async function verifyNativeContributor(page, tree, profile) {
   await expectState(typed, typedCaret);
   sendNativeKeys("^+z");
   await expectState(profile.source, end);
+  const signatures = [];
+  if (profile.callParameters) {
+    const opening = "checkout(";
+    const call = profile.callParameters;
+    const prefix = profile.source.slice(0, profile.anchor);
+    function nativeParameter() {
+      return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $window = Get-Process -Id ${app.pid}
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+        $name = [System.Windows.Automation.PropertyCondition]::new(
+          [System.Windows.Automation.AutomationElement]::NameProperty, 'Call signature')
+        $signature = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
+        if ($null -ne $signature -and !$signature.Current.IsOffscreen) { $signature.Current.HelpText }
+      `], { encoding: "utf8", timeout: 10000 }).trim();
+    }
+    sendNativeKeys(`{BACKSPACE ${profile.label.length}}checkout{(}`);
+    const closer = await eventually(async () => {
+      const observed = await state();
+      const caret = profile.anchor + opening.length;
+      if (observed.focus !== id || !observed.selection || observed.selection.some(offset => offset !== caret)) return;
+      const exact = prefix + opening;
+      if (observed.source === exact + suffix) return { text: "" };
+      if (observed.source === exact + ")" + suffix) return { text: ")" };
+    }, "native call opener");
+    async function readArgument(entered, active) {
+      const source = prefix + entered + closer.text + suffix;
+      const caret = profile.anchor + entered.length;
+      await expectState(source, caret);
+      await expect.poll(async () => {
+        const packet = await offer();
+        const hint = packet?.data.hint;
+        return hint?.active ? hint.label.slice(...hint.active) : null;
+      }).toBe(active);
+      return { source, caret, active };
+    }
+    signatures.push(await readArgument(opening, call.first));
+    await expect.poll(nativeParameter).toBe(call.first);
+    sendNativeKeys(call.typed);
+    const second = opening + call.typed;
+    signatures.push(await readArgument(second, call.second));
+    await expect.poll(nativeParameter).toBe(call.second);
+    holdSignature = true;
+    await writeFile(join(temp, "routed-release.signature-armed"), "");
+    sendNativeKeys(`{LEFT ${call.typed.length}}`);
+    await eventually(() => stat(join(temp, "routed-release.signature-held")).then(() => true, () => false),
+      "held first-argument reply");
+    sendNativeKeys(`{RIGHT ${call.typed.length}}2`);
+    const changed = second + "2";
+    await readArgument(changed, call.second);
+    await writeFile(join(temp, "routed-release.signature"), "");
+    await expect.poll(() => retiredSignatureReply).toBe(true);
+    signatures.push(await readArgument(changed, call.second));
+    await expect.poll(nativeParameter).toBe(call.second);
+  }
   assert.deepEqual(await pane.boundingBox(), bounds);
   const provider = contributorFixture("verify");
   console.log("WinForms contributor completion receipt", JSON.stringify({
     path: profile.path, typed, accepted: profile.source, selections: { typed: typedCaret, accepted: end },
-    bounds, documentation, provider,
+    bounds, documentation, provider, signatures,
   }));
 }
 </ui:copy>

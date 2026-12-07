@@ -5,6 +5,12 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      contributor_replay:
+        description: WinForms contributor replay
+        type: choice
+        options: [completion, signature]
+        default: completion
 jobs:
   changes:
     if: github.event_name == 'pull_request'
@@ -98,14 +104,15 @@ jobs:
       - uses: actions/setup-python@v5
         if: github.event_name == 'workflow_dispatch'
         with: { python-version: '3.12' }
-      - name: Verify native WinForms contributor completion
+      - name: Verify native WinForms contributor editing
         if: github.event_name == 'workflow_dispatch'
         env:
           HICKORY_RUST_EDITOR: '1'
+          HICKORY_WINDOWS_CONTRIBUTOR_REPLAY: ${{ inputs.contributor_replay }}
         shell: bash
         run: |
           just simple-build windows
-          node scripts/test-simple-windows.mjs --native-contributor-completion-only
+          node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
   linux:
     needs: [changes]
     if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')

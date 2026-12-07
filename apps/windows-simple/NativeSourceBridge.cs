@@ -418,6 +418,7 @@ internal sealed class NativeSourceBridge
 
             signature.Clear();
             signature.Text = reading.Hint?.Label ?? "";
+            signature.AccessibleDescription = "";
             signature.SelectAll();
             signature.SelectionFont = signature.Font;
             signature.Select(0, 0);
@@ -427,6 +428,7 @@ internal sealed class NativeSourceBridge
                 using var emphasis = new Font(signature.Font, FontStyle.Bold);
                 signature.SelectionFont = emphasis;
                 signature.Select(0, 0);
+                signature.AccessibleDescription = signature.Text.Substring(start, end - start);
             }
             signature.BackColor = BackColor;
         }
