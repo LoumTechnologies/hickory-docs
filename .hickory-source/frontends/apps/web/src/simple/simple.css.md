@@ -358,12 +358,17 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-source-host :is(.rust-editor, .rust-editor-field) { background: var(--editor-background); color: var(--editor-foreground); }
 .simple-rust-source-host :is(.rust-editor-field, .rust-editor-caret-measure) { font-family: var(--editor-font); }
 .simple-rust-source-host .rust-editor-field::selection { background: var(--editor-selection); }
-.simple-rust-source-host { flex: 1; min-height: 0; min-width: 0; background: var(--editor-background); --rust-editor-font-size: 13px; }
-.simple-rust-source-host:has(> .simple-rust-opening-preview) { position: relative; }
+.simple-rust-source-host { position: relative; flex: 1; min-height: 0; min-width: 0; background: var(--editor-background); --rust-editor-font-size: 13px; }
 .simple-rust-opening-preview {
   position: absolute; inset: 0; margin: 0; padding: 2px 8px; overflow: hidden;
   font: 13px/18px var(--editor-font); color: var(--editor-foreground); background: var(--editor-background);
 }
+.simple-rust-occurrences {
+  position: absolute; inset: 0; z-index: 11; overflow: hidden; pointer-events: none;
+  color: var(--editor-foreground);
+}
+.simple-rust-occurrences > span { position: absolute; background: var(--lsp-highlight); }
+.simple-rust-occurrences > [data-kind="write"] { box-shadow: inset 0 -2px currentColor; }
 .simple-rust-equation-rail {
   position: absolute; inset: 0; z-index: 10; pointer-events: none;
 }

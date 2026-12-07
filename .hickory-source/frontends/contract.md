@@ -5557,8 +5557,22 @@ opens the project-wide results. [Issue 137](https://github.com/LoumTechnologies/
   acceptance.
 
 The Windows and KDE webview paths share the browser implementation. Native
-runtime acceptance for those shells, the optional Rust browser editor,
-full editor workflow coverage and the 40-language fixture matrix remain open.
+runtime acceptance for those shells, completion on the optional Rust browser
+editor, full editor workflow coverage and the 40-language fixture matrix remain
+open.
+
+The Rust-backed Simple Browser textarea uses the existing workspace language
+session for occurrence highlights. In a mounted Chromium replay with
+basedpyright, the outer `total` produced writes at UTF-16 ranges `[17,22)`
+and `[31,36)` and a read at `[137,142)`. The shadowing declaration produced
+a write at `[95,100)` and a read at `[120,125)`. The same-spelled string and
+comment produced no marks. Selecting a range cleared the highlights. An
+outer reply held until after the move to the inner declaration could not
+restore the outer marks. Next Occurrence moved to offset 120. The textarea,
+viewport dimensions, scroll position and saved bytes were preserved. Replay
+with `python3 scripts/test-simple-browser.py --rust-occurrences-only` and the
+installed basedpyright JavaScript entry point in
+`HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
 
 ### Provider commit punctuation
 

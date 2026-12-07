@@ -1123,6 +1123,13 @@ its unchanged portions through shifted viewport offsets and measure against
 the new input geometry. The worker's current result restores table editing
 after confirming the current source range.
 
+The workspace language session also serves the Rust textarea. For occurrence
+highlights, wait for a settled caret and retain its pane and exact draft
+revision while the provider replies. Reject responses for an older caret,
+closed pane or edited source. Convert valid provider ranges through the Rust
+line index and measure only visible ranges. The marks sit over the native
+text without taking input, moving the caret, or changing scroll geometry.
+
 <ui:copy id="simple-browser-rust-source">
 import type { EditorBuffer, EditorDocument, EditorSnapshot, SourceReplacement, Span } from "../../examples/rust-editor/buffer";
 
@@ -2493,6 +2500,120 @@ function RustSourcePane(props: WorkspaceDocumentProps & { modules: RustSourceMod
     openingText={active ? undefined : buffer.text.slice(0, 32_768)} />;
 }
 
+type RustOccurrence = Span & { kind: "read" | "write" | "text" };
+
+function RustOccurrences({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const { client, ready, uri } = useSimpleLanguage(buffer);
+  const rail = useRef<HTMLDivElement>(null);
+  const { text, sourceRevision, namespace } = buffer;
+  const path = buffer.file.path;
+  useLayoutEffect(() => {
+    const layer = rail.current;
+    if (!client || !ready || !layer || !sameDocumentUri(uri, documentUri(path)) || buffer.resourceDeleted || buffer.transient) return;
+    const { surface } = pane;
+    const { input, viewport } = surface;
+    const window = input.ownerDocument.defaultView;
+    if (!window) return;
+    let disposed = false;
+    let caret: number | undefined;
+    let marks: RustOccurrence[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let frame = 0;
+    let request = 0;
+    const activeCaret = () => {
+      if (disposed || currentRustSource(buffer) !== pane || input.ownerDocument.activeElement !== input || surface.isComposing()
+        || buffer.sourceRevision !== sourceRevision || buffer.file.path !== path || buffer.namespace !== namespace
+        || buffer.resourceDeleted) return;
+      const selection = surface.selection();
+      if (selection.start === selection.end) return selection.start;
+    };
+    function paint() {
+      frame = 0;
+      const visible = surface.visiblePreviewOffsets();
+      const elements: HTMLSpanElement[] = [];
+      if (visible && caret !== undefined && activeCaret() === caret) {
+        for (const mark of marks) {
+          if (mark.start < visible.start || mark.end > visible.end) continue;
+          const rect = surface.occurrenceRect(mark);
+          if (!rect) continue;
+          const element = input.ownerDocument.createElement("span");
+          element.dataset.kind = mark.kind;
+          element.dataset.from = String(mark.start);
+          element.dataset.to = String(mark.end);
+          Object.assign(element.style, { left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+          elements.push(element);
+        }
+      }
+      layer!.replaceChildren(...elements);
+    }
+    const schedulePaint = () => { if (!frame) frame = window.requestAnimationFrame(paint); };
+    function refresh() {
+      const next = activeCaret();
+      if (next === caret) return;
+      caret = next;
+      clearTimeout(timer);
+      marks = [];
+      layer!.replaceChildren();
+      const ticket = ++request;
+      if (next === undefined) return;
+      timer = setTimeout(async () => {
+        const position = surface.position();
+        if (!position || activeCaret() !== next || request !== ticket) return;
+        const highlights = await client!.documentHighlight(uri, position).catch(() => []);
+        if (activeCaret() !== next || request !== ticket) return;
+        for (const { range, kind } of highlights) {
+          const start = surface.offsetAt(range.start), end = surface.offsetAt(range.end);
+          if (start === undefined || end === undefined || start >= end
+            || beforeSplitScalar(text, start) !== start || beforeSplitScalar(text, end) !== end) continue;
+          marks.push({ start, end, kind: kind === 3 ? "write" : kind === 2 ? "read" : "text" });
+        }
+        marks.sort((left, right) => left.start - right.start);
+        schedulePaint();
+      }, 90);
+    }
+    function move(event: KeyboardEvent) {
+      if (!event.altKey || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.isComposing) return;
+      const down = event.key === "ArrowDown";
+      if (!down && event.key !== "ArrowUp") return;
+      if (caret === undefined || activeCaret() !== caret) return;
+      const here = caret;
+      const other = marks.filter(({ start, end }) => here < start || here >= end);
+      if (!down) other.reverse();
+      const target = other.find(({ start }) => down ? start > here : start < here) ?? other[0];
+      if (!target || !surface.selectRange({ start: target.start, end: target.start })) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      refresh();
+    }
+    const caretEvents = ["focus", "blur", "select", "selectionchange", "keyup", "pointerup", "compositionstart", "compositionend"];
+    for (const event of caretEvents) input.addEventListener(event, refresh);
+    input.addEventListener("keydown", move, true);
+    input.addEventListener("scroll", schedulePaint, { passive: true });
+    viewport.addEventListener("scroll", schedulePaint, { passive: true });
+    const observer = new ResizeObserver(schedulePaint);
+    observer.observe(viewport);
+    const stopCapabilities = client.onServerCapabilities(() => {
+      if (activeCaret() === undefined) return;
+      caret = undefined;
+      refresh();
+    });
+    refresh();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.cancelAnimationFrame(frame);
+      for (const event of caretEvents) input.removeEventListener(event, refresh);
+      input.removeEventListener("keydown", move, true);
+      input.removeEventListener("scroll", schedulePaint);
+      viewport.removeEventListener("scroll", schedulePaint);
+      observer.disconnect();
+      stopCapabilities();
+      layer.replaceChildren();
+    };
+  }, [buffer, pane, client, ready, uri, path, namespace, sourceRevision, text, buffer.resourceDeleted]);
+  return <div className="simple-rust-occurrences" ref={rail} aria-hidden="true" />;
+}
+
 // Both Rust hosts run Find through the active pane, including its edit lease
 // and composition guard. The panel shares the mounted textarea's lifetime.
 function RustDocumentBody({ buffer, host, active, openingText }: {
@@ -2514,6 +2635,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
   }}>
     <div className="simple-rust-source-host" ref={host}>
       {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
+      {active && <RustOccurrences buffer={buffer} pane={active} />}
     </div>
     {active && <RustRichRail buffer={buffer} surface={active.surface} />}
     {!!findRequest && active && <RustFind buffer={buffer} pane={active} focusRequest={findRequest} close={() => {

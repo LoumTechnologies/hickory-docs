@@ -44,6 +44,10 @@ Unicode/CRLF bytes on disk. This extends rich source mapping, not real-IME or
 latency acceptance. Fixture selections use the native textarea selection API;
 all changes still enter through keyboard input and the visible Save action.
 
+The Rust occurrence replay holds a genuine Python reply while the caret moves
+to a shadowed binding. It checks the marked ranges and their read or write
+style, then sends Next Occurrence through the mounted textarea.
+
 <ui:copy id="simple-b622660cef-0">
 import { chromium, expect, firefox, webkit } from "../apps/web/node_modules/@playwright/test/index.mjs";
 import { createInterface } from "node:readline";
@@ -147,6 +151,69 @@ try {
         }
         case "browser-surface":
           await page.close(); page = await browser.newPage({ viewport: { width: 1100, height: 750 } }); await page.goto(request.url); break;
+        case "rust-occurrences": {
+          let held, holding = false;
+          const decode = message => typeof message !== "string" && message[0] === 2
+            ? JSON.parse(message.subarray(1).toString()) : undefined;
+          await page.routeWebSocket(/.*/, route => {
+            const server = route.connectToServer();
+            const pendingOuter = new Set();
+            route.onMessage(message => {
+              const frame = decode(message);
+              if (holding && frame?.method === "textDocument/documentHighlight" && frame.params.position.line === 1) {
+                pendingOuter.add(frame.id);
+              }
+              server.send(message);
+            });
+            server.onMessage(message => {
+              const frame = decode(message);
+              if (frame && pendingOuter.delete(frame.id)) held = () => route.send(message);
+              else route.send(message);
+            });
+          });
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await observeRustEditor();
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.locator("textarea.rust-editor-field").and(page.getByRole("textbox", { name: request.path, exact: true }));
+          await expect(field).toHaveValue(request.source);
+          const original = await field.elementHandle();
+          const state = () => field.evaluate(input => {
+            const viewport = input.closest(".rust-editor");
+            return { source: input.value, selection: [input.selectionStart, input.selectionEnd], focused: document.activeElement === input,
+              width: viewport.clientWidth, height: viewport.clientHeight, scroll: viewport.scrollTop };
+          });
+          const select = (start, end = start) => field.evaluate((input, [from, to]) => {
+            input.focus();
+            input.setSelectionRange(from, to);
+            input.dispatchEvent(new Event("select"));
+          }, [start, end]);
+          const marks = () => page.locator(".simple-rust-occurrences > span").evaluateAll(elements => elements.map(({ dataset }) =>
+            [Number(dataset.from), Number(dataset.to), dataset.kind]));
+          const { outer, inner } = request;
+          const outerStart = outer[0][0], innerStart = inner[0][0], innerRead = inner[1][0];
+          const before = await state();
+          await select(outerStart);
+          await expect.poll(marks, { timeout: 15_000 }).toEqual(outer);
+          await select(outerStart, outer[0][1]);
+          await expect.poll(marks).toEqual([]);
+          holding = true;
+          await select(outerStart);
+          await expect.poll(() => !!held).toBe(true);
+          await select(innerStart);
+          await expect.poll(marks).toEqual(inner);
+          holding = false;
+          held();
+          await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          expect(await marks()).toEqual(inner);
+          await field.press(`${process.platform === "darwin" ? "Meta" : "Control"}+Alt+ArrowDown`);
+          await expect.poll(state).toEqual({ ...before, selection: [innerRead, innerRead], focused: true });
+          await expect.poll(marks).toEqual(inner);
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          break;
+        }
         case "rust-opening-markdown": {
           await page.addInitScript(() => {
             const NativeWorker = window.Worker;

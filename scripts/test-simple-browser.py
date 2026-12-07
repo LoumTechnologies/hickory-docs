@@ -1660,6 +1660,19 @@ if __name__ == "__main__":
                 + b"Spacer row.\r\n" * 120 + b"\r\nTail equation $t^2$.\r\n")
         rust_code_model = "--rust-code-model-only" in sys.argv
         rust_room = "--rust-room-only" in sys.argv
+        rust_occurrences = "--rust-occurrences-only" in sys.argv
+        if rust_occurrences:
+            occurrence_path = "shadowed.py"
+            occurrence_source = '''def outer():
+    total = 0
+    total += 1
+    note = "total"  # total
+    def inner():
+        total = 2
+        return total
+    return total
+'''
+            (folder / occurrence_path).write_bytes(occurrence_source.encode())
         if rust_code_model:
             (folder / "model-target.ts").write_text("export const model = 42;\n")
             (folder / "rust-model.md").write_text('''Code model workspace source
@@ -1717,7 +1730,7 @@ function buildDiagram({sourceIndex}) {
         if "--managed-formatting-only" in sys.argv:
             managed_formatting_fixture(folder)
         installed_provider = os.environ.get("HICKORY_SIMPLE_TEST_PYTHON_PROVIDER")
-        if (any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
+        if (rust_occurrences or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
                 or "--workspace-changes-only" in sys.argv and installed_provider):
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             if not provider.is_file():
@@ -1889,11 +1902,17 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_occurrences:
+                driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
+                           outer=[[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]],
+                           inner=[[95, 100, "write"], [120, 125, "read"]])
+                assert (folder / occurrence_path).read_bytes() == occurrence_source.encode()
+                print("Browser: Rust occurrence marks, stale provider reply refusal, caret navigation and unchanged file passed")
             elif rust_opening:
                 driver.act("rust-opening-markdown", url=driver.url, path=opening_path)
                 print("Browser: opening table and equation appeared early, stale results were refused, and the current table upgraded in place")

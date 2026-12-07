@@ -1677,6 +1677,7 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     visiblePreviewOffsets: surface.visiblePreviewOffsets,
     sourceY: surface.sourceY,
     inlineRect: surface.inlineRect,
+    occurrenceRect: surface.occurrenceRect,
     blockRect: surface.blockRect,
     observePresence: (listener: () => void) => buffer.observeCarets?.(listener),
     update(name: string, readonly: boolean) {
@@ -1687,6 +1688,8 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     history: surface.history,
     replay: surface.replayCommand,
     position: surface.position,
+    offsetAt: surface.offsetAt,
+    isComposing: surface.isComposing,
     reveal: surface.revealLocation,
     selection: surface.selection,
     setSoftWrap: surface.setSoftWrap,
@@ -3981,6 +3984,12 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     return row === undefined || start === undefined ? undefined : { line: row, character: offset - start };
   }
 
+  function offsetAt({ line, character }: { line: number; character: number }) {
+    if (!Number.isSafeInteger(line) || line < 0 || !Number.isSafeInteger(character) || character < 0) return;
+    const row = snapshot.line(line);
+    if (row && character <= contentEnd(row) - row.start) return row.start + character;
+  }
+
   function visibleRows() {
     if (detached) return [];
     const top = verticalViewport.top;
@@ -4046,6 +4055,15 @@ The wrapped workspace replay exercises this ordering in all browser engines.
 
   function inlineRect(range: Span) {
     if (!projectionAvailable(range)) return;
+    return sourceInlineRect(range);
+  }
+
+  function occurrenceRect(range: Span) {
+    if (detached || composing || range.start >= range.end) return;
+    return sourceInlineRect(range);
+  }
+
+  function sourceInlineRect(range: Span) {
     const row = snapshot.lineAt(range.start);
     if (row === undefined) return;
     const line = snapshot.line(row);
@@ -4333,7 +4351,8 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     snapshot.close();
   }
   return {
-    suspend, resume, dispose, history, publishHistory, replayCommand, position, revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, blockRect,
+    suspend, resume, dispose, history, publishHistory, replayCommand, position, offsetAt, isComposing: () => composing,
+    revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, blockRect,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
     selection: selected, selectRange, replaceMatch, replaceMatches,
