@@ -62,6 +62,12 @@ grid can never take focus from a person already editing the file.
 
 A provider can answer with locations, nested document symbols, flat workspace symbols or call-hierarchy items. Normalize those shapes to named source locations once. Outlines inherit the queried document identity; workspace symbols and calls must carry their own identity. Caller/callee reads prepare provider items before asking for incoming and outgoing calls. The origin lease stays current through preparation so an obsolete reply cannot start the follow-up. A simple identifier from a named result travels with its source position. The host checks the exact identifier and its boundaries on a different file before activating it.
 
+The Rust pane uses the same location dialog as CodeMirror. It captures the
+native selection and interaction before the request. A local Peek reads a
+bounded span from that exact draft and leaves the editor in place. Choosing
+a jump uses the workspace's guarded open, so a late reply cannot activate
+a foreign file after the originating selection changed.
+
 The workspace buffer owns its language session, matching Apple and Android. Hiding a tab must not close the provider's document and erase usages or unsaved semantic knowledge. A small per-buffer subscription lets a mounted editor borrow current capabilities and diagnostics without owning their lifecycle; standalone document surfaces retain their existing local session. Provider attachment still follows readable text, and removing a buffer or unmounting the workspace closes its owner.
 
 Use the engine's document identity for literate controls and source folding.
@@ -91,6 +97,120 @@ export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
 const semanticCommands = new WeakMap<Buffer, (query: SemanticQuery, text?: string) => void>();
 export function openSemanticQuery(buffer: Buffer, query: SemanticQuery, text = "") { semanticCommands.get(buffer)?.(query, text); }
+
+function semanticLocationName(location: SemanticLocation) {
+  return location.name && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(location.name) ? location.name : undefined;
+}
+
+function SemanticLocationsPanel({ message, locations, current, close, open, peek }: {
+  message: string; locations: SemanticLocation[]; current: boolean; close: () => void;
+  open: (location: SemanticLocation, path: string) => void;
+  peek?: { available: (location: SemanticLocation) => boolean; read: (location: SemanticLocation) => string | undefined };
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const [excerpt, setExcerpt] = useState<{ label: string; source: string }>();
+  useEffect(() => { panel.current?.focus({ preventScroll: true }); }, []);
+  return <div ref={panel} tabIndex={-1} className="simple-semantic-results" role="dialog" aria-label="Semantic locations"
+    onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); close(); } }}>
+    <button type="button" aria-label="Close semantic locations" onClick={close}>×</button>
+    <p role="status">{current ? message : "Source or cursor changed. Run the query again."}</p>
+    {locations.map(location => {
+      const path = semanticPath(location.uri);
+      const label = `${location.name ? location.name + " · " : ""}${path ?? location.uri}:${location.range.start.line + 1}:${location.range.start.character + 1}`;
+      return <div key={JSON.stringify([location.uri, location.range.start])}>
+        <button type="button" disabled={!path || !current}
+          title={!path ? "Save this draft to a workspace path to navigate from it." : !current ? "Refresh the reading against the current source before navigating." : undefined}
+          onClick={() => { if (path && current) open(location, path); }}>{label}{!path ? " (unsupported target)" : ""}</button>
+        {peek?.available(location) && <button type="button" disabled={!current} aria-label={`Peek at ${label}`} onClick={() => {
+          const source = peek.read(location);
+          if (source !== undefined) setExcerpt({ label, source });
+        }}>Peek</button>}
+      </div>;
+    })}
+    {current && excerpt && <pre aria-label={`Source near ${excerpt.label}`}>{excerpt.source}</pre>}
+  </div>;
+}
+
+function RustSemanticNavigation({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const { client, uri, ready } = useSimpleLanguage(buffer);
+  const [result, setResult] = useState<{
+    ticket: number; current: () => boolean; message: string; locations: SemanticLocation[];
+  }>();
+  const ticket = useRef(0);
+  const [, refreshOrigin] = useState(0);
+  const { surface } = pane;
+  useEffect(() => {
+    const query = async (kind: SemanticQuery, text = "") => {
+      const id = ++ticket.current;
+      const prepared = captureRustSourceSelection(buffer), position = surface.position();
+      const { sourceRevision, namespace, text: source, file: { path } } = buffer;
+      const current = () => ticket.current === id && !!prepared?.current() && buffer.sourceRevision === sourceRevision &&
+        buffer.namespace === namespace && buffer.file.path === path && buffer.text === source && !buffer.resourceDeleted;
+      const base = { ticket: id, current, message: "Searching…", locations: [] as SemanticLocation[] };
+      if (!prepared || !position) {
+        setResult({ ...base, current: () => ticket.current === id, message: "Finish editing the current selection and retry." });
+        return;
+      }
+      if (!client || !ready || !sameDocumentUri(uri, documentUri(path))) {
+        setResult({ ...base, message: "Language services unavailable. Install a server for this workspace, then retry." });
+        return;
+      }
+      setResult(base);
+      try {
+        const locations = await querySemanticLocations(client, uri, position, kind, text, current);
+        if (current()) setResult({ ...base, locations, message: locations.length ? `${locations.length} locations` : "No results. The provider may still be indexing or may not support this query. Retry or choose another symbol." });
+      } catch (error) {
+        if (current()) setResult({ ...base, message: `${String(error)}. Retry language services.` });
+      }
+    };
+    const command = (kind: SemanticQuery, text?: string) => { void query(kind, text); };
+    semanticCommands.set(buffer, command);
+    return () => {
+      ticket.current++;
+      if (semanticCommands.get(buffer) === command) semanticCommands.delete(buffer);
+    };
+  }, [buffer, surface, client, ready, uri]);
+  const visible = !!result;
+  useEffect(() => {
+    if (!visible) return;
+    const invalidate = () => refreshOrigin(value => value + 1);
+    const events = ["input", "keydown", "pointerdown", "select", "selectionchange", "compositionstart"];
+    for (const event of events) surface.input.addEventListener(event, invalidate);
+    surface.viewport.addEventListener("scroll", invalidate);
+    return () => {
+      for (const event of events) surface.input.removeEventListener(event, invalidate);
+      surface.viewport.removeEventListener("scroll", invalidate);
+    };
+  }, [surface, visible]);
+  if (!result) return null;
+  const close = () => {
+    ticket.current++;
+    setResult(undefined);
+    focusSourceEditor(buffer);
+  };
+  return <SemanticLocationsPanel key={result.ticket} message={result.message} current={result.current()} locations={result.locations}
+    close={close} open={(location, path) => {
+      if (!result.current()) return;
+      openProviderLocation(path, location.range.start.line + 1, location.range.start.character, result.current, semanticLocationName(location));
+      setResult(undefined);
+    }} peek={{
+      available: location => sameDocumentUri(location.uri, uri),
+      read: location => {
+        if (!result.current() || !sameDocumentUri(location.uri, uri)) return;
+        const { line, character } = location.range.start;
+        const at = surface.offsetAt({ line, character });
+        const first = surface.offsetAt({ line: Math.max(0, line - 2), character: 0 });
+        const lastLine = Math.min(surface.lineCount() - 1, line + 2);
+        const last = surface.offsetAt({ line: lastLine, character: surface.lineLength(lastLine) });
+        const source = buffer.text;
+        if (at === undefined || first === undefined || last === undefined || beforeSplitScalar(source, at) !== at) return;
+        const from = Math.max(first, beforeSplitScalar(source, Math.max(0, at - 1800)));
+        const to = beforeSplitScalar(source, Math.min(last, at + 1800));
+        return source.slice(from, to);
+      },
+    }} />;
+}
+
 
 </ui:copy>
 
@@ -331,6 +451,22 @@ export function sourceEditorPosition(buffer: Buffer) {
   const view = editors.get(buffer)?.view;
   if (view) return utf16ToPosition(buffer.text, authoredOffset(view.state, view.state.selection.main.head));
 }
+export type RustSourceNavigationView = {
+  sourceId: string;
+  revision: number;
+  viewport: NonNullable<ReturnType<RustSurface["captureNavigationViewport"]>>;
+};
+
+export function captureRustSourceNavigationView(buffer: Buffer): RustSourceNavigationView | undefined {
+  const viewport = currentRustSource(buffer)?.surface.captureNavigationViewport();
+  if (viewport) return { sourceId: buffer.sourceId, revision: buffer.sourceRevision, viewport };
+}
+
+export function restoreRustSourceNavigationView(buffer: Buffer, saved: RustSourceNavigationView) {
+  return buffer.sourceId === saved.sourceId && buffer.sourceRevision === saved.revision &&
+    currentRustSource(buffer)?.surface.restoreNavigationViewport(saved.viewport) === true;
+}
+
 export function captureRustSourceSelection(buffer: Buffer) {
   const pane = currentRustSource(buffer);
   if (!pane || pane.surface.isComposing()) return;
@@ -555,8 +691,6 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       && !buffer.resourceDeleted && authoredSource(view.state) === source
       && view.state.selection.main.anchor === anchor && view.state.selection.main.head === head;
   }
-  const semanticPanel = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (semanticResult) semanticPanel.current?.focus(); }, [semanticResult !== null]);
   const [, refreshSemanticSelection] = useState(0);
   useEffect(() => {
     if (!view) return;
@@ -732,13 +866,18 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     if (!view || editors.get(buffer)?.view !== view || !view.dom.isConnected) return;
     const reveal = () => {
       const position = claimRevealPosition(buffer.file.path,authoredSource(view.state)); if (!position) return;
-      if (position.character === undefined) { revealLine(view, position.line - 1); return; }
+      if (position.restoreView) {
+        if (position.restoreView()) position.onRevealed?.();
+        return;
+      }
+      if (position.character === undefined) { revealLine(view, position.line - 1); position.onRevealed?.(); return; }
       if (position.line > view.state.doc.lines || position.character > view.state.doc.line(position.line).length) { setDebugNotice("Location no longer fits this source. Query again."); return; }
       const anchor = view.state.doc.line(position.line).from + position.character;
       const end = position.selectionEnd;
       const endLine = end && end.line <= view.state.doc.lines ? view.state.doc.line(end.line) : undefined;
       const head = end && endLine && end.character <= endLine.length ? endLine.from + end.character : anchor;
       view.dispatch({ selection: { anchor, head: Math.max(anchor, head) }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) }); view.focus();
+      position.onRevealed?.();
     };
     reveal(); return onRevealLine(path => { if (path === buffer.file.path) reveal(); });
   }, [view, buffer]);
@@ -851,24 +990,20 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   const semanticCurrent = !!view && !!semanticResult && semanticResult.ticket === semanticTicket.current && semanticResult.source === buffer.text && semanticResult.anchor === view.state.selection.main.anchor && semanticResult.head === view.state.selection.main.head;
   return <div className="document-body">
     {gitComparison.panel}
-    {semanticResult && <div ref={semanticPanel} tabIndex={-1} className="simple-semantic-results" role="dialog" aria-label="Semantic locations" onKeyDown={event => { if (event.key === "Escape") { semanticTicket.current++; setSemanticResult(null); view?.focus(); } }}>
-      <button type="button" aria-label="Close semantic locations" onClick={() => { semanticTicket.current++; setSemanticResult(null); view?.focus(); }}>×</button>
-      <p role="status">{semanticCurrent ? semanticResult.message : "Source or cursor changed. Run the query again."}</p>
-      {semanticResult.locations.map(location => { const path = semanticPath(location.uri); return <button type="button" key={JSON.stringify(location)} disabled={!path || !semanticCurrent} title={!path ? "Save this draft to a workspace path to navigate from it." : !semanticCurrent ? "Refresh the reading against the current source before navigating." : undefined} onClick={() => {
-        if (!path || !view) return;
+    {semanticResult && <SemanticLocationsPanel key={semanticResult.ticket} message={semanticResult.message} current={semanticCurrent}
+      locations={semanticResult.locations} close={() => { semanticTicket.current++; setSemanticResult(null); view?.focus(); }}
+      open={(location, path) => {
+        if (!view) return;
         const originCurrent = semanticOrigin(view, semanticResult.ticket, semanticResult.source, semanticResult.anchor, semanticResult.head);
         if (!originCurrent()) return;
         if (!workspaceLanguages && sameDocumentUri(location.uri, session.uri)) {
           const anchor = positionToUtf16(buffer.text, location.range.start);
           view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) }); view.focus();
         } else {
-          const name = location.name;
-          const providerName = name && /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(name) ? name : undefined;
-          openProviderLocation(path, location.range.start.line + 1, location.range.start.character, originCurrent, providerName);
+          openProviderLocation(path, location.range.start.line + 1, location.range.start.character, originCurrent, semanticLocationName(location));
         }
         setSemanticResult(null);
-      }}>{location.name ? `${location.name} · ` : ""}{path ?? location.uri}:{location.range.start.line + 1}:{location.range.start.character + 1}{!path ? " (unsupported target)" : ""}</button>; })}
-    </div>}
+      }} />}
     {csv && <button type="button" className="simple-source-toggle" disabled={!csvGrid || !view} title={!csvGrid ? (csvFailed ? "The table grid is unavailable. Reload to retry it." : "The table grid is loading.") : !view ? "Wait for the source editor to open." : csvFailed ? "Table grid unavailable. Keep editing source or reload to retry the grid." : !csvGrid ? "Loading the table grid" : undefined} onClick={() => setCsvGridSelected(value => !value)}>{showingCsvGrid ? "Edit source text" : "Edit table as grid"}</button>}
     {showingCsvGrid && csvGrid && view && <CsvGrid modules={csvGrid} embeddedControls="bounded" source={buffer.text} chooseFormulaLanguage header delimiter="," sourceCurrent={() => !buffer.readonly && authoredSource(view.state) === tableSource && buffer.text === tableSource}
       onChange={buffer.readonly ? undefined : text => { if (!buffer.readonly && buffer.text === tableSource && authoredSource(view.state) === tableSource) view.dispatch({ ...authoredChanges(view.state,[{from:0,to:authoredSource(view.state).length,insert:text}]), userEvent: "input.table" }); }} />}
@@ -2594,18 +2729,8 @@ function RustSourcePane(props: WorkspaceDocumentProps & { modules: RustSourceMod
       const pane = mountRustSource(buffer, modules, parent, isCurrent, prepared);
       setActive(pane);
       activeRustSources.set(buffer, pane);
-      const reveal = (path: string) => {
-        if (path !== buffer.file.path || currentRustSource(buffer) !== pane) return;
-        const position = claimRevealPosition(path, buffer.text, pane.surface.input);
-        const end = position?.selectionEnd;
-        if (position && pane.surface.reveal(position.line - 1, position.character,
-          end && {row: end.line - 1, character: end.character})) position.onRevealed?.();
-      };
-      const stopReveal = onRevealLine(reveal);
-      reveal(buffer.file.path);
       buffer.editorHistoryChanged();
       return () => {
-        stopReveal();
         if (activeRustSources.get(buffer) === pane) activeRustSources.delete(buffer);
         pane.setLease(() => false);
         if (isCurrent() && suspendRustSource(buffer, pane)) return;
@@ -3723,7 +3848,22 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
     if (!active) return;
     const show = () => setFindRequest(value => value + 1);
     openRustFind.set(buffer, show);
-    return () => { if (openRustFind.get(buffer) === show) openRustFind.delete(buffer); };
+    const reveal = (path: string) => {
+      if (path !== buffer.file.path || currentRustSource(buffer) !== active) return;
+      const position = claimRevealPosition(path, buffer.text, active.surface.input);
+      if (!position) return;
+      const end = position.selectionEnd;
+      const revealed = position.restoreView
+        ? position.restoreView()
+        : active.surface.reveal(position.line - 1, position.character, end && {row: end.line - 1, character: end.character});
+      if (revealed) position.onRevealed?.();
+    };
+    const stop = onRevealLine(reveal);
+    reveal(buffer.file.path);
+    return () => {
+      stop();
+      if (openRustFind.get(buffer) === show) openRustFind.delete(buffer);
+    };
   }, [active, buffer]);
   return <div className="document-body" onKeyDownCapture={event => {
     if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
@@ -3739,6 +3879,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
         {active && <RustHover buffer={buffer} pane={active} />}
         {active && <RustDelimiters buffer={buffer} pane={active} />}
         {active && <RustOccurrences buffer={buffer} pane={active} />}
+        {active && <RustSemanticNavigation buffer={buffer} pane={active} />}
         {active && <RustCaretLanguage buffer={buffer} pane={active} />}
       </div>
       {!buffer.transient && (active ? <Minimap buffer={buffer} rust={active} /> : <div className="minimap" aria-hidden="true" />)}

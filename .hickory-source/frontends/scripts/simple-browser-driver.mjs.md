@@ -313,6 +313,176 @@ try {
           value = await state();
           break;
         }
+        case "rust-navigation": {
+          let delayed, hold = true;
+          const decode = message => typeof message !== "string" && message[0] === 2
+            ? JSON.parse(message.subarray(1).toString()) : undefined;
+          await page.routeWebSocket(/.*/, route => {
+            const server = route.connectToServer(), definitions = new Set();
+            route.onMessage(message => {
+              const frame = decode(message);
+              if (frame?.method === "textDocument/definition") definitions.add(frame.id);
+              server.send(message);
+            });
+            server.onMessage(message => {
+              const frame = decode(message);
+              if (frame && definitions.delete(frame.id) && hold && frame.result?.length) {
+                hold = false;
+                delayed = () => route.send(message);
+              } else route.send(message);
+            });
+          });
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await observeRustEditor();
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const rustField = path => page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          const field = rustField(request.path);
+          await expect(field).toBeVisible();
+          const original = await field.elementHandle();
+          const scrollToCall = () => field.evaluate(input => {
+            const viewport = input.closest(".rust-editor");
+            viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight - 40;
+          });
+          const select = (needle, start, end = start, direction = "none") => field.evaluate((input, args) => {
+            const at = input.value.indexOf(args.needle);
+            if (at < 0) throw new Error("Navigation witness source is outside the native input window.");
+            input.focus({ preventScroll: true });
+            input.setSelectionRange(at + args.start, at + args.end, args.direction);
+            input.dispatchEvent(new Event("select"));
+          }, { needle, start, end, direction });
+          const state = (source = request.source) => field.evaluate((input, fullSource) => {
+            const viewport = input.closest(".rust-editor");
+            const first = fullSource.indexOf(input.value);
+            if (first < 0) throw new Error("The mounted input window must come from the expected authored text.");
+            return { start: first + input.selectionStart, end: first + input.selectionEnd, direction: input.selectionDirection,
+              top: viewport.scrollTop, left: viewport.scrollLeft, selected: input.value.slice(input.selectionStart, input.selectionEnd),
+              width: viewport.clientWidth, height: viewport.clientHeight };
+          }, source);
+          const panel = page.getByRole("dialog", { name: "Semantic locations" });
+          const status = panel.getByRole("status");
+          const close = () => panel.getByRole("button", { name: "Close semantic locations" }).click();
+          const go = () => menu("Edit", "Go to definition");
+          const localTarget = `${request.path}:3:5`;
+          const call = "local_total(2)";
+          await scrollToCall();
+          await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await expect.poll(async () => (await field.inputValue()).includes(call)).toBe(true);
+          await select(call, 2, 7, "backward");
+          const originalState = await state();
+          expect(originalState.top).toBeGreaterThan(0);
+          expect(originalState.direction).toBe("backward");
+          await go();
+          await expect.poll(async () => {
+            if (!delayed && !/Searching/.test(await status.innerText())) { await close(); await go(); }
+            return !!delayed;
+          }, { timeout: 20_000 }).toBe(true);
+          await select(call, 4);
+          delayed();
+          await expect(status).toContainText("Source or cursor changed");
+          await expect(panel.getByRole("button", { name: localTarget, exact: true })).toHaveCount(0);
+          await close();
+
+          await select(call, 2, 7, "backward");
+          await go();
+          const local = panel.getByRole("button", { name: localTarget, exact: true });
+          await expect(local).toBeEnabled();
+          await panel.getByRole("button", { name: `Peek at ${localTarget}`, exact: true }).click();
+          await expect(panel.getByLabel(`Source near ${localTarget}`)).toContainText("def local_total(amount: int) -> int:");
+          expect(await state()).toEqual(originalState);
+          await local.click();
+          await expect.poll(async () => (await state()).top).toBeLessThan(originalState.top);
+          const definition = await state();
+          expect(definition.start).toBe(request.source.indexOf("local_total"));
+          expect(definition.end).toBe(definition.start);
+
+          await menu("Edit", "Navigate back");
+          await expect.poll(state).toEqual(originalState);
+          await menu("Edit", "Navigate forward");
+          await expect.poll(state).toEqual(definition);
+          await menu("Edit", "Navigate back");
+          await expect.poll(state).toEqual(originalState);
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+
+          await menu("Edit", "Find usages");
+          await expect(panel.getByRole("button", { name: localTarget, exact: true })).toBeVisible();
+          await expect(status).toContainText("2 locations");
+          await close();
+          page.once("dialog", dialog => dialog.accept("local_total"));
+          await menu("Edit", "Search workspace symbols");
+          await expect(panel.getByRole("button", { name: `local_total · ${localTarget}`, exact: true })).toBeVisible();
+          await close();
+
+          await select("print(value)", "print(".length + 2);
+          const crossOrigin = await state();
+          await go();
+          await panel.getByRole("button", { name: `${request.target}:1:13`, exact: true }).click();
+          const target = rustField(request.target);
+          await expect(target).toHaveValue("prefix = 0; value = 42\n");
+          await expect.poll(() => target.evaluate(input => input.selectionStart)).toBe(12);
+          await menu("Edit", "Navigate back");
+          await expect.poll(state).toEqual(crossOrigin);
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+
+          // A same-file departure becomes stale after native input changes that draft.
+          await select(call, 3);
+          await go();
+          await local.click();
+          await expect.poll(() => field.evaluate(input => input.selectionStart)).toBe(definition.start);
+          await page.keyboard.insertText("draft_");
+          const changed = request.source.replace("def local_total", "def draft_local_total");
+          const edited = await state(changed);
+          await menu("Edit", "Navigate back");
+          const viewMenu = page.locator("nav").getByText("View", { exact: true });
+          await viewMenu.click();
+          await expect(workspaceStatus()).toContainText("The recorded editor source changed.");
+          await viewMenu.click();
+          const editMenu = page.locator("nav").getByText("Edit", { exact: true });
+          await editMenu.click();
+          await expect(page.getByRole("button", { name: "Navigate back", exact: true })).toBeEnabled();
+          await editMenu.click();
+          expect(await state(changed)).toEqual(edited);
+
+          await page.getByRole("button", { name: request.implementationPath, exact: true }).click();
+          const cpp = rustField(request.implementationPath);
+          await expect(cpp).toHaveValue(request.implementationSource);
+          const cppInstance = await cpp.elementHandle();
+          const callSite = request.implementationSource.lastIndexOf("area") + 1;
+          await cpp.evaluate((element, position) => {
+            element.focus();
+            element.setSelectionRange(position, position);
+            element.dispatchEvent(new Event("select"));
+          }, callSite);
+          const implementation = panel.getByRole("button", { name: `${request.implementationPath}:2:29`, exact: true });
+          await menu("Edit", "Find implementations");
+          await expect.poll(async () => {
+            if (await implementation.isVisible()) return true;
+            if (!/Searching/.test(await status.innerText())) { await close(); await menu("Edit", "Find implementations"); }
+            return false;
+          }, { timeout: 20_000 }).toBe(true);
+          await implementation.click();
+          const override = request.implementationSource.indexOf("area", request.implementationSource.indexOf("Square"));
+          await expect.poll(() => cpp.evaluate(input => input.selectionStart)).toBe(override);
+          await menu("Edit", "Preview formatting");
+          const review = page.getByRole("dialog", { name: "Workspace change preview" });
+          await review.getByRole("button", { name: "Prepare formatting", exact: true }).click();
+          const apply = review.getByRole("button", { name: "Apply to source drafts", exact: true });
+          await expect(apply).toBeVisible();
+          await expect(cpp).toHaveValue(request.implementationSource);
+          await apply.click();
+          const formatted = "struct Shape {\n  virtual int area() = 0;\n};\n"
+            + "struct Square : Shape {\n  int area() override { return 9; }\n};\n"
+            + "int draw(Shape &shape) { return shape.area(); }\n";
+          await expect(cpp).toHaveValue(formatted);
+          expect(await cpp.evaluate((input, previous) => input === previous, cppInstance)).toBe(true);
+
+          value = { providers: ["basedpyright", "clangd"], implementation: true, reviewedFormatting: true, formatted, localPeek: true, delayedDefinitionRetired: true,
+            localHistoryRestored: true, crossFileHistoryRestored: true, staleHistoryRefused: true,
+            usages: true, workspaceSymbols: true, originalState, definition, crossOrigin, edited };
+          break;
+        }
         case "rust-hover": {
           await page.close();
           page = await browser.newPage({ viewport: { width: 1100, height: 750 }, hasTouch: true });
@@ -2644,6 +2814,10 @@ try {
           await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
           for (let count = 0; count < request.offset; count++) await page.keyboard.press("ArrowRight");
           if (request.query === "Search workspace symbols") page.once("dialog", dialog => dialog.accept(request.term ?? ""));
+          if (request.requireSignature) {
+            const hint = content.locator("xpath=ancestor::div[contains(@class,'cm-editor')][1]").locator(".cm-lsp-signature");
+            await expect(hint).toBeVisible({ timeout: 20_000 });
+          }
           await menu("Edit", request.query);
           const panel = page.getByRole("dialog", { name: "Semantic locations" });
           await panel.waitFor();

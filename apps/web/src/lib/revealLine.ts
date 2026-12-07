@@ -18,6 +18,8 @@ type RevealGuard = {
   current: () => boolean;
   accepts?: (editor: HTMLElement) => boolean;
   onRevealed?: () => void;
+  // History may carry an exact native view for this source instead of a line jump.
+  restoreView?: () => boolean;
   selectionEnd?: {line: number; character: number};
 };
 const pending = new Map<string, {line: number; character?: number; guard?: RevealGuard}>();
@@ -80,7 +82,7 @@ export function claimReveal(path: string): number | null {
 }
 /** Consume the same one-shot request while retaining its optional UTF-16 column. */
 export function claimRevealPosition(path: string, source?: string, editor?: HTMLElement): {line: number; character?: number; onRevealed?: () => void;
-  selectionEnd?: RevealGuard["selectionEnd"]} | null {
+  selectionEnd?: RevealGuard["selectionEnd"]; restoreView?: RevealGuard["restoreView"]} | null {
   const location = pending.get(path);
   if (!location) return null;
   const {line, character, guard} = location;
@@ -90,7 +92,8 @@ export function claimRevealPosition(path: string, source?: string, editor?: HTML
   if (guard && source !== guard.source) return null;
   const onRevealed = guard?.onRevealed;
   return {line, ...(character === undefined ? {} : {character}), ...(onRevealed ? {onRevealed} : {}),
-    ...(guard?.selectionEnd ? {selectionEnd: guard.selectionEnd} : {})};
+    ...(guard?.selectionEnd ? {selectionEnd: guard.selectionEnd} : {}),
+    ...(guard?.restoreView ? {restoreView: guard.restoreView} : {})};
 }
 
 /** Listen for requests. The handler is called with the path asked for; it

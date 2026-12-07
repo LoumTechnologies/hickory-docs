@@ -1697,6 +1697,8 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     offsetAt: surface.offsetAt,
     isComposing: surface.isComposing,
     reveal: surface.revealLocation,
+    captureNavigationViewport: surface.captureNavigationViewport,
+    restoreNavigationViewport: surface.restoreNavigationViewport,
     selection: surface.selection,
     setSoftWrap: surface.setSoftWrap,
     setProseParagraphs: surface.setProseParagraphs,
@@ -4356,12 +4358,19 @@ as inline decorations to anchor a popup at the caret.
   else if (initial !== undefined && snapshot.lineAt(initial) !== undefined) {
     showSelection({ start: initial, end: initial, direction: "none" }, true);
   } else resize();
+  function captureNavigationViewport(): SourceViewport | undefined {
+    if (composing || detached) return;
+    return { selection: selected(), top: verticalViewport.top, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
+      logicalTop: softWrap ? logicalAt(verticalViewport.top) : undefined };
+  }
+
   function suspend() {
     historyRun = undefined;
+    if (detached) return true;
+    const saved = captureNavigationViewport();
     // Uncommitted IME input cannot be carried into a different tab focus.
-    if (composing) return false;
-    detached = { selection: selected(), top: verticalViewport.top, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
-      logicalTop: softWrap ? logicalAt(verticalViewport.top) : undefined };
+    if (!saved) return false;
+    detached = saved;
     pending = undefined;
     cancelLongWrap();
     releaseCodeContext();
@@ -4375,6 +4384,26 @@ as inline decorations to anchor a popup at the caret.
     const saved = detached;
     if (!saved) return;
     detached = undefined;
+    installViewport(saved);
+    publishHistory();
+  }
+
+  // Navigation restores the same coordinates as remounting a retained tab.
+  // This changes the native view only, leaving draft bytes and undo entries in place.
+  function restoreNavigationViewport(saved: SourceViewport) {
+    if (detached || composing || snapshot.lineAt(saved.selection.start) === undefined ||
+      snapshot.lineAt(saved.selection.end) === undefined) return false;
+    historyRun = undefined;
+    verticalGoal = undefined;
+    wrapAnchor = undefined;
+    interaction++;
+    input.focus({ preventScroll: true });
+    installViewport(saved);
+    scheduleCarets();
+    return true;
+  }
+
+  function installViewport(saved: SourceViewport) {
     updateScrollHeight();
     verticalViewport.top = saved.top;
     viewport.scrollLeft = saved.left;
@@ -4384,7 +4413,6 @@ as inline decorations to anchor a popup at the caret.
       viewport.scrollLeft = saved.left;
       install(saved.selection, true);
     } else if (!horizontal) input.scrollLeft = saved.inputLeft;
-    publishHistory();
   }
   function dispose() {
     cancelDrag();
@@ -4429,7 +4457,7 @@ as inline decorations to anchor a popup at the caret.
   }
   return {
     suspend, resume, dispose, history, publishHistory, replayCommand, position, positionAt, sourceOffsetAtPoint, offsetAt, isComposing: () => composing,
-    revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
+    revealLocation, captureNavigationViewport, restoreNavigationViewport, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
     lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },

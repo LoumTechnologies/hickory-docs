@@ -4155,6 +4155,27 @@ need device acceptance. This change does not claim Android preview parity.
 
 Semantic navigation uses a provider query and a captured source position, independently of pane layout. All simple platforms offer Go to definition, Find usages, Go to type definition and Find implementations through their existing menus or Language tools. Results float over the editor without reserving content space. Location and LocationLink replies normalize to a list; unsupported identities remain visible but cannot open arbitrary filesystem or network targets. Workspace-authored `hick:///` paths open through the workspace, retaining existing buffers. A source, selection or connection mismatch refuses an obsolete result. Same-file navigation works on unsaved text; cross-file navigation refuses a dirty target whose provider coordinates cannot be established. These reads never save or generate files. Missing provider support reports an unavailable/empty response without blocking text.
 
+The Rust-backed Simple Browser opens the same semantic result dialog as
+CodeMirror. A local result can show an excerpt from the exact authored
+draft without moving its editor. Back and Forward restore a recorded Rust
+view after the owning editor has accepted the source revision. A changed
+revision leaves the trail entry available and refuses the old selection
+and scroll coordinates.
+
+In Chromium, basedpyright resolves `local_total` and finds its usages and
+workspace symbol. The replay holds a real definition reply while the
+caret moves. A fresh peek preserves the backward selection at UTF-16
+offsets 2342–2347 and the 680-pixel scroll position. Following the result
+opens offset 39 at scroll position 36. Back restores the original
+selection and viewport, including after a cross-file jump to
+`semantic_target.py`. An unsaved edit retires the earlier view. Apple
+clangd 21 resolves `Shape::area` to its override in `Square` and supplies
+formatting edits that reach the draft through the guarded workspace
+preview. The mounted textareas stay retained and the saved fixture files
+keep their original bytes. These replays cover plain Python and C++
+files. The CodeMirror replay waits for a real Python call hint before
+opening definition results. Both overlays preserve the scroller height.
+
 Verification, 2026-11-14: twenty-one focused browser component/model and File-menu witnesses passed, including obsolete-response refusal, destination-editor ownership, one-shot column reveals, save safety and math rendering safety. TypeScript checking and the simple production bundle passed. The real-provider `python3 scripts/test-simple-browser.py --semantic-navigation-only` flow passed against an isolated workspace: definition opened another file at its exact column, usages retained the importer after switching tabs, editor dimensions stayed fixed and disk bytes stayed unchanged. Fresh providers can require repeated explicit reads while indexing; the flow retries only those reads through the visible menu.
 
 Two focused Swift and two Kotlin location/snapshot witnesses passed. The macOS package, iOS simulator app and Android source/test compilation passed. Native pointer/popover behavior and live native semantic-provider interaction remain device acceptance work; type-definition and implementation results depend on provider support and have not received this Python system-flow verification. Only authored `hick:///` targets open in this slice; captured-project and generated-output URI targets remain visible unsupported locations. LSP targets carry no target-content hash: origin snapshots and dirty-target checks guard navigation, but externally changed saved target files can require another query. This is semantic navigation, not the complete IDE feature backlog.

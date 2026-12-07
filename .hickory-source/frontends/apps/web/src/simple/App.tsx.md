@@ -106,7 +106,8 @@ import type { TestSourcePoint } from "../api/testSources";
 import { workspaceCommands, type CommandContext } from "./WorkspaceCommands";
 import { SearchEverywhereView } from "./SearchEverywhereView";
 import { WorkspaceAnalysis as WorkspaceAnalysisModel } from "./WorkspaceAnalysis";
-import { focusSourceEditor, runEditorCommand, sourceEditorActivity, sourceEditorPosition, sourceSnippetContext } from "./Document";
+import { captureRustSourceNavigationView, focusSourceEditor, restoreRustSourceNavigationView, runEditorCommand,
+  sourceEditorActivity, sourceEditorPosition, sourceSnippetContext, type RustSourceNavigationView } from "./Document";
 import { WorkspaceChanges, requestWorkspaceChange, requestWorkspaceProposal } from "./WorkspaceChanges";
 import { WorkspaceAnalysisView, requestWorkspaceAnalysis } from "./WorkspaceAnalysisView";
 import { WorkspaceSearch } from "./WorkspaceSearch";
@@ -134,7 +135,7 @@ import {EditorRecoveryView,editorRecoveryTransport} from "./EditorRecoveryView";
 import { api,request } from "../api/client";
 import { AuthorshipLegend, matchesRecordedPrompt, readRecordedAuthorship, useRecordedAuthorship, type RecordedInstructionTrace, type RecordedPrompt } from "../lib/attribution";
 import { PlainDebugHosts,hasActivePlainDebugSession,retirePlainDebugIdentity } from "../debug/plainDebugHosts";
-import { onOpenLocation, onShowTerminal, openLocation, revealLine, showTerminalRequest } from "../lib/revealLine";
+import { onOpenLocation, onShowTerminal, revealLine, showTerminalRequest } from "../lib/revealLine";
 import type { OpenLocation } from "../lib/revealLine";
 import type { FileNode } from "../api/types";
 import { Buffer, Buffers, createSourceCopy,adoptCreatedDraft } from "./buffers";
@@ -283,6 +284,7 @@ type OpenFileOptions = {
   verify?: (buffer: Buffer) => Promise<void>;
 };
 type OpenedFile = {buffer: Buffer; current: () => boolean};
+type NavigationPoint = SemanticLocation & { view?: RustSourceNavigationView };
 export function App() {
   const [connection, setConnection] = useState<"opening" | "welcome" | "opened">(() =>
     new URLSearchParams(location.search).has("blank-window") ? "welcome" : "opening");
@@ -405,12 +407,12 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [showProblems, setShowProblems] = useState(false);
   const [buildProblems, setBuildProblems] = useState<BuildProblemsInput>();
   const [showWorkspaceSearch, setShowWorkspaceSearch] = useState(false);
-  const [trail] = useState(() => new NavigationTrail());
   const [, refreshTrail] = useState(0);
   const [status, setStatus] = useState("Choose a file");
   const [, refresh] = useState(0);
   const [changeHistory]=useState(()=>new WorkspaceChangeHistory());
   const [buffers] = useState(() => new Buffers(() => refresh(value => value + 1)));
+  const trail = useMemo(() => new NavigationTrail<NavigationPoint>(), [buffers.workspace, buffers.workspaceId]);
   const coverageMount = JSON.stringify([buffers.workspace, buffers.workspaceId]);
   const coverageTree = useMemo(() => workspaceCoverage?.mount === coverageMount
     ? projectCoverage(workspaceCoverage.graph, coverageMeasure).tree : new Map<string, number>(),
@@ -789,9 +791,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       return null;
     }
   }
-  function currentLocation(): SemanticLocation | null {
+  function currentLocation(): NavigationPoint | null {
     const start = buffer && sourceEditorPosition(buffer);
-    return buffer && start ? { uri: documentUri(buffer.file.path), range: { start, end: start } } : null;
+    if (!buffer || !start) return null;
+    return { uri: documentUri(buffer.file.path), range: { start, end: start }, view: captureRustSourceNavigationView(buffer) };
   }
   function captureProblemOrigin() {
     const focus = focusEpoch.current, layout = liveLayout.current;
@@ -812,11 +815,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       }
     } }, selectionEnd);
   }
-  function recordVisit(departed: SemanticLocation | null, path: string, start: {line: number; character: number}) {
+  function recordVisit(departed: NavigationPoint | null, path: string, start: {line: number; character: number}) {
     trail.record(departed, {uri: documentUri(path), range: {start, end: start}});
     refreshTrail(value => value + 1);
   }
-  function revealVisit(opened: OpenedFile, departed: SemanticLocation | null, line: number, character?: number, record = true,
+  function revealVisit(opened: OpenedFile, departed: NavigationPoint | null, line: number, character?: number, record = true,
     selectionEnd?: {line: number; character: number}) {
     if (!opened.current()) return;
     const {text: source, file: {path}} = opened.buffer;
@@ -830,10 +833,36 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     revealVisit(opened, departed, line, character, true, selectionEnd);
     return true;
   }
-  function navigateHistory(direction: -1 | 1) {
-    const location = trail.step(direction, currentLocation()); refreshTrail(value => value + 1);
-    const path = location && semanticPath(location.uri);
-    if (path && location) openLocation(path, location.range.start.line + 1, location.range.start.character, false);
+  // Admit the recorded source before changing the trail. The mounted pane
+  // advances Back or Forward only after delivering the point or exact view.
+  async function navigateHistory(direction: -1 | 1) {
+    const move = trail.prepareStep(direction, currentLocation());
+    if (!move) return;
+    const { location } = move, path = semanticPath(location.uri);
+    const file = path && (buffers.values.get(path)?.file ?? findPath(path));
+    if (!file || file.dir) { setNotice("The recorded source is no longer available."); return; }
+    const original = captureProblemOrigin();
+    const saved = location.view;
+    const fits = (target: Buffer) => !saved || (target.sourceId === saved.sourceId && target.sourceRevision === saved.revision);
+    const refuse = () => setNotice("The recorded editor source changed. Navigate from its current source again.");
+    try {
+      const opened = await open(file, { current: move.current, originCurrent: original.editorCurrent,
+        verify: saved ? async target => { if (!fits(target)) throw new Error("The recorded editor source changed."); } : undefined });
+      if (!opened?.current() || !fits(opened.buffer)) return;
+      const { text: source, sourceRevision: revision } = opened.buffer;
+      const current = () => opened.current() && move.current() && opened.buffer.sourceRevision === revision;
+      const { line, character } = location.range.start;
+      revealLine(file.path, line + 1, character, { source, current,
+        restoreView: saved ? () => {
+          if (restoreRustSourceNavigationView(opened.buffer, saved)) return true;
+          refuse();
+          return false;
+        } : undefined,
+        onRevealed: () => { if (move.accept()) refreshTrail(value => value + 1); },
+      });
+    } catch {
+      if (move.current() && original.editorCurrent()) refuse();
+    }
   }
   useEffect(() => {
     function navigate(location: OpenLocation) {

@@ -41,6 +41,15 @@ JavaScript entry point set by `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`. It opens
 a plain Python file and checks the original bytes after moving between
 occurrences in the Rust textarea.
 
+The focused `--rust-navigation-only` replay uses basedpyright for a local
+definition, usages, workspace symbols and a peer file's definition. It
+holds one real reply while changing the caret, peeks without moving the
+selection, and follows the current result. Back restores a nonempty
+backward selection and a scrolled viewport. Forward reopens the actual
+definition. A later draft invalidates the earlier captured view. A C++
+fixture uses clangd to find an override and format a source draft after
+preview. No fixture is saved.
+
 The focused `--rust-hover-only` replay uses clangd for two diagnostics in a
 single plain C++ file. It holds one genuine hover reply in transit while the
 caret moves. Chromium touch input opens the first gutter diagnostic without
@@ -783,7 +792,7 @@ def semantic_navigation_acceptance(driver, folder, held_origin=False):
     driver.act("open", path=path)
     driver.act("remember-editor", path=path)
     size = driver.act("editor-size", path=path)
-    result = driver.act("semantic-query", path=path, query="Go to definition", offset=41)
+    result = driver.act("semantic-query", path=path, query="Go to definition", offset=41, requireSignature=held_origin)
     # A newly installed provider may still be indexing imports. Retry this read
     # through the same menu; never manufacture a location or retry a mutation.
     deadline = time.monotonic() + 15
@@ -791,7 +800,7 @@ def semantic_navigation_acceptance(driver, folder, held_origin=False):
         driver.act("semantic-close")
         time.sleep(.25)
         result = driver.act("semantic-query", path=path, query="Go to definition", offset=41)
-    assert result["size"] == size, "Semantic results resized the editor"
+    assert result["size"] == size, ("Semantic results resized the editor", size, result["size"])
     assert "semantic_target.py:1:13" in result["text"], result
     if held_origin:
         held = driver.act("semantic-retire-origin", path=path, target="semantic_target.py", label="semantic_target.py:1:13")
@@ -1833,6 +1842,21 @@ if __name__ == "__main__":
         rust_occurrences = "--rust-occurrences-only" in sys.argv
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
+        rust_navigation = "--rust-navigation-only" in sys.argv
+        if rust_navigation:
+            navigation_path = "rust_navigation.py"
+            navigation_source = ("from semantic_target import value\n\ndef local_total(amount: int) -> int:\n"
+                "    return amount * 2\n\n" + "# Keep the call away from its declaration.\n" * 52
+                + "\nlocal = local_total(2)\nprint(value)\n" + "# End of source.\n" * 16)
+            (folder / navigation_path).write_text(navigation_source)
+            implementation_path = "rust_implementation.cpp"
+            implementation_source = ("struct Shape { virtual int area() = 0; };\n"
+                "struct Square : Shape { int area() override { return 9; } };\n"
+                "int draw(Shape& shape) { return shape.area(); }\n")
+            (folder / implementation_path).write_text(implementation_source)
+            clangd = shutil.which("clangd")
+            if clangd is None:
+                raise RuntimeError("The Rust browser implementation witness requires clangd on PATH.")
         if rust_hover:
             hover_path = "inline_hover.cpp"
             hover_source = """struct Box {
@@ -1937,12 +1961,15 @@ function buildDiagram({sourceIndex}) {
         if "--managed-formatting-only" in sys.argv:
             managed_formatting_fixture(folder)
         installed_provider = os.environ.get("HICKORY_SIMPLE_TEST_PYTHON_PROVIDER")
-        if (rust_occurrences or rust_inline_reading or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
+        if (rust_occurrences or rust_inline_reading or rust_navigation or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
                 or "--workspace-changes-only" in sys.argv and installed_provider):
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             if not provider.is_file():
                 raise RuntimeError("The installed basedpyright language server script must be a file.")
-            (folder / ".hick-lsp.json").write_text(json.dumps({"servers": {"python": {"command": ["node", str(provider), "--stdio"]}}}))
+            servers = {"python": {"command": ["node", str(provider), "--stdio"]}}
+            if rust_navigation:
+                servers["cpp"] = {"command": [clangd, "--background-index=false", "--fallback-style=LLVM", "--log=error"]}
+            (folder / ".hick-lsp.json").write_text(json.dumps({"servers": servers}))
         elif "--semantic-navigation-only" in sys.argv or "--problems-only" in sys.argv or "--workspace-changes-only" in sys.argv or "--workspace-analysis-only" in sys.argv or "--search-everywhere-only" in sys.argv:
             subprocess.run([str(ROOT / "target/debug/hick"), "lsp", "install", "python", "--root", str(folder)], check=True, timeout=180)
         (folder / "cache.py").write_text("counter = 1\nprint(counter)\n")
@@ -2109,11 +2136,19 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_navigation:
+                receipt = driver.act("rust-navigation", url=driver.url, path=navigation_path, source=navigation_source,
+                                     target="semantic_target.py", implementationPath=implementation_path,
+                                     implementationSource=implementation_source)
+                assert (folder / implementation_path).read_bytes() == implementation_source.encode()
+                assert (folder / navigation_path).read_bytes() == navigation_source.encode()
+                assert (folder / "semantic_target.py").read_bytes() == b"prefix = 0; value = 42\n"
+                print(json.dumps(receipt))
             elif rust_hover:
                 receipt = driver.act("rust-hover", url=driver.url, path=hover_path, source=hover_source,
                                      overlapPath=overlap_path, overlapSource=overlap_source)

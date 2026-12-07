@@ -121,7 +121,9 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .pane, .document-body, .editor-host { min-height: 0; height: 100%; overflow: hidden; }
 .document-body { display: flex; flex-direction: column; position: relative; }
 .simple-semantic-results { position: absolute; z-index: 30; top: 4px; right: 46px; max-width: min(440px, calc(100% - 50px)); max-height: 65%; overflow: auto; padding: 6px; border: 1px solid GrayText; background: Canvas; box-shadow: 0 4px 12px #0003; }
-.simple-semantic-results > button { display: block; overflow-wrap: anywhere; }
+.simple-semantic-results > button { display: block; }
+.simple-semantic-results button { overflow-wrap: anywhere; }
+.simple-semantic-results pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .simple-semantic-results > p { margin: 4px; }
 .editor-host { flex: 1; }
 .editor-cm-host .cm-editor { background: var(--editor-background); color: var(--editor-foreground); }
@@ -250,6 +252,12 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-row .editor-host { min-width: 0; }
 .minimap { flex: 0 0 40px; width: 40px; height: 100%; color: GrayText; cursor: pointer; touch-action: none; border-left: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); }
 .cm-lsp-signature, .cm-lsp-hover { background: Canvas; color: CanvasText; padding: 6px; border: 1px solid GrayText; max-width: min(400px, 80vw); }
+/* The CodeMirror renderer appends call hints beside its scroller. Float
+   them over the existing viewport so a provider reply cannot shorten it. */
+.editor-cm-host .cm-editor > .cm-lsp-signature {
+  position: absolute; inset-inline-end: 8px; inset-block-end: 8px;
+  z-index: 5; pointer-events: none;
+}
 :root { --text-muted: GrayText; --lsp-highlight: #8090b02d; }
 .tab[data-drop-before=true]::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: Highlight; pointer-events: none; z-index: 2; }
 .tabs::after { content: ""; flex: 1 0 20px; min-height: 28px; }
