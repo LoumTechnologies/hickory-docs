@@ -596,15 +596,26 @@ fn parser_for(language: &str) -> Option<Parser> {
 }
 
 pub fn enclosing_selection(path: &str, source: &str, from: usize, to: usize) -> Option<(usize, usize)> {
-    if source.len() > 512 * 1024 || from > to {
+    let selected = selection_byte_range(source, from, to)?;
+    let range = enclosing_selection_bytes(path, source, selected)?;
+    Some((source.get(..range.start)?.encode_utf16().count(), source.get(..range.end)?.encode_utf16().count()))
+}
+
+pub const SYNTAX_SELECTION_LIMIT: usize = 512 * 1024;
+
+fn selection_boundary(source: &str, byte: usize) -> bool {
+    source.is_char_boundary(byte) && (byte == 0 || source.as_bytes().get(byte - 1..=byte) != Some(b"\r\n"))
+}
+
+pub fn selection_byte_range(source: &str, from: usize, to: usize) -> Option<std::ops::Range<usize>> {
+    if source.len() > SYNTAX_SELECTION_LIMIT || from > to {
         return None;
     }
     let byte_at = |offset| {
         let mut position = 0;
         for (byte, ch) in source.char_indices() {
             if position == offset {
-                let splits_crlf = byte > 0 && source.as_bytes()[byte - 1] == b'\r' && ch == '\n';
-                return (!splits_crlf).then_some(byte);
+                return selection_boundary(source, byte).then_some(byte);
             }
             position += ch.len_utf16();
             if position > offset {
@@ -613,7 +624,20 @@ pub fn enclosing_selection(path: &str, source: &str, from: usize, to: usize) -> 
         }
         (position == offset).then_some(source.len())
     };
-    let (start, end) = (byte_at(from)?, byte_at(to)?);
+    Some(byte_at(from)?..byte_at(to)?)
+}
+
+pub fn enclosing_selection_bytes(
+    path: &str,
+    source: &str,
+    selected: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if source.len() > SYNTAX_SELECTION_LIMIT || selected.start > selected.end
+        || !selection_boundary(source, selected.start) || !selection_boundary(source, selected.end)
+    {
+        return None;
+    }
+    let (start, end) = (selected.start, selected.end);
     let mut parser = parser_for(path)?;
     #[allow(deprecated)]
     parser.set_timeout_micros(100_000);
@@ -626,6 +650,7 @@ pub fn enclosing_selection(path: &str, source: &str, from: usize, to: usize) -> 
             let range = candidate.byte_range();
             if !candidate.is_error() && range.start <= start && range.end >= end
                 && (range.start < start || range.end > end)
+                && selection_boundary(source, range.start) && selection_boundary(source, range.end)
             {
                 if best.as_ref().is_none_or(|previous: &std::ops::Range<usize>| range.len() < previous.len()) {
                     best = Some(range);
@@ -635,8 +660,7 @@ pub fn enclosing_selection(path: &str, source: &str, from: usize, to: usize) -> 
             node = candidate.parent();
         }
     }
-    let range = best?;
-    Some((source.get(..range.start)?.encode_utf16().count(), source.get(..range.end)?.encode_utf16().count()))
+    best
 }
 
 </storycode:copy>

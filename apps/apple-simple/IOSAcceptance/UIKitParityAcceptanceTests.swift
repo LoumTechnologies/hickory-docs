@@ -380,6 +380,88 @@ import WebKit
     }
 }
 
+// Use the hosted workspace and its normal Edit commands on both iOS editor
+// variants. The controlled response isolates mounting and range adoption
+// from the parser, which has its own engine and coordinate witnesses.
+private final class UIKitSyntaxSelectionResponse: URLProtocol {
+    static let source = "Notes 🧪\r\n\r\n  ```python\r\n  total = combine(alpha, beta)\r\n  ```\r\n"
+    static let path = "total.md"
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "uikit-selection.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let range = (Self.source as NSString).range(of: "(alpha, beta)")
+        let body = "{\"range\":{\"from\":\(range.location),\"to\":\(NSMaxRange(range))}}"
+        let status = url.path == "/api/structure/selection" && request.httpMethod == "POST" ? 200 : 404
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+extension UIKitParityAcceptanceTests {
+    func testMountedUIKitSyntaxSelectionRetracesFencedCode() {
+        let finished = expectation(description: "Mounted selection workflow finished")
+        let run = Task { @MainActor in
+            defer { finished.fulfill() }
+            do { try await replayMountedSyntaxSelection() }
+            catch { XCTFail("Mounted selection workflow failed: \(error)") }
+        }
+        wait(for: [finished], timeout: 105)
+        run.cancel()
+    }
+
+    private func replayMountedSyntaxSelection() async throws {
+        #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+        let variants = [false, true]
+        #else
+        let variants = [false]
+        #endif
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UIKitSyntaxSelectionResponse.self]
+        let session = URLSession(configuration: configuration)
+        // Optional workspace reads can finish after a host closes. Leave the
+        // controlled transport alive while the next host mounts.
+        for rust in variants {
+            let path = UIKitSyntaxSelectionResponse.path, source = UIKitSyntaxSelectionResponse.source
+            let file = FileNode(name: path, path: path, dir: false)
+            let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "saved"))
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            buffer.usesMobileRustEditor = rust
+            #endif
+            let workspace = Workspace()
+            workspace.engine = try Engine(address: "http://uikit-selection.invalid", session: session)
+            workspace.rootFiles = [file]
+            workspace.buffers[path] = buffer
+            workspace.showSource(path)
+            let mounted = try MountedIOSWorkspace(workspace: workspace)
+            defer { mounted.close() }
+            let editor = try await mounted.editor(buffer)
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            XCTAssertEqual(buffer.mobileRustEditor != nil, rust)
+            #endif
+            let identity = try XCTUnwrap(buffer.sourceEditorState?()).identity
+            let word = (source as NSString).range(of: "alpha")
+            let arguments = (source as NSString).range(of: "(alpha, beta)")
+            XCTAssertTrue(buffer.selectSourceKeepingPresentation?(word, source) == true)
+            try mounted.command("editor.expandSelection")
+            try await mounted.wait("Syntax selection did not grow in the mounted iOS editor") {
+                buffer.sourceEditorState?()?.selection == arguments
+            }
+            try mounted.command("editor.shrinkSelection")
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, word)
+            XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+            XCTAssertTrue(mounted.view(UITextView.self) { $0 === editor } === editor)
+            XCTAssertTrue(exactUTF8(buffer.text, source))
+            XCTAssertFalse(buffer.dirty)
+            NSLog("HickoryUIKitParity syntax-selection %@", rust ? "Rust-backed" : "UIKit")
+        }
+    }
+}
+
 private final class UIKitRefreshResponse: URLProtocol {
     static let path = "Export.kt"
     static let workspaceID = String(repeating: "a", count: 32)

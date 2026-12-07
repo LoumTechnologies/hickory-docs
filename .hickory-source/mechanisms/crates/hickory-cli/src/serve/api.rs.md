@@ -740,8 +740,8 @@ from the ones the weaver computed, because they are a different kind of
 claim.
 
 The selection request parses the exact draft supplied by the editor. The
-path chooses a grammar. The request never opens that path or uses the saved
-workspace text, which could differ from the draft.
+path identifies the outer language. Markdown can route the selection into
+an authored code body. The request uses only the supplied draft.
 
 <storycode:copy id="f-e71b04ae5298-structure">
 // ---------------------------------------------------------------------------
@@ -792,7 +792,7 @@ pub struct SyntaxSelection {
 
 pub async fn syntax_selection(Json(draft): Json<SyntaxSelection>) -> Json<Value> {
     let range = tokio::task::spawn_blocking(move || {
-        hick_structure::enclosing_selection(&draft.path, &draft.source, draft.from, draft.to)
+        hick_lsp::source_context::source_syntax_selection(&draft.path, &draft.source, draft.from, draft.to)
     }).await.ok().flatten();
     Json(json!({"range": range.map(|(from, to)| json!({"from": from, "to": to}))}))
 }

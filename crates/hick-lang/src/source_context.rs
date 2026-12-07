@@ -29,6 +29,17 @@ impl SourceCodeRegion {
         if indent > 3 {
             return Err("Invalid canonical fence indentation".into());
         }
+        self.literal_body(source, document, max_origins, indent)
+    }
+
+    /// Map a parser-identified body with its enclosing indentation removed.
+    pub fn literal_body(
+        &self,
+        source: &str,
+        document: &str,
+        max_origins: usize,
+        indent: usize,
+    ) -> Result<(String, Vec<ByteOrigin>), String> {
         let body = source.get(self.from..self.to).ok_or("Invalid canonical fence body")?;
         let mut content = String::with_capacity(body.len());
         let mut origins = Vec::new();

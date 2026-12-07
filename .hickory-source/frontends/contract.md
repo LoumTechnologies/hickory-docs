@@ -4318,12 +4318,26 @@ retraces the accepted steps locally. A pending syntax lookup leaves the
 editor interactive and verifies the active source, selection and editor
 before revealing its result. Selection commands do not write the draft.
 
+In Markdown, syntax expansion stays within one literal code body. The
+engine reads the canonical region and maps both ends of the grammar range
+back through authored indentation and line endings. Complete fences,
+runnable cells, nested file bodies, and same-document fragments with one
+resolved language can supply a range. Selections that cross regions or
+have unresolved or conflicting language use the editor's local fallback.
+The running engine maps `alpha` to `(alpha, beta)` in a CRLF Markdown
+fence with emoji before the selection, a runnable cell, a nested file
+body, and a same-document fragment. It returns no range when the fragment
+feeds both Python and JavaScript or the selection crosses out of the
+fragment. The mounted AppKit test and the UIKit and Rust-backed editors on
+the iOS simulator expand and shrink the fenced example with a controlled
+engine response. The iOS test checks the same mounted editor and unchanged
+draft after both commands.
+
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python
 fixture has a supplementary character on the same line and a CRLF ending.
 The engine smoke checks the UTF-16 range and retains the separate saved
-file byte for byte. The mounted AppKit test checks expansion and retracing
-against a controlled response. The mounted Mac Rust editor checks local
+file byte for byte. The mounted Mac Rust editor checks local
 word expansion. The Android Compose buffer test covers a backward
 selection and discards a held response after the caret moves.
 

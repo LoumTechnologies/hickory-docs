@@ -263,6 +263,65 @@ impl PreparedSourceLanguageContext {
         ))
     }
 }
+/// Grow a UTF-16 selection through the grammar of its exact authored body.
+pub fn source_syntax_selection(path: &str, source: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    if crate::lang_detect::language_id(path) != Some("markdown") {
+        return hick_structure::enclosing_selection(path, source, from, to);
+    }
+    let selected = hick_structure::selection_byte_range(source, from, to)?;
+    let prepared = PreparedSourceLanguageContext::new(path, source, None).ok()?;
+    let context = prepared.language(selected.start, selected.end).ok()?;
+    if matches!(context.scope, "markup" | "mixed") {
+        return None;
+    }
+    let region = prepared.regions.iter().filter(|region| {
+        region.from <= selected.start && selected.end <= region.to && selected.start < region.to
+    }).min_by_key(|region| region.to - region.from)?;
+    if region.dynamic {
+        return None;
+    }
+    let language = if region.kind == "fragment" && context.scope == "embedded" {
+        local_fragment_language(source, &prepared.regions, region, prepared.parsed.as_ref()?).ok()?.language?
+    } else {
+        context.language?
+    };
+    let (body, origins) = if region.kind == "fence" {
+        region.literal_fence(source, path, 20_000).ok()?
+    } else {
+        let shift = if source.starts_with('\u{feff}') { 3 } else { 0 };
+        let tags = prepared.parsed.as_ref()?.all_tags();
+        let tag = tags.into_iter().find(|tag| {
+            tag.source_span.is_some_and(|span| span.end + shift == region.from)
+                && tag.close_span.is_some_and(|span| span.start + shift == region.to)
+        })?;
+        if tag.child_tags().next().is_some() {
+            return None;
+        }
+        region.literal_body(source, path, 20_000, tag.source_column).ok()?
+    };
+    let start = map_literal_boundary(&origins, selected.start, true, false)?;
+    let end = if selected.is_empty() {
+        start
+    } else {
+        map_literal_boundary(&origins, selected.end, true, true)?
+    };
+    let wider = hick_structure::enclosing_selection_bytes(&language, &body, start..end)?;
+    let start = map_literal_boundary(&origins, wider.start, false, false)?;
+    let end = map_literal_boundary(&origins, wider.end, false, true)?;
+    (start <= selected.start && selected.end <= end && (start < selected.start || selected.end < end))
+        .then(|| (source[..start].encode_utf16().count(), source[..end].encode_utf16().count()))
+}
+
+fn map_literal_boundary(origins: &[hick_lang::ByteOrigin], at: usize, from_source: bool, end: bool) -> Option<usize> {
+    // At a line boundary, a range ends in the preceding line and starts in
+    // the next. Mapping both edges with one bias can include stripped spaces.
+    origins.iter().find_map(|origin| {
+        let (from, to) = if from_source { (origin.source, origin.output) } else { (origin.output, origin.source) };
+        let contains = if end { from.0 < at && at <= from.1 } else { from.0 <= at && at < from.1 };
+        contains.then(|| to.0 + at - from.0)
+    })
+}
+
 /// A convenience single-selection read; batch callers retain PreparedSourceLanguageContext.
 pub fn source_language(
     path: &str,
@@ -532,6 +591,38 @@ mod tests {
     use super::*;
     fn doc(body: &str) -> String {
         format!("\x3ch:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">{body}\x3c/h:doc>")
+    }
+    #[test]
+    fn syntax_selection_maps_literal_code_to_exact_document_offsets() {
+        let fixtures = [
+            "\u{feff}Prose 🧪\r\n  ```python\r\n  note = '🧪'; value = combine(alpha, beta)\r\n  ```\r\n".into(),
+            doc("\x3ch:exec language=\"python\">value = combine(alpha, beta)\x3c/h:exec>"),
+            doc("\x3ch:copy id=\"outer\">\x3ch:file path=\"nested.py\">value = combine(alpha, beta)\x3c/h:file>\x3c/h:copy>"),
+            doc("\x3ch:copy id=\"piece\">value = combine(alpha, beta)\x3c/h:copy>\x3ch:file path=\"main.py\">\x3ch:paste select=\"#piece\"/>\x3c/h:file>"),
+        ];
+        for source in fixtures {
+            let from = source[..source.find("alpha").unwrap()].encode_utf16().count();
+            assert_eq!(source_syntax_selection("draft.md", &source, from, from + 5), Some((from - 1, from + 12)), "{source}");
+            assert_eq!(source_syntax_selection("draft.md", &source, 0, from + 5), None, "{source}");
+        }
+        let source = "  ```python\r\n  value = combine(\r\n      alpha,\r\n      beta,\r\n  )\r\n  ```\r\n";
+        let from = source.find("alpha").unwrap();
+        assert_eq!(source_syntax_selection("draft.md", source, from, from + 5),
+            Some((source.find('(').unwrap(), source.find(')').unwrap() + 1)));
+    }
+
+    #[test]
+    fn syntax_selection_refuses_unresolved_literate_boundaries() {
+        let fixtures = [
+            "Prose\n```python\nvalue = combine(alpha, beta)\n".into(),
+            doc("\x3ch:file path=\"main.py\" language=\"javascript\">value = combine(alpha, beta)\x3c/h:file>"),
+            doc("\x3ch:copy id=\"piece\">value = combine(alpha, beta)\x3c/h:copy>\x3ch:file path=\"main.py\">\x3ch:paste select=\"#piece\"/>\x3c/h:file>\x3ch:file path=\"other.js\">\x3ch:paste select=\"#piece\"/>\x3c/h:file>"),
+            doc("\x3ch:when test=\"flag\">\x3ch:file path=\"main.py\">value = combine(alpha, beta)\x3c/h:file>\x3c/h:when>"),
+        ];
+        for source in fixtures {
+            let from = source.find("alpha").unwrap();
+            assert_eq!(source_syntax_selection("draft.md", &source, from, from + 5), None, "{source}");
+        }
     }
     fn selected(path: &str, source: &str, needle: &str) -> SourceLanguageContext {
         let from = source.find(needle).unwrap();

@@ -50,11 +50,11 @@ import AppKit
 @MainActor final class MacLineCommandTests: XCTestCase {
     func testSelectionCommandsUseDraftSyntaxAndRetraceTheMountedSelection() async throws {
         _ = NSApplication.shared
-        let source = "note = '🧪'; total = combine(alpha, beta)\r\n"
+        let source = "Notes 🧪\r\n\r\n  ```python\r\n  note = '🧪'; total = combine(alpha, beta)\r\n  ```\r\n"
         let text = source as NSString
         let alpha = text.range(of: "alpha")
         let arguments = text.range(of: "(alpha, beta)")
-        let file = FileNode(name: "total.py", path: "total.py", dir: false)
+        let file = FileNode(name: "total.md", path: "total.md", dir: false)
         let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
         let workspace = Workspace()
         workspace.buffers[file.path] = buffer
@@ -87,6 +87,7 @@ import AppKit
         let route = "/api/structure/selection"
         let request = try XCTUnwrap(ResponseProtocol.requestBodies(route).last)
         XCTAssertEqual(request["source"] as? String, source)
+        XCTAssertEqual(request["path"] as? String, file.path)
         XCTAssertEqual(request["from"] as? Int, alpha.location)
         shrink.run()
         XCTAssertEqual(editor.text.selectedRange(), alpha)
