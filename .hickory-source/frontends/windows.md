@@ -2214,7 +2214,9 @@ edits and selection through the source bridge while typing through
 RichEdit. The provider receipt identifies the projected Python request
 and checks both saved Markdown files and the virtual output. Wait
 until the deferred reply actually reaches WebView2 before checking the
-selected native row. The bridge must return the opened contributor's exact
+selected native row. The committed punctuation must reach caret language
+services as typing so the child provider's trigger can start completion.
+The bridge must return the opened contributor's exact
 workspace URI in diagnostic publications. On failure, record both supported
 completion request shapes and the labels or error the browser received.
 
@@ -2363,6 +2365,8 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   await expectState(profile.source.slice(0, from) + suffix, from);
   key(profile.trigger);
   await expectState(profile.source.slice(0, profile.anchor) + suffix, profile.anchor);
+  await eventually(async () => (await trace()).carets.some(row => row.id === id && row.caret === profile.anchor &&
+    row.reason === "typed" && row.typed === profile.trigger), "the native punctuation typing event");
   await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label), { timeout: 15000 }).toEqual(labels);
   const triggerOffer = await offer();
   key(profile.prefix);

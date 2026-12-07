@@ -384,6 +384,8 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   await expectState(profile.source.slice(0, from) + suffix, from);
   key(profile.trigger);
   await expectState(profile.source.slice(0, profile.anchor) + suffix, profile.anchor);
+  await eventually(async () => (await trace()).carets.some(row => row.id === id && row.caret === profile.anchor &&
+    row.reason === "typed" && row.typed === profile.trigger), "the native punctuation typing event");
   await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label), { timeout: 15000 }).toEqual(labels);
   const triggerOffer = await offer();
   key(profile.prefix);

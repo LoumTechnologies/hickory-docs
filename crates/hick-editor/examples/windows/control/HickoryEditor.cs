@@ -2574,6 +2574,7 @@ public sealed class HickoryEditor : UserControl
             const int mouseDown = 0x0201;
             const int keyDown = 0x0100;
             const int character = 0x0102;
+            const int reflectedCommand = 0x2111; // WM_REFLECT + WM_COMMAND
             const int imeStart = 0x010d;
             const int imeEnd = 0x010e;
             const int imeComposition = 0x010f;
@@ -2663,7 +2664,10 @@ public sealed class HickoryEditor : UserControl
                 if (!owner.BeforeInput(message.Msg == mouseDown, direction)) return;
             }
             var typing = NativeTyping;
-            NativeTyping = message.Msg == character && (message.WParam == 8 || !char.IsControl((char)(ushort)message.WParam));
+            // RichEdit reflects EN_CHANGE during WM_CHAR. The TextChanged
+            // handler runs inside that reflection and needs the outer input kind.
+            if (message.Msg != reflectedCommand)
+                NativeTyping = message.Msg == character && (message.WParam == 8 || !char.IsControl((char)(ushort)message.WParam));
             try { base.WndProc(ref message); }
             finally { NativeTyping = typing; }
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
