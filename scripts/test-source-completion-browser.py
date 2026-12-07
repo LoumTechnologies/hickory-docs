@@ -4,11 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 ROOT=Path(__file__).resolve().parents[1]
 
 TYPESCRIPT_PATH = "main.ts"
@@ -342,6 +344,155 @@ def grouped_snippet_acceptance(driver, root, path, source, size, events):
     print("PASS: grouped snippets retained both ordinal fields and mirrors through one Undo/Redo with one shared import")
 
 
+def android_routed_acceptance(root, cases, events, origin, *, rust):
+    serial = os.environ["HICKORY_ANDROID_TEST_SERIAL"]
+    assert re.fullmatch(r"emulator-[0-9]+", serial), "Use an owned Android emulator."
+    adb = os.environ.get("HICKORY_ANDROID_TEST_ADB", "adb")
+    app = "com.hickorydocs.simple"
+    guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
+    dump = f"/sdcard/hickory-completion-{os.getpid()}.xml"
+
+    def device(*args):
+        return subprocess.check_output([adb, "-s", serial, *args], timeout=25)
+
+    def shell(*args):
+        return device("shell", shlex.join(args))
+
+    def tree():
+        for _ in range(3):
+            if b"dumped to" in shell("uiautomator", "dump", dump):
+                return list(ET.fromstring(device("exec-out", "cat", dump)).iter("node"))
+        raise AssertionError("Could not read the mounted Android editor")
+
+    def editor(nodes):
+        return next((node for node in nodes if node.get("class") == "android.widget.EditText"
+                     and (node.get("content-desc") == "Source editor" if rust else node.get("text"))), None)
+
+    def bounds(node):
+        return tuple(map(int, re.findall(r"[0-9]+", node.attrib["bounds"])))
+
+    def tap(node):
+        left, top, right, bottom = bounds(node)
+        shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+
+    def command(label):
+        edit = next(node for node in tree() if node.get("text") == "Edit")
+        tap(edit)
+        for _ in range(12):
+            nodes = tree()
+            item = next((node for node in nodes if node.get("text") == label), None)
+            if item is not None:
+                tap(item)
+                return
+            menus = [node for node in nodes if node.get("scrollable") == "true"]
+            if menus:
+                left, top, right, bottom = max(map(bounds, menus), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+                x = str((left + right) // 2)
+                shell("input", "swipe", x, str((top + 3 * bottom) // 4), x, str((3 * top + bottom) // 4), "240")
+        raise AssertionError(f"Edit did not expose {label}")
+
+    def visible(source, row, column=None):
+        for _ in range(8):
+            nodes = tree()
+            mounted = editor(nodes)
+            caret = f"Ln {row + 1}, Col {column + 1}" if column is not None else None
+            if mounted is not None and mounted.get("text") == source and (
+                caret is None or any(node.get("text") == caret for node in nodes)
+            ):
+                return mounted
+        raise AssertionError({"expected": source, "caret": caret,
+                              "editor": mounted.attrib if mounted is not None else None,
+                              "status": [n.get("text") for n in nodes if n.get("text", "").startswith("Ln ")]})
+
+    def keys(key, count=1):
+        if count:
+            shell("input", "keyevent", *([key] * count))
+
+    def chord(key):
+        shell("input", "keycombination", "KEYCODE_CTRL_LEFT", key)
+
+    def focus_compose(mounted, source):
+        left, top, right, bottom = bounds(mounted)
+        for y in ((top + bottom) // 2, min(top + 42, bottom - 1), min(top + 84, bottom - 1)):
+            shell("input", "tap", str((left + right) // 2), str(y))
+            nodes = tree()
+            field = editor(nodes)
+            if field is not None and field.get("focused") == "true":
+                position = next(re.fullmatch(r"Ln ([0-9]+), Col ([0-9]+)", node.get("text", ""))
+                                for node in nodes if node.get("text", "").startswith("Ln "))
+                row, column = int(position[1]) - 1, int(position[2]) - 1
+                offset = sum(len(line) for line in source.splitlines(keepends=True)[:row]) + column
+                keys("KEYCODE_DPAD_LEFT", offset)
+                return
+        raise AssertionError("The Compose source field did not take focus")
+
+    def observed():
+        return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+
+    def await_offer(language, prefix, trigger=None, since=0):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if any(row.get("route_completion") == language and row["prefix"] == prefix and
+                   (trigger is None or (row.get("context") or {}).get("triggerCharacter") == trigger)
+                   for row in observed()[since:]):
+                # Finish delivery through the engine WebSocket and the mounted popup.
+                time.sleep(.2)
+                return
+            time.sleep(.1)
+        raise AssertionError({"language": language, "prefix": prefix, "trigger": trigger, "wire": observed()})
+
+    try:
+        for language, case in cases.items():
+            source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
+            at, row, column = case["anchor"], case["line"], case["character"]
+            assert source.isascii()  # One native Right Arrow per fixture offset.
+            start, end = at - len(trigger), at + len(label)
+            shell("am", "force-stop", app)
+            shell("am", "start", "-W", "-n", app + "/.MainActivity",
+                  "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", case["path"])
+            mounted = visible(source, row)
+            hierarchy = shell("dumpsys", "activity", "top")
+            assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
+            if rust:
+                tap(mounted)
+                chord("KEYCODE_MOVE_HOME")
+            else:
+                focus_compose(mounted, source)
+                visible(source, 0, 0)
+            keys("KEYCODE_DPAD_RIGHT", start)
+            visible(source, row, column - len(trigger))
+            keys("KEYCODE_FORWARD_DEL", end - start)
+            visible(source[:start] + source[end:], row, column - len(trigger))
+            if trigger:
+                shell("input", "text", trigger)
+                await_offer(language, "", trigger[-1])
+            shell("input", "text", prefix)
+            typed = source[:at] + prefix + source[end:]
+            before = visible(typed, row, column + len(prefix))
+            if not trigger:
+                keys("KEYCODE_ESCAPE")
+                offset = len(observed())
+                command("Show Completions")
+                await_offer(language, prefix, since=offset)
+            else:
+                await_offer(language, prefix)
+            key = "KEYCODE_TAB" if trigger else "KEYCODE_ENTER"
+            keys(key)
+            after = visible(source, row, column + len(label))
+            chord("KEYCODE_Z")
+            visible(typed, row, column + len(prefix))
+            chord("KEYCODE_Y")
+            visible(source, row, column + len(label))
+            assert before.get("bounds") == after.get("bounds") and after.get("focused") == "true"
+            opened = verify_routed_receipt(root, language, case, observed())
+            print(json.dumps({"language": language, "rust": rust, "key": key, "opened": opened,
+                              "typed": typed, "accepted": source, "selection": [end, end],
+                              "bounds": after.get("bounds")}), flush=True)
+    finally:
+        shell("am", "force-stop", app)
+        shell("rm", "-f", dump)
+
+
 def main():
     spec=importlib.util.spec_from_file_location("simple_fixture",ROOT/"scripts/test-simple-browser.py")
     fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
@@ -357,7 +508,9 @@ def main():
         mac_rust_routed = "--mac-rust-routed" in sys.argv
         mac_routed = mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
-        routed = mac_routed or root_routed or rust_routed or "--routed" in sys.argv
+        android_rust_routed = "--android-rust-routed" in sys.argv
+        android_routed = android_rust_routed or "--android-routed" in sys.argv
+        routed = android_routed or mac_routed or root_routed or rust_routed or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         if routed:
@@ -397,6 +550,9 @@ book
             with socket.socket() as reservation:reservation.bind(("127.0.0.1",0));port=reservation.getsockname()[1]
             ui=f"http://127.0.0.1:{port}"
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
+            if android_routed:
+                android_routed_acceptance(root, cases, events, backend, rust=android_rust_routed)
+                return
             if mac_routed:
                 mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed)
                 return

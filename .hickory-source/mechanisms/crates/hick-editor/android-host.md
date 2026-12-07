@@ -1126,6 +1126,11 @@ a line boundary so it removes a CRLF as one character. Merge intersecting
 or touching deletions before committing, and preserve the original group
 separately so Undo can restore selections whose edits merged.
 
+Completion uses the actual projected caret for popup placement. A hidden
+caret, a stale wrap projection or active composition cannot anchor the
+popup. Read the position from the EditText layout so scrolling moves the
+anchor without changing the document or selection.
+
 <androideditor:copy id="editor-android-view">
 // The loaded window records its actual coverage after the UTF-16 cap.
 class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditText(context) {
@@ -1317,6 +1322,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     /** Use the same admission result for an unmodified backward or forward delete. */
     var deleteSelectionInput: ((backward: Boolean) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
+    var onTypedSourceInsertion: ((String) -> Unit)? = null
+    var handleSourceKeyDown: ((KeyEvent) -> Boolean)? = null
     /** The exact group after a source transaction, in authored offsets. */
     var onSourceSelectionGroupChange: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
@@ -1407,6 +1414,24 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     fun revealsInlineSource(source: LongRange): Boolean = sourceSelection().touches(source)
+
+    val hasSourceComposition: Boolean
+        get() = composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0
+
+    fun visibleSourceCaretRect(): Rect? {
+        if (!active || !hasFocus() || hasSourceComposition || parked != null ||
+            pendingWrapSelection != null || selectionStart < 0 || selectionStart != selectionEnd) return null
+        val rows = layout ?: return null
+        if (rows.text.length != window.text.length || selectionStart > rows.text.length) return null
+        val row = rows.getLineForOffset(selectionStart)
+        val x = (rows.getPrimaryHorizontal(selectionStart) + totalPaddingLeft - scrollX).toInt()
+        val y = totalPaddingTop - scrollY
+        val top = rows.getLineTop(row) + y
+        val bottom = rows.getLineBottom(row) + y
+        return Rect(x, top, x + 1, bottom).takeIf {
+            x >= totalPaddingLeft && x < width - totalPaddingRight && top >= 0 && bottom <= height
+        }
+    }
 
     /** Native bounds for a fully visible left-to-right source span. */
     fun visibleInlineSourceRect(base: EditorSnapshot, source: LongRange): Rect? {
@@ -2135,6 +2160,11 @@ visible; a draft with native text edits still keeps the conservative query.
 The real LatinIME replay covers this correction-region case; this does not
 permit a peer refresh or background layout to force composition to commit.
 
+Publish a short typed insertion only after its authored edit and caret are
+committed. History replay, paste and workspace edits take other paths. The
+front end can use this notification to request suggestions without treating an
+Undo or a provider edit as a new keystroke.
+
 <androideditor:copy id="editor-android-native-input">
     override fun bringPointIntoView(offset: Int): Boolean =
         if (active && (parked != null || plainResize?.current() == true)) false else super.bringPointIntoView(offset)
@@ -2395,6 +2425,7 @@ permit a peer refresh or background layout to force composition to commit.
         if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
+            if (handleSourceKeyDown?.invoke(event) == true) return true
             if (routeSelectionDelete(event)) return true
             if (handleWrapKey(event)) return true
         }
@@ -2792,6 +2823,11 @@ permit a peer refresh or background layout to force composition to commit.
         }
         if (authorshipSnapshot?.matches(snapshot) == false) paintAuthorship()
         publishSourceChange(change)
+        if (change.removed.isEmpty() && change.inserted.length in 1..2 &&
+            previous.anchor == change.start && previous.caret == change.start &&
+            after.anchor == caret && after.caret == caret && !hasSourceComposition) {
+            onTypedSourceInsertion?.invoke(change.inserted)
+        }
     }
 
     private fun canEditSource(allowComposition: Boolean = false): Boolean =

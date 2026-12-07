@@ -1062,6 +1062,12 @@ Multiple selections render as field highlights or carets. The Edit menu opens
 the existing selection-editing dialog, including linked template input, so the
 first source lines and their accessibility bounds stay visible.
 
+The Compose and Rust editors render the same completion rows and documentation.
+Keep provider order when moving the selected row. Decode the last committed
+character for a trigger so a coalesced insertion such as `->` can use the
+provider's `>` trigger. Read ordinary identifier input through the same
+completion service.
+
 <ui:copy id="simple-android-table-editor">
 // Compose reports the new field layout after the source changes. Keep the
 // mounted preview at its last measured bounds through that layout pass.
@@ -1078,6 +1084,58 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     val last = getLineForOffset(at + length - 1)
     val top = getLineTop(first)
     return top to (getLineBottom(last) - top)
+}
+
+internal fun nativeCaretTrigger(typed: String, triggers: Set<String>): String? {
+    if (typed.length !in 1..2) return null
+    val last = typed.substring(typed.offsetByCodePoints(typed.length, -1))
+    return last.takeIf { it == "." || it in triggers }
+}
+
+internal fun isNativeCompletionPrefix(typed: String): Boolean =
+    typed.length in 1..2 && typed.codePoints().allMatch { Character.isLetterOrDigit(it) || it == '_'.code }
+
+// Both Android input surfaces share ranked rows and the selected provider documentation.
+@Composable internal fun NativeCaretCompletionRows(
+    activeOffers: List<NativeLanguageCompletion>,
+    completionRow: Int,
+    callHint: NativeCallHint?,
+    chooseCompletion: (NativeLanguageCompletion) -> Unit,
+) {
+    Surface(tonalElevation = 6.dp, shadowElevation = 4.dp, modifier = Modifier.width(280.dp).semantics { contentDescription = "Language suggestions at caret" }) {
+        Column(Modifier.padding(4.dp)) {
+            callHint?.let { hint ->
+                val label = buildAnnotatedString {
+                    append(hint.label)
+                    hint.active?.let { addStyle(SpanStyle(fontWeight = FontWeight.Bold), it.first, it.last + 1) }
+                }
+                Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
+            }
+            val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
+            if (activeOffers.isNotEmpty()) {
+                val rows = androidx.compose.foundation.lazy.rememberLazyListState()
+                LaunchedEffect(row) {
+                    if (rows.layoutInfo.visibleItemsInfo.none { it.index == row }) rows.scrollToItem(row)
+                }
+                LazyColumn(Modifier.heightIn(max = 220.dp), state = rows) {
+                    itemsIndexed(activeOffers) { index, item ->
+                        DropdownMenuItem(
+                            text = { Column {
+                                Text(item.label, fontFamily = FontFamily.Monospace, maxLines = 1)
+                                if (item.detail.isNotBlank()) Text(item.detail, fontSize = 11.sp, maxLines = 1)
+                            } },
+                            modifier = if (index == row) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier,
+                            onClick = { chooseCompletion(item) },
+                        )
+                    }
+                }
+            }
+            activeOffers.getOrNull(row)?.original?.opt("documentation")?.let { raw ->
+                val notes = raw as? String ?: (raw as? JSONObject)?.optString("value")
+                if (!notes.isNullOrBlank()) Text(notes, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3)
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1155,6 +1213,16 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
 
     var completionInput by remember(buffer) { mutableStateOf<Triple<String, TextRange, String?>?>(null) }
     var completionRow by remember(buffer, completionInput) { mutableStateOf(0) }
+    DisposableEffect(buffer, recorded) {
+        val completeAtCaret: () -> Unit = {
+            if (buffer.language != null && !buffer.readOnly && !buffer.saving && buffer.state.composition == null) {
+                buffer.focusSource?.invoke()
+                completionInput = Triple(buffer.text, buffer.state.selection, null)
+            }
+        }
+        if (recorded == null) buffer.showCaretCompletions = completeAtCaret
+        onDispose { if (buffer.showCaretCompletions === completeAtCaret) buffer.showCaretCompletions = null }
+    }
     val activeOffers = if (completionInput != null && hasEditorFocus && !composing && !buffer.readOnly && !menu)
         service?.suggestions.orEmpty().filter { it.source == source && it.selection == selection && it.sourceRevision == revision }
     else emptyList()
@@ -1527,8 +1595,8 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     if (changes.changeCount == 1 && selection.collapsed && !buffer.snippets.isActive) {
                         val range = changes.getRange(0)
                         val typed = asCharSequence().subSequence(range.min, range.max).toString()
-                        val trigger = typed.takeIf { it in service?.completionTriggers.orEmpty() || it == "." }
-                        if (selection.start == range.max && (trigger != null || typed.length == 1 && (typed[0].isLetterOrDigit() || typed[0] == '_'))) {
+                        val trigger = nativeCaretTrigger(typed, service?.completionTriggers.orEmpty())
+                        if (selection.start == range.max && (trigger != null || isNativeCompletionPrefix(typed))) {
                             val draft = asCharSequence().toString()
                             val caret = selection
                             scope.launch {
@@ -1791,40 +1859,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     offset = offset, onDismissRequest = { completionInput = null },
                     properties = androidx.compose.ui.window.PopupProperties(focusable = false),
                 ) {
-                    Surface(tonalElevation = 6.dp, shadowElevation = 4.dp, modifier = Modifier.width(280.dp)) {
-                        Column(Modifier.padding(4.dp)) {
-                            callHint?.let { hint ->
-                                val label = buildAnnotatedString {
-                                    append(hint.label)
-                                    hint.active?.let { addStyle(SpanStyle(fontWeight = FontWeight.Bold), it.first, it.last + 1) }
-                                }
-                                Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
-                            }
-                            val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
-                            if (activeOffers.isNotEmpty()) {
-                                val rows = androidx.compose.foundation.lazy.rememberLazyListState()
-                                LaunchedEffect(row) {
-                                    if (rows.layoutInfo.visibleItemsInfo.none { it.index == row }) rows.scrollToItem(row)
-                                }
-                                LazyColumn(Modifier.heightIn(max = 220.dp), state = rows) {
-                                    itemsIndexed(activeOffers) { index, item ->
-                                        DropdownMenuItem(
-                                            text = { Column {
-                                                Text(item.label, fontFamily = FontFamily.Monospace, maxLines = 1)
-                                                if (item.detail.isNotBlank()) Text(item.detail, fontSize = 11.sp, maxLines = 1)
-                                            } },
-                                            modifier = if (index == row) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier,
-                                            onClick = { chooseCompletion(item) },
-                                        )
-                                    }
-                                }
-                            }
-                            activeOffers.getOrNull(row)?.original?.opt("documentation")?.let { raw ->
-                                val notes = raw as? String ?: (raw as? JSONObject)?.optString("value")
-                                if (!notes.isNullOrBlank()) Text(notes, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3)
-                            }
-                        }
-                    }
+                    NativeCaretCompletionRows(activeOffers, completionRow, callHint) { chooseCompletion(it) }
                 }
             }
             // Values were evaluated in this stopped frame. Keep them out of

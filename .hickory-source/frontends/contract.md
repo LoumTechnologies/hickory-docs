@@ -5858,6 +5858,32 @@ editor. The receipts are in
 exercises the mounted commands and controlled providers. Physical keyboard
 and assistive technology behavior still need separate evidence.
 
+### Completion routing in the mounted Android editors
+
+The Rust-backed Android editor opens language suggestions at the native
+caret and uses the same ranked rows, selection details, and call hints
+as Compose. Choose Show Completions from Edit or type a provider trigger.
+Return uses the provider's insert range and Tab uses its replace range
+when the provider distinguishes them. The popup reads caret geometry
+from the current native layout.
+
+On an owned API 36 emulator, Edit → Show Completions and Enter accepted
+`echo` in BATS at UTF-16 offset 28. Tab accepted `priceCents` after
+`->` in C at 92, `cents` after `::` in C++ at 71, and `accent` after
+`@` in Less at 38. Python, SCSS, shell and TSX also passed. The replay
+checked exact Undo and Redo, caret position, editor bounds, focus and
+saved bytes. The provider trace confirmed the opened language and
+document, trigger and typed prefix. The replay uses controlled
+providers and injected platform key events. Run
+`scripts/test-source-completion-browser.py --android-rust-routed` with
+the Rust-backed app installed in an owned emulator. The eight-case
+receipt is in `target/issue137-android-rust-completion-receipt.log`.
+
+In Compose, Show Completions opened the rendered BATS offer at the
+caret in a fixture containing `run ec ready`. The draft stayed at
+`run ec ready` after injected Enter and after a tap on the offer. The
+typing and acceptance replays still need a passing witness on this variant.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

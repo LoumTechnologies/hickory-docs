@@ -470,6 +470,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     /** Use the same admission result for an unmodified backward or forward delete. */
     var deleteSelectionInput: ((backward: Boolean) -> Boolean?)? = null
     var onNativeCompositionStart: (() -> Unit)? = null
+    var onTypedSourceInsertion: ((String) -> Unit)? = null
+    var handleSourceKeyDown: ((KeyEvent) -> Boolean)? = null
     /** The exact group after a source transaction, in authored offsets. */
     var onSourceSelectionGroupChange: ((List<SourceSelection>) -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
@@ -560,6 +562,24 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     fun revealsInlineSource(source: LongRange): Boolean = sourceSelection().touches(source)
+
+    val hasSourceComposition: Boolean
+        get() = composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0
+
+    fun visibleSourceCaretRect(): Rect? {
+        if (!active || !hasFocus() || hasSourceComposition || parked != null ||
+            pendingWrapSelection != null || selectionStart < 0 || selectionStart != selectionEnd) return null
+        val rows = layout ?: return null
+        if (rows.text.length != window.text.length || selectionStart > rows.text.length) return null
+        val row = rows.getLineForOffset(selectionStart)
+        val x = (rows.getPrimaryHorizontal(selectionStart) + totalPaddingLeft - scrollX).toInt()
+        val y = totalPaddingTop - scrollY
+        val top = rows.getLineTop(row) + y
+        val bottom = rows.getLineBottom(row) + y
+        return Rect(x, top, x + 1, bottom).takeIf {
+            x >= totalPaddingLeft && x < width - totalPaddingRight && top >= 0 && bottom <= height
+        }
+    }
 
     /** Native bounds for a fully visible left-to-right source span. */
     fun visibleInlineSourceRect(base: EditorSnapshot, source: LongRange): Rect? {
@@ -1509,6 +1529,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
+            if (handleSourceKeyDown?.invoke(event) == true) return true
             if (routeSelectionDelete(event)) return true
             if (handleWrapKey(event)) return true
         }
@@ -1906,6 +1927,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         }
         if (authorshipSnapshot?.matches(snapshot) == false) paintAuthorship()
         publishSourceChange(change)
+        if (change.removed.isEmpty() && change.inserted.length in 1..2 &&
+            previous.anchor == change.start && previous.caret == change.start &&
+            after.anchor == caret && after.caret == caret && !hasSourceComposition) {
+            onTypedSourceInsertion?.invoke(change.inserted)
+        }
     }
 
     private fun canEditSource(allowComposition: Boolean = false): Boolean =
