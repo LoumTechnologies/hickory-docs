@@ -78,6 +78,12 @@ internal static class Verify
                 ContextualCodeWrapping();
                 return 0;
             }
+            if (args is ["--source-multiple-selections-only"])
+            {
+                ApplicationConfiguration.Initialize();
+                SourceMultipleSelections();
+                return 0;
+            }
             if (args is ["--find-only", var findFixture])
             {
                 ApplicationConfiguration.Initialize();
@@ -132,6 +138,53 @@ internal static class Verify
         if (Directory.Exists(path))
             throw new ArgumentException("Use a fresh capture directory.");
         Directory.CreateDirectory(path);
+    }
+
+    private static void SourceMultipleSelections()
+    {
+        const string source = "# 🐝\r\ncall(alpha, alpha)\r\n";
+        var first = (long)source.IndexOf("alpha", StringComparison.Ordinal);
+        using var editor = new HickoryEditor(Encoding.UTF8.GetBytes(source));
+        var input = Input(editor);
+        using var form = Mount(editor, input);
+        var edits = new List<HickoryEditor.WorkspaceEdit>();
+        editor.WorkspaceSourceEdited += edits.Add;
+        editor.OpenFind();
+        var panel = editor.Controls["source-find-panel"]!;
+        ((TextBox)panel.Controls["source-find-query"]!).Text = "alpha";
+        ((Button)panel.Controls["source-find-select-matches"]!).PerformClick();
+        Require(Until(() => !panel.Visible && input.Focused && editor.SourceSelection == (first, 5L)),
+            "Find did not activate the first of two source selections.");
+        SendKeys.SendWait("x");
+        Require(Until(() => edits.Count == 1) && edits[0].Batch?.Count == 2 &&
+            editor.ReadSourceLine(1) == "call(x, x)\r\n" && editor.SourceSelection == (first + 1, 0L),
+            "Typing did not deliver one two-range source batch.");
+        input.Undo();
+        Require(editor.ReadSourceLine(1) == "call(alpha, alpha)\r\n" && editor.SourceSelection == (first, 5L),
+            "Undo did not restore exact source and its primary selection.");
+        input.Redo();
+        Clipboard.SetText("🧪", TextDataFormat.UnicodeText);
+        input.Paste();
+        Require(editor.ReadSourceLine(1) == "call(x🧪, x🧪)\r\n",
+            "Redo did not restore both paste destinations.");
+        SendKeys.SendWait("{BACKSPACE}");
+        Require(editor.ReadSourceLine(1) == "call(x, x)\r\n", "Backspace did not remove two complete graphemes.");
+        input.Undo();
+        SendKeys.SendWait("{ESC}");
+        SendKeys.SendWait("z");
+        Require(editor.ReadSourceLine(1) == "call(x🧪z, x🧪)\r\n", "Escape left the second caret active.");
+        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, and exact history.");
+
+        static bool Until(Func<bool> ready)
+        {
+            var timer = Stopwatch.StartNew();
+            while (!ready() && timer.ElapsedMilliseconds < 5000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            return ready();
+        }
     }
 
     private static void FindReplay(string readme)

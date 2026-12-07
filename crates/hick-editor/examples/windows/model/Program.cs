@@ -6,10 +6,53 @@ static void Require(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+if (args is ["--source-multiple-selections-only"])
+{
+    VerifySourceMultipleSelections();
+    return;
+}
+
 if (args is ["--source-pairs-only"])
 {
     VerifySourcePairs();
     return;
+}
+
+static void VerifySourceMultipleSelections()
+{
+    const string text = "# 🐝\r\ncall(alpha, alpha)\n";
+    using var buffer = new EditorBuffer(Encoding.UTF8.GetBytes(text));
+    using var source = buffer.Capture();
+    var first = text.IndexOf("alpha", StringComparison.Ordinal);
+    var matches = source.FindAllLiterals("alpha", true, CancellationToken.None, SourceSelectionGroup.Limit)!;
+    var group = SourceSelectionGroup.FromMatches(source, matches, first + 5)!;
+    Require(matches.Length == 2 && group.PrimaryIndex == 1 &&
+        source.FindAllLiterals("alpha", true, CancellationToken.None, 1) is null,
+        "Find did not retain two exact ranges, choose the next one or enforce the given cap.");
+    Require(SourceSelectionGroup.FromMatches(source, [new(3, 4)], 0) is null &&
+        SourceSelectionGroup.FromMatches(source, [new(0, 2), new(1, 2)], 0) is null,
+        "A range that split a surrogate or overlapped another range was admitted.");
+
+    var paste = group.Prepare(source, "🧪", 0)!.Value;
+    Require(paste.Batch.Forward.Length == 2 && buffer.ReplaceMany(source, paste.Batch.Forward, out _),
+        "Paste was not a single exact batch.");
+    using var pasted = buffer.Capture();
+    var after = paste.Group.Normalize(pasted);
+    Require(pasted.Read(new(0, pasted.Length)) == "# 🐝\r\ncall(🧪, 🧪)\n" &&
+        after.Ranges.Select(range => range.End).SequenceEqual([(long)first + 2, first + 6]),
+        "Grouped paste misplaced a UTF-16 boundary.");
+    var deletion = after.Prepare(pasted, "", -1)!.Value;
+    Require(deletion.Batch.Forward.All(edit => edit.End - edit.Start == 2), "Backspace split a grapheme.");
+
+    var history = new EditHistory();
+    history.Record(paste.Batch, group.Primary, after.Primary, groupBefore: group, groupAfter: after);
+    Require(history.Replay(buffer, pasted, true, out var selected, out _, out _, out var restored)
+        && selected == group.Primary && restored == group, "Undo did not recover the original group.");
+    using var undone = buffer.Capture();
+    Require(undone.Read(new(0, undone.Length)) == text &&
+        history.Replay(buffer, undone, false, out selected, out _, out _, out restored) &&
+        selected == after.Primary && restored == after, "Redo did not recover the edited group.");
+    Console.WriteLine("Verified WinForms source match bounds, Unicode batch planning, and grouped history via the Rust ABI.");
 }
 
 static void VerifySourcePairs()

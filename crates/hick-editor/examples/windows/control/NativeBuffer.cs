@@ -472,7 +472,8 @@ internal sealed class EditorBuffer : IDisposable
         internal bool SplitsCrlf(long offset) => offset > 0 && offset < Length &&
             Read(new SourceSpan(offset - 1, offset + 1)) == "\r\n";
 
-        internal SourceSpan[]? FindAllLiterals(string query, bool matchCase, CancellationToken cancellation)
+        internal SourceSpan[]? FindAllLiterals(string query, bool matchCase, CancellationToken cancellation,
+            int limit = MatchLimit)
         {
             cancellation.ThrowIfCancellationRequested();
             if (query.Length == 0) return [];
@@ -487,7 +488,7 @@ internal sealed class EditorBuffer : IDisposable
             {
                 if (start >= cut || cancellation.IsCancellationRequested) return false;
                 results.Add(new SourceSpan(start, end));
-                return results.Count <= MatchLimit;
+                return results.Count <= limit;
             }
             Native.MatchVisitor visit = (_, range) => Add((long)range.Start, (long)range.End);
             long ScalarFloor(long point) => LineAt(point).HasValue ? point : point - 1;
@@ -511,7 +512,7 @@ internal sealed class EditorBuffer : IDisposable
                     }
                 }
                 cancellation.ThrowIfCancellationRequested();
-                if (results.Count > MatchLimit) return null;
+                if (results.Count > limit) return null;
                 start = results.Count == 0 ? cut : Math.Max(cut, results[^1].End);
             }
             return results.ToArray();
@@ -923,11 +924,103 @@ internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSour
     }
 }
 
+internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex)
+{
+    internal const int Limit = 256;
+    internal WindowSelection Primary => Ranges[PrimaryIndex];
+
+    internal static SourceSelectionGroup? FromMatches(EditorBuffer.Snapshot source, SourceSpan[] matches, long origin)
+    {
+        if (matches.Length is 0 or > Limit) return null;
+        var through = 0L;
+        var primary = -1;
+        var ranges = new WindowSelection[matches.Length];
+        for (var index = 0; index < matches.Length; index++)
+        {
+            var span = matches[index];
+            if (span.Start < through || span.Start >= span.End || source.SplitsCrlf(span.Start) ||
+                source.SplitsCrlf(span.End) || source.Read(span) is null) return null;
+            if (primary < 0 && span.End > origin) primary = index;
+            through = span.End;
+            ranges[index] = span;
+        }
+        return new(ranges, Math.Max(0, primary));
+    }
+
+    internal (ReplacementBatch Batch, SourceSelectionGroup Group)? Prepare(
+        EditorBuffer.Snapshot source, string text, int direction)
+    {
+        var edits = new List<ReplicaSourceEdit>(Ranges.Length);
+        var after = new List<WindowSelection>(Ranges.Length);
+        var shift = 0L;
+        var primary = 0;
+        var through = 0L;
+        for (var index = 0; index < Ranges.Length; index++)
+        {
+            var range = Ranges[index].Range;
+            if (range.Start == range.End && direction != 0)
+            {
+                if (Adjacent(source, range.Start, direction) is not { } adjacent) return null;
+                range = adjacent;
+            }
+            if (range.Start < through) return null;
+            var replacement = text;
+            if (text.Contains('\n') && source.LineAt(range.Start) is long line && source.Line(line) is { } row)
+            {
+                replacement = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+                if (row.End - TextWindow.ContentEnd(source, row) == 2)
+                    replacement = replacement.Replace("\n", "\r\n", StringComparison.Ordinal);
+            }
+            var caret = range.Start + shift + replacement.Length;
+            edits.Add(new(range.Start, range.End, replacement));
+            through = range.End;
+            shift += replacement.Length - (range.End - range.Start);
+            if (after.Count == 0 || after[^1].End != caret) after.Add(new(caret, caret));
+            if (index == PrimaryIndex) primary = after.Count - 1;
+        }
+        return ReplacementBatch.Prepare(source, edits) is { } batch ? (batch, new(after.ToArray(), primary)) : null;
+    }
+
+    internal SourceSelectionGroup Normalize(EditorBuffer.Snapshot source)
+    {
+        var ranges = new List<WindowSelection>(Ranges.Length);
+        var primary = 0;
+        for (var index = 0; index < Ranges.Length; index++)
+        {
+            var caret = Ranges[index].End;
+            if (source.SplitsCrlf(caret)) caret++;
+            if (ranges.Count == 0 || ranges[^1].End != caret) ranges.Add(new(caret, caret));
+            if (index == PrimaryIndex) primary = ranges.Count - 1;
+        }
+        return new(ranges.ToArray(), primary);
+    }
+
+    private static SourceSpan? Adjacent(EditorBuffer.Snapshot source, long caret, int direction)
+    {
+        if (direction < 0 ? caret == 0 : caret == source.Length) return new(caret, caret);
+        if (source.LineAt(caret) is not long line || source.Line(line) is not { } row) return null;
+        if (direction < 0 && row.Start == caret)
+        {
+            if (source.Line(line - 1) is not { } previous) return null;
+            row = previous;
+        }
+        if (row.End - row.Start > 65_536 || source.Read(row) is not { } text) return null;
+        var boundaries = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+        var offset = (int)(caret - row.Start);
+        var boundary = Array.BinarySearch(boundaries, offset);
+        var edge = boundary < 0 ? ~boundary - (direction < 0 ? 1 : 0) : boundary + direction;
+        if (edge < 0 || edge > boundaries.Length) return null;
+        var other = row.Start + (edge == boundaries.Length ? text.Length : boundaries[edge]);
+        return new(Math.Min(caret, other), Math.Max(caret, other));
+    }
+}
+
 internal sealed class EditHistory
 {
     private const int Capacity = 256;
     private sealed record Entry(long At, string Removed, string Inserted, WindowSelection Before, WindowSelection After,
-        ReplacementBatch? Batch = null, LinkedState? LinkedBefore = null, LinkedState? LinkedAfter = null);
+        ReplacementBatch? Batch = null, LinkedState? LinkedBefore = null, LinkedState? LinkedAfter = null,
+        SourceSelectionGroup? GroupBefore = null, SourceSelectionGroup? GroupAfter = null);
     private readonly List<Entry> entries = [];
     private int position;
 
@@ -943,8 +1036,9 @@ internal sealed class EditHistory
         Record(new Entry(at, removed, inserted, before, after));
 
     internal void Record(ReplacementBatch batch, WindowSelection before, WindowSelection after,
-                         LinkedState? linkedBefore = null, LinkedState? linkedAfter = null) =>
-        Record(new Entry(0, "", "", before, after, batch, linkedBefore, linkedAfter));
+                         LinkedState? linkedBefore = null, LinkedState? linkedAfter = null,
+                         SourceSelectionGroup? groupBefore = null, SourceSelectionGroup? groupAfter = null) =>
+        Record(new Entry(0, "", "", before, after, batch, linkedBefore, linkedAfter, groupBefore, groupAfter));
 
     private void Record(Entry entry)
     {
@@ -959,15 +1053,16 @@ internal sealed class EditHistory
 
     internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
                          out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit) =>
-        Replay(buffer, source, undo, out selected, out edit, out _);
+        Replay(buffer, source, undo, out selected, out edit, out _, out _);
 
     internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
                          out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit,
-                         out LinkedState? linked)
+                         out LinkedState? linked, out SourceSelectionGroup? group)
     {
         selected = default;
         edit = default;
         linked = null;
+        group = null;
         if (!Available(undo)) return false;
         var entry = entries[undo ? position - 1 : position];
         if (entry.Batch is { } batch)
@@ -985,6 +1080,7 @@ internal sealed class EditHistory
             selected = undo ? entry.Before : entry.After;
             edit = (default, "", writes);
             linked = restored;
+            group = undo ? entry.GroupBefore : entry.GroupAfter;
             return true;
         }
         var expected = undo ? entry.Inserted : entry.Removed;

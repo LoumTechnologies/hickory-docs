@@ -499,7 +499,8 @@ internal sealed class EditorBuffer : IDisposable
         internal bool SplitsCrlf(long offset) => offset > 0 && offset < Length &&
             Read(new SourceSpan(offset - 1, offset + 1)) == "\r\n";
 
-        internal SourceSpan[]? FindAllLiterals(string query, bool matchCase, CancellationToken cancellation)
+        internal SourceSpan[]? FindAllLiterals(string query, bool matchCase, CancellationToken cancellation,
+            int limit = MatchLimit)
         {
             cancellation.ThrowIfCancellationRequested();
             if (query.Length == 0) return [];
@@ -514,7 +515,7 @@ internal sealed class EditorBuffer : IDisposable
             {
                 if (start >= cut || cancellation.IsCancellationRequested) return false;
                 results.Add(new SourceSpan(start, end));
-                return results.Count <= MatchLimit;
+                return results.Count <= limit;
             }
             Native.MatchVisitor visit = (_, range) => Add((long)range.Start, (long)range.End);
             long ScalarFloor(long point) => LineAt(point).HasValue ? point : point - 1;
@@ -538,7 +539,7 @@ internal sealed class EditorBuffer : IDisposable
                     }
                 }
                 cancellation.ThrowIfCancellationRequested();
-                if (results.Count > MatchLimit) return null;
+                if (results.Count > limit) return null;
                 start = results.Count == 0 ? cut : Math.Max(cut, results[^1].End);
             }
             return results.ToArray();
@@ -1348,6 +1349,7 @@ public sealed class HickoryEditor : UserControl
     private readonly EditorBuffer buffer;
     private readonly EditHistory history = new();
     private LinkedState? linked;
+    private SourceSelectionGroup? sourceSelections;
     private Occurrence[] occurrences = [];
     private Occurrence[] delimiters = [];
     private EditorBuffer.Snapshot? occurrenceSource;
@@ -1610,7 +1612,14 @@ public sealed class HickoryEditor : UserControl
 
         input.ScrollObserved += () => { ObserveScroll(); WorkspaceCaretChanged?.Invoke(); };
         input.TextChanged += (_, _) => Commit();
-        input.SelectionChanged += (_, _) => { RefreshMarkdownViews(); WorkspaceCaretChanged?.Invoke(); };
+        input.SelectionChanged += (_, _) =>
+        {
+            if (!installing && sourceSelections is { } group && Selection() != group.Primary)
+                ClearSourceSelections();
+            RefreshMarkdownViews();
+            WorkspaceCaretChanged?.Invoke();
+        };
+        input.ReadOnlyChanged += (_, _) => { if (input.ReadOnly) ClearSourceSelections(); };
         input.GotFocus += (_, _) => WorkspaceCaretChanged?.Invoke();
         input.LostFocus += (_, _) => WorkspaceCaretInvalidated?.Invoke();
         scroll.Scroll += (_, args) => { Install(args.NewValue, Selection()); WorkspaceCaretChanged?.Invoke(); };
@@ -1698,7 +1707,7 @@ public sealed class HickoryEditor : UserControl
     public (long Offset, Rectangle Bounds, bool Linked, long Anchor)? ReadWorkspaceCaret(bool includeLinked = false)
     {
         if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
-            parked is not null || pendingProjectionSelection is not null) return null;
+            parked is not null || pendingProjectionSelection is not null || sourceSelections is not null) return null;
         var selected = Selection();
         var linkedField = linked?.Contains(selected.Range) == true;
         if (linkedField ? !includeLinked : selected.Start != selected.End || input.SelectionLength != 0) return null;
@@ -1949,6 +1958,7 @@ public sealed class HickoryEditor : UserControl
         history.Clear();
         sourcePairs.Clear();
         linked = null;
+        ClearSourceSelections();
         pendingProjectionSelection = null;
         previousSelection = null;
         var current = buffer.Capture();
@@ -2007,6 +2017,7 @@ public sealed class HickoryEditor : UserControl
     public void SelectAllSource()
     {
         if (installing || input.Composing) return;
+        ClearSourceSelections();
         FlushPendingProjection();
         var top = input.IsHandleCreated ? input.TopLine : 0;
         installing = true;
@@ -2079,6 +2090,7 @@ public sealed class HickoryEditor : UserControl
         private readonly Label status = new() { Name = "source-find-status", AutoSize = true };
         private readonly Button replace = new() { Text = "Replace", AutoSize = true };
         private readonly Button replaceAll = new() { Text = "Replace all", AutoSize = true };
+        private readonly Button selectMatches = new() { Text = "Select all matches", Name = "source-find-select-matches", AutoSize = true };
         private CancellationTokenSource? pending;
         private EditorBuffer.Snapshot? expected;
         private SourceSpan? match;
@@ -2105,15 +2117,17 @@ public sealed class HickoryEditor : UserControl
             Controls.Add(matchCase, 1, 1);
             Controls.Add(replace, 2, 1);
             Controls.Add(replaceAll, 3, 1);
-            Controls.Add(status, 0, 2);
-            SetColumnSpan(status, 4);
+            Controls.Add(selectMatches, 0, 2);
+            Controls.Add(status, 1, 2);
+            SetColumnSpan(status, 3);
             query.TextChanged += (_, _) => Retire();
             replacement.TextChanged += (_, _) => { if (pending is not null) Retire(); };
             matchCase.CheckedChanged += (_, _) => Retire();
             previous.Click += (_, _) => Find(true);
             next.Click += (_, _) => Find(false);
             replace.Click += (_, _) => ReplaceCurrent();
-            replaceAll.Click += (_, _) => ReplaceAll();
+            replaceAll.Click += (_, _) => FindAll(select: false);
+            selectMatches.Click += (_, _) => FindAll(select: true);
             close.Click += (_, _) => Dismiss();
             VisibleChanged += (_, _) => { if (!Visible) Retire(); };
             owner.input.SelectionChanged += (_, _) => RefreshAuthority();
@@ -2172,6 +2186,7 @@ public sealed class HickoryEditor : UserControl
                     status.Text = "No matches.";
                     return;
                 }
+                owner.ClearSourceSelections();
                 owner.Install((int)Math.Min(line, owner.MaximumTop), span, reveal: true);
                 expected = revision;
                 match = span;
@@ -2191,6 +2206,7 @@ public sealed class HickoryEditor : UserControl
         {
             replace.Enabled = CanReplace();
             replaceAll.Enabled = pending is null && query.Text.Length != 0 && Writable();
+            selectMatches.Enabled = replaceAll.Enabled && !owner.buffer.IsReplica;
         }
 
         private void ReplaceCurrent()
@@ -2204,7 +2220,7 @@ public sealed class HickoryEditor : UserControl
             }
         }
 
-        private async void ReplaceAll()
+        private async void FindAll(bool select)
         {
             Retire();
             if (!Writable() || query.Text.Length == 0) return;
@@ -2214,6 +2230,7 @@ public sealed class HickoryEditor : UserControl
             var revision = owner.snapshot;
             var literal = query.Text;
             var text = replacement.Text;
+            var selected = owner.Selection();
             var caseSensitive = matchCase.Checked;
             status.Text = "Finding matches…";
             RefreshAuthority();
@@ -2221,19 +2238,26 @@ public sealed class HickoryEditor : UserControl
             {
                 var result = await Task.Run(() =>
                 {
-                    var ranges = source.FindAllLiterals(literal, caseSensitive, cancellation.Token);
-                    return (Count: ranges?.Length, Batch: ranges is null ? null :
+                    var ranges = select
+                        ? source.FindAllLiterals(literal, caseSensitive, cancellation.Token, SourceSelectionGroup.Limit)
+                        : source.FindAllLiterals(literal, caseSensitive, cancellation.Token);
+                    return (Ranges: ranges, Batch: select || ranges is null ? null :
                         ReplacementBatch.Prepare(source, ranges, text, cancellation.Token));
                 });
                 if (IsDisposed || Disposing || !Visible || pending != cancellation) return;
                 if (owner.snapshot != revision || !Writable())
                     status.Text = "Source changed or is unavailable. Find again.";
-                else if (result.Count is null)
-                    status.Text = "Too many matches. Narrow your search before replacing.";
-                else if (result.Count == 0)
+                else if (result.Ranges is not { } ranges)
+                    status.Text = "Too many matches. Narrow your search.";
+                else if (ranges.Length == 0)
                     status.Text = "No matches.";
+                else if (select)
+                {
+                    if (owner.Selection() == selected && owner.SelectSourceMatches(ranges, selected.End)) Dismiss();
+                    else status.Text = "Source or selection changed. Find again.";
+                }
                 else if (result.Batch is { } batch && owner.ApplyReplacementBatch(revision, batch))
-                    status.Text = $"Replaced {result.Count} matches.";
+                    status.Text = $"Replaced {ranges.Length} matches.";
                 else
                     status.Text = "The replacement could not be applied.";
             }
@@ -2440,6 +2464,29 @@ updates never call the local update event.
                 if (delimiter) graphics.DrawLine(mark.Kind == 2 ? unmatched : paired,
                     clipped.Left, clipped.Bottom - 1, clipped.Right - 1, clipped.Bottom - 1);
                 else graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
+        }
+    }
+
+    private void PaintSourceSelections(Graphics graphics)
+    {
+        if (sourceSelections is not { } group || installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        var visible = input.VisibleCharacterRange(window.Text.Length);
+        using var tint = new SolidBrush(Color.FromArgb(86, SystemColors.Highlight));
+        using var caret = new Pen(input.ForeColor);
+        for (var index = 0; index < group.Ranges.Length; index++)
+        {
+            if (index == group.PrimaryIndex) continue;
+            var range = group.Ranges[index];
+            if (range.Start != range.End)
+            {
+                foreach (var rect in VisibleMarkRectangles(range.Start, range.End, visible)) graphics.FillRectangle(tint, rect);
+            }
+            else if (window.Local(range.End) is int position && position >= visible.Start && position <= visible.End)
+            {
+                var point = input.GetPositionFromCharIndex(position);
+                if (input.ClientRectangle.Contains(point))
+                    graphics.DrawLine(caret, point.X, point.Y, point.X, point.Y + input.Font.Height - 1);
+            }
         }
     }
 
@@ -3214,6 +3261,7 @@ as a single band sized for the largest label.
             snapshot != expected || cell.Span is not { } span) return false;
         var before = Selection();
         if (!buffer.ReplaceMarkdownCell(expected, cell, replacement, out var update)) return false;
+        ClearSourceSelections();
         linked = null;
 
         long Shift(long offset) => offset <= span.Start ? offset
@@ -3332,6 +3380,7 @@ only the authored range.
     private void Install(int top, WindowSelection selected, bool reveal = false, long? topOffset = null)
     {
         if (input.Composing) { deferredViewport = true; return; }
+        if (sourceSelections is { } group && group.Primary.Range != selected.Range) ClearSourceSelections();
         generation++;
         installing = true;
         try
@@ -3447,6 +3496,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
 
         var after = input.Text;
         if (window.Text == after) return;
+        ClearSourceSelections();
         var removed = window.Text.Length - after.Length;
         if (before is { } caret && caret.Start == caret.End && removed > 0)
         {
@@ -3627,13 +3677,15 @@ authored line endings and apply the guarded source edit before RichEdit grows.
 
     private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch,
         WindowSelection? completionSelection = null, LinkedState? linkedAfter = null,
-        WindowSelection? priorSelection = null, bool deferProjection = false, char? typed = null)
+        WindowSelection? priorSelection = null, bool deferProjection = false, char? typed = null,
+        SourceSelectionGroup? groupAfter = null)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
         FlushPendingProjection();
         var before = priorSelection ?? Selection();
         var linkedBefore = linked;
+        var groupBefore = groupAfter is null ? null : sourceSelections;
         if (!buffer.ReplaceMany(captured, batch.Forward, out var update, linkedAfter)) return false;
         AdoptSourceChange();
         linked = linkedAfter;
@@ -3642,7 +3694,9 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             Start = snapshot.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
             End = snapshot.SplitsCrlf(after.End) ? after.End + 1 : after.End,
         };
-        if (!buffer.IsReplica) history.Record(batch, before, after, linkedBefore, linkedAfter);
+        groupAfter = groupAfter?.Normalize(snapshot);
+        sourceSelections = groupAfter?.Ranges.Length > 1 ? groupAfter : null;
+        if (!buffer.IsReplica) history.Record(batch, before, after, linkedBefore, linkedAfter, groupBefore, sourceSelections);
         if (deferProjection) QueueLinkedProjection(after);
         else RevealHistorySelection(after);
         if (buffer.IsReplica)
@@ -3786,9 +3840,10 @@ authored line endings and apply the guarded source edit before RichEdit grows.
             PublishReplicaUpdate(update);
             return true;
         }
-        if (!history.Replay(buffer, snapshot, undo, out var selected, out var edit, out var restored)) return false;
+        if (!history.Replay(buffer, snapshot, undo, out var selected, out var edit, out var restored, out var restoredGroup)) return false;
         AdoptSourceChange();
         linked = restored;
+        sourceSelections = restoredGroup;
         RevealHistorySelection(selected);
         if (edit.Batch is { } batch)
             PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
@@ -3801,6 +3856,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
     private void AdoptSourceChange()
     {
         linked = null;
+        ClearSourceSelections();
         var current = buffer.Capture();
         snapshot.Dispose();
         snapshot = current;
@@ -3817,6 +3873,42 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         Install(top, selected, reveal: true);
     }
 
+    private bool SelectSourceMatches(SourceSpan[] ranges, long origin)
+    {
+        if (IsDisposed || installing || buffer.IsReplica || input.ReadOnly || input.Composing ||
+            SourceSelectionGroup.FromMatches(snapshot, ranges, origin) is not { } group) return false;
+        sourceSelections = group.Ranges.Length > 1 ? group : null;
+        linked = null;
+        ClearWorkspaceCaretMarks();
+        RevealHistorySelection(group.Primary);
+        input.Invalidate();
+        WorkspaceCaretInvalidated?.Invoke();
+        return true;
+    }
+
+    private void ClearSourceSelections()
+    {
+        if (sourceSelections is null) return;
+        sourceSelections = null;
+        input.Invalidate();
+    }
+
+    private bool EditSourceSelections(string text, int direction = 0)
+    {
+        if (sourceSelections is not { } before || installing || input.ReadOnly || input.Composing ||
+            Selection() != before.Primary || before.Prepare(snapshot, text, direction) is not { } plan) return false;
+        return ApplyReplacementBatch(snapshot, plan.Batch, plan.Group.Primary, groupAfter: plan.Group);
+    }
+
+    private bool HandleSelectionGroupKey(Keys keys)
+    {
+        if (sourceSelections is null) return false;
+        if (keys == Keys.Escape) ClearSourceSelections();
+        else if (keys is Keys.Back or Keys.Delete) EditSourceSelections("", keys == Keys.Back ? -1 : 1);
+        else return false;
+        return true;
+    }
+
     private enum SelectionCommand { Copy, Cut, Paste, Delete }
 
     private bool HandleSelectionCommand(SelectionCommand command)
@@ -3824,6 +3916,17 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         if (installing || input.Composing) return false;
         FlushPendingProjection();
         var selected = Selection();
+        if (sourceSelections is not null && command is SelectionCommand.Paste or SelectionCommand.Delete)
+        {
+            try
+            {
+                var text = command == SelectionCommand.Paste ? Clipboard.GetText(TextDataFormat.UnicodeText) : "";
+                if (command == SelectionCommand.Delete || text.Length > 0)
+                    EditSourceSelections(text, command == SelectionCommand.Delete ? 1 : 0);
+            }
+            catch (ExternalException) { }
+            return true;
+        }
         var nativeWindow = parked is null && !window.HasWraps ? window : null;
         if ((nativeWindow is not null && command != SelectionCommand.Paste) ||
             (selected.Start == selected.End && command != SelectionCommand.Paste)) return false;
@@ -3876,6 +3979,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
         }
         original ??= captured.Read(selected);
         if (original is null || !buffer.Replace(captured, selected, replacement, out var update)) return true;
+        ClearSourceSelections();
         linked = null;
         var current = buffer.Capture();
         snapshot.Dispose();
@@ -3947,6 +4051,14 @@ authored line endings and apply the guarded source edit before RichEdit grows.
 Retain a bounded list of local replacements. Before replay, compare the exact
 affected source and let Rust check snapshot authority. Advance the history
 cursor only after Rust accepts the replacement.
+
+Find captures a bounded match set and keeps the primary range in RichEdit.
+Secondary ranges use the same projected coordinates as occurrence marks.
+Grouped input plans source edits and their collapsed carets before changing
+the buffer. History retains both groups with the exact batch, so replay
+restores the secondary ranges as well as the native primary. Deletion reads a
+bounded logical row for Unicode grapheme boundaries, including CRLF at a row
+join. A pointer selection or IME composition returns ownership to RichEdit.
 
 <winhost:copy id="editor-windows-history">
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
@@ -4020,11 +4132,103 @@ internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSour
     }
 }
 
+internal sealed record SourceSelectionGroup(WindowSelection[] Ranges, int PrimaryIndex)
+{
+    internal const int Limit = 256;
+    internal WindowSelection Primary => Ranges[PrimaryIndex];
+
+    internal static SourceSelectionGroup? FromMatches(EditorBuffer.Snapshot source, SourceSpan[] matches, long origin)
+    {
+        if (matches.Length is 0 or > Limit) return null;
+        var through = 0L;
+        var primary = -1;
+        var ranges = new WindowSelection[matches.Length];
+        for (var index = 0; index < matches.Length; index++)
+        {
+            var span = matches[index];
+            if (span.Start < through || span.Start >= span.End || source.SplitsCrlf(span.Start) ||
+                source.SplitsCrlf(span.End) || source.Read(span) is null) return null;
+            if (primary < 0 && span.End > origin) primary = index;
+            through = span.End;
+            ranges[index] = span;
+        }
+        return new(ranges, Math.Max(0, primary));
+    }
+
+    internal (ReplacementBatch Batch, SourceSelectionGroup Group)? Prepare(
+        EditorBuffer.Snapshot source, string text, int direction)
+    {
+        var edits = new List<ReplicaSourceEdit>(Ranges.Length);
+        var after = new List<WindowSelection>(Ranges.Length);
+        var shift = 0L;
+        var primary = 0;
+        var through = 0L;
+        for (var index = 0; index < Ranges.Length; index++)
+        {
+            var range = Ranges[index].Range;
+            if (range.Start == range.End && direction != 0)
+            {
+                if (Adjacent(source, range.Start, direction) is not { } adjacent) return null;
+                range = adjacent;
+            }
+            if (range.Start < through) return null;
+            var replacement = text;
+            if (text.Contains('\n') && source.LineAt(range.Start) is long line && source.Line(line) is { } row)
+            {
+                replacement = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+                if (row.End - TextWindow.ContentEnd(source, row) == 2)
+                    replacement = replacement.Replace("\n", "\r\n", StringComparison.Ordinal);
+            }
+            var caret = range.Start + shift + replacement.Length;
+            edits.Add(new(range.Start, range.End, replacement));
+            through = range.End;
+            shift += replacement.Length - (range.End - range.Start);
+            if (after.Count == 0 || after[^1].End != caret) after.Add(new(caret, caret));
+            if (index == PrimaryIndex) primary = after.Count - 1;
+        }
+        return ReplacementBatch.Prepare(source, edits) is { } batch ? (batch, new(after.ToArray(), primary)) : null;
+    }
+
+    internal SourceSelectionGroup Normalize(EditorBuffer.Snapshot source)
+    {
+        var ranges = new List<WindowSelection>(Ranges.Length);
+        var primary = 0;
+        for (var index = 0; index < Ranges.Length; index++)
+        {
+            var caret = Ranges[index].End;
+            if (source.SplitsCrlf(caret)) caret++;
+            if (ranges.Count == 0 || ranges[^1].End != caret) ranges.Add(new(caret, caret));
+            if (index == PrimaryIndex) primary = ranges.Count - 1;
+        }
+        return new(ranges.ToArray(), primary);
+    }
+
+    private static SourceSpan? Adjacent(EditorBuffer.Snapshot source, long caret, int direction)
+    {
+        if (direction < 0 ? caret == 0 : caret == source.Length) return new(caret, caret);
+        if (source.LineAt(caret) is not long line || source.Line(line) is not { } row) return null;
+        if (direction < 0 && row.Start == caret)
+        {
+            if (source.Line(line - 1) is not { } previous) return null;
+            row = previous;
+        }
+        if (row.End - row.Start > 65_536 || source.Read(row) is not { } text) return null;
+        var boundaries = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+        var offset = (int)(caret - row.Start);
+        var boundary = Array.BinarySearch(boundaries, offset);
+        var edge = boundary < 0 ? ~boundary - (direction < 0 ? 1 : 0) : boundary + direction;
+        if (edge < 0 || edge > boundaries.Length) return null;
+        var other = row.Start + (edge == boundaries.Length ? text.Length : boundaries[edge]);
+        return new(Math.Min(caret, other), Math.Max(caret, other));
+    }
+}
+
 internal sealed class EditHistory
 {
     private const int Capacity = 256;
     private sealed record Entry(long At, string Removed, string Inserted, WindowSelection Before, WindowSelection After,
-        ReplacementBatch? Batch = null, LinkedState? LinkedBefore = null, LinkedState? LinkedAfter = null);
+        ReplacementBatch? Batch = null, LinkedState? LinkedBefore = null, LinkedState? LinkedAfter = null,
+        SourceSelectionGroup? GroupBefore = null, SourceSelectionGroup? GroupAfter = null);
     private readonly List<Entry> entries = [];
     private int position;
 
@@ -4040,8 +4244,9 @@ internal sealed class EditHistory
         Record(new Entry(at, removed, inserted, before, after));
 
     internal void Record(ReplacementBatch batch, WindowSelection before, WindowSelection after,
-                         LinkedState? linkedBefore = null, LinkedState? linkedAfter = null) =>
-        Record(new Entry(0, "", "", before, after, batch, linkedBefore, linkedAfter));
+                         LinkedState? linkedBefore = null, LinkedState? linkedAfter = null,
+                         SourceSelectionGroup? groupBefore = null, SourceSelectionGroup? groupAfter = null) =>
+        Record(new Entry(0, "", "", before, after, batch, linkedBefore, linkedAfter, groupBefore, groupAfter));
 
     private void Record(Entry entry)
     {
@@ -4056,15 +4261,16 @@ internal sealed class EditHistory
 
     internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
                          out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit) =>
-        Replay(buffer, source, undo, out selected, out edit, out _);
+        Replay(buffer, source, undo, out selected, out edit, out _, out _);
 
     internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
                          out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit,
-                         out LinkedState? linked)
+                         out LinkedState? linked, out SourceSelectionGroup? group)
     {
         selected = default;
         edit = default;
         linked = null;
+        group = null;
         if (!Available(undo)) return false;
         var entry = entries[undo ? position - 1 : position];
         if (entry.Batch is { } batch)
@@ -4082,6 +4288,7 @@ internal sealed class EditHistory
             selected = undo ? entry.Before : entry.After;
             edit = (default, "", writes);
             linked = restored;
+            group = undo ? entry.GroupBefore : entry.GroupAfter;
             return true;
         }
         var expected = undo ? entry.Inserted : entry.Removed;
@@ -4358,6 +4565,7 @@ text back to the original source window in one transaction.
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
+            if (!owner.installing && owner.HandleSelectionGroupKey(keys)) return true;
             if (!owner.installing && owner.HandleWorkspaceLanguageKey(keys)) return true;
             if (keys == Keys.Back && owner.PairWorkspaceInput('\0')) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
@@ -4402,13 +4610,16 @@ text back to the original source window in one transaction.
             var prior = pendingCharacter;
             pendingCharacter = null;
             var source = owner.snapshot;
-            if (owner.installing || owner.parked is not { } selected || selected.Start == selected.End)
+            var group = owner.sourceSelections;
+            var target = group?.Primary ?? owner.parked;
+            if (owner.installing || target is not { } selected || (group is null && selected.Start == selected.End))
                 return prior.HasValue && char.IsLowSurrogate(value);
             if (char.IsControl(value) && value is not ('\r' or '\n' or '\t')) return false;
 
             var key = new KeyPressEventArgs(value);
             OnKeyPress(key);
-            if (key.Handled || owner.snapshot != source || owner.parked != selected || ReadOnly) return true;
+            if (key.Handled || owner.snapshot != source || owner.sourceSelections != group ||
+                (group?.Primary ?? owner.parked) != selected || ReadOnly) return true;
             value = key.KeyChar;
             if (char.IsHighSurrogate(value))
             {
@@ -4418,8 +4629,10 @@ text back to the original source window in one transaction.
             var high = prior is { } pair && pair.Snapshot == source && pair.Selection == selected ? pair.High : (char?)null;
             var replacement = TextEdit.CommittedCharacter(source, selected.Start, value, high);
             if (replacement is null) return true;
-            return owner.ReplaceSelection(source, selected.Range,
-                repeat == 1 ? replacement : string.Concat(Enumerable.Repeat(replacement, repeat)), before: selected);
+            var text = repeat == 1 ? replacement : string.Concat(Enumerable.Repeat(replacement, repeat));
+            if (group is null) return owner.ReplaceSelection(source, selected.Range, text, before: selected);
+            owner.EditSourceSelections(text);
+            return true;
         }
 
         protected override void WndProc(ref Message message)
@@ -4444,6 +4657,7 @@ text back to the original source window in one transaction.
             const int printClient = 0x0318;
             if (message.Msg is mouseDown or imeStart or imeComposition or 0x0008) pendingCharacter = null;
             if (message.Msg is mouseDown or imeStart or 0x0114 or 0x0115 or 0x020a) HideDiagnosticTooltip();
+            if (message.Msg is mouseDown or imeStart or imeComposition or 0x0204) owner.ClearSourceSelections();
             if (message.Msg is mouseDown or imeStart) owner.WorkspaceCaretInvalidated?.Invoke();
             if (!owner.installing && !Composing && !ReadOnly && message.Msg == imeStart)
             {
@@ -4468,9 +4682,11 @@ text back to the original source window in one transaction.
             }
             if (!owner.installing && (message.Msg is mouseDown or keyDown or character))
                 owner.FlushPendingProjection();
+            if (!owner.installing && message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
+                owner.HandleSelectionGroupKey(Keys.Back)) return;
             if (message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
                 (owner.PairWorkspaceInput('\0') || owner.HandleWrapBoundary(Keys.Back))) return;
-            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1)
+            if (!owner.installing && owner.sourceSelections is null && message.Msg == character && (ushort)message.LParam == 1)
             {
                 var typed = (char)(ushort)message.WParam;
                 if (owner.workspaceCaretText?.Invoke(typed) == true || owner.PairWorkspaceInput(typed)) return;
@@ -4480,7 +4696,8 @@ text back to the original source window in one transaction.
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.HandleWorkspaceLanguageKey(key | ModifierKeys) ||
+                if (owner.HandleSelectionGroupKey(key | ModifierKeys) ||
+                    owner.HandleWorkspaceLanguageKey(key | ModifierKeys) ||
                     (key == Keys.Back && ModifierKeys == Keys.None && owner.PairWorkspaceInput('\0')) ||
                     TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
@@ -4519,12 +4736,13 @@ text back to the original source window in one transaction.
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
             if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0 ||
-                 owner.inlayHints.Length > 0 || owner.diagnostics.Length > 0) &&
+                 owner.inlayHints.Length > 0 || owner.diagnostics.Length > 0 || owner.sourceSelections is not null) &&
                 IsHandleCreated && (message.Msg is paint or printClient))
             {
                 using var graphics = message.Msg == printClient && message.WParam != 0
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
                 owner.PaintWorkspaceCaretMarks(graphics);
+                owner.PaintSourceSelections(graphics);
                 owner.PaintDiagnostics(graphics);
                 owner.PaintPeerCarets(graphics);
                 owner.PaintInlayHints(graphics);
@@ -4881,6 +5099,12 @@ internal static class Verify
                 ContextualCodeWrapping();
                 return 0;
             }
+            if (args is ["--source-multiple-selections-only"])
+            {
+                ApplicationConfiguration.Initialize();
+                SourceMultipleSelections();
+                return 0;
+            }
             if (args is ["--find-only", var findFixture])
             {
                 ApplicationConfiguration.Initialize();
@@ -4935,6 +5159,53 @@ internal static class Verify
         if (Directory.Exists(path))
             throw new ArgumentException("Use a fresh capture directory.");
         Directory.CreateDirectory(path);
+    }
+
+    private static void SourceMultipleSelections()
+    {
+        const string source = "# 🐝\r\ncall(alpha, alpha)\r\n";
+        var first = (long)source.IndexOf("alpha", StringComparison.Ordinal);
+        using var editor = new HickoryEditor(Encoding.UTF8.GetBytes(source));
+        var input = Input(editor);
+        using var form = Mount(editor, input);
+        var edits = new List<HickoryEditor.WorkspaceEdit>();
+        editor.WorkspaceSourceEdited += edits.Add;
+        editor.OpenFind();
+        var panel = editor.Controls["source-find-panel"]!;
+        ((TextBox)panel.Controls["source-find-query"]!).Text = "alpha";
+        ((Button)panel.Controls["source-find-select-matches"]!).PerformClick();
+        Require(Until(() => !panel.Visible && input.Focused && editor.SourceSelection == (first, 5L)),
+            "Find did not activate the first of two source selections.");
+        SendKeys.SendWait("x");
+        Require(Until(() => edits.Count == 1) && edits[0].Batch?.Count == 2 &&
+            editor.ReadSourceLine(1) == "call(x, x)\r\n" && editor.SourceSelection == (first + 1, 0L),
+            "Typing did not deliver one two-range source batch.");
+        input.Undo();
+        Require(editor.ReadSourceLine(1) == "call(alpha, alpha)\r\n" && editor.SourceSelection == (first, 5L),
+            "Undo did not restore exact source and its primary selection.");
+        input.Redo();
+        Clipboard.SetText("🧪", TextDataFormat.UnicodeText);
+        input.Paste();
+        Require(editor.ReadSourceLine(1) == "call(x🧪, x🧪)\r\n",
+            "Redo did not restore both paste destinations.");
+        SendKeys.SendWait("{BACKSPACE}");
+        Require(editor.ReadSourceLine(1) == "call(x, x)\r\n", "Backspace did not remove two complete graphemes.");
+        input.Undo();
+        SendKeys.SendWait("{ESC}");
+        SendKeys.SendWait("z");
+        Require(editor.ReadSourceLine(1) == "call(x🧪z, x🧪)\r\n", "Escape left the second caret active.");
+        Console.WriteLine("Verified WinForms Find selections, grouped RichEdit input, and exact history.");
+
+        static bool Until(Func<bool> ready)
+        {
+            var timer = Stopwatch.StartNew();
+            while (!ready() && timer.ElapsedMilliseconds < 5000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            return ready();
+        }
     }
 
     private static void FindReplay(string readme)
@@ -6216,10 +6487,53 @@ static void Require(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+if (args is ["--source-multiple-selections-only"])
+{
+    VerifySourceMultipleSelections();
+    return;
+}
+
 if (args is ["--source-pairs-only"])
 {
     VerifySourcePairs();
     return;
+}
+
+static void VerifySourceMultipleSelections()
+{
+    const string text = "# 🐝\r\ncall(alpha, alpha)\n";
+    using var buffer = new EditorBuffer(Encoding.UTF8.GetBytes(text));
+    using var source = buffer.Capture();
+    var first = text.IndexOf("alpha", StringComparison.Ordinal);
+    var matches = source.FindAllLiterals("alpha", true, CancellationToken.None, SourceSelectionGroup.Limit)!;
+    var group = SourceSelectionGroup.FromMatches(source, matches, first + 5)!;
+    Require(matches.Length == 2 && group.PrimaryIndex == 1 &&
+        source.FindAllLiterals("alpha", true, CancellationToken.None, 1) is null,
+        "Find did not retain two exact ranges, choose the next one or enforce the given cap.");
+    Require(SourceSelectionGroup.FromMatches(source, [new(3, 4)], 0) is null &&
+        SourceSelectionGroup.FromMatches(source, [new(0, 2), new(1, 2)], 0) is null,
+        "A range that split a surrogate or overlapped another range was admitted.");
+
+    var paste = group.Prepare(source, "🧪", 0)!.Value;
+    Require(paste.Batch.Forward.Length == 2 && buffer.ReplaceMany(source, paste.Batch.Forward, out _),
+        "Paste was not a single exact batch.");
+    using var pasted = buffer.Capture();
+    var after = paste.Group.Normalize(pasted);
+    Require(pasted.Read(new(0, pasted.Length)) == "# 🐝\r\ncall(🧪, 🧪)\n" &&
+        after.Ranges.Select(range => range.End).SequenceEqual([(long)first + 2, first + 6]),
+        "Grouped paste misplaced a UTF-16 boundary.");
+    var deletion = after.Prepare(pasted, "", -1)!.Value;
+    Require(deletion.Batch.Forward.All(edit => edit.End - edit.Start == 2), "Backspace split a grapheme.");
+
+    var history = new EditHistory();
+    history.Record(paste.Batch, group.Primary, after.Primary, groupBefore: group, groupAfter: after);
+    Require(history.Replay(buffer, pasted, true, out var selected, out _, out _, out var restored)
+        && selected == group.Primary && restored == group, "Undo did not recover the original group.");
+    using var undone = buffer.Capture();
+    Require(undone.Read(new(0, undone.Length)) == text &&
+        history.Replay(buffer, undone, false, out selected, out _, out _, out restored) &&
+        selected == after.Primary && restored == after, "Redo did not recover the edited group.");
+    Console.WriteLine("Verified WinForms source match bounds, Unicode batch planning, and grouped history via the Rust ABI.");
 }
 
 static void VerifySourcePairs()
