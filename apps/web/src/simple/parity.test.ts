@@ -35,7 +35,7 @@ import { validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validat
 import changeCases from "../../../simple-contract/change-plan-cases.json";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import * as reviews from "../lib/reviews";
-import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences } from "./Intelligence";
+import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences, sourceSemanticColors } from "./Intelligence";
 import { openLocation, revealLine as queueReveal, claimReveal, claimRevealPosition, resetReveals } from "../lib/revealLine";
 import { useWorkspaceLsp } from "../lsp/useLsp";
 import { LspClient } from "../lsp/client";
@@ -1507,6 +1507,16 @@ describe("simple semantic navigation", () => {
       mark(2, 4, 9, 2), mark(1, 0, 5), mark(1, 0, 5, 3),
       mark(0, 2, 3), mark(0, 3, 4), mark(12, 0, 1), mark(2, 9, 4),
     ])).toEqual([{ from: 5, to: 10, kind: 3 }, { from: 18, to: 23, kind: 2 }]);
+  });
+  it("projects native semantic colors over exact UTF-16 ranges", () => {
+    const legend = { tokenTypes: ["class", "parameter", "variable"], tokenModifiers: ["defaultLibrary"] };
+    const source = "#🐝\r\nvalue=1\r\nuse(value)\r\n";
+    expect(sourceSemanticColors(source, [
+      0, 2, 1, 0, 0,
+      1, 0, 5, 0, 0,
+      0, 1, 1, 1, 0,
+      1, 4, 5, 2, 1,
+    ], legend)).toEqual([[5, 10, 5], [18, 23, 5]]);
   });
   it("queries the real bridge protocol and refuses obsolete locations without replacing the editor", async () => {
     // Contract: .hickory-source/frontends/contract.md

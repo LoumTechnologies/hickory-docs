@@ -59,7 +59,8 @@ public:
     std::optional<WorkspaceCaret> workspaceCaret() const;
     struct Occurrence { HickEditorRange range; int kind; };
     bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
-    void clearWorkspaceOccurrences();
+    bool setWorkspaceDelimiters(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
+    void clearWorkspaceCaretMarks();
     std::optional<std::size_t> workspaceOccurrence(bool forward) const;
     bool moveToWorkspaceOccurrence(bool forward);
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
@@ -78,6 +79,7 @@ public:
     SourceSnapshot captureSource() const;
     static std::shared_ptr<const SourceStyles> prepareStyles(SourceSnapshot source, std::vector<SourceStyle> spans);
     bool setSourceStyles(std::shared_ptr<const SourceStyles> styles);
+    bool setSemanticStyles(std::shared_ptr<const SourceStyles> styles);
     struct SourceBlock {
         std::size_t firstLine;
         std::size_t endLine;
@@ -233,7 +235,7 @@ private:
     Linked linked_;
     bool replay(bool backward);
     void refreshStyles();
-    void refreshOccurrences();
+    void refreshCaretMarks();
     void scheduleBlocks();
     void refreshBlocks();
     void clearBlocks(bool reflow = false);
@@ -271,8 +273,11 @@ private:
     std::function<void(WorkspaceEdit)> workspaceEdit_;
     std::size_t workspaceGeneration_ = 0;
     std::shared_ptr<const SourceStyles> sourceStyles_;
+    std::shared_ptr<const SourceStyles> semanticStyles_;
+    bool styleRefreshPending_ = false;
     SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
     std::vector<Occurrence> occurrences_;
+    std::vector<Occurrence> delimiters_;
     std::size_t occurrenceCaret_ = 0;
     std::unique_ptr<StyleHighlighter> highlighter_;
     struct ProjectedBlock {

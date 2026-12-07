@@ -91,7 +91,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceSemanticColors, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -228,7 +228,7 @@ import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, 
   copyLineDown, deleteLine, isolateHistory, moveLineDown, moveLineUp } from "@codemirror/commands";
 import { codeFolding, ensureSyntaxTree, foldKeymap, foldService, foldGutter, indentUnit, matchBrackets } from "@codemirror/language";
 import { getStyleTags, tags as syntaxTags } from "@lezer/highlight";
-import type { Tree } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { completionKeymap, startCompletion } from "@codemirror/autocomplete";
 import { useSimpleLanguage, useHasWorkspaceLanguages } from "./WorkspaceLanguages";
@@ -1557,6 +1557,7 @@ type DesktopSourceBridge = {
     done: (accepted: boolean) => void): void;
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
+  presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
   closePane(id: string): void;
@@ -1949,9 +1950,10 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       bridge.historyRequested?.connect(history);
       bridge.saveRequested.connect(save);
       const unsubscribe = buffer.subscribe(synchronize);
-      const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, () =>
-        readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined);
-      const update = () => { synchronize(); caretLanguage?.refresh(); };
+      const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
+      const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
+      const colors = attachDesktopSourceColors(bridge, id, buffer, () => languageRef.current, sourceReading);
+      const update = () => { synchronize(); colors?.refresh(); caretLanguage?.refresh(); };
       refresh.current = update;
       const observer = new ResizeObserver(place);
       const stopReveal = onRevealLine(reveal);
@@ -1963,6 +1965,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         unsubscribe();
         if (refresh.current === update) refresh.current = undefined;
         caretLanguage?.dispose();
+        colors?.dispose();
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
         if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.disconnect(selected);
@@ -1981,6 +1984,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         window.addEventListener("scroll", place, true);
         place();
         synchronize();
+        colors?.refresh();
         reveal(buffer.file.path);
         if (bridge.openFind) attachFind(() => { bridge.openFind?.(id); return true; });
         if (bridge.requestCaretCompletion) {
@@ -3924,22 +3928,8 @@ function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
           if (++attempts < 5) parseTimer = setTimeout(schedule, 35);
           return;
         }
-        const { tree, state: parserState } = parsed;
         lastCaret = end;
-        const candidate = matchBrackets(parserState, end, -1)
-          ?? (end > 0 ? matchBrackets(parserState, end - 1, 1) : null)
-          ?? matchBrackets(parserState, end, 1)
-          ?? (end < text.length ? matchBrackets(parserState, end + 1, -1) : null);
-        let node = candidate ? tree.resolveInner(candidate.start.from, 1) : null;
-        match = candidate;
-        while (node) {
-          if (getStyleTags(node)?.tags.some(tag => tag.set.some(base =>
-            base === syntaxTags.string || base === syntaxTags.comment || base === syntaxTags.regexp))) {
-            match = null;
-            break;
-          }
-          node = node.parent;
-        }
+        match = sourceDelimiterMatch(parsed, end, text.length);
       }
       const marks: HTMLSpanElement[] = [];
       for (const range of [match?.start, match?.end]) {
@@ -4226,6 +4216,20 @@ function readEditorStructure(editor: object, source: string, path: string, throu
     const tree = ensureSyntaxTree(cached.state, Math.min(source.length, through), 8);
     return tree ? { tree, state: cached.state } : null;
   }
+}
+
+function sourceDelimiterMatch(parsed: { tree: Tree; state: EditorState }, caret: number, length: number) {
+  const {tree, state} = parsed;
+  const candidate = matchBrackets(state, caret, -1)
+    ?? (caret > 0 ? matchBrackets(state, caret - 1, 1) : null)
+    ?? matchBrackets(state, caret, 1)
+    ?? (caret < length ? matchBrackets(state, caret + 1, -1) : null);
+  if (!candidate) return null;
+  for (let node: SyntaxNode | null = tree.resolveInner(candidate.start.from, 1); node; node = node.parent) {
+    if (getStyleTags(node)?.tags.some(tag => tag.set.some(base =>
+      base === syntaxTags.string || base === syntaxTags.comment || base === syntaxTags.regexp))) return null;
+  }
+  return candidate;
 }
 
 function widerSourceRange(source: string, selection: Span, lines: LineMap, tree?: Tree): Span | undefined {
@@ -5227,12 +5231,56 @@ pass the guarded edit plan back to the native history as a single batch.
 Resolve documentation for the highlighted row with its original provider token.
 Only acceptance binds the editor's snippet context and can request clipboard
 values. Preview replies cannot replace a different row's documentation.
+Read semantic colours independently of caret requests. Keep their source
+revision and provider identity through the reply. Delimiter reads share
+the browser grammar and retire with the caret ticket.
 
 <ui:copy id="simple-desktop-caret-language">
+type DesktopSourceReading = () => { revision: number; text: string; writable: boolean } | undefined;
+
+function attachDesktopSourceColors(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
+  readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading) {
+  if (!bridge.presentSemanticColors) return;
+  const present = bridge.presentSemanticColors.bind(bridge);
+  let active: { revision: number; text: string; provider: ReturnType<typeof useSimpleLanguage>["client"]; ready: boolean; uri: string } | undefined;
+  let stop = () => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ticket = 0;
+  function refresh() {
+    const source = readSource(), {client: provider, ready, uri} = readLanguage();
+    if (source && active?.revision === source.revision && active.text === source.text &&
+        active.provider === provider && active.ready === ready && active.uri === uri) return;
+    clearTimeout(timer);
+    stop();
+    stop = () => {};
+    active = undefined;
+    if (!source) return;
+    const next = active = { revision: source.revision, text: source.text, provider, ready, uri };
+    present(id, next.revision, []);
+    if (!ready || !provider || !sameDocumentUri(uri, documentUri(buffer.file.path))) return;
+    const read = () => {
+      clearTimeout(timer);
+      const request = ++ticket;
+      const legend = semanticLegend(provider);
+      if (!legend) return;
+      const current = () => active === next && readSource()?.revision === next.revision &&
+        buffer.text === next.text && readLanguage().client === provider && request === ticket;
+      timer = setTimeout(async () => {
+        if (!current()) return;
+        const data = await provider.semanticTokens(uri).catch(() => null);
+        if (current() && data) present(id, next.revision, sourceSemanticColors(next.text, data, legend));
+      }, 130);
+    };
+    stop = provider.onServerCapabilities(read);
+    read();
+  }
+  return { refresh, dispose() { active = undefined; clearTimeout(timer); stop(); } };
+}
+
 function attachDesktopCaretLanguage(
   bridge: DesktopSourceBridge, id: string, buffer: Buffer,
   readLanguage: () => ReturnType<typeof useSimpleLanguage>,
-  readSource: () => { revision: number; text: string; writable: boolean } | undefined,
+  readSource: DesktopSourceReading,
 ) {
   const { caretLanguageChanged, caretCompletionChosen, presentCaretLanguage, applyCaretCompletion } = bridge;
   if (!caretLanguageChanged || !caretCompletionChosen || !presentCaretLanguage || !applyCaretCompletion) return;
@@ -5244,6 +5292,8 @@ function attachDesktopCaretLanguage(
   let choose: ((index: number, insert: boolean) => void) | undefined;
   let inspect: ((index: number) => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let delimiterTimer: ReturnType<typeof setTimeout> | undefined;
+  const structureOwner = {};
 
   function refresh() {
     const observation = observed;
@@ -5255,22 +5305,40 @@ function attachDesktopCaretLanguage(
     const ticket = { observation, provider, ready, writable, revision: source?.revision };
     active = ticket;
     clearTimeout(timer);
+    clearTimeout(delimiterTimer);
     choose = undefined;
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
     const navigation = semanticQueries.find(query => reason === "navigation:" + query.kind);
-    present(id, revision, sequence, JSON.stringify({ rows: [], occurrences: [],
+    present(id, revision, sequence, JSON.stringify({ rows: [], occurrences: [], delimiters: [],
       ...(navigation ? { navigation: true, hint: { label: ready ? "Searching…" : "Language services are still opening." } } : {}),
     }));
-    if (!ready || !provider || caret < 0 || caret > source.text.length || reason === "dismiss" ||
+    if (caret < 0 || caret > source.text.length || reason === "dismiss" ||
       beforeSplitScalar(source.text, caret) !== caret || (source.text[caret - 1] === "\r" && source.text[caret] === "\n")) return;
     const { text } = source;
     const { uri } = language;
     const { file, namespace, sourceRevision } = buffer;
-    const current = () => !disposed && active === ticket && readSource()?.revision === revision &&
+    const currentSource = () => !disposed && active === ticket && readSource()?.revision === revision &&
       buffer.file === file && buffer.namespace === namespace && buffer.sourceRevision === sourceRevision &&
-      buffer.text === text && readLanguage().client === provider && readLanguage().uri === uri && readLanguage().ready;
+      buffer.text === text;
+    if (/[()[\]{}]/.test(text.slice(Math.max(0, caret - 1), caret + 1))) {
+      const readDelimiter = (attempt: number) => {
+        if (!currentSource()) return;
+        const parsed = readEditorStructure(structureOwner, text, file.path, caret + 10_001);
+        if (!parsed) {
+          if (parsed === null && attempt < 5) delimiterTimer = setTimeout(() => readDelimiter(attempt + 1), 35);
+          return;
+        }
+        const match = sourceDelimiterMatch(parsed, caret, text.length);
+        const delimiters = [match?.start, match?.end].flatMap(range => range
+          ? [[range.from, range.to, match?.matched ? 1 : 2]] : []);
+        if (delimiters.length) present(id, revision, sequence, JSON.stringify({ delimiters }));
+      };
+      delimiterTimer = setTimeout(() => readDelimiter(0), 0);
+    }
+    if (!ready || !provider) return;
+    const current = () => currentSource() && readLanguage().client === provider && readLanguage().uri === uri && readLanguage().ready;
     const word = sourceIdentifierPrefix(text, caret);
     const trigger = reason === "typed" ? providerCompletionTrigger(provider, typed) : undefined;
     const shouldComplete = writable && word && (reason === "explicit" || reason === "typed" && (!!word.text || !!trigger));
@@ -5431,6 +5499,7 @@ function attachDesktopCaretLanguage(
   return { refresh, dispose() {
     disposed = true;
     clearTimeout(timer);
+    clearTimeout(delimiterTimer);
     caretLanguageChanged.disconnect(changed);
     bridge.caretCompletionSelected?.disconnect(selected);
     caretCompletionChosen.disconnect(picked);

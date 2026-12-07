@@ -719,7 +719,7 @@ internal sealed class NativeSourceBridge
     private readonly Func<string, bool> isWorkspacePage;
     private readonly Dictionary<Guid, Pane> panes = [];
     private readonly Dictionary<Guid, Request> pendingOpens = [];
-    private (Guid Page, bool Studio, bool Dark) editorPalette;
+    private (Guid Page, bool Studio, bool Dark, int[]? Semantic) editorPalette;
     private readonly bool collaboration = Environment.GetEnvironmentVariable("HICKORY_RUST_ROOM") == "1";
 
     private sealed class Pane(Guid page, HickoryEditor editor)
@@ -747,7 +747,7 @@ internal sealed class NativeSourceBridge
     private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
         string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
         int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow,
-        long[][]? Ranges, int Sequence, string? Query, long Anchor);
+        long[][]? Ranges, int Sequence, string? Query, long Anchor, int[]? Colors);
 
     public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
 
@@ -771,7 +771,7 @@ internal sealed class NativeSourceBridge
         if (message is not { Channel: Channel } || message.Page == Guid.Empty) return;
         if (message.Operation == "palette" && message.Text is ("classic" or "studio"))
         {
-            editorPalette = (message.Page, message.Text == "studio", message.Allow);
+            editorPalette = (message.Page, message.Text == "studio", message.Allow, message.Colors);
             foreach (var current in panes.Values)
                 if (current.Page == message.Page) ApplyEditorPalette(current.Editor, current.Page);
             return;
@@ -821,6 +821,10 @@ internal sealed class NativeSourceBridge
                 var revision = pane.Room is null ? pane.Editor.WorkspaceRevision : pane.Revision;
                 if (message.Revision == revision && message.Ranges is { } ranges)
                     pane.Editor.PresentAuthorship(ranges);
+                break;
+            case "semanticColors":
+                if (pane.Room is null && message.Revision == pane.DeliveredRevision && message.Ranges is { } semantic)
+                    pane.Editor.PresentSemanticColors(message.Revision, semantic);
                 break;
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
@@ -916,7 +920,7 @@ internal sealed class NativeSourceBridge
         var background = studio ? (dark ? 0x202632 : 0xf6f8fa) : (dark ? 0x1e1e1e : 0xffffff);
         var foreground = studio ? (dark ? 0xe2e8f0 : 0x24292f) : (dark ? 0xd4d4d4 : 0x202020);
         editor.SetSourceColors(Color.FromArgb(background | unchecked((int)0xff000000)),
-            Color.FromArgb(foreground | unchecked((int)0xff000000)));
+            Color.FromArgb(foreground | unchecked((int)0xff000000)), editorPalette.Page == page ? editorPalette.Semantic : null);
     }
 
     private bool Mount(Request message, bool live, HickoryEditor editor)
@@ -973,7 +977,7 @@ internal sealed class NativeSourceBridge
     private sealed record CaretRow(string Label, string Detail, string Info);
     private sealed record CaretHint(string Label, int[]? Active);
     private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null,
-        HickoryEditor.Occurrence[]? Occurrences = null, bool Navigation = false);
+        HickoryEditor.Occurrence[]? Occurrences = null, bool Navigation = false, long[][]? Delimiters = null);
     private sealed record CompletionEdit(long From, long To, string Text);
     private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed);
     private sealed record CaretCommits(int Index, Dictionary<string, CompletionBatch>? Plans);
@@ -1159,7 +1163,7 @@ internal sealed class NativeSourceBridge
 
     private void DismissCaret(Guid id, Pane pane)
     {
-        pane.Editor.ClearWorkspaceOccurrences();
+        pane.Editor.ClearWorkspaceCaretMarks();
         pane.Popup?.Hide();
         if (pane.LanguageCaret is null) return;
         pane.LanguageCaret = null;
@@ -1196,7 +1200,7 @@ internal sealed class NativeSourceBridge
             PlaceCaretPopup(pane);
             return;
         }
-        pane.Editor.ClearWorkspaceOccurrences();
+        pane.Editor.ClearWorkspaceCaretMarks();
         if (pane.Popup is { } popup)
         {
             popup.Present(new(null, null));
@@ -1220,9 +1224,15 @@ internal sealed class NativeSourceBridge
         if (reading is null || reading.Rows is { Length: > 160 } || reading.Rows?.Any(row => row?.Label is null) == true) return;
         if (reading.Occurrences is { } marks)
         {
-            if (!pane.Editor.SetWorkspaceOccurrences(request.Revision, pane.LanguageCaret!.Value, marks) || reading.Rows is null)
-                return;
+            if (!pane.Editor.SetWorkspaceOccurrences(request.Revision, pane.LanguageCaret!.Value, marks)) return;
         }
+        if (reading.Delimiters is { } delimiters)
+        {
+            if (delimiters.Length > 2 || delimiters.Any(row => row is not { Length: 3 } || row[2] is < 1 or > 2) ||
+                !pane.Editor.SetWorkspaceDelimiters(request.Revision, pane.LanguageCaret!.Value,
+                    delimiters.Select(row => new HickoryEditor.Occurrence(row[0], row[1], (int)row[2])).ToArray())) return;
+        }
+        if (reading.Rows is null) return;
         pane.Popup ??= new CaretLanguagePopup(pane.Editor, index => ChooseCaretRow(request.Id, pane, index, insert: true));
         pane.Popup.Present(reading);
         PlaceCaretPopup(pane);
@@ -1487,6 +1497,7 @@ internal sealed class NativeSourceBridge
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
+            setEditorPaletteWithSemantic: (text, dark, colors) => send('palette', page, {text, allow: dark, colors}),
             openPane: (id, text, caret, readOnly, markdown, done) => send('open', id, {text, caret, readOnly, markdown}, done),
             openRoomPane: (id, document, text, caret, done) => send('openRoom', id, {document, text, caret, markdown: true}, done),
             decideRoomAdmission: (id, admission, allow) => send('admitRoom', id, {admission, allow}),
@@ -1495,6 +1506,7 @@ internal sealed class NativeSourceBridge
             revealPane: (id, revision, anchor, caret, text, done) => send('reveal', id, {revision, anchor, caret, text}, done),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
+            presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),
             openFind: id => send('find', id),
             requestCaretCompletion: id => send('requestCompletion', id),
             requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),

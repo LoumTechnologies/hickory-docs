@@ -1,6 +1,7 @@
 import { Text } from "@codemirror/state";
 import type { LspLocation, LspClient } from "../lsp/client";
 import type { LspPosition, LspRange } from "../lsp/positions";
+import { decodeSemanticTokens, tokenRange, type SemanticLegend } from "../lsp/semanticTokens";
 export type SemanticLocation = LspLocation & { name?: string; kind?: number };
 export const semanticQueries = [
   { kind: "definition", label: "Go to definition" },
@@ -51,10 +52,9 @@ export function semanticLocations(result: unknown, defaultUri?: string, qualifyN
 }
 interface SourceOccurrence { from: number; to: number; kind: number }
 
-export function sourceOccurrences(source: string, highlights: readonly { range: LspRange; kind?: number }[]): SourceOccurrence[] {
-  if (!highlights.length) return [];
+function sourcePositionReader(source: string) {
   const document = Text.of(source.split("\n"));
-  function offset(point: LspPosition) {
+  return (point: LspPosition) => {
     if (!Number.isSafeInteger(point?.line) || point.line < 0 || point.line >= document.lines ||
         !Number.isSafeInteger(point.character) || point.character < 0) return undefined;
     const row = document.line(point.line + 1);
@@ -63,7 +63,39 @@ export function sourceOccurrences(source: string, highlights: readonly { range: 
     const at = row.from + point.character;
     if (/[\uD800-\uDBFF]/.test(source[at - 1] ?? "") && /[\uDC00-\uDFFF]/.test(source[at] ?? "")) return undefined;
     return at;
+  };
+}
+
+export const semanticColorSlots = ["keyword", "string", "number", "comment", "function", "type", "property"] as const;
+
+const semanticColor = new Map([
+  ["keyword", 0], ["modifier", 0], ["string", 1], ["regexp", 1], ["number", 2], ["enumMember", 2],
+  ["comment", 3], ["function", 4], ["method", 4], ["macro", 4], ["class", 5], ["struct", 5],
+  ["type", 5], ["interface", 5], ["enum", 5], ["typeParameter", 5], ["namespace", 5], ["decorator", 5],
+  ["property", 6], ["parameter", 6],
+]);
+
+export function sourceSemanticColors(source: string, data: number[], legend: SemanticLegend): [number, number, number][] {
+  if (data.length === 0 || data.length % 5 !== 0 || data.length > 1_000_000 ||
+    !data.every(value => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff)) return [];
+  const offset = sourcePositionReader(source);
+  const rows: [number, number, number][] = [];
+  let through = 0;
+  for (const token of decodeSemanticTokens(data, legend)) {
+    const color = token.modifiers.includes("defaultLibrary") ? 5 : semanticColor.get(token.type);
+    if (color === undefined) continue;
+    const range = tokenRange(token);
+    const from = offset(range.start), to = offset(range.end);
+    if (from === undefined || to === undefined || from < through || to <= from) continue;
+    rows.push([from, to, color]);
+    through = to;
   }
+  return rows;
+}
+
+export function sourceOccurrences(source: string, highlights: readonly { range: LspRange; kind?: number }[]): SourceOccurrence[] {
+  if (!highlights.length) return [];
+  const offset = sourcePositionReader(source);
   const ranges = new Map<string, SourceOccurrence>();
   for (const highlight of highlights) {
     const from = offset(highlight.range.start), to = offset(highlight.range.end);

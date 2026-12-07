@@ -34,6 +34,7 @@
 #include "rust_editor.hpp"
 #include <QFile>
 #include <QFuture>
+#include <QFutureWatcher>
 #include <QFrame>
 #include <QFontDatabase>
 #include <QJsonArray>
@@ -231,13 +232,21 @@ public:
 public slots:
     void setEditorPalette(const QString &family, bool dark)
     {
+        setEditorPaletteWithSemantic(family, dark, {});
+    }
+
+    void setEditorPaletteWithSemantic(const QString &family, bool dark, const QVariantList &semantic)
+    {
         if (family != QStringLiteral("classic") && family != QStringLiteral("studio")) return;
         studioPalette = family == QStringLiteral("studio");
         darkPalette = dark;
+        if (semantic.size() == 7) semanticPalette = semantic;
         for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
             applyEditorPalette(pane->editor);
             if (pane->authorshipRevision == pane->revision)
                 presentAuthorship(pane.key(), pane->revision, pane->authorshipRanges);
+            if (pane->semanticRevision == pane->revision)
+                presentSemanticColors(pane.key(), pane->revision, pane->semanticRanges);
         }
     }
 
@@ -433,6 +442,53 @@ public slots:
         }
     }
 
+    void presentSemanticColors(const QString &id, int revision, const QVariantList &ranges)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->languageEnabled || pane->revision != revision ||
+            !pane->delivered || ranges.size() > 200000) return;
+        auto snapshot = pane->editor->captureSource();
+        if (!hick_editor_snapshot_matches(snapshot.get(), pane->delivered.get())) return;
+        std::vector<hick_editor::Editor::SourceStyle> styles;
+        styles.reserve(std::size_t(ranges.size()));
+        for (const auto& row : ranges) {
+            const auto parts = row.toList();
+            if (parts.size() != 3) return;
+            bool fromValid = false, toValid = false, slotValid = false;
+            const auto from = parts[0].toLongLong(&fromValid), to = parts[1].toLongLong(&toValid);
+            const auto slot = parts[2].toInt(&slotValid);
+            if (!fromValid || !toValid || !slotValid || from < 0 || from >= to || slot < 0 || slot >= 7) return;
+            if (slot >= semanticPalette.size()) continue;
+            const auto color = semanticPalette[slot].toInt();
+            if (color < 0 || color > 0xffffff) continue;
+            QTextCharFormat format;
+            format.setForeground(QColor::fromRgb(QRgb(color)));
+            styles.push_back({{std::size_t(from), std::size_t(to)}, format});
+        }
+        pane->semanticRevision = revision;
+        pane->semanticRanges = ranges;
+        const auto sequence = ++pane->semanticSequence;
+        if (styles.empty()) {
+            pane->editor->setSemanticStyles({});
+            return;
+        }
+        using Reading = std::shared_ptr<const hick_editor::Editor::SourceStyles>;
+        auto job = std::make_shared<QPromise<Reading>>();
+        auto *watcher = new QFutureWatcher<Reading>(this);
+        job->start();
+        connect(watcher, &QFutureWatcher<Reading>::finished, this, [this, watcher, id, revision, sequence] {
+            const auto reading = watcher->result();
+            watcher->deleteLater();
+            if (const auto current = panes.find(id); current != panes.end() && current->revision == revision &&
+                current->semanticSequence == sequence && reading) current->editor->setSemanticStyles(reading);
+        });
+        watcher->setFuture(job->future());
+        QThreadPool::globalInstance()->start([job, snapshot = std::move(snapshot), styles = std::move(styles)]() mutable {
+            job->addResult(hick_editor::Editor::prepareStyles(std::move(snapshot), std::move(styles)));
+            job->finish();
+        });
+    }
+
     void setReadOnly(const QString &id, bool readOnly)
     {
         const auto pane = panes.constFind(id);
@@ -484,8 +540,22 @@ public slots:
                 marks.push_back({{std::size_t(from), std::size_t(to)}, kind});
             }
             if (!pane->editor->setWorkspaceOccurrences(pane->delivered.get(), *pane->languageCaret, std::move(marks))) return;
-            if (!packet.contains(QStringLiteral("rows"))) return;
         }
+        const auto delimiters = packet.value(QStringLiteral("delimiters"));
+        if (delimiters.isArray()) {
+            const auto ranges = delimiters.toArray();
+            if (ranges.size() > 2) return;
+            std::vector<hick_editor::Editor::Occurrence> marks;
+            for (const auto &entry : ranges) {
+                const auto point = entry.toArray();
+                if (point.size() != 3) return;
+                const auto from = point[0].toInteger(-1), to = point[1].toInteger(-1);
+                if (from < 0 || to <= from) return;
+                marks.push_back({{std::size_t(from), std::size_t(to)}, point[2].toInt(-1)});
+            }
+            if (!pane->editor->setWorkspaceDelimiters(pane->delivered.get(), *pane->languageCaret, std::move(marks))) return;
+        }
+        if (!packet.contains(QStringLiteral("rows"))) return;
         if (!pane->popup) pane->popup = new CaretLanguagePopup(pane->editor, [this, id](int index) {
             if (auto current = panes.find(id); current != panes.end()) chooseCaretRow(id, *current, index, true);
         });
@@ -655,7 +725,7 @@ private:
 
     void dismissCaret(const QString &id, Pane &pane)
     {
-        pane.editor->clearWorkspaceOccurrences();
+        pane.editor->clearWorkspaceCaretMarks();
         if (pane.popup) pane.popup->hide();
         if (!pane.languageCaret) return;
         pane.languageCaret.reset();
@@ -670,7 +740,7 @@ private:
         const auto caret = nativeCaret(pane);
         if (!caret) { dismissCaret(id, pane); return; }
         if (pane.languageRevision == pane.revision && pane.languageCaret == caret->offset && reason == QStringLiteral("caret")) return;
-        pane.editor->clearWorkspaceOccurrences();
+        pane.editor->clearWorkspaceCaretMarks();
         if (pane.popup) {
             pane.popup->present({});
             pane.popup->hide();
@@ -891,6 +961,9 @@ private:
         QVariantMap lastView;
         int authorshipRevision = -1;
         QVariantList authorshipRanges;
+        int semanticRevision = -1;
+        int semanticSequence = 0;
+        QVariantList semanticRanges;
         CaretLanguagePopup *popup = nullptr;
         std::optional<std::size_t> languageCaret;
         int languageRevision = -1;
@@ -908,6 +981,7 @@ private:
     QHash<QString, Pane> panes;
     bool studioPalette = false;
     bool darkPalette = false;
+    QVariantList semanticPalette;
     QHash<QString, std::shared_ptr<QPromise<bool>>> pending;
 };
 

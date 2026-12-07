@@ -30,7 +30,7 @@ import {GitHistoryView,type GitHistoryRequest} from "./GitHistory";
 import {GitReviewView} from "./GitReview";
 import { SimpleLanguages } from "./WorkspaceLanguages";
 import { WorkspaceProblems, BuildProblemsProvider, requestProblemNavigation, type BuildProblemsInput } from "./Problems";
-import { NavigationTrail, semanticPath, type SemanticLocation } from "./Intelligence";
+import { NavigationTrail, semanticColorSlots, semanticPath, type SemanticLocation } from "./Intelligence";
 import { matchesWorkspaceSymbol } from "../lib/workspaceSearch";
 import { documentUri } from "../lsp/documentUri";
 import { utf16ToPosition } from "../lsp/positions";
@@ -59,7 +59,10 @@ import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move,
 const editorPaletteKey = "editor.palette";
 const editorInlayHintsKey = "editor.inlayHints";
 type EditorPaletteFamily = "classic" | "studio";
-type NativePaletteBridge = { setEditorPalette?: (palette: EditorPaletteFamily, dark: boolean) => void };
+type NativePaletteBridge = {
+  setEditorPalette?: (palette: EditorPaletteFamily, dark: boolean) => void;
+  setEditorPaletteWithSemantic?: (palette: EditorPaletteFamily, dark: boolean, semantic: number[]) => void;
+};
 const host = window as Window & {
   hickoryQtSource?: Promise<NativePaletteBridge | null>;
   hickoryWinFormsSource?: Promise<NativePaletteBridge | null>;
@@ -81,7 +84,26 @@ function applyEditorPalette(palette: EditorPaletteFamily) {
   editorPalette = palette;
   document.documentElement.dataset.editorPalette = palette;
   const bridge = host.hickoryQtSource ?? host.hickoryWinFormsSource;
-  void bridge?.then(native => native?.setEditorPalette?.(editorPalette, effectiveDark()))
+  void bridge?.then(native => {
+    if (!native) return;
+    const dark = effectiveDark();
+    if (!native.setEditorPaletteWithSemantic) { native.setEditorPalette?.(editorPalette, dark); return; }
+    const sample = document.createElement("span");
+    sample.hidden = true;
+    document.documentElement.append(sample);
+    try {
+      const semantic = semanticColorSlots.map(slot => {
+        const name = "--editor-" + slot;
+        const pair = /^light-dark\(\s*#([0-9a-f]{6}),\s*#([0-9a-f]{6})\s*\)$/i.exec(getComputedStyle(sample).getPropertyValue(name).trim());
+        // Qt distributions can ship an engine that recognizes custom properties before light-dark().
+        if (pair) return Number.parseInt(pair[dark ? 2 : 1], 16);
+        sample.style.color = `var(${name})`;
+        const value = /^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/.exec(getComputedStyle(sample).color);
+        return value ? Number(value[1]) * 65536 + Number(value[2]) * 256 + Number(value[3]) : -1;
+      });
+      native.setEditorPaletteWithSemantic(editorPalette, dark, semantic);
+    } finally { sample.remove(); }
+  })
     .catch(() => { /* CSS still styles the browser fallback. */ });
 }
 

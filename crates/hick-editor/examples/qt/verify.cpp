@@ -178,6 +178,31 @@ void verifyWorkspaceOccurrences() {
             extra[1].cursor.selectionStart() == int(read - 2) && extra[2].cursor.selectionStart() == int(last - 3) &&
             std::all_of(extra.begin(), extra.end(), [](const auto& entry) { return entry.cursor.selectedText() == QStringLiteral("value"); }) &&
             extra[0].format.background() != extra[1].format.background(), "Projected marks missed exact read or write ranges.");
+    require(editor.setWorkspaceDelimiters(source.get(), first + 2, {{{read - 1, read}, 1}, {{read + 5, read + 6}, 1}}),
+            "The projected delimiter reading was refused.");
+    const auto decorated = input->extraSelections();
+    require(decorated.size() == 5 && decorated[0].format.background() == extra[0].format.background() &&
+            decorated[3].cursor.selectedText() == QStringLiteral("(") &&
+            decorated[4].cursor.selectedText() == QStringLiteral(")") && decorated[3].format.fontUnderline(),
+            "Delimiter underlines displaced an existing occurrence mark.");
+    QTextCharFormat authored, colored;
+    auto muted = QColor(Qt::black);
+    muted.setAlphaF(.76);
+    authored.setForeground(muted);
+    colored.setForeground(QColor(Qt::blue));
+    require(editor.setSourceStyles(Editor::prepareStyles(editor.captureSource(), {{{first, first + 2}, authored}})) &&
+            editor.setSemanticStyles(Editor::prepareStyles(editor.captureSource(), {{{first, first + 5}, colored}})),
+            "The semantic and authorship layers did not bind to the same revision.");
+    const auto firstBlock = input->document()->findBlock(int(first - 1));
+    const auto colorAt = [firstBlock](int offset) {
+        for (const auto& style : firstBlock.layout()->formats()) {
+            if (style.start <= offset && offset < style.start + style.length) return style.format.foreground().color();
+        }
+        return QColor{};
+    };
+    require(colorAt(0).blue() == 255 && colorAt(0).alpha() == muted.alpha() &&
+            colorAt(3).blue() == 255 && colorAt(3).alpha() == 255 && input->extraSelections().size() == 5,
+            "Semantic colors did not retain authorship fading and caret decorations.");
     require(editor.sourceSelection().caret == first + 2 && input->geometry() == geometry &&
             editor.documentScrollBar()->value() == top && !editor.canUndo(), "Occurrence reading changed editor state.");
     require(editor.workspaceOccurrence(true) == read && editor.workspaceOccurrence(false) == last &&

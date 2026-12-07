@@ -586,22 +586,42 @@ public:
 
 protected:
     void highlightBlock(const QString& text) override {
-        if (!owner_->sourceStyles_ || text.isEmpty()) return;
+        if ((!owner_->sourceStyles_ && !owner_->semanticStyles_) || text.isEmpty()) return;
         const auto& window = owner_->window_;
         const int local = currentBlock().position();
         if (local < 0 || local + text.size() > window.text.size() ||
             QStringView(window.text).sliced(local, text.size()) != text) return;
         const auto start = window.source(local);
         const auto end = window.source(local + text.size());
-        const auto& spans = owner_->sourceStyles_->spans_;
-        auto span = std::upper_bound(spans.begin(), spans.end(), start,
-            [](std::size_t offset, const SourceStyle& entry) { return offset < entry.range.end; });
-        while (span != spans.end() && span->range.start < end) {
-            const auto left = window.local(std::max(start, span->range.start));
-            const auto right = window.local(std::min(end, span->range.end));
-            if (left && right && *left < *right) setFormat(*left - local, *right - *left, span->format);
-            ++span;
-        }
+        const auto paint = [&](const auto& styles, bool semantic) {
+            if (!styles) return;
+            const auto& spans = styles->spans_;
+            auto span = std::upper_bound(spans.begin(), spans.end(), start,
+                [](std::size_t offset, const SourceStyle& entry) { return offset < entry.range.end; });
+            for (; span != spans.end() && span->range.start < end; ++span) {
+                const auto left = window.local(std::max(start, span->range.start));
+                const auto right = window.local(std::min(end, span->range.end), true);
+                if (!left || !right || *left >= *right) continue;
+                if (!semantic || !owner_->sourceStyles_) {
+                    setFormat(*left - local, *right - *left, span->format);
+                    continue;
+                }
+                const auto authoredBrush = [this](int at) { return format(at).foreground(); };
+                for (int from = *left - local; from < *right - local;) {
+                    const auto authored = authoredBrush(from);
+                    auto to = from + 1;
+                    while (to < *right - local && authoredBrush(to) == authored) ++to;
+                    auto styled = span->format;
+                    auto color = styled.foreground().color();
+                    if (authored.style() != Qt::NoBrush) color.setAlphaF(authored.color().alphaF());
+                    styled.setForeground(color);
+                    setFormat(from, to - from, styled);
+                    from = to;
+                }
+            }
+        };
+        paint(owner_->sourceStyles_, false);
+        paint(owner_->semanticStyles_, true);
     }
 
 private:
@@ -897,9 +917,9 @@ void Editor::mount() {
     connect(control_, &QPlainTextEdit::cursorPositionChanged, this, &Editor::scheduleBlocks);
     connect(control_, &QPlainTextEdit::selectionChanged, this, &Editor::scheduleBlocks);
     const auto verifyOccurrenceCaret = [this] {
-        if (installing_ || occurrences_.empty()) return;
+        if (installing_ || (occurrences_.empty() && delimiters_.empty())) return;
         const auto selected = selection();
-        if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) clearWorkspaceOccurrences();
+        if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) clearWorkspaceCaretMarks();
     };
     connect(control_, &QPlainTextEdit::cursorPositionChanged, this, verifyOccurrenceCaret);
     connect(control_, &QPlainTextEdit::selectionChanged, this, verifyOccurrenceCaret);
@@ -985,15 +1005,26 @@ bool Editor::setSourceStyles(std::shared_ptr<const SourceStyles> styles) {
     if (styles && !hick_editor_snapshot_matches(styles->source_.get(), snapshot_.get())) return false;
     if (styles == sourceStyles_) return true;
     sourceStyles_ = std::move(styles);
-    if (sourceStyles_ && !highlighter_) highlighter_ = std::make_unique<StyleHighlighter>(this);
+    refreshStyles();
+    return true;
+}
+
+bool Editor::setSemanticStyles(std::shared_ptr<const SourceStyles> styles) {
+    if (styles && !hick_editor_snapshot_matches(styles->source_.get(), snapshot_.get())) return false;
+    if (styles == semanticStyles_) return true;
+    semanticStyles_ = std::move(styles);
     refreshStyles();
     return true;
 }
 
 void Editor::refreshStyles() {
-    if (!highlighter_) return;
+    if (control_->composing()) { styleRefreshPending_ = true; return; }
+    styleRefreshPending_ = false;
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
+    if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
     QScopedValueRollback guard(installing_, true);
+    if (!highlighter_ && (sourceStyles_ || semanticStyles_)) highlighter_ = std::make_unique<StyleHighlighter>(this);
+    if (!highlighter_) return;
     highlighter_->rehighlight();
 }
 
@@ -1009,55 +1040,80 @@ bool Editor::setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size
             hick_editor_line_at(source, range.end, &line) != HICK_EDITOR_OK ||
             splitsCrlf(range.start) || splitsCrlf(range.end)) return false;
     }
-    if (marks.empty()) {
-        clearWorkspaceOccurrences();
-        return true;
-    }
+    if (occurrenceCaret_ != caret || !hick_editor_snapshot_matches(occurrenceSource_.get(), source)) clearWorkspaceCaretMarks();
     std::stable_sort(marks.begin(), marks.end(), [](const Occurrence& left, const Occurrence& right) {
         return left.range.start < right.range.start;
     });
     occurrenceSource_ = captureSource();
     occurrenceCaret_ = caret;
     occurrences_ = std::move(marks);
-    refreshOccurrences();
+    refreshCaretMarks();
     return true;
 }
 
-void Editor::clearWorkspaceOccurrences() {
-    if (occurrences_.empty()) return;
+bool Editor::setWorkspaceDelimiters(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks) {
+    const auto native = workspaceCaret();
+    if (!native || native->offset != caret || marks.size() > 2 ||
+        !hick_editor_snapshot_matches(source, snapshot_.get())) return false;
+    for (const auto& [range, kind] : marks) {
+        if (range.start >= range.end || range.end - range.start != 1 || kind < 1 || kind > 2) return false;
+        const auto character = read(range);
+        if (!character || !QStringLiteral("()[]{}").contains(*character)) return false;
+    }
+    if (occurrenceCaret_ != caret || !hick_editor_snapshot_matches(occurrenceSource_.get(), source)) clearWorkspaceCaretMarks();
+    occurrenceSource_ = captureSource();
+    occurrenceCaret_ = caret;
+    delimiters_ = std::move(marks);
+    refreshCaretMarks();
+    return true;
+}
+
+void Editor::clearWorkspaceCaretMarks() {
     occurrences_.clear();
+    delimiters_.clear();
+    if (!occurrenceSource_) return;
     occurrenceSource_.reset();
     control_->setExtraSelections({});
 }
 
-void Editor::refreshOccurrences() {
-    if (occurrences_.empty()) return;
+void Editor::refreshCaretMarks() {
+    if (!occurrenceSource_) return;
     if (!hick_editor_snapshot_matches(occurrenceSource_.get(), snapshot_.get())) {
-        clearWorkspaceOccurrences();
+        clearWorkspaceCaretMarks();
         return;
     }
     QList<QTextEdit::ExtraSelection> projected;
     const auto selected = selection();
     if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) {
-        clearWorkspaceOccurrences();
+        clearWorkspaceCaretMarks();
         return;
     }
     const auto start = window_.start;
     const auto end = window_.source(window_.text.size());
-    for (const auto& [range, kind] : occurrences_) {
-        if (range.end <= start) continue;
-        if (range.start >= end) break;
+    const auto appendMark = [&](HickEditorRange range, const QTextCharFormat& format) {
+        if (range.end <= start || range.start >= end) return;
         const auto from = window_.local(std::max(start, range.start));
         const auto to = window_.local(std::min(end, range.end), true);
-        if (!from || !to || *to <= *from) continue;
+        if (!from || !to || *to <= *from) return;
         QTextCursor cursor(control_->document());
         cursor.setPosition(*from);
         cursor.setPosition(*to, QTextCursor::KeepAnchor);
+        projected.push_back({cursor, format});
+    };
+    for (const auto& [range, kind] : occurrences_) {
+        if (range.start >= end) break;
         auto color = kind == 3 ? QColor(190, 125, 55) : control_->palette().color(QPalette::Highlight);
         color.setAlpha(kind == 1 ? 40 : 65);
         QTextCharFormat format;
         format.setBackground(color);
-        projected.push_back({cursor, format});
+        appendMark(range, format);
+    }
+    for (const auto& [range, kind] : delimiters_) {
+        auto color = kind == 2 ? QColor(195, 45, 63) : control_->palette().color(QPalette::Text);
+        QTextCharFormat format;
+        format.setUnderlineColor(color);
+        format.setUnderlineStyle(QTextCharFormat::SingleUnderline);
+        appendMark(range, format);
     }
     control_->setExtraSelections(projected);
 }
@@ -1080,7 +1136,7 @@ std::optional<std::size_t> Editor::workspaceOccurrence(bool forward) const {
 bool Editor::moveToWorkspaceOccurrence(bool forward) {
     const auto target = workspaceOccurrence(forward);
     if (!target) return false;
-    clearWorkspaceOccurrences();
+    clearWorkspaceCaretMarks();
     installNearSelection({*target, *target});
     return true;
 }
@@ -1567,7 +1623,7 @@ bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selectio
     if (viewport && (viewport->top < 0 || viewport->horizontal < 0 || viewport->column < 0 ||
         lineAt(viewport->origin) != units(viewport->top))) return false;
     selectionGoalX_.reset();
-    clearWorkspaceOccurrences();
+    clearWorkspaceCaretMarks();
     if (!viewport) {
         installNearSelection(selected);
         return !parked_;
@@ -1959,6 +2015,7 @@ void Editor::selectAll() {
 
 void Editor::finishCompositionViewport() {
     if (control_->composing()) return;
+    if (styleRefreshPending_) refreshStyles();
     const auto column = std::exchange(deferredHorizontal_, std::nullopt);
     if (resizeDeferred_) refreshViewport();
     if (column) panHorizontal(*column, selection());
@@ -2051,11 +2108,11 @@ void Editor::panHorizontal(int column, Selection selected) {
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
-        refreshOccurrences();
+        refreshCaretMarks();
     }
     if (const auto local = window_.local(origin)) {
         QTextCursor cursor(control_->document());
@@ -2107,11 +2164,11 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
-        refreshOccurrences();
+        refreshCaretMarks();
     }
     auto nativeTop = top - window_.first;
     if (!window_.seams.empty()) {
@@ -2541,7 +2598,7 @@ Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpda
     if (result != ReplicaUpdate::Applied) return result;
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
-    if (sourceStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -2600,7 +2657,7 @@ void Editor::commit(int offset, int removed, int added) {
     }
     const auto next = nativeWindowText();
     if (next == window_.text) return;
-    clearWorkspaceOccurrences();
+    clearWorkspaceCaretMarks();
     if (parked_) {
         // A native insertion path may bypass keyboard and menu dispatch. It
         // cannot commit a local substitution for a selection outside the window.
@@ -2820,7 +2877,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             const auto token = hick_editor_replica_history_token(replica_.get(), true);
             if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
         }
-        if (sourceStyles_) refreshStyles();
+        if (sourceStyles_ || semanticStyles_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
         scheduleMarkdownTables();
@@ -2845,7 +2902,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             if (receiver) receiver(std::move(edit));
         }, Qt::QueuedConnection);
     }
-    if (sourceStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -3071,7 +3128,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     }
     keyEditRun_.reset();
     beforeEdit_.reset();
-    if (sourceStyles_) refreshStyles();
+    if (sourceStyles_ || semanticStyles_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();

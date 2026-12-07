@@ -16,6 +16,7 @@ public sealed class HickoryEditor : UserControl
     private readonly EditHistory history = new();
     private LinkedState? linked;
     private Occurrence[] occurrences = [];
+    private Occurrence[] delimiters = [];
     private EditorBuffer.Snapshot? occurrenceSource;
     private long occurrenceCaret;
     private EditorBuffer.Snapshot snapshot;
@@ -37,16 +38,21 @@ public sealed class HickoryEditor : UserControl
     private FindPanel? findPanel;
 
     // The host can supply workspace chrome while RichEdit still owns input.
-    public void SetSourceColors(Color background, Color foreground)
+    public void SetSourceColors(Color background, Color foreground, int[]? semantic = null)
     {
         input.BackColor = background;
         input.ForeColor = foreground;
-        PaintAuthorship();
+        semanticPalette = semantic is { Length: 7 } ? semantic : [];
+        PaintSourceColors();
     }
 
     private EditorBuffer.Snapshot? authorshipSnapshot;
     private IReadOnlyList<SourceSpan> authorshipRanges = [];
-    private bool paintedAuthorship;
+    private bool paintedSourceColors;
+    private bool deferredSourceColors;
+    private EditorBuffer.Snapshot? semanticSnapshot;
+    private (SourceSpan Span, int Slot)[] semanticRanges = [];
+    private int[] semanticPalette = [];
 
     /// <summary>Install display ranges for the current source without rewriting the RichEdit text.</summary>
     public void PresentAuthorship(long[][] rows)
@@ -61,14 +67,35 @@ public sealed class HickoryEditor : UserControl
         }
         authorshipSnapshot = ranges.Count == 0 ? null : snapshot;
         authorshipRanges = ranges;
-        PaintAuthorship();
+        PaintSourceColors();
     }
 
-    private void PaintAuthorship()
+    public void PresentSemanticColors(long revision, long[][] rows)
     {
-        if (input.Composing || !input.IsHandleCreated || input.TextLength == 0) return;
+        if (revision != WorkspaceRevision || rows.Length > 200_000) return;
+        var ranges = new (SourceSpan Span, int Slot)[rows.Length];
+        long through = 0;
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var row = rows[i];
+            if (row is not { Length: 3 } || row[0] < through || row[1] <= row[0] || row[2] is < 0 or > 6 ||
+                snapshot.LineAt(row[0]) is null || snapshot.LineAt(row[1]) is null) return;
+            ranges[i] = (new SourceSpan(row[0], row[1]), (int)row[2]);
+            through = row[1];
+        }
+        semanticRanges = ranges;
+        semanticSnapshot = rows.Length > 0 ? snapshot : null;
+        PaintSourceColors();
+    }
+
+    private void PaintSourceColors()
+    {
+        if (input.Composing) { deferredSourceColors = true; return; }
+        deferredSourceColors = false;
+        if (!input.IsHandleCreated || input.TextLength == 0) return;
         var current = authorshipSnapshot == snapshot && !SystemInformation.HighContrast;
-        if (!paintedAuthorship && !current) return;
+        var semantic = semanticSnapshot == snapshot && !SystemInformation.HighContrast && semanticPalette.Length == 7;
+        if (!paintedSourceColors && !current && !semantic) return;
         var previous = installing;
         installing = true;
         try
@@ -76,9 +103,11 @@ public sealed class HickoryEditor : UserControl
             var foreground = input.ForeColor;
             var background = input.BackColor;
             static int Fade(int from, int to) => (int)Math.Round(from * .76 + to * .24);
-            var faded = Color.FromArgb(Fade(foreground.R, background.R), Fade(foreground.G, background.G), Fade(foreground.B, background.B));
+            Color Mute(Color color) => Color.FromArgb(Fade(color.R, background.R), Fade(color.G, background.G), Fade(color.B, background.B));
+            var faded = Mute(foreground);
             var stop = window.Source(window.Text.Length);
-            var parts = new List<(int Start, int Length)>();
+            var authors = new List<LocalSpan>();
+            var parts = new List<(int Start, int Length, Color Color)>();
             if (current)
             {
                 foreach (var span in authorshipRanges)
@@ -87,11 +116,40 @@ public sealed class HickoryEditor : UserControl
                     if (span.Start >= stop) break;
                     if (window.Local(Math.Max(window.Start, span.Start)) is int from &&
                         window.Local(Math.Min(stop, span.End), true) is int to && from < to)
-                        parts.Add((from, to - from));
+                    {
+                        authors.Add(new LocalSpan(from, to));
+                        parts.Add((from, to - from, faded));
+                    }
                 }
             }
-            input.PaintAuthorship(parts, faded);
-            paintedAuthorship = parts.Count != 0;
+            if (semantic)
+            {
+                var author = 0;
+                foreach (var (span, slot) in semanticRanges)
+                {
+                    if (span.End <= window.Start) continue;
+                    if (span.Start >= stop) break;
+                    var rgb = semanticPalette[slot];
+                    if (rgb is < 0 or > 0xffffff || window.Local(Math.Max(window.Start, span.Start)) is not int from ||
+                        window.Local(Math.Min(stop, span.End), true) is not int to || from >= to) continue;
+                    var color = Color.FromArgb(unchecked((int)0xff000000) | rgb);
+                    var muted = Mute(color);
+                    while (author < authors.Count && authors[author].End <= from) author++;
+                    while (author < authors.Count && authors[author].Start < to)
+                    {
+                        var covered = authors[author];
+                        if (from < covered.Start) parts.Add((from, covered.Start - from, color));
+                        var shaded = Math.Max(from, covered.Start);
+                        from = Math.Min(to, covered.End);
+                        parts.Add((shaded, from - shaded, muted));
+                        if (from == to) break;
+                        author++;
+                    }
+                    if (from < to) parts.Add((from, to - from, color));
+                }
+            }
+            input.PaintSourceColors(parts);
+            paintedSourceColors = parts.Count != 0;
         }
         finally { installing = previous; }
     }
@@ -196,7 +254,7 @@ public sealed class HickoryEditor : UserControl
         if (viewport is { } saved && (saved.Top < 0 || saved.Horizontal < 0 ||
             snapshot.LineAt(saved.Origin) != saved.Top || snapshot.SplitsCrlf(saved.Origin))) return false;
         var selection = new WindowSelection(anchor, caret, viewport?.BeforeWrap == true);
-        ClearWorkspaceOccurrences();
+        ClearWorkspaceCaretMarks();
         if (viewport is not { } view)
         {
             RevealHistorySelection(selection);
@@ -229,11 +287,7 @@ public sealed class HickoryEditor : UserControl
             marks.Length > 4000 || marks.Any(mark => mark.To <= mark.From || mark.Kind is < 1 or > 3 ||
                 snapshot.LineAt(mark.From) is null || snapshot.LineAt(mark.To) is null ||
                 snapshot.SplitsCrlf(mark.From) || snapshot.SplitsCrlf(mark.To))) return false;
-        if (marks.Length == 0)
-        {
-            ClearWorkspaceOccurrences();
-            return true;
-        }
+        if (occurrenceSource != snapshot || occurrenceCaret != caret) ClearWorkspaceCaretMarks();
         occurrences = marks.OrderBy(mark => mark.From).ToArray();
         occurrenceSource = snapshot;
         occurrenceCaret = caret;
@@ -241,10 +295,25 @@ public sealed class HickoryEditor : UserControl
         return true;
     }
 
-    public void ClearWorkspaceOccurrences()
+    public bool SetWorkspaceDelimiters(long revision, long caret, Occurrence[] marks)
     {
-        if (occurrences.Length == 0) return;
+        if (revision != WorkspaceRevision || ReadWorkspaceCaret()?.Offset != caret || marks.Length > 2 ||
+            marks.Any(mark => mark.From < 0 || mark.To <= mark.From || mark.To - mark.From != 1 || mark.Kind is < 1 or > 2 ||
+                snapshot.Read(new SourceSpan(mark.From, mark.To)) is not { } ch ||
+                !"()[]{}".Contains(ch, StringComparison.Ordinal))) return false;
+        if (occurrenceSource != snapshot || occurrenceCaret != caret) ClearWorkspaceCaretMarks();
+        delimiters = marks;
+        occurrenceSource = snapshot;
+        occurrenceCaret = caret;
+        input.Invalidate();
+        return true;
+    }
+
+    public void ClearWorkspaceCaretMarks()
+    {
+        if (occurrenceSource is null) return;
         occurrences = [];
+        delimiters = [];
         occurrenceSource = null;
         input.Invalidate();
     }
@@ -265,7 +334,7 @@ public sealed class HickoryEditor : UserControl
             if (mark.From < occurrenceCaret) previous = mark.From;
         }
         if ((forward ? next ?? wrap : previous ?? wrap) is not long target) return false;
-        ClearWorkspaceOccurrences();
+        ClearWorkspaceCaretMarks();
         RevealHistorySelection(new WindowSelection(target, target));
         return true;
     }
@@ -747,7 +816,7 @@ public sealed class HickoryEditor : UserControl
         }
     }
 
-    private void PaintWorkspaceOccurrences(Graphics graphics)
+    private void PaintWorkspaceCaretMarks(Graphics graphics)
     {
         if (occurrenceSource != snapshot || installing || input.Composing || pendingProjectionSelection.HasValue) return;
         var selected = Selection();
@@ -756,10 +825,18 @@ public sealed class HickoryEditor : UserControl
         using var text = new SolidBrush(Color.FromArgb(28, SystemColors.Highlight));
         using var read = new SolidBrush(Color.FromArgb(48, SystemColors.Highlight));
         using var write = new SolidBrush(Color.FromArgb(66, SystemInformation.HighContrast ? SystemColors.Highlight : Color.Peru));
+        using var paired = new Pen(input.ForeColor);
+        using var unmatched = new Pen(SystemInformation.HighContrast ? input.ForeColor : Color.IndianRed);
         foreach (var mark in occurrences)
         {
-            if (mark.To <= window.Start) continue;
             if (mark.From >= window.End) break;
+            Paint(mark, delimiter: false);
+        }
+        foreach (var mark in delimiters) Paint(mark, delimiter: true);
+
+        void Paint(Occurrence mark, bool delimiter)
+        {
+            if (mark.To <= window.Start || mark.From >= window.End) return;
             var range = window.Project(new WindowSelection(mark.From, mark.To));
             var end = Math.Min(range.End, visible.End);
             for (var start = Math.Max(range.Start, visible.Start); start < end;)
@@ -773,7 +850,11 @@ public sealed class HickoryEditor : UserControl
                     var rect = new Rectangle(Math.Min(left.X, right.X), left.Y, Math.Abs(right.X - left.X), input.Font.Height);
                     var clipped = Rectangle.Intersect(input.ClientRectangle, rect);
                     if (clipped.Width > 0 && clipped.Height > 0)
-                        graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
+                    {
+                        if (delimiter) graphics.DrawLine(mark.Kind == 2 ? unmatched : paired,
+                            clipped.Left, clipped.Bottom - 1, clipped.Right - 1, clipped.Bottom - 1);
+                        else graphics.FillRectangle(mark.Kind == 3 ? write : mark.Kind == 2 ? read : text, clipped);
+                    }
                 }
                 start = stop + 1;
             }
@@ -1186,7 +1267,7 @@ public sealed class HickoryEditor : UserControl
             pendingProjectionSelection = null;
             window = wrapping == SoftWrap.Off ? next : input.WrapWindow(next, wrapping, CurrentCodeWrap());
             if (input.Text != window.Text) input.Text = window.Text;
-            PaintAuthorship();
+            PaintSourceColors();
             ProjectSelection(selected);
             scroll.Value = Math.Min(top, MaximumTop);
             if (input.IsHandleCreated)
@@ -1250,6 +1331,7 @@ public sealed class HickoryEditor : UserControl
     {
         Commit(restoreSelectionOnFailure: true);
         if (deferredViewport) RefreshViewport();
+        if (deferredSourceColors) PaintSourceColors();
     }
 
     private void Commit(bool restoreSelectionOnFailure = false)
@@ -1306,7 +1388,7 @@ public sealed class HickoryEditor : UserControl
                 history.Record(source.Start, original!, replacement, originalSelection ?? source, finalSelection);
             if (window.Text == after)
             {
-                PaintAuthorship();
+                PaintSourceColors();
                 PublishWorkspaceEdit(source, replacement, input.NativeTyping);
                 PublishReplicaUpdate(update);
                 return;
@@ -1734,12 +1816,14 @@ public sealed class HickoryEditor : UserControl
             return new LocalSpan(first, end >= first && end <= length ? end : length);
         }
 
-        internal void PaintAuthorship(IReadOnlyList<(int Start, int Length)> parts, Color faded)
+        internal void PaintSourceColors(IReadOnlyList<(int Start, int Length, Color Color)> parts)
         {
             var start = SelectionStart;
             var length = SelectionLength;
             var position = new NativeSize();
             SendMessage(Handle, 0x04dd, 0, ref position); // EM_GETSCROLLPOS
+            var redraw = Visible;
+            if (redraw) SendMessage(Handle, 0x000b, 0, 0); // WM_SETREDRAW
             try
             {
                 SelectAll();
@@ -1747,13 +1831,18 @@ public sealed class HickoryEditor : UserControl
                 foreach (var part in parts)
                 {
                     Select(part.Start, part.Length);
-                    SelectionColor = faded;
+                    SelectionColor = part.Color;
                 }
             }
             finally
             {
                 Select(start, length);
                 SendMessage(Handle, 0x04de, 0, ref position); // EM_SETSCROLLPOS
+                if (redraw)
+                {
+                    SendMessage(Handle, 0x000b, 1, 0);
+                    Invalidate();
+                }
             }
         }
 
@@ -2003,12 +2092,12 @@ public sealed class HickoryEditor : UserControl
             finally { NativeTyping = typing; }
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
-            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0) &&
+            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0) &&
                 IsHandleCreated && (message.Msg is paint or printClient))
             {
                 using var graphics = message.Msg == printClient && message.WParam != 0
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
-                owner.PaintWorkspaceOccurrences(graphics);
+                owner.PaintWorkspaceCaretMarks(graphics);
                 owner.PaintPeerCarets(graphics);
             }
         }

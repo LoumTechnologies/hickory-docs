@@ -6044,6 +6044,32 @@ the basedpyright entry point in `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
 The replay also reopens the same file in CodeMirror and verifies landmarks
 and the inlay toggle with its original 783-by-666-pixel viewport.
 
+### Semantic colors and delimiter matching in native desktop panes
+
+Qt and WinForms render semantic ranges against the delivered source revision.
+The workspace supplies the active editor palette. Changing appearance
+recolors the retained source ranges. Semantic colors preserve authorship
+fading where the ranges overlap. Grammar-backed delimiter underlines
+use the active caret, and references can remain painted alongside them.
+
+In the mounted Qt Python fixture, basedpyright colored `Book` at
+UTF-16 range `[6,10)`, and the native glyphs used the expected color in
+both light and dark mode. The outer call marked delimiters at 98 and
+120. The quoted closing bracket at 118 stayed clear and moving the
+caret there cleared the pair. The pane kept its bounds and selection.
+A controlled provider held the initial tokens across the insertion
+of `# draft\n`. The new class range `[14,18)` arrived at revision 8.
+The older answer could no longer publish marks. See the captures and
+receipts under `target/issue137-native-inline` and
+`target/issue137-native-inline-held`.
+
+The focused Qt widget test checked real format ranges with overlapping
+authorship and semantic colors, plus delimiter and occurrence marks in
+the same viewport. The Rust-backed browser's focused inline-reading
+replay passed. The WinForms build passed. Live Windows painting and
+native desktop inlays, diagnostics, and minimap landmarks still need
+work.
+
 ### Provider commit punctuation
 
 For a provider row that advertises a commit character, let the guarded draft
