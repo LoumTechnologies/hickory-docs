@@ -158,12 +158,13 @@ class AndroidLineCommandTest {
         assertEquals(source, buffer.text)
         assertEquals(crossing, buffer.sourceSelection)
 
-        val file = "data.json"
-        val json = DocumentBuffer(FileNode(file, file, false, emptyList(), null, null), FileText("{ \"value\": 1 }", "base"))
-        workspace.buffers[file] = json
-        workspace.show(file)
-        command.run()
-        assertEquals("{ \"value\": 1 }", json.text)
+        for ((file, text) in listOf("data.json" to "{ \"value\": 1 }", "style.css" to "#probe { color: purple; }")) {
+            val drafting = DocumentBuffer(FileNode(file, file, false, emptyList(), null, null), FileText(text, "base"))
+            workspace.buffers[file] = drafting
+            workspace.show(file)
+            command.run()
+            assertEquals(text, drafting.text)
+        }
     }
 
     @Test fun lineCommandsRetainDraftSelectionAndUndo() = runBlocking {

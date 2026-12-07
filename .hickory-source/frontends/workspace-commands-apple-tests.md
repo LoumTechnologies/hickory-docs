@@ -246,7 +246,7 @@ import AppKit
     func testRustBackedLineCommentsInNestedFilesKeepSourceAndSelection() throws {
         guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace editor.") }
         _ = NSApplication.shared
-        let source = "<h:file path=\"outer.py\">\r\n<h:file path=\"nested.cpp\">\r\n  call();\r\n</h:file>\r\n  print('🧪')\r\n</h:file>\r\n"
+        let source = "<h:file path=\"outer.py\">\r\n<h:file path=\"nested.cpp\">\r\n  call();\r\n</h:file>\r\n<h:file path=\"style.css\">\r\n  #probe { color: purple; }\r\n</h:file>\r\n  print('🧪')\r\n</h:file>\r\n"
         let path = "nested.md"
         let file = FileNode(name: path, path: path, dir: false)
         let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "base"))
@@ -261,6 +261,11 @@ import AppKit
         defer { window.contentView = nil }
         try XCTUnwrap(editor.undoManager).groupsByEvent = false
         let command = try XCTUnwrap(workspace.commands().first { $0.id == "editor.toggleLineComment" })
+        let css = (source as NSString).range(of: "color")
+        XCTAssertTrue(editor.setSelection(css))
+        command.run()
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        XCTAssertEqual(editor.sourceSelection, css)
         for (fragment, marker) in [("call();", "// "), ("print('🧪')", "# ")] {
             let selected = (source as NSString).range(of: fragment)
             let caret = NSRange(location: selected.location + 2, length: 0)

@@ -4298,8 +4298,10 @@ editors, KDE, WinForms, macOS, iOS and Android. Use the Edit menu or the
 platform's Cmd/Ctrl+/ shortcut. The active Agent composer can use this
 command on its draft code. The command checks all selected rows before
 editing. It keeps the original line endings, skips blank rows within a
-multiline selection, and leaves strict JSON and selections across code
-delimiters intact. A line break at the end of a selection does not bring
+multiline selection, and leaves selections across code delimiters intact.
+Strict JSON and CSS have no line comment token. The shortcut leaves their
+drafts intact even when the editor supports a different comment syntax.
+A line break at the end of a selection does not bring
 the next line into the edit. When a comment request is pending in a native
 desktop pane, moving the selection retires the request even if the selection
 returns to the original span.
@@ -4331,7 +4333,21 @@ used `// ` inside a nested C++ payload, then `# ` in the resumed outer
 Python payload. Undo in each region restored the original caret.
 Mounted UIKit toggled the same two Python rows in the composer and back
 with the original CRLF bytes. Its forward selection moved from 25 and
-46 to 27 and 50 and returned to 25 and 46.
+46 to 27 and 50 and returned to 25 and 46. Selecting `color` in an
+adjacent CSS fence left the source and selection intact. The mounted
+macOS Rust editor also refused CSS inside a nested file element.
+
+The main browser root and `/simple.html` load the same editor. At the root,
+Chromium pressed Cmd+/ and used Edit on `color: rebeccapurple;` and
+`"enabled": true`. CSS retained the anchor and caret at 16 and 14, and
+strict JSON retained 10 and 8. A selection ending inside `</h:file>`
+retained its anchor and caret at 115 and 125. Both editor variants replayed
+those same checks on `/simple.html`. An HTML fixture retained 17 and 15,
+including when the CodeMirror test supplied a block-comment fallback
+after mounting. The root Agent replay also verified
+that toggling fenced Python code sent no request. Replay the root with
+`scripts/test-simple-browser.py --browser-root --editor-commands-only`
+and `scripts/test-simple-browser.py --browser-root --agent-selection-only`.
 
 Both Simple Browser editor variants expose Expand selection, Shrink
 selection, Move lines up, Move lines down, Duplicate lines and Delete

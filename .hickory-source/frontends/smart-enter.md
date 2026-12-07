@@ -22,6 +22,10 @@ is implied. A scan is bounded to 65,536 preceding UTF-16 units and 4,096 units p
 line. Beyond those bounds, carry indentation rather than blocking a keystroke or
 guessing lexical state from an arbitrary truncated prefix.
 
+CSS recognizes block comments and has no line comment marker. Its own
+profile keeps `#id` selectors and URL text visible to the brace scanner.
+SCSS and Less retain their line-comment syntax.
+
 A rule has explicit quote/comment delimiters and separate opening, closing,
 branch and post-statement patterns. A Python `return` dedents only after its
 expression has finished; a closing bracket returns to its recorded opening indent.
@@ -105,7 +109,6 @@ resource shared by Apple and Android.
         "hcl",
         "scss",
         "less",
-        "css",
         "m",
         "mm",
         "objc",
@@ -145,6 +148,32 @@ resource shared by Apple and Android.
       "offside": false,
       "next": "^(?:else\\s+)?(?:if|for|while|switch|catch|with)\\b.*\\)\\s*$|^else\\s*$|=>\\s*$",
       "regexLiterals": true
+    },
+    {
+      "id": "css",
+      "names": [
+        "css"
+      ],
+      "comments": [],
+      "blocks": [
+        [
+          "/*",
+          "*/"
+        ]
+      ],
+      "multiline": [],
+      "quotes": "\"'",
+      "open": "",
+      "close": "",
+      "middle": "",
+      "after": "",
+      "literal": "",
+      "tags": false,
+      "voidTags": [],
+      "foldCase": false,
+      "offside": false,
+      "next": "",
+      "regexLiterals": false
     },
     {
       "id": "rust",
@@ -1533,6 +1562,14 @@ physical keyboard or IME acceptance.
 <ui:copy id="simple-enter-fixtures">
 {
   "cases": [
+    {
+      "name": "CSS ID selector and closing brace",
+      "path": "style.css",
+      "mode": "smart",
+      "unit": "  ",
+      "before": "#probe {¦}",
+      "after": "#probe {\n  ¦\n}"
+    },
     {
       "name": "python suite",
       "path": "sample.py",

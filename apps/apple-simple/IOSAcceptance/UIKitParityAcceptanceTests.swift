@@ -531,8 +531,9 @@ extension UIKitParityAcceptanceTests {
         let run = Task { @MainActor in
             defer { finished.fulfill() }
             do {
-                let source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n"
-                let commented = "Notes 🧪\r\n```python\r\n  # first()\r\n\r\n  # second()\r\n```\r\n"
+                let css = "\r\n```css\r\n#probe { color: purple; }\r\n```\r\n"
+                let source = "Notes 🧪\r\n```python\r\n  first()\r\n\r\n  second()\r\n```\r\n" + css
+                let commented = "Notes 🧪\r\n```python\r\n  # first()\r\n\r\n  # second()\r\n```\r\n" + css
                 let workspace = Workspace()
                 workspace.openConversation()
                 let conversation = try XCTUnwrap(workspace.agentSession(workspace.activeTab))
@@ -556,6 +557,12 @@ extension UIKitParityAcceptanceTests {
                 try mounted.command("editor.toggleLineComment")
                 XCTAssertTrue(exactUTF8(buffer.text, source))
                 XCTAssertEqual(buffer.sourceEditorState?()?.selection, selected)
+
+                let cssSelection = (source as NSString).range(of: "color")
+                XCTAssertTrue(buffer.selectSourceKeepingPresentation?(cssSelection, source) == true)
+                try mounted.command("editor.toggleLineComment")
+                XCTAssertTrue(exactUTF8(buffer.text, source))
+                XCTAssertEqual(buffer.sourceEditorState?()?.selection, cssSelection)
             } catch {
                 XCTFail("Mounted line comment workflow failed: \(error)")
             }

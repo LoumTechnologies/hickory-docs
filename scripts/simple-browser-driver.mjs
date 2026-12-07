@@ -366,7 +366,7 @@ try {
             "    value = combine(alpha, beta)\n    value = combine(alpha, beta)\n");
           const focus = process.platform === "darwin" ? "Meta" : "Control";
           const receipts = [];
-          for (const rust of [false, true]) {
+          for (const rust of request.rust ? [false, true] : [false]) {
             if (rust) {
               url.searchParams.set("source-editor", "rust");
               await observeRustEditor();
@@ -505,6 +505,8 @@ try {
               expect(await read(source)).toEqual(selected);
               await page.keyboard.press(focus + "+Shift+z");
               expect(await read(moved)).toEqual(departure);
+            }
+            if (rust || !request.rust) {
               await menu("File", "Save");
               await expect(page.getByText("Saved", { exact: true })).toBeVisible();
             }
@@ -527,8 +529,45 @@ try {
             await expect.poll(() => read(commentedSource)).toEqual(commented);
             await menu("Edit", "Toggle Line Comment");
             await expect.poll(() => read(literateSource)).toEqual(before);
+            const boundary = { anchor: before.anchor, head: literateSource.indexOf("</h:file>") + 1 };
+            await select(boundary, literateSource);
+            await field.press(`${focus}+Slash`);
+            expect(await read(literateSource)).toEqual(boundary);
+            const refused = [];
+            for (const [path, draft, needle] of request.refusals) {
+              await page.getByRole("button", { name: path, exact: true }).click();
+              field = rust
+                ? page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"))
+                : editor(path);
+              await expect(field).toBeVisible();
+              const offset = draft.indexOf(needle) + 2, selection = { anchor: offset + 2, head: offset };
+              await select(selection, draft);
+              if (!rust && path.endsWith(".html")) {
+                // Simulate a language extension supplying a block comment
+                // after the editor mounted. The reserved key must not fall through.
+                const blockFallback = await field.evaluate(async node => {
+                  const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+                  const stateURL = performance.getEntriesByType("resource").map(entry => entry.name)
+                    .find(url => new URL(url).pathname.endsWith("/@codemirror_state.js"));
+                  if (!stateURL) throw Error("Could not find the mounted CodeMirror state module");
+                  const { StateEffect } = await import(stateURL);
+                  const view = EditorView.findFromDOM(node);
+                  view.dispatch({ effects: StateEffect.appendConfig.of(view.state.constructor.languageData.of(() => [
+                    { commentTokens: { block: { open: "\x3c!--", close: "-->" } } },
+                  ])) });
+                  return view.state.languageDataAt("commentTokens", view.state.selection.main.from)
+                    .some(tokens => tokens.block?.open === "\x3c!--");
+                });
+                expect(blockFallback).toBe(true);
+              }
+              await field.press(`${focus}+Slash`);
+              expect(await read(draft)).toEqual(selection);
+              await menu("Edit", "Toggle Line Comment");
+              expect(await read(draft)).toEqual(selection);
+              refused.push({ path, ...selection });
+            }
             receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport,
-              nested: { before, after, commented } });
+              nested: { before, after, commented, boundary }, refused });
           }
           value = { receipts, saved: moved };
           break;

@@ -4749,7 +4749,9 @@ function runCodeMirrorEverydayCommand(buffer: Buffer, view: EditorView, command:
 }
 
 const browserEverydayKeys = (buffer: Buffer) => [
-  { key: "Mod-/", run: (view: EditorView) => editCodeMirrorLineComments(buffer, view) },
+  // The shortcut owns this key even when the selection has no line comment
+  // syntax. Letting it fall through would let CodeMirror add block comments.
+  { key: "Mod-/", run(view: EditorView) { editCodeMirrorLineComments(buffer, view); return true; } },
   { key: "Alt-ArrowUp", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesUp") },
   { key: "Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesDown") },
   { key: "Shift-Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "duplicateLines") },

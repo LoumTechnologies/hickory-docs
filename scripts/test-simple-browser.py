@@ -1665,6 +1665,7 @@ if __name__ == "__main__":
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
         rust_everyday = "--rust-everyday-only" in sys.argv
+        root_entry = "--browser-root" in sys.argv
         editor_commands = "--editor-commands-only" in sys.argv
         agent_selection = "--agent-selection-only" in sys.argv
         if editor_commands:
@@ -1677,6 +1678,13 @@ if __name__ == "__main__":
                                        "    note = '🧪'; total = combine(alpha, beta)\r\n"
                                        '</h:file>\r\n</h:doc>\r\n')
             (folder / command_literate_path).write_bytes(command_literate_source.encode())
+            comment_refusals = [
+                ("editor_commands.css", "#probe {\r\n  color: rebeccapurple;\n}\r\n", "color"),
+                ("editor_commands.json", '{\r\n  "enabled": true\r\n}\r\n', "enabled"),
+                ("editor_commands.html", "<main>\r\n  <p>Markup</p>\r\n</main>\r\n", "Markup"),
+            ]
+            for path, source, _ in comment_refusals:
+                (folder / path).write_bytes(source.encode())
         if rust_everyday:
             everyday_sources = {
                 "rust_edit.cpp": "int value() \r\n",
@@ -1967,7 +1975,7 @@ raise RuntimeError('wrong assistant fence')
                     cwd=ROOT, env={**environment, "HICKORY_WORKBOOK_TEST_ORIGIN": backend, "HICKORY_WORKBOOK_TEST_ROOT": str(folder)}, check=True)
                 sys.exit(0)
             vite_cli = ["node", "node_modules/vite/bin/vite.js"]
-            vite_config = ["--config", "vite.simple.config.ts"]
+            vite_config = ["--config", "vite.config.ts", "--mode", "test"] if root_entry else ["--config", "vite.simple.config.ts"]
             vite_env = {**environment, "HICKORY_API_ORIGIN": backend}
             serve = []
             if rust_room:
@@ -1982,16 +1990,20 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not editor_commands and not any(
+            driver = BrowserDriver(origin(vite) + ("/" if root_entry else "/simple.html"), navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not editor_commands and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
             elif editor_commands:
                 receipt = driver.act("editor-commands", url=driver.url, path=command_path, source=command_source,
-                                     literatePath=command_literate_path, literateSource=command_literate_source)
+                                     literatePath=command_literate_path, literateSource=command_literate_source,
+                                     refusals=comment_refusals, rust=not root_entry)
                 assert (folder / command_path).read_bytes() == receipt["saved"].encode()
                 assert (folder / command_literate_path).read_bytes() == command_literate_source.encode()
+                for path, source, _ in comment_refusals:
+                    assert (folder / path).read_bytes() == source.encode()
+
                 print(json.dumps(receipt))
             elif agent_selection:
                 receipt = driver.act("agent-selection")

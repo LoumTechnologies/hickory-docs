@@ -1,6 +1,14 @@
 {
   "cases": [
     {
+      "name": "CSS ID selector and closing brace",
+      "path": "style.css",
+      "mode": "smart",
+      "unit": "  ",
+      "before": "#probe {¦}",
+      "after": "#probe {\n  ¦\n}"
+    },
+    {
       "name": "python suite",
       "path": "sample.py",
       "mode": "smart",

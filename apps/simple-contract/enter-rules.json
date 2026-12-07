@@ -72,7 +72,6 @@
         "hcl",
         "scss",
         "less",
-        "css",
         "m",
         "mm",
         "objc",
@@ -112,6 +111,32 @@
       "offside": false,
       "next": "^(?:else\\s+)?(?:if|for|while|switch|catch|with)\\b.*\\)\\s*$|^else\\s*$|=>\\s*$",
       "regexLiterals": true
+    },
+    {
+      "id": "css",
+      "names": [
+        "css"
+      ],
+      "comments": [],
+      "blocks": [
+        [
+          "/*",
+          "*/"
+        ]
+      ],
+      "multiline": [],
+      "quotes": "\"'",
+      "open": "",
+      "close": "",
+      "middle": "",
+      "after": "",
+      "literal": "",
+      "tags": false,
+      "voidTags": [],
+      "foldCase": false,
+      "offside": false,
+      "next": "",
+      "regexLiterals": false
     },
     {
       "id": "rust",
