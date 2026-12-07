@@ -7574,6 +7574,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private var pendingCodeRuns: [Range<Int>]?
     private var stylePaintPending = false
 
+    /// Let the host handle a committed caret gesture after admission and before native insertion.
+    public var prepareSourceInput: ((NSRange, String) -> String?)?
     public var sourceForegroundColor: UIColor? { didSet { refreshStyles() } }
     public var sourceParagraphStyle: NSParagraphStyle? { didSet { refreshStyles() } }
 
@@ -8533,6 +8535,14 @@ through the replica as single operations.
         guard textView === input, !installing, selectionIsMounted, editingAllowed else { return false }
         if input.hasMarkedInput {
             return permitsMarkedInput(in: range, with: replacementText)
+        }
+        if range.location >= 0, range.location <= mountedUnits,
+           range.length >= 0, range.length <= mountedUnits - range.location {
+            let sourceRange = NSRange(location: origin + range.location, length: range.length)
+            if let replacement = prepareSourceInput?(sourceRange, replacementText) {
+                if !replacement.isEmpty { _ = replaceMountedInput(range, with: replacement) }
+                return false
+            }
         }
         if handleOversizedInput(in: range, text: replacementText) { return false }
         proposedInputEdit = .init(range: range, replacement: replacementText)

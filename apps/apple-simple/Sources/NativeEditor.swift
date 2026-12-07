@@ -10,6 +10,7 @@
     private var callWork: Task<Void, Never>?
     private var request = UUID()
     private var accepting = false
+    private var heldPunctuation: (String, NativeCompletion)?
     private(set) var offers: [NativeCompletion] = []
     private(set) var selected = 0
     private(set) var hint: String?
@@ -48,7 +49,10 @@
         }
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
-                if let self, note.object as? NSWindow === self.input?.window { self.dismiss() }
+                if let self, note.object as? NSWindow === self.input?.window {
+                    self.restoreHeldPunctuation()
+                    self.dismiss()
+                }
             }
         })
     }
@@ -85,6 +89,7 @@
         callWork?.cancel()
         callWork = nil
         pending = nil
+        heldPunctuation = nil
         offering = false
         showingSignature = false
         offers = []
@@ -94,11 +99,20 @@
         if cancelAcceptance { buffer?.language?.cancelCompletion() }
     }
 
+    private func restoreHeldPunctuation() {
+        guard let (character, offer) = heldPunctuation else { return }
+        dismiss()
+        guard focused, let buffer, !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted,
+              buffer.sourceEditIdentity == offer.sourceIdentity, buffer.selectionIdentity == offer.selectionIdentity else { return }
+        input?.insertText(character, replacementRange: offer.selection)
+    }
+
     func route(_ event: NSEvent) -> Bool {
         guard let input, event.window === input.window else { return false }
         if event.type != .keyDown {
             if let host, !host.isHidden,
                host.bounds.contains(host.convert(event.locationInWindow, from: nil)) { return false }
+            restoreHeldPunctuation()
             dismiss()
             return false
         }
@@ -109,9 +123,19 @@
         if modifiers == [.command, .option], key == 125 || key == 126,
            buffer.language?.moveOccurrence(forward: key == 125) == true { return true }
         if modifiers.isEmpty && key == 53 && (offering || showingSignature || accepting) {
+            restoreHeldPunctuation()
             dismiss()
             return true
         }
+        restoreHeldPunctuation()
+        let value = event.characters ?? ""
+        if modifiers.subtracting(.shift).isEmpty, offering, host?.isHidden == false,
+           offers.indices.contains(selected), buffer.selection.length == 0, buffer.multiRanges.count < 2,
+           value.unicodeScalars.count == 1,
+           let scalar = value.unicodeScalars.first,
+           CharacterSet.punctuationCharacters.contains(scalar) || CharacterSet.symbols.contains(scalar),
+           (offers[selected].original?["commitCharacters"] as? [String])?.contains(value) == true,
+           accept(selected, punctuation: value) { return true }
         if modifiers.isEmpty && offering && !offers.isEmpty && host?.isHidden == false {
             switch key {
             case 125, 126:
@@ -125,7 +149,6 @@
             }
         }
 
-        let value = event.characters ?? ""
         let deleting = key == 51 && modifiers.isEmpty && (offering || showingSignature)
         let trigger = buffer.language?.completionTriggers.contains(value) == true || value == "."
         let inserts = trigger || (!value.isEmpty && value.unicodeScalars.allSatisfy {
@@ -234,26 +257,38 @@
         }
     }
 
-    private func accept(_ index: Int, insertAtCaret: Bool = true) {
-        guard !accepting, let buffer, let language = buffer.language, offers.indices.contains(index) else { return }
+    @discardableResult private func accept(_ index: Int, insertAtCaret: Bool = true, punctuation: String? = nil) -> Bool {
+        guard !accepting, let buffer, let language = buffer.language, offers.indices.contains(index),
+              !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted else { return false }
         let offer = offers[index]
         guard offer.sourceIdentity == buffer.sourceEditIdentity,
-              offer.selectionIdentity == buffer.selectionIdentity else { dismiss(); return }
+              offer.selectionIdentity == buffer.selectionIdentity else { dismiss(); return false }
         dismiss()
         accepting = true
+        if let punctuation { heldPunctuation = (punctuation, offer) }
         let ticket = request
         work = Task { [weak self, weak language] in
             guard !Task.isCancelled, let self, let language, self.request == ticket, self.focused else { return }
-            let applied = await language.accept(offer, insertAtCaret: insertAtCaret)
+            let applied = await language.accept(offer, insertAtCaret: insertAtCaret, punctuation: punctuation)
             guard self.request == ticket else { return }
             self.accepting = false
-            if applied { self.signatureHelp(explicit: false) }
-            else if self.focused {
+            if applied {
+                self.heldPunctuation = nil
+                if let punctuation, language.completionTriggers.contains(punctuation) || punctuation == "." {
+                    self.complete(explicit: false, trigger: punctuation)
+                    self.refreshSignature(explicit: false)
+                } else {
+                    self.signatureHelp(explicit: false)
+                }
+            } else if punctuation != nil {
+                self.restoreHeldPunctuation()
+            } else if self.focused {
                 self.offering = true
                 self.hint = language.completionNotice.isEmpty ? "Completion unavailable" : language.completionNotice
                 self.render()
             }
         }
+        return true
     }
 
     private func render() {
@@ -270,7 +305,7 @@
         let visibleRows = max(1, (Int(frame.height) - 6 - reserved) / 24)
         let start = max(0, highlighted - visibleRows + 1)
         let rows = Array(offers.enumerated().dropFirst(start).prefix(visibleRows))
-        let choose: (Int) -> Void = { [weak self] in self?.accept($0) }
+        let choose: (Int) -> Void = { [weak self] in _ = self?.accept($0) }
         host.rootView = AnyView(
             VStack(alignment: .leading, spacing: 0) {
                 if let signature {
@@ -3169,6 +3204,13 @@ import UIKit
         if buffer.applyingMulti { return true }
         if self.text.performingMarkedInput { return true }
         if textView.undoManager?.isUndoing == true || textView.undoManager?.isRedoing == true { buffer.clearMulti(); unfoldAll(); return true }
+        if textView.markedTextRange == nil, let replacement = buffer.mobileCompletionInput?(text, range) {
+            if !replacement.isEmpty {
+                let selected = NSRange(location: range.location + replacement.utf16.count, length: 0)
+                _ = applySourceEdits([NativeSourceEdit(range: range, text: replacement)], source: textView.text, resultSelection: selected)
+            }
+            return false
+        }
         if textView.undoManager?.isUndoing != true && textView.undoManager?.isRedoing != true,
            let equation = folding.equations.first(where: { NSIntersectionRange($0.range, range).length > 0 || range.length == 0 && range.location > $0.range.location && NSLocationInRange(range.location, $0.range) }) {
             buffer.sourceTable = buffer.inlineMarkup.equations.first { $0.renderedRange == equation.range }?.id
@@ -5281,6 +5323,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             buffer.selection = selection
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
+        surface.prepareSourceInput = { [weak buffer] range, text in buffer?.mobileCompletionInput?(text, range) }
         buffer.renderOccurrences = { [weak self] marks in
             guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
             self.surface.presentOccurrences(marks.map { ($0.range, $0.write) }, in: self.surface.snapshot)
@@ -6017,6 +6060,8 @@ private struct MobileCaretLanguage: View {
     @State private var offers: [NativeCompletion] = []
     @State private var hint: NativeParameterHint?
     @State private var shown: Context?
+    @State private var inputOwner = UUID()
+    @State private var heldPunctuation: (id: UUID, item: NativeCompletion, character: String)?
 
     private struct Context: Equatable {
         let revision: UUID
@@ -6032,6 +6077,46 @@ private struct MobileCaretLanguage: View {
     private var context: Context {
         Context(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
                 request: buffer.mobileCompletionRequest, provider: buffer.language.map(ObjectIdentifier.init))
+    }
+
+    private func canRestore(_ item: NativeCompletion) -> Bool {
+        buffer.sourceEditIdentity == item.sourceIdentity && buffer.selectionIdentity == item.selectionIdentity &&
+            !buffer.readOnly && !buffer.saving && !buffer.resourceDeleted &&
+            buffer.sourceEditorState?()?.composing != true
+    }
+
+    // An empty replacement consumes the input while the guarded provider
+    // plan resolves. A second insertion at the same caret takes over.
+    private func prepareInput(_ text: String, _ range: NSRange) -> String? {
+        guard !text.isEmpty, range.length == 0, range == buffer.selection, buffer.multiRanges.count < 2,
+              buffer.mobileCaretFrame?() != nil, let language = buffer.language else { return nil }
+        if let held = heldPunctuation {
+            heldPunctuation = nil
+            language.cancelCompletion()
+            if canRestore(held.item) { return held.character + text }
+        }
+        guard shown == context, let item = offers.first, canRestore(item),
+              text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first,
+              CharacterSet.punctuationCharacters.contains(scalar) || CharacterSet.symbols.contains(scalar),
+              (item.original?["commitCharacters"] as? [String])?.contains(text) == true else { return nil }
+        let id = UUID()
+        heldPunctuation = (id, item, text)
+        offers = []
+        Task {
+            await Task.yield()
+            guard heldPunctuation?.id == id else { return }
+            let applied = await language.accept(item, insertAtCaret: true, punctuation: text)
+            guard heldPunctuation?.id == id else { return }
+            heldPunctuation = nil
+            if applied, language.completionTriggers.contains(text) || text == "." {
+                buffer.mobileCompletionRequest = UUID()
+            } else if !applied, canRestore(item) {
+                let edit = NativeSourceEdit(range: range, text: text)
+                if buffer.snippets.isActive { _ = buffer.snippets.input(source: item.source, range: range, text: text) }
+                else { _ = buffer.applySourceEdits?([edit], item.source) }
+            }
+        }
+        return ""
     }
 
     var body: some View {
@@ -6070,6 +6155,20 @@ private struct MobileCaretLanguage: View {
                 .offset(x: max(0, min(caret.minX, geometry.size.width - width)),
                         y: caret.maxY + height <= geometry.size.height ? caret.maxY : max(0, caret.minY - height))
                 .accessibilityLabel("Language suggestions at caret")
+            }
+        }
+        .onAppear {
+            buffer.mobileCompletionInputOwner = inputOwner
+            buffer.mobileCompletionInput = prepareInput
+        }
+        .onDisappear {
+            if heldPunctuation != nil {
+                heldPunctuation = nil
+                buffer.language?.cancelCompletion()
+            }
+            if buffer.mobileCompletionInputOwner == inputOwner {
+                buffer.mobileCompletionInputOwner = nil
+                buffer.mobileCompletionInput = nil
             }
         }
         .task(id: key) {

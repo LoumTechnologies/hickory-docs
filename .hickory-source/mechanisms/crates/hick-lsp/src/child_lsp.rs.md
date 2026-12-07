@@ -365,7 +365,8 @@ impl ChildLspHandle {
                         "completionItem": {
                             "snippetSupport": true,
                             "insertReplaceSupport": true,
-                            "labelDetailsSupport": true
+                            "labelDetailsSupport": true,
+                            "commitCharactersSupport": true
                         }
                     },
                     "hover": {

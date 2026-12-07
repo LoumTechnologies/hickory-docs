@@ -3,6 +3,26 @@ import org.junit.Test
 import org.junit.Assert.*
 import org.json.JSONObject
 class CompletionPlanTest {
+ @Test fun commitPunctuationUsesTheCompoundDraftAndKeepsTheSnippetField() {
+  val uri = "hick:///a.py"
+  val source = SourceSnapshot("va\n", true)
+  val start = JSONObject().put("line", 0).put("character", 0)
+  val edit = JSONObject().put("range", JSONObject().put("start", start).put("end", start))
+      .put("newText", "# import\n")
+  val item = JSONObject().put("label", "value").put("additionalTextEdits", org.json.JSONArray().put(edit))
+  val plain = planCompletion(uri, item, source, 0, 2, punctuation = ".")
+  assertEquals("# import\nvalue.\n", plain.plan.patches.single().after)
+  assertEquals(CompletionSelection(15, 15), plain.selection)
+  assertEquals(source.text, invertChangePlan(plain.plan).patches.single().after)
+
+  val call = JSONObject().put("label", "call").put("insertTextFormat", 2).put("insertText", "value(\$1)")
+  val fields = listOf(SnippetField(1, 6, 9, emptyList(), 0))
+  val expanded = CompletionExpansion("value(arg)", CompletionSelection(6, 9), fields)
+  val snippet = planCompletion(uri, call, source, 0, 2, expanded, punctuation = "(")
+  assertEquals("value(arg)\n", snippet.plan.patches.single().after)
+  assertEquals(CompletionSelection(6, 9), snippet.selection)
+ }
+
  @Test fun rebasedComputedProgramsRemainUsableAfterImportEdits(){
   val programs=JSONObject(javaClass.classLoader!!.getResource("snippet-derived-cases.json")!!.readText()).getJSONObject("programs");val transform=readSnippetTransform(programs.get("upper"));val fields=listOf(SnippetField(1,0,3,emptyList(),0),SnippetField(1,4,7,emptyList(),1,transform=transform),SnippetField(0,7,7,emptyList(),2))
   val item=JSONObject().put("label","derived").put("insertTextFormat",2).put("insertText","derived").put("additionalTextEdits",org.json.JSONArray().put(JSONObject().put("range",JSONObject().put("start",JSONObject().put("line",0).put("character",0)).put("end",JSONObject().put("line",0).put("character",0))).put("newText","import\n")))

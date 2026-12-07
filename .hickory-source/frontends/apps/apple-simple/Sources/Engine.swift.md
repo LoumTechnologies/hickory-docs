@@ -1620,7 +1620,7 @@ command, stale proof or mixed group leaves the original draft intact.
         }
         return (try combineCompletionDrafts(drafts,carets:carets,snapshot:snapshot),notices.joined(separator:" · "))
     }
-    @discardableResult func accept(_ completion:NativeCompletion,fetch:(([String:Any]) async throws->Any)?=nil,resolution:(([String:Any]) async throws->[String:Any])?=nil,insertAtCaret:Bool=false) async->Bool {
+    @discardableResult func accept(_ completion:NativeCompletion,fetch:(([String:Any]) async throws->Any)?=nil,resolution:(([String:Any]) async throws->[String:Any])?=nil,insertAtCaret:Bool=false,punctuation:String?=nil) async->Bool {
         guard let buffer,!buffer.readOnly,!buffer.saving,!buffer.resourceDeleted,completion.sourceIdentity.map({$0==buffer.sourceEditIdentity}) ?? true,completion.selectionIdentity.map({$0==buffer.selectionIdentity}) ?? true,exactUTF8(buffer.text,completion.source),buffer.selection==completion.selection else{completionNotice="Suggestion is out of date. Request completions again.";return false}
         let carets=exactUTF8(buffer.multiSource,buffer.text) ? buffer.multiRanges : []
         let multiple=carets.count>1
@@ -1666,7 +1666,7 @@ command, stale proof or mixed group leaves the original draft intact.
                 let resolved=try await (resolution ?? {try await self.resolveCompletion($0)})(original)
                 guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}
                 contextNotice=try snippetContextNotice(resolved)
-                let initialDraft=try planCompletion(uri,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved),insertAtCaret:insertAtCaret)
+                let initialDraft=try planCompletion(uri,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved),insertAtCaret:insertAtCaret,punctuation:punctuation)
                 draft=try buffer.snippets.prepareCompletion(initialDraft)
             }
             guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}

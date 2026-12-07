@@ -5560,6 +5560,28 @@ The Windows and KDE webview paths share the browser implementation. Native
 runtime acceptance for those shells, the optional Rust browser editor,
 full editor workflow coverage and the 40-language fixture matrix remain open.
 
+### Provider commit punctuation
+
+For a provider row that advertises a commit character, let the guarded draft
+carry that character with the replacement and its imports. Typing again
+while the reply is held cancels the provider edit and retains the original
+punctuation ahead of the newer input at the same caret. A refused reply can
+restore the literal punctuation while the captured draft and caret are
+current. Marked text follows the editor's native input path.
+
+In mounted Simple Browser, a controlled declaration on the basedpyright
+`priceCents` result let a period typed through Chromium complete `book.pC`
+to `book.priceCents.` at UTF-16 offset 153. Undo returned to `book.pC` at
+offset 144 and Redo restored offset 153. The viewport height stayed 666
+pixels, scroll top stayed 0, and the fixture on disk stayed byte-identical.
+Mounted CodeMirror tests also check literal fallback, held-reply cancellation
+and a compound import edit. With a controlled offer in mounted AppKit, a
+period completed `.p` to `.price_cents.` after the Python constructor at
+UTF-16 offset 37. Undo and Redo restored the two drafts, and the initial
+acceptance preserved focus and viewport. The Apple and Android draft
+witnesses check an opening parenthesis already present immediately before
+a linked field. Both iOS variants built for the arm64 simulator.
+
 ## Retained completion provider context
 
 Completion offers now use the same installed source/ownership revision model as actions and type relationships. Each token retains the actual producing child, original query cursor and standards-expanded provider item. List defaults materialize explicit edits and opaque data before retention; caller mutations cannot select another provider or alter its payload. Resolution handles eager providers without an unsupported RPC, retains complete import edits and refuses stale/foreign artifacts or late source changes. Only known edit fields are projected, so range-shaped opaque data remains untouched. Primary replacements must contain the original cursor on one line; exact source projection refuses edits crossing fragments or authored owners.

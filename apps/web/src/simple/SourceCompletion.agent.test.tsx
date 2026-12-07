@@ -2,7 +2,8 @@ import {act,cleanup,render,waitFor} from '@testing-library/react';
 import {expect,it} from 'vitest';
 import {EditorState} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
-import {completionStatus} from '@codemirror/autocomplete';
+import {completionStatus,startCompletion} from '@codemirror/autocomplete';
+import {history,redo,undo} from '@codemirror/commands';
 import {completions} from '../lsp/completion';
 import {readCompletionAcceptance} from '../lsp/completionAcceptance';
 import {sourceCompletion} from './SourceCompletion';
@@ -29,3 +30,56 @@ it('agent native-popup acceptance completes only after resolution and the whole 
   expect(reply).toMatchObject({status:'result',outcome:{status:'completed',value:{accepted:true,source_changed:true,saved:false,verified:false,acceptance:{phase:'applied'}}}});expect(view.state.doc.toString()).toBe('# import\nvalue\n');expect(view.state.selection.main.head).toBe(14);
  }finally{cleanup();view.destroy();parent.remove();}
 });
+
+it.each(['resolved', 'continued typing', 'refused', 'caret moved'] as const)(
+ 'keeps provider commit punctuation with %s', async outcome => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  const item: CompletionItem = { label: 'value', commitCharacters: ['.'] };
+  let resolve!: (value: CompletionItem) => void, refuse!: (reason: Error) => void;
+  const reply = new Promise<CompletionItem>((done, fail) => { resolve = done; refuse = fail; });
+  const view = new EditorView({ parent, state: EditorState.create({
+   doc: 'va\n', selection: { anchor: 2 }, extensions: [history(), completions({
+    lsp: { client: { completion: async () => [item] } as never, uri: 'hick:///a.py',
+     positionAt: offset => ({ line: 0, character: offset }) },
+    lspItem: (item, context) => sourceCompletion(item, context, {
+     uri: 'hick:///a.py', resolve: () => reply, current: () => true, writable: () => true, notice: () => {},
+    }),
+   })],
+  }) });
+  const type = (text: string) => {
+   const caret = view.state.selection.main.head;
+   return view.state.facet(EditorView.inputHandler).some(handler =>
+    handler(view, caret, caret, text, () => view.state.update(view.state.replaceSelection(text), { userEvent: 'input.type' })));
+  };
+  try {
+   startCompletion(view);
+   await waitFor(() => expect(completionStatus(view.state)).toBe('active'));
+   expect(type('.')).toBe(true);
+   expect(view.state.doc.toString()).toBe('va\n');
+   const insertion = { ...item, additionalTextEdits: [
+    { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: '# import\n' },
+   ] };
+   if (outcome === 'continued typing') {
+    expect(type('x')).toBe(true);
+    await act(async () => resolve(insertion));
+    expect(view.state.doc.toString()).toBe('va.x\n');
+   } else if (outcome === 'refused') {
+    await act(async () => refuse(new Error('Provider unavailable')));
+    expect(view.state.doc.toString()).toBe('va.\n');
+   } else if (outcome === 'caret moved') {
+    view.dispatch({ selection: { anchor: 0 } });
+    await act(async () => resolve(insertion));
+    expect(view.state.doc.toString()).toBe('va\n');
+    expect(view.state.selection.main.head).toBe(0);
+   } else {
+    await act(async () => resolve(insertion));
+    expect(view.state.doc.toString()).toBe('# import\nvalue.\n');
+    expect(view.state.selection.main.head).toBe(15);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe('va\n');
+    expect(redo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe('# import\nvalue.\n');
+    expect(view.state.selection.main.head).toBe(15);
+   }
+  } finally { view.destroy(); parent.remove(); }
+ });

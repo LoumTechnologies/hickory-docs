@@ -37,17 +37,31 @@ export function completionInsertion(item:unknown):string {
  const text=edit?edit.newText:value.insertText??value.label;
  if(typeof text!=='string')throw new Error('Missing completion insertion text');return text;
 }
-export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false):CompletionDraft {
+export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false,punctuation?:string):CompletionDraft {
  const source=snapshot.text;if(!snapshot.writable)throw new Error("Completion source is generated, read-only or saving");
  const value=item as Record<string,unknown>|null,path=semanticPath(uri);if(!path||!value||typeof value!=='object')throw new Error('Unsupported completion source identity');
  if(value.command!==undefined&&value.command!==null)throw new Error('This completion requires a provider command; no edits were applied.');
  const format=value.insertTextFormat===undefined?1:value.insertTextFormat;if(format!==1&&format!==2)throw new Error('Unsupported completion insertion format');
  const rawText=completionInsertion(value);if(format===2&&!expansion)throw new Error('Snippet expansion unavailable; no edits were applied.');
- const inserted=format===2?expansion!:{text:rawText};
+ let inserted: CompletionExpansion = format === 2 ? expansion! : { text: rawText };
  const validateOffset=(text:string,offset:number)=>{if(!Number.isSafeInteger(offset)||offset<0||offset>text.length)throw new Error('Invalid completion selection');sourceChangeOffset(text,utf16ToPosition(text,offset));};
  validateOffset(source,from);validateOffset(source,to);if(from>to)throw new Error('Completion fallback runs backwards');
  const edit=value.textEdit as Record<string,unknown>|undefined;
  if(edit){if(edit.range!==undefined&&(edit.insert!==undefined||edit.replace!==undefined))throw new Error("Ambiguous completion edit");const range=(edit.range ?? (insertAtCaret ? edit.insert ?? edit.replace : edit.replace)) as {start?:unknown;end?:unknown}|undefined;if(!range)throw new Error('Missing completion range');from=sourceChangeOffset(source,range.start);to=sourceChangeOffset(source,range.end);if(from>to)throw new Error('Completion range runs backwards');}
+ if (punctuation) {
+  const { text, selection } = inserted;
+  const beforeField = selection && selection.from >= punctuation.length &&
+   text.slice(selection.from - punctuation.length, selection.from) === punctuation;
+  if (!text.endsWith(punctuation) && !beforeField && !source.startsWith(punctuation, to)) {
+   const end = text.length + punctuation.length;
+   inserted = {
+    ...inserted, text: text + punctuation,
+    selection: selection?.from === text.length && selection.to === text.length ? { from: end, to: end } : selection,
+    fields: inserted.fields?.map(field => field.index === 0 && field.from === text.length && field.to === text.length
+     ? { ...field, from: end, to: end } : field),
+   };
+  }
+ }
  let additions:SourceReplacement[]=[];
  if(value.additionalTextEdits!==undefined){if(!Array.isArray(value.additionalTextEdits))throw new Error('Malformed additional completion edits');
   additions=value.additionalTextEdits.map(raw=>{const edit=raw as {range?:{start?:unknown;end?:unknown};newText?:unknown}|null;if(!edit?.range||typeof edit.newText!=='string')throw new Error('Malformed additional completion edit');const change={from:sourceChangeOffset(source,edit.range.start),to:sourceChangeOffset(source,edit.range.end),text:edit.newText};if(change.from>change.to)throw new Error('Additional completion edit runs backwards');return change;});
@@ -171,7 +185,7 @@ func completionInsertion(_ item:[String:Any])throws->String {
     if let raw=item["insertText"]{guard let text=raw as? String else{throw EngineError(message:"Missing completion insertion text")};return text}
     return label
 }
-func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false)throws->CompletionDraft {
+func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false,punctuation:String?=nil)throws->CompletionDraft {
     let source=snapshot.text
     guard snapshot.writable else{throw EngineError(message:"Completion source is generated, read-only or saving")}
     guard let path=SemanticLocation(uri:uri,line:0,character:0).path else{throw EngineError(message:"Unsupported completion source identity")}
@@ -180,7 +194,7 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
     if let raw=item["insertTextFormat"]{guard let value=sourceChangeInteger(raw),(value==1 || value==2) else{throw EngineError(message:"Unsupported completion insertion format")};format=value}else{format=1}
     let rawText=try completionInsertion(item)
     guard format != 2 || expansion != nil else{throw EngineError(message:"Snippet expansion unavailable; no edits were applied.")}
-    let inserted=format==2 ? expansion! : CompletionExpansion(text:rawText)
+    var inserted=format==2 ? expansion! : CompletionExpansion(text:rawText)
     func validateOffset(_ text:String,_ offset:Int)throws {
         guard offset>=0,offset<=text.utf16.count else{throw EngineError(message:"Invalid completion selection")}
         _ = try sourceChangeOffset(text,languagePosition(text,offset))
@@ -193,6 +207,28 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
         guard let range=(edit["range"] ?? (insertAtCaret ? edit["insert"] ?? edit["replace"] : edit["replace"])) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
         from=try sourceChangeOffset(source,range["start"]);to=try sourceChangeOffset(source,range["end"])
         guard from<=to else{throw EngineError(message:"Completion range runs backwards")}
+    }
+    if let punctuation {
+        let text = inserted.text as NSString
+        let width = punctuation.utf16.count
+        let selected = inserted.selection
+        let beforeField = selected.map { range in
+            range.from >= width && range.from <= text.length &&
+                text.substring(with: NSRange(location: range.from - width, length: width)) == punctuation
+        } ?? false
+        if !inserted.text.hasSuffix(punctuation), !beforeField,
+           !(source as NSString).substring(from: to).hasPrefix(punctuation) {
+            inserted.text += punctuation
+            let end = inserted.text.utf16.count
+            if selected?.from == text.length && selected?.to == text.length {
+                inserted.selection = CompletionSelection(from: end, to: end)
+            }
+            for index in inserted.fields.indices where inserted.fields[index].index == 0 &&
+                inserted.fields[index].from == text.length && inserted.fields[index].to == text.length {
+                inserted.fields[index].from = end
+                inserted.fields[index].to = end
+            }
+        }
     }
     var additions:[SourceReplacement]=[]
     if let raw=item["additionalTextEdits"] {
@@ -352,14 +388,14 @@ fun completionInsertion(item:JSONObject):String {
  if(item.has("insertText"))return item.opt("insertText") as? String ?: error("Missing completion insertion text")
  return label
 }
-fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false):CompletionDraft {
+fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false,punctuation:String?=null):CompletionDraft {
  val source=snapshot.text;check(snapshot.writable){"Completion source is generated, read-only or saving"}
  val path=SemanticLocation(uri,0,0).path ?: error("Unsupported completion source identity")
  check(item.isNull("command")){"This completion requires a provider command; no edits were applied."}
  val format=if(item.has("insertTextFormat")){val value=item.opt("insertTextFormat") as? Number ?: error("Unsupported completion insertion format");check(value.toDouble()==value.toInt().toDouble()){ "Unsupported completion insertion format" };value.toInt()}else 1
  check(format==1||format==2){"Unsupported completion insertion format"}
  val rawText=completionInsertion(item);check(format!=2||expansion!=null){"Snippet expansion unavailable; no edits were applied."}
- val inserted=if(format==2)expansion!! else CompletionExpansion(rawText)
+ var inserted=if(format==2)expansion!! else CompletionExpansion(rawText)
  fun validateOffset(text:String,offset:Int){check(offset in 0..text.length){"Invalid completion selection"};sourceChangeOffset(text,languagePosition(text,offset))}
  validateOffset(source,initialFrom);validateOffset(source,initialTo);check(initialFrom<=initialTo){"Completion fallback runs backwards"}
  var from=initialFrom;var to=initialTo
@@ -368,6 +404,22 @@ fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFro
   val insert = if (insertAtCaret) edit.optJSONObject("insert") else null
   val range = edit.optJSONObject("range") ?: insert ?: edit.optJSONObject("replace") ?: error("Missing completion range")
   from=sourceChangeOffset(source,range.opt("start"));to=sourceChangeOffset(source,range.opt("end"));check(from<=to){"Completion range runs backwards"}
+ }
+ if (punctuation != null) {
+  val text = inserted.text
+  val selection = inserted.selection
+  val beforeField = selection != null && selection.from in punctuation.length..text.length &&
+   text.substring(selection.from - punctuation.length, selection.from) == punctuation
+  if (!text.endsWith(punctuation) && !beforeField && !source.startsWith(punctuation, to)) {
+   val end = text.length + punctuation.length
+   inserted = inserted.copy(
+    text = text + punctuation,
+    selection = if (selection?.from == text.length && selection.to == text.length) CompletionSelection(end, end) else selection,
+    fields = inserted.fields.map { field ->
+     if (field.index == 0 && field.from == text.length && field.to == text.length) field.copy(from = end, to = end) else field
+    },
+   )
+  }
  }
  val additions=mutableListOf<SourceReplacement>()
  if(item.has("additionalTextEdits")) {
@@ -1096,6 +1148,27 @@ final class CompletionPlanTests:XCTestCase {
         XCTAssertThrowsError(try combineCompletionDrafts([left,right],carets:[2,6].map{NSRange(location:$0,length:0)},snapshot:overlapping))
     }
 
+    func testCommitPunctuationFollowsImportsAndKeepsTheFirstSnippetField() throws {
+        let uri = "hick:///a.py", source = "va\n"
+        let snapshot = SourceSnapshot(text: source, writable: true)
+        let zero = ["line": 0, "character": 0]
+        let imports = [["range": ["start": zero, "end": zero], "newText": "# import\n"] as [String: Any]]
+        let draft = try planCompletion(uri, item: ["label": "value", "additionalTextEdits": imports],
+                                       snapshot: snapshot, from: 0, to: 2, punctuation: ".")
+        XCTAssertEqual(draft.plan.patches.first?.after, "# import\nvalue.\n")
+        XCTAssertEqual(draft.selection.from, 15)
+        XCTAssertEqual(invertChangePlan(draft.plan).patches.first?.after, source)
+
+        let first = SnippetField(index: 1, from: 6, to: 9, choices: [], id: 0)
+        let snippet = try planCompletion(uri, item: ["label": "call", "insertTextFormat": 2, "insertText": "value($1)"],
+                                       snapshot: snapshot, from: 0, to: 2,
+                                       expansion: CompletionExpansion(text: "value(arg)", selection: CompletionSelection(from: 6, to: 9), fields: [first]),
+                                       punctuation: "(")
+        XCTAssertEqual(snippet.plan.patches.first?.after, "value(arg)\n")
+        XCTAssertEqual(snippet.selection.from, 6)
+        XCTAssertEqual(snippet.selection.to, 9)
+    }
+
     func testRebasedComputedProgramsRemainUsableAfterImportEdits()throws {
       let apps=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent();let raw=try JSONSerialization.jsonObject(with:Data(contentsOf:apps.appendingPathComponent("simple-contract/snippet-derived-cases.json"))) as! [String:Any];let program=try readSnippetTransform((raw["programs"] as! [String:Any])["upper"]!)
       let fields=[SnippetField(index:1,from:0,to:3,choices:[],id:0),SnippetField(index:1,from:4,to:7,choices:[],id:1,transform:program),SnippetField(index:0,from:7,to:7,choices:[],id:2)]
@@ -1134,6 +1207,26 @@ import org.junit.Test
 import org.junit.Assert.*
 import org.json.JSONObject
 class CompletionPlanTest {
+ @Test fun commitPunctuationUsesTheCompoundDraftAndKeepsTheSnippetField() {
+  val uri = "hick:///a.py"
+  val source = SourceSnapshot("va\n", true)
+  val start = JSONObject().put("line", 0).put("character", 0)
+  val edit = JSONObject().put("range", JSONObject().put("start", start).put("end", start))
+      .put("newText", "# import\n")
+  val item = JSONObject().put("label", "value").put("additionalTextEdits", org.json.JSONArray().put(edit))
+  val plain = planCompletion(uri, item, source, 0, 2, punctuation = ".")
+  assertEquals("# import\nvalue.\n", plain.plan.patches.single().after)
+  assertEquals(CompletionSelection(15, 15), plain.selection)
+  assertEquals(source.text, invertChangePlan(plain.plan).patches.single().after)
+
+  val call = JSONObject().put("label", "call").put("insertTextFormat", 2).put("insertText", "value(\$1)")
+  val fields = listOf(SnippetField(1, 6, 9, emptyList(), 0))
+  val expanded = CompletionExpansion("value(arg)", CompletionSelection(6, 9), fields)
+  val snippet = planCompletion(uri, call, source, 0, 2, expanded, punctuation = "(")
+  assertEquals("value(arg)\n", snippet.plan.patches.single().after)
+  assertEquals(CompletionSelection(6, 9), snippet.selection)
+ }
+
  @Test fun rebasedComputedProgramsRemainUsableAfterImportEdits(){
   val programs=JSONObject(javaClass.classLoader!!.getResource("snippet-derived-cases.json")!!.readText()).getJSONObject("programs");val transform=readSnippetTransform(programs.get("upper"));val fields=listOf(SnippetField(1,0,3,emptyList(),0),SnippetField(1,4,7,emptyList(),1,transform=transform),SnippetField(0,7,7,emptyList(),2))
   val item=JSONObject().put("label","derived").put("insertTextFormat",2).put("insertText","derived").put("additionalTextEdits",org.json.JSONArray().put(JSONObject().put("range",JSONObject().put("start",JSONObject().put("line",0).put("character",0)).put("end",JSONObject().put("line",0).put("character",0))).put("newText","import\n")))

@@ -24,12 +24,87 @@ import unicode from "../../../simple-contract/snippet-case-map.json";
 // language server's answers sort first: when something IS authoritative,
 // burying it under a frequency count would be a poor trade.
 
-import { acceptCompletion, autocompletion, CompletionContext } from "@codemirror/autocomplete";
+import { acceptCompletion, autocompletion, CompletionContext, selectedCompletion } from "@codemirror/autocomplete";
 import type { Completion, CompletionResult, CompletionSource } from "@codemirror/autocomplete";
 import { EditorState, Facet, type Extension } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
+import { cancelCompletionAcceptance, readCompletionAcceptance, waitCompletionAcceptance } from "./completionAcceptance";
 
 const insertGestures = new WeakSet<EditorView>();
+const punctuationGestures = new WeakMap<EditorView, string>();
+const punctuationOffers = new WeakMap<Completion, { characters: string[]; current: (view: EditorView) => boolean }>();
+const punctuationContinuations = new WeakSet<Completion>();
+
+export function punctuationContinuation(completion: Completion): Completion {
+  const accepted = { ...completion };
+  punctuationContinuations.add(accepted);
+  return accepted;
+}
+const pendingPunctuation = new WeakMap<EditorView, { character: string; current: () => boolean }>();
+
+export function withCommitPunctuation(completion: Completion, characters: unknown, current: (view: EditorView) => boolean): Completion {
+  if (Array.isArray(characters)) {
+    const valid = characters.filter((character): character is string =>
+      typeof character === "string" && /^[\p{P}\p{S}]$/u.test(character));
+    if (valid.length) punctuationOffers.set(completion, { characters: valid, current });
+  }
+  return completion;
+}
+
+export function completionPunctuation(view: EditorView): string | undefined {
+  return punctuationGestures.get(view);
+}
+
+const commitPunctuation = EditorView.inputHandler.of((view, from, to, text, insert) => {
+  const { state } = view;
+  if (view.composing || state.readOnly || !state.facet(EditorView.editable) ||
+      state.selection.ranges.length !== 1 || !state.selection.main.empty ||
+      from !== to || from !== state.selection.main.head) return false;
+  const previous = pendingPunctuation.get(view);
+  const selected = selectedCompletion(state);
+  const offer = selected && punctuationOffers.get(selected);
+  const continuingInput = previous?.current();
+  if (!continuingInput && (!offer?.characters.includes(text) || !offer.current(view))) return false;
+  const input = insert();
+  if (!input.isUserEvent("input.type") || input.isUserEvent("input.type.compose")) return false;
+
+  if (previous && continuingInput) {
+    // More typing owns the input. Keep the held punctuation in front of it
+    // and cancel the provider edit before either character reaches the draft.
+    pendingPunctuation.delete(view);
+    cancelCompletionAcceptance(view);
+    view.dispatch(state.replaceSelection(previous.character + text), { userEvent: "input.type" });
+    return true;
+  }
+
+  if (!offer) return false;
+  const current = () => view.dom.isConnected && view.state.doc === state.doc &&
+    view.state.selection.eq(state.selection) && !view.composing &&
+    !view.state.readOnly && view.state.facet(EditorView.editable) && offer.current(view);
+  const pending = { character: text, current };
+  const before = readCompletionAcceptance(view)?.job;
+  punctuationGestures.set(view, text);
+  let started: boolean;
+  try { started = acceptInsertedCompletion(view); }
+  finally { punctuationGestures.delete(view); }
+  if (!started) return false;
+
+  const job = readCompletionAcceptance(view)?.job;
+  const restore = () => {
+    if (!current()) return;
+    view.dispatch(view.state.replaceSelection(text), { userEvent: "input.type" });
+  };
+  if (!job || job === before) { restore(); return true; }
+  pendingPunctuation.set(view, pending);
+  void waitCompletionAcceptance(view, job).then(result => {
+    if (pendingPunctuation.get(view) !== pending) return;
+    pendingPunctuation.delete(view);
+    if (!result.applied) restore();
+  }, () => {
+    if (pendingPunctuation.get(view) === pending) pendingPunctuation.delete(view);
+  });
+  return true;
+});
 
 export function acceptInsertedCompletion(view: EditorView): boolean {
  insertGestures.add(view);
@@ -240,6 +315,7 @@ export function completions(options: CompletionOptions): Extension {
   };
   return [
     completionActions(),
+    commitPunctuation,
     EditorState.languageData.of((state, pos) => {
       const choices = exclusive(new CompletionContext(state, pos, false));
       const sources = choices ? [exclusive] :
@@ -250,6 +326,7 @@ export function completions(options: CompletionOptions): Extension {
     // Not while nothing has been typed: a popup that opens on its own in the
     // middle of prose is a popup people turn off.
     activateOnTyping: true,
+    activateOnCompletion: completion => punctuationContinuations.has(completion),
     interactionDelay: 0,
     closeOnBlur: true,
     icons: true,

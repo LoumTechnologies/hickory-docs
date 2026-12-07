@@ -3,7 +3,7 @@ import {EditorSelection,EditorState,type Transaction} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
 import {closeCompletion,pickedCompletion,CompletionContext,type Completion} from '@codemirror/autocomplete';
 import type {CompletionItem} from '../lsp/client';
-import {lspCompletion, usesInsertRange,wordBefore} from '../lsp/completion';
+import {completionPunctuation,lspCompletion,punctuationContinuation,usesInsertRange,withCommitPunctuation,wordBefore} from '../lsp/completion';
 import {beginCompletionAcceptance} from '../lsp/completionAcceptance';
 import {prepareEditorChanges} from '../editor/textInput';
 import {planCompletion,planCompletionGroup,preflightSnippetGroup,type CapturedCompletion,type CompletionDraft} from './CompletionPlan';
@@ -23,7 +23,19 @@ export function sourceCompletion(item:CompletionItem,context:CompletionContext,a
  if(!snapshot){snapshot={source:authoredSource(context.state),selection:context.state.selection,document:context.state.doc,intent:readSourceEditorIntent(context.state)};querySnapshots.set(context.state,snapshot);}
  const {source,selection,document,intent}=snapshot,original=structuredClone(item);
  const label=typeof item.filterText==='string'?item.filterText:item.label;
- return {...lspCompletion(item),label,...(label!==item.label?{displayLabel:item.label}:{}),apply:(view,completion,from,to)=>{closeCompletion(view);try{void acceptSourceCompletion(view,original,source,selection,authoredOffset(view.state,from),authoredOffset(view.state,to),{...adapter,current:()=>adapter.current()&&view.state.doc===document&&readSourceEditorIntent(view.state)===intent},completion,usesInsertRange(view));}catch(error){adapter.notice(error instanceof Error?error.message:String(error));}}};
+ const choice: Completion = {
+  ...lspCompletion(item), label, ...(label !== item.label ? { displayLabel: item.label } : {}),
+  apply(view, completion, from, to) {
+   closeCompletion(view);
+   try {
+    void acceptSourceCompletion(view, original, source, selection, authoredOffset(view.state, from), authoredOffset(view.state, to),
+     { ...adapter, current: () => adapter.current() && view.state.doc === document && readSourceEditorIntent(view.state) === intent },
+     completion, usesInsertRange(view), completionPunctuation(view));
+   } catch (error) { adapter.notice(error instanceof Error ? error.message : String(error)); }
+  },
+ };
+ return withCommitPunctuation(choice, item.commitCharacters, view => adapter.current() && adapter.writable() &&
+  view.state.doc === document && readSourceEditorIntent(view.state) === intent);
 }
 
 function offerIdentity(item:CompletionItem) {
@@ -122,7 +134,7 @@ async function resolveCompletionGroup(state:EditorState,source:string,item:Compl
  return {...planCompletionGroup(adapter.uri,{text:source,writable:adapter.writable()},captures,main),notice};
 }
 
-export async function acceptSourceCompletion(view:EditorView,item:CompletionItem,source:string,selection:EditorState['selection'],from:number,to:number,adapter:SourceCompletionAdapter,completion?:Completion,insertAtCaret=false):Promise<void> {
+export async function acceptSourceCompletion(view:EditorView,item:CompletionItem,source:string,selection:EditorState['selection'],from:number,to:number,adapter:SourceCompletionAdapter,completion?:Completion,insertAtCaret=false,punctuation?:string):Promise<void> {
  const request=beginCompletionAcceptance(view,adapter.notice),snippetContext=readSourceSnippet(view),document=view.state.doc,intent=readSourceEditorIntent(view.state);
  const parallelContext=readParallelSourceSnippet(view.state);
  let expectedAfter:string|undefined,preparedState:EditorState|undefined;
@@ -144,7 +156,7 @@ export async function acceptSourceCompletion(view:EditorView,item:CompletionItem
    if(view.composing)throw new Error('Finish composition, then request completions again.');
    if(!valid())throw new Error('Source, cursor or provider changed. Request completions again.');
    contextNotice=snippetContextNotice(resolved);
-   draft=continueSourceSnippetCompletion(view,planCompletion(adapter.uri,resolved,{text:source,writable:adapter.writable()},from,to,completionExpansion(resolved),insertAtCaret));
+   draft=continueSourceSnippetCompletion(view,planCompletion(adapter.uri,resolved,{text:source,writable:adapter.writable()},from,to,completionExpansion(resolved),insertAtCaret,punctuation));
   }
   const patch=(group?.plan ?? draft!.plan).patches[0],after=patch?.after??source,changes=(patch?.edits??[]).map(edit=>({from:edit.from,to:edit.to,insert:edit.text}));
   const input=prepareEditorChanges(source,changes);if('reason' in input)throw new Error(input.reason);
@@ -156,7 +168,7 @@ export async function acceptSourceCompletion(view:EditorView,item:CompletionItem
    ? EditorSelection.create(group.carets.map(caret=>EditorSelection.cursor(editorOffsetIn(after,caret))),selection.mainIndex)
    : EditorSelection.single(editorOffsetIn(after,draft!.selection.from),editorOffsetIn(after,draft!.selection.to)));
   const effect = linked?.effect ?? (draft ? sourceSnippetEffect(draft,after) : undefined);
-  const transaction=view.state.update({...raw,selection:resultSelection,effects:effect?[...rawEffects,effect]:rawEffects,annotations:[isolateHistory.of('full'),...(completion?[pickedCompletion.of(completion)]:[])],userEvent:'input.complete',filter:false});
+  const transaction=view.state.update({...raw,selection:resultSelection,effects:effect?[...rawEffects,effect]:rawEffects,annotations:[isolateHistory.of('full'),...(completion?[pickedCompletion.of(punctuation ? punctuationContinuation(completion) : completion)]:[])],userEvent:'input.complete',filter:false});
   if(authoredSource(transaction.state)!==after || (group?.parallel && readParallelSourceSnippet(transaction.state)!==group.parallel))throw new Error('Editor could not prepare the complete completion. Request again.');
   // CodeMirror records the redo selection from a following selection event;
   // otherwise it maps the old caret through the replacement and loses fields.

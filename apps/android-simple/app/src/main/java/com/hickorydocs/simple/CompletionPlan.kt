@@ -10,14 +10,14 @@ fun completionInsertion(item:JSONObject):String {
  if(item.has("insertText"))return item.opt("insertText") as? String ?: error("Missing completion insertion text")
  return label
 }
-fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false):CompletionDraft {
+fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false,punctuation:String?=null):CompletionDraft {
  val source=snapshot.text;check(snapshot.writable){"Completion source is generated, read-only or saving"}
  val path=SemanticLocation(uri,0,0).path ?: error("Unsupported completion source identity")
  check(item.isNull("command")){"This completion requires a provider command; no edits were applied."}
  val format=if(item.has("insertTextFormat")){val value=item.opt("insertTextFormat") as? Number ?: error("Unsupported completion insertion format");check(value.toDouble()==value.toInt().toDouble()){ "Unsupported completion insertion format" };value.toInt()}else 1
  check(format==1||format==2){"Unsupported completion insertion format"}
  val rawText=completionInsertion(item);check(format!=2||expansion!=null){"Snippet expansion unavailable; no edits were applied."}
- val inserted=if(format==2)expansion!! else CompletionExpansion(rawText)
+ var inserted=if(format==2)expansion!! else CompletionExpansion(rawText)
  fun validateOffset(text:String,offset:Int){check(offset in 0..text.length){"Invalid completion selection"};sourceChangeOffset(text,languagePosition(text,offset))}
  validateOffset(source,initialFrom);validateOffset(source,initialTo);check(initialFrom<=initialTo){"Completion fallback runs backwards"}
  var from=initialFrom;var to=initialTo
@@ -26,6 +26,22 @@ fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFro
   val insert = if (insertAtCaret) edit.optJSONObject("insert") else null
   val range = edit.optJSONObject("range") ?: insert ?: edit.optJSONObject("replace") ?: error("Missing completion range")
   from=sourceChangeOffset(source,range.opt("start"));to=sourceChangeOffset(source,range.opt("end"));check(from<=to){"Completion range runs backwards"}
+ }
+ if (punctuation != null) {
+  val text = inserted.text
+  val selection = inserted.selection
+  val beforeField = selection != null && selection.from in punctuation.length..text.length &&
+   text.substring(selection.from - punctuation.length, selection.from) == punctuation
+  if (!text.endsWith(punctuation) && !beforeField && !source.startsWith(punctuation, to)) {
+   val end = text.length + punctuation.length
+   inserted = inserted.copy(
+    text = text + punctuation,
+    selection = if (selection?.from == text.length && selection.to == text.length) CompletionSelection(end, end) else selection,
+    fields = inserted.fields.map { field ->
+     if (field.index == 0 && field.from == text.length && field.to == text.length) field.copy(from = end, to = end) else field
+    },
+   )
+  }
  }
  val additions=mutableListOf<SourceReplacement>()
  if(item.has("additionalTextEdits")) {

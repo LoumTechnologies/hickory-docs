@@ -1167,9 +1167,34 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
         kotlinx.coroutines.delay(100)
         service?.complete(input.third, atCaret = true)
     }
-    fun chooseCompletion(item: NativeLanguageCompletion, insertAtCaret: Boolean = true) {
+    val punctuationPattern = remember { Regex("[\\p{P}\\p{S}]") }
+    var heldPunctuation by remember(buffer) { mutableStateOf<Pair<NativeLanguageCompletion, String>?>(null) }
+    fun restoreHeldPunctuation() {
+        val (item, character) = heldPunctuation ?: return
+        heldPunctuation = null
+        service?.cancelCompletion()
+        if (service?.canAcceptCompletion(item) == true) {
+            val at = item.selection.start
+            if (buffer.snippets.isActive) buffer.snippets.applyInput(item.source, at, at, character)
+            else buffer.applySourceEdits(listOf(NativeSourceEdit(at, at, character)), item.source, TextRange(at + character.length))
+        }
+    }
+    fun chooseCompletion(item: NativeLanguageCompletion, insertAtCaret: Boolean = true, punctuation: String? = null) {
         completionInput = null
-        scope.launch { service?.accept(item, insertAtCaret = insertAtCaret) }
+        val held = punctuation?.let { item to it }
+        heldPunctuation = held
+        scope.launch {
+            kotlinx.coroutines.yield()
+            if (held != null && heldPunctuation !== held) return@launch
+            val applied = service?.accept(item, insertAtCaret = insertAtCaret, punctuation = punctuation) == true
+            if (held != null && heldPunctuation === held) {
+                if (applied) {
+                    heldPunctuation = null
+                    if (hasEditorFocus && (held.second == "." || held.second in service?.completionTriggers.orEmpty()))
+                        completionInput = Triple(buffer.text, buffer.state.selection, held.second)
+                } else restoreHeldPunctuation()
+            }
+        }
     }
     fun moveOccurrence(forward: Boolean): Boolean {
         val caret = selection.start
@@ -1407,6 +1432,31 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                 scrollState = scroll,
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(editorPalette.foreground),
                 inputTransformation = InputTransformation {
+                    if (changes.changeCount == 1 && originalSelection.collapsed && !buffer.snippets.inMarkedInput &&
+                        buffer.state.composition == null && service != null && buffer.multiRanges.size < 2) {
+                        val old = changes.getOriginalRange(0)
+                        val changed = changes.getRange(0)
+                        val typed = asCharSequence().subSequence(changed.min, changed.max).toString()
+                        val at = originalSelection.start
+                        if (old.collapsed && old.start == at && typed.isNotEmpty() &&
+                            hiddenRanges.none { at in it.from until it.to }) {
+                            val held = heldPunctuation
+                            val offer = activeOffers.getOrNull(completionRow)
+                            if (held != null && service.canAcceptCompletion(held.first)) {
+                                heldPunctuation = null
+                                service.cancelCompletion()
+                                replace(changed.min, changed.max, held.second + typed)
+                                this.selection = TextRange(changed.max + held.second.length)
+                            } else if (offer != null && service.canAcceptCompletion(offer) && punctuationPattern.matches(typed)) {
+                                val characters = offer.original?.optJSONArray("commitCharacters")
+                                if (characters != null && (0 until characters.length()).any { characters.opt(it) == typed }) {
+                                    revertAllChanges()
+                                    chooseCompletion(offer, punctuation = typed)
+                                    return@InputTransformation
+                                }
+                            }
+                        }
+                    }
                     val snippetBefore=buffer.snippets.captureBefore(originalText,originalSelection)
                     val hiddenEquation = renderedEquations.firstOrNull { equation ->
                         (0 until changes.changeCount).any { index ->
@@ -1640,7 +1690,9 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         true
                     } else if(event.type==KeyEventType.KeyDown&&(event.isCtrlPressed||event.isMetaPressed)&&!event.isAltPressed&&buffer.state.composition==null&&(event.key==Key.Z||event.key==Key.Y)){
                         if(event.key==Key.Y||event.isShiftPressed)buffer.snippets.redoSource() else buffer.snippets.undoSource();true
-                    } else if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && completionInput != null) {
+                    } else if (event.type == KeyEventType.KeyDown && event.key == Key.Escape &&
+                        (completionInput != null || heldPunctuation != null)) {
+                        restoreHeldPunctuation()
                         completionInput = null; service?.cancelCompletion(); true
                     } else if (event.type == KeyEventType.KeyDown && activeOffers.isNotEmpty() &&
                         !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&

@@ -29,6 +29,27 @@ final class CompletionPlanTests:XCTestCase {
         XCTAssertThrowsError(try combineCompletionDrafts([left,right],carets:[2,6].map{NSRange(location:$0,length:0)},snapshot:overlapping))
     }
 
+    func testCommitPunctuationFollowsImportsAndKeepsTheFirstSnippetField() throws {
+        let uri = "hick:///a.py", source = "va\n"
+        let snapshot = SourceSnapshot(text: source, writable: true)
+        let zero = ["line": 0, "character": 0]
+        let imports = [["range": ["start": zero, "end": zero], "newText": "# import\n"] as [String: Any]]
+        let draft = try planCompletion(uri, item: ["label": "value", "additionalTextEdits": imports],
+                                       snapshot: snapshot, from: 0, to: 2, punctuation: ".")
+        XCTAssertEqual(draft.plan.patches.first?.after, "# import\nvalue.\n")
+        XCTAssertEqual(draft.selection.from, 15)
+        XCTAssertEqual(invertChangePlan(draft.plan).patches.first?.after, source)
+
+        let first = SnippetField(index: 1, from: 6, to: 9, choices: [], id: 0)
+        let snippet = try planCompletion(uri, item: ["label": "call", "insertTextFormat": 2, "insertText": "value($1)"],
+                                       snapshot: snapshot, from: 0, to: 2,
+                                       expansion: CompletionExpansion(text: "value(arg)", selection: CompletionSelection(from: 6, to: 9), fields: [first]),
+                                       punctuation: "(")
+        XCTAssertEqual(snippet.plan.patches.first?.after, "value(arg)\n")
+        XCTAssertEqual(snippet.selection.from, 6)
+        XCTAssertEqual(snippet.selection.to, 9)
+    }
+
     func testRebasedComputedProgramsRemainUsableAfterImportEdits()throws {
       let apps=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent();let raw=try JSONSerialization.jsonObject(with:Data(contentsOf:apps.appendingPathComponent("simple-contract/snippet-derived-cases.json"))) as! [String:Any];let program=try readSnippetTransform((raw["programs"] as! [String:Any])["upper"]!)
       let fields=[SnippetField(index:1,from:0,to:3,choices:[],id:0),SnippetField(index:1,from:4,to:7,choices:[],id:1,transform:program),SnippetField(index:0,from:7,to:7,choices:[],id:2)]

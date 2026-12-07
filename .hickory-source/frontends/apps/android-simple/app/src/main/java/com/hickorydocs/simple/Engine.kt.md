@@ -2777,11 +2777,11 @@ the completion format on its first reply.
     suspend fun accept(item:NativeLanguageCompletion,resolution:(suspend (JSONObject)->JSONObject)?=null):Boolean =
         accept(item,resolution,null)
 
-    suspend fun accept(item: NativeLanguageCompletion, insertAtCaret: Boolean): Boolean =
-        accept(item, null, null, insertAtCaret)
+    suspend fun accept(item: NativeLanguageCompletion, insertAtCaret: Boolean, punctuation: String? = null): Boolean =
+        accept(item, null, null, insertAtCaret, punctuation)
 
     internal suspend fun accept(item:NativeLanguageCompletion,resolution:(suspend (JSONObject)->JSONObject)?,
-                                query:(suspend (Int)->List<JSONObject>)?,insertAtCaret:Boolean=false):Boolean {
+                                query:(suspend (Int)->List<JSONObject>)?,insertAtCaret:Boolean=false,punctuation:String?=null):Boolean {
         if(!canAcceptCompletion(item)){completionNotice="Suggestion is out of date. Request completions again.";return false}
         val original=item.original
         if(original==null){
@@ -2816,7 +2816,7 @@ the completion format on its first reply.
             if(acceptingCompletion!=requestID)return false
             check(current()){"Source, cursor or provider changed. Request completions again."}
             val contextNotice=snippetContextNotice(resolved)
-            val initialDraft=planCompletion(uri,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved),insertAtCaret)
+            val initialDraft=planCompletion(uri,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved),insertAtCaret,punctuation)
             val draft=buffer.snippets.prepareCompletion(initialDraft)
             val edits=draft.plan.patches.firstOrNull()?.edits.orEmpty().map{NativeSourceEdit(it.from,it.to,it.text)}
             val snippetBefore=buffer.snippets.captureBefore(draft.before,buffer.state.selection,true)!!;val snippetRecord=buffer.snippets.recordSerial

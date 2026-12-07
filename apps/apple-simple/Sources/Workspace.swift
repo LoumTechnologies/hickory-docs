@@ -136,6 +136,8 @@ struct StartupSourceObservation {
     @ObservationIgnored var renderOccurrences: (([NativeOccurrence]) -> Void)?
     #if os(iOS)
     @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
+    @ObservationIgnored var mobileCompletionInput: ((String, NSRange) -> String?)?
+    @ObservationIgnored var mobileCompletionInputOwner: UUID?
     var mobileCompletionRequest = UUID()
     #endif
     @ObservationIgnored var canUndoSource:(()->Bool)?

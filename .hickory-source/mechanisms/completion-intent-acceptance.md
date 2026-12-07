@@ -128,7 +128,10 @@ import AppKit
         var queries: [[String: Any]] = []
         let popup = MacCaretLanguage(buffer: buffer, input: editor.text, scroll: editor.scroll, fetch: { params in
             queries.append(params)
-            return ["items": ["__doc__", "name", "price_cents"].map { ["label": $0] }]
+            return ["items": [
+                ["label": "__doc__"], ["label": "name"],
+                ["label": "price_cents", "commitCharacters": ["."]],
+            ]]
         })
         func event(_ value: String, _ code: UInt16) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -166,6 +169,18 @@ import AppKit
         await settle { popup.offers.count == 1 }
         XCTAssertEqual(popup.offers.map(\.label), ["price_cents"])
         XCTAssertNil(queries.last?["context"])
+        let draft = (source as NSString).replacingCharacters(in: caret, with: ".p")
+        let accepted = (source as NSString).replacingCharacters(in: caret, with: ".price_cents.")
+        XCTAssertTrue(popup.route(try event(".", 47)))
+        await settle { buffer.text == accepted }
+        XCTAssertEqual(buffer.text, accepted)
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: caret.location + 13, length: 0))
+        XCTAssertEqual(editor.scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.firstResponder === editor.text)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, draft)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertEqual(buffer.text, accepted)
         editor.text.setSelectedRange(NSRange(location: 0, length: 0))
         XCTAssertTrue(popup.offers.isEmpty)
         XCTAssertEqual(buffer.base, source)

@@ -9,7 +9,7 @@ func completionInsertion(_ item:[String:Any])throws->String {
     if let raw=item["insertText"]{guard let text=raw as? String else{throw EngineError(message:"Missing completion insertion text")};return text}
     return label
 }
-func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false)throws->CompletionDraft {
+func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false,punctuation:String?=nil)throws->CompletionDraft {
     let source=snapshot.text
     guard snapshot.writable else{throw EngineError(message:"Completion source is generated, read-only or saving")}
     guard let path=SemanticLocation(uri:uri,line:0,character:0).path else{throw EngineError(message:"Unsupported completion source identity")}
@@ -18,7 +18,7 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
     if let raw=item["insertTextFormat"]{guard let value=sourceChangeInteger(raw),(value==1 || value==2) else{throw EngineError(message:"Unsupported completion insertion format")};format=value}else{format=1}
     let rawText=try completionInsertion(item)
     guard format != 2 || expansion != nil else{throw EngineError(message:"Snippet expansion unavailable; no edits were applied.")}
-    let inserted=format==2 ? expansion! : CompletionExpansion(text:rawText)
+    var inserted=format==2 ? expansion! : CompletionExpansion(text:rawText)
     func validateOffset(_ text:String,_ offset:Int)throws {
         guard offset>=0,offset<=text.utf16.count else{throw EngineError(message:"Invalid completion selection")}
         _ = try sourceChangeOffset(text,languagePosition(text,offset))
@@ -31,6 +31,28 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
         guard let range=(edit["range"] ?? (insertAtCaret ? edit["insert"] ?? edit["replace"] : edit["replace"])) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
         from=try sourceChangeOffset(source,range["start"]);to=try sourceChangeOffset(source,range["end"])
         guard from<=to else{throw EngineError(message:"Completion range runs backwards")}
+    }
+    if let punctuation {
+        let text = inserted.text as NSString
+        let width = punctuation.utf16.count
+        let selected = inserted.selection
+        let beforeField = selected.map { range in
+            range.from >= width && range.from <= text.length &&
+                text.substring(with: NSRange(location: range.from - width, length: width)) == punctuation
+        } ?? false
+        if !inserted.text.hasSuffix(punctuation), !beforeField,
+           !(source as NSString).substring(from: to).hasPrefix(punctuation) {
+            inserted.text += punctuation
+            let end = inserted.text.utf16.count
+            if selected?.from == text.length && selected?.to == text.length {
+                inserted.selection = CompletionSelection(from: end, to: end)
+            }
+            for index in inserted.fields.indices where inserted.fields[index].index == 0 &&
+                inserted.fields[index].from == text.length && inserted.fields[index].to == text.length {
+                inserted.fields[index].from = end
+                inserted.fields[index].to = end
+            }
+        }
     }
     var additions:[SourceReplacement]=[]
     if let raw=item["additionalTextEdits"] {

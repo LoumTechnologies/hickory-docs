@@ -14,17 +14,31 @@ export function completionInsertion(item:unknown):string {
  const text=edit?edit.newText:value.insertText??value.label;
  if(typeof text!=='string')throw new Error('Missing completion insertion text');return text;
 }
-export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false):CompletionDraft {
+export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false,punctuation?:string):CompletionDraft {
  const source=snapshot.text;if(!snapshot.writable)throw new Error("Completion source is generated, read-only or saving");
  const value=item as Record<string,unknown>|null,path=semanticPath(uri);if(!path||!value||typeof value!=='object')throw new Error('Unsupported completion source identity');
  if(value.command!==undefined&&value.command!==null)throw new Error('This completion requires a provider command; no edits were applied.');
  const format=value.insertTextFormat===undefined?1:value.insertTextFormat;if(format!==1&&format!==2)throw new Error('Unsupported completion insertion format');
  const rawText=completionInsertion(value);if(format===2&&!expansion)throw new Error('Snippet expansion unavailable; no edits were applied.');
- const inserted=format===2?expansion!:{text:rawText};
+ let inserted: CompletionExpansion = format === 2 ? expansion! : { text: rawText };
  const validateOffset=(text:string,offset:number)=>{if(!Number.isSafeInteger(offset)||offset<0||offset>text.length)throw new Error('Invalid completion selection');sourceChangeOffset(text,utf16ToPosition(text,offset));};
  validateOffset(source,from);validateOffset(source,to);if(from>to)throw new Error('Completion fallback runs backwards');
  const edit=value.textEdit as Record<string,unknown>|undefined;
  if(edit){if(edit.range!==undefined&&(edit.insert!==undefined||edit.replace!==undefined))throw new Error("Ambiguous completion edit");const range=(edit.range ?? (insertAtCaret ? edit.insert ?? edit.replace : edit.replace)) as {start?:unknown;end?:unknown}|undefined;if(!range)throw new Error('Missing completion range');from=sourceChangeOffset(source,range.start);to=sourceChangeOffset(source,range.end);if(from>to)throw new Error('Completion range runs backwards');}
+ if (punctuation) {
+  const { text, selection } = inserted;
+  const beforeField = selection && selection.from >= punctuation.length &&
+   text.slice(selection.from - punctuation.length, selection.from) === punctuation;
+  if (!text.endsWith(punctuation) && !beforeField && !source.startsWith(punctuation, to)) {
+   const end = text.length + punctuation.length;
+   inserted = {
+    ...inserted, text: text + punctuation,
+    selection: selection?.from === text.length && selection.to === text.length ? { from: end, to: end } : selection,
+    fields: inserted.fields?.map(field => field.index === 0 && field.from === text.length && field.to === text.length
+     ? { ...field, from: end, to: end } : field),
+   };
+  }
+ }
  let additions:SourceReplacement[]=[];
  if(value.additionalTextEdits!==undefined){if(!Array.isArray(value.additionalTextEdits))throw new Error('Malformed additional completion edits');
   additions=value.additionalTextEdits.map(raw=>{const edit=raw as {range?:{start?:unknown;end?:unknown};newText?:unknown}|null;if(!edit?.range||typeof edit.newText!=='string')throw new Error('Malformed additional completion edit');const change={from:sourceChangeOffset(source,edit.range.start),to:sourceChangeOffset(source,edit.range.end),text:edit.newText};if(change.from>change.to)throw new Error('Additional completion edit runs backwards');return change;});
