@@ -437,7 +437,7 @@ import {browserProposalPorts,prepareRecordedPatch,proposalEditorContext,type Rec
 import {WorkspaceChangeHistory,invertChangePlan} from './ChangePlan';
 import {captureDraftHistory,applyWorkspacePlan} from './WorkspaceChanges';
 const proposalViews=vi.hoisted(()=>new Map<unknown,{view:EditorView}>());
-vi.mock('./Document',()=>({editorForBuffer:(buffer:unknown)=>proposalViews.get(buffer)}));
+vi.mock('./Document',()=>({editorForBuffer:(buffer:unknown)=>proposalViews.get(buffer),hasDesktopSource:()=>false,rustSourceCanAcceptDraft:()=>true}));
 afterEach(()=>{for(const {view} of proposalViews.values())view.destroy();proposalViews.clear();document.body.replaceChildren();});
 async function callerProposal(){const value=material();value.origin_authority='caller-provided intention; not an agent attestation';return verifyProposal(await envelope(value),scope);}
 async function managedProposal(buffer:Buffer){const value=material();value.intention.editor_snapshot={live:false,buffers:[{id:resourceBufferId(buffer),path:buffer.file.path,source_hash:await proposalHash(buffer.text),save_guard:buffer.saveGuard??null,source_revision:String(buffer.sourceRevision)}]};return verifyProposal(await envelope(value),scope);}

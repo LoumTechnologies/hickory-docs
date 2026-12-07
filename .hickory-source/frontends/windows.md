@@ -735,6 +735,7 @@ internal sealed class NativeSourceBridge
         public long LanguageRevision { get; set; } = -1;
         public long ViewRevision { get; set; } = -1;
         public HickoryEditor.WorkspaceView? LastView { get; set; }
+        public Rectangle Occlusion { get; set; }
         public int LanguageSequence { get; set; }
         public bool LanguageQueued { get; set; }
         public bool OfferRequested { get; set; }
@@ -809,11 +810,19 @@ internal sealed class NativeSourceBridge
                 break;
             case "place":
                 Place(pane.Editor, message);
+                UpdateOcclusion(pane);
                 PlaceCaretPopup(pane);
                 if (pane.Room is null) QueueCaret(message.Id, pane);
                 break;
+            case "occlude":
+                pane.Occlusion = PixelBounds(message);
+                UpdateOcclusion(pane);
+                break;
             case "reveal":
                 Reply(message, RevealWorkspaceSelection(message, pane));
+                break;
+            case "applyReviewedDraft":
+                Reply(message, ApplyReviewedDraft(message, pane));
                 break;
             case "readOnly":
                 if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
@@ -1286,6 +1295,27 @@ internal sealed class NativeSourceBridge
         return ApplyCaretEdits(request.Id, pane, request.Revision, edits, request.Caret, fields: fields);
     }
 
+    private bool ApplyReviewedDraft(Request request, Pane pane)
+    {
+        if (pane.Room is not null || request.Revision != pane.DeliveredRevision ||
+            !pane.Editor.Visible || request.Text is not { } text) return false;
+        CompletionEdit[]? edits;
+        try
+        {
+            using var payload = JsonDocument.Parse(text);
+            if (payload.RootElement.ValueKind != JsonValueKind.Object ||
+                !payload.RootElement.TryGetProperty("edits", out var rows)) return false;
+            edits = rows.Deserialize<CompletionEdit[]>(Json);
+        }
+        catch (JsonException) { return false; }
+        if (edits is not { Length: > 0 and <= 10_000 } || edits.Any(edit => edit?.Text is null) ||
+            !pane.Editor.ApplyReviewedWorkspaceSource(request.Revision, request.Anchor, request.Caret,
+                edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray())) return false;
+        DismissCaret(request.Id, pane);
+        QueueCaret(request.Id, pane);
+        return true;
+    }
+
     private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "",
         WorkspaceLinkedField[]? fields = null)
     {
@@ -1312,6 +1342,12 @@ internal sealed class NativeSourceBridge
 
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
     {
+        if (keys == (Keys.Control | Keys.OemPeriod))
+        {
+            if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
+            ReportCaret(id, pane, "quickFix");
+            return true;
+        }
         if (keys == (Keys.Control | Keys.Alt | Keys.Left) || keys == (Keys.Control | Keys.Alt | Keys.Right))
         {
             if (pane.Editor.ReadWorkspaceView() is null) return false;
@@ -1410,19 +1446,43 @@ internal sealed class NativeSourceBridge
         pane.Editor.Dispose();
     }
 
-    private void Place(HickoryEditor editor, Request message)
+    private Rectangle PixelBounds(Request message)
     {
-        if (!double.IsFinite(message.Scale) || message.Scale is < 0.25 or > 8) return;
+        if (!double.IsFinite(message.Scale) || message.Scale is < 0.25 or > 8) return Rectangle.Empty;
         int Pixel(double value, int limit) => (int)Math.Clamp(Math.Round(value * message.Scale), 0, limit);
         var size = view.ClientSize;
         var left = Pixel(message.X, size.Width);
         var top = Pixel(message.Y, size.Height);
         var right = Pixel((double)message.X + message.Width, size.Width);
         var bottom = Pixel((double)message.Y + message.Height, size.Height);
-        editor.Visible = right > left && bottom > top;
+        return Rectangle.FromLTRB(left, top, right, bottom);
+    }
+
+    private void Place(HickoryEditor editor, Request message)
+    {
+        var bounds = PixelBounds(message);
+        editor.Visible = bounds.Width > 0 && bounds.Height > 0;
         if (!editor.Visible) return;
-        editor.Bounds = new Rectangle(view.Left + left, view.Top + top, right - left, bottom - top);
+        bounds.Offset(view.Location);
+        editor.Bounds = bounds;
         editor.BringToFront();
+    }
+
+    private void UpdateOcclusion(Pane pane)
+    {
+        var occlusion = pane.Occlusion;
+        var editor = pane.Editor;
+        var previous = editor.Region;
+        if (occlusion.Width <= 0 || occlusion.Height <= 0)
+            editor.Region = null;
+        else
+        {
+            occlusion.Offset(view.Left - editor.Left, view.Top - editor.Top);
+            var visible = new Region(editor.ClientRectangle);
+            visible.Exclude(occlusion);
+            editor.Region = visible;
+        }
+        previous?.Dispose();
     }
 
     public bool SaveFocusedPane(Keys keys)
@@ -1512,7 +1572,9 @@ internal sealed class NativeSourceBridge
             decideRoomAdmission: (id, admission, allow) => send('admitRoom', id, {admission, allow}),
             replacePane: (id, revision, text, caret, done) => send('replace', id, {revision, text, caret}, done),
             placePane: (id, x, y, width, height) => send('place', id, {x, y, width, height, scale: devicePixelRatio}),
+            occludePane: (id, x, y, width, height) => send('occlude', id, {x, y, width, height, scale: devicePixelRatio}),
             revealPane: (id, revision, anchor, caret, text, done) => send('reveal', id, {revision, anchor, caret, text}, done),
+            applyReviewedDraft: (id, revision, anchor, caret, text, done) => send('applyReviewedDraft', id, {revision, anchor, caret, text}, done),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),

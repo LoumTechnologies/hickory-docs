@@ -81,6 +81,8 @@ public:
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
         const std::vector<HickEditorLinkedField>& fields = {});
+    bool applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selection,
+        const std::vector<SourceReplacement>& edits, Selection after);
 
     struct SourceStyle {
         HickEditorRange range;
@@ -250,6 +252,8 @@ private:
     bool replaceAll(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges, const QString& text);
     bool splitsCrlf(std::size_t offset) const;
     bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
+    bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+        const std::vector<HickEditorLinkedField>& fields);
     bool linkedContains(HickEditorRange range) const;
     bool linkedKey(const QKeyEvent& event, bool pressed);
     bool editLinked(HickEditorRange range, const QString& text, Selection before, bool deferProjection);
@@ -3589,15 +3593,30 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
     const auto current = workspaceCaret();
     if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
         !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
-    const auto before = selection();
-    BatchEdit batch{{}, {}, before, {selected, selected}};
+    return applyWorkspaceBatch(edits, {selected, selected}, fields);
+}
+
+// A review panel owns focus while applying. Validate the current native view
+// and source without focusing the editor, then use its ordinary batch history.
+bool Editor::applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selected,
+                                          const std::vector<SourceReplacement>& edits, Selection after) {
+    const auto view = workspaceView();
+    if (!view || view->selection.anchor != selected.anchor || view->selection.caret != selected.caret ||
+        control_->isReadOnly() || !workspaceEdit_ || edits.empty() ||
+        !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    return applyWorkspaceBatch(edits, after, {});
+}
+
+bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+                                 const std::vector<HickEditorLinkedField>& fields) {
+    BatchEdit batch{{}, {}, selection(), after};
     batch.linkedBefore = linked_;
     if (!fields.empty()) {
         const HickEditorLinkedField* first = nullptr;
         for (const auto& field : fields) {
             if (field.index && (!first || field.index < first->index)) first = &field;
         }
-        if (!first || first->to != selected) return false;
+        if (!first || first->to != after.caret) return false;
         batch.after.anchor = first->from;
         batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index});
     }
@@ -3610,18 +3629,21 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
         if (!old) return false;
         const auto start = std::size_t(std::int64_t(from) + delta);
         const auto end = start + std::size_t(edit.text.size());
-        if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
-            !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
-        if (start < selected && selected < end) {
-            const auto at = qsizetype(selected - start);
-            if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+        for (const auto selected : {batch.after.anchor, batch.after.caret}) {
+            if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
+                !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
+            if (start < selected && selected < end) {
+                const auto at = qsizetype(selected - start);
+                if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+            }
         }
         batch.forward.push_back(edit);
         batch.inverse.push_back({{start, end}, *old});
         through = to;
         delta = std::int64_t(end) - std::int64_t(to);
     }
-    if (selected >= std::size_t(std::int64_t(through) + delta)) {
+    for (const auto selected : {batch.after.anchor, batch.after.caret}) {
+        if (selected < std::size_t(std::int64_t(through) + delta)) continue;
         const auto at = std::size_t(std::int64_t(selected) - delta);
         if (!read({at, at})) return false;
     }
@@ -3635,7 +3657,7 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
     QScopedValueRollback guard(installing_, true);
     if (!writeBatch(batch.forward, batch.after, batch.linkedAfter)) return false;
     linked_ = batch.linkedAfter;
-    const auto after = batch.after;
+    after = batch.after;
     appendHistory(std::move(batch));
     installNearSelection(after);
     return true;
@@ -4718,6 +4740,37 @@ void verifyWorkspaceLinkedFields() {
     require(QTest::qWaitFor([&] { return reported.size() == 6; }) && reported[3].batch.size() == 2 &&
             reported[3].caret == 7, "The workspace did not receive one native mirror batch.");
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
+}
+
+// The web review owns focus when Apply is pressed. Native admission
+// still compares the actual selection, permission and source snapshot.
+void verifyReviewedWorkspaceDraft() {
+    Editor editor("abc\r\ndef\n");
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    const auto original = editor.captureSource();
+    require(editor.onWorkspaceEdit([](Editor::WorkspaceEdit) {}) &&
+            editor.revealWorkspaceSelection(original.get(), {2, 1}), "Could not prepare a native review selection.");
+    input->clearFocus();
+    require(!editor.workspaceCaret(), "The review test still has a focused caret.");
+    const std::vector<Editor::SourceReplacement> edits{{{0, 1}, QStringLiteral("A+")}};
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {1, 1}, edits, {3, 2}),
+            "A reviewed edit accepted a changed selection.");
+    input->setReadOnly(true);
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {2, 1}, edits, {3, 2}),
+            "A reviewed edit accepted read-only source.");
+    input->setReadOnly(false);
+    require(editor.applyReviewedWorkspaceSource(original.get(), {2, 1}, edits, {3, 2}) &&
+            editor.readLine(0) == QStringLiteral("A+bc\r\n") &&
+            editor.sourceSelection().anchor == 3 && editor.sourceSelection().caret == 2,
+            "The reviewed edit did not preserve the reverse source selection.");
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {3, 2}, edits, {4, 3}),
+            "A reviewed edit accepted the prior source revision.");
+    require(editor.undo() && editor.readLine(0) == QStringLiteral("abc\r\n") &&
+            editor.sourceSelection().anchor == 2 && editor.sourceSelection().caret == 1,
+            "The reviewed batch could not be undone through native history.");
+    std::puts("Verified Qt reviewed draft admission and native history without editor focus.");
 }
 
 // Read the blank part of the native viewport so a passing test requires
@@ -8718,6 +8771,7 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();
+            verifyReviewedWorkspaceDraft();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {

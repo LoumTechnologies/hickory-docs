@@ -98,6 +98,18 @@ export function sourceInlayViewport(source: string) {
 
 export type SourceDiagnosticMark = { from: number; to: number; severity: number; message: string };
 
+export function sourceDiagnosticAt(source: string, diagnostics: LspDiagnostic[], publicationSource: string | undefined, at: number) {
+  const offset = sourcePositionReader(source);
+  let chosen: LspDiagnostic | undefined;
+  for (const diagnostic of diagnostics.slice(0, 4096)) {
+    if ((diagnosticBoundSource(diagnostic) ?? publicationSource) !== source || !diagnostic.range?.start || !diagnostic.range.end) continue;
+    const from = offset(diagnostic.range.start), to = offset(diagnostic.range.end);
+    if (from === undefined || to === undefined || to < from || at < from || at > to) continue;
+    if (!chosen || (diagnostic.severity ?? 1) < (chosen.severity ?? 1)) chosen = diagnostic;
+  }
+  return chosen;
+}
+
 export function sourceDiagnosticMarks(source: string, diagnostics: LspDiagnostic[], publicationSource?: string): SourceDiagnosticMark[] {
   const current = diagnostics.slice(0, 4096).filter(diagnostic =>
     (diagnosticBoundSource(diagnostic) ?? publicationSource) === source);

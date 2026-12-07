@@ -3091,15 +3091,30 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
     const auto current = workspaceCaret();
     if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
         !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
-    const auto before = selection();
-    BatchEdit batch{{}, {}, before, {selected, selected}};
+    return applyWorkspaceBatch(edits, {selected, selected}, fields);
+}
+
+// A review panel owns focus while applying. Validate the current native view
+// and source without focusing the editor, then use its ordinary batch history.
+bool Editor::applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selected,
+                                          const std::vector<SourceReplacement>& edits, Selection after) {
+    const auto view = workspaceView();
+    if (!view || view->selection.anchor != selected.anchor || view->selection.caret != selected.caret ||
+        control_->isReadOnly() || !workspaceEdit_ || edits.empty() ||
+        !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
+    return applyWorkspaceBatch(edits, after, {});
+}
+
+bool Editor::applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+                                 const std::vector<HickEditorLinkedField>& fields) {
+    BatchEdit batch{{}, {}, selection(), after};
     batch.linkedBefore = linked_;
     if (!fields.empty()) {
         const HickEditorLinkedField* first = nullptr;
         for (const auto& field : fields) {
             if (field.index && (!first || field.index < first->index)) first = &field;
         }
-        if (!first || first->to != selected) return false;
+        if (!first || first->to != after.caret) return false;
         batch.after.anchor = first->from;
         batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index});
     }
@@ -3112,18 +3127,21 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
         if (!old) return false;
         const auto start = std::size_t(std::int64_t(from) + delta);
         const auto end = start + std::size_t(edit.text.size());
-        if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
-            !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
-        if (start < selected && selected < end) {
-            const auto at = qsizetype(selected - start);
-            if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+        for (const auto selected : {batch.after.anchor, batch.after.caret}) {
+            if (selected < start && selected >= std::size_t(std::int64_t(through) + delta) &&
+                !read({std::size_t(std::int64_t(selected) - delta), std::size_t(std::int64_t(selected) - delta)})) return false;
+            if (start < selected && selected < end) {
+                const auto at = qsizetype(selected - start);
+                if (edit.text.at(at - 1).isHighSurrogate() && edit.text.at(at).isLowSurrogate()) return false;
+            }
         }
         batch.forward.push_back(edit);
         batch.inverse.push_back({{start, end}, *old});
         through = to;
         delta = std::int64_t(end) - std::int64_t(to);
     }
-    if (selected >= std::size_t(std::int64_t(through) + delta)) {
+    for (const auto selected : {batch.after.anchor, batch.after.caret}) {
+        if (selected < std::size_t(std::int64_t(through) + delta)) continue;
         const auto at = std::size_t(std::int64_t(selected) - delta);
         if (!read({at, at})) return false;
     }
@@ -3137,7 +3155,7 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
     QScopedValueRollback guard(installing_, true);
     if (!writeBatch(batch.forward, batch.after, batch.linkedAfter)) return false;
     linked_ = batch.linkedAfter;
-    const auto after = batch.after;
+    after = batch.after;
     appendHistory(std::move(batch));
     installNearSelection(after);
     return true;

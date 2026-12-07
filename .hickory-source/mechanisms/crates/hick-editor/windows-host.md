@@ -1589,6 +1589,16 @@ public sealed class HickoryEditor : UserControl
         return true;
     }
 
+    /// <summary>Apply reviewed source with the preview holding focus and preserve native draft history.</summary>
+    public bool ApplyReviewedWorkspaceSource(long revision, long anchor, long caret, IReadOnlyList<ReplicaSourceEdit> edits)
+    {
+        if (revision != WorkspaceRevision || ReadWorkspaceView() is not { } view || view.Anchor != anchor ||
+            view.Caret != caret || input.ReadOnly || buffer.IsReplica || edits.Count is 0 or > EditorBuffer.Snapshot.MatchLimit)
+            return false;
+        var batch = ReplacementBatch.Prepare(snapshot, edits);
+        return batch is not null && ApplyReplacementBatch(snapshot, batch);
+    }
+
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
     public void QueueWorkspaceSave(Action save)
     {

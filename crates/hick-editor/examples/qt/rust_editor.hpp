@@ -66,6 +66,8 @@ public:
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
         const std::vector<SourceReplacement>& edits, std::size_t selected,
         const std::vector<HickEditorLinkedField>& fields = {});
+    bool applyReviewedWorkspaceSource(const HickEditorSnapshot* expected, Selection selection,
+        const std::vector<SourceReplacement>& edits, Selection after);
 
     struct SourceStyle {
         HickEditorRange range;
@@ -235,6 +237,8 @@ private:
     bool replaceAll(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges, const QString& text);
     bool splitsCrlf(std::size_t offset) const;
     bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
+    bool applyWorkspaceBatch(const std::vector<SourceReplacement>& edits, Selection after,
+        const std::vector<HickEditorLinkedField>& fields);
     bool linkedContains(HickEditorRange range) const;
     bool linkedKey(const QKeyEvent& event, bool pressed);
     bool editLinked(HickEditorRange range, const QString& text, Selection before, bool deferProjection);

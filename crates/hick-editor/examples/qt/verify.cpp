@@ -156,6 +156,37 @@ void verifyWorkspaceLinkedFields() {
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
 }
 
+// The web review owns focus when Apply is pressed. Native admission
+// still compares the actual selection, permission and source snapshot.
+void verifyReviewedWorkspaceDraft() {
+    Editor editor("abc\r\ndef\n");
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    const auto original = editor.captureSource();
+    require(editor.onWorkspaceEdit([](Editor::WorkspaceEdit) {}) &&
+            editor.revealWorkspaceSelection(original.get(), {2, 1}), "Could not prepare a native review selection.");
+    input->clearFocus();
+    require(!editor.workspaceCaret(), "The review test still has a focused caret.");
+    const std::vector<Editor::SourceReplacement> edits{{{0, 1}, QStringLiteral("A+")}};
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {1, 1}, edits, {3, 2}),
+            "A reviewed edit accepted a changed selection.");
+    input->setReadOnly(true);
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {2, 1}, edits, {3, 2}),
+            "A reviewed edit accepted read-only source.");
+    input->setReadOnly(false);
+    require(editor.applyReviewedWorkspaceSource(original.get(), {2, 1}, edits, {3, 2}) &&
+            editor.readLine(0) == QStringLiteral("A+bc\r\n") &&
+            editor.sourceSelection().anchor == 3 && editor.sourceSelection().caret == 2,
+            "The reviewed edit did not preserve the reverse source selection.");
+    require(!editor.applyReviewedWorkspaceSource(original.get(), {3, 2}, edits, {4, 3}),
+            "A reviewed edit accepted the prior source revision.");
+    require(editor.undo() && editor.readLine(0) == QStringLiteral("abc\r\n") &&
+            editor.sourceSelection().anchor == 2 && editor.sourceSelection().caret == 1,
+            "The reviewed batch could not be undone through native history.");
+    std::puts("Verified Qt reviewed draft admission and native history without editor focus.");
+}
+
 // Read the blank part of the native viewport so a passing test requires
 // painted pixels and cannot succeed solely by storing an annotation.
 void verifyWorkspaceInlayHints() {
@@ -3485,6 +3516,7 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
             verifyWorkspaceLinkedFields();
+            verifyReviewedWorkspaceDraft();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {

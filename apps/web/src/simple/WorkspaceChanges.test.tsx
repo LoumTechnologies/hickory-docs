@@ -10,7 +10,7 @@ import {WorkspaceChangeHistory} from './ChangePlan';
 import {requestContextualAction,requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
 const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
 vi.mock('../api/client',()=>({api:{},request:(...args:unknown[])=>mocks.request(...args)}));
-vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true}));
+vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true,hasDesktopSource:()=>false}));
 vi.mock('./WorkspaceLanguages',()=>({useWorkspaceLanguageLookup:()=>mocks.lookup,useWorkspaceOutlineReader:()=>mocks.outline,useWorkspaceSourcePreparation:()=>mocks.preparation}));
 let view:EditorView|undefined;
 afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();});

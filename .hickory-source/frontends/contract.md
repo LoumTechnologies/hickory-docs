@@ -6104,7 +6104,7 @@ the current draft. Hovering the range opens a native tooltip with provider text.
 Diagnostics and caret marks share the viewport. A source change retires the
 old ranges and tooltip, and a late unbound publication leaves the last proven
 report for the current draft intact. Unbound diagnostic text remains readable
-in Problems. Quick Fix review still needs a desktop selection and draft guard.
+in Problems.
 
 In mounted KDE, basedpyright underlined the type error at UTF-16 range
 `[14,21)` and hovering the underlined string showed the provider's message.
@@ -6119,6 +6119,27 @@ preedit and retirement on source replacement. A browser projection test checks a
 current per-diagnostic source identity, a conflicting identity and boundaries
 within a surrogate pair or CRLF. The WinForms build checks the bridge and
 RichEdit code paths. Live WinForms painting and hover remain unverified.
+
+### Native desktop Quick Fix review
+
+On a current diagnostic, **Ctrl+.** opens the workspace action review in KDE
+and WinForms. The provider receives the original diagnostic and its range.
+The native source pane keeps its layout and exposes the portion covered by the
+floating review panel to the web controls. Apply rechecks the native source
+revision, selection, write permission and composition state. The workspace
+records history after the native batch and its acknowledgement both arrive.
+Plans that span a mounted native source and other files keep their complete
+preview while coordinated native application remains unavailable.
+
+In mounted KDE, clangd's `insert ';'` Quick Fix added the semicolon at UTF-16
+offset 26. Workspace Undo removed it and Redo restored it through the same
+native editor. A second Apply was held while native input added a comment.
+The native bridge refused the released batch and kept the newer draft. The
+editor kept the same bounds, and the saved file stayed unchanged. See
+`target/issue137-native-quickfix/receipt.json`. The focused Qt control test
+checks an unfocused Apply, reversed selection, read-only and obsolete source
+refusals, and native Undo. The WinForms build passed. Live Windows Quick Fix
+and other provider refactoring replays remain unverified.
 
 ### Provider commit punctuation
 

@@ -91,7 +91,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceDiagnosticMarks, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation, type SourceDiagnosticMark } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceDiagnosticAt, sourceDiagnosticMarks, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation, type SourceDiagnosticMark } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -486,6 +486,15 @@ export function restoreSourceNavigationView(buffer: Buffer, saved: SourceNavigat
 }
 
 export function captureRustSourceSelection(buffer: Buffer) {
+  const desktop = desktopSources.get(buffer), reading = desktop?.view;
+  if (desktop && reading) {
+    const { anchor, caret } = reading, interaction = desktop.interaction, revision = buffer.sourceRevision;
+    return {
+      from: Math.min(anchor, caret), to: Math.max(anchor, caret), head: caret,
+      current: () => desktopSources.get(buffer) === desktop && !!desktop.view &&
+        desktop.interaction === interaction && buffer.sourceRevision === revision,
+    };
+  }
   const pane = currentRustSource(buffer);
   if (!pane || pane.surface.isComposing()) return;
   const { surface } = pane;
@@ -502,8 +511,17 @@ export function captureRustSourceSelection(buffer: Buffer) {
 }
 
 export function rustSourceCanAcceptDraft(buffer: Buffer) {
+  if (buffer.liveRoom) return false;
+  const desktop = desktopSources.get(buffer);
+  if (desktop) return !!desktop.view;
   const pane = activeRustSources.get(buffer);
-  return !pane || currentRustSource(buffer) === pane && !pane.surface.isComposing() && !buffer.liveRoom;
+  return !pane || currentRustSource(buffer) === pane && !pane.surface.isComposing();
+}
+
+export function hasDesktopSource(buffer: Buffer): boolean { return desktopSources.has(buffer); }
+
+export function applyDesktopReviewedDraft(buffer: Buffer, patch: SourcePatch): Promise<boolean> | undefined {
+  return desktopSources.get(buffer)?.apply(patch);
 }
 
 export function sourceEditorActivity(buffer: Buffer): { readonly interaction: number } | undefined {
@@ -1422,7 +1440,7 @@ native pane acknowledges the restored view.
 
 <ui:copy id="simple-browser-rust-source">
 import type { EditorBuffer, EditorDocument, EditorSnapshot, SourceReplacement, Span } from "../../examples/rust-editor/buffer";
-import { sourceChangeOffset } from "./ChangePlan";
+import { sourceChangeOffset, type SourcePatch } from "./ChangePlan";
 
 type RustSourceHost = typeof import("../../examples/rust-editor/Editor");
 type OpenRustSource = Awaited<ReturnType<typeof import("../../examples/rust-editor/buffer").loadEditor>>;
@@ -1553,7 +1571,10 @@ type DesktopSourceBridge = {
   openPane(id: string, source: string, caret: number, readOnly: boolean, markdown: boolean, done: (accepted: boolean) => void): void;
   replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
   placePane(id: string, x: number, y: number, width: number, height: number): void;
+  occludePane?(id: string, x: number, y: number, width: number, height: number): void;
   revealPane?(id: string, revision: number, anchor: number, caret: number, viewport: string,
+    done: (accepted: boolean) => void): void;
+  applyReviewedDraft?(id: string, revision: number, anchor: number, caret: number, edits: string,
     done: (accepted: boolean) => void): void;
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
@@ -1584,6 +1605,7 @@ type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
+  apply(patch: SourcePatch): Promise<boolean>;
 };
 const desktopSources = new WeakMap<Buffer, DesktopSource>();
 const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
@@ -1791,9 +1813,17 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       let pending = false;
       let conflict = false;
       let opened = false;
+      type DesktopReview = { revision: number; after: string; accepted: boolean; observed: boolean; resolve: (accepted: boolean) => void };
+      let review: DesktopReview | undefined;
+      const finishReview = (accepted: boolean) => {
+        const pendingReview = review;
+        review = undefined;
+        pendingReview?.resolve(accepted);
+      };
       const allowed = () => !buffer.readonly && !buffer.resourceDeleted && !buffer.liveRoom
         && lease.current?.() !== false;
       const stop = () => {
+        finishReview(false);
         conflict = true;
         bridge.setReadOnly(id, true);
         setState("conflict");
@@ -1884,6 +1914,13 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         text = next;
         buffer.caretOffset = selection;
         buffer.edit(text);
+        if (review?.revision === base) {
+          if (review.after !== next) finishReview(false);
+          else {
+            review.observed = true;
+            if (review.accepted) finishReview(true);
+          }
+        }
       };
       const selected = (pane: string, base: number, anchor: number, caret: number) => {
         if (disposed || conflict || pending || pane !== id || lease.current?.() === false) return;
@@ -1901,6 +1938,33 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
             const expected = revision;
             bridge.revealPane(id, revision, anchor, caret, viewport ? JSON.stringify(viewport) : "",
               accepted => resolve(accepted && expected === revision && readable()));
+          });
+        },
+        apply(patch) {
+          return new Promise(resolve => {
+            const view = desktop.view;
+            if (!view || !allowed() || buffer.saving || review || !bridge.applyReviewedDraft ||
+                patch.path !== buffer.file.path || patch.before !== text || !patch.edits.length) { resolve(false); return; }
+            const map = (at: number) => {
+              let shift = 0;
+              for (const edit of patch.edits) {
+                if (at <= edit.from) break;
+                if (at < edit.to) return edit.from + shift + edit.text.length;
+                shift += edit.text.length - (edit.to - edit.from);
+              }
+              return at + shift;
+            };
+            const transaction: DesktopReview = { revision, after: patch.after, accepted: false, observed: false, resolve };
+            review = transaction;
+            bridge.applyReviewedDraft(id, revision, view.anchor, view.caret,
+              JSON.stringify({ edits: patch.edits, anchor: map(view.anchor), caret: map(view.caret) }), accepted => {
+                if (review !== transaction) return;
+                if (!accepted) finishReview(false);
+                else {
+                  transaction.accepted = true;
+                  if (transaction.observed) finishReview(true);
+                }
+              });
           });
         },
       };
@@ -1946,6 +2010,15 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         const rect = element.getBoundingClientRect();
         bridge.placePane(id, Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height));
       };
+      // The web preview floats above the native text control. Clip a hole
+      // at its bounds and keep the native text layout at its existing size.
+      const occlude = () => {
+        const rect = element.ownerDocument.querySelector('[aria-label="Workspace change preview"]')?.getBoundingClientRect();
+        if (!rect) { bridge.occludePane?.(id, 0, 0, 0, 0); return; }
+        bridge.occludePane?.(id, Math.floor(rect.left), Math.floor(rect.top),
+          Math.ceil(rect.right) - Math.floor(rect.left), Math.ceil(rect.bottom) - Math.floor(rect.top));
+      };
+      window.addEventListener("hickory:source-preview-bounds", occlude);
       bridge.sourceEdited.connect(edited);
       bridge.sourceBatchEdited?.connect(batchEdited);
       if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.connect(selected);
@@ -1964,6 +2037,8 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const observer = new ResizeObserver(place);
       const stopReveal = onRevealLine(reveal);
       disconnect = () => {
+        finishReview(false);
+        window.removeEventListener("hickory:source-preview-bounds", occlude);
         stopReveal();
         if (desktopSources.get(buffer) === desktop) desktopSources.delete(buffer);
         observer.disconnect();
@@ -1990,6 +2065,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         observer.observe(element);
         window.addEventListener("scroll", place, true);
         place();
+        occlude();
         synchronize();
         colors?.refresh();
         diagnostics?.();
@@ -5585,6 +5661,19 @@ function attachDesktopCaretLanguage(
   }
 
   const changed = (pane: string, revision: number, sequence: number, caret: number, reason: string, typed: string) => {
+    if (pane === id && reason === "quickFix") {
+      const source = readSource(), language = readLanguage(), selection = captureRustSourceSelection(buffer);
+      const {client, uri, ready, diagnostics, diagnosticSource} = language;
+      if (source?.revision !== revision || !source.writable || !selection || selection.head !== caret ||
+          !ready || !client?.serverCapabilities?.codeActionProvider || !sameDocumentUri(uri, documentUri(buffer.file.path))) return;
+      const diagnostic = sourceDiagnosticAt(source.text, diagnostics, diagnosticSource, caret);
+      if (!diagnostic) { buffer.setCompletionNotice("Place the caret on a current diagnostic to open Quick Fix."); return; }
+      const current = () => selection.current() && readSource()?.revision === revision && readSource()?.writable === true &&
+        readLanguage().client === client && readLanguage().uri === uri && readLanguage().ready &&
+        readLanguage().diagnostics.includes(diagnostic);
+      requestContextualAction({ buffer, diagnostic, range: diagnostic.range, current });
+      return;
+    }
     if (pane !== id || disposed || !Number.isSafeInteger(sequence) || sequence <= (observed?.sequence ?? -1) ||
       !Number.isSafeInteger(revision) || !Number.isSafeInteger(caret)) return;
     observed = { revision, sequence, caret, reason, typed };

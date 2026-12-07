@@ -371,6 +371,26 @@ public slots:
         return true;
     }
 
+    bool applyReviewedDraft(const QString &id, int revision, double anchor, double caret, const QString &content)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->languageEnabled || pane->revision != revision || !pane->delivered ||
+            !pane->editor->isVisible() || anchor < 0 || caret < 0 ||
+            anchor > 9007199254740991. || caret > 9007199254740991.) return false;
+        const auto data = QJsonDocument::fromJson(content.toUtf8()).object();
+        const auto replacements = readReplacements(data.value(QStringLiteral("edits")).toArray());
+        const auto afterAnchor = data.value(QStringLiteral("anchor")).toInteger(-1);
+        const auto afterCaret = data.value(QStringLiteral("caret")).toInteger(-1);
+        if (!replacements || afterAnchor < 0 || afterCaret < 0) return false;
+        const auto accepted = pane->editor->applyReviewedWorkspaceSource(pane->delivered.get(),
+            {std::size_t(anchor), std::size_t(caret)}, *replacements, {std::size_t(afterAnchor), std::size_t(afterCaret)});
+        if (accepted) {
+            dismissCaret(id, *pane);
+            queueSelection(id, pane->editor);
+        }
+        return accepted;
+    }
+
     void placePane(const QString &id, int x, int y, int width, int height)
     {
         const auto pane = panes.constFind(id);
@@ -378,10 +398,19 @@ public slots:
         const QRect bounds = QRect(x, y, width, height).intersected(view->rect());
         if (bounds.isEmpty()) { pane->editor->hide(); return; }
         pane->editor->setGeometry(QRect(view->mapTo(pane->editor->parentWidget(), bounds.topLeft()), bounds.size()));
+        updateOcclusion(pane->editor, pane->occlusion);
         pane->editor->raise();
         pane->editor->show();
         placeCaretPopup(*pane);
         queueSelection(id, pane->editor);
+    }
+
+    void occludePane(const QString &id, int x, int y, int width, int height)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end()) return;
+        pane->occlusion = QRect(x, y, width, height);
+        updateOcclusion(pane->editor, pane->occlusion);
     }
 
     bool revealPane(const QString &id, int revision, int anchor, int caret, const QString &saved)
@@ -627,10 +656,20 @@ public slots:
     }
 
 private:
-    bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {},
-                         const std::vector<HickEditorLinkedField> &fields = {})
+    // Keep native layout and scroll coordinates while routing the covered
+    // pixels and pointer input to the floating WebView preview.
+    void updateOcclusion(hick_editor::Editor *editor, QRect occlusion)
     {
-        if (selected < 0 || batch.size() > 10'000) return false;
+        if (occlusion.isEmpty()) { editor->clearMask(); return; }
+        occlusion.moveTopLeft(editor->mapFromGlobal(view->mapToGlobal(occlusion.topLeft())));
+        auto visible = QRegion(editor->rect()).subtracted(QRegion(occlusion));
+        if (visible.isEmpty()) visible = QRegion(-1, -1, 1, 1);
+        if (editor->mask() != visible) editor->setMask(visible);
+    }
+
+    static std::optional<std::vector<hick_editor::Editor::SourceReplacement>> readReplacements(const QJsonArray &batch)
+    {
+        if (batch.size() > 10'000) return std::nullopt;
         std::vector<hick_editor::Editor::SourceReplacement> edits;
         edits.reserve(std::size_t(batch.size()));
         for (const auto &entry : batch) {
@@ -638,15 +677,23 @@ private:
             const auto from = object.value(QStringLiteral("from")).toInteger(-1);
             const auto to = object.value(QStringLiteral("to")).toInteger(-1);
             const auto text = object.value(QStringLiteral("text"));
-            if (from < 0 || to < from || double(to) > 9007199254740991. || !text.isString()) return false;
+            if (from < 0 || to < from || double(to) > 9007199254740991. || !text.isString()) return std::nullopt;
             edits.push_back({{std::size_t(from), std::size_t(to)}, text.toString()});
         }
+        return edits;
+    }
+
+    bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {},
+                         const std::vector<HickEditorLinkedField> &fields = {})
+    {
+        const auto edits = readReplacements(batch);
+        if (selected < 0 || !edits) return false;
         const auto accepted = pane.editor->completeWorkspaceSource(pane.delivered.get(), *pane.languageCaret,
-            edits, std::size_t(selected), fields);
+            *edits, std::size_t(selected), fields);
         if (accepted) {
-            if (!typed.isEmpty() && !edits.empty()) pane.batchContinuation = std::make_pair(pane.revision, typed);
+            if (!typed.isEmpty() && !edits->empty()) pane.batchContinuation = std::make_pair(pane.revision, typed);
             dismissCaret(id, pane);
-            if (!typed.isEmpty() && edits.empty()) reportCaret(id, pane, QStringLiteral("typed"), typed);
+            if (!typed.isEmpty() && edits->empty()) reportCaret(id, pane, QStringLiteral("typed"), typed);
             else queueSelection(id, pane.editor);
         }
         return accepted;
@@ -821,6 +868,9 @@ private:
             (key->key() == Qt::Key_Left || key->key() == Qt::Key_Right)) {
             if (!pane.editor->workspaceView()) return false;
             if (pressed) emit historyRequested(id, key->key() == Qt::Key_Left ? -1 : 1);
+        } else if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Period) {
+            if (pane.editor->textControl()->isReadOnly() || !nativeCaret(pane)) return false;
+            if (pressed) reportCaret(id, pane, QStringLiteral("quickFix"));
         } else if (key->key() == Qt::Key_F12 &&
             (modifiers == Qt::NoModifier || modifiers == Qt::ShiftModifier || modifiers == Qt::ControlModifier)) {
             if (!nativeCaret(pane)) return false;
@@ -998,6 +1048,7 @@ private:
         bool selectionPending = false;
         int viewRevision = -1;
         QVariantMap lastView;
+        QRect occlusion;
         int authorshipRevision = -1;
         QVariantList authorshipRanges;
         int semanticRevision = -1;

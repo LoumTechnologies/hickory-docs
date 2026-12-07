@@ -40,7 +40,7 @@ The browser plan boundary uses exact authored source and UTF-16 edits, mapping o
 
 <ui:copy id="simple-browser-workspace-changes">
 import {authoredSource,authoredOffset,authoredChanges,authoredTransactionSource} from './SourceText';
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {api,request} from "../api/client";
 import {ResourceConsequencesView} from "./SourceRecovery";
 import {captureResourceRoster,EntryPublicationNoEffect,isResourceEdit,prepareResourceSave,prepareResourceRestore,publishResourceRestore,type ResourceRestoreReview,type ResourceEditorRoute} from "./ResourceEditors";
@@ -49,7 +49,7 @@ import { createPortal } from "react-dom";
 import { isolateHistory } from "@codemirror/commands";
 import { type Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { captureRustSourceSelection, editorForBuffer, rustSourceCanAcceptDraft } from "./Document";
+import { applyDesktopReviewedDraft, captureRustSourceSelection, editorForBuffer, hasDesktopSource, rustSourceCanAcceptDraft } from "./Document";
 import {codeActionMatchesKind,resolveCodeAction,type SourceActionKind} from "../lsp/codeActionResolution";
 import {acquireReferenceSources,acquireSourceProposal} from "./ReferenceSources";
 import {providerSourceProofPaths,validateProviderSourceProofs} from "./ProviderSourceProofs";
@@ -90,6 +90,7 @@ export function applyWorkspacePlan(buffers: Buffers, plan: ChangePlan): void {
   const prepared: { buffer: Buffer; after: string; view?: EditorView; transaction?: Transaction }[] = [];
   for (const patch of plan.patches) {
     const buffer = buffers.values.get(patch.path)!, view = editorForBuffer(buffer)?.view;
+    if (hasDesktopSource(buffer)) throw new Error("Open the native source change review to apply this draft.");
     if (!rustSourceCanAcceptDraft(buffer)) throw new Error(`Finish composition or restore current local source before applying: ${patch.path}`);
     if (view && (view.composing || authoredSource(view.state) !== patch.before || view.state.readOnly || !view.state.facet(EditorView.editable))) throw new Error(`Finish composition or restore current source before applying: ${patch.path}`);
     const transaction = view?.state.update({ ...authoredChanges(view.state,patch.edits.map(edit => ({ from: edit.from, to: edit.to, insert: edit.text }))), annotations: isolateHistory.of("full"), userEvent: "input.workspace", filter: false });
@@ -101,6 +102,26 @@ export function applyWorkspacePlan(buffers: Buffers, plan: ChangePlan): void {
     if (target.view && target.transaction) target.view.update([target.transaction]);
     if (target.buffer.text !== target.after) target.buffer.edit(target.after);
   }
+}
+
+// Let the mounted control validate and record the batch before publishing a
+// history entry. A plan spanning multiple drafts needs a coordinated commit
+// across their owners. Hold the complete preview when that path is unavailable.
+function applyReviewedWorkspacePlan(buffers: Buffers, plan: ChangePlan): void | Promise<void> {
+  const mounted = plan.patches.filter(patch => {
+    const buffer = buffers.values.get(patch.path);
+    return !!buffer && hasDesktopSource(buffer);
+  });
+  if (!mounted.length) { applyWorkspacePlan(buffers, plan); return; }
+  const refusal = validateChangePlan(plan, workspaceSnapshots(buffers));
+  if (refusal) throw new Error(refusal);
+  if (plan.patches.length !== 1) throw new Error("Coordinated application across native and retained drafts is unavailable. The complete preview is still available.");
+  const patch = mounted[0], source = buffers.values.get(patch.path)!;
+  const applied = applyDesktopReviewedDraft(source, patch);
+  if (!applied) throw new Error("The native source editor changed. Prepare the proposal again.");
+  return applied.then(accepted => {
+    if (!accepted) throw new Error("The native source revision, selection or composition changed. Prepare the proposal again.");
+  });
 }
 </ui:copy>
 
@@ -123,7 +144,20 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
   const resourceHistory=useRef<WorkspaceHistoryToken|null>(null),busy=useRef(false),ticket = useRef(0),choiceTicket=useRef(0);
   const captured = useRef<{ sources: Map<string, SourceSnapshot>; references: string[]; current: () => boolean;request:number;choices:CodeAction[];resolve:(action:CodeAction)=>Promise<CodeAction>;acquire:(path:string,requireWritable?:boolean)=>Promise<SourceSnapshot>;query?:()=>Promise<CodeAction[]> } | null>(null);
   const input = useRef<HTMLInputElement>(null), panel = useRef<HTMLDivElement>(null);
-  const close = () => { if(publishing)return;contextualAction.current=undefined;ticket.current++;entryScope.current++;setEntrySelection(null);setResource(null);setMode(null);focus(); };
+  const close = () => { if(busy.current)return;contextualAction.current=undefined;ticket.current++;entryScope.current++;setEntrySelection(null);setResource(null);setMode(null);focus(); };
+  useLayoutEffect(() => {
+    if (!mode || !panel.current) return;
+    const report = () => window.dispatchEvent(new Event("hickory:source-preview-bounds"));
+    const size = typeof ResizeObserver === "function" ? new ResizeObserver(report) : undefined;
+    size?.observe(panel.current);
+    window.addEventListener("resize", report);
+    report();
+    return () => {
+      size?.disconnect();
+      window.removeEventListener("resize", report);
+      queueMicrotask(report);
+    };
+  }, [mode]);
   async function acquireResource(path:string){const existing=buffers.values.get(path);if(existing)return existing;const response=await api.files();const find=(nodes:FileNode[]):FileNode|undefined=>{for(const file of nodes){if(!file.dir&&file.path===path)return file;const nested=find(file.children??[]);if(nested)return nested;}};const file=find(response.tree);if(!file)throw new Error("Current resource source is unavailable: "+path);return await buffers.open(file);}
   async function prepareHistory(token:WorkspaceHistoryToken,id:number){
     if(token.entry.kind!=="resource")return;setNotice("Preparing reviewed resource "+token.direction+"…");
@@ -219,8 +253,17 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
         const token=history.preview(next);
         if (!token) { setNotice(`No workspace change to ${next}.`); return; }
         if(token.entry.kind==='resource'){void prepareHistory(token,ticket.current);return;}
-        try { const target=history.readDraft(token);applyWorkspacePlan(buffers, target);history.commit(token,captureDraftHistory(buffers,invertChangePlan(target)));setNotice(`Workspace ${next} applied to ${target.patches.length} drafts. Not saved or verified.`); }
-        catch (error) { setNotice(String(error)); }
+        const restore = async () => {
+          try {
+            const target = history.readDraft(token);
+            const operation = applyReviewedWorkspacePlan(buffers, target);
+            if (operation) { busy.current = true; setPublishing(true); await operation; }
+            history.commit(token, captureDraftHistory(buffers, invertChangePlan(target)));
+            setNotice(`Workspace ${next} applied to ${target.patches.length} drafts. Not saved or verified.`);
+          } catch (error) { setNotice(String(error)); }
+          finally { if (busy.current) { busy.current = false; setPublishing(false); } }
+        };
+        void restore();
       }
     };
     window.addEventListener(eventName, command); return () => { ticket.current++;entryScope.current++;window.removeEventListener(eventName, command); };
@@ -374,10 +417,18 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
       else setNotice(String(error)+" Preserve drafts and inspect Source recovery before another publication.");
     }finally{busy.current=false;setPublishing(false);}
   }
-  function apply() {
-    if (!plan) return;
-    try { if (!captured.current?.current()) throw new Error("Source, selection or provider changed. Prepare the proposal again."); applyWorkspacePlan(buffers, plan); history.record(captureDraftHistory(buffers,invertChangePlan(plan))); setPlan(null); setNotice(`Applied ${plan.patches.length} source drafts. Not saved or verified. Use Save All after reviewing; Undo workspace change restores this batch.`); }
+  async function apply() {
+    if (!plan || busy.current) return;
+    try {
+      if (!captured.current?.current()) throw new Error("Source, selection or provider changed. Prepare the proposal again.");
+      const operation = applyReviewedWorkspacePlan(buffers, plan);
+      if (operation) { busy.current = true; setPublishing(true); await operation; }
+      history.record(captureDraftHistory(buffers,invertChangePlan(plan)));
+      setPlan(null);
+      setNotice(`Applied ${plan.patches.length} source drafts. Not saved or verified. Use Save All after reviewing; Undo workspace change restores this batch.`);
+    }
     catch (error) { setNotice(String(error)); }
+    finally { if (busy.current) { busy.current = false; setPublishing(false); } }
   }
 </ui:copy>
 
@@ -441,7 +492,7 @@ import {WorkspaceChangeHistory} from './ChangePlan';
 import {requestContextualAction,requestWorkspaceChange,requestWorkspaceProposal} from './WorkspaceChangeEvents';
 const mocks=vi.hoisted(()=>({editor:vi.fn(),rustSelection:vi.fn(),lookup:vi.fn(),outline:vi.fn(),preparation:vi.fn(),request:vi.fn()}));
 vi.mock('../api/client',()=>({api:{},request:(...args:unknown[])=>mocks.request(...args)}));
-vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true}));
+vi.mock('./Document',()=>({editorForBuffer:mocks.editor,captureRustSourceSelection:mocks.rustSelection,rustSourceCanAcceptDraft:()=>true,hasDesktopSource:()=>false}));
 vi.mock('./WorkspaceLanguages',()=>({useWorkspaceLanguageLookup:()=>mocks.lookup,useWorkspaceOutlineReader:()=>mocks.outline,useWorkspaceSourcePreparation:()=>mocks.preparation}));
 let view:EditorView|undefined;
 afterEach(()=>{cleanup();view?.destroy();view=undefined;vi.clearAllMocks();mocks.rustSelection.mockReset();});
