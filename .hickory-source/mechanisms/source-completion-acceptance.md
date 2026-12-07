@@ -1378,6 +1378,11 @@ restored fields through the existing popup and the controlled child.
 
 Use `--routed` or `--rust-routed` to run a language-specific completion
 on every currently routed language in the two Simple Browser editors.
+Use `--mac-routed` and `--mac-rust-routed` to exercise the same controlled
+children through the two mounted macOS editor variants and their native
+input and history callbacks.
+The shipped browser root loads the Simple entry module. Use `--root-routed`
+to exercise that entry at `/` with the main web server configuration.
 The fixture table must agree with the generated inventory. A child
 reports the language identifier it received and the prefix observed on
 the wire. The browser then checks Tab acceptance, exact Undo and Redo,
@@ -1548,6 +1553,55 @@ def routed_fixtures(root, folder):
     return cases, servers, events
 
 
+def verify_routed_receipt(root, language, case, observed):
+    opened = [event for event in observed if event.get("route_open") == language]
+    offered = [event for event in observed if event.get("route_completion") == language]
+    assert opened and all(event["languageId"] == language for event in opened), opened
+    assert any(event["prefix"] == case["prefix"] for event in offered), offered
+    if case["trigger"]:
+        assert any(event["context"].get("triggerCharacter") == case["trigger"][-1]
+                   for event in offered if event["context"]), offered
+    assert (root / case["path"]).read_bytes() == case["source"].encode()
+    return opened
+
+
+def mac_routed_acceptance(root, folder, cases, events, origin, *, rust):
+    receipt_path = folder / "appkit.json"
+    host = "Rust-backed AppKit" if rust else "AppKit"
+    environment = {**os.environ, "HICKORY_RUST_EDITOR": "1" if rust else "0",
+                   "HICKORY_EDITOR_COLLABORATION": "0",
+                   "HICKORY_MAC_ROUTED_ENGINE": origin,
+                   "HICKORY_MAC_ROUTED_CASES": str(folder / "routes.json"),
+                   "HICKORY_MAC_ROUTED_RECEIPT": str(receipt_path)}
+    if not environment.get("DEVELOPER_DIR"):
+        environment["DEVELOPER_DIR"] = subprocess.check_output(
+            ["just", "_xcode-developer-dir"], cwd=ROOT, text=True,
+        ).strip()
+    options = ["--filter", "MacCaretCompletionTests/testLiveRoutedCompletions"]
+    command = ["just", "_apple-simple-swift", "test"] if rust else [
+        "swift", "test", "--package-path", "apps/apple-simple",
+        "--scratch-path", "target/apple-simple-appkit-spm",
+    ]
+    completed = subprocess.run(command + options, cwd=ROOT, env=environment, timeout=420)
+    if not receipt_path.exists() or not events.exists():
+        raise RuntimeError(f"AppKit replay exited {completed.returncode} without a mounted provider receipt.")
+    receipts = json.loads(receipt_path.read_text())
+    observed = [json.loads(line) for line in events.read_text().splitlines()]
+    failed = []
+    for language, case in cases.items():
+        try:
+            receipt = receipts[language]
+            if "error" in receipt:
+                raise AssertionError(receipt["error"])
+            opened = verify_routed_receipt(root, language, case, observed)
+            print(json.dumps({"language": language, "host": host, "provider": "controlled child LSP",
+                              "trigger": case["trigger"] or "Complete", "opened": opened, **receipt}), flush=True)
+        except (AssertionError, KeyError, OSError) as error:
+            failed.append(language)
+            print(json.dumps({"language": language, "host": host, "error": str(error)}), flush=True)
+    assert completed.returncode == 0 and not failed, f"Unverified {host} completions: " + ", ".join(failed)
+
+
 def routed_acceptance(driver, root, cases, events, *, rust):
     failed = []
     for language, case in cases.items():
@@ -1558,16 +1612,10 @@ def routed_acceptance(driver, root, cases, events, *, rust):
             with events.open() as wire:
                 wire.seek(offset)
                 observed = [json.loads(line) for line in wire]
-            opened = [event for event in observed if event.get("route_open") == language]
-            offered = [event for event in observed if event.get("route_completion") == language]
-            assert opened and all(event["languageId"] == language for event in opened), opened
-            assert any(event["prefix"] == case["prefix"] for event in offered), offered
-            if case["trigger"]:
-                assert any(event["context"].get("triggerCharacter") == case["trigger"][-1]
-                           for event in offered if event["context"]), offered
-            assert (root / case["path"]).read_bytes() == case["source"].encode()
+            opened = verify_routed_receipt(root, language, case, observed)
             print(json.dumps({"language": language, "rust": rust, "provider": "controlled child LSP",
-                              "trigger": case["trigger"] or "Control+Space", "opened": opened, **receipt}), flush=True)
+                              "entry": driver.url, "trigger": case["trigger"] or "Control+Space",
+                              "opened": opened, **receipt}), flush=True)
         except (AssertionError, OSError) as error:
             failed.append(language)
             print(json.dumps({"language": language, "rust": rust, "error": str(error)}), flush=True)
@@ -1699,7 +1747,10 @@ def main():
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
         rust_routed = "--rust-routed" in sys.argv
-        routed = rust_routed or "--routed" in sys.argv
+        mac_rust_routed = "--mac-rust-routed" in sys.argv
+        mac_routed = mac_rust_routed or "--mac-routed" in sys.argv
+        root_routed = "--root-routed" in sys.argv
+        routed = mac_routed or root_routed or rust_routed or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         if routed:
@@ -1739,8 +1790,19 @@ book
             with socket.socket() as reservation:reservation.bind(("127.0.0.1",0));port=reservation.getsockname()[1]
             ui=f"http://127.0.0.1:{port}"
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
-            vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
-            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not (members or rust_snippet or rust_python or routed))
+            if mac_routed:
+                mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed)
+                return
+            config = "vite.config.ts" if root_routed else "vite.simple.config.ts"
+            mode = ["--mode", "test"] if root_routed else []
+            vite = fixture.start(
+                ["node", "node_modules/vite/bin/vite.js", "--config", config,
+                 "--host", "127.0.0.1", "--port", str(port), "--strictPort", *mode],
+                cwd=ROOT / "apps/web", env={**environment, "HICKORY_API_ORIGIN": backend},
+            )
+            processes.append(vite)
+            page = "/" if root_routed else "/simple.html"
+            driver=fixture.BrowserDriver(fixture.origin(vite)+page, navigate=not (members or rust_snippet or rust_python or routed))
             if routed:
                 routed_acceptance(driver, root, cases, events, rust=rust_routed)
                 return

@@ -5815,6 +5815,27 @@ fixture accepted `$accent` at UTF-16 offset 38, and the shell fixture accepted
 The controlled replies establish routing and completion interaction. Installed
 provider analysis and additional hosts require their own observations.
 
+The current browser root and `/simple.html` both load the same Simple
+application. The 40 CodeMirror cases also passed at `/` through the main web
+configuration, following retirement of the separate legacy UI. Replay with
+`--root-routed`. See `target/issue137-root-routed-receipt.log`.
+
+### Completion routing in the mounted macOS editors
+
+The AppKit and Rust-backed AppKit editors each passed the same 40 controlled
+provider cases. Each ran 32 typed trigger cases and eight uses of the Complete
+command. The replay loaded the workspace's file identities and source guards,
+including the document identity for `README.md`. Tab applied the provider
+edit, Undo restored the exact typed prefix and caret, and Redo restored the
+accepted source and caret. The focused editor, viewport, scroll and saved bytes
+stayed in place.
+
+In both editors, C accepted the member after `->` at UTF-16 offset 92,
+SCSS accepted `$accent` at 38, and the shell accepted `$HOME` at 20.
+Replay with `--mac-routed` and `--mac-rust-routed`; see
+`target/issue137-mac-routed-receipt.log` and
+`target/issue137-mac-rust-routed-receipt.log`.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

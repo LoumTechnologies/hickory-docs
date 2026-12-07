@@ -289,7 +289,169 @@ extension MacCaretCompletionTests {
 #endif
 </ui:copy>
 
-<ui:file path="apps/apple-simple/Tests/CompletionIntentTests.swift"><ui:paste select="#completion-intent-apple-tests"/><ui:paste select="#mac-caret-language-tests"/><ui:paste select="#mac-caret-live-python-tests"/></ui:file>
+## Check each routed completion in a mounted AppKit editor
+
+Open each fixture through the workspace engine to obtain its saved source
+and guard. Mount the real text view in one window, send the trigger and
+prefix through the caret popup's key handling, and use Tab to accept.
+An Undo must restore the prefix and its caret in the same text view. The
+driver checks the associated child process's language ID and saved bytes
+outside AppKit, so a local keyword suggestion cannot satisfy the witness.
+
+<ui:copy id="mac-caret-routed-completion-tests">
+#if os(macOS)
+import SwiftUI
+#if canImport(HickoryRustEditor)
+import HickoryRustEditor
+#endif
+
+extension MacCaretCompletionTests {
+    private struct RoutedCase: Decodable {
+        let path: String
+        let source: String
+        let label: String
+        let prefix: String
+        let trigger: String
+        let anchor: Int
+    }
+
+    func testLiveRoutedCompletions() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_MAC_ROUTED_ENGINE"],
+              let input = environment["HICKORY_MAC_ROUTED_CASES"],
+              let output = environment["HICKORY_MAC_ROUTED_RECEIPT"] else {
+            throw XCTSkip("Run the routed completion fixture with --mac-routed.")
+        }
+        let cases = try JSONDecoder().decode([String: RoutedCase].self, from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let engine = try Engine(address: origin)
+        let files = try await engine.files().tree
+        let rust = environment["HICKORY_RUST_EDITOR"] == "1"
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 380),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        var receipts: [String: [String: Any]] = [:]
+        for language in cases.keys.sorted() {
+            guard let fixture = cases[language] else { continue }
+            do {
+                let file = try XCTUnwrap(files.first { $0.path == fixture.path }, fixture.path)
+                receipts[language] = try await replayRoutedCompletion(fixture, file: file, language: language,
+                                                                      engine: engine, window: window, rust: rust)
+            } catch {
+                receipts[language] = ["error": error.localizedDescription]
+                XCTFail("\(language): \(error.localizedDescription)")
+            }
+        }
+        try JSONSerialization.data(withJSONObject: receipts).write(to: URL(fileURLWithPath: output))
+    }
+
+    private func replayRoutedCompletion(_ fixture: RoutedCase, file: FileNode, language: String,
+                                        engine: Engine, window: NSWindow, rust: Bool) async throws -> [String: Any] {
+        func require(_ condition: Bool, _ message: String) throws {
+            if !condition { throw EngineError(message: message) }
+        }
+        func settle(_ condition: () -> Bool) async {
+            let deadline = Date().addingTimeInterval(4)
+            while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+        let loaded = try await engine.file(file)
+        try require(loaded.content == fixture.source, "The workspace returned a different source.")
+        let buffer = DocumentBuffer(file: file, text: loaded)
+        let service = NativeLanguage(engine: engine, buffer: buffer)
+        buffer.language = service
+        let standard = rust ? nil : MacEditor(buffer)
+        defer { service.close(); window.contentView = nil; withExtendedLifetime(standard) {} }
+        let input: NSView & NSTextInputClient
+        let scroll: NSScrollView
+        let select: (NSRange) -> Bool
+        if let standard {
+            input = standard.text
+            scroll = standard.scroll
+            window.contentView = scroll
+            select = { range in
+                standard.text.setSelectedRange(range)
+                standard.text.scrollRangeToVisible(range)
+                return standard.text.selectedRange() == range
+            }
+        } else {
+            #if canImport(HickoryRustEditor)
+            let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            let surface = try XCTUnwrap(buffer.rustEditor?.surface, "The Rust-backed source editor did not mount.")
+            input = surface.editor
+            scroll = surface.scroll
+            select = { surface.editor.setSelection($0) }
+            #else
+            throw EngineError(message: "The Rust-backed source editor was not built.")
+            #endif
+        }
+        try require(window.makeFirstResponder(input), "The native editor did not receive focus.")
+        let popup = MacCaretLanguage(buffer: buffer, input: input, scroll: scroll)
+        service.start()
+        await settle { !service.completionTriggers.isEmpty }
+        try require(!service.completionTriggers.isEmpty, "The workspace language connection is unavailable.")
+        if let last = fixture.trigger.last {
+            try require(service.completionTriggers.contains(String(last)), "The trigger was not advertised.")
+        }
+        func key(_ character: String, code: UInt16 = 0) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                          windowNumber: window.windowNumber, context: nil,
+                                          characters: character, charactersIgnoringModifiers: character,
+                                          isARepeat: false, keyCode: code))
+        }
+        func type(_ text: String) throws {
+            for character in text {
+                let value = String(character)
+                try require(!popup.route(try key(value)), "The popup consumed typed source.")
+                input.insertText(value, replacementRange: input.selectedRange())
+            }
+        }
+        let end = fixture.anchor + fixture.label.utf16.count
+        let from = fixture.anchor - fixture.trigger.utf16.count
+        let replacement = NSRange(location: from, length: end - from)
+        try require(select(replacement), "The editor did not select the fixture range.")
+        input.insertText("", replacementRange: replacement)
+        let viewport = scroll.contentView.bounds
+        func offered() -> Bool {
+            popup.offers.first?.label == fixture.label && popup.offers.first?.detail == "Controlled " + language
+        }
+        if !fixture.trigger.isEmpty {
+            try type(fixture.trigger)
+            await settle(offered)
+            try require(offered(), "The trigger did not open its provider offer: \(service.caretCompletionMessage)")
+        }
+        try type(fixture.prefix)
+        if fixture.trigger.isEmpty {
+            try require(buffer.showCaretCompletions?() == true, "The Complete command was unavailable.")
+        }
+        let typed = (fixture.source as NSString).replacingCharacters(
+            in: NSRange(location: fixture.anchor, length: fixture.label.utf16.count), with: fixture.prefix)
+        let prefixCaret = NSRange(location: fixture.anchor + fixture.prefix.utf16.count, length: 0)
+        try require(buffer.text == typed && input.selectedRange() == prefixCaret, "Typing changed a different range.")
+        await settle { offered() && popup.offers.first?.selection == prefixCaret }
+        try require(offered() && popup.offers.first?.selection == prefixCaret,
+                    "The provider did not offer the current prefix: \(service.caretCompletionMessage)")
+        try require(popup.route(try key("\t", code: 48)), "Tab did not accept the provider offer.")
+        let completedCaret = NSRange(location: end, length: 0)
+        await settle { buffer.text == fixture.source && input.selectedRange() == completedCaret }
+        try require(buffer.text == fixture.source && input.selectedRange() == completedCaret,
+                    "Completion changed a different range: \(service.completionNotice)")
+        try require(buffer.undoSource?() == true && buffer.text == typed &&
+                    input.selectedRange() == prefixCaret, "Undo did not restore the prefix and caret.")
+        try require(buffer.redoSource?() == true && buffer.text == fixture.source &&
+                    input.selectedRange() == completedCaret, "Redo did not restore the completion and caret.")
+        try require(window.firstResponder === input && scroll.contentView.bounds == viewport,
+                    "Completion moved focus or the viewport.")
+        return ["typed": typed, "accepted": buffer.text, "selection": [end, end],
+                "viewport": [viewport.width, viewport.height], "scroll": [viewport.minX, viewport.minY]]
+    }
+}
+#endif
+</ui:copy>
+
+<ui:file path="apps/apple-simple/Tests/CompletionIntentTests.swift"><ui:paste select="#completion-intent-apple-tests"/><ui:paste select="#mac-caret-language-tests"/><ui:paste select="#mac-caret-live-python-tests"/><ui:paste select="#mac-caret-routed-completion-tests"/></ui:file>
 
 <ui:copy id="completion-intent-android-tests">
 package com.hickorydocs.simple

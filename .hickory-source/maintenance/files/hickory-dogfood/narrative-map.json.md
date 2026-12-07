@@ -14,6 +14,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "mac-caret-routed-completion-tests",
+      "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
+      "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",
+      "symbol": "Check each routed completion in a mounted AppKit editor",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "mac-caret-live-python-tests",
       "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
       "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",
