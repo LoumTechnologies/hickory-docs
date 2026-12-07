@@ -4311,12 +4311,14 @@ preserve the viewport and editor identity. The explicit Rust-editor save
 retains the mixed separators and the exact emoji bytes. These replays
 exercise the two Simple Browser editors.
 
-The Apple and Android Edit menus expand a single source selection against
-the draft using the server's bundled grammar. They use word, line and
-document boundaries when the parser supplies no enclosing node. Shrink
-retraces the accepted steps locally. A pending syntax lookup leaves the
-editor interactive and verifies the active source, selection and editor
-before revealing its result. Selection commands do not write the draft.
+The Apple and Android Edit menus expand the current source selections
+against one draft using the server's bundled grammar. Each selection uses
+word, line and document boundaries when the parser supplies no enclosing
+node. Overlapping results become one range. Shrink restores the previous
+selection set locally, including the selections that were merged. A pending
+lookup leaves the editor interactive and checks the active source, complete
+selection set and editor before revealing its result. The commands preserve
+draft bytes and history.
 
 In Markdown, syntax expansion stays within one literal code body. The
 engine reads the canonical region and maps both ends of the grammar range
@@ -4332,6 +4334,15 @@ fragment. The mounted AppKit test and the UIKit and Rust-backed editors on
 the iOS simulator expand and shrink the fenced example with a controlled
 engine response. The iOS test checks the same mounted editor and unchanged
 draft after both commands.
+
+The batch replay sends `beta`, an invalid UTF-16 position, and `alpha` in
+that order. The live engine returns two argument-list ranges with an empty
+middle slot. The AppKit and Compose tests expand `alpha` and `beta` to a
+common argument-list range and shrink back to both selections. Compose
+also verifies the restored backward primary selection. The Rust-backed Mac
+editor expands two independent carets to separate words and restores both
+carets. UIKit and Rust-backed iOS render the secondary range, merge the two
+ranges, and render the restored secondary range again after Shrink.
 
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python

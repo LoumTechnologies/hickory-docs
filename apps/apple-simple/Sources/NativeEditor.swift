@@ -2138,6 +2138,7 @@ private struct EquationLayout: Equatable {
         buffer.selectSourceKeepingPresentation = { [weak self] range, source in
             self?.selectSourceRange(range, source: source, revealStructure: false) ?? false
         }
+        buffer.renderMultiSelection = { [weak self] in self?.measureDebugLines() }
         paint(buffer.language?.tokens ?? [], source: buffer.text)
         measureDebugLines()
     }
@@ -3026,6 +3027,7 @@ import UIKit
         buffer.selectSourceKeepingPresentation = { [weak self] range, source in
             self?.selectSourceRange(range, source: source, revealStructure: false) ?? false
         }
+        buffer.renderMultiSelection = { [weak self] in self?.measureDebugLines() }
         paint(buffer.language?.tokens ?? [], source: buffer.text)
         measureDebugLines()
     }
@@ -5329,6 +5331,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         surface.didEdit = { [weak self] in self?.captureEdit($0, selection: $1) }
         surface.didSelect = { [weak self] selection in
             guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity else { return }
+            if !buffer.applyingMulti, let primary = buffer.multiRanges.first, primary != selection { buffer.clearMulti() }
             buffer.selection = selection
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
@@ -5381,11 +5384,16 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             guard let self, let expected = expected.retainedSnapshot else { return false }
             return self.applyFindEdits(edits, in: expected)
         }
+        buffer.renderMultiSelection = { [weak self] in self?.measure() }
         buffer.sourceEditorState = { [weak self] in
             guard let self else { return nil }
-            return NativeSourceEditorState(identity: self.identity, sourceRevision: ExactSourceText(self.surface.snapshot),
+            let source = ExactSourceText(self.surface.snapshot)
+            let selections = self.buffer.map { buffer in
+                buffer.multiRanges.count > 1 && source.matches(buffer.multiSource) ? buffer.multiRanges.count : 1
+            } ?? 1
+            return NativeSourceEditorState(identity: self.identity, sourceRevision: source,
                 selection: self.surface.sourceSelection, composing: self.surface.isComposingText,
-                editable: self.canEdit, attached: self.surface.editor.window != nil, selections: 1)
+                editable: self.canEdit, attached: self.surface.editor.window != nil, selections: selections)
         }
         buffer.applyCompletionDraft = { [weak self] draft, initial in
             guard let self, let buffer = self.buffer, self.canEdit, !self.surface.isComposingText,
@@ -5447,6 +5455,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
 
     private func captureEdit(_ snapshot: RustEditorSnapshot, selection: NSRange) {
         guard let buffer, revision == buffer.sourceEditIdentity else { return }
+        if !buffer.applyingMulti { buffer.clearMulti() }
         #if HICKORY_EDITOR_COLLABORATION
         if room != nil { buffer.liveRoomPending = true }
         #endif
@@ -5792,10 +5801,28 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             self.layoutMountedPreviews()
             let rows = self.surface.visibleSourceRows().map { DebugLine(line: $0.line, y: $0.y, height: $0.height) }
             if buffer.visibleDebugLines != rows { buffer.visibleDebugLines = rows }
+            let selections = self.visibleMultiSelection(in: buffer)
+            if buffer.multiRects != selections { buffer.multiRects = selections }
             if self.measuredRevision != self.revision {
                 self.measuredRevision = self.revision
                 self.showSnapshot?(self.revision, self.surface.snapshot)
             }
+        }
+    }
+
+    private func visibleMultiSelection(in buffer: DocumentBuffer) -> [CGRect] {
+        guard buffer.multiRanges.count > 1, !surface.isComposingText,
+              buffer.sourceRevision.matches(buffer.multiSource) else { return [] }
+        let editor = surface.editor, mounted = surface.mountedSourceRange
+        return buffer.multiRanges.dropFirst().flatMap { range -> [CGRect] in
+            let from = max(range.location, mounted.lowerBound), to = min(NSMaxRange(range), mounted.upperBound)
+            guard from <= to, from < mounted.upperBound,
+                  let start = editor.position(from: editor.beginningOfDocument, offset: from - mounted.lowerBound),
+                  let end = editor.position(from: start, offset: to - from),
+                  let target = editor.textRange(from: start, to: end) else { return [] }
+            let rects = range.length == 0 ? [editor.caretRect(for: start)] : editor.selectionRects(for: target).map(\.rect)
+            return rects.filter { $0.intersects(editor.bounds) }
+                .map { $0.offsetBy(dx: -editor.contentOffset.x, dy: -editor.contentOffset.y) }
         }
     }
 }

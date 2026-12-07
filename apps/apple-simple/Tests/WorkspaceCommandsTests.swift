@@ -68,6 +68,24 @@ import AppKit
         XCTAssertEqual(editor.text.selectedRange(), alpha)
         XCTAssertEqual(ResponseProtocol.requestCount(route), 1)
 
+        let beta = text.range(of: "beta")
+        XCTAssertTrue(buffer.selectMultiple([alpha, beta], source: source, revealStructure: false))
+        let node = "{\"from\":\(arguments.location),\"to\":\(NSMaxRange(arguments))}"
+        ResponseProtocol.response = Data("{\"ranges\":[\(node),\(node)]}".utf8)
+        expand.run()
+        for _ in 0..<100 where editor.text.selectedRange() != arguments {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(editor.text.selectedRange(), arguments)
+        XCTAssertTrue(buffer.multiRanges.isEmpty)
+        XCTAssertEqual(ResponseProtocol.requestBodies(route).last?["ranges"] as? [[String: Int]], [
+            ["from": alpha.location, "to": NSMaxRange(alpha)], ["from": beta.location, "to": NSMaxRange(beta)],
+        ])
+        shrink.run()
+        XCTAssertEqual(buffer.multiRanges, [alpha, beta])
+        XCTAssertEqual(editor.text.selectedRange(), alpha)
+        XCTAssertFalse(buffer.tableSourceVisible)
+
         workspace.engine = nil
         let word = NSRange(location: alpha.location + 2, length: 0)
         editor.text.setSelectedRange(word)
@@ -186,6 +204,17 @@ import AppKit
         XCTAssertEqual(editor.sourceSelection, word)
         try XCTUnwrap(workspace.commands().first { $0.id == "editor.shrinkSelection" }).run()
         XCTAssertEqual(editor.sourceSelection, caret)
+        XCTAssertTrue(editor.document.snapshot().matchesText(moved))
+
+        let first = (moved as NSString).range(of: "first")
+        let firstCaret = NSRange(location: first.location + 2, length: 0)
+        XCTAssertTrue(buffer.selectMultiple([firstCaret, caret], source: moved, revealStructure: false))
+        try XCTUnwrap(workspace.commands().first { $0.id == "editor.expandSelection" }).run()
+        XCTAssertEqual(buffer.multiRanges, [first, word])
+        XCTAssertEqual(editor.sourceSelection, first)
+        try XCTUnwrap(workspace.commands().first { $0.id == "editor.shrinkSelection" }).run()
+        XCTAssertEqual(buffer.multiRanges, [firstCaret, caret])
+        XCTAssertEqual(editor.sourceSelection, firstCaret)
         XCTAssertTrue(editor.document.snapshot().matchesText(moved))
     }
     #endif

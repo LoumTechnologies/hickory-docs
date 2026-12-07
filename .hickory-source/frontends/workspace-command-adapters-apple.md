@@ -20,6 +20,9 @@ range without parsing. A moved caret, refreshed source, changed mounted
 editor or newer command makes a pending response obsolete. With no grammar
 range, use the local word, line and document boundaries. Move the selection
 without forcing tables into source mode or opening folded sections.
+The mounted editor keeps its primary range while the workspace records the
+rest. Expand resolves the roster together and combines overlapping ranges.
+Shrink restores the entire previous roster, even after that combination.
 
 <ui:copy id="simple-workspace-command-adapters-apple">
 import Foundation
@@ -44,34 +47,49 @@ final class SelectionExpansion {
     private struct Reply: Decodable {
         struct Range: Decodable { let from: Int; let to: Int }
         let range: Range?
+        let ranges: [Range?]?
     }
 
     private var request = UUID()
     private var revision: UUID?
     private var selectionIdentity: UUID?
     private var editor: UUID?
-    private var history: [NSRange] = []
+    private var history: [[NSRange]] = []
 
     func move(_ expand: Bool, in workspace: Workspace, buffer: DocumentBuffer) {
         let ticket = UUID()
         request = ticket
+        func roster(_ state: NativeSourceEditorState) -> [NSRange]? {
+            let ranges = buffer.multiRanges
+            if ranges.count > 1 {
+                guard ranges.first == state.selection, buffer.sourceRevision.matches(buffer.multiSource),
+                      state.selections == ranges.count else { return nil }
+                return ranges
+            }
+            return state.selections == 1 ? [state.selection] : nil
+        }
         guard let mounted = buffer.sourceEditorState?(), mounted.attached, !mounted.composing,
-              mounted.selections == 1, buffer.multiRanges.count < 2 else { return }
+              let selections = roster(mounted) else { return }
         let revision = buffer.sourceEditIdentity, selectionIdentity = buffer.selectionIdentity
         if self.revision != revision || self.selectionIdentity != selectionIdentity || editor != mounted.identity {
             history.removeAll()
         }
-        let selection = mounted.selection, source = buffer.text, path = buffer.file.path
-        guard let end = validEnd(selection, in: source) else { return }
+        let source = buffer.text, path = buffer.file.path
+        guard selections.allSatisfy({ validEnd($0, in: source) != nil }) else { return }
         let stillForeground = workspace.captureForegroundNavigation()
 
-        func install(_ range: NSRange) -> Bool {
+        func install(_ ranges: [NSRange]) -> Bool {
             guard stillForeground(), workspace.currentBuffer === buffer, request == ticket,
                   buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selectionIdentity,
                   exactUTF8(buffer.file.path, path), let current = buffer.sourceEditorState?(),
                   current.identity == mounted.identity, current.attached, !current.composing,
-                  current.selection == selection, current.selections == 1,
-                  buffer.selectSourceKeepingPresentation?(range, source) == true else { return false }
+                  roster(current) == selections else { return false }
+            if ranges.count > 1 {
+                guard buffer.selectMultiple(ranges, source: source, revealStructure: false) else { return false }
+            } else {
+                guard buffer.selectSourceKeepingPresentation?(ranges[0], source) == true else { return false }
+                buffer.clearMulti()
+            }
             self.revision = revision
             self.selectionIdentity = buffer.selectionIdentity
             self.editor = mounted.identity
@@ -84,22 +102,48 @@ final class SelectionExpansion {
             return
         }
 
-        func apply(_ range: NSRange?) {
-            let target = range ?? widerLocalRange(source, selection)
-            if let target, install(target) { history.append(selection) }
+        func apply(_ results: [Reply.Range?]?) {
+            let nodes = results.flatMap { $0.count == selections.count ? $0 : nil }
+            let proposed = selections.enumerated().map { index, selection in
+                syntaxRange(nodes?[index] ?? nil, containing: selection, in: source)
+                    ?? widerLocalRange(source, selection) ?? selection
+            }
+            let combined = mergeRanges(proposed)
+            if combined != selections, install(combined) { history.append(selections) }
         }
         guard let engine = workspace.engine, source.utf8.count <= 512 * 1024 else { apply(nil); return }
-        Task {
-            let reply: Reply? = try? await engine.request("POST", "/api/structure/selection",
-                body: ["path": path, "source": source, "from": selection.location, "to": end])
-            let node = reply?.range.flatMap { range -> NSRange? in
-                guard range.from >= 0, range.from <= selection.location, range.to >= end,
-                      range.to <= source.utf16.count, range.from < selection.location || range.to > end else { return nil }
-                let target = NSRange(location: range.from, length: range.to - range.from)
-                return validEnd(target, in: source) == nil ? nil : target
-            }
-            apply(node)
+        var payload: [String: Any] = ["path": path, "source": source]
+        let ranges = selections.map { ["from": $0.location, "to": NSMaxRange($0)] }
+        if ranges.count == 1 {
+            payload["from"] = ranges[0]["from"]
+            payload["to"] = ranges[0]["to"]
+        } else {
+            payload["ranges"] = ranges
         }
+        Task {
+            let reply: Reply? = try? await engine.request("POST", "/api/structure/selection", body: payload)
+            apply(selections.count == 1 ? [reply?.range] : reply?.ranges)
+        }
+    }
+
+    private func syntaxRange(_ range: Reply.Range?, containing selection: NSRange, in source: String) -> NSRange? {
+        let end = NSMaxRange(selection)
+        guard let range, range.from >= 0, range.from <= selection.location, range.to >= end,
+              range.to <= source.utf16.count, range.from < selection.location || range.to > end else { return nil }
+        let target = NSRange(location: range.from, length: range.to - range.from)
+        return validEnd(target, in: source) == nil ? nil : target
+    }
+
+    private func mergeRanges(_ ranges: [NSRange]) -> [NSRange] {
+        var merged: [NSRange] = []
+        for range in ranges.sorted(by: { ($0.location, $0.length) < ($1.location, $1.length) }) {
+            if let last = merged.last, last.location == range.location || range.location < NSMaxRange(last) {
+                merged[merged.count - 1] = NSUnionRange(last, range)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 
     private func validEnd(_ range: NSRange, in source: String) -> Int? {

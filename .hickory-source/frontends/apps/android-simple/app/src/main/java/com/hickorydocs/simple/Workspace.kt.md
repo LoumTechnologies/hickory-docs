@@ -264,11 +264,15 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
         selectMultiple((if (multiSource == text && multiRanges.isNotEmpty()) multiRanges else listOf(NativeSourceEdit(state.selection.min, state.selection.max, ""))) + NativeSourceEdit(at, at, ""), text)
     }
     fun clearMulti() { multiSource = ""; multiRanges = emptyList() }
-    fun selectMultiple(ranges: List<NativeSourceEdit>, source: String): Boolean {
+    fun selectMultiple(ranges: List<NativeSourceEdit>, source: String, revealStructure: Boolean = true,
+                       primary: TextRange? = null): Boolean {
         val sorted = ranges.map { it.copy(text = "") }.distinct().sortedBy { it.from }
         if (source != text || sorted.size !in 2..256 || !validSourceEdits(sorted, source.length)) return false
+        val first = sorted.first()
+        val selection = primary ?: TextRange(first.from, first.to)
+        if (selection.min != first.from || selection.max != first.to) return false
         applyingMulti = true
-        try { if (!selectSourceRange(sorted.first().from, sorted.first().to, source)) return false; multiSource = source; multiRanges = sorted; return true }
+        try { if (!selectSourceRange(selection, source, revealStructure)) return false; multiSource = source; multiRanges = sorted; return true }
         finally { applyingMulti = false }
     }
     fun replaceMultiple(replacement: String): Boolean {

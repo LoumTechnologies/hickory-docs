@@ -135,16 +135,36 @@ pub fn enclosing_selection_bytes(
     source: &str,
     selected: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
-    if source.len() > SYNTAX_SELECTION_LIMIT || selected.start > selected.end
+    SelectionSyntax::parse(path, source)?.enclosing(selected)
+}
+
+/// One syntax tree can serve all the selections from the same draft.
+pub struct SelectionSyntax<'a> {
+    source: &'a str,
+    tree: tree_sitter::Tree,
+}
+
+impl<'a> SelectionSyntax<'a> {
+    pub fn parse(path: &str, source: &'a str) -> Option<Self> {
+        if source.len() > SYNTAX_SELECTION_LIMIT { return None; }
+        let mut parser = parser_for(path)?;
+        #[allow(deprecated)]
+        parser.set_timeout_micros(100_000);
+        Some(Self { source, tree: parser.parse(source, None)? })
+    }
+
+    pub fn enclosing(&self, selected: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        enclosing_node(self.source, &self.tree, selected)
+    }
+}
+
+fn enclosing_node(source: &str, tree: &tree_sitter::Tree, selected: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    if selected.start > selected.end
         || !selection_boundary(source, selected.start) || !selection_boundary(source, selected.end)
     {
         return None;
     }
     let (start, end) = (selected.start, selected.end);
-    let mut parser = parser_for(path)?;
-    #[allow(deprecated)]
-    parser.set_timeout_micros(100_000);
-    let tree = parser.parse(source, None)?;
     let root = tree.root_node();
     let mut best = None;
     for offset in [Some(start).filter(|byte| *byte < source.len()), start.checked_sub(1)].into_iter().flatten() {

@@ -331,12 +331,13 @@ struct StartupSourceObservation {
         _ = selectMultiple((exactUTF8(multiSource,text) && !multiRanges.isEmpty ? multiRanges : [selection]) + [NSRange(location: offset, length: 0)], source: text)
     }
     func clearMulti() { multiSource = ""; multiRanges = []; multiRects = [] }
-    func selectMultiple(_ ranges: [NSRange], source: String) -> Bool {
+    func selectMultiple(_ ranges: [NSRange], source: String, revealStructure: Bool = true) -> Bool {
         let sorted = Array(Set(ranges)).sorted { $0.location < $1.location }
         guard exactUTF8(text,source), sorted.count > 1, sorted.count <= 256,
               validSourceEdits(sorted.map { NativeSourceEdit(range: $0, text: "") }, length: source.utf16.count) else { return false }
         applyingMulti = true; defer { applyingMulti = false }
-        guard selectSourceRange?(sorted[0], source) == true else { return false }
+        let select = revealStructure ? selectSourceRange : selectSourceKeepingPresentation
+        guard select?(sorted[0], source) == true else { return false }
         multiSource = source; multiRanges = sorted; return true
     }
     func prepareMultipleReplacement(_ replacement: String, affected: NSRange?) -> (edits: [NativeSourceEdit], carets: [NSRange])? {

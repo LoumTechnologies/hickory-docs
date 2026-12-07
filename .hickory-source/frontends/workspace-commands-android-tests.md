@@ -47,7 +47,8 @@ class AndroidLineCommandTest {
         listener.createContext("/api/structure/selection") { exchange ->
             captured.set(JSONObject(exchange.requestBody.bufferedReader().use { it.readText() }))
             pause.get()?.await(5, TimeUnit.SECONDS)
-            val reply = "{\"range\":{\"from\":${arguments.min},\"to\":${arguments.max}}}".toByteArray()
+            val node = "{\"from\":${arguments.min},\"to\":${arguments.max}}"
+            val reply = (if (captured.get().has("ranges")) "{\"ranges\":[$node,$node]}" else "{\"range\":$node}").toByteArray()
             exchange.sendResponseHeaders(200, reply.size.toLong())
             exchange.responseBody.use { it.write(reply) }
         }
@@ -84,6 +85,19 @@ class AndroidLineCommandTest {
             release.countDown()
             withTimeout(5000) { pending.joinAll() }
             assertEquals(TextRange(source.indexOf("beta")), state.selection)
+
+            val beta = source.indexOf("beta")
+            val roster = listOf(NativeSourceEdit(alpha.min, alpha.max, ""), NativeSourceEdit(beta, beta + 4, ""))
+            assertTrue(buffer.selectMultiple(roster, source, revealStructure = false, primary = alpha))
+            command("expandSelection").run()
+            withTimeout(5000) { while (state.selection != arguments) delay(10) }
+            assertEquals(2, captured.get().getJSONArray("ranges").length())
+            assertTrue(buffer.multiRanges.isEmpty())
+            command("shrinkSelection").run()
+            assertEquals(roster, buffer.multiRanges)
+            assertEquals(alpha, state.selection)
+            assertEquals(setOf(1), buffer.foldedLines)
+            buffer.clearMulti()
 
             workspace.engine = null
             state.edit { selection = TextRange(start + 2) }

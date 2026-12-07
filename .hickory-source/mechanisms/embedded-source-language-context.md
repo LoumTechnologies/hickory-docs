@@ -577,6 +577,33 @@ pub fn source_syntax_selection(path: &str, source: &str, from: usize, to: usize)
     }
     let selected = hick_structure::selection_byte_range(source, from, to)?;
     let prepared = PreparedSourceLanguageContext::new(path, source, None).ok()?;
+    literal_syntax_selection(&prepared, selected)
+}
+
+/// Resolve an ordered roster against one draft. Markdown requests reuse its
+/// canonical region parse and return local-fallback slots when the syntax
+/// time budget is spent. Plain source can also reuse its grammar tree.
+pub fn source_syntax_selections(path: &str, source: &str, selections: &[(usize, usize)]) -> Vec<Option<(usize, usize)>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    if source.len() > hick_structure::SYNTAX_SELECTION_LIMIT { return vec![None; selections.len()]; }
+    if crate::lang_detect::language_id(path) == Some("markdown") {
+        let prepared = PreparedSourceLanguageContext::new(path, source, None).ok();
+        return selections.iter().map(|&(from, to)| {
+            if std::time::Instant::now() >= deadline { return None; }
+            literal_syntax_selection(prepared.as_ref()?, hick_structure::selection_byte_range(source, from, to)?)
+        }).collect();
+    }
+    let syntax = hick_structure::SelectionSyntax::parse(path, source);
+    selections.iter().map(|&(from, to)| {
+        if std::time::Instant::now() >= deadline { return None; }
+        let wider = syntax.as_ref()?.enclosing(hick_structure::selection_byte_range(source, from, to)?)?;
+        Some((source[..wider.start].encode_utf16().count(), source[..wider.end].encode_utf16().count()))
+    }).collect()
+}
+
+fn literal_syntax_selection(prepared: &PreparedSourceLanguageContext, selected: std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let source = prepared.source.as_str();
+    let path = prepared.path.as_str();
     let context = prepared.language(selected.start, selected.end).ok()?;
     if matches!(context.scope, "markup" | "mixed") {
         return None;
@@ -949,6 +976,22 @@ mod tests {
         for source in fixtures {
             let from = source.find("alpha").unwrap();
             assert_eq!(source_syntax_selection("draft.md", &source, from, from + 5), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn syntax_selection_batch_keeps_empty_slots_and_source_order() {
+        for (path, source) in [
+            ("draft.md", "Notes 🧪\r\n```python\r\nvalue = combine(alpha, beta)\r\n```\r\n"),
+            ("main.py", "note = '🧪'; value = combine(alpha, beta)\r\n"),
+        ] {
+            let at = |needle: &str| source[..source.find(needle).unwrap()].encode_utf16().count();
+            let alpha = at("alpha");
+            let beta = at("beta");
+            let split = at("🧪") + 1;
+            let arguments = Some((at("("), at(")") + 1));
+            assert_eq!(source_syntax_selections(path, source, &[(beta, beta + 4), (split, split), (alpha, alpha + 5)]),
+                vec![arguments, None, arguments]);
         }
     }
     fn selected(path: &str, source: &str, needle: &str) -> SourceLanguageContext {

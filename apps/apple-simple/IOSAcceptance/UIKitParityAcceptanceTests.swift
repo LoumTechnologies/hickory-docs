@@ -392,7 +392,8 @@ private final class UIKitSyntaxSelectionResponse: URLProtocol {
     override func startLoading() {
         guard let url = request.url else { return }
         let range = (Self.source as NSString).range(of: "(alpha, beta)")
-        let body = "{\"range\":{\"from\":\(range.location),\"to\":\(NSMaxRange(range))}}"
+        let node = "{\"from\":\(range.location),\"to\":\(NSMaxRange(range))}"
+        let body = "{\"range\":\(node),\"ranges\":[\(node),\(node)]}"
         let status = url.path == "/api/structure/selection" && request.httpMethod == "POST" ? 200 : 404
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -453,6 +454,18 @@ extension UIKitParityAcceptanceTests {
             }
             try mounted.command("editor.shrinkSelection")
             XCTAssertEqual(buffer.sourceEditorState?()?.selection, word)
+
+            let beta = (source as NSString).range(of: "beta")
+            XCTAssertTrue(buffer.selectMultiple([word, beta], source: source, revealStructure: false))
+            try await mounted.wait("The secondary selection did not paint") { !buffer.multiRects.isEmpty }
+            try mounted.command("editor.expandSelection")
+            try await mounted.wait("The two syntax selections did not combine") {
+                buffer.sourceEditorState?()?.selection == arguments && buffer.multiRanges.isEmpty
+            }
+            try mounted.command("editor.shrinkSelection")
+            XCTAssertEqual(buffer.multiRanges, [word, beta])
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, word)
+            try await mounted.wait("The restored secondary selection did not paint") { !buffer.multiRects.isEmpty }
             XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
             XCTAssertTrue(mounted.view(UITextView.self) { $0 === editor } === editor)
             XCTAssertTrue(exactUTF8(buffer.text, source))

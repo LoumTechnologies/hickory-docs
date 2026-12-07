@@ -14,38 +14,49 @@ Expansion asks the engine to parse the current draft. It accepts a reply
 only while the same command still owns the selection and the revision.
 Shrinking retraces successful steps without another request. Both operations
 retain selection direction and leave the presentation of folded lines in place.
+The primary range keeps its anchor and caret. Secondary ranges travel with
+it in one request. Keep the original roster so Shrink can separate ranges
+that expanded to the same syntax node.
 
 <ui:copy id="simple-workspace-command-adapters-android">
 package com.hickorydocs.simple
 
 import androidx.compose.ui.text.TextRange
 import kotlinx.coroutines.CancellationException
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal class SelectionExpansion {
     private var request = 0L
     private var revision = -1L
-    private var currentSelection: TextRange? = null
-    private val history = mutableListOf<TextRange>()
+    private var rosterRevision = -1L
+    private var currentSelections = emptyList<TextRange>()
+    private val history = mutableListOf<List<TextRange>>()
 
     fun move(expand: Boolean, workspace: Workspace, buffer: DocumentBuffer) {
         val ticket = ++request
-        if (buffer.state.composition != null || buffer.multiRanges.size > 1) return
+        if (buffer.state.composition != null) return
         val revision = buffer.sourceRevision
         val source = buffer.text
         val path = buffer.file.path
-        val selection = buffer.sourceSelection
-        if (this.revision != revision || currentSelection != selection) history.clear()
+        val selections = roster(buffer, source) ?: return
+        val rosterRevision = buffer.multiSelectionRevision
+        if (this.revision != revision || this.rosterRevision != rosterRevision || currentSelections != selections) history.clear()
         val retained = buffer.retainedDraft
-        if (!boundary(source, selection.min) || !boundary(source, selection.max)) return
+        if (selections.any { !boundary(source, it.min) || !boundary(source, it.max) }) return
         val stillForeground = workspace.captureForegroundNavigation()
 
-        fun install(target: TextRange): Boolean {
+        fun install(target: List<TextRange>): Boolean {
             if (!stillForeground() || workspace.currentBuffer !== buffer || request != ticket || buffer.sourceRevision != revision ||
-                buffer.file.path != path || buffer.retainedDraft !== retained || buffer.sourceSelection != selection ||
-                buffer.multiRanges.size > 1 || !buffer.selectSourceRange(target, source, revealStructure = false)) return false
+                buffer.file.path != path || buffer.retainedDraft !== retained || buffer.multiSelectionRevision != rosterRevision ||
+                roster(buffer, source) != selections) return false
+            val installed = if (target.size == 1) buffer.selectSourceRange(target.first(), source, revealStructure = false)
+                else buffer.selectMultiple(target.map { NativeSourceEdit(it.min, it.max, "") }, source,
+                    revealStructure = false, primary = target.first())
+            if (!installed) return false
             this.revision = buffer.sourceRevision
-            currentSelection = buffer.sourceSelection
+            this.rosterRevision = buffer.multiSelectionRevision
+            currentSelections = target
             buffer.focusSource?.invoke()
             return true
         }
@@ -55,27 +66,64 @@ internal class SelectionExpansion {
             return
         }
 
-        fun apply(range: TextRange?) {
-            val wider = range ?: widerLocalRange(source, selection) ?: return
-            val directed = if (selection.reversed) TextRange(wider.max, wider.min) else wider
-            if (install(directed)) history.add(selection)
+        fun apply(results: List<JSONObject?>?) {
+            val nodes = results?.takeIf { it.size == selections.size }
+            val proposed = selections.mapIndexed { index, selection ->
+                val wider = syntaxRange(nodes?.get(index), selection, source)
+                    ?: widerLocalRange(source, selection) ?: selection
+                if (selection.reversed) TextRange(wider.max, wider.min) else wider
+            }
+            val combined = mergeRanges(proposed)
+            if (combined != selections && install(combined)) history.add(selections)
         }
         val engine = workspace.engine
         if (engine == null || source.length > 512 * 1024) { apply(null); return }
         workspace.runCommand {
-            val node = try {
+            val results = try {
                 val payload = JSONObject().put("path", path).put("source", source)
-                    .put("from", selection.min).put("to", selection.max)
-                engine.request("POST", "/api/structure/selection", payload).optJSONObject("range")
+                if (selections.size == 1) {
+                    payload.put("from", selections.first().min).put("to", selections.first().max)
+                } else {
+                    payload.put("ranges", JSONArray(selections.map { JSONObject().put("from", it.min).put("to", it.max) }))
+                }
+                val reply = engine.request("POST", "/api/structure/selection", payload)
+                if (selections.size == 1) listOf(reply.optJSONObject("range"))
+                else reply.optJSONArray("ranges")?.takeIf { it.length() == selections.size }
+                    ?.let { ranges -> List(ranges.length()) { ranges.optJSONObject(it) } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) { null }
-            val from = node?.optInt("from", -1) ?: -1
-            val to = node?.optInt("to", -1) ?: -1
-            val range = if (from <= selection.min && to >= selection.max && (from < selection.min || to > selection.max) &&
-                boundary(source, from) && boundary(source, to)) TextRange(from, to) else null
-            apply(range)
+            apply(results)
         }
+    }
+
+    private fun roster(buffer: DocumentBuffer, source: String): List<TextRange>? {
+        val primary = buffer.sourceSelection
+        val rest = buffer.multiRanges
+        if (rest.size < 2) return listOf(primary)
+        if (buffer.multiSource != source || rest.first().from != primary.min || rest.first().to != primary.max) return null
+        return listOf(primary) + rest.drop(1).map { TextRange(it.from, it.to) }
+    }
+
+    private fun syntaxRange(node: JSONObject?, selection: TextRange, source: String): TextRange? {
+        val from = node?.optInt("from", -1) ?: return null
+        val to = node.optInt("to", -1)
+        return if (from <= selection.min && to >= selection.max && (from < selection.min || to > selection.max) &&
+            boundary(source, from) && boundary(source, to)) TextRange(from, to) else null
+    }
+
+    private fun mergeRanges(ranges: List<TextRange>): List<TextRange> {
+        val merged = mutableListOf<TextRange>()
+        for (range in ranges.sortedBy { it.min }) {
+            val last = merged.lastOrNull()
+            if (last != null && (last.min == range.min || range.min < last.max)) {
+                merged[merged.lastIndex] = TextRange(last.min, maxOf(last.max, range.max))
+            } else {
+                merged.add(TextRange(range.min, range.max))
+            }
+        }
+        if (ranges.first().reversed) merged[0] = TextRange(merged[0].max, merged[0].min)
+        return merged
     }
 
     private fun boundary(source: String, at: Int): Boolean {

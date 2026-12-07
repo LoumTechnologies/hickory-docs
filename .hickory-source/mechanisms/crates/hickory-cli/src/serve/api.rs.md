@@ -742,6 +742,8 @@ claim.
 The selection request parses the exact draft supplied by the editor. The
 path identifies the outer language. Markdown can route the selection into
 an authored code body. The request uses only the supplied draft.
+An ordered batch shares that draft and keeps an empty result in each slot
+without a grammar step. The original single-range response stays available.
 
 <storycode:copy id="f-e71b04ae5298-structure">
 // ---------------------------------------------------------------------------
@@ -786,15 +788,39 @@ pub async fn structure(State(state): State<LocalState>) -> ApiResult<Json<Value>
 pub struct SyntaxSelection {
     path: String,
     source: String,
+    #[serde(flatten)]
+    selection: SyntaxSelections,
+}
+
+#[derive(Deserialize)]
+struct SyntaxRange {
     from: usize,
     to: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SyntaxSelections {
+    Batch { ranges: Vec<SyntaxRange> },
+    Single(SyntaxRange),
+}
+
 pub async fn syntax_selection(Json(draft): Json<SyntaxSelection>) -> Json<Value> {
-    let range = tokio::task::spawn_blocking(move || {
-        hick_lsp::source_context::source_syntax_selection(&draft.path, &draft.source, draft.from, draft.to)
-    }).await.ok().flatten();
-    Json(json!({"range": range.map(|(from, to)| json!({"from": from, "to": to}))}))
+    let reply = tokio::task::spawn_blocking(move || {
+        let encode = |range: Option<(usize, usize)>| range.map(|(from, to)| json!({"from": from, "to": to}));
+        match draft.selection {
+            SyntaxSelections::Single(range) => json!({"range": encode(hick_lsp::source_context::source_syntax_selection(
+                &draft.path, &draft.source, range.from, range.to))}),
+            SyntaxSelections::Batch { ranges } if ranges.len() <= 256 => {
+                let positions: Vec<_> = ranges.into_iter().map(|range| (range.from, range.to)).collect();
+                let ranges: Vec<_> = hick_lsp::source_context::source_syntax_selections(&draft.path, &draft.source, &positions)
+                    .into_iter().map(encode).collect();
+                json!({"ranges": ranges})
+            }
+            SyntaxSelections::Batch { .. } => json!({"ranges": []}),
+        }
+    }).await.unwrap_or(Value::Null);
+    Json(reply)
 }
 
 </storycode:copy>
