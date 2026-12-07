@@ -4311,6 +4311,22 @@ preserve the viewport and editor identity. The explicit Rust-editor save
 retains the mixed separators and the exact emoji bytes. These replays
 exercise the two Simple Browser editors.
 
+The Apple and Android Edit menus expand a single source selection against
+the draft using the server's bundled grammar. They use word, line and
+document boundaries when the parser supplies no enclosing node. Shrink
+retraces the accepted steps locally. A pending syntax lookup leaves the
+editor interactive and verifies the active source, selection and editor
+before revealing its result. Selection commands do not write the draft.
+
+Through the running engine, a plain-file draft selects `(alpha, beta)`
+around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python
+fixture has a supplementary character on the same line and a CRLF ending.
+The engine smoke checks the UTF-16 range and retains the separate saved
+file byte for byte. The mounted AppKit test checks expansion and retracing
+against a controlled response. The mounted Mac Rust editor checks local
+word expansion. The Android Compose buffer test covers a backward
+selection and discards a held response after the caret moves.
+
 The Apple and Android Edit menus use the existing editor transactions
 for Move lines up, Move lines down, Duplicate lines and Delete lines
 when there is a single source selection. The mounted AppKit and Mac

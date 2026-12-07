@@ -37,6 +37,7 @@ pub(crate) fn post_observation(method: &axum::http::Method, path: &str) -> bool 
                 | "/api/project-packages/plan"
                 | "/api/tests/debug-plan"
                 | "/api/tests/source-candidates"
+                | "/api/structure/selection"
                 | "/api/construction/reading"
                 | "/api/changes/plan-resources"
                 | "/api/changes/resource-targets"
@@ -70,6 +71,7 @@ mod observation_tests {
             "/api/templates/plan",
             "/api/project-packages/plan",
             "/api/tests/source-candidates",
+            "/api/structure/selection",
             "/api/tests/debug-plan",
             "/api/construction/reading",
             "/api/changes/plan-resources",

@@ -522,6 +522,21 @@ pub async fn structure(State(state): State<LocalState>) -> ApiResult<Json<Value>
     })))
 }
 
+#[derive(serde::Deserialize)]
+pub struct SyntaxSelection {
+    path: String,
+    source: String,
+    from: usize,
+    to: usize,
+}
+
+pub async fn syntax_selection(Json(draft): Json<SyntaxSelection>) -> Json<Value> {
+    let range = tokio::task::spawn_blocking(move || {
+        hick_structure::enclosing_selection(&draft.path, &draft.source, draft.from, draft.to)
+    }).await.ok().flatten();
+    Json(json!({"range": range.map(|(from, to)| json!({"from": from, "to": to}))}))
+}
+
 // ---------------------------------------------------------------------------
 // The folder tree
 // ---------------------------------------------------------------------------

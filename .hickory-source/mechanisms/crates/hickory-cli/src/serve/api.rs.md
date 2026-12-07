@@ -739,6 +739,10 @@ installed a download. The client draws these links as a different kind
 from the ones the weaver computed, because they are a different kind of
 claim.
 
+The selection request parses the exact draft supplied by the editor. The
+path chooses a grammar. The request never opens that path or uses the saved
+workspace text, which could differ from the draft.
+
 <storycode:copy id="f-e71b04ae5298-structure">
 // ---------------------------------------------------------------------------
 // Outputs — the lineage ribbons
@@ -776,6 +780,21 @@ pub async fn structure(State(state): State<LocalState>) -> ApiResult<Json<Value>
         "files": files,
         "links": links,
     })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SyntaxSelection {
+    path: String,
+    source: String,
+    from: usize,
+    to: usize,
+}
+
+pub async fn syntax_selection(Json(draft): Json<SyntaxSelection>) -> Json<Value> {
+    let range = tokio::task::spawn_blocking(move || {
+        hick_structure::enclosing_selection(&draft.path, &draft.source, draft.from, draft.to)
+    }).await.ok().flatten();
+    Json(json!({"range": range.map(|(from, to)| json!({"from": from, "to": to}))}))
 }
 
 </storycode:copy>

@@ -337,6 +337,7 @@ mod independent_capability_tests {
             assert!(startup.result().is_none_or(|result| result.is_err()));
             for path in [
                 "/api/tests/source-candidates",
+                "/api/structure/selection",
                 "/api/source-history/restore-draft",
                 "/api/behavior/reading",
                 "/api/behavior/source",

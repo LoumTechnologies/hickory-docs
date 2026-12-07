@@ -43,6 +43,7 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     // This intent token advances synchronously in owned edit/selection/undo
     // paths; source-equal undo cannot revive a reviewed template request.
     private var sourceRevisionValue=0L
+    internal val selectionExpansion = SelectionExpansion()
     private var sourceRevisionPublished by mutableStateOf(0L)
     val sourceRevision:Long get(){sourceRevisionPublished;return sourceRevisionValue}
     fun advanceSourceRevision(publish:Boolean=true){sourceRevisionValue++;if(publish)publishSourceRevision()}
@@ -220,20 +221,25 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var findReplacement by mutableStateOf("")
     var findCase by mutableStateOf(false)
     var findRegex by mutableStateOf(false)
-    fun selectSourceRange(from: Int, to: Int, source: String): Boolean {
+    fun selectSourceRange(from: Int, to: Int, source: String): Boolean =
+        from >= 0 && from <= to && selectSourceRange(TextRange(from, to), source)
+    internal fun selectSourceRange(selection: TextRange, source: String, revealStructure: Boolean = true): Boolean {
+        val from = selection.min
+        val to = selection.max
         if (!matchesSource(source) || state.composition != null || !validSourceEdits(listOf(NativeSourceEdit(from, to, "")), source.length)) return false
         retainedDraft?.let {
-            val selection = TextRange(from, to)
             if (!it.select(selection)) return false
             if (!applyingMulti) clearMulti()
-            clearFolds()
+            if (revealStructure) clearFolds()
             recordRetainedSelection(selection)
             return true
         }
         if (!applyingMulti) clearMulti()
         val previousSelection=state.selection
-        clearFolds(); state.edit { selection = TextRange(from, to) }
+        if (revealStructure) clearFolds()
+        state.edit { this.selection = selection }
         if(state.selection!=previousSelection)advanceSourceRevision()
+        if (!revealStructure) return true
         val selected=state.selection;val scroll=sourceScroll.value
         debugRevealSource=source;debugRevealCurrent={text==source&&state.selection==selected&&sourceScroll.value==scroll}
         debugReveal = source.take(from).count { it == '\n' } to ((debugReveal?.second ?: 0) + 1)

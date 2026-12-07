@@ -139,6 +139,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var captureRecoveryViewport:(()->CGPoint)?
     // Source equality alone must not revive a preview after edit/undo.
     var sourceEditIdentity=UUID()
+    @ObservationIgnored var selectionExpansion = SelectionExpansion()
     private(set) var agentSourceRevision:UInt64?=0
     func retireAgentContext(){agentSourceRevision=agentSourceRevision.flatMap{$0 == UInt64.max ? nil:$0+1}}
     @ObservationIgnored var saveHistoryAttempt:SourceSaveAttempt?
@@ -437,6 +438,7 @@ struct StartupSourceObservation {
     var findCase = false
     var findRegex = false
     @ObservationIgnored var selectSourceRange: ((NSRange, String) -> Bool)?
+    @ObservationIgnored var selectSourceKeepingPresentation: ((NSRange, String) -> Bool)?
     @ObservationIgnored var selectRetainedSearchRange: ((NSRange, ExactSourceText) -> Bool)?
     @ObservationIgnored var canReflectWorkspaceEdits: (([NativeSourceEdit], String) -> Bool)?
     @ObservationIgnored var adoptSourceDraft: ((String, String, SourceReplacement) -> Bool)?
@@ -936,6 +938,10 @@ struct StartupSourceObservation {
         didSet { if oldValue != focused { paneInteraction = UUID() } }
     }
     @ObservationIgnored private var paneInteraction = UUID()
+    func captureForegroundNavigation() -> () -> Bool {
+        let interaction = paneInteraction, scope = generation
+        return { self.paneInteraction == interaction && self.generation == scope }
+    }
     var filesRoot = "Workspace"
     var filesRefreshing = false
     var filesRefreshError = ""

@@ -98,6 +98,50 @@ fn parser_for(language: &str) -> Option<Parser> {
     Some(parser)
 }
 
+pub fn enclosing_selection(path: &str, source: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    if source.len() > 512 * 1024 || from > to {
+        return None;
+    }
+    let byte_at = |offset| {
+        let mut position = 0;
+        for (byte, ch) in source.char_indices() {
+            if position == offset {
+                let splits_crlf = byte > 0 && source.as_bytes()[byte - 1] == b'\r' && ch == '\n';
+                return (!splits_crlf).then_some(byte);
+            }
+            position += ch.len_utf16();
+            if position > offset {
+                return None;
+            }
+        }
+        (position == offset).then_some(source.len())
+    };
+    let (start, end) = (byte_at(from)?, byte_at(to)?);
+    let mut parser = parser_for(path)?;
+    #[allow(deprecated)]
+    parser.set_timeout_micros(100_000);
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    let mut best = None;
+    for offset in [Some(start).filter(|byte| *byte < source.len()), start.checked_sub(1)].into_iter().flatten() {
+        let mut node = root.named_descendant_for_byte_range(offset, offset + 1);
+        while let Some(candidate) = node.filter(|node| node.parent().is_some()) {
+            let range = candidate.byte_range();
+            if !candidate.is_error() && range.start <= start && range.end >= end
+                && (range.start < start || range.end > end)
+            {
+                if best.as_ref().is_none_or(|previous: &std::ops::Range<usize>| range.len() < previous.len()) {
+                    best = Some(range);
+                }
+                break;
+            }
+            node = candidate.parent();
+        }
+    }
+    let range = best?;
+    Some((source.get(..range.start)?.encode_utf16().count(), source.get(..range.end)?.encode_utf16().count()))
+}
+
 /// Node kinds that introduce a name, per language family.
 ///
 /// Kept as a table rather than a query file: the set is small, it is the same
@@ -365,6 +409,20 @@ pub fn resolve(files: &[FileStructure]) -> Vec<StructuralLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enclosing_selection_climbs_python_nodes_in_utf16() {
+        let source = "note = '🧪'; total = combine(alpha, beta)\r\n";
+        let at = |needle: &str| source[..source.find(needle).unwrap()].encode_utf16().count();
+        let alpha = at("alpha");
+        let arguments = (at("("), at(")") + 1);
+        assert_eq!(enclosing_selection("main.py", source, alpha + 2, alpha + 2), Some((alpha, alpha + 5)));
+        assert_eq!(enclosing_selection("main.py", source, alpha, alpha + 5), Some(arguments));
+        assert_eq!(enclosing_selection("main.py", source, arguments.0, arguments.1), Some((at("combine"), arguments.1)));
+        assert_eq!(enclosing_selection("main.py", source, at("🧪") + 1, at("🧪") + 1), None);
+        assert_eq!(enclosing_selection("main.py", source, at("\n"), at("\n")), None);
+        assert_eq!(enclosing_selection("main.unknown", source, alpha, alpha + 5), None);
+    }
 
     const PY: &str = r#"
 def load(path):

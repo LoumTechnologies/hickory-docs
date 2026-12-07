@@ -41,6 +41,9 @@ The selections below preserve the original byte order. Narrative reading order d
 
 Named analysis requests read snapshots without holding the filesystem write gate. Unknown POST requests retain conservative serialization. The tests hold the gate while observations finish, and wait until a pending observation has actually entered before checking that a save can acquire it.
 
+Syntax selection parses the supplied draft in memory. It can run while a
+filesystem write is pending, and a save can proceed while the parser runs.
+
 <storycode:copy id="observation-dispatch">
 /// Preserve the existing GET policy and identify named POST observations explicitly.
 /// New or unknown POST routes remain serialized filesystem acts by default.
@@ -69,6 +72,7 @@ pub(crate) fn post_observation(method: &axum::http::Method, path: &str) -> bool 
                 | "/api/project-packages/plan"
                 | "/api/tests/debug-plan"
                 | "/api/tests/source-candidates"
+                | "/api/structure/selection"
                 | "/api/construction/reading"
                 | "/api/changes/plan-resources"
                 | "/api/changes/resource-targets"
@@ -102,6 +106,7 @@ mod observation_tests {
             "/api/templates/plan",
             "/api/project-packages/plan",
             "/api/tests/source-candidates",
+            "/api/structure/selection",
             "/api/tests/debug-plan",
             "/api/construction/reading",
             "/api/changes/plan-resources",

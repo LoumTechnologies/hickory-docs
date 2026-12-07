@@ -1343,6 +1343,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/find", get(find::find))
         .route("/find/replace", post(find::replace))
         .route("/structure", get(api::structure))
+        .route("/structure/selection", post(api::syntax_selection))
         // Who last touched each line. Off by default in the editor, so this
         // is only ever asked for by someone who turned the column on.
         .route("/blame", get(api::blame))

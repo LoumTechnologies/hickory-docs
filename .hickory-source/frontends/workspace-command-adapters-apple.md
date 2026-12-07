@@ -14,6 +14,13 @@ last line. The mounted source accepts the replacement and resulting
 selection through its exact-source draft edit callback. The command
 leaves a native composition or a multiple-selection roster in place.
 
+Selection expansion asks the engine to parse the draft only when invoked.
+Keep a history of accepted selections so Shrink can restore the previous
+range without parsing. A moved caret, refreshed source, changed mounted
+editor or newer command makes a pending response obsolete. With no grammar
+range, use the local word, line and document boundaries. Move the selection
+without forcing tables into source mode or opening folded sections.
+
 <ui:copy id="simple-workspace-command-adapters-apple">
 import Foundation
 
@@ -31,6 +38,102 @@ let macEditorCommandDescriptors = [
     CommandDescriptor(id: "debug.out", label: "Step Out", group: "Debug", requires: "always"),
 ]
 #endif
+
+@MainActor
+final class SelectionExpansion {
+    private struct Reply: Decodable {
+        struct Range: Decodable { let from: Int; let to: Int }
+        let range: Range?
+    }
+
+    private var request = UUID()
+    private var revision: UUID?
+    private var selectionIdentity: UUID?
+    private var editor: UUID?
+    private var history: [NSRange] = []
+
+    func move(_ expand: Bool, in workspace: Workspace, buffer: DocumentBuffer) {
+        let ticket = UUID()
+        request = ticket
+        guard let mounted = buffer.sourceEditorState?(), mounted.attached, !mounted.composing,
+              mounted.selections == 1, buffer.multiRanges.count < 2 else { return }
+        let revision = buffer.sourceEditIdentity, selectionIdentity = buffer.selectionIdentity
+        if self.revision != revision || self.selectionIdentity != selectionIdentity || editor != mounted.identity {
+            history.removeAll()
+        }
+        let selection = mounted.selection, source = buffer.text, path = buffer.file.path
+        guard let end = validEnd(selection, in: source) else { return }
+        let stillForeground = workspace.captureForegroundNavigation()
+
+        func install(_ range: NSRange) -> Bool {
+            guard stillForeground(), workspace.currentBuffer === buffer, request == ticket,
+                  buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selectionIdentity,
+                  exactUTF8(buffer.file.path, path), let current = buffer.sourceEditorState?(),
+                  current.identity == mounted.identity, current.attached, !current.composing,
+                  current.selection == selection, current.selections == 1,
+                  buffer.selectSourceKeepingPresentation?(range, source) == true else { return false }
+            self.revision = revision
+            self.selectionIdentity = buffer.selectionIdentity
+            self.editor = mounted.identity
+            buffer.focusSource?()
+            return true
+        }
+
+        if !expand {
+            if let previous = history.last, install(previous) { history.removeLast() }
+            return
+        }
+
+        func apply(_ range: NSRange?) {
+            let target = range ?? widerLocalRange(source, selection)
+            if let target, install(target) { history.append(selection) }
+        }
+        guard let engine = workspace.engine, source.utf8.count <= 512 * 1024 else { apply(nil); return }
+        Task {
+            let reply: Reply? = try? await engine.request("POST", "/api/structure/selection",
+                body: ["path": path, "source": source, "from": selection.location, "to": end])
+            let node = reply?.range.flatMap { range -> NSRange? in
+                guard range.from >= 0, range.from <= selection.location, range.to >= end,
+                      range.to <= source.utf16.count, range.from < selection.location || range.to > end else { return nil }
+                let target = NSRange(location: range.from, length: range.to - range.from)
+                return validEnd(target, in: source) == nil ? nil : target
+            }
+            apply(node)
+        }
+    }
+
+    private func validEnd(_ range: NSRange, in source: String) -> Int? {
+        let text = source as NSString
+        guard range.location >= 0, range.location <= text.length, range.length >= 0,
+              range.length <= text.length - range.location else { return nil }
+        let end = NSMaxRange(range)
+        for at in [range.location, end] where at > 0 && at < text.length {
+            if text.character(at: at - 1) == 13 && text.character(at: at) == 10 { return nil }
+            if String.Index(utf16Offset: at, in: source).samePosition(in: source.unicodeScalars) == nil { return nil }
+        }
+        return end
+    }
+
+    private func widerLocalRange(_ source: String, _ selection: NSRange) -> NSRange? {
+        let text = source as NSString, at = selection.location
+        let previous = text.range(of: "\n", options: [.backwards, .literal], range: NSRange(location: 0, length: at))
+        let start = previous.location == NSNotFound ? 0 : NSMaxRange(previous)
+        let next = text.range(of: "\n", options: .literal, range: NSRange(location: at, length: text.length - at))
+        var end = next.location == NSNotFound ? text.length : next.location
+        if next.location != NSNotFound, end > start, text.character(at: end - 1) == 13 { end -= 1 }
+        if at <= end, selection.length == 0 {
+            let row = text.substring(with: NSRange(location: start, length: end - start)) as NSString
+            let offset = at - start
+            let before = row.range(of: "[\\p{ID_Continue}$]+$", options: .regularExpression, range: NSRange(location: 0, length: offset)).length
+            let after = row.range(of: "^[\\p{ID_Continue}$]+", options: .regularExpression, range: NSRange(location: offset, length: row.length - offset)).length
+            if before + after > 0 { return NSRange(location: at - before, length: before + after) }
+        }
+        let line = NSRange(location: start, length: end - start)
+        if NSMaxRange(selection) <= end, line != selection { return line }
+        let document = NSRange(location: 0, length: text.length)
+        return selection == document ? nil : document
+    }
+}
 
 private enum LineCommand: String, CaseIterable {
     case moveLinesUp, moveLinesDown, duplicateLines, deleteLines
@@ -138,6 +241,8 @@ extension Workspace {
                 if let buffer = self.currentBuffer { command.apply(to: buffer) }
             }
         }
+        handlers["editor.expandSelection"] = { if let buffer = self.currentBuffer { buffer.selectionExpansion.move(true, in: self, buffer: buffer) } }
+        handlers["editor.shrinkSelection"] = { if let buffer = self.currentBuffer { buffer.selectionExpansion.move(false, in: self, buffer: buffer) } }
         for query in SemanticQuery.allCases {handlers["semantic."+query.rawValue]={Task {await self.currentBuffer?.language?.navigate(query)}}}
         if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
             handlers["file.newProject"] = { self.showProviderProject = true }

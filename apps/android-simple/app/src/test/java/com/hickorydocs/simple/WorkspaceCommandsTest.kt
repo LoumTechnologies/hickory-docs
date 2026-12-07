@@ -2,7 +2,17 @@ package com.hickorydocs.simple
 import org.junit.Assert.*
 import org.junit.Test
 import androidx.compose.ui.text.TextRange
+import java.net.InetSocketAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 class WorkspaceCommandsTest {
     @Test fun bundledCommandsRecheckContext() {
         val descriptors=commandDescriptors(javaClass.classLoader!!.getResourceAsStream("commands.json")!!.bufferedReader().use {it.readText()});assertTrue(descriptors.isNotEmpty())
@@ -14,6 +24,67 @@ class WorkspaceCommandsTest {
     }
 }
 class AndroidLineCommandTest {
+    @Test fun selectionCommandsRequestTheDraftAndPreserveBackwardSelection() = runBlocking {
+        val source = "note = '🧪'; total = combine(alpha, beta)\r\n"
+        val start = source.indexOf("alpha")
+        val alpha = TextRange(start + 5, start)
+        val arguments = TextRange(source.indexOf(')') + 1, source.indexOf('('))
+        val listener = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val captured = AtomicReference<JSONObject>()
+        val pause = AtomicReference<CountDownLatch>()
+        listener.createContext("/api/structure/selection") { exchange ->
+            captured.set(JSONObject(exchange.requestBody.bufferedReader().use { it.readText() }))
+            pause.get()?.await(5, TimeUnit.SECONDS)
+            val reply = "{\"range\":{\"from\":${arguments.min},\"to\":${arguments.max}}}".toByteArray()
+            exchange.sendResponseHeaders(200, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        listener.start()
+        try {
+            val path = "total.py"
+            val buffer = DocumentBuffer(FileNode(path, path, false, emptyList(), null, null), FileText(source, "base"))
+            val workspace = Workspace(this)
+            workspace.buffers[path] = buffer
+            workspace.show(path)
+            workspace.engine = Engine("http://127.0.0.1:${listener.address.port}")
+            val descriptors = commandDescriptors(javaClass.classLoader!!.getResourceAsStream("commands.json")!!.bufferedReader().use { it.readText() })
+            fun command(name: String) = workspace.commands(descriptors).single { it.id == "editor." + name }.also { assertNull(it.reason) }
+            val state = buffer.state
+            state.edit { selection = alpha }
+            buffer.foldSource = source
+            buffer.foldedLines = setOf(1)
+            command("expandSelection").run()
+            withTimeout(5000) { while (state.selection != arguments) delay(10) }
+            assertEquals(source, captured.get().getString("source"))
+            assertEquals(start, captured.get().getInt("from"))
+            command("shrinkSelection").run()
+            assertEquals(alpha, state.selection)
+            assertEquals(setOf(1), buffer.foldedLines)
+
+            val release = CountDownLatch(1)
+            captured.set(null)
+            pause.set(release)
+            command("expandSelection").run()
+            withTimeout(5000) { while (captured.get() == null) delay(10) }
+            val pending = coroutineContext[Job]!!.children.toList()
+            assertTrue(pending.isNotEmpty())
+            state.edit { selection = TextRange(source.indexOf("beta")) }
+            release.countDown()
+            withTimeout(5000) { pending.joinAll() }
+            assertEquals(TextRange(source.indexOf("beta")), state.selection)
+
+            workspace.engine = null
+            state.edit { selection = TextRange(start + 2) }
+            command("expandSelection").run()
+            assertEquals(TextRange(start, start + 5), state.selection)
+            command("shrinkSelection").run()
+            assertEquals(TextRange(start + 2), state.selection)
+            assertSame(state, buffer.state)
+            assertEquals(source, buffer.text)
+            assertFalse(buffer.dirty)
+        } finally { pause.get()?.countDown(); listener.stop(0) }
+    }
+
     @Test fun lineCommandsRetainDraftSelectionAndUndo() = runBlocking {
         val source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
         val moved = "def total():\r\n    return value\n    value = combine(alpha, beta)\r\n# tail 🧪"

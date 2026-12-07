@@ -48,6 +48,62 @@ between Shift taps.
 import AppKit
 
 @MainActor final class MacLineCommandTests: XCTestCase {
+    func testSelectionCommandsUseDraftSyntaxAndRetraceTheMountedSelection() async throws {
+        _ = NSApplication.shared
+        let source = "note = '🧪'; total = combine(alpha, beta)\r\n"
+        let text = source as NSString
+        let alpha = text.range(of: "alpha")
+        let arguments = text.range(of: "(alpha, beta)")
+        let file = FileNode(name: "total.py", path: "total.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let workspace = Workspace()
+        workspace.buffers[file.path] = buffer
+        workspace.showSource(file.path)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ResponseProtocol.self]
+        let session = URLSession(configuration: configuration)
+        workspace.engine = try Engine(address: "http://localhost:11223", session: session)
+        ResponseProtocol.resetRequests()
+        ResponseProtocol.status = 200
+        ResponseProtocol.response = Data("{\"range\":{\"from\":\(arguments.location),\"to\":\(NSMaxRange(arguments))}}".utf8)
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.makeFirstResponder(editor.text)
+        defer { window.orderOut(nil); window.contentView = nil; session.invalidateAndCancel() }
+        editor.text.setSelectedRange(alpha)
+        buffer.tableSourceVisible = false
+
+        let expand = try XCTUnwrap(workspace.commands().first { $0.id == "editor.expandSelection" })
+        let shrink = try XCTUnwrap(workspace.commands().first { $0.id == "editor.shrinkSelection" })
+        XCTAssertNil(expand.reason)
+        expand.run()
+        for _ in 0..<100 where editor.text.selectedRange() != arguments {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(editor.text.selectedRange(), arguments)
+        XCTAssertFalse(buffer.tableSourceVisible)
+        let route = "/api/structure/selection"
+        let request = try XCTUnwrap(ResponseProtocol.requestBodies(route).last)
+        XCTAssertEqual(request["source"] as? String, source)
+        XCTAssertEqual(request["from"] as? Int, alpha.location)
+        shrink.run()
+        XCTAssertEqual(editor.text.selectedRange(), alpha)
+        XCTAssertEqual(ResponseProtocol.requestCount(route), 1)
+
+        workspace.engine = nil
+        let word = NSRange(location: alpha.location + 2, length: 0)
+        editor.text.setSelectedRange(word)
+        expand.run()
+        XCTAssertEqual(editor.text.selectedRange(), alpha)
+        editor.text.setSelectedRange(NSRange(location: alpha.location + 3, length: 0))
+        shrink.run()
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: alpha.location + 3, length: 0))
+        XCTAssertTrue(exactUTF8(editor.text.string, source))
+        XCTAssertFalse(buffer.dirty)
+    }
+
     func testCommandsEditMountedSourceAndRetainNativeUndo() throws {
         _ = NSApplication.shared
         let source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
@@ -146,6 +202,15 @@ import AppKit
         XCTAssertTrue(buffer.redoSource?() == true)
         XCTAssertTrue(editor.document.snapshot().matchesText(moved))
         XCTAssertTrue(exactUTF8(buffer.base, source))
+
+        let word = (moved as NSString).range(of: "second")
+        let caret = NSRange(location: word.location + 2, length: 0)
+        XCTAssertTrue(editor.setSelection(caret))
+        try XCTUnwrap(workspace.commands().first { $0.id == "editor.expandSelection" }).run()
+        XCTAssertEqual(editor.sourceSelection, word)
+        try XCTUnwrap(workspace.commands().first { $0.id == "editor.shrinkSelection" }).run()
+        XCTAssertEqual(editor.sourceSelection, caret)
+        XCTAssertTrue(editor.document.snapshot().matchesText(moved))
     }
     #endif
 }

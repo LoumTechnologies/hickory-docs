@@ -2135,6 +2135,9 @@ private struct EquationLayout: Equatable {
         buffer.reflectWorkspaceEdits = { [weak self] edits, source, after in self?.applySourceEdits(edits, source: source, expectedModelSource: after) ?? false }
         buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) ?? false }
         buffer.selectSourceRange = { [weak self] range, source in self?.selectSourceRange(range, source: source) ?? false }
+        buffer.selectSourceKeepingPresentation = { [weak self] range, source in
+            self?.selectSourceRange(range, source: source, revealStructure: false) ?? false
+        }
         paint(buffer.language?.tokens ?? [], source: buffer.text)
         measureDebugLines()
     }
@@ -2142,11 +2145,12 @@ private struct EquationLayout: Equatable {
         if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
-    func selectSourceRange(_ range: NSRange, source: String) -> Bool {
+    func selectSourceRange(_ range: NSRange, source: String, revealStructure: Bool = true) -> Bool {
         guard exactUTF8(text.string,source), exactUTF8(buffer.text,source), !text.hasMarkedText(),
               validSourceEdits([NativeSourceEdit(range: range, text: "")], length: (source as NSString).length) else { return false }
         if !buffer.applyingMulti { buffer.clearMulti() }
-        buffer.tableSourceVisible = true; unfoldAll(); text.setSelectedRange(range); buffer.selection = range; text.scrollRangeToVisible(range); return true
+        if revealStructure { buffer.tableSourceVisible = true; unfoldAll() }
+        text.setSelectedRange(range); buffer.selection = range; text.scrollRangeToVisible(range); return true
     }
     func applyTableEdit(_ edit: NativeSourceEdit, source: String) -> Bool {
         guard exactUTF8(buffer.text,source), !buffer.readOnly else { return false }
@@ -3019,14 +3023,18 @@ import UIKit
         buffer.reflectWorkspaceEdits = { [weak self] edits, source, after in self?.applySourceEdits(edits, source: source, expectedModelSource: after) ?? false }
         buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) ?? false }
         buffer.selectSourceRange = { [weak self] range, source in self?.selectSourceRange(range, source: source) ?? false }
+        buffer.selectSourceKeepingPresentation = { [weak self] range, source in
+            self?.selectSourceRange(range, source: source, revealStructure: false) ?? false
+        }
         paint(buffer.language?.tokens ?? [], source: buffer.text)
         measureDebugLines()
     }
-    func selectSourceRange(_ range: NSRange, source: String) -> Bool {
+    func selectSourceRange(_ range: NSRange, source: String, revealStructure: Bool = true) -> Bool {
         guard exactUTF8(text.text,source), exactUTF8(buffer.text,source), text.markedTextRange == nil,
               validSourceEdits([NativeSourceEdit(range: range, text: "")], length: (source as NSString).length) else { return false }
         if !buffer.applyingMulti { buffer.clearMulti() }
-        buffer.tableSourceVisible = true; unfoldAll(); text.selectedRange = range; buffer.selection = range; text.scrollRangeToVisible(range); return true
+        if revealStructure { buffer.tableSourceVisible = true; unfoldAll() }
+        text.selectedRange = range; buffer.selection = range; text.scrollRangeToVisible(range); return true
     }
     func applyTableEdit(_ edit: NativeSourceEdit, source: String) -> Bool {
         guard exactUTF8(buffer.text,source), !buffer.readOnly else { return false }
@@ -4246,6 +4254,7 @@ private struct RustMarkupProjection: Sendable {
             guard !self.surface.editor.isComposingText else { return false }
             return self.surface.editor.setSelection(range)
         }
+        buffer.selectSourceKeepingPresentation = buffer.selectSourceRange
         buffer.applySourceEdits = { [weak self] edits, source in
             self?.applySourceEdits(edits, from: source) == true
         }
@@ -5358,6 +5367,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
                   buffer.sourceRevision.matches(expected) else { return false }
             return self.surface.showSelection(range)
         }
+        buffer.selectSourceKeepingPresentation = buffer.selectSourceRange
         buffer.selectRetainedSearchRange = { [weak self] range, expected in
             guard let self, self.revision == self.buffer?.sourceEditIdentity, let expected = expected.retainedSnapshot,
                   !self.surface.isComposingText, expected.hasSameText(as: self.surface.snapshot) else { return false }

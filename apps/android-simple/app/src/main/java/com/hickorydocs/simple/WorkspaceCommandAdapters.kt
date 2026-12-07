@@ -1,6 +1,95 @@
 package com.hickorydocs.simple
 
 import androidx.compose.ui.text.TextRange
+import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
+
+internal class SelectionExpansion {
+    private var request = 0L
+    private var revision = -1L
+    private var currentSelection: TextRange? = null
+    private val history = mutableListOf<TextRange>()
+
+    fun move(expand: Boolean, workspace: Workspace, buffer: DocumentBuffer) {
+        val ticket = ++request
+        if (buffer.state.composition != null || buffer.multiRanges.size > 1) return
+        val revision = buffer.sourceRevision
+        val source = buffer.text
+        val path = buffer.file.path
+        val selection = buffer.sourceSelection
+        if (this.revision != revision || currentSelection != selection) history.clear()
+        val retained = buffer.retainedDraft
+        if (!boundary(source, selection.min) || !boundary(source, selection.max)) return
+        val stillForeground = workspace.captureForegroundNavigation()
+
+        fun install(target: TextRange): Boolean {
+            if (!stillForeground() || workspace.currentBuffer !== buffer || request != ticket || buffer.sourceRevision != revision ||
+                buffer.file.path != path || buffer.retainedDraft !== retained || buffer.sourceSelection != selection ||
+                buffer.multiRanges.size > 1 || !buffer.selectSourceRange(target, source, revealStructure = false)) return false
+            this.revision = buffer.sourceRevision
+            currentSelection = buffer.sourceSelection
+            buffer.focusSource?.invoke()
+            return true
+        }
+        if (!expand) {
+            val previous = history.lastOrNull()
+            if (previous != null && install(previous)) history.removeAt(history.lastIndex)
+            return
+        }
+
+        fun apply(range: TextRange?) {
+            val wider = range ?: widerLocalRange(source, selection) ?: return
+            val directed = if (selection.reversed) TextRange(wider.max, wider.min) else wider
+            if (install(directed)) history.add(selection)
+        }
+        val engine = workspace.engine
+        if (engine == null || source.length > 512 * 1024) { apply(null); return }
+        workspace.runCommand {
+            val node = try {
+                val payload = JSONObject().put("path", path).put("source", source)
+                    .put("from", selection.min).put("to", selection.max)
+                engine.request("POST", "/api/structure/selection", payload).optJSONObject("range")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
+            val from = node?.optInt("from", -1) ?: -1
+            val to = node?.optInt("to", -1) ?: -1
+            val range = if (from <= selection.min && to >= selection.max && (from < selection.min || to > selection.max) &&
+                boundary(source, from) && boundary(source, to)) TextRange(from, to) else null
+            apply(range)
+        }
+    }
+
+    private fun boundary(source: String, at: Int): Boolean {
+        if (at !in 0..source.length) return false
+        if (at == 0 || at == source.length) return true
+        return !(source[at - 1] == '\r' && source[at] == '\n') &&
+            !(source[at - 1].isHighSurrogate() && source[at].isLowSurrogate())
+    }
+
+    private fun widerLocalRange(source: String, selection: TextRange): TextRange? {
+        val at = selection.min
+        val start = source.lastIndexOf('\n', at - 1) + 1
+        val lf = source.indexOf('\n', at)
+        val end = when {
+            lf < 0 -> source.length
+            lf > start && source[lf - 1] == '\r' -> lf - 1
+            else -> lf
+        }
+        if (at <= end && selection.collapsed) {
+            val before = wordEnd.find(source.substring(start, at))?.value?.length ?: 0
+            val after = wordStart.find(source.substring(at, end))?.value?.length ?: 0
+            if (before + after > 0) return TextRange(at - before, at + after)
+        }
+        if (selection.max <= end && (selection.min != start || selection.max != end)) return TextRange(start, end)
+        return if (selection.min == 0 && selection.max == source.length) null else TextRange(0, source.length)
+    }
+
+    companion object {
+        private val wordEnd = Regex("[\\p{javaUnicodeIdentifierPart}$]+$")
+        private val wordStart = Regex("^[\\p{javaUnicodeIdentifierPart}$]+")
+    }
+}
 
 private enum class LineCommand {
     moveLinesUp, moveLinesDown, duplicateLines, deleteLines;
@@ -96,6 +185,8 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     for (command in LineCommand.entries) {
         handlers["editor." + command.name] = { currentBuffer?.let { command.apply(it) } }
     }
+    handlers["editor.expandSelection"] = { currentBuffer?.let { it.selectionExpansion.move(true, this, it) }; Unit }
+    handlers["editor.shrinkSelection"] = { currentBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
     for(query in SemanticQuery.entries)handlers["semantic."+query.name.replaceFirstChar {it.lowercase()}]={runCommand {currentBuffer?.language?.navigate(query)}}
     handlers.putAll(ui)
     return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null)},handlers,descriptors)
