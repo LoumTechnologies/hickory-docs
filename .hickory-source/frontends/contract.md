@@ -4311,6 +4311,21 @@ preserve the viewport and editor identity. The explicit Rust-editor save
 retains the mixed separators and the exact emoji bytes. These replays
 exercise the two Simple Browser editors.
 
+KDE and WinForms use that same line planner for the Edit menu and native
+shortcuts. The host captures the selection when the command starts, then
+checks it again with the source revision and write permission before
+applying one undoable batch. Native input selects the source pane for the
+workspace's commands, including after focus has been in Files.
+
+In mounted KDE, Alt+Up and Alt+Down moved a line in a CRLF Python file next
+to an emoji. Moving up carried the backward UTF-16 selection from anchor
+29 and caret 24 to anchor 15 and caret 10. The Edit menu duplicated the
+line, and Ctrl+Shift+K deleted the duplicate. Native Undo and Redo restored
+the exact text and selection. A line move held while the caret moved to the
+start of the document was refused. The pane and saved bytes stayed intact.
+The focused native scenario is `scripts/test-simple-linux.mjs --native-lines-only`.
+The WinForms cross-build passed. Live WinForms line commands remain unverified.
+
 The Apple and Android Edit menus expand the current source selections
 against one draft using the server's bundled grammar. Each selection uses
 word, line and document boundaries when the parser supplies no enclosing

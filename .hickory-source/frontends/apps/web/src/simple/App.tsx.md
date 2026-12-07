@@ -1074,6 +1074,10 @@ reuses the current Files entry and the ordinary editor path.
     }
     const document = bufferForTab(tab);
     return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document} sendDecision={sendDecision}
+      onNativeFocus={() => {
+        const group = groups(liveLayout.current).find(candidate => candidate.active === tab);
+        if (group && bufferForTab(tab) === document) setFocused(group.id);
+      }}
       metric={coverageMeasure} selectMetric={metric => { setCoverageMeasure(metric); setCoverageVisit(""); }}
       visited={coverageVisit} visit={setCoverageVisit}
       publishCoverage={graph => setWorkspaceCoverage({ mount: coverageMount, graph })}
@@ -2099,9 +2103,10 @@ revision cannot move the reading to a different document.
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
-function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence, sendDecision, metric, selectMetric, visited, visit, publishCoverage }: {
+function AuthoredDocumentPane({ buffer, current, onNativeFocus, navigatePrompt, navigateEvidence, sendDecision, metric, selectMetric, visited, visit, publishCoverage }: {
   buffer: Buffer;
   current: () => boolean;
+  onNativeFocus: () => void;
   navigatePrompt: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
   navigateEvidence: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
   sendDecision?: (change: DecisionCommand) => Promise<void>;
@@ -2119,7 +2124,7 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidenc
   const passages = useMemo(() => projection.passages.filter(row => row.anchor.path === path && graph?.passage_sources?.[path] === graph?.source_sha256),
     [projection, path, graph]);
   return <div className="pane-with-status">
-    <Document buffer={buffer} current={current} authorship={reading} specificationPassages={passages}
+    <Document buffer={buffer} current={current} onNativeFocus={onNativeFocus} authorship={reading} specificationPassages={passages}
       inspectSpecification={(id, anchor) => setInspectAt({ id, anchor, revision: buffer.sourceRevision })} />
     <footer className="pane-status document-pane-status" aria-label="Document status">
       <EditorStatus buffer={buffer} />

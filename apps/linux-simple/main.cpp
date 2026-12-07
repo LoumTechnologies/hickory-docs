@@ -656,6 +656,19 @@ public slots:
         if (pane != panes.cend() && pane->editor->isVisible()) pane->editor->openFind();
     }
 
+    bool requestLineCommand(const QString &id, const QString &command)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || !pane->languageEnabled || !pane->editor->isVisible() ||
+            pane->editor->textControl()->isReadOnly()) return false;
+        const auto view = pane->editor->workspaceView();
+        if (!view) return false;
+        pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+        emit sourceFocused(id);
+        emit lineCommandRequested(id, pane->revision, double(view->selection.anchor), double(view->selection.caret), command);
+        return true;
+    }
+
     void requestCaretCompletion(const QString &id)
     {
         const auto pane = panes.find(id);
@@ -854,6 +867,7 @@ protected:
             for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
                 auto *text = pane->editor->textControl();
                 if (widget != text && widget != text->viewport()) continue;
+                if (type == QEvent::FocusIn || type == QEvent::MouseButtonPress) emit sourceFocused(pane.key());
                 if (type != QEvent::FocusIn) {
                     clearHover(pane.key(), *pane);
                     dismissCaret(pane.key(), *pane);
@@ -892,7 +906,9 @@ signals:
     void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
     void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
     void sourceViewChanged(const QString &id, int base, const QVariantMap &view);
+    void sourceFocused(const QString &id);
     void historyRequested(const QString &id, int direction);
+    void lineCommandRequested(const QString &id, int revision, double anchor, double caret, const QString &command);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
     void sourceHoverChanged(const QString &id, int revision, int ticket, double offset);
     void caretLanguageChanged(const QString &id, int revision, int sequence, double caret, const QString &reason, const QString &typed);
@@ -1065,6 +1081,18 @@ private:
             return false;
         }
         if (pressed) clearHover(id, pane);
+        QString lineCommand;
+        if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Up) lineCommand = QStringLiteral("moveLinesUp");
+        else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Down) lineCommand = QStringLiteral("moveLinesDown");
+        else if (modifiers == (Qt::AltModifier | Qt::ShiftModifier) && key->key() == Qt::Key_Down)
+            lineCommand = QStringLiteral("duplicateLines");
+        else if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && key->key() == Qt::Key_K)
+            lineCommand = QStringLiteral("deleteLines");
+        if (!lineCommand.isEmpty()) {
+            if (pressed && !requestLineCommand(id, lineCommand)) return false;
+            key->accept();
+            return true;
+        }
         if (modifiers == (Qt::ControlModifier | Qt::AltModifier) &&
             (key->key() == Qt::Key_Left || key->key() == Qt::Key_Right)) {
             if (!pane.editor->workspaceView()) return false;

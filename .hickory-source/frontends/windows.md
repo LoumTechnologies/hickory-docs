@@ -873,6 +873,9 @@ internal sealed class NativeSourceBridge
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
                 break;
+            case "requestLineCommand":
+                if (message.Query is { } command) RequestLineCommand(message.Id, pane, command);
+                break;
             case "requestCompletion":
                 if (pane.Room is null && pane.Editor.Visible && !pane.Editor.ReadOnly)
                 {
@@ -983,6 +986,7 @@ internal sealed class NativeSourceBridge
         if (!editor.RevealSourceOffset(message.Caret)) return false;
         var pane = new Pane(message.Page, editor);
         panes.Add(message.Id, pane);
+        editor.Enter += (_, _) => Post(new { channel = Channel, kind = "sourceFocused", pane.Page, message.Id });
         editor.WorkspaceCaretChanged += () =>
         {
             ClearHover(message.Id, pane);
@@ -1373,17 +1377,26 @@ internal sealed class NativeSourceBridge
         if (pane.Room is not null || request.Revision != pane.DeliveredRevision ||
             !pane.Editor.Visible || request.Text is not { } text) return false;
         CompletionEdit[]? edits;
+        (long Anchor, long Caret)? target = null;
         try
         {
             using var payload = JsonDocument.Parse(text);
             if (payload.RootElement.ValueKind != JsonValueKind.Object ||
                 !payload.RootElement.TryGetProperty("edits", out var rows)) return false;
             edits = rows.Deserialize<CompletionEdit[]>(Json);
+            var hasAnchor = payload.RootElement.TryGetProperty("anchor", out var anchor);
+            var hasCaret = payload.RootElement.TryGetProperty("caret", out var caret);
+            if (hasAnchor || hasCaret)
+            {
+                if (!hasAnchor || !hasCaret || anchor.ValueKind != JsonValueKind.Number || caret.ValueKind != JsonValueKind.Number ||
+                    !anchor.TryGetInt64(out var start) || !caret.TryGetInt64(out var end)) return false;
+                target = (start, end);
+            }
         }
         catch (JsonException) { return false; }
         if (edits is not { Length: > 0 and <= 10_000 } || edits.Any(edit => edit?.Text is null) ||
             !pane.Editor.ApplyReviewedWorkspaceSource(request.Revision, request.Anchor, request.Caret,
-                edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray())) return false;
+                edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), target)) return false;
         DismissCaret(request.Id, pane);
         QueueCaret(request.Id, pane);
         return true;
@@ -1479,10 +1492,30 @@ internal sealed class NativeSourceBridge
         return true;
     }
 
+    private bool RequestLineCommand(Guid id, Pane pane, string command)
+    {
+        if (pane.Room is not null || pane.Editor.ReadOnly || !pane.Editor.Visible ||
+            pane.Editor.WorkspaceRevision != pane.DeliveredRevision || pane.Editor.ReadWorkspaceView() is not { } view) return false;
+        pane.Editor.FocusWorkspaceSource();
+        Post(new { channel = Channel, kind = "sourceFocused", pane.Page, id });
+        Post(new { channel = Channel, kind = "lineCommand", pane.Page, id, command,
+            revision = pane.DeliveredRevision, view.Anchor, view.Caret });
+        return true;
+    }
+
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
     {
         if (keys == (Keys.Shift | Keys.F1)) return RequestHover(id, pane, pointer: false);
         ClearHover(id, pane);
+        var lineCommand = keys switch
+        {
+            Keys.Alt | Keys.Up => "moveLinesUp",
+            Keys.Alt | Keys.Down => "moveLinesDown",
+            Keys.Alt | Keys.Shift | Keys.Down => "duplicateLines",
+            Keys.Control | Keys.Shift | Keys.K => "deleteLines",
+            _ => null,
+        };
+        if (lineCommand is not null) return RequestLineCommand(id, pane, lineCommand);
         if (keys == (Keys.Control | Keys.OemPeriod))
         {
             if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
@@ -1676,6 +1709,7 @@ internal sealed class NativeSourceBridge
               emit: (...args) => listeners.forEach(listener => listener(...args)) };
           }
           const sourceEdited = signal(), sourceBatchEdited = signal(), sourceViewChanged = signal(), historyRequested = signal(), saveRequested = signal(),
+            lineCommandRequested = signal(), sourceFocused = signal(),
             caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
             sourceHoverChanged = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
@@ -1684,7 +1718,9 @@ internal sealed class NativeSourceBridge
             if (data.kind === 'edit') sourceEdited.emit(data.id, data.baseRevision, data.start, data.end, data.text);
             if (data.kind === 'batchEdit') sourceBatchEdited.emit(data.id, data.baseRevision, data.edits, data.caret);
             if (data.kind === 'sourceView') sourceViewChanged.emit(data.id, data.revision, data.view);
+            if (data.kind === 'sourceFocused') sourceFocused.emit(data.id);
             if (data.kind === 'historyRequested') historyRequested.emit(data.id, data.direction);
+            if (data.kind === 'lineCommand') lineCommandRequested.emit(data.id, data.revision, data.anchor, data.caret, data.command);
             if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
             if (data.kind === 'hoverChanged') sourceHoverChanged.emit(data.id, data.revision, data.ticket, data.offset);
             if (data.kind === 'completionSelected') caretCompletionSelected.emit(data.id, data.revision, data.sequence, data.index);
@@ -1714,6 +1750,7 @@ internal sealed class NativeSourceBridge
             }
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, sourceViewChanged, historyRequested, saveRequested, roomEdited, roomAdmission, roomState,
+            lineCommandRequested, sourceFocused,
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen, sourceHoverChanged,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
@@ -1735,6 +1772,7 @@ internal sealed class NativeSourceBridge
             presentInlayHints: (id, revision, hints) => send('inlayHints', id, {revision, hints}),
             presentDiagnostics: (id, revision, diagnostics) => send('diagnostics', id, {revision, diagnostics}),
             openFind: id => send('find', id),
+            requestLineCommand: (id, query) => send('requestLineCommand', id, {query}),
             requestCaretCompletion: id => send('requestCompletion', id),
             requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),
             presentCaretLanguage: (id, revision, sequence, text) => send('caretLanguage', id, {revision, sequence, text}),

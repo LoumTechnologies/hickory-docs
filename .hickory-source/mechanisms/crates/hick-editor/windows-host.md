@@ -1818,13 +1818,21 @@ public sealed class HickoryEditor : UserControl
     }
 
     /// <summary>Apply reviewed source with the preview holding focus and preserve native draft history.</summary>
-    public bool ApplyReviewedWorkspaceSource(long revision, long anchor, long caret, IReadOnlyList<ReplicaSourceEdit> edits)
+    public bool ApplyReviewedWorkspaceSource(long revision, long anchor, long caret, IReadOnlyList<ReplicaSourceEdit> edits,
+        (long Anchor, long Caret)? target = null)
     {
         if (revision != WorkspaceRevision || ReadWorkspaceView() is not { } view || view.Anchor != anchor ||
             view.Caret != caret || input.ReadOnly || buffer.IsReplica || edits.Count is 0 or > EditorBuffer.Snapshot.MatchLimit)
             return false;
         var batch = ReplacementBatch.Prepare(snapshot, edits);
-        return batch is not null && ApplyReplacementBatch(snapshot, batch);
+        if (batch is null) return false;
+        if (target is not { } after) return ApplyReplacementBatch(snapshot, batch);
+        // A line move places the caret relative to the moved text, which
+        // differs from mapping it through an arbitrary replacement batch.
+        if (after.Anchor > after.Caret || !batch.CanPlaceCaret(snapshot, after.Anchor) ||
+            !batch.CanPlaceCaret(snapshot, after.Caret)) return false;
+        if (batch.Forward.Length == 0) return RevealWorkspaceSelection(revision, after.Anchor, after.Caret, null);
+        return ApplyReplacementBatch(snapshot, batch, new WindowSelection(after.Anchor, after.Caret));
     }
 
     public sealed class PreparedWorkspaceDraft : IDisposable

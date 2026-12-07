@@ -15,10 +15,12 @@ const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
 const nativeRich = process.argv.includes("--native-rich-only");
+const nativeLines = process.argv.includes("--native-lines-only");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
 if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
 if (nativeRich) assert.ok(nativeEditor && !nativeRoom, "Native rich checks require the standalone Rust editor.");
+if (nativeLines) assert.ok(nativeEditor && !nativeRoom, "Native line checks require the standalone Rust editor.");
 if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
 const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
@@ -32,7 +34,7 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
 const profileSource = [
@@ -59,7 +61,9 @@ if (dotnetProfile) {
     '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>' +
     '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>');
 }
-const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource) : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
+const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
+  : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
+  : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
@@ -135,6 +139,82 @@ let browser;
 async function menu(page, group, action) {
   await page.locator("nav").getByText(group, { exact: true }).click();
   await page.getByRole("button", { name: action, exact: true }).click();
+}
+
+async function verifyNativeLines(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const trace = window.nativeLines = { views: [], edits: [], replies: [] };
+    bridge.sourceViewChanged.connect((id, rev, view) => trace.views.push({ id, rev, ...view }));
+    bridge.sourceEdited.connect((id, rev, start, end, text) => trace.edits.push({ id, rev, edits: [{ start, end, text }] }));
+    bridge.sourceBatchEdited.connect((id, rev, edits) => trace.edits.push({ id, rev, edits }));
+    const apply = bridge.applyReviewedDraft.bind(bridge);
+    bridge.applyReviewedDraft = (id, rev, anchor, caret, payload, done) => {
+      const send = () => apply(id, rev, anchor, caret, payload, accepted => {
+        trace.replies.push({ rev, anchor, caret, accepted });
+        done(accepted);
+      });
+      if (trace.hold) window.releaseNativeLine = send;
+      else send();
+    };
+  });
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible();
+  const bounds = await pane.boundingBox();
+  assert.ok(bounds);
+  const window = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(pid), "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  await xdotool(["windowfocus", "--sync", window]);
+  await page.getByRole("tab", { name: "Files", exact: true }).focus();
+  await xdotool(["mousemove", "--window", window, String(Math.round(bounds.x + 22)),
+    String(Math.round(bounds.y + 10)), "click", "1"]);
+  const trace = () => page.evaluate(() => window.nativeLines);
+  const keys = key => xdotool(["key", "--clearmodifiers", key]);
+  const { id } = await until(async () => (await trace()).views.at(-1), "the native line fixture selection");
+  const select = (rev, anchor, caret) => until(async () => (await trace()).views.find(view =>
+    view.id === id && view.rev === rev && view.anchor === anchor && view.caret === caret), `selection at revision ${rev}`);
+  const original = fixture.toString(), [top, first, second, bottom] = original.split("\r\n");
+  const compose = (...lines) => lines.join("\r\n");
+  const secondAt = original.indexOf(second), movedAt = top.length + 2, duplicateAt = secondAt + second.length + 2;
+  assert.ok(await page.evaluate(async ({ id, anchor, caret }) => new Promise(async resolve =>
+    (await window.hickoryQtSource).revealPane(id, 0, anchor, caret, "", resolve)),
+    { id, anchor: secondAt + 6, caret: secondAt + 1 }));
+  await select(0, secondAt + 6, secondAt + 1);
+  const changes = [];
+  let text = original;
+  async function changed(rev, expected, anchor, caret) {
+    const { edits } = await until(async () => (await trace()).edits.find(batch => batch.id === id && batch.rev === rev), `edit at revision ${rev}`);
+    for (const edit of edits.slice().reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+    assert.equal(text, expected);
+    await select(rev + 1, anchor, caret);
+    changes.push({ revision: rev + 1, text, anchor, caret });
+  }
+  await keys("alt+Up");
+  await changed(0, compose(top, second, first, bottom), movedAt + 6, movedAt + 1);
+  await keys("alt+Down");
+  await changed(1, original, secondAt + 6, secondAt + 1);
+  const duplicated = compose(top, first, second, second, bottom);
+  await menu(page, "Edit", "Duplicate lines");
+  await changed(2, duplicated, duplicateAt + 6, duplicateAt + 1);
+  await keys("ctrl+shift+k");
+  await changed(3, original, duplicateAt, duplicateAt);
+  await keys("ctrl+z");
+  await changed(4, duplicated, duplicateAt + 6, duplicateAt + 1);
+  await keys("ctrl+shift+z");
+  await changed(5, original, duplicateAt, duplicateAt);
+
+  await page.evaluate(() => { window.nativeLines.hold = true; });
+  await keys("alt+Up");
+  await until(() => page.evaluate(() => !!window.releaseNativeLine), "a held line move");
+  await keys("ctrl+Home");
+  await select(6, 0, 0);
+  await page.evaluate(() => window.releaseNativeLine());
+  const reply = await until(async () => (await trace()).replies.find(result => result.rev === 6), "obsolete line move refusal");
+  assert.equal(reply.accepted, false);
+  assert.equal((await trace()).edits.length, 6);
+  assert.deepEqual(await pane.boundingBox(), bounds);
+  assert.deepEqual(await readFile(source), fixture);
+  if (artifacts) await writeFile(join(artifacts, "line-commands.json"), JSON.stringify({ changes, reply, bounds }, null, 2));
+  console.log("Native KDE line moves, Edit menu, exact history and stale selection refusal passed.");
 }
 
 async function verifyNativeEditor(page) {
@@ -643,6 +723,7 @@ try {
   if (dotnetProfile) await verifyQtDotnetProfiler(page);
   else if (profileOnly) await verifyQtProfiler(page);
   else if (nativeRich) await verifyNativeRich(page);
+  else if (nativeLines) await verifyNativeLines(page);
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);

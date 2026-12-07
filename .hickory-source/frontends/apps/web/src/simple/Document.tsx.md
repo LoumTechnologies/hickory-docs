@@ -222,7 +222,7 @@ import type { TablePanelProps } from "../components/TablePanel";
 import { tableOpeningWithFormats } from "../lib/tableFormats";
 import { smartEnter, enterMode, lineCommentMarker, typingLanguage } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
-import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Transaction } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Text, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess,
   copyLineDown, deleteLine, isolateHistory, moveLineDown, moveLineUp } from "@codemirror/commands";
@@ -550,6 +550,8 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
 }
 export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|EverydayCommand) {
   if (command === "tools" && openDesktopCompletion.get(buffer)?.()) return true;
+  const desktop = desktopSources.get(buffer);
+  if (desktop && isLineCommand(command)) return desktop.lineCommand(command);
   const rust = currentRustSource(buffer);
   if (rust) {
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
@@ -669,6 +671,7 @@ function locateSpecificationMarks(view: EditorView, passages: readonly Specifica
 function WorkspaceDocument({ buffer, current, renderTools, authorship, specificationPassages, inspectSpecification }: {
   buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode; authorship?: RecordedAuthorship;
   specificationPassages?: readonly SpecificationPassage[]; inspectSpecification?: (id: string, anchor: HTMLElement) => void;
+  onNativeFocus?: () => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [csvGrid, setCsvGrid] = useState<CsvGridModules | null>(null);
@@ -1627,12 +1630,15 @@ type DesktopSourceBridge = {
   presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
+  requestLineCommand?(id: string, command: LineCommand): void;
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
   sourceSelectionChanged?: DesktopSignal<[string, number, number, number]>;
   sourceViewChanged?: DesktopSignal<[string, number, DesktopViewport]>;
   historyRequested?: DesktopSignal<[string, number]>;
+  sourceFocused?: DesktopSignal<[string]>;
+  lineCommandRequested?: DesktopSignal<[string, number, number, number, string]>;
   saveRequested: DesktopSignal<[string]>;
 } & Partial<DesktopLanguageBridge>;
 type DesktopRoomBridge = DesktopSourceBridge & {
@@ -1655,6 +1661,7 @@ type DesktopDraft = {
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
+  lineCommand(command: LineCommand): boolean;
   reveal(anchor: number, caret: number, viewport?: DesktopViewport): Promise<boolean>;
   apply(patch: SourcePatch): Promise<boolean>;
   prepareDraft(patch: SourcePatch): DesktopDraft | undefined;
@@ -1880,6 +1887,8 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
   authorship.current = props.authorship;
   const lease = useRef(current);
   lease.current = current;
+  const sourceFocus = useRef(props.onNativeFocus);
+  sourceFocus.current = props.onNativeFocus;
   const placeholder = useRef<HTMLDivElement>(null);
   const refresh = useRef<(() => void) | undefined>(undefined);
   const [overview, setOverview] = useState<DesktopOverview>();
@@ -2057,6 +2066,11 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const desktop: DesktopSource = {
         get view() { return readable() && viewed?.revision === revision ? viewed.viewport : undefined; },
         get interaction() { return interaction; },
+        lineCommand(command) {
+          if (!readable() || !allowed() || buffer.saving || review || !bridge.requestLineCommand) return false;
+          bridge.requestLineCommand(id, command);
+          return true;
+        },
         reveal(anchor, caret, viewport) {
           return new Promise(resolve => {
             if (!readable() || !bridge.revealPane) { resolve(false); return; }
@@ -2136,6 +2150,33 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const history = (pane: string, direction: number) => {
         if (pane === id && readable() && (direction === -1 || direction === 1)) desktopHistoryCommands.get(buffer)?.(direction);
       };
+      const focus = (pane: string) => {
+        if (pane !== id || !element.isConnected || disposed || lease.current?.() === false) return;
+        // The native widget has focus. Retire WebView's retained DOM focus
+        // so reopening the Edit menu cannot restore an old Files button.
+        const previous = element.ownerDocument.activeElement;
+        if (previous instanceof HTMLElement) previous.blur();
+        sourceFocus.current?.();
+      };
+      // The native key or menu handler captures this selection before sending
+      // it. Recheck that exact selection when the batch returns to the host.
+      const lineCommand = (pane: string, base: number, anchor: number, caret: number, command: string) => {
+        if (pane !== id || !readable() || !allowed() || buffer.saving || review || base !== revision ||
+            !bridge.applyReviewedDraft || !isLineCommand(command) || ![anchor, caret].every(at =>
+              Number.isSafeInteger(at) && at >= 0 && at <= text.length && beforeSplitScalar(text, at) === at &&
+              !(text[at - 1] === "\r" && text[at] === "\n"))) return;
+        const backward = anchor > caret;
+        const plan = lineCommandEdit(text, { start: Math.min(anchor, caret), end: Math.max(anchor, caret),
+          direction: backward ? "backward" : "forward" }, authoredLineMap(text), command);
+        if (!plan) return;
+        const { change, target } = plan;
+        bridge.applyReviewedDraft(id, base, anchor, caret, JSON.stringify({
+          edits: [{ from: change.at, to: change.at + change.removed.length, text: change.inserted }],
+          anchor: backward ? target.end : target.start, caret: backward ? target.start : target.end,
+        }), accepted => {
+          if (!accepted && readable() && base === revision) buffer.setCompletionNotice("The native selection moved. Repeat the line command.");
+        });
+      };
       const place = () => {
         const rect = element.getBoundingClientRect();
         bridge.placePane(id, Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height));
@@ -2153,6 +2194,8 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       bridge.sourceBatchEdited?.connect(batchEdited);
       if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.connect(selected);
       bridge.historyRequested?.connect(history);
+      bridge.sourceFocused?.connect(focus);
+      bridge.lineCommandRequested?.connect(lineCommand);
       bridge.saveRequested.connect(save);
       const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
@@ -2185,6 +2228,8 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.disconnect(selected);
         bridge.sourceViewChanged?.disconnect(observeView);
         bridge.historyRequested?.disconnect(history);
+        bridge.sourceFocused?.disconnect(focus);
+        bridge.lineCommandRequested?.disconnect(lineCommand);
         bridge.saveRequested.disconnect(save);
         bridge.closePane(id);
       };
@@ -4343,6 +4388,20 @@ type LineMap = { at: (offset: number) => number | undefined; row: (index: number
 
 function isLineCommand(command: string): command is LineCommand {
   return Object.hasOwn(lineCommands, command);
+}
+
+// Keep carriage returns in the coordinate space. The shared planner uses
+// row bodies for rearrangement and copies each separator from the draft.
+function authoredLineMap(source: string): LineMap {
+  const doc = Text.of(source.split("\n"));
+  return {
+    at: offset => doc.lineAt(offset).number - 1,
+    row: index => {
+      if (index < 0 || index >= doc.lines) return;
+      const line = doc.line(index + 1);
+      return { start: line.from, end: line.to - Number(line.number < doc.lines && source[line.to - 1] === "\r") };
+    },
+  };
 }
 
 function lineCommandEdit(source: string, selection: RustNativeSelection, lines: LineMap, command: LineCommand) {
