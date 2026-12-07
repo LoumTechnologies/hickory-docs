@@ -41,10 +41,10 @@ describe("telling the two sources apart", () => {
   });
 
   it("puts them in named sections", () => {
-    expect(lspCompletion({ label: "x" }).section).toBe("In scope");
+    expect(lspCompletion({ label: "x" }).section).toMatchObject({ name: "In scope", rank: 0 });
     expect(
       projectCompletion({ text: "y", detail: "", score: 1, semantic: false }).section,
-    ).toBe("This project");
+    ).toMatchObject({ name: "This project", rank: 1 });
   });
 });
 

@@ -40,13 +40,26 @@ import unicode from "../../../simple-contract/snippet-case-map.json";
 // language server's answers sort first: when something IS authoritative,
 // burying it under a frequency count would be a poor trade.
 
-import { autocompletion } from "@codemirror/autocomplete";
-import type { Completion, CompletionContext, CompletionResult, CompletionSource } from "@codemirror/autocomplete";
-import { Facet, type Extension } from "@codemirror/state";
+import { acceptCompletion, autocompletion, CompletionContext } from "@codemirror/autocomplete";
+import type { Completion, CompletionResult, CompletionSource } from "@codemirror/autocomplete";
+import { EditorState, Facet, type Extension } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
+
+const insertGestures = new WeakSet<EditorView>();
+
+export function acceptInsertedCompletion(view: EditorView): boolean {
+ insertGestures.add(view);
+ try { return acceptCompletion(view); }
+ finally { insertGestures.delete(view); }
+}
+
+export function usesInsertRange(view: EditorView): boolean {
+  return insertGestures.has(view);
+}
 
 /** File projections add sources to the editor’s single completion configuration. */
 export const completionSources = Facet.define<CompletionSource>();
-export const exclusiveCompletionSources = Facet.define<CompletionSource>();
+export const exclusiveCompletionSources = Facet.define<(context: CompletionContext) => CompletionResult | null>();
 
 </storycode:copy>
 <a id="f-4123a128ce4a-import_statement"></a>
@@ -179,7 +192,7 @@ export function projectCompletion(suggestion: ProjectSuggestion): Completion {
     // Below every LSP answer. When something IS authoritative, burying it
     // under a frequency count would be a poor trade.
     boost: -50,
-    section: "This project",
+    section: { name: "This project", rank: 1 },
     info: () => {
       const el = document.createElement("div");
       el.className = "cm-completion-info";
@@ -197,19 +210,26 @@ Turn one LSP item into a CodeMirror completion.
 
 <storycode:copy id="f-4123a128ce4a-lspCompletion">
 /** Turn one LSP item into a CodeMirror completion. */
-export function lspCompletion(item: {
-  label: string;
-  kind?: number;
-  detail?: string;
-  insertText?: string;
-}): Completion {
+export function lspCompletion(item: CompletionItem): Completion {
+  const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
+  const documentation = typeof item.documentation === "string" ? item.documentation :
+    (item.documentation as { value?: unknown } | undefined)?.value;
+  const info = [item.detail, details?.detail, details?.description, documentation]
+    .filter((value): value is string => typeof value === "string" && !!value).join("\n\n");
   return {
     label: item.label,
     apply: item.insertText ?? item.label,
-    detail: item.detail,
+    detail: [details?.detail, details?.description, item.detail].filter(value => typeof value === "string").join(" "),
+    info: info ? () => {
+      const element = document.createElement("div");
+      element.className = "cm-provider-completion-info";
+      element.style.whiteSpace = "pre-wrap";
+      element.textContent = info;
+      return element;
+    } : undefined,
     type: item.kind ? (LSP_KINDS[item.kind] ?? "text") : "text",
     boost: 0,
-    section: "In scope",
+    section: { name: "In scope", rank: 0 },
   };
 }
 
@@ -217,26 +237,15 @@ export function lspCompletion(item: {
 <a id="f-4123a128ce4a-completionSource"></a>
 ### `completionSource`
 
-The combined source.
-Both are asked at once and neither waits for the other: a language server
-mid-index must not stop the project's own answers appearing, and a slow
-project index must not delay the authoritative ones. Whichever fails
-contributes nothing, silently — a completion popup is not the place to
-report that a subsystem is warming up.
+Build a source for either provider. The mounted popup registers each source
+with CodeMirror separately, so a held project lookup cannot delay a language
+server's results. Callers building a standalone combined source receive a
+single result after its providers settle.
 
 An optional source-editor adapter prepares rich choices without changing projection-editor behavior. Its source-bound results are queried again after typing rather than reused through validFor. Project-only suggestions retain their ordinary word reuse.
 
 <storycode:copy id="f-4123a128ce4a-completionSource">
-/**
- * The combined source.
- *
- * Both are asked at once and neither waits for the other: a language server
- * mid-index must not stop the project's own answers appearing, and a slow
- * project index must not delay the authoritative ones. Whichever fails
- * contributes nothing, silently — a completion popup is not the place to
- * report that a subsystem is warming up.
- */
-export function completionSource(options: {
+type CompletionOptions = {
   lsp?: {
     client: LspClient;
     uri: string;
@@ -245,7 +254,9 @@ export function completionSource(options: {
   };
   project?: (prefix: string, context: string) => Promise<ProjectSuggestion[]>;
   lspItem?: (item:CompletionItem,context:CompletionContext,from:number)=>Completion;
-}): (context: CompletionContext) => Promise<CompletionResult | null> {
+};
+
+export function completionSource(options: CompletionOptions): CompletionSource {
   return async (context: CompletionContext) => {
     const trigger=completionTrigger(context,options.lsp?.client);
     const word=wordBefore(context)??(trigger?{from:context.pos,text:""}:null);
@@ -261,7 +272,8 @@ export function completionSource(options: {
     const [lspItems, projectItems] = await Promise.all([
       options.lsp && position
         ? options.lsp.client
-            .completion(options.lsp.uri, position, triggerContext,options.lsp.transformPrograms)
+            .completion(options.lsp.uri, position, triggerContext,
+              ...(options.lsp.transformPrograms ? [options.lsp.transformPrograms] as const : []))
             .catch(() => [])
         : Promise.resolve([]),
       options.project
@@ -273,9 +285,9 @@ export function completionSource(options: {
     const seen = new Set<string>();
     const completions: Completion[] = [];
     for (const item of lspItems) {
-      if (seen.has(item.label)) continue;
       seen.add(item.label);
-      completions.push(options.lspItem?.(item,context,word.from) ?? lspCompletion(item));
+      if (!completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label)) continue;
+      completions.push(options.lspItem?.(item, context, word.from) ?? lspCompletion(item));
     }
     for (const suggestion of projectItems) {
       // A name the language server already offered is the same name. Showing
@@ -285,8 +297,18 @@ export function completionSource(options: {
       completions.push(projectCompletion(suggestion));
     }
     if (completions.length === 0) return null;
-    return { from: word.from, options: completions, validFor: options.lspItem&&lspItems.length?undefined:/^[A-Za-z0-9_]*$/ };
+    if (lspItems.length && !options.project) return { from: word.from, options: completions, filter: false };
+    return { from: word.from, options: completions, validFor: /^[A-Za-z0-9_]*$/ };
   };
+}
+
+function completionMatches(prefix: string, label: string): boolean {
+  const letters = Array.from(prefix.toLowerCase());
+  let index = 0;
+  for (const letter of label.toLowerCase()) {
+    if (letter === letters[index]) index++;
+  }
+  return index === letters.length;
 }
 
 </storycode:copy>
@@ -313,36 +335,36 @@ a reader must be able to see without thinking about it.
  * between an authoritative answer and a frequency guess is exactly the thing
  * a reader must be able to see without thinking about it.
  */
-export function completions(options: {
-  lsp?: {
-    client: LspClient;
-    uri: string;
-    transformPrograms?:readonly number[];
-    positionAt: (offset: number, state: CompletionContext["state"]) => LspPosition | null;
+export function completions(options: CompletionOptions): Extension {
+  const provider = completionSource({ lsp: options.lsp, lspItem: options.lspItem });
+  const project = completionSource({ project: options.project });
+  const exclusive: CompletionSource = context => {
+    for (const source of context.state.facet(exclusiveCompletionSources)) {
+      const result = source(context);
+      if (result) return result;
+    }
+    return null;
   };
-  project?: (prefix: string, context: string) => Promise<ProjectSuggestion[]>;
-  lspItem?: (item:CompletionItem,context:CompletionContext,from:number)=>Completion;
-}): Extension {
-  return [completionActions(), autocompletion({
-    override: [async context => {
-      for(const source of context.state.facet(exclusiveCompletionSources)){const result=await source(context);if(result)return result;}
-      const results = (await Promise.all([completionSource(options)(context), ...context.state.facet(completionSources).map(source => source(context))])).filter((r): r is CompletionResult => r !== null);
-      if (!results.length) return null;
-      const first=results[0];
-      const ranked=results.filter(r=>r.from===first.from).flatMap(r=>r.options).sort((a,b)=>(b.boost??0)-(a.boost??0));
-      const seen=new Set<string>();
-      return {...first, options:ranked.filter(item=> { if(seen.has(item.label)) return false; seen.add(item.label); return true; })};
-    }],
+  return [
+    completionActions(),
+    EditorState.languageData.of((state, pos) => {
+      const choices = exclusive(new CompletionContext(state, pos, false));
+      const sources = choices ? [exclusive] :
+        [...(options.lsp ? [provider] : []), ...state.facet(completionSources), ...(options.project ? [project] : [])];
+      return sources.map(autocomplete => ({ autocomplete }));
+    }),
+    autocompletion({
     // Not while nothing has been typed: a popup that opens on its own in the
     // middle of prose is a popup people turn off.
     activateOnTyping: true,
+    interactionDelay: 0,
     closeOnBlur: true,
     icons: true,
     addToOptions: [
       {
         render: (completion) => {
           const origin: CompletionOrigin =
-            completionOrigins.get(completion) ?? (completion.section === "This project" ? "project" : "lsp");
+            completionOrigins.get(completion) ?? ((typeof completion.section === "object" && completion.section.name === "This project") ? "project" : "lsp");
           const mark = document.createElement("span");
           mark.className = `cm-completion-origin cm-completion-origin--${origin}`;
           mark.textContent = originMark(origin);
@@ -429,10 +451,10 @@ describe("telling the two sources apart", () => {
   });
 
   it("puts them in named sections", () => {
-    expect(lspCompletion({ label: "x" }).section).toBe("In scope");
+    expect(lspCompletion({ label: "x" }).section).toMatchObject({ name: "In scope", rank: 0 });
     expect(
       projectCompletion({ text: "y", detail: "", score: 1, semantic: false }).section,
-    ).toBe("This project");
+    ).toMatchObject({ name: "This project", rank: 1 });
   });
 });
 

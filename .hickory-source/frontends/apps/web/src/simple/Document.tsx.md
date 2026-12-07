@@ -657,7 +657,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           },
           notice:text=>buffer.setCompletionNotice(text)}) }) : completions({}))] });
     return () => { providerCurrent = false; view.dispatch({ effects: [language.reconfigure([]),completion.reconfigure(completions({}))] }); };
-  }, [buffer, session.client, session.uri, session.ready, capabilities]);
+  }, [buffer, buffer.readonly, session.client, session.uri, session.ready, capabilities]);
   useEffect(() => {
     const cached = editors.get(buffer);
     if (!cached || !session.client || !session.ready) return;

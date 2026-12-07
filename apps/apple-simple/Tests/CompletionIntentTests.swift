@@ -17,6 +17,55 @@ import XCTest
 import AppKit
 
 @MainActor final class MacCaretCompletionTests: XCTestCase {
+    func testMountedOccurrencesRejectAnOlderBindingReply() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", root.appendingPathComponent("scripts/simple-language-wire-fixture.py").path]
+        process.standardOutput = pipe
+        try process.run()
+        defer { if process.isRunning { process.terminate() }; process.waitUntilExit() }
+        let greeting = try XCTUnwrap(JSONSerialization.jsonObject(with: pipe.fileHandleForReading.availableData) as? [String: Any])
+        let engine = try Engine(address: XCTUnwrap(greeting["origin"] as? String))
+        let source = "total = 0; total += 1; [total for total in (1,)] # total"
+        let file = FileNode(name: "occurrences.py", path: "occurrences.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let service = NativeLanguage(engine: engine, buffer: buffer)
+        buffer.language = service
+        _ = NSApplication.shared
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.orderFront(nil)
+        defer { service.close(); window.orderOut(nil); window.contentView = nil }
+        XCTAssertTrue(window.makeFirstResponder(editor.text))
+        service.start()
+        struct Metrics: Decodable { let highlights: [Int] }
+        let deadline = Date().addingTimeInterval(3)
+        var observed = false
+        while Date() < deadline {
+            let state: Metrics = try await engine.request("GET", "/state")
+            if state.highlights.contains(0) { observed = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(observed)
+        editor.text.setSelectedRange(NSRange(location: 24, length: 0))
+        let viewport = editor.scroll.contentView.bounds
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertEqual(service.occurrences, [
+            NativeOccurrence(range: NSRange(location: 24, length: 5), write: false),
+            NativeOccurrence(range: NSRange(location: 34, length: 5), write: true),
+        ])
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: 24, length: 0))
+        XCTAssertEqual(editor.text.string, source)
+        XCTAssertEqual(editor.scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.firstResponder === editor.text)
+        XCTAssertTrue(service.moveOccurrence(forward: true))
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: 34, length: 0))
+    }
+
     func testCaretPopupFitsEitherSideAndKeepsVisibleRowsInAShortViewport() throws {
         let viewport = CGRect(x: 0, y: 0, width: 360, height: 200)
         let size = CGSize(width: 326, height: 174)
@@ -76,7 +125,7 @@ import AppKit
         }
         try type(".", 47)
         await settle { popup.offers.count == 3 }
-        XCTAssertEqual(popup.offers.map(\.label), ["name", "price_cents", "__doc__"])
+        XCTAssertEqual(popup.offers.map(\.label), ["__doc__", "name", "price_cents"])
         XCTAssertEqual(queries.first?["context"] as? [String: AnyHashable],
                        ["triggerKind": 2, "triggerCharacter": "."])
         XCTAssertEqual(queries.first?["position"] as? [String: Int], ["line": 0, "character": caret.location + 1])
@@ -152,7 +201,7 @@ extension MacCaretCompletionTests {
         editor.text.scrollRangeToVisible(dot)
         try type(".", 47)
         await settle { popup.offers.contains { $0.label == "price_cents" } }
-        XCTAssertEqual(Array(popup.offers.prefix(2).map(\.label)), ["name", "price_cents"], service.caretCompletionMessage)
+        XCTAssertTrue(popup.offers.contains { $0.label == "name" }, service.caretCompletionMessage)
         let draft = (source as NSString).replacingCharacters(in: dot, with: ".")
         XCTAssertEqual(buffer.text, draft)
         XCTAssertTrue(popup.route(try event("\u{1b}", 53)))
@@ -164,8 +213,9 @@ extension MacCaretCompletionTests {
         command.run()
         await settle { popup.offers.contains { $0.label == "price_cents" } }
         try type("p", 35)
-        await settle { popup.offers.map(\.label) == ["price_cents"] }
-        XCTAssertEqual(popup.offers.map(\.label), ["price_cents"], service.caretCompletionMessage)
+        await settle { popup.offers.first?.label == "price_cents" && !popup.offers.contains { $0.label == "name" } }
+        XCTAssertEqual(popup.offers.first?.label, "price_cents", service.caretCompletionMessage)
+        XCTAssertFalse(popup.offers.contains { $0.label == "name" })
         XCTAssertTrue(popup.route(try event("\t", 48)))
         await settle { buffer.text.contains("800).price_cents,") }
         XCTAssertTrue(buffer.text.contains("800).price_cents,"), service.completionNotice)

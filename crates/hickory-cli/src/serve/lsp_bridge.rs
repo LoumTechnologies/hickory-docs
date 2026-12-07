@@ -431,6 +431,8 @@ fn initialize_request(root_uri: &str) -> Value {
                     "completion": {
                         "completionItem": {
                             "snippetSupport": true,
+                            "insertReplaceSupport": true,
+                            "labelDetailsSupport": true,
                             "documentationFormat": ["markdown", "plaintext"],
                             "resolveSupport": { "properties": ["documentation", "detail"] },
                         }

@@ -41,7 +41,7 @@ there is no honest question to ask, so nothing is asked.
 import type { Provenance } from "../api/types";
 import { samePath } from "../lib/paths";
 import { byteToChar } from "../lib/offsets";
-import { utf16ToPosition, type LspPosition } from "./positions";
+import { positionToUtf16, utf16ToPosition, type LspPosition, type LspRange } from "./positions";
 
 export interface OutputProvenance extends Provenance {
   /** Provenance range in output CHAR offsets. */
@@ -87,6 +87,21 @@ export function sourcePositionAt(
   }
   return null;
 }
+/** An occurrence must fit one matching provenance slice to be painted. */
+export function outputOccurrenceRanges(
+  range: LspRange, provenance: OutputProvenance[], docPath: string, docSource: string, output: string,
+): { from: number; to: number }[] {
+  const from = positionToUtf16(docSource, range.start), to = positionToUtf16(docSource, range.end);
+  const start = utf16ToPosition(docSource, from), end = utf16ToPosition(docSource, to);
+  if (from >= to || start.line !== range.start.line || start.character !== range.start.character ||
+      end.line !== range.end.line || end.character !== range.end.character) return [];
+  return provenance.flatMap(({ charFrom, charTo, origin }) => {
+    if (origin.kind === "synthetic" || !samePath(origin.doc_path, docPath)) return [];
+    const first = byteToChar(docSource, origin.span[0]), last = byteToChar(docSource, origin.span[1]);
+    if (from < first || to > last || docSource.slice(first, last) !== output.slice(charFrom, charTo)) return [];
+    return [{ from: charFrom + from - first, to: charFrom + to - first }];
+  });
+}
 </storycode:copy>
 
 ### Assemble `apps/web/src/lsp/outputMapping.ts`
@@ -110,7 +125,7 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 
 <storycode:copy id="f-3b77135a6839-DOC">
 import { describe, expect, it } from "vitest";
-import { sourcePositionAt, type OutputProvenance } from "./outputMapping";
+import { outputOccurrenceRanges, sourcePositionAt, type OutputProvenance } from "./outputMapping";
 
 // gen.rs is woven from two copy blocks in doc.md. Byte spans below index
 // the document source; charFrom/charTo index the generated output.
@@ -176,6 +191,15 @@ describe("sourcePositionAt", () => {
 
   it("returns null outside every provenance range instead of guessing", () => {
     expect(sourcePositionAt(999, [prov()], "doc.md", DOC)).toBeNull();
+  });
+
+  it("paints only exact same-document occurrence slices", () => {
+    const from = sourcePositionAt(3, [prov()], "doc.md", DOC)!;
+    const range = { start: from, end: { ...from, character: from.character + 5 } };
+    expect(outputOccurrenceRanges(range, [prov()], "doc.md", DOC, ALPHA)).toEqual([{ from: 3, to: 8 }]);
+    expect(outputOccurrenceRanges(range, [prov()], "doc.md", DOC, ALPHA.replace("alpha", "beta"))).toEqual([]);
+    expect(outputOccurrenceRanges(range, [prov()], "another.md", DOC, ALPHA)).toEqual([]);
+    expect(outputOccurrenceRanges({ ...range, end: { ...from, character: 900 } }, [prov()], "doc.md", DOC, ALPHA)).toEqual([]);
   });
 
   it("honours a mapping for edits made since the buffer was loaded", () => {

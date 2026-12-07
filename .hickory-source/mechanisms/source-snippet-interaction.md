@@ -22,7 +22,7 @@ import {EditorSelection,EditorState,Prec,StateEffect,StateField,type Transaction
 import {Decoration,EditorView,keymap} from '@codemirror/view';
 import {invertedEffects,isolateHistory} from '@codemirror/commands';
 import {acceptCompletion,closeCompletion,completionStatus,pickedCompletion,startCompletion,type CompletionSource} from '@codemirror/autocomplete';
-import {exclusiveCompletionSources,withCompletionOrigin} from '../lsp/completion';
+import {acceptInsertedCompletion, exclusiveCompletionSources,withCompletionOrigin} from '../lsp/completion';
 import {cancelCompletionAcceptance,readCompletionAcceptance} from '../lsp/completionAcceptance';
 import {prepareEditorChanges} from '../editor/textInput';
 import {beginSnippet,advanceSnippet,editSnippet,completeSnippet,nestSnippet,type SnippetSession} from './SnippetSession';
@@ -129,7 +129,7 @@ export function moveSourceSnippet(view:EditorView,direction:1|-1):boolean {
  closeCompletion(view);view.dispatch({selection:{anchor:editorOffset(view.state,result.selection.from),head:editorOffset(view.state,result.selection.to)},effects:setSourceSnippet.of(result.session),scrollIntoView:true,userEvent:'select.snippet'});return true;
 }
 export function sourceSnippets(adapter:{writable:()=>boolean;notice:(message:string)=>void}):Extension {
- const choiceSource:CompletionSource=context=>{
+ const choiceSource=(context: Parameters<CompletionSource>[0])=>{
   const parallel=readParallelSourceSnippet(context.state);
   if(parallel)return previewParallelChoices(context,parallel,adapter.writable,adapter.notice);
   const session=context.state.field(snippetState,false),field=session?.fields.find(field=>field.id===session.current),document=context.state.doc,intent=readSourceEditorIntent(context.state);
@@ -173,6 +173,7 @@ export function sourceSnippets(adapter:{writable:()=>boolean;notice:(message:str
    return [tr,{changes:additional,selection:EditorSelection.single(editorOffsetIn(plan.session.source,anchor),editorOffsetIn(plan.session.source,head)),effects:[...(authored.effects as readonly StateEffect<unknown>[]??[]),setSourceSnippet.of(plan.session)],sequential:true}];
   }),
   Prec.high(keymap.of([
+   {key:'Enter',run:view=>!view.composing&&completionStatus(view.state)==='active'&&acceptInsertedCompletion(view)},
    {key:'Tab',run:view=>view.composing?false:completionStatus(view.state)==='active'?acceptCompletion(view):moveSourceSnippet(view,1),shift:view=>moveSourceSnippet(view,-1)},
    {key:'Escape',run:view=>{if(view.composing)return false;if(readCompletionAcceptance(view)?.phase==='resolving')return cancelCompletionAcceptance(view);return closeCompletion(view)||finishSourceSnippet(view);}},
   ])),

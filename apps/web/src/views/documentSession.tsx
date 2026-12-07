@@ -54,14 +54,14 @@ import {
   type LocalSourceNavigation,
 } from "../lsp/cmLsp";
 import { validProblemPosition } from "../shell/nextWorkspaceProblem";
-import { lspFeatures, type ProviderPreviewRequest } from "../lsp/cmLspFeatures";
+import { caretLanguageAnnotations, lspFeatures, type ProviderPreviewRequest } from "../lsp/cmLspFeatures";
 import type { UiOutcome } from "../lib/uiActions";
 import { useDebugger } from "../debug/useDebugger";
 import {documentUri} from "../lsp/documentUri";
 import {DebugSourceSignal,type DebugSourceCapability} from "../debug/SourceGuards";
 import { debugEditor, debugStateEffects, revealLine } from "../debug/cmDebug";
 import { positionToUtf16 } from "../lsp/positions";
-import { sourcePositionAt, type OutputProvenance } from "../lsp/outputMapping";
+import { outputOccurrenceRanges, sourcePositionAt, type OutputProvenance } from "../lsp/outputMapping";
 import type { LspLocation } from "../lsp/client";
 import { FILES_CHANGED_EVENT } from "../shell/FolderTreePane";
 import { claimRevealPosition, onRevealLine, openLocation, openProviderLocation, pathOfDocUri } from "../lib/revealLine";
@@ -1336,6 +1336,13 @@ function useDocumentSession(
         onRelatedLocations,
         onNavigate: openTarget,
         onReferences: (locations, from, current) => setReferences({ locations, query: "", originUri: from.uri, current }),
+      }),
+      ...caretLanguageAnnotations({
+        client: lsp.client, uri: lsp.uri,
+        positionAt: offset => sourcePositionAt(offset, provenance, docPathRef.current ?? "", liveSourceRef.current),
+        offsetAt: () => null,
+        highlightRangesAt: (range, view) =>
+          outputOccurrenceRanges(range, provenance, docPathRef.current ?? "", liveSourceRef.current, view.state.doc.toString()),
       }),
       completionSources.of(completionSource({lsp:lsp.client?{client:lsp.client,uri:lsp.uri,positionAt:offset=>sourcePositionAt(offset,provenance,docPathRef.current ?? "",liveSourceRef.current)}:undefined})),
     ],

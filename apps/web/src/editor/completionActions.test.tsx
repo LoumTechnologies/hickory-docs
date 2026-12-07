@@ -59,3 +59,31 @@ it("refuses malformed provider insertion through the same native completion filt
     expect(view.state.doc.toString()).toBe("val");
   } finally { view.destroy(); host.remove(); }
 });
+
+it("shows ranked, distinct provider choices while the project lookup is held", async () => {
+  let finishProject!: (items: []) => void;
+  const project = vi.fn(() => new Promise<[]>(resolve => { finishProject = resolve; }));
+  const client = { completion: async () => [
+    { label: "priceCents", labelDetails: { description: "billing" }, documentation: "Amount in cents." },
+    { label: "priceCents", labelDetails: { description: "catalog" } },
+    { label: "primaryColor" },
+    { label: "unrelated" },
+  ] };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const view = new EditorView({
+    state: EditorState.create({ doc: "book.pC", selection: { anchor: 7 }, extensions: completions({
+      project, lsp: { client: client as never, uri: "file.ts", positionAt: offset => ({ line: 0, character: offset }) },
+    }) }),
+    parent: host,
+  });
+  try {
+    startCompletion(view);
+    await waitFor(() => expect(currentCompletions(view.state).map(row => [row.label, row.detail])).toEqual([
+      ["priceCents", "billing"], ["priceCents", "catalog"], ["primaryColor", ""],
+    ]));
+    expect(project).toHaveBeenCalledOnce();
+    expect(view.state.selection.main.head).toBe(7);
+    expect(view.state.doc.toString()).toBe("book.pC");
+  } finally { finishProject?.([]); view.destroy(); host.remove(); }
+});

@@ -1296,6 +1296,13 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     }
 
     private var foreground: (styles: EditorStyleIndex, palette: [NSColor])?
+    private var occurrences: (source: RustEditorSnapshot, marks: [(NSRange, Bool)])?
+
+    public func presentOccurrences(_ marks: [(NSRange, Bool)], in source: RustEditorSnapshot) {
+        guard source.matches(document.snapshot()) else { return }
+        occurrences = marks.isEmpty ? nil : (source, marks)
+        needsDisplay = true
+    }
     private var blockViews: [String: NSView] = [:]
     private var inlineSizes: [String: CGSize] = [:]
     private var inlineMounts: [String: UUID] = [:]
@@ -2248,6 +2255,18 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         guard let shaped = shapeText(index, source: source, presentation: presentation, fragment: fragment?.source) else { return }
         let xOrigin = shaped.xOrigin + (fragment?.indent ?? 0)
         let line = shaped.line
+        if composition == nil, let occurrences, occurrences.source.matches(source) {
+            for (range, write) in occurrences.marks where range.location < shaped.sourceStart + shaped.sourceLength &&
+                NSMaxRange(range) > shaped.sourceStart {
+                let start = shaped.displayOffset(max(range.location - shaped.sourceStart, 0))
+                let finish = shaped.displayOffset(min(NSMaxRange(range) - shaped.sourceStart, shaped.sourceLength))
+                guard start < finish else { continue }
+                let left = CTLineGetOffsetForStringIndex(line, start, nil)
+                let right = CTLineGetOffsetForStringIndex(line, finish, nil)
+                NSColor.controlAccentColor.withAlphaComponent(write ? 0.28 : 0.15).setFill()
+                NSRect(x: xOrigin + min(left, right), y: y, width: abs(right - left), height: rowHeight).fill()
+            }
+        }
         let selection = composition.map { source === $0.preview ? $0.mark : NSRange(location: 0, length: 0) } ?? sourceSelection
         let start = shaped.displayOffset(max(selection.location - shaped.sourceStart, 0))
         let finish = shaped.displayOffset(min(NSMaxRange(selection) - shaped.sourceStart, shaped.sourceLength))
@@ -4871,6 +4890,13 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private var undoEdits: [HistoryEdit] = []
     private var redoEdits: [HistoryEdit] = []
     private var styles: (index: EditorStyleIndex, palette: [[NSAttributedString.Key: Any]])?
+    private var occurrences: (source: RustEditorSnapshot, marks: [(NSRange, Bool)])?
+
+    public func presentOccurrences(_ marks: [(NSRange, Bool)], in source: RustEditorSnapshot) {
+        guard source.matches(base) else { return }
+        occurrences = marks.isEmpty ? nil : (source, marks)
+        refreshStyles()
+    }
     private var paintedStyles = false
     private var blockGaps: (source: RustEditorSnapshot, heights: [NSRange: CGFloat])?
     private var inlinePreviews: (source: RustEditorSnapshot, sizes: [NSRange: CGSize])?
@@ -5148,7 +5174,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     /// Commit source-relative ranges together, including matches outside the mounted text.
     @discardableResult
-    public func replaceBatch(_ edits: [EditorReplacement], in source: RustEditorSnapshot) -> Bool {
+    public func replaceBatch(_ edits: [EditorReplacement], in source: RustEditorSnapshot, selection: NSRange? = nil) -> Bool {
         guard !installing, !input.hasMarkedInput, editingAllowed, source.matches(base), !edits.isEmpty else { return false }
         var forward: [EditorReplacement] = [], inverse: [EditorReplacement] = []
         var through = 0, shift = 0
@@ -5166,8 +5192,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         }
         guard let first = inverse.first else { return true }
         let before = sourceSelection
-        return commitBatch(forward, selecting: NSRange(location: first.range.upperBound, length: 0),
-                           advancePastCRLF: true) { after in
+        return commitBatch(forward, selecting: selection ?? NSRange(location: first.range.upperBound, length: 0),
+                           advancePastCRLF: selection == nil) { after in
             self.recordLocalHistory(.batch(SourceBatch(forward: forward, inverse: inverse, before: before, after: after)))
         }
     }
@@ -5309,7 +5335,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private func refreshStyles() {
         stylePaintPending = input.hasMarkedInput
         guard !stylePaintPending, !installing,
-              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
+              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil else { return }
         previousScrollWindows.removeAll()
         let anchor = viewportSeek ?? viewportAnchor()
         // Late block measurements can increase the height after a seek has
@@ -5337,7 +5363,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         if !slots.isEmpty || !inlineLayout.slots.isEmpty {
             inlineLayout.update(slots, in: input.layoutManager)
         }
-        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
+        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil else { return }
         let storage = input.textStorage
         var plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sourceForegroundColor ?? UIColor.label]
         if let sourceParagraphStyle { plain[.paragraphStyle] = sourceParagraphStyle }
@@ -5367,10 +5393,18 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
                 }
             }
         }
+        if let occurrences, occurrences.source.matches(base) {
+            for (range, write) in occurrences.marks {
+                let from = max(origin, range.location), to = min(origin + storage.length, NSMaxRange(range))
+                guard from < to else { continue }
+                storage.addAttribute(.backgroundColor, value: UIColor.systemBlue.withAlphaComponent(write ? 0.28 : 0.15),
+                                     range: NSRange(location: from - origin, length: to - from))
+            }
+        }
         for range in slots.keys { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: range) }
         storage.endEditing()
         input.typingAttributes = plain
-        paintedStyles = sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil
+        paintedStyles = sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil
         stylePaintPending = false
     }
 

@@ -20,6 +20,7 @@ connections = 0
 latest = {}
 request_ids = []
 proposal_requests = []
+highlight_requests = []
 
 class Peer(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -34,7 +35,7 @@ class Peer(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             with lock:
-                body = json.dumps({"connections": connections, "ids": request_ids, "documents": latest, "proposals": proposal_requests}).encode()
+                body = json.dumps({"connections": connections, "ids": request_ids, "documents": latest, "proposals": proposal_requests, "highlights": highlight_requests}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -179,6 +180,18 @@ class Peer(BaseHTTPRequestHandler):
             target=uri if method == "textDocument/prepareTypeHierarchy" else params["item"]["uri"]
             name="seed" if method == "textDocument/prepareTypeHierarchy" else "supertype" if method.endswith("supertypes") else "subtype"
             result=[{"name":name,"kind":5,"uri":target,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"data":{"fixture":"opaque type"}}]
+        if method == "textDocument/documentHighlight" and uri == "hick:///occurrences.py":
+            column = params["position"]["character"]
+            with lock:
+                highlight_requests.append(column)
+            spans = [(0, 3), (11, 3)] if column == 0 else [(24, 2), (34, 3)] if column == 24 else []
+            result = [{"range": {"start": {"line": 0, "character": start},
+                                 "end": {"line": 0, "character": start + 5}}, "kind": kind}
+                      for start, kind in spans]
+            timer = threading.Timer(.7 if column == 0 else .01, lambda: self.send({"jsonrpc": "2.0", "id": identifier, "result": result}))
+            timer.daemon = True
+            timer.start()
+            return
         timer = threading.Timer(.2 if method in ("hick/rename", "hick/formatting") else .5 if method == "fixture/block" else .07 if method in ("fixture/slow", "textDocument/documentSymbol", "typeHierarchy/supertypes", "typeHierarchy/subtypes") else .001, lambda: self.send({"jsonrpc": "2.0", "id": identifier, "result": result}))
         timer.daemon = True
         timer.start()

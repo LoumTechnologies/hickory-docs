@@ -8,6 +8,8 @@ import { revealPreferredDebugLocation } from "../debug/preferredDebugLocation";
 import { preferCapturedLiterateSurface, registerCapturedComparison, ProjectDebugLinks } from "../debug/projectDebugSurface";
 import { PromptPanel, usePrompt } from "./PromptPanel";
 import { completionSource, completionSources } from "../lsp/completion";
+import { caretLanguageAnnotations } from "../lsp/cmLspFeatures";
+import { offsetToPosition, positionToOffset } from "../lsp/cmLsp";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Compartment, StateEffect } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -124,6 +126,13 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
       onReferences:locations => { if (live.current.context === context && view.state.doc.toString() === source.text) setReferences({ scope: referenceScope, locations }); },
       runtimeValue:word => exact ? live.current.debug.valueAt(word) : Promise.resolve(null),
     }),
+      ...(exact ? caretLanguageAnnotations({
+        client: lsp.client, uri,
+        positionAt: (at, editor) => editor.state.doc.toString() === live.current.source.text
+          ? offsetToPosition(editor.state.doc, at) : null,
+        offsetAt: (point, editor) => editor.state.doc.toString() === live.current.source.text
+          ? positionToOffset(editor.state.doc, point) : null,
+      }) : []),
       completionSources.of(async completion => {
         if (!lsp.client || completion.state !== view.state) return null;
         const target = targetAt(completion.pos, view);

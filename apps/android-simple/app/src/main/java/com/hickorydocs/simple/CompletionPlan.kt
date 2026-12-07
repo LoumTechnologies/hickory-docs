@@ -10,7 +10,7 @@ fun completionInsertion(item:JSONObject):String {
  if(item.has("insertText"))return item.opt("insertText") as? String ?: error("Missing completion insertion text")
  return label
 }
-fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null):CompletionDraft {
+fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false):CompletionDraft {
  val source=snapshot.text;check(snapshot.writable){"Completion source is generated, read-only or saving"}
  val path=SemanticLocation(uri,0,0).path ?: error("Unsupported completion source identity")
  check(item.isNull("command")){"This completion requires a provider command; no edits were applied."}
@@ -23,7 +23,8 @@ fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFro
  var from=initialFrom;var to=initialTo
  item.optJSONObject("textEdit")?.let {edit->
   check(!edit.has("range")||!edit.has("insert")&&!edit.has("replace")){"Ambiguous completion edit"}
-  val range=edit.optJSONObject("range") ?: edit.optJSONObject("replace") ?: error("Missing completion range")
+  val insert = if (insertAtCaret) edit.optJSONObject("insert") else null
+  val range = edit.optJSONObject("range") ?: insert ?: edit.optJSONObject("replace") ?: error("Missing completion range")
   from=sourceChangeOffset(source,range.opt("start"));to=sourceChangeOffset(source,range.opt("end"));check(from<=to){"Completion range runs backwards"}
  }
  val additions=mutableListOf<SourceReplacement>()

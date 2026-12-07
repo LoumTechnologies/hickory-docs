@@ -192,6 +192,11 @@ struct StartupSourceObservation {
     }
     @ObservationIgnored var navigate: ((Double) -> Void)?
     @ObservationIgnored var renderLanguage: (([NativeSemanticToken], String) -> Void)?
+    @ObservationIgnored var renderOccurrences: (([NativeOccurrence]) -> Void)?
+    #if os(iOS)
+    @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
+    var mobileCompletionRequest = UUID()
+    #endif
     @ObservationIgnored var canUndoSource:(()->Bool)?
     @ObservationIgnored var canRedoSource:(()->Bool)?
     @ObservationIgnored var undoSource:(()->Bool)?
@@ -205,6 +210,7 @@ struct StartupSourceObservation {
         didSet {
             guard selection != oldValue else { return }
             selectionIdentity = UUID()
+            language?.caretChanged()
             #if os(macOS)
             caretLanguageChanged?()
             #endif
@@ -452,6 +458,7 @@ struct StartupSourceObservation {
     #endif
     var language: NativeLanguage? {
         didSet {
+            if language !== oldValue { renderOccurrences?([]); language?.caretChanged() }
             #if os(macOS)
             if language !== oldValue { caretLanguageChanged?() }
             #endif

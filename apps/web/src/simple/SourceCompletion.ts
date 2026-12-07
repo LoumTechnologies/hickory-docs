@@ -3,7 +3,7 @@ import {EditorSelection,EditorState,type Transaction} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
 import {closeCompletion,pickedCompletion,CompletionContext,type Completion} from '@codemirror/autocomplete';
 import type {CompletionItem} from '../lsp/client';
-import {lspCompletion,wordBefore} from '../lsp/completion';
+import {lspCompletion, usesInsertRange,wordBefore} from '../lsp/completion';
 import {beginCompletionAcceptance} from '../lsp/completionAcceptance';
 import {prepareEditorChanges} from '../editor/textInput';
 import {planCompletion,planCompletionGroup,preflightSnippetGroup,type CapturedCompletion,type CompletionDraft} from './CompletionPlan';
@@ -23,7 +23,7 @@ export function sourceCompletion(item:CompletionItem,context:CompletionContext,a
  if(!snapshot){snapshot={source:authoredSource(context.state),selection:context.state.selection,document:context.state.doc,intent:readSourceEditorIntent(context.state)};querySnapshots.set(context.state,snapshot);}
  const {source,selection,document,intent}=snapshot,original=structuredClone(item);
  const label=typeof item.filterText==='string'?item.filterText:item.label;
- return {...lspCompletion(item),label,...(label!==item.label?{displayLabel:item.label}:{}),apply:(view,completion,from,to)=>{closeCompletion(view);try{void acceptSourceCompletion(view,original,source,selection,authoredOffset(view.state,from),authoredOffset(view.state,to),{...adapter,current:()=>adapter.current()&&view.state.doc===document&&readSourceEditorIntent(view.state)===intent},completion);}catch(error){adapter.notice(error instanceof Error?error.message:String(error));}}};
+ return {...lspCompletion(item),label,...(label!==item.label?{displayLabel:item.label}:{}),apply:(view,completion,from,to)=>{closeCompletion(view);try{void acceptSourceCompletion(view,original,source,selection,authoredOffset(view.state,from),authoredOffset(view.state,to),{...adapter,current:()=>adapter.current()&&view.state.doc===document&&readSourceEditorIntent(view.state)===intent},completion,usesInsertRange(view));}catch(error){adapter.notice(error instanceof Error?error.message:String(error));}}};
 }
 
 function offerIdentity(item:CompletionItem) {
@@ -122,7 +122,7 @@ async function resolveCompletionGroup(state:EditorState,source:string,item:Compl
  return {...planCompletionGroup(adapter.uri,{text:source,writable:adapter.writable()},captures,main),notice};
 }
 
-export async function acceptSourceCompletion(view:EditorView,item:CompletionItem,source:string,selection:EditorState['selection'],from:number,to:number,adapter:SourceCompletionAdapter,completion?:Completion):Promise<void> {
+export async function acceptSourceCompletion(view:EditorView,item:CompletionItem,source:string,selection:EditorState['selection'],from:number,to:number,adapter:SourceCompletionAdapter,completion?:Completion,insertAtCaret=false):Promise<void> {
  const request=beginCompletionAcceptance(view,adapter.notice),snippetContext=readSourceSnippet(view),document=view.state.doc,intent=readSourceEditorIntent(view.state);
  const parallelContext=readParallelSourceSnippet(view.state);
  let expectedAfter:string|undefined,preparedState:EditorState|undefined;
@@ -144,7 +144,7 @@ export async function acceptSourceCompletion(view:EditorView,item:CompletionItem
    if(view.composing)throw new Error('Finish composition, then request completions again.');
    if(!valid())throw new Error('Source, cursor or provider changed. Request completions again.');
    contextNotice=snippetContextNotice(resolved);
-   draft=continueSourceSnippetCompletion(view,planCompletion(adapter.uri,resolved,{text:source,writable:adapter.writable()},from,to,completionExpansion(resolved)));
+   draft=continueSourceSnippetCompletion(view,planCompletion(adapter.uri,resolved,{text:source,writable:adapter.writable()},from,to,completionExpansion(resolved),insertAtCaret));
   }
   const patch=(group?.plan ?? draft!.plan).patches[0],after=patch?.after??source,changes=(patch?.edits??[]).map(edit=>({from:edit.from,to:edit.to,insert:edit.text}));
   const input=prepareEditorChanges(source,changes);if('reason' in input)throw new Error(input.reason);

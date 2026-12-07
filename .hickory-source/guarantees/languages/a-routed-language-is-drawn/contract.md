@@ -423,7 +423,7 @@ import { UI_LANGUAGE_ALIASES, UI_LANGUAGE_GRAMMARS } from "../plugins/languages"
 // every view and both themes stay in tune.
 
 import type { Extension } from "@codemirror/state";
-import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
+import { bracketMatching, syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import type { Parser } from "@lezer/common";
 import { tags as t } from "@lezer/highlight";
 // Most of the JetBrains pack comes from the legacy modes rather than its own
@@ -630,7 +630,7 @@ export function languageExtensions(language: string): Extension[] {
   const lang = normalizeLanguage(language) ?? languageFromPath(language);
   const exts: Extension[] = [syntaxHighlighting(hickoryHighlightStyle, { fallback: true })];
   const support = lang ? languageSupportFor(lang) : null;
-  if (support) exts.push(support);
+  if (support) exts.push(support, bracketMatching());
   return exts;
 }
 </storycode:copy>

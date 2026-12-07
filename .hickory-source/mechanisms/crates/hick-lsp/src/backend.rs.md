@@ -4071,13 +4071,17 @@ impl LanguageServer for HickBackend {
     ) -> Result<Option<Vec<DocumentHighlight>>> {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
-        let Some(result) = self
+        let Some(serde_json::Value::Array(rows)) = self
             .positional("textDocument/documentHighlight", &uri, pos, None)
             .await
         else {
             return Ok(None);
         };
-        Ok(serde_json::from_value(result).ok())
+        // Translating a virtual range can remove it if it points into
+        // synthetic bytes. Keep the mapped occurrences from this reply.
+        Ok(Some(rows.into_iter().take(4000)
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect()))
     }
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {

@@ -327,13 +327,14 @@ export class LspClient {
     return Array.isArray(data) ? data : null;
   }
 
-  async documentHighlight(uri: string, position: LspPosition): Promise<LspRange[]> {
+  async documentHighlight(uri: string, position: LspPosition): Promise<{ range: LspRange; kind?: number }[]> {
     const result = await this.request("textDocument/documentHighlight", {
       textDocument: { uri },
       position,
     });
     if (!Array.isArray(result)) return [];
-    return (result as { range: LspRange }[]).map((item) => item.range).filter(Boolean);
+    return result.slice(0, 4000).filter((item): item is { range: LspRange; kind?: number } =>
+      !!item?.range?.start && !!item.range.end);
   }
 
   async documentSymbols(uri: string): Promise<DocumentSymbol[]> {

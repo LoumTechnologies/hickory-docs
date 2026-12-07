@@ -66,7 +66,7 @@ export const setHighlights = StateEffect.define<Span[]>();
 export const highlightField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(deco, tr) {
-    deco = deco.map(tr.changes);
+    if (tr.docChanged || !tr.startState.selection.eq(tr.newSelection)) deco = Decoration.none;
     for (const effect of tr.effects) {
       if (!effect.is(setHighlights)) continue;
       deco = buildMarks(effect.value, tr.state.doc.length);
@@ -190,6 +190,8 @@ export interface LspFeatureOptions {
   positionAt: (offset: number, view: EditorView) => LspPosition | null;
   /** Document position → CodeMirror offset, or null when out of this view. */
   offsetAt: (position: LspPosition, view: EditorView) => number | null;
+  /** Exact display fragments for a mapped occurrence in a projection. */
+  highlightRangesAt?: (range: LspRange, view: EditorView) => readonly { from: number; to: number }[];
   /** Exact writable range, for a projection that can rearrange source fragments. */
   rangeAt?: (range: LspRange, view: EditorView) => {from:number;to:number} | null;
   /**
@@ -209,9 +211,27 @@ export interface LspFeatureOptions {
 
 const REFRESH_DELAY_MS = 250;
 
+export function caretLanguageAnnotations(opts: LspFeatureOptions, caretOnly = true): Extension[] {
+  const fields = [highlightField, signatureField, signatureRenderer];
+  if (!opts.client) return fields;
+  return [
+    ...fields,
+    refreshPlugin(opts, caretOnly),
+    signatureHelpTooltip(opts),
+    keymap.of([
+      { key: "Mod-Alt-ArrowDown", run: view => moveOccurrence(view, 1) },
+      { key: "Mod-Alt-ArrowUp", run: view => moveOccurrence(view, -1) },
+    ]),
+    EditorView.baseTheme({
+      ".cm-lsp-highlight": { background: "var(--lsp-highlight)" },
+      ".cm-lsp-highlight-write": { boxShadow: "inset 0 -2px currentColor" },
+    }),
+  ];
+}
+
 export function lspFeatures(opts: LspFeatureOptions): Extension[] {
   const { client } = opts;
-  const fields = [semanticTokenField, highlightField, inlayHintField, signatureField, signatureRenderer, annotationReading(opts.uri)];
+  const fields = [semanticTokenField, inlayHintField, annotationReading(opts.uri), ...caretLanguageAnnotations(opts, false)];
   if (!client) return fields;
   const codeActions = codeActionController(opts, applyEdit);
   const canFormat = (view: EditorView) => !view.state.readOnly && view.state.facet(EditorView.editable) &&
@@ -226,8 +246,6 @@ export function lspFeatures(opts: LspFeatureOptions): Extension[] {
   return [
     ...codeActions.extensions,
     ...fields,
-    refreshPlugin(opts),
-    signatureHelpTooltip(opts),
     foldFromServer(opts),
     // Bound through the keymap (lib/keymap.ts), read when the editor is
     // built: a rebinding in Settings reaches editors opened after it.
@@ -266,7 +284,6 @@ export function lspFeatures(opts: LspFeatureOptions): Extension[] {
         fontSize: "0.9em",
         padding: "0 0.15em",
       },
-      ".cm-lsp-highlight": { background: "var(--lsp-highlight)" },
     }),
   ];
 }
@@ -278,20 +295,47 @@ export function lspFeatures(opts: LspFeatureOptions): Extension[] {
  * keystroke would queue work the next keystroke invalidates, and the tokens
  * that eventually arrived would be for text nobody is looking at any more.
  */
-function refreshPlugin(opts: LspFeatureOptions) {
+function moveOccurrence(view: EditorView, direction: 1 | -1): boolean {
+  const mark = view.state.field(highlightField, false);
+  if (!mark?.size) return false;
+  const caret = view.state.selection.main.head;
+  const offsets: number[] = [];
+  mark.between(0, view.state.doc.length, (from, to) => {
+    if (from !== caret && !(from < caret && caret < to)) offsets.push(from);
+  });
+  if (direction < 0) offsets.reverse();
+  const target = offsets.find(from => direction * (from - caret) > 0) ?? offsets[0];
+  if (target === undefined) return false;
+  view.dispatch({ selection: { anchor: target }, scrollIntoView: true, userEvent: "select.occurrence" });
+  return true;
+}
+
+function refreshPlugin(opts: LspFeatureOptions, caretOnly: boolean) {
   return ViewPlugin.fromClass(
     class {
       private alive = true;
       private timer: ReturnType<typeof setTimeout> | null = null;
       private cursorTimer: ReturnType<typeof setTimeout> | null = null;
+      private cursorRequest = 0;
+      private blurred = false;
 
       constructor(private view: EditorView) {
-        this.schedule();
+        if (!caretOnly) this.schedule();
+        this.scheduleCursor();
       }
 
       update(update: ViewUpdate) {
-        if (update.docChanged) this.schedule();
-        else if (update.selectionSet) this.scheduleCursor();
+        if (update.docChanged && !caretOnly) this.schedule();
+        if (update.focusChanged) {
+          this.blurred = !update.view.hasFocus;
+          if (this.blurred) {
+            const request = this.cursorRequest + 1;
+            queueMicrotask(() => {
+              if (this.alive && request === this.cursorRequest) this.view.dispatch({ effects: setHighlights.of([]) });
+            });
+          }
+        }
+        if (update.docChanged || update.selectionSet || update.focusChanged) this.scheduleCursor();
       }
 
       schedule() {
@@ -301,7 +345,8 @@ function refreshPlugin(opts: LspFeatureOptions) {
 
       scheduleCursor() {
         if (this.cursorTimer) clearTimeout(this.cursorTimer);
-        this.cursorTimer = setTimeout(() => void this.highlight(), REFRESH_DELAY_MS);
+        const request = ++this.cursorRequest;
+        if (!this.blurred) this.cursorTimer = setTimeout(() => void this.highlight(request), REFRESH_DELAY_MS);
       }
 
       async refresh() {
@@ -348,24 +393,28 @@ function refreshPlugin(opts: LspFeatureOptions) {
         this.view.dispatch({ effects: setInlayHints.of(placed) });
       }
 
-      async highlight() {
+      async highlight(request: number) {
         const { client, uri, positionAt, offsetAt } = opts;
         if (!client) return;
         const original = this.view.state;
-        const head = original.selection.main.head;
-        const position = positionAt(head, this.view);
+        const selection = original.selection;
+        const position = !this.view.composing && selection.ranges.length === 1 && selection.main.empty
+          ? positionAt(selection.main.head, this.view) : null;
         if (!position) {
           this.view.dispatch({ effects: setHighlights.of([]) });
           return;
         }
         const ranges = await client.documentHighlight(uri, position).catch(() => []);
-        if (!this.alive || this.view.state.doc !== original.doc || !this.view.state.selection.eq(original.selection)) return;
+        if (!this.alive || request !== this.cursorRequest) return;
         const spans: Span[] = [];
-        for (const range of ranges) {
-          const from = offsetAt(range.start, this.view);
-          const to = offsetAt(range.end, this.view);
-          if (from === null || to === null) continue;
-          spans.push({ from, to, class: "cm-lsp-highlight" });
+        for (const { range, kind } of ranges) {
+          const positions = opts.highlightRangesAt?.(range, this.view) ??
+            [{ from: offsetAt(range.start, this.view), to: offsetAt(range.end, this.view) }];
+          const style = kind === 3 ? " cm-lsp-highlight-write" : kind === 2 ? " cm-lsp-highlight-read" : "";
+          for (const { from, to } of positions) {
+            if (from === null || to === null || from >= to) continue;
+            spans.push({ from, to, class: "cm-lsp-highlight" + style });
+          }
         }
         this.view.dispatch({ effects: setHighlights.of(spans) });
       }
@@ -389,8 +438,9 @@ function refreshPlugin(opts: LspFeatureOptions) {
  * than by every keystroke: those are the moments the answer changes, and
  * asking otherwise is a request per character for an unchanged reply.
  */
-export const setSignatureHelp = StateEffect.define<{ label: string; source: Text; at: number } | null>();
-export const signatureField = StateField.define<{ label: string; source: Text; at: number } | null>({
+type SignatureReading = { label: string; source: Text; at: number; active?: [number, number] };
+export const setSignatureHelp = StateEffect.define<SignatureReading | null>();
+export const signatureField = StateField.define<SignatureReading | null>({
   create: () => null,
   update(value, transaction) {
     if (transaction.docChanged || transaction.selection) value = null;
@@ -409,7 +459,11 @@ const signatureRenderer = ViewPlugin.fromClass(class {
     const value = this.view.state.field(signatureField, false);
     if (!value?.label) { this.element?.remove(); this.element = null; return; }
     if (!this.element) { this.element = document.createElement("div"); this.element.className = "cm-lsp-signature"; this.view.dom.appendChild(this.element); }
-    this.element.textContent = value.label;
+    if (!value.active) { this.element.textContent = value.label; return; }
+    const [from, to] = value.active;
+    const active = document.createElement("strong");
+    active.textContent = value.label.slice(from, to);
+    this.element.replaceChildren(value.label.slice(0, from), active, value.label.slice(to));
   }
   destroy() { this.element?.remove(); }
 });
@@ -418,25 +472,37 @@ const signatureRenderer = ViewPlugin.fromClass(class {
 function signatureHelpTooltip(opts: LspFeatureOptions): Extension {
   return ViewPlugin.fromClass(class {
     private alive = true;
+    private ticket = 0;
+    private timer: ReturnType<typeof setTimeout> | undefined;
     update(update: ViewUpdate) {
-      if (!update.docChanged) return;
+      if (!update.docChanged && !update.selectionSet) return;
+      const ticket = ++this.ticket;
+      clearTimeout(this.timer);
       const { client, uri, positionAt } = opts;
       if (!client) return;
       let triggered = false;
       update.changes.iterChanges((_fromA, _toA, _fromB, _toB, inserted) => {
         if (["(", ",", ")"].includes(inserted.toString())) triggered = true;
       });
-      if (!triggered) return;
       const view = update.view, original = view.state;
-      const position = positionAt(original.selection.main.head, view);
+      const caret = original.selection.main;
+      if (view.composing || !caret.empty || original.selection.ranges.length !== 1) return;
+      const position = positionAt(caret.head, view);
       if (!position) return;
-      void client.signatureHelp(uri, position).catch(() => null).then(help => {
-        if (!this.alive || !view.dom.isConnected || view.state.doc !== original.doc || !view.state.selection.eq(original.selection) || view.state.field(signatureField, false) === undefined) return;
-        const label = help ? signatureLabel(help) : "";
-        view.dispatch({ effects: setSignatureHelp.of(label ? { label, source: original.doc, at: original.selection.main.head } : null) });
-      });
+      const isCurrent = () => this.alive && ticket === this.ticket &&
+        view.dom.isConnected && view.state.field(signatureField, false) !== undefined;
+      const read = (retry = false) => {
+        if (!isCurrent()) return;
+        void client.signatureHelp(uri, position).catch(() => null).then(help => {
+          if (!isCurrent()) return;
+          const label = help ? signatureLabel(help) : "";
+          if (!label && triggered && !retry) this.timer = setTimeout(() => read(true), 180);
+          view.dispatch({ effects: setSignatureHelp.of(label ? { label, source: original.doc, at: caret.head, active: activeParameter(help) } : null) });
+        });
+      };
+      this.timer = setTimeout(read, triggered ? 65 : 100);
     }
-    destroy() { this.alive = false; }
+    destroy() { this.alive = false; clearTimeout(this.timer); }
   });
 }
 
@@ -459,7 +525,20 @@ function annotationReading(uri: string): Extension {
   });
 }
 
-/** The active signature's label, with the active parameter marked in text. */
+function activeParameter(help: import("./client").SignatureHelp | null): [number, number] | undefined {
+  const signature = help?.signatures?.[help.activeSignature ?? 0];
+  if (!signature) return;
+  const label = signature.parameters?.[signature.activeParameter ?? help?.activeParameter ?? 0]?.label;
+  if (typeof label === "string") {
+    const from = signature.label.indexOf(label, Math.max(0, signature.label.indexOf("(") + 1));
+    if (from >= 0 && label.length) return [from, from + label.length];
+  } else if (Array.isArray(label)) {
+    const [from, to] = label;
+    if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && from < to && to <= signature.label.length) return [from, to];
+  }
+}
+
+/** The provider's active overload. */
 export function signatureLabel(help: {
   signatures: { label: string; activeParameter?: number }[];
   activeSignature?: number;

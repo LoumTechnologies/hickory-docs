@@ -5511,6 +5511,55 @@ constructor argument in the parameter popup. The saved file stays
 byte-identical. Physical keyboard and assistive-technology acceptance
 remain unverified.
 
+## Caret completion and occurrence highlights
+
+The popup reads language-server and project suggestions independently. An
+editor that opens before permissions arrive installs its writable completion
+behavior when the draft becomes editable. The provider's order and distinct
+imports survive filtering. Enter takes the provider's insert range and Tab
+takes its replace range when it supplies both.
+
+An occurrence mark comes from the provider's binding at the caret. Clear the
+marks when the caret or draft changes and retire any reply for the previous
+request. A displayed projection can paint a mapped range when that complete
+range belongs to an exact provenance slice. Writes use a stronger marker
+when the provider distinguishes them from reads. Find References still
+opens the project-wide results. [Issue 137](https://github.com/LoumTechnologies/hickory-docs/issues/137)
+
+### Focused observations
+
+- Simple Browser in Chromium with basedpyright, on a plain Python draft.
+  Typing `.` after `book` opened members. Typing `pC` left `priceCents`
+  selected and Enter produced `book.priceCents` with a collapsed UTF-16
+  caret at 152. Undo restored `book.pC` with the caret at 144 and Redo
+  restored `book.priceCents` at 152. The viewport stayed at 666 pixels
+  with scroll top 0 and disk bytes agreed with the initial fixture.
+  Appending `book.checkout(` emphasized `amount: int`. Typing `1, `
+  moved the emphasis to `currency: str`. On the same draft the outer `total` binding
+  marked `[163,168)` and `[177,182)` as writes and `[255,260)` as a read.
+  Moving to the inner declaration replaced those with the write
+  `[213,218)` and read `[238,243)`.
+- Mounted CodeMirror witnesses held the project suggestions while
+  the provider returned two import candidates for `pC`, and held an old
+  document-highlight reply while the caret moved to a shadowed declaration.
+  The generated-output mapping witness checks an exact slice and refuses
+  changed bytes, a foreign document and a range beyond the source line.
+- Mounted AppKit with the controlled provider held the reply at offset 0,
+  moved to offset 24 and received the new binding. It retained only
+  `[24,29)` as a read and `[34,39)` as a write after the first reply
+  arrived. Next occurrence moved the caret to 34. The real basedpyright
+  replay also applied `price_cents` with Tab, undid the edit and
+  emphasized the selected constructor parameter.
+- Focused Android completion-plan, acceptance and intent tests passed.
+  Both the stock and Rust-backed UIKit applications built for an arm64
+  iOS simulator. These checks establish compilation and Android draft
+  behavior. Touch, IME and assistive-technology flows still need mounted
+  acceptance.
+
+The Windows and KDE webview paths share the browser implementation. Native
+runtime acceptance for those shells, the optional Rust browser editor,
+full editor workflow coverage and the 40-language fixture matrix remain open.
+
 ## Retained completion provider context
 
 Completion offers now use the same installed source/ownership revision model as actions and type relationships. Each token retains the actual producing child, original query cursor and standards-expanded provider item. List defaults materialize explicit edits and opaque data before retention; caller mutations cannot select another provider or alter its payload. Resolution handles eager providers without an unsupported RPC, retains complete import edits and refuses stale/foreign artifacts or late source changes. Only known edit fields are projected, so range-shaped opaque data remains untouched. Primary replacements must contain the original cursor on one line; exact source projection refuses edits crossing fragments or authored owners.

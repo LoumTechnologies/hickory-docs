@@ -9,7 +9,7 @@ func completionInsertion(_ item:[String:Any])throws->String {
     if let raw=item["insertText"]{guard let text=raw as? String else{throw EngineError(message:"Missing completion insertion text")};return text}
     return label
 }
-func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil)throws->CompletionDraft {
+func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false)throws->CompletionDraft {
     let source=snapshot.text
     guard snapshot.writable else{throw EngineError(message:"Completion source is generated, read-only or saving")}
     guard let path=SemanticLocation(uri:uri,line:0,character:0).path else{throw EngineError(message:"Unsupported completion source identity")}
@@ -28,7 +28,7 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
     var from=initialFrom,to=initialTo
     if let edit=item["textEdit"] as? [String:Any] {
         if edit["range"] != nil && (edit["insert"] != nil || edit["replace"] != nil){throw EngineError(message:"Ambiguous completion edit")}
-        guard let range=(edit["range"] ?? edit["replace"]) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
+        guard let range=(edit["range"] ?? (insertAtCaret ? edit["insert"] ?? edit["replace"] : edit["replace"])) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
         from=try sourceChangeOffset(source,range["start"]);to=try sourceChangeOffset(source,range["end"])
         guard from<=to else{throw EngineError(message:"Completion range runs backwards")}
     }

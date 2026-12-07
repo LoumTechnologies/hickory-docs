@@ -46,6 +46,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
@@ -2124,8 +2125,43 @@ Use the same four source-position queries as the Apple and browser clients. Norm
 
 Rename and formatting first prepare the exact captured source through `hick/captureDocument`. Their custom queries carry its hash and opaque preparation revision, then return the complete action envelope to workspace review. The language adapter does not turn a provider response into edit authority: the review model validates all source proofs. Local monotonic edit identity, source address, selection, provider epoch and writable state remain fixed across both waits, so an edit followed by Undo cannot renew an earlier query. Other read/action queries retain their existing result shapes.
 
+Caret reads use the open buffer subscription and the same mapped UTF-16
+positions as explicit language actions. The mounted editor owns the request
+lifetime, so editing or changing the active caret retires both the decoration
+and its pending reply. A completion result still enters the guarded edit path
+before it can change the draft.
+
 <ui:copy id="simple-android-language-service">
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
+data class NativeOccurrence(val from: Int, val to: Int, val write: Boolean)
+data class NativeCallHint(val label: String, val active: IntRange?)
+
+private fun nativeCallHint(reply: JSONObject?): NativeCallHint? {
+    val signature = reply?.optJSONArray("signatures")?.optJSONObject(reply.optInt("activeSignature", 0)) ?: return null
+    val label = signature.optString("label").takeIf { it.isNotEmpty() } ?: return null
+    val parameter = signature.optJSONArray("parameters")?.optJSONObject(signature.optInt("activeParameter", reply.optInt("activeParameter", 0)))?.opt("label")
+    val range = when (parameter) {
+        is String -> {
+            val from = label.indexOf(parameter, label.indexOf('(') + 1)
+            if (from >= 0) from until from + parameter.length else null
+        }
+        is JSONArray -> {
+            val from = parameter.optInt(0, -1)
+            val to = parameter.optInt(1, -1)
+            if (from >= 0 && from < to && to <= label.length) from until to else null
+        }
+        else -> null
+    }
+    return NativeCallHint(label, range)
+}
+
+private fun matchesNativeCompletion(prefix: String, label: String): Boolean {
+    var index = 0
+    for (character in label.lowercase()) {
+        if (index < prefix.length && prefix[index] == character) index++
+    }
+    return index == prefix.length
+}
 data class NativeLanguageDiagnostic(val message: String, val from: Int?, val to: Int?, val severity: Int = 1, val location: SemanticLocation? = null)
 data class NativeLanguageCompletion(val label: String, val detail: String, val edit: NativeSourceEdit, val source: String, val selection: androidx.compose.ui.text.TextRange,val original:JSONObject?=null,val sourceRevision:Long?=null,val group:NativeCompletionGroupCapture?=null)
 data class NativeCompletionGroupCapture(val ranges:List<NativeSourceEdit>,val revision:Long,val file:FileNode,val epoch:Int,val snippetIntent:Int)
@@ -2254,6 +2290,10 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     private var version = 1
     private var sent = ""
     private var legend = emptyList<String>()
+    var completionTriggers by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var caretProviderVersion by mutableIntStateOf(0)
+        private set
     private val opened get() = subscription != null && connection.active
     private var diagnosticTicket = 0
     private var refresh: kotlinx.coroutines.Job? = null
@@ -2262,6 +2302,8 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         close();sent=buffer.text;version=1;status="Language server connecting…"
         subscription=connection.attach(uri,sent,version,{receive(it)},{failure ->
             epoch++;inspection++;completion++;navigation++;diagnosticTicket++
+            completionTriggers = emptySet()
+            caretProviderVersion++
             versionedEmptyDiagnostics = null
             status="Language services unavailable: ${failure.message}. Retry language services."
             dependencyReading = null
@@ -2275,6 +2317,8 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         dependencyReading = null
         navigation++;locations=emptyList();locationStatus=""
         epoch++;inspection++;completion++;refresh?.cancel();watcher?.cancel()
+        completionTriggers = emptySet()
+        caretProviderVersion++
         val token=subscription;subscription=null;if(token!=null) connection.detach(token)
         if(ownsConnection) connection.close()
         tokens=emptyList();diagnostics=emptyList();suggestions=emptyList();hover="";signature="";inlays=emptyList()
@@ -2292,7 +2336,11 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     private fun receive(message: JSONObject) {
         if (message.optString("method") == "hick/serverCapabilities") {
-            val raw = message.optJSONObject("params")?.optJSONObject("capabilities")?.optJSONObject("semanticTokensProvider")?.optJSONObject("legend")?.optJSONArray("tokenTypes")
+            val caps = message.optJSONObject("params")?.optJSONObject("capabilities")
+            val raw = caps?.optJSONObject("semanticTokensProvider")?.optJSONObject("legend")?.optJSONArray("tokenTypes")
+            val triggers = caps?.optJSONObject("completionProvider")?.optJSONArray("triggerCharacters") ?: JSONArray()
+            completionTriggers = (0 until triggers.length()).mapNotNull { triggers.opt(it) as? String }.toSet()
+            caretProviderVersion++
             legend = if (raw == null) emptyList() else (0 until raw.length()).map { raw.getString(it) }
             status = "LSP connected"; changed()
         } else if (message.optString("method") == "textDocument/publishDiagnostics") {
@@ -2323,9 +2371,7 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         val current = epoch
         refresh = scope.launch {
             kotlinx.coroutines.delay(300); sync(); val source = buffer.text
-            if (inspectionSource.isNotEmpty() || suggestions.isNotEmpty()) {
-                scope.launch { inspect() }; scope.launch { complete() }
-            }
+            if (inspectionSource.isNotEmpty()) scope.launch { inspect() }
             try {
                 for (attempt in 0 until 5) {
                 val result = request("textDocument/semanticTokens/full", JSONObject().put("textDocument", doc())) as? JSONObject
@@ -2460,6 +2506,30 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         }
         return true
     }
+    private suspend fun readCaret(method: String, source: String, at: Int): Any? {
+        if (!opened || buffer.text != source || buffer.state.selection != androidx.compose.ui.text.TextRange(at)) return null
+        val provider = epoch
+        sync()
+        return try {
+            val result = request(method, JSONObject().put("textDocument", doc()).put("position", languagePosition(source, at)))
+            if (epoch == provider) result else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+    }
+
+    suspend fun readOccurrences(source: String, at: Int): List<NativeOccurrence> {
+        val reply = readCaret("textDocument/documentHighlight", source, at) as? JSONArray ?: return emptyList()
+        return reply.objects().take(4000).mapNotNull {
+            val range = it.optJSONObject("range") ?: return@mapNotNull null
+            val from = languageOffset(source, range.optJSONObject("start") ?: return@mapNotNull null) ?: return@mapNotNull null
+            val to = languageOffset(source, range.optJSONObject("end") ?: return@mapNotNull null) ?: return@mapNotNull null
+            if (from < to) NativeOccurrence(from, to, it.optInt("kind") == 3) else null
+        }.sortedBy { it.from }
+    }
+
+    suspend fun readCallHint(source: String, at: Int): NativeCallHint? =
+        nativeCallHint(readCaret("textDocument/signatureHelp", source, at) as? JSONObject)
+
     suspend fun inspect() {
         if (!opened) return
         sync(); val source = buffer.text; val selection = buffer.state.selection; val current = epoch; val id = ++inspection
@@ -2536,16 +2606,18 @@ status. An unsupported ordinary selection count still needs its own message.
     private fun completionRanges(source:String):List<NativeSourceEdit> =
         if(buffer.multiSource==source&&buffer.multiRanges.size>1)buffer.multiRanges else emptyList()
 
-    private suspend fun queryCompletionItems(source:String,at:Int):List<JSONObject>? {
-        val result = request("hick/completion",JSONObject().put("textDocument",doc())
+    private suspend fun queryCompletionItems(source:String,at:Int,trigger:String?=null):List<JSONObject>? {
+        val params = JSONObject().put("textDocument",doc())
             .put("position",languagePosition(source,at))
-            .put("transform_program_versions",JSONArray(supportedSnippetTransformPrograms)))
+            .put("transform_program_versions",JSONArray(supportedSnippetTransformPrograms))
+        if (trigger != null) params.put("context", JSONObject().put("triggerKind", 2).put("triggerCharacter", trigger))
+        val result = request("hick/completion", params)
         if(result==JSONObject.NULL)return null
         val items = result as? JSONArray ?: (result as? JSONObject)?.optJSONArray("items") ?: JSONArray()
         return items.objects()
     }
 
-    suspend fun complete() {
+    suspend fun complete(trigger: String? = null, atCaret: Boolean = false) {
         if (!opened || buffer.readOnly || buffer.saving || buffer.state.composition != null || buffer.snippets.inMarkedInput) return
         sync()
         val source=buffer.text;val selection=buffer.state.selection;val identity=epoch;val revision=buffer.sourceRevision
@@ -2557,7 +2629,7 @@ status. An unsupported ordinary selection count still needs its own message.
             buffer.text==source&&buffer.state.selection==selection&&completionRanges(source)==ranges&&
             (group==null||buffer.multiSelectionRevision==group.revision&&buffer.snippets.intent==group.snippetIntent)&&buffer.state.composition==null&&!buffer.snippets.inMarkedInput
         try {
-            kotlinx.coroutines.delay(350)
+            if (!atCaret) kotlinx.coroutines.delay(120)
             if(!current())return
             if(group!=null&&buffer.snippets.isActive){
                 suggestions=emptyList()
@@ -2571,14 +2643,17 @@ status. An unsupported ordinary selection count still needs its own message.
             val at=group?.ranges?.first()?.to ?: selection.min
             val prefix=nativeCompletionPrefix(source,selection.min)
             val typed=if(group!=null&&!selection.collapsed)"" else source.substring(prefix,selection.min).lowercase()
-            val items=queryCompletionItems(source,at) ?: return
+            val items=queryCompletionItems(source,at,trigger) ?: return
             if(!current())return
             val duplicates=if(group!=null)items.groupingBy(::completionOfferIdentity).eachCount() else emptyMap()
             suggestions=items.mapNotNull { item ->
                 val label=item.opt("label") as? String ?: return@mapNotNull null
-                if(!(item.opt("filterText") as? String ?: label).lowercase().startsWith(typed))return@mapNotNull null
+                if(!matchesNativeCompletion(typed, item.opt("filterText") as? String ?: label))return@mapNotNull null
                 if(group!=null&&duplicates[completionOfferIdentity(item)]!=1)return@mapNotNull null
-                NativeLanguageCompletion(label,item.optString("detail"),NativeSourceEdit(prefix,selection.max,item.optString("insertText",label)),source,selection,JSONObject(item.toString()),revision,group)
+                val labels = item.optJSONObject("labelDetails")
+                val detail = listOfNotNull(item.opt("detail") as? String, labels?.opt("detail") as? String,
+                    labels?.opt("description") as? String).filter { it.isNotBlank() }.joinToString(" · ")
+                NativeLanguageCompletion(label,detail,NativeSourceEdit(prefix,selection.max,item.optString("insertText",label)),source,selection,JSONObject(item.toString()),revision,group)
             }.take(100)
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (error: Exception) { if(current())status="Completion unavailable: ${error.message}. Retry language services." }
@@ -2702,8 +2777,11 @@ the completion format on its first reply.
     suspend fun accept(item:NativeLanguageCompletion,resolution:(suspend (JSONObject)->JSONObject)?=null):Boolean =
         accept(item,resolution,null)
 
+    suspend fun accept(item: NativeLanguageCompletion, insertAtCaret: Boolean): Boolean =
+        accept(item, null, null, insertAtCaret)
+
     internal suspend fun accept(item:NativeLanguageCompletion,resolution:(suspend (JSONObject)->JSONObject)?,
-                                query:(suspend (Int)->List<JSONObject>)?):Boolean {
+                                query:(suspend (Int)->List<JSONObject>)?,insertAtCaret:Boolean=false):Boolean {
         if(!canAcceptCompletion(item)){completionNotice="Suggestion is out of date. Request completions again.";return false}
         val original=item.original
         if(original==null){
@@ -2738,7 +2816,7 @@ the completion format on its first reply.
             if(acceptingCompletion!=requestID)return false
             check(current()){"Source, cursor or provider changed. Request completions again."}
             val contextNotice=snippetContextNotice(resolved)
-            val initialDraft=planCompletion(uri,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved))
+            val initialDraft=planCompletion(uri,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved),insertAtCaret)
             val draft=buffer.snippets.prepareCompletion(initialDraft)
             val edits=draft.plan.patches.firstOrNull()?.edits.orEmpty().map{NativeSourceEdit(it.from,it.to,it.text)}
             val snippetBefore=buffer.snippets.captureBefore(draft.before,buffer.state.selection,true)!!;val snippetRecord=buffer.snippets.recordSerial

@@ -16,6 +16,10 @@ once, then use the complete source plan to locate every resulting caret.
 When an ordinary offer supplies insertion text without a range, use the
 editor's identifier prefix at each collapsed caret and compare those prefixes.
 
+Enter uses the provider's insert range to preserve the suffix at the caret.
+Tab uses its replace range. Both gestures admit the complete edit through
+the same source plan, including additional imports and snippet fields.
+
 <ui:copy id="completion-draft-browser">
 import {planWorkspaceEdit,sourceChangeOffset,type ChangePlan,type SourceReplacement,type SourceSnapshot} from './ChangePlan';
 import {semanticPath} from './Intelligence';
@@ -33,7 +37,7 @@ export function completionInsertion(item:unknown):string {
  const text=edit?edit.newText:value.insertText??value.label;
  if(typeof text!=='string')throw new Error('Missing completion insertion text');return text;
 }
-export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion):CompletionDraft {
+export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false):CompletionDraft {
  const source=snapshot.text;if(!snapshot.writable)throw new Error("Completion source is generated, read-only or saving");
  const value=item as Record<string,unknown>|null,path=semanticPath(uri);if(!path||!value||typeof value!=='object')throw new Error('Unsupported completion source identity');
  if(value.command!==undefined&&value.command!==null)throw new Error('This completion requires a provider command; no edits were applied.');
@@ -43,7 +47,7 @@ export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,f
  const validateOffset=(text:string,offset:number)=>{if(!Number.isSafeInteger(offset)||offset<0||offset>text.length)throw new Error('Invalid completion selection');sourceChangeOffset(text,utf16ToPosition(text,offset));};
  validateOffset(source,from);validateOffset(source,to);if(from>to)throw new Error('Completion fallback runs backwards');
  const edit=value.textEdit as Record<string,unknown>|undefined;
- if(edit){if(edit.range!==undefined&&(edit.insert!==undefined||edit.replace!==undefined))throw new Error("Ambiguous completion edit");const range=(edit.range??edit.replace) as {start?:unknown;end?:unknown}|undefined;if(!range)throw new Error('Missing completion range');from=sourceChangeOffset(source,range.start);to=sourceChangeOffset(source,range.end);if(from>to)throw new Error('Completion range runs backwards');}
+ if(edit){if(edit.range!==undefined&&(edit.insert!==undefined||edit.replace!==undefined))throw new Error("Ambiguous completion edit");const range=(edit.range ?? (insertAtCaret ? edit.insert ?? edit.replace : edit.replace)) as {start?:unknown;end?:unknown}|undefined;if(!range)throw new Error('Missing completion range');from=sourceChangeOffset(source,range.start);to=sourceChangeOffset(source,range.end);if(from>to)throw new Error('Completion range runs backwards');}
  let additions:SourceReplacement[]=[];
  if(value.additionalTextEdits!==undefined){if(!Array.isArray(value.additionalTextEdits))throw new Error('Malformed additional completion edits');
   additions=value.additionalTextEdits.map(raw=>{const edit=raw as {range?:{start?:unknown;end?:unknown};newText?:unknown}|null;if(!edit?.range||typeof edit.newText!=='string')throw new Error('Malformed additional completion edit');const change={from:sourceChangeOffset(source,edit.range.start),to:sourceChangeOffset(source,edit.range.end),text:edit.newText};if(change.from>change.to)throw new Error('Additional completion edit runs backwards');return change;});
@@ -167,7 +171,7 @@ func completionInsertion(_ item:[String:Any])throws->String {
     if let raw=item["insertText"]{guard let text=raw as? String else{throw EngineError(message:"Missing completion insertion text")};return text}
     return label
 }
-func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil)throws->CompletionDraft {
+func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from initialFrom:Int,to initialTo:Int,expansion:CompletionExpansion?=nil,insertAtCaret:Bool=false)throws->CompletionDraft {
     let source=snapshot.text
     guard snapshot.writable else{throw EngineError(message:"Completion source is generated, read-only or saving")}
     guard let path=SemanticLocation(uri:uri,line:0,character:0).path else{throw EngineError(message:"Unsupported completion source identity")}
@@ -186,7 +190,7 @@ func planCompletion(_ uri:String,item:[String:Any],snapshot:SourceSnapshot,from 
     var from=initialFrom,to=initialTo
     if let edit=item["textEdit"] as? [String:Any] {
         if edit["range"] != nil && (edit["insert"] != nil || edit["replace"] != nil){throw EngineError(message:"Ambiguous completion edit")}
-        guard let range=(edit["range"] ?? edit["replace"]) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
+        guard let range=(edit["range"] ?? (insertAtCaret ? edit["insert"] ?? edit["replace"] : edit["replace"])) as? [String:Any] else{throw EngineError(message:"Missing completion range")}
         from=try sourceChangeOffset(source,range["start"]);to=try sourceChangeOffset(source,range["end"])
         guard from<=to else{throw EngineError(message:"Completion range runs backwards")}
     }
@@ -348,7 +352,7 @@ fun completionInsertion(item:JSONObject):String {
  if(item.has("insertText"))return item.opt("insertText") as? String ?: error("Missing completion insertion text")
  return label
 }
-fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null):CompletionDraft {
+fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFrom:Int,initialTo:Int,expansion:CompletionExpansion?=null,insertAtCaret:Boolean=false):CompletionDraft {
  val source=snapshot.text;check(snapshot.writable){"Completion source is generated, read-only or saving"}
  val path=SemanticLocation(uri,0,0).path ?: error("Unsupported completion source identity")
  check(item.isNull("command")){"This completion requires a provider command; no edits were applied."}
@@ -361,7 +365,8 @@ fun planCompletion(uri:String,item:JSONObject,snapshot:SourceSnapshot,initialFro
  var from=initialFrom;var to=initialTo
  item.optJSONObject("textEdit")?.let {edit->
   check(!edit.has("range")||!edit.has("insert")&&!edit.has("replace")){"Ambiguous completion edit"}
-  val range=edit.optJSONObject("range") ?: edit.optJSONObject("replace") ?: error("Missing completion range")
+  val insert = if (insertAtCaret) edit.optJSONObject("insert") else null
+  val range = edit.optJSONObject("range") ?: insert ?: edit.optJSONObject("replace") ?: error("Missing completion range")
   from=sourceChangeOffset(source,range.opt("start"));to=sourceChangeOffset(source,range.opt("end"));check(from<=to){"Completion range runs backwards"}
  }
  val additions=mutableListOf<SourceReplacement>()

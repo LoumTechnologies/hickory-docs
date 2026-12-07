@@ -204,7 +204,7 @@ import { validProblemPosition } from "../shell/nextWorkspaceProblem";
 ### `import_statement`
 
 <storycode:copy id="f-bfb59577f48b-import_statement-22">
-import { lspFeatures, type ProviderPreviewRequest } from "../lsp/cmLspFeatures";
+import { caretLanguageAnnotations, lspFeatures, type ProviderPreviewRequest } from "../lsp/cmLspFeatures";
 import type { UiOutcome } from "../lib/uiActions";
 </storycode:copy>
 <a id="f-bfb59577f48b-import_statement-23"></a>
@@ -231,7 +231,7 @@ import { positionToUtf16 } from "../lsp/positions";
 ### `import_statement`
 
 <storycode:copy id="f-bfb59577f48b-import_statement-26">
-import { sourcePositionAt, type OutputProvenance } from "../lsp/outputMapping";
+import { outputOccurrenceRanges, sourcePositionAt, type OutputProvenance } from "../lsp/outputMapping";
 </storycode:copy>
 <a id="f-bfb59577f48b-import_statement-27"></a>
 ### `import_statement`
@@ -1640,6 +1640,13 @@ function useDocumentSession(
         onRelatedLocations,
         onNavigate: openTarget,
         onReferences: (locations, from, current) => setReferences({ locations, query: "", originUri: from.uri, current }),
+      }),
+      ...caretLanguageAnnotations({
+        client: lsp.client, uri: lsp.uri,
+        positionAt: offset => sourcePositionAt(offset, provenance, docPathRef.current ?? "", liveSourceRef.current),
+        offsetAt: () => null,
+        highlightRangesAt: (range, view) =>
+          outputOccurrenceRanges(range, provenance, docPathRef.current ?? "", liveSourceRef.current, view.state.doc.toString()),
       }),
       completionSources.of(completionSource({lsp:lsp.client?{client:lsp.client,uri:lsp.uri,positionAt:offset=>sourcePositionAt(offset,provenance,docPathRef.current ?? "",liveSourceRef.current)}:undefined})),
     ],

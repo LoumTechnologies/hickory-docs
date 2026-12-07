@@ -74,6 +74,9 @@ it("reads and accepts the real completion popup, and retires selection after sou
 <a id="f-d0dde764b787-expression_statement-3"></a>
 ### `expression_statement`
 
+Mount the normal popup and hold the project reply. Both imports must remain
+visible, in provider order, while the abbreviated prefix stays in the draft.
+
 <storycode:copy id="f-d0dde764b787-expression_statement-3">
 it("refuses malformed provider insertion through the same native completion filter", async () => {
   const client = { completion: async () => [{ label: "valid_label", insertText: "bad\ud800" }] };
@@ -86,6 +89,34 @@ it("refuses malformed provider insertion through the same native completion filt
     acceptCompletion(view);
     expect(view.state.doc.toString()).toBe("val");
   } finally { view.destroy(); host.remove(); }
+});
+
+it("shows ranked, distinct provider choices while the project lookup is held", async () => {
+  let finishProject!: (items: []) => void;
+  const project = vi.fn(() => new Promise<[]>(resolve => { finishProject = resolve; }));
+  const client = { completion: async () => [
+    { label: "priceCents", labelDetails: { description: "billing" }, documentation: "Amount in cents." },
+    { label: "priceCents", labelDetails: { description: "catalog" } },
+    { label: "primaryColor" },
+    { label: "unrelated" },
+  ] };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const view = new EditorView({
+    state: EditorState.create({ doc: "book.pC", selection: { anchor: 7 }, extensions: completions({
+      project, lsp: { client: client as never, uri: "file.ts", positionAt: offset => ({ line: 0, character: offset }) },
+    }) }),
+    parent: host,
+  });
+  try {
+    startCompletion(view);
+    await waitFor(() => expect(currentCompletions(view.state).map(row => [row.label, row.detail])).toEqual([
+      ["priceCents", "billing"], ["priceCents", "catalog"], ["primaryColor", ""],
+    ]));
+    expect(project).toHaveBeenCalledOnce();
+    expect(view.state.selection.main.head).toBe(7);
+    expect(view.state.doc.toString()).toBe("book.pC");
+  } finally { finishProject?.([]); view.destroy(); host.remove(); }
 });
 </storycode:copy>
 

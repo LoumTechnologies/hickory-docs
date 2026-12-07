@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sourcePositionAt, type OutputProvenance } from "./outputMapping";
+import { outputOccurrenceRanges, sourcePositionAt, type OutputProvenance } from "./outputMapping";
 
 // gen.rs is woven from two copy blocks in doc.md. Byte spans below index
 // the document source; charFrom/charTo index the generated output.
@@ -45,6 +45,15 @@ describe("sourcePositionAt", () => {
 
   it("returns null outside every provenance range instead of guessing", () => {
     expect(sourcePositionAt(999, [prov()], "doc.md", DOC)).toBeNull();
+  });
+
+  it("paints only exact same-document occurrence slices", () => {
+    const from = sourcePositionAt(3, [prov()], "doc.md", DOC)!;
+    const range = { start: from, end: { ...from, character: from.character + 5 } };
+    expect(outputOccurrenceRanges(range, [prov()], "doc.md", DOC, ALPHA)).toEqual([{ from: 3, to: 8 }]);
+    expect(outputOccurrenceRanges(range, [prov()], "doc.md", DOC, ALPHA.replace("alpha", "beta"))).toEqual([]);
+    expect(outputOccurrenceRanges(range, [prov()], "another.md", DOC, ALPHA)).toEqual([]);
+    expect(outputOccurrenceRanges({ ...range, end: { ...from, character: 900 } }, [prov()], "doc.md", DOC, ALPHA)).toEqual([]);
   });
 
   it("honours a mapping for edits made since the buffer was loaded", () => {

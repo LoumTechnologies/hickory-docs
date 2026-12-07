@@ -312,7 +312,9 @@ impl ChildLspHandle {
                     },
                     "completion": {
                         "completionItem": {
-                            "snippetSupport": true
+                            "snippetSupport": true,
+                            "insertReplaceSupport": true,
+                            "labelDetailsSupport": true
                         }
                     },
                     "hover": {
@@ -330,7 +332,13 @@ impl ChildLspHandle {
                     "references": {},
                     "documentHighlight": {},
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                    "signatureHelp": { "signatureInformation": { "documentationFormat": ["markdown", "plaintext"] } },
+                    "signatureHelp": {
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "parameterInformation": { "labelOffsetSupport": true },
+                            "activeParameterSupport": true
+                        }
+                    },
                     "codeAction": {
                         "dataSupport":true,
                         "resolveSupport":{"properties":["edit","command"]},

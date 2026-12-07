@@ -7,6 +7,7 @@
     private var monitor: Any?
     private var observers: [NSObjectProtocol] = []
     private var work: Task<Void, Never>?
+    private var callWork: Task<Void, Never>?
     private var request = UUID()
     private var accepting = false
     private(set) var offers: [NativeCompletion] = []
@@ -54,6 +55,7 @@
 
     deinit {
         work?.cancel()
+        callWork?.cancel()
         if let monitor { NSEvent.removeMonitor(monitor) }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
@@ -80,6 +82,8 @@
         request = UUID()
         work?.cancel()
         work = nil
+        callWork?.cancel()
+        callWork = nil
         pending = nil
         offering = false
         showingSignature = false
@@ -102,6 +106,8 @@
         guard focused, let buffer else { dismiss(); return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.keyCode
+        if modifiers == [.command, .option], key == 125 || key == 126,
+           buffer.language?.moveOccurrence(forward: key == 125) == true { return true }
         if modifiers.isEmpty && key == 53 && (offering || showingSignature || accepting) {
             dismiss()
             return true
@@ -113,7 +119,7 @@
                 render()
                 return true
             case 36, 48, 76:
-                accept(selected)
+                accept(selected, insertAtCaret: key != 48)
                 return true
             default: break
             }
@@ -121,13 +127,14 @@
 
         let value = event.characters ?? ""
         let deleting = key == 51 && modifiers.isEmpty && (offering || showingSignature)
-        let inserts = (!value.isEmpty && value.unicodeScalars.allSatisfy {
+        let trigger = buffer.language?.completionTriggers.contains(value) == true || value == "."
+        let inserts = trigger || (!value.isEmpty && value.unicodeScalars.allSatisfy {
             CharacterSet.alphanumerics.contains($0) || CharacterSet.nonBaseCharacters.contains($0) || "_.(,) ".unicodeScalars.contains($0)
         })
         guard modifiers.subtracting(.shift).isEmpty, deleting || inserts,
               !buffer.readOnly, buffer.selection.length == 0,
               buffer.multiRanges.count < 2,
-              offering || showingSignature || value == "." || value == "(" else {
+              buffer.language != nil else {
             dismiss()
             return false
         }
@@ -163,7 +170,8 @@
         case (false, ", "), (false, ","), (false, " "):
             if showingSignature { signatureHelp(explicit: false) } else { dismiss() }
         default:
-            if offering { complete(explicit: false) }
+            let trigger = buffer.language?.completionTriggers.contains(edit.text) == true ? edit.text : nil
+            if !edit.deleting || offering { complete(explicit: false, trigger: trigger) }
             else if showingSignature { signatureHelp(explicit: false) }
         }
     }
@@ -172,8 +180,10 @@
         guard focused, let buffer, let language = buffer.language,
               !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted else { dismiss(); return }
         let hadList = offering && host?.superview != nil
+        let insideCall = showingSignature
         dismiss()
         offering = true
+        if insideCall { refreshSignature(explicit: false) }
         let ticket = request
         let selection = buffer.selectionIdentity
         let revision = buffer.sourceEditIdentity
@@ -190,32 +200,41 @@
                   !buffer.saving, !buffer.resourceDeleted else { return }
             self.offers = result ?? []
             self.selected = 0
-            if self.offers.isEmpty && !explicit { self.dismiss(); return }
+            if self.offers.isEmpty && !explicit && !self.showingSignature { self.dismiss(); return }
             self.hint = self.offers.isEmpty ? language.caretCompletionMessage : nil
             self.render()
         }
     }
 
     func signatureHelp(explicit: Bool) {
-        guard focused, let buffer, let language = buffer.language else { dismiss(); return }
         dismiss()
+        refreshSignature(explicit: explicit)
+    }
+
+    private func refreshSignature(explicit: Bool) {
+        guard focused, let buffer, let language = buffer.language else { return }
+        callWork?.cancel()
         showingSignature = true
         let ticket = request
         let revision = buffer.sourceEditIdentity
         let selection = buffer.selectionIdentity
-        work = Task { [weak self, weak buffer, weak language] in
+        callWork = Task { [weak self, weak buffer, weak language] in
             guard let buffer, let language else { return }
             let result = await language.caretSignature()
-            guard let self, self.request == ticket, self.focused, buffer.language === language,
+            guard !Task.isCancelled, let self, self.request == ticket, self.focused, buffer.language === language,
                   buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection else { return }
-            if result == nil && !explicit { self.dismiss(); return }
             self.signature = result
-            self.hint = result == nil ? "No parameter hints here" : nil
+            if !self.offering {
+                if result == nil && !explicit { self.dismiss(); return }
+                self.hint = result == nil ? "No parameter hints here" : nil
+            } else if result == nil {
+                self.showingSignature = false
+            }
             self.render()
         }
     }
 
-    private func accept(_ index: Int) {
+    private func accept(_ index: Int, insertAtCaret: Bool = true) {
         guard !accepting, let buffer, let language = buffer.language, offers.indices.contains(index) else { return }
         let offer = offers[index]
         guard offer.sourceIdentity == buffer.sourceEditIdentity,
@@ -225,10 +244,10 @@
         let ticket = request
         work = Task { [weak self, weak language] in
             guard !Task.isCancelled, let self, let language, self.request == ticket, self.focused else { return }
-            let applied = await language.accept(offer)
+            let applied = await language.accept(offer, insertAtCaret: insertAtCaret)
             guard self.request == ticket else { return }
             self.accepting = false
-            if applied { self.dismiss() }
+            if applied { self.signatureHelp(explicit: false) }
             else if self.focused {
                 self.offering = true
                 self.hint = language.completionNotice.isEmpty ? "Completion unavailable" : language.completionNotice
@@ -244,8 +263,11 @@
         host.sizingOptions = []
         if host.superview == nil { scroll.addSubview(host, positioned: .above, relativeTo: scroll.contentView) }
         guard let frame = popupFrame() else { host.isHidden = true; return }
-        let visibleRows = max(1, Int((frame.height - 6) / 24))
         let highlighted = selected
+        let raw = offers.indices.contains(highlighted) ? offers[highlighted].original?["documentation"] : nil
+        let documentation = raw as? String ?? (raw as? [String: Any])?["value"] as? String
+        let reserved = (documentation?.isEmpty == false ? 42 : 0) + (signature == nil ? 0 : 48)
+        let visibleRows = max(1, (Int(frame.height) - 6 - reserved) / 24)
         let start = max(0, highlighted - visibleRows + 1)
         let rows = Array(offers.enumerated().dropFirst(start).prefix(visibleRows))
         let choose: (Int) -> Void = { [weak self] in self?.accept($0) }
@@ -273,6 +295,10 @@
                     }
                     .buttonStyle(.plain).focusable(false)
                     .accessibilityAddTraits(row.offset == highlighted ? .isSelected : [])
+                }
+                if let documentation, !documentation.isEmpty {
+                    Text(documentation).font(.caption).lineLimit(2)
+                        .padding(.horizontal, 7).frame(height: 42, alignment: .leading)
                 }
             }
             .padding(3)
@@ -302,7 +328,9 @@
         guard rect.height > 0 else { return nil }
         let caret = scroll.convert(window.convertFromScreen(rect), from: nil)
         let viewport = scroll.convert(scroll.contentView.bounds, from: scroll.contentView)
-        let height = showingSignature ? 64 : hint == nil ? CGFloat(min(8, offers.count) * 24 + 6) : 44
+        let notes = offers.indices.contains(selected) && offers[selected].original?["documentation"] != nil ? 42 : 0
+        let rows = offers.isEmpty && hint != nil ? 44 : min(8, offers.count) * 24 + 6 + notes
+        let height = CGFloat(rows + (signature == nil ? 0 : 48))
         let size = CGSize(width: 326, height: height)
         return macCaretPopupFrame(caret: caret, viewport: viewport, size: size, flipped: scroll.isFlipped,
                                   minimum: offers.isEmpty ? height : 30)
@@ -1985,6 +2013,10 @@ private struct EquationLayout: Equatable {
             self.text.scrollRangeToVisible(source.lineRange(for: NSRange(location: offset, length: 0)))
         }
         buffer.renderLanguage = { [weak self] tokens, source in self?.paint(tokens, source: source) }
+        buffer.renderOccurrences = { [weak self] _ in
+            guard let self else { return }
+            self.paint(self.buffer.language?.tokens ?? [], source: self.buffer.text)
+        }
         text.copiedQuote = { [weak self] selection in
             guard let self, exactUTF8(self.buffer.inlineMarkup.source, self.text.string) else { return nil }
             return self.buffer.inlineMarkup.quoteContents(selection)
@@ -2609,6 +2641,7 @@ private struct EquationLayout: Equatable {
         paint(tokens, source: source)
     }
 
+    private var hadOccurrences = false
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.string,source), !text.hasMarkedText(), let storage = text.textStorage else { return }
@@ -2623,7 +2656,7 @@ private struct EquationLayout: Equatable {
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: token.kind)), range: token.range)
         }
-        if hasInlineMarks || hadInlineFonts {
+        if hasInlineMarks || hadInlineFonts || hadOccurrences {
             storage.addAttribute(.font, value: IDEEditorTheme.font, range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
@@ -2642,6 +2675,10 @@ private struct EquationLayout: Equatable {
                 }
             }
             hadInlineFonts = hasInlineMarks
+        }
+        hadOccurrences = !(buffer.language?.occurrences.isEmpty ?? true)
+        for item in buffer.language?.occurrences ?? [] where NSMaxRange(item.range) <= storage.length {
+            storage.addAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(item.write ? 0.28 : 0.15), range: item.range)
         }
         paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
@@ -2854,6 +2891,10 @@ import UIKit
             self.text.scrollRangeToVisible(source.lineRange(for: NSRange(location: offset, length: 0)))
         }
         buffer.renderLanguage = { [weak self] tokens, source in self?.paint(tokens, source: source) }
+        buffer.renderOccurrences = { [weak self] _ in
+            guard let self else { return }
+            self.paint(self.buffer.language?.tokens ?? [], source: self.buffer.text)
+        }
         text.copiedQuote = { [weak self] selection in
             guard let self, exactUTF8(self.buffer.inlineMarkup.source, self.text.text ?? "") else { return nil }
             return self.buffer.inlineMarkup.quoteContents(selection)
@@ -2869,6 +2910,12 @@ import UIKit
         }
         text.layoutManager.delegate = folding
         buffer.toggleFold = { [weak self] line in self?.toggleFold(line) }
+        buffer.mobileCaretFrame = { [weak self] in
+            guard let view = self?.text, view.isFirstResponder, view.markedTextRange == nil,
+                  let position = view.selectedTextRange?.end else { return nil }
+            let rect = view.caretRect(for: position)
+            return rect.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
+        }
         buffer.focusSource = { [weak self] in self?.text.becomeFirstResponder() }
         buffer.releaseSourceFocus = { [weak self] in
             guard let text = self?.text, text.isFirstResponder else { return }
@@ -3554,6 +3601,7 @@ import UIKit
         paint(tokens, source: source)
     }
 
+    private var hadOccurrences = false
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.text,source), text.markedTextRange == nil else { return }
@@ -3569,7 +3617,7 @@ import UIKit
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: token.kind)), range: token.range)
         }
-        if hasInlineMarks || hadInlineFonts {
+        if hasInlineMarks || hadInlineFonts || hadOccurrences {
             storage.addAttribute(.font, value: IDEEditorTheme.font, range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
@@ -3588,6 +3636,10 @@ import UIKit
                 }
             }
             hadInlineFonts = hasInlineMarks
+        }
+        hadOccurrences = !(buffer.language?.occurrences.isEmpty ?? true)
+        for item in buffer.language?.occurrences ?? [] where NSMaxRange(item.range) <= storage.length {
+            storage.addAttribute(.backgroundColor, value: UIColor.systemBlue.withAlphaComponent(item.write ? 0.28 : 0.15), range: item.range)
         }
         paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
@@ -4223,6 +4275,11 @@ private struct RustMarkupProjection: Sendable {
         buffer.applyTableEdit = { [weak self] edit, source in self?.apply(edit, from: source, table: true) == true }
         buffer.renderMarkup = { [weak self] in self?.refreshMarkup() }
         buffer.renderLanguage = { [weak self] tokens, source in self?.renderLanguage(tokens, for: source) }
+        buffer.renderOccurrences = { [weak self] marks in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
+            let snapshot = self.surface.editor.document.snapshot()
+            self.surface.editor.presentOccurrences(marks.map { ($0.range, $0.write) }, in: snapshot)
+        }
         refreshCachedLanguage()
         buffer.canUndoSource = { [weak self] in self?.history(redo: false, perform: false) == true }
         buffer.canRedoSource = { [weak self] in self?.history(redo: true, perform: false) == true }
@@ -5224,9 +5281,18 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             buffer.selection = selection
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
+        buffer.renderOccurrences = { [weak self] marks in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
+            self.surface.presentOccurrences(marks.map { ($0.range, $0.write) }, in: self.surface.snapshot)
+        }
         buffer.renderMarkup = { [weak self] in self?.refreshInlineStyles(); self?.measure() }
         buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) == true }
         buffer.navigate = { [weak self] in _ = self?.surface.scroll(toDocumentFraction: $0) }
+        buffer.mobileCaretFrame = { [weak self] in
+            guard let surface = self?.surface, surface.editor.isFirstResponder, !surface.isComposingText,
+                  let position = surface.editor.selectedTextRange?.end else { return nil }
+            return surface.editor.convert(surface.editor.caretRect(for: position), to: surface.view)
+        }
         buffer.focusSource = { [weak self] in _ = self?.surface.editor.becomeFirstResponder() }
         buffer.releaseSourceFocus = { [weak self] in _ = self?.surface.editor.resignFirstResponder() }
         buffer.revealDebugLine = { [weak self] line in self?.surface.scroll(toLine: line) == true }
@@ -5253,6 +5319,18 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             return NativeSourceEditorState(identity: self.identity, sourceRevision: ExactSourceText(self.surface.snapshot),
                 selection: self.surface.sourceSelection, composing: self.surface.isComposingText,
                 editable: self.canEdit, attached: self.surface.editor.window != nil, selections: 1)
+        }
+        buffer.applyCompletionDraft = { [weak self] draft, initial in
+            guard let self, let buffer = self.buffer, self.canEdit, !self.surface.isComposingText,
+                  self.surface.sourceSelection == initial, buffer.sourceRevision.matches(draft.before),
+                  exactUTF8(draft.path, buffer.file.path), draft.caretBatch == nil,
+                  draft.fields.isEmpty, draft.continuing == nil, !buffer.snippets.isActive,
+                  let patch = draft.plan.patches.first, draft.plan.patches.count == 1,
+                  let edits = try? checkedWorkspaceEdits(patch) else { return false }
+            let selected = NSRange(location: draft.selection.from, length: draft.selection.to - draft.selection.from)
+            return self.surface.replaceBatch(edits.map {
+                EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text)
+            }, in: self.surface.snapshot, selection: selected)
         }
         buffer.canUndoSource = { [weak self] in self?.surface.editor.undoManager?.canUndo == true }
         buffer.canRedoSource = { [weak self] in self?.surface.editor.undoManager?.canRedo == true }
@@ -5932,6 +6010,111 @@ struct NativeFindPanel: View {
     }
 }
 
+#if os(iOS)
+private struct MobileCaretLanguage: View {
+    let buffer: DocumentBuffer
+    @State private var previous: Capture?
+    @State private var offers: [NativeCompletion] = []
+    @State private var hint: NativeParameterHint?
+    @State private var shown: Context?
+
+    private struct Context: Equatable {
+        let revision: UUID
+        let selection: UUID
+        let request: UUID
+        let provider: ObjectIdentifier?
+    }
+    private struct Capture {
+        let context: Context
+        let source: ExactSourceText
+        let caret: NSRange
+    }
+    private var context: Context {
+        Context(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
+                request: buffer.mobileCompletionRequest, provider: buffer.language.map(ObjectIdentifier.init))
+    }
+
+    var body: some View {
+        let key = context
+        GeometryReader { geometry in
+            if shown == key, (!offers.isEmpty || hint != nil), let caret = buffer.mobileCaretFrame?(),
+               caret.maxY > 0, caret.minY < geometry.size.height {
+                let width = min(280, geometry.size.width)
+                let height = CGFloat(min(offers.count, 4) * 34 + (hint == nil ? 0 : 40) + 8)
+                VStack(alignment: .leading, spacing: 0) {
+                    if let hint {
+                        let emphasized = hint.active.map { active in
+                            Text(hint.label[..<active.lowerBound]) + Text(hint.label[active]).bold() + Text(hint.label[active.upperBound...])
+                        } ?? Text(hint.label)
+                        emphasized.font(.system(.caption, design: .monospaced)).lineLimit(2)
+                            .frame(height: 40, alignment: .leading).allowsHitTesting(false)
+                    }
+                    ScrollView {
+                        ForEach(offers) { item in
+                            Button {
+                                guard context == key, buffer.mobileCaretFrame?() != nil else { return }
+                                offers = []
+                                Task { _ = await buffer.language?.accept(item, insertAtCaret: true) }
+                            } label: {
+                                HStack {
+                                    Text(item.label).font(.system(.body, design: .monospaced))
+                                    if !item.detail.isEmpty { Text(item.detail).font(.caption).foregroundStyle(.secondary) }
+                                    Spacer(minLength: 0)
+                                }.lineLimit(1).frame(height: 34).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }.frame(height: CGFloat(min(offers.count, 4) * 34))
+                }
+                .padding(4).frame(width: max(0, width))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                .offset(x: max(0, min(caret.minX, geometry.size.width - width)),
+                        y: caret.maxY + height <= geometry.size.height ? caret.maxY : max(0, caret.minY - height))
+                .accessibilityLabel("Language suggestions at caret")
+            }
+        }
+        .task(id: key) {
+            let last = previous
+            let now = Capture(context: key, source: buffer.sourceRevision, caret: buffer.selection)
+            previous = now
+            offers = []
+            shown = key
+            guard let language = buffer.language, now.caret.length == 0, !buffer.readOnly, !buffer.saving,
+                  buffer.mobileCaretFrame?() != nil else { return }
+            let explicit = last.map { $0.context.request != key.request } ?? false
+            var typed: String?
+            if let last, last.context.revision != key.revision, last.caret.length == 0,
+               (1...2).contains(now.caret.location - last.caret.location) {
+                typed = await Task.detached(priority: .userInitiated) {
+                    let before = last.source.text as NSString, after = now.source.text as NSString
+                    let length = now.caret.location - last.caret.location
+                    guard after.length - before.length == length, now.caret.location <= after.length,
+                          last.caret.location <= before.length else { return nil as String? }
+                    let range = NSRange(location: last.caret.location, length: length)
+                    let inserted = after.substring(with: range)
+                    guard exactUTF8(after.replacingCharacters(in: range, with: ""), before as String) else { return nil }
+                    return inserted
+                }.value
+            }
+            guard !Task.isCancelled, context == key else { return }
+            let trigger = typed.flatMap { language.completionTriggers.contains($0) || $0 == "." ? $0 : nil }
+            let identifier = typed?.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" } == true
+            guard explicit || trigger != nil || identifier, !buffer.snippets.isActive else { return }
+            let result = await language.complete(atCaret: true, trigger: trigger)
+            guard !Task.isCancelled, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            offers = result ?? []
+        }
+        .task(id: key) {
+            hint = nil
+            guard let language = buffer.language, buffer.selection.length == 0,
+                  buffer.mobileCaretFrame?() != nil else { return }
+            let result = await language.caretSignature()
+            guard !Task.isCancelled, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            hint = result
+        }
+    }
+}
+#endif
+
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -6139,6 +6322,9 @@ struct LanguageEditor: View {
                     for rect in buffer.multiRects { context.fill(Path(rect), with: .color(.accentColor.opacity(rect.width <= 2 ? 0.8 : 0.22))) }
                 }.allowsHitTesting(false).clipped()
             }
+            #if os(iOS)
+            .overlay { MobileCaretLanguage(buffer: buffer).id(buffer.id) }
+            #endif
             GeometryReader { geometry in
                 Canvas { context, size in
                     let count = max(1, gutterLineCount)
@@ -6213,6 +6399,17 @@ struct LanguageEditor: View {
                         }
                         Text(buffer.snippets.isActive ? buffer.snippets.notice : buffer.language?.completionNotice.isEmpty==false ? buffer.language!.completionNotice : buffer.language?.status ?? "Language services not connected").font(.caption).textSelection(.enabled)
                         if let language = buffer.language {
+                            #if os(iOS)
+                            Button("Show completions at caret") {
+                                language.showingSuggestions = false
+                                buffer.focusSource?()
+                                buffer.mobileCompletionRequest = UUID()
+                            }
+                            #endif
+                            Button("Next occurrence") { _ = language.moveOccurrence(forward: true) }
+                                .disabled(language.occurrences.count < 2)
+                            Button("Previous occurrence") { _ = language.moveOccurrence(forward: false) }
+                                .disabled(language.occurrences.count < 2)
                             TextField("Symbol search", text: Binding(get: { language.symbolQuery }, set: { language.symbolQuery = $0 })).textFieldStyle(.roundedBorder)
                             ForEach(SemanticQuery.allCases) { query in
                                 Button(query.label) { Task { await language.navigate(query) } }

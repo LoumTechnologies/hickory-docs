@@ -846,6 +846,11 @@ Definition, usages, type and implementation are the same operation: ask a provid
 
 
 
+Read occurrences independently of semantic colors. Each query captures the
+source revision, caret identity and provider before it waits. The native
+text surfaces paint the returned ranges without editing the buffer, and a
+caret round trip retires the previous request even at the same UTF-16 offset.
+
 <ui:copy id="simple-apple-language-session">
 // Rebase display-only spans through the smallest UTF-16 replacement. Discard
 // crossed tokens; retain the tentative classification when typing inside one token.
@@ -900,6 +905,9 @@ struct NativeDependencyReading: Equatable {
     private var locationOpening = UUID()
     var status = "Language server connecting…"
     var tokens: [NativeSemanticToken] = []
+    private(set) var occurrences: [NativeOccurrence] = []
+    private var occurrenceTask: Task<Void, Never>?
+    private(set) var completionTriggers: Set<String> = []
     private var tokenSourceRevision=ExactSourceText("")
     var tokenSource:String {get {tokenSourceRevision.text} set {tokenSourceRevision=ExactSourceText(newValue)}}
     var suggestions: [NativeCompletion] = []
@@ -943,11 +951,15 @@ struct NativeDependencyReading: Equatable {
         navigationID = UUID(); locations = []; locationStatus = ""
         diagnostics = []; diagnosticSource = ""; versionedEmptyDiagnostics = nil; hover = ""; signature = ""; inlayHints = []; inspectionID = UUID()
         epoch = UUID(); refreshTask?.cancel()
+        clearOccurrences()
+        completionTriggers = []
         if let token=subscription { subscription=nil;connection.detach(token) }
         if ownsConnection { connection.close() }
     }
     private func failed(_ error: Error) {
         epoch=UUID();inspectionID=UUID();completionID=UUID();navigationID=UUID();diagnosticID=UUID()
+        clearOccurrences()
+        completionTriggers = []
         versionedEmptyDiagnostics = nil
         status = "Language services unavailable: \(error.localizedDescription). Reconnect or retry."
         dependencyReading = nil
@@ -976,6 +988,7 @@ struct NativeDependencyReading: Equatable {
         }
         if object["method"] as? String == "hick/serverCapabilities",
                   let params = object["params"] as? [String: Any], let caps = params["capabilities"] as? [String: Any] {
+            completionTriggers = Set(((caps["completionProvider"] as? [String: Any])?["triggerCharacters"] as? [String] ?? []).filter { $0.unicodeScalars.count == 1 })
             legend = ((caps["semanticTokensProvider"] as? [String: Any])?["legend"] as? [String: Any])?["tokenTypes"] as? [String] ?? []
             status = "LSP connected; checking semantic colors…"; changed()
         }
@@ -1006,7 +1019,51 @@ A source edit schedules a background refresh of an open completion list. If the 
         sent = text; version += 1
         if let owner=subscription {connection.change(owner:owner,source:text,version:version)}
     }
+    private func clearOccurrences() {
+        occurrenceTask?.cancel()
+        guard !occurrences.isEmpty else { return }
+        occurrences = []
+        buffer?.renderOccurrences?([])
+    }
+
+    func caretChanged() {
+        clearOccurrences()
+        guard let buffer, buffer.selection.length == 0, buffer.multiRanges.count < 2,
+              subscription != nil, !buffer.resourceDeleted else { return }
+        let revision = buffer.sourceEditIdentity, selection = buffer.selectionIdentity
+        let provider = epoch, caret = buffer.selection.location
+        occurrenceTask = Task { [weak self, weak buffer] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, let buffer else { return }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self.epoch == provider && buffer.language === self
+                    && buffer.sourceEditIdentity == revision && buffer.selectionIdentity == selection
+                    && !buffer.resourceDeleted && buffer.sourceEditorState?()?.composing != true
+            }
+            guard current() else { return }
+            let source = await completionSource(buffer.sourceRevision)
+            guard current() else { return }
+            sync()
+            let params: [String: Any] = ["textDocument": ["uri": uri], "position": languagePosition(source, caret)]
+            let result = (try? await request("textDocument/documentHighlight", params)) as? [[String: Any]] ?? []
+            guard current() else { return }
+            occurrences = nativeOccurrences(result, source: source)
+            buffer.renderOccurrences?(occurrences)
+        }
+    }
+
+    func moveOccurrence(forward: Bool) -> Bool {
+        guard let buffer else { return false }
+        let caret = buffer.selection.location
+        let possible = occurrences.filter { !NSLocationInRange(caret, $0.range) }
+        let target = forward ? possible.first(where: { $0.range.location > caret }) ?? possible.first :
+            possible.last(where: { $0.range.location < caret }) ?? possible.last
+        guard let target else { return false }
+        return buffer.selectSourceRange?(NSRange(location: target.range.location, length: 0), buffer.text) == true
+    }
+
     func changed() {
+        caretChanged()
         refreshTask?.cancel(); inspectionID = UUID(); completionID = UUID(); navigationID = UUID()
         dependencyReading = nil
         if locationStatus == "Searching…" { locationStatus = "Source or provider changed. Run the query again." }
@@ -1317,16 +1374,17 @@ another capability has already updated the shared status, keep its notice.
             let typed=(source as NSString).substring(with:prefix).lowercased()
             var fresh: [NativeCompletion] = []
             for (index, item) in items.enumerated() {
-                guard let label=item["label"] as? String,(item["filterText"] as? String ?? label).lowercased().hasPrefix(typed) else{continue}
+                guard let label=item["label"] as? String,matchesNativeCompletion(typed, item["filterText"] as? String ?? label) else{continue}
                 let range=NSRange(location:prefix.location,length:NSMaxRange(selection)-prefix.location)
-                fresh.append(NativeCompletion(id:index,label:label,detail:item["detail"] as? String ?? "Language server",range:range,insert:item["insertText"] as? String ?? label,source:source,selection:selection,original:item,sourceIdentity:revision,selectionIdentity:selectionRevision))
+                let labels = item["labelDetails"] as? [String: Any]
+                let detail = [item["detail"], labels?["detail"], labels?["description"]]
+                    .compactMap { $0 as? String }.filter { !$0.isEmpty }.joined(separator: " · ")
+                fresh.append(NativeCompletion(id:index,label:label,detail:detail.isEmpty ? "Language server" : detail,range:range,insert:item["insertText"] as? String ?? label,source:source,selection:selection,original:item,sourceIdentity:revision,selectionIdentity:selectionRevision))
                 if fresh.count >= 100 { break }
             }
             if atCaret {
                 message(fresh.isEmpty ? "No completions here" : "")
-                // Keep the provider's relative order within each group. Private
-                // Python members stay reachable without hiding public fields.
-                return fresh.filter { !$0.label.hasPrefix("__") } + fresh.filter { $0.label.hasPrefix("__") }
+                return fresh
             }
             suggestions = fresh
             message(suggestions.isEmpty ? "No supported completions at this position. Open Language tools for setup or retry." : "LSP · \(suggestions.count) completions")
@@ -1562,7 +1620,7 @@ command, stale proof or mixed group leaves the original draft intact.
         }
         return (try combineCompletionDrafts(drafts,carets:carets,snapshot:snapshot),notices.joined(separator:" · "))
     }
-    @discardableResult func accept(_ completion:NativeCompletion,fetch:(([String:Any]) async throws->Any)?=nil,resolution:(([String:Any]) async throws->[String:Any])?=nil) async->Bool {
+    @discardableResult func accept(_ completion:NativeCompletion,fetch:(([String:Any]) async throws->Any)?=nil,resolution:(([String:Any]) async throws->[String:Any])?=nil,insertAtCaret:Bool=false) async->Bool {
         guard let buffer,!buffer.readOnly,!buffer.saving,!buffer.resourceDeleted,completion.sourceIdentity.map({$0==buffer.sourceEditIdentity}) ?? true,completion.selectionIdentity.map({$0==buffer.selectionIdentity}) ?? true,exactUTF8(buffer.text,completion.source),buffer.selection==completion.selection else{completionNotice="Suggestion is out of date. Request completions again.";return false}
         let carets=exactUTF8(buffer.multiSource,buffer.text) ? buffer.multiRanges : []
         let multiple=carets.count>1
@@ -1608,7 +1666,7 @@ command, stale proof or mixed group leaves the original draft intact.
                 let resolved=try await (resolution ?? {try await self.resolveCompletion($0)})(original)
                 guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}
                 contextNotice=try snippetContextNotice(resolved)
-                let initialDraft=try planCompletion(uri,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved))
+                let initialDraft=try planCompletion(uri,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved),insertAtCaret:insertAtCaret)
                 draft=try buffer.snippets.prepareCompletion(initialDraft)
             }
             guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}
@@ -1647,6 +1705,27 @@ Selecting a frame requests its locals through the same engine scope checks, with
 An optional endpoint profile is a declared loopback attachment, separate from launching a new program. Decode its nonzero UInt16 port and object metadata, keep ordinary older profile catalogs readable, and prefer the explicitly viewed program and offer the same profile chooser for other targets. A declared default endpoint is automatic only when no viewed application matches. The host sends only the selected profile identity and catalog fingerprint; server admission owns the endpoint and arguments. Persist the external-source caveat through Started and subsequent stop readings.
 
 <ui:copy id="simple-apple-debug-session">
+struct NativeOccurrence: Equatable {
+    let range: NSRange
+    let write: Bool
+}
+
+func nativeOccurrences(_ reply: [[String: Any]], source: String) -> [NativeOccurrence] {
+    reply.prefix(4000).compactMap { item in
+        guard let range = item["range"] as? [String: Any],
+              let start = range["start"] as? [String: Any], let end = range["end"] as? [String: Any],
+              let from = languageOffset(source, start), let to = languageOffset(source, end), from < to else { return nil }
+        return NativeOccurrence(range: NSRange(location: from, length: to - from), write: sourceChangeInteger(item["kind"]) == 3)
+    }.sorted { $0.range.location < $1.range.location }
+}
+
+func matchesNativeCompletion(_ prefix: String, _ label: String) -> Bool {
+    var letters = prefix.lowercased().makeIterator()
+    var next = letters.next()
+    for character in label.lowercased() where character == next { next = letters.next() }
+    return next == nil
+}
+
 struct NativeParameterHint {
     let label: String
     let active: Range<String.Index>?
@@ -1663,7 +1742,8 @@ struct NativeParameterHint {
             return
         }
         if let text = parameters[parameter]["label"] as? String, !text.isEmpty {
-            active = label.range(of: text)
+            let arguments = label.firstIndex(of: "(").map { label.index(after: $0) } ?? label.startIndex
+            active = label.range(of: text, range: arguments..<label.endIndex)
         } else if let offsets = parameters[parameter]["label"] as? [Any], offsets.count == 2,
                   let start = sourceChangeInteger(offsets[0]), let end = sourceChangeInteger(offsets[1]),
                   start >= 0, end > start, end <= label.utf16.count {

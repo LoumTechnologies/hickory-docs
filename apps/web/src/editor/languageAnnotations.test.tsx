@@ -3,7 +3,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { inlayHintField, lspFeatures, signatureField } from "../lsp/cmLspFeatures";
+import { highlightField, inlayHintField, lspFeatures, signatureField } from "../lsp/cmLspFeatures";
 import type { LspClient } from "../lsp/client";
 import { UiActions } from "../lib/uiActions";
 import { UiActionContext } from "../lib/uiActionBridge";
@@ -13,7 +13,7 @@ const quiet = { serverCapabilities: null, semanticTokens: async () => null, inla
 // Guarantee: docs/guarantees/agent/ui-action-dispatch.md
 it("reads actual rendered hints and signature state, and clears signatures after editing", async () => {
   const registry = new UiActions({ workspace: "p", window: "w" }, () => true, async () => {});
-  const client = { ...quiet, inlayHints: vi.fn().mockResolvedValue([{ position: { line: 0, character: 1 }, label: ": int" }]), signatureHelp: vi.fn().mockResolvedValue({ signatures: [{ label: "f(value: int)" }] }) } as unknown as LspClient;
+  const client = { ...quiet, inlayHints: vi.fn().mockResolvedValue([{ position: { line: 0, character: 1 }, label: ": int" }]), signatureHelp: vi.fn().mockResolvedValue({ signatures: [{ label: "f(value: int)", parameters: [{ label: [2, 12] }] }] }) } as unknown as LspClient;
   const host = document.createElement("div"); document.body.append(host);
   const view = new EditorView({ state: EditorState.create({ doc: "f", selection: { anchor: 1 }, extensions: lspFeatures({ client, uri: "file.py", positionAt: p => ({ line: 0, character: p }), offsetAt: p => p.character, inlayHints: true }) }), parent: host });
   function Harness() { useEditorActions(view, "source"); return null; }
@@ -23,6 +23,7 @@ it("reads actual rendered hints and signature state, and clears signatures after
     await waitFor(() => expect(view.state.field(signatureField)?.label).toBe("f(value: int)"));
     expect(view.dom.querySelectorAll(".cm-lsp-signature")).toHaveLength(1);
     expect(view.dom.querySelector(".cm-lsp-signature")?.textContent).toBe("f(value: int)");
+    expect(view.dom.querySelector(".cm-lsp-signature strong")?.textContent).toBe("value: int");
     await waitFor(() => expect(view.state.field(inlayHintField).size).toBe(1));
     const actions = () => registry.groups().groups.flatMap(group => registry.observe(group).actions);
     const reading = actions().find(a => a.label === "Read editor language annotations (file.py)")!;
@@ -57,5 +58,49 @@ it("ignores signature and inlay responses whose source changed before arrival", 
     });
     expect(view.state.field(inlayHintField).size).toBe(0);
     expect(view.state.field(signatureField)).toBeNull();
+  } finally { view.destroy(); host.remove(); }
+});
+
+it("switches exact ranges to the shadowed binding and rejects the previous caret reply", async () => {
+  const source = "let total = 0; total++; { let total = 1; print(total); } // total";
+  const declaration = source.indexOf("total");
+  const write = source.indexOf("total", declaration + 1);
+  const shadow = source.indexOf("total", write + 1);
+  const read = source.indexOf("total", shadow + 1);
+  const occurrence = (from: number, kind: number) => ({
+    range: { start: { line: 0, character: from }, end: { line: 0, character: from + 5 } }, kind,
+  });
+  type Mark = ReturnType<typeof occurrence>;
+  let release!: (marks: Mark[]) => void;
+  const requests = vi.fn(async (_uri: string, position: { character: number }) =>
+    position.character === shadow ? [occurrence(shadow, 3), occurrence(read, 2)] :
+      new Promise<Mark[]>(resolve => { release = resolve; }));
+  const client = { ...quiet, documentHighlight: requests } as unknown as LspClient;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const view = new EditorView({
+    state: EditorState.create({
+      doc: source, selection: { anchor: declaration },
+      extensions: lspFeatures({ client, uri: "file.ts", positionAt: offset => ({ line: 0, character: offset }), offsetAt: p => p.character }),
+    }),
+    parent: host,
+  });
+  try {
+    await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
+    view.dispatch({ selection: { anchor: shadow } });
+    await waitFor(() => expect(view.state.field(highlightField).size).toBe(2));
+    await act(async () => release([occurrence(declaration, 3), occurrence(write, 3)]));
+    const ranges: [number, number, string][] = [];
+    view.state.field(highlightField).between(0, source.length, (from, to, decoration) => {
+      ranges.push([from, to, decoration.spec.class]);
+    });
+    expect(ranges).toEqual([
+      [shadow, shadow + 5, "cm-lsp-highlight cm-lsp-highlight-write"],
+      [read, read + 5, "cm-lsp-highlight cm-lsp-highlight-read"],
+    ]);
+    expect(view.state.selection.main.head).toBe(shadow);
+    expect(view.state.doc.toString()).toBe(source);
+    view.dispatch({ selection: { anchor: shadow, head: shadow + 5 } });
+    expect(view.state.field(highlightField).size).toBe(0);
   } finally { view.destroy(); host.remove(); }
 });

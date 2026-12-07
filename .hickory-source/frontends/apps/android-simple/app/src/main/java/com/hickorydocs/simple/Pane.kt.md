@@ -81,6 +81,7 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -1130,6 +1131,56 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
         if (buffer.text == source) buffer.inlineMarkup = result
     }
     val selection = buffer.state.selection
+    val providerVersion = service?.caretProviderVersion
+    val revision = buffer.sourceRevision
+    var hasEditorFocus by remember(buffer) { mutableStateOf(false) }
+    val composing = buffer.state.composition != null
+    val caretReadable = hasEditorFocus && selection.collapsed && !composing && buffer.multiRanges.size < 2
+    fun caretCurrent() = buffer.language === service && buffer.sourceRevision == revision &&
+        buffer.state.selection == selection && buffer.state.composition == null && service?.caretProviderVersion == providerVersion
+    var occurrences by remember(buffer, service, providerVersion, revision, selection, caretReadable) { mutableStateOf(emptyList<NativeOccurrence>()) }
+    var callHint by remember(buffer, service, providerVersion, revision, selection, caretReadable) { mutableStateOf<NativeCallHint?>(null) }
+    LaunchedEffect(buffer, service, providerVersion, revision, selection, caretReadable) {
+        if (!caretReadable || service == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(125)
+        launch {
+            val reply = service.readOccurrences(source, selection.start)
+            if (caretCurrent()) occurrences = reply
+        }
+        launch {
+            val reply = service.readCallHint(source, selection.start)
+            if (caretCurrent()) callHint = reply
+        }
+    }
+
+    var completionInput by remember(buffer) { mutableStateOf<Triple<String, TextRange, String?>?>(null) }
+    var completionRow by remember(buffer, completionInput) { mutableStateOf(0) }
+    val activeOffers = if (completionInput != null && hasEditorFocus && !composing && !buffer.readOnly && !menu)
+        service?.suggestions.orEmpty().filter { it.source == source && it.selection == selection && it.sourceRevision == revision }
+    else emptyList()
+    LaunchedEffect(completionInput, service, providerVersion, hasEditorFocus, source, selection, composing) {
+        val input = completionInput ?: return@LaunchedEffect
+        if (!hasEditorFocus || composing || source != input.first || selection != input.second || buffer.readOnly) {
+            completionInput = null
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(100)
+        service?.complete(input.third, atCaret = true)
+    }
+    fun chooseCompletion(item: NativeLanguageCompletion, insertAtCaret: Boolean = true) {
+        completionInput = null
+        scope.launch { service?.accept(item, insertAtCaret = insertAtCaret) }
+    }
+    fun moveOccurrence(forward: Boolean): Boolean {
+        val caret = selection.start
+        val targets = occurrences.filter { caret !in it.from until it.to }
+        val target = if (forward) targets.firstOrNull { it.from > caret } ?: targets.firstOrNull()
+            else targets.lastOrNull { it.from < caret } ?: targets.lastOrNull()
+        if (target == null || !caretCurrent()) return false
+        buffer.state.edit { this.selection = TextRange(target.from) }
+        buffer.advanceSourceRevision()
+        return true
+    }
     // The accessibility action and hardware shortcut share a current-source
     // lookup. The action can outlive the semantics node that exposed it.
     fun currentCaretLink(): InlineLink? {
@@ -1423,6 +1474,20 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         }
                     }
                     }
+                    if (changes.changeCount == 1 && selection.collapsed && !buffer.snippets.isActive) {
+                        val range = changes.getRange(0)
+                        val typed = asCharSequence().subSequence(range.min, range.max).toString()
+                        val trigger = typed.takeIf { it in service?.completionTriggers.orEmpty() || it == "." }
+                        if (selection.start == range.max && (trigger != null || typed.length == 1 && (typed[0].isLetterOrDigit() || typed[0] == '_'))) {
+                            val draft = asCharSequence().toString()
+                            val caret = selection
+                            scope.launch {
+                                kotlinx.coroutines.yield()
+                                if (buffer.text == draft && buffer.state.selection == caret && buffer.state.composition == null)
+                                    completionInput = Triple(draft, caret, trigger)
+                            }
+                        }
+                    }
                     if(changes.changeCount>0||selection!=originalSelection){buffer.advanceSourceRevision(false);scope.launch{buffer.publishSourceRevision()}}
                     if(buffer.snippets.retainsMarkedInput) buffer.snippets.observeMarkedInput(asCharSequence().toString())
                     else buffer.snippets.finishTextChange(snippetBefore,asCharSequence(),selection)
@@ -1467,6 +1532,11 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         displaySpan(SpanStyle(color = editorPalette.token(token.kind)), token.from, token.to)
                     }
                     semantic.forEach { token -> displaySpan(SpanStyle(color = editorPalette.token(token.kind)), token.from, token.to) }
+                    occurrences.forEach { occurrence ->
+                        if (hiddenRanges.none { it.from < occurrence.to && it.to > occurrence.from })
+                            displaySpan(SpanStyle(background = color.copy(alpha = if (occurrence.write) .28f else .15f)),
+                                occurrence.from, occurrence.to)
+                    }
                     presentation.marks.forEach { mark ->
                         if (mark.kind.startsWith("syntax-") && semantic.any { it.from < mark.to && it.to > mark.from }) return@forEach
                         val style = when (mark.kind) {
@@ -1570,13 +1640,33 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         true
                     } else if(event.type==KeyEventType.KeyDown&&(event.isCtrlPressed||event.isMetaPressed)&&!event.isAltPressed&&buffer.state.composition==null&&(event.key==Key.Z||event.key==Key.Y)){
                         if(event.key==Key.Y||event.isShiftPressed)buffer.snippets.redoSource() else buffer.snippets.undoSource();true
+                    } else if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && completionInput != null) {
+                        completionInput = null; service?.cancelCompletion(); true
+                    } else if (event.type == KeyEventType.KeyDown && activeOffers.isNotEmpty() &&
+                        !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+                        (event.key == Key.Enter || event.key == Key.Tab)) {
+                        chooseCompletion(activeOffers[completionRow.coerceIn(activeOffers.indices)], insertAtCaret = event.key != Key.Tab)
+                        true
+                    } else if (event.type == KeyEventType.KeyDown && activeOffers.isNotEmpty() &&
+                        !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+                        (event.key == Key.DirectionUp || event.key == Key.DirectionDown)) {
+                        completionRow = (completionRow + if (event.key == Key.DirectionDown) 1 else activeOffers.size - 1) % activeOffers.size
+                        true
+                    } else if (event.type == KeyEventType.KeyDown && event.isAltPressed && event.isCtrlPressed &&
+                        (event.key == Key.DirectionUp || event.key == Key.DirectionDown) && moveOccurrence(event.key == Key.DirectionDown)) {
+                        true
                     } else if(event.type==KeyEventType.KeyDown&&event.key==Key.Escape&&buffer.state.composition==null&&buffer.snippets.isActive){buffer.snippets.finish();true
                     } else if(event.type==KeyEventType.KeyDown&&event.key==Key.Tab&&!event.isCtrlPressed&&!event.isMetaPressed&&!event.isAltPressed&&buffer.state.composition==null&&buffer.snippets.isActive&&buffer.snippets.move(if(event.isShiftPressed)-1 else 1)){true
                     } else if (event.type == KeyEventType.KeyDown && event.key == Key.Tab && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !buffer.readOnly && buffer.state.composition == null) {
                         val selection = buffer.state.selection
                         buffer.applySourceEdits(simpleTabEdits(source, selection.min, selection.max, event.isShiftPressed), source); true
                     } else if (event.type == KeyEventType.KeyDown && event.key == Key.Spacebar && event.isCtrlPressed) {
-                        menu = true; scope.launch { service?.inspect() }; scope.launch { service?.complete() }; true
+                        if (buffer.multiRanges.size > 1 || !selection.collapsed || buffer.snippets.isActive) {
+                            menu = true; scope.launch { service?.inspect() }; scope.launch { service?.complete() }
+                        } else {
+                            completionInput = Triple(source, selection, null)
+                        }
+                        true
                     } else if (buffer.multiSource == source && buffer.multiRanges.size > 1 && event.type == KeyEventType.KeyDown && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && key.device?.isVirtual == false && key.unicodeChar > 0 && buffer.state.composition == null) {
                         val typed=String(Character.toChars(key.unicodeChar))
                         buffer.snippets.inputParallel(typed) || buffer.replaceMultiple(typed)
@@ -1621,11 +1711,19 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         if (range.start == range.end) { val rect = layout.getCursorRect(range.start); drawLine(color, Offset(rect.left, rect.top - scroll.value), Offset(rect.left, rect.bottom - scroll.value), 2f) }
                         else { val path = layout.getPathForRange(range.min, range.max); path.translate(Offset(0f, -scroll.value.toFloat())); drawPath(path, color.copy(alpha = .2f)) }
                     }
-                }.clipToBounds().semantics {
+                }.clipToBounds().onFocusChanged { hasEditorFocus = it.isFocused }.semantics {
                     contentDescription = buffer.file.path
-                    if (caretLink != null) customActions = listOf(
-                        CustomAccessibilityAction("Open Link") { followCaretLink(caretLink) },
-                    )
+                    customActions = buildList {
+                        if (caretLink != null) add(CustomAccessibilityAction("Open Link") { followCaretLink(caretLink) })
+                        if (!buffer.readOnly && service != null) add(CustomAccessibilityAction("Show completions") {
+                            completionInput = Triple(source, selection, null)
+                            true
+                        })
+                        if (occurrences.size > 1) {
+                            add(CustomAccessibilityAction("Next occurrence") { moveOccurrence(true) })
+                            add(CustomAccessibilityAction("Previous occurrence") { moveOccurrence(false) })
+                        }
+                    }
                 },
                 textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, color = editorPalette.foreground),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
@@ -1633,6 +1731,50 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
             }
             val density = LocalDensity.current
             val layout = textLayout
+            if ((activeOffers.isNotEmpty() || callHint != null) && layout?.layoutInput?.text?.text == display) {
+                val caret = layout.getCursorRect(editorDisplayOffset(selection.start, replacements))
+                val offset = IntOffset(caret.left.toInt() + with(density) { 8.dp.roundToPx() },
+                    caret.bottom.toInt() - scroll.value + with(density) { 8.dp.roundToPx() })
+                androidx.compose.ui.window.Popup(
+                    offset = offset, onDismissRequest = { completionInput = null },
+                    properties = androidx.compose.ui.window.PopupProperties(focusable = false),
+                ) {
+                    Surface(tonalElevation = 6.dp, shadowElevation = 4.dp, modifier = Modifier.width(280.dp)) {
+                        Column(Modifier.padding(4.dp)) {
+                            callHint?.let { hint ->
+                                val label = buildAnnotatedString {
+                                    append(hint.label)
+                                    hint.active?.let { addStyle(SpanStyle(fontWeight = FontWeight.Bold), it.first, it.last + 1) }
+                                }
+                                Text(label, modifier = Modifier.padding(6.dp), fontFamily = FontFamily.Monospace, maxLines = 3)
+                            }
+                            val row = completionRow.coerceAtMost(activeOffers.lastIndex).coerceAtLeast(0)
+                            if (activeOffers.isNotEmpty()) {
+                                val rows = androidx.compose.foundation.lazy.rememberLazyListState()
+                                LaunchedEffect(row) {
+                                    if (rows.layoutInfo.visibleItemsInfo.none { it.index == row }) rows.scrollToItem(row)
+                                }
+                                LazyColumn(Modifier.heightIn(max = 220.dp), state = rows) {
+                                    itemsIndexed(activeOffers) { index, item ->
+                                        DropdownMenuItem(
+                                            text = { Column {
+                                                Text(item.label, fontFamily = FontFamily.Monospace, maxLines = 1)
+                                                if (item.detail.isNotBlank()) Text(item.detail, fontSize = 11.sp, maxLines = 1)
+                                            } },
+                                            modifier = if (index == row) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier,
+                                            onClick = { chooseCompletion(item) },
+                                        )
+                                    }
+                                }
+                            }
+                            activeOffers.getOrNull(row)?.original?.opt("documentation")?.let { raw ->
+                                val notes = raw as? String ?: (raw as? JSONObject)?.optString("value")
+                                if (!notes.isNullOrBlank()) Text(notes, modifier = Modifier.padding(6.dp), fontSize = 12.sp, maxLines = 3)
+                            }
+                        }
+                    }
+                }
+            }
             // Values were evaluated in this stopped frame. Keep them out of
             // the program bytes and use the layout's actual end-of-line caret.
             if (paused != null && debug != null && layout?.layoutInput?.text?.text == display) {
