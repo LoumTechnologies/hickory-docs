@@ -178,17 +178,22 @@ internal fun WorkspaceFileEditor(
         val sourcePosition = binding::sourcePosition
         val sourceEdited = binding::workspaceEdited
         val selectMountedSource = binding::selectWorkspaceRange
+        val replaceMountedSelections = binding::replaceSelections
         if (mounted != null && !failed) {
             buffer.focusSource = requestFocus
             buffer.sourcePosition = sourcePosition
             buffer.sourceEdited = sourceEdited
             buffer.selectMountedSource = selectMountedSource
+            buffer.replaceMountedSelections = replaceMountedSelections
+            buffer.mountedSourceHistory = binding
         }
         onDispose {
             if (buffer.focusSource === requestFocus) buffer.focusSource = null
             if (buffer.sourcePosition === sourcePosition) buffer.sourcePosition = null
             if (buffer.sourceEdited === sourceEdited) buffer.sourceEdited = null
             if (buffer.selectMountedSource === selectMountedSource) buffer.selectMountedSource = null
+            if (buffer.replaceMountedSelections === replaceMountedSelections) buffer.replaceMountedSelections = null
+            if (buffer.mountedSourceHistory === binding) buffer.mountedSourceHistory = null
         }
     }
 
@@ -213,6 +218,10 @@ internal fun WorkspaceFileEditor(
                 binding.mount(editor)
                 editor.onSourceSelectionChange = binding::selectionChanged
                 editor.onSourceTransaction = binding::changedMany
+                editor.commitSelectionInput = { entered ->
+                    if (buffer.multiRanges.size < 2) null else binding.replaceSelections(entered)
+                }
+                editor.onNativeCompositionStart = buffer::clearMulti
                 editor.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 editor.onFocusChangeListener = android.view.View.OnFocusChangeListener { _, focused ->
                     if (focused) currentFocus()
@@ -705,7 +714,7 @@ private class RustWorkspaceRoom(
     }
 }
 
-private class RustFileBinding(private val buffer: DocumentBuffer, private var awaitingStartupRoom: Boolean) {
+private class RustFileBinding(private val buffer: DocumentBuffer, private var awaitingStartupRoom: Boolean) : MountedSourceHistory {
     private var document: EditorBuffer? = null
     private var retained: RustWorkspaceDraft? = null
     private var live: RustWorkspaceRoom? = null
@@ -825,6 +834,8 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         live?.detach(view)
         view?.onSourceSelectionChange = null
         view?.onSourceTransaction = null
+        view?.commitSelectionInput = null
+        view?.onNativeCompositionStart = null
         view?.admitReplicaHistoryReplay = { false }
         view?.onReplicaHistoryReplay = null
         if (retained?.view === view) retained?.view = null
@@ -959,6 +970,38 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         } finally {
             synchronizing = false
         }
+    }
+
+    fun replaceSelections(replacement: String): Boolean {
+        val editor = view ?: return false
+        if (synchronizing || !currentText() || !replacement.isWellFormedUtf16() ||
+            editor.sourceSelection().asTextRange() != buffer.sourceSelection) return false
+        val plan = buffer.prepareMultipleReplacement(replacement) ?: return false
+        val primary = buffer.multiRanges.first()
+        val selected = buffer.sourceSelection
+        if (selected.min != primary.from || selected.max != primary.to) return false
+        val replacements = plan.edits.map { SourceReplacement(it.from.toLong(), it.to.toLong(), it.text) }
+        val target = plan.carets.first().from.toLong()
+        buffer.applyingMulti = true
+        try {
+            if (!editor.sourceSnapshot().use { editor.replaceSourceMany(it, replacements, SourceSelection(target, target)) }) return false
+            buffer.finishMultipleReplacement(plan.carets)
+            return true
+        } finally {
+            buffer.applyingMulti = false
+        }
+    }
+
+    override fun canReplay(undo: Boolean): Boolean {
+        val editor = view ?: return false
+        if (buffer.readOnly || buffer.saving || !currentText()) return false
+        return if (undo) editor.canUndoSource() else editor.canRedoSource()
+    }
+
+    override fun replay(undo: Boolean): Boolean {
+        val editor = view ?: return false
+        if (!canReplay(undo)) return false
+        return if (undo) editor.undoSource() else editor.redoSource()
     }
 
     fun synchronize(editor: RustEditorView, source: CharSequence, selection: TextRange): Boolean {

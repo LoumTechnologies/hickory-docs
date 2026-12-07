@@ -982,8 +982,12 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
  }
 
  val recordSerial get()=contexts.serial
- val canUndo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canUndo } ?: buffer.state.undoState.canUndo
- val canRedo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canRedo } ?: (buffer.state.undoState.canRedo&&(refusedMarkedRedo?.let{it.earlierSteps>0||it.source!=buffer.text}!=false))
+ val canUndo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canUndo }
+  ?: buffer.mountedSourceHistory?.let { buffer.sourceRevision; it.canReplay(undo = true) }
+  ?: buffer.state.undoState.canUndo
+ val canRedo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canRedo }
+  ?: buffer.mountedSourceHistory?.let { buffer.sourceRevision; it.canReplay(undo = false) }
+  ?: (buffer.state.undoState.canRedo&&(refusedMarkedRedo?.let{it.earlierSteps>0||it.source!=buffer.text}!=false))
  internal fun captureBefore(source:CharSequence,selection:TextRange,force:Boolean=false):SourceUndoSnapshot<AndroidSnippetHistory?>? {
   val text=value?.source ?: group?.source ?: source.toString()
   val context=historyContext(text)
@@ -1066,6 +1070,7 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
  }
  fun undoSource():Boolean {
   buffer.retainedDraft?.let { return !buffer.readOnly && !buffer.saving && it.undo() }
+  buffer.mountedSourceHistory?.let { return it.replay(undo = true) }
   if(buffer.readOnly||buffer.state.composition!=null||inMarkedInput||!canUndo)return false
   replayMarked(true)?.let { if(it)moveBeforeRefusedRedo(true);return it }
   val before=buffer.text;val oldSelection=buffer.state.selection;buffer.state.undoState.undo();val selected=buffer.state.selection
@@ -1076,6 +1081,7 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
  }
  fun redoSource():Boolean {
   buffer.retainedDraft?.let { return !buffer.readOnly && !buffer.saving && it.redo() }
+  buffer.mountedSourceHistory?.let { return it.replay(undo = false) }
   if(buffer.readOnly||buffer.state.composition!=null||inMarkedInput||!canRedo)return false
   replayMarked(false)?.let { if(it)moveBeforeRefusedRedo(false);return it }
   val before=buffer.text;val oldSelection=buffer.state.selection;buffer.state.undoState.redo();val selected=buffer.state.selection

@@ -1294,6 +1294,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     var onSourceSelectionChange: ((SourceSelection) -> Unit)? = null
     /** One notification per multi-range commit, with offsets in its previous revision. */
     var onSourceTransaction: ((List<SourceChange>) -> Unit)? = null
+    /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
+    var commitSelectionInput: ((String) -> Boolean?)? = null
+    var onNativeCompositionStart: (() -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -2330,6 +2333,11 @@ permit a peer refresh or background layout to force composition to commit.
                     return true
                 }
             }
+            if (!event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isSymPressed) {
+                val codePoint = event.unicodeChar
+                if (codePoint > 0 && Character.isValidCodePoint(codePoint) && !Character.isISOControl(codePoint) &&
+                    trySelectionInput(String(Character.toChars(codePoint))) != null) return true
+            }
         }
         if (active && parked != null && event.action == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(event.keyCode)) {
             val saved = parked
@@ -2465,6 +2473,10 @@ permit a peer refresh or background layout to force composition to commit.
             }
 
             private inline fun commitCandidate(text: CharSequence?, newCursorPosition: Int, action: () -> Boolean): Boolean {
+                if (!text.isNullOrEmpty() && newCursorPosition == 1) {
+                    flushWrapProjection()
+                    trySelectionInput(text.toString())?.let { return it }
+                }
                 val result = if (parked?.let { it.anchor != it.caret } == true) {
                     text != null && newCursorPosition == 1 && replaceParked(text.toString())
                 } else preservingInputSelection(action)
@@ -2511,6 +2523,11 @@ permit a peer refresh or background layout to force composition to commit.
         }
     }
 
+    private fun trySelectionInput(text: String): Boolean? {
+        if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
+        return commitSelectionInput?.invoke(text)
+    }
+
     private inline fun editComposition(action: () -> Boolean): Boolean {
         if (parked?.let { it.anchor != it.caret } == true) return false
         revealParked()
@@ -2523,6 +2540,7 @@ permit a peer refresh or background layout to force composition to commit.
             val result = action()
             if (opening && !result) composition = null
             else if (result && BaseInputConnection.getComposingSpanStart(editableText) < 0) finishNativeComposition()
+            else if (opening && result) onNativeCompositionStart?.invoke()
             result
         }
     }
@@ -4518,6 +4536,7 @@ rendering rather than counting a missing frame callback as success.
                 } == true
                 "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
                 "secondary-selections" -> sourceCommandResult = verifySecondarySelections(rust)
+                "grouped-input" -> sourceCommandResult = verifyGroupedInput(rust)
                 "batch" -> sourceCommandResult = retainedSource?.let {
                     rust.replaceSourceMany(it, listOf(
                         SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
@@ -4598,6 +4617,33 @@ rendering rather than counting a missing frame callback as success.
         } finally {
             view.setHighlightColor(color)
             view.setTextColor(textColors)
+        }
+    }
+
+    private fun verifyGroupedInput(view: RustEditorView): Boolean {
+        val original = "a😀\r\nsecond café\r\n"
+        val replaced = "🐝😀\r\n🐝 café\r\n"
+        fun source(): String? = view.sourceSnapshot().use { it.read(0, it.length) }
+        if (source() != original || !view.sourceSnapshot().use { view.selectSource(it, SourceSelection(0, 1)) }) return false
+        val input = view.onCreateInputConnection(EditorInfo()) ?: return false
+        var groupedCommits = 0
+        var compositions = 0
+        view.commitSelectionInput = { text ->
+            groupedCommits++
+            val replacements = listOf(SourceReplacement(0, 1, text), SourceReplacement(5, 11, text))
+            view.sourceSnapshot().use { view.replaceSourceMany(it, replacements, SourceSelection(text.length.toLong(), text.length.toLong())) }
+        }
+        view.onNativeCompositionStart = { compositions++ }
+        try {
+            if (!input.commitText("🐝", 1) || groupedCommits != 1 || source() != replaced ||
+                view.sourceSelection() != SourceSelection(2, 2)) return false
+            if (!view.undoSource() || source() != original || !view.redoSource() || source() != replaced ||
+                !view.undoSource() || source() != original) return false
+            if (!input.setComposingText("候", 1) || compositions != 1 || source() != original) return false
+            return input.commitText("候", 1) && groupedCommits == 1 && source() == "候😀\r\nsecond café\r\n"
+        } finally {
+            view.commitSelectionInput = null
+            view.onNativeCompositionStart = null
         }
     }
 
@@ -5011,6 +5057,7 @@ def main():
     focus.add_argument("--arrows-only", action="store_true")
     focus.add_argument("--host-only", action="store_true")
     focus.add_argument("--secondary-selection-only", action="store_true")
+    focus.add_argument("--grouped-input-only", action="store_true")
     focus.add_argument("--replicas-only", action="store_true")
     focus.add_argument("--wrapped-replicas-only", action="store_true")
     focus.add_argument("--wrap-only", action="store_true")
@@ -6038,6 +6085,13 @@ def main():
             key("keyevent", "KEYCODE_X")
             record("wrap-large-edit", accept=lambda state: state["source"] == "x" + code)
             print(f"Android native wrapping edited a {len(source)}-byte file and kept the bounded viewport.")
+            return
+        if args.grouped_input_only:
+            assert activate("host")["source"] == "a😀\r\nsecond café\r\n"
+            result = record("host-grouped-input", "--es", "sourceCommand", "grouped-input")
+            assert result["sourceCommandResult"], result
+            (args.output / "grouped-input.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Verified grouped IME commit, one-step native history and primary-only marked composition.")
             return
         if args.secondary_selection_only:
             assert activate("host")["source"] == "a😀\r\nsecond café\r\n"

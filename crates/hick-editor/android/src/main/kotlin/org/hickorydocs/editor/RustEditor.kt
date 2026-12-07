@@ -459,6 +459,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     var onSourceSelectionChange: ((SourceSelection) -> Unit)? = null
     /** One notification per multi-range commit, with offsets in its previous revision. */
     var onSourceTransaction: ((List<SourceChange>) -> Unit)? = null
+    /** Null leaves a single-selection input to Android. False refuses a grouped commit. */
+    var commitSelectionInput: ((String) -> Boolean?)? = null
+    var onNativeCompositionStart: (() -> Unit)? = null
     /** Guard live replay against the host's current source and write authority. */
     var admitReplicaHistoryReplay: () -> Boolean = { true }
     /** A causal replay can change several disjoint ranges in one revision. */
@@ -1456,6 +1459,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                     return true
                 }
             }
+            if (!event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isSymPressed) {
+                val codePoint = event.unicodeChar
+                if (codePoint > 0 && Character.isValidCodePoint(codePoint) && !Character.isISOControl(codePoint) &&
+                    trySelectionInput(String(Character.toChars(codePoint))) != null) return true
+            }
         }
         if (active && parked != null && event.action == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(event.keyCode)) {
             val saved = parked
@@ -1591,6 +1599,10 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             }
 
             private inline fun commitCandidate(text: CharSequence?, newCursorPosition: Int, action: () -> Boolean): Boolean {
+                if (!text.isNullOrEmpty() && newCursorPosition == 1) {
+                    flushWrapProjection()
+                    trySelectionInput(text.toString())?.let { return it }
+                }
                 val result = if (parked?.let { it.anchor != it.caret } == true) {
                     text != null && newCursorPosition == 1 && replaceParked(text.toString())
                 } else preservingInputSelection(action)
@@ -1637,6 +1649,11 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         }
     }
 
+    private fun trySelectionInput(text: String): Boolean? {
+        if (composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0) return null
+        return commitSelectionInput?.invoke(text)
+    }
+
     private inline fun editComposition(action: () -> Boolean): Boolean {
         if (parked?.let { it.anchor != it.caret } == true) return false
         revealParked()
@@ -1649,6 +1666,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             val result = action()
             if (opening && !result) composition = null
             else if (result && BaseInputConnection.getComposingSpanStart(editableText) < 0) finishNativeComposition()
+            else if (opening && result) onNativeCompositionStart?.invoke()
             result
         }
     }

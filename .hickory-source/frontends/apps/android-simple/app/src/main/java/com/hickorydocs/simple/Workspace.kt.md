@@ -81,6 +81,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import java.util.UUID
 
+internal data class MultipleReplacement(
+    val source: String,
+    val edits: List<NativeSourceEdit>,
+    val carets: List<NativeSourceEdit>,
+)
+
+internal interface MountedSourceHistory {
+    fun canReplay(undo: Boolean): Boolean
+    fun replay(undo: Boolean): Boolean
+}
+
 internal interface RetainedSourceDraft : AutoCloseable {
     val length: Int
     val modified: Boolean
@@ -190,6 +201,8 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var focusSource: (() -> Unit)? = null
     internal var sourcePosition by mutableStateOf<((Int) -> Pair<Long, Long>?)?>(null)
     internal var selectMountedSource: ((TextRange, String) -> Boolean)? = null
+    internal var replaceMountedSelections: ((String) -> Boolean)? = null
+    internal var mountedSourceHistory by mutableStateOf<MountedSourceHistory?>(null)
     internal var sourceEdited: ((String, List<NativeSourceEdit>, TextRange) -> Unit)? = null
     internal var liveSource: WorkspaceLiveSource? = null
     internal var liveSourceStatus by mutableStateOf<String?>(null)
@@ -277,16 +290,41 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
         finally { applyingMulti = false }
     }
     fun replaceMultiple(replacement: String): Boolean {
-        if (readOnly || multiSource != text || multiRanges.size < 2) return false
-        val ranges = multiRanges; val source = text
+        replaceMountedSelections?.let { return it(replacement) }
+        val plan = prepareMultipleReplacement(replacement) ?: return false
         applyingMulti = true
         try {
-            if (!applySourceEdits(ranges.map { it.copy(text = replacement) }, source)) return false
-            var delta = 0
-            val carets = ranges.map { range -> val at = range.from + delta + replacement.length; delta += replacement.length - (range.to - range.from); NativeSourceEdit(at, at, "") }
-            multiSource = text; multiRanges = carets
-            selectSourceRange(carets.first().from, carets.first().to, text); return true
+            if (!applySourceEdits(plan.edits, plan.source)) return false
+            finishMultipleReplacement(plan.carets)
+            return true
         } finally { applyingMulti = false }
+    }
+    internal fun prepareMultipleReplacement(replacement: String): MultipleReplacement? {
+        val ranges = multiRanges
+        val source = multiSource
+        if (readOnly || saving || state.composition != null || ranges.size < 2 || !matchesSource(source)) return null
+        var delta = 0
+        val carets = ranges.map { range ->
+            val at = range.from + delta + replacement.length
+            delta += replacement.length - (range.to - range.from)
+            NativeSourceEdit(at, at, "")
+        }
+        return MultipleReplacement(source, ranges.map { it.copy(text = replacement) }, carets)
+    }
+    internal fun finishMultipleReplacement(carets: List<NativeSourceEdit>) {
+        val source = text
+        val projected = carets.map { caret ->
+            val at = caret.from
+            if (at > 0 && at < source.length && source[at - 1] == '\r' && source[at] == '\n') {
+                caret.copy(from = at + 1, to = at + 1)
+            } else caret
+        }.distinct()
+        if (sourceSelection != TextRange(projected.first().from) &&
+            !selectSourceRange(projected.first().from, projected.first().to, source)) {
+            clearMulti()
+            return
+        }
+        if (projected.size > 1) { multiSource = source; multiRanges = projected } else clearMulti()
     }
     var showFind by mutableStateOf(false)
     var findQuery by mutableStateOf("")

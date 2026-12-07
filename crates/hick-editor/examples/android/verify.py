@@ -140,6 +140,7 @@ def main():
     focus.add_argument("--arrows-only", action="store_true")
     focus.add_argument("--host-only", action="store_true")
     focus.add_argument("--secondary-selection-only", action="store_true")
+    focus.add_argument("--grouped-input-only", action="store_true")
     focus.add_argument("--replicas-only", action="store_true")
     focus.add_argument("--wrapped-replicas-only", action="store_true")
     focus.add_argument("--wrap-only", action="store_true")
@@ -1167,6 +1168,13 @@ def main():
             key("keyevent", "KEYCODE_X")
             record("wrap-large-edit", accept=lambda state: state["source"] == "x" + code)
             print(f"Android native wrapping edited a {len(source)}-byte file and kept the bounded viewport.")
+            return
+        if args.grouped_input_only:
+            assert activate("host")["source"] == "a😀\r\nsecond café\r\n"
+            result = record("host-grouped-input", "--es", "sourceCommand", "grouped-input")
+            assert result["sourceCommandResult"], result
+            (args.output / "grouped-input.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Verified grouped IME commit, one-step native history and primary-only marked composition.")
             return
         if args.secondary_selection_only:
             assert activate("host")["source"] == "a😀\r\nsecond café\r\n"

@@ -4353,6 +4353,18 @@ Android Simple on the emulator mounts the Rust view for
 Expand selects `(alpha, alpha)`, and Shrink restores both readable
 highlights. The saved file retains its CRLF separators and exact bytes.
 
+The mounted Android Rust host groups uncomposed IME input into one source
+transaction. Its emulator fixture replaces `a` and `second` with `🐝`
+on two CRLF rows. One Undo restores both ranges and one Redo reapplies both
+replacements. The next marked-input session commits `候` only to the
+primary range. See `target/issue137-android/fixture-typing/grouped-input.json`.
+In Android Simple, Find selects the two `alpha` ranges in
+`total = combine(alpha, alpha)`. Separate hardware `x` and `y` key
+events leave two visible carets in `total = combine(xy, xy)`. Two Edit
+menu undos restore `combine(x, x)` and then both original words. Two
+redos restore the same intermediate and final drafts. The saved CRLF
+file stays byte-identical. See `target/issue137-android/app-grouped-typing.log`.
+
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python
 fixture has a supplementary character on the same line and a CRLF ending.
