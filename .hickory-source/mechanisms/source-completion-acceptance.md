@@ -1351,6 +1351,20 @@ and run `python3 scripts/test-source-completion-browser.py --typescript`.
 Use `--typescript-group` to offer the same import independently at two
 carets and check their one-step source and selection history.
 
+Use `--swift-cpp` for SourceKit-LSP and clangd from the active Xcode toolchain.
+The fixtures start with a complete member access. Type the period and a
+shorter prefix, inspect the provider offers, and accept with Tab. Undo restores
+the prefix. Inside `checkout`, typing the first argument moves the rendered
+signature's emphasis to the second parameter. The same replay runs with
+`--csharp` and the installed executable in `HICKORY_SIMPLE_TEST_CSHARP_PROVIDER`.
+The C# call check moves the caret between two arguments in a complete call.
+When the provider omits the active parameter at the second caret, verify that
+the full signature is still visible and report the missing parameter index.
+Use `--tsx` to test `<` and the component abbreviation `PB` with the installed
+TypeScript provider. clangd also handles the `::` namespace access fixture.
+Use `--css` and `HICKORY_SIMPLE_TEST_CSS_PROVIDER` for `:` and a CSS color
+value from the VS Code CSS language server.
+
 Build the current engine with
 `cargo build --locked -p hickory-cli --example engine_client`.
 Then run `python3 scripts/test-source-completion-browser.py --snippet-group`
@@ -1365,6 +1379,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -1378,6 +1393,95 @@ TYPESCRIPT_COMPLETION = (
     'import { hickUniqueAnswer } from "./answers";\n\n'
     "export const result = hickUniqueAnswer\n"
 )
+
+def member_fixtures(root, mode):
+    if mode == "--tsx":
+        provider = Path(os.environ["HICKORY_SIMPLE_TEST_TYPESCRIPT_PROVIDER"]).resolve(strict=True)
+        (root / "tsconfig.json").write_text(json.dumps({"compilerOptions": {"jsx": "preserve"}}))
+        sources = {"view.tsx": "function PriceBadge() { return null; }\nexport const rendered = <PriceBadge />;\n"}
+        servers = {"typescriptreact": {"command": ["node", str(provider), "--stdio"]}}
+    elif mode == "--css":
+        provider = Path(os.environ["HICKORY_SIMPLE_TEST_CSS_PROVIDER"]).resolve(strict=True)
+        sources = {"badge.css": ".badge { color:azure; }\n"}
+        servers = {"css": {"command": ["node", str(provider), "--stdio"]}}
+    elif mode == "--csharp":
+        provider = Path(os.environ["HICKORY_SIMPLE_TEST_CSHARP_PROVIDER"]).resolve(strict=True)
+        (root / "Reader.csproj").write_text('''<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+</Project>
+''')
+        sources = {"Program.cs": '''class Book {
+    public int priceCents = 799;
+    public int checkout(int amount, int currency) => currency;
+
+    static int Main() {
+        var book = new Book();
+        book.checkout(11, 22);
+        return book.priceCents;
+    }
+}
+'''}
+        servers = {"csharp": {"command": [str(provider)]}}
+    else:
+        (root / "Package.swift").write_text('''// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "Reader", targets: [.executableTarget(name: "Reader")])
+''')
+        (root / "compile_flags.txt").write_text("-std=c++20\n")
+        sources = {"Sources/Reader/main.swift": '''struct Book {
+    /// The unit price, measured in cents.
+    var priceCents: Int = 799
+    func checkout(amount: Int, currency: String) -> String { currency }
+}
+let book = Book()
+let _ = book.priceCents
+''', "reader.cpp": '''struct Book {
+  /// The unit price, measured in cents.
+  int priceCents = 799;
+  int checkout(int amount, int currency) { return currency; }
+};
+int main() {
+  Book book;
+  return book.priceCents;
+}
+''', "scope.cpp": '''namespace Prices { constexpr int priceCents = 799; }
+int main() { return Prices::priceCents; }
+'''}
+        servers = {language: {"command": [subprocess.check_output(["xcrun", "--find", binary], text=True).strip()]}
+                   for language, binary in [("swift", "sourcekit-lsp"), ("cpp", "clangd")]}
+    for path, source in sources.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(source.encode())
+    if mode == "--swift-cpp":
+        subprocess.run(["swift", "build", "--package-path", str(root), "--scratch-path", str(root.parent / "swift-build")],
+                       check=True, timeout=120)
+    return sources, servers
+
+
+def member_acceptance(driver, root, saved):
+    for path, source in saved.items():
+        swift = path.endswith(".swift")
+        parameters = None
+        if path == "view.tsx":
+            label, trigger, prefix = "PriceBadge", "<", "PB"
+        elif path == "scope.cpp":
+            label, trigger, prefix = "priceCents", "::", "pr"
+        elif path == "badge.css":
+            label, trigger, prefix = "azure", ":", "az"
+        else:
+            label, trigger, prefix = "priceCents", ".", "pr"
+            parameters = {
+                "typed": "amount: 1, " if swift else "1, ",
+                "first": "amount: Int" if swift else "int amount",
+                "second": "currency: String" if swift else "int currency",
+            }
+            if path.endswith(".cs"):
+                arguments = source.index("checkout(11, 22)") + len("checkout(")
+                parameters["existing"] = [arguments + 1, arguments + len("11, 2")]
+        receipt = driver.act("member-and-call-completion", url=driver.url, path=path,
+                             label=label, trigger=trigger, prefix=prefix, callParameters=parameters)
+        assert (root / path).read_bytes() == source.encode()
+        print(json.dumps({"path": path, **receipt}))
 
 
 def typescript_fixture(root, grouped):
@@ -1477,7 +1581,10 @@ def main():
         grouped = "--typescript-group" in sys.argv
         snippet_group = "--snippet-group" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
-        if typescript:
+        members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
+        if members:
+            saved, servers = member_fixtures(root, members)
+        elif typescript:
             path = TYPESCRIPT_PATH
             saved, servers = typescript_fixture(root, grouped)
         else:
@@ -1497,7 +1604,11 @@ def main():
             ui=f"http://127.0.0.1:{port}"
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
-            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path);deadline=time.monotonic()+20
+            driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html", navigate=not members)
+            if members:
+                member_acceptance(driver, root, saved)
+                return
+            driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path);deadline=time.monotonic()+20
             if typescript:
                 typescript_acceptance(driver, root, saved, size, grouped)
                 return

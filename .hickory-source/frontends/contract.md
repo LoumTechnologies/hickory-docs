@@ -5574,6 +5574,30 @@ with `python3 scripts/test-simple-browser.py --rust-occurrences-only` and the
 installed basedpyright JavaScript entry point in
 `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
 
+### Browser language-provider fixtures
+
+Mounted Simple Browser exercised these provider replies through the existing
+CodeMirror popup. The test waited for each provider's offer at the current
+prefix before accepting with Tab. Undo restored that prefix, and Redo
+restored the complete text and caret.
+
+| Provider | Typed trigger and prefix | Accepted text | UTF-16 caret after acceptance / Undo | Second argument highlighted |
+| --- | --- | --- | --- | --- |
+| SourceKit-LSP | `.` then `pr` | `book.priceCents` | 202 / 194 | `currency: String` |
+| clangd | `.` then `pr` | `book.priceCents` | 194 / 186 | `int currency` |
+| clangd | `::` then `pr` | `Prices::priceCents` | 91 / 83 | |
+| TypeScript Language Server 6.1.0 | `<` then `PB` | `<PriceBadge />` | 74 / 66 | |
+| VS Code CSS language server | `:` then `az` | `color:azure` | 20 / 17 | |
+| csharp-ls 0.28.0 | `.` then `pr` | `book.priceCents` | 226 / 218 | Provider omitted the index |
+
+The editor retained focus and identity, a 666-pixel viewport, scroll top 0,
+and unchanged saved bytes. In the C# fixture, csharp-ls highlighted `amount`
+with the caret inside `11`. With the caret inside `22`, it still returned
+`int Book.checkout(int amount, int currency)` and omitted `activeParameter`.
+The browser displayed the signature with its default first-argument emphasis.
+Replay with `python3 scripts/test-source-completion-browser.py` and the
+`--swift-cpp`, `--tsx`, `--css` or `--csharp` option.
+
 ### Provider commit punctuation
 
 For a provider row that advertises a commit character, let the guarded draft

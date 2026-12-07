@@ -2194,6 +2194,124 @@ try {
           await page.keyboard.press("Control+Space");
           const choices=page.locator(".cm-tooltip-autocomplete li");await choices.first().waitFor({timeout:1500}).catch(()=>{});value=await choices.allTextContents();break;
         }
+        case "member-and-call-completion": {
+          const content = editor(request.path);
+          const { label, trigger, prefix, callParameters } = request;
+          const requests = new Map();
+          const offered = [];
+          const signatures = new Map();
+          const triggerCharacter = trigger.at(-1);
+          let declared = false;
+          page.on("websocket", socket => {
+            const decode = data => typeof data !== "string" && data[0] === 2 ? JSON.parse(data.subarray(1).toString()) : undefined;
+            socket.on("framesent", ({ payload }) => {
+              const frame = decode(payload);
+              if (["hick/completion", "textDocument/completion", "textDocument/signatureHelp"].includes(frame?.method)) {
+                requests.set(frame.id, frame);
+              }
+            });
+            socket.on("framereceived", ({ payload }) => {
+              const frame = decode(payload);
+              if (frame?.method === "hick/serverCapabilities" &&
+                frame.params?.capabilities?.completionProvider?.triggerCharacters?.includes(triggerCharacter)) declared = true;
+              const sent = requests.get(frame?.id);
+              if (!sent) return;
+              requests.delete(frame.id);
+              if (sent.method === "textDocument/signatureHelp") {
+                const { line, character } = sent.params.position;
+                signatures.set(`${line}:${character}`, frame.result ?? frame.error);
+                return;
+              }
+              const items = Array.isArray(frame.result) ? frame.result : frame.result?.items;
+              if (items?.some(item => item.label.trim() === label && item.data?.hickory_completion)) offered.push(sent.params);
+            });
+          });
+          await page.goto(request.url + "?" + new URLSearchParams({ path: request.path }));
+          await content.waitFor();
+          await expect.poll(() => declared, { timeout: 30_000 }).toBe(true);
+          await content.focus();
+          const original = await content.elementHandle();
+          const state = () => content.evaluate(node => {
+            const view = node.cmTile.root.view;
+            return { source: view.state.doc.toString(), caret: view.state.selection.main.head,
+              height: view.scrollDOM.clientHeight, scroll: view.scrollDOM.scrollTop, focus: view.hasFocus };
+          });
+          const select = (from, to) => content.evaluate((node, [anchor, head]) =>
+            node.cmTile.root.view.dispatch({ selection: { anchor, head } }), [from, to]);
+          const before = await state();
+          const start = before.source.lastIndexOf(label), end = start + label.length;
+          const column = start - before.source.lastIndexOf("\n", start) - 1;
+          const rows = page.getByRole("option");
+          const option = rows.filter({ has: page.getByText(label, { exact: true }) }).first();
+          if (callParameters?.existing) {
+            // The configured C# server advertises capabilities before its project is loaded.
+            await select(end, end);
+            await expect.poll(async () => {
+              await page.keyboard.press("Control+Space");
+              const visible = await option.waitFor({ timeout: 1200 }).then(() => true, () => false);
+              await page.keyboard.press("Escape");
+              return visible;
+            }, { timeout: 25_000 }).toBe(true);
+          }
+          await select(start - trigger.length, end);
+          await page.keyboard.type(trigger);
+          await expect(option).toBeVisible({ timeout: 15_000 });
+          expect(offered.some(({ position, context }) => position.character === column && context?.triggerCharacter === triggerCharacter)).toBe(true);
+          await page.keyboard.type(prefix);
+          const prefixEnd = start + prefix.length;
+          await expect.poll(() => offered.some(({ position }) => position.character === column + prefix.length), { timeout: 18_000 }).toBe(true);
+          await expect(option).toBeVisible();
+          const target = await option.getAttribute("id");
+          const indexes = await rows.evaluateAll((elements, targetId) => [
+            elements.findIndex(element => element.id === targetId),
+            elements.findIndex(element => element.getAttribute("aria-selected") === "true"),
+          ], target);
+          const moves = indexes[0] - indexes[1];
+          for (let step = 0; step < Math.abs(moves); step++) await page.keyboard.press(moves > 0 ? "ArrowDown" : "ArrowUp");
+          await expect(option).toHaveAttribute("aria-selected", "true");
+          await page.keyboard.press("Tab");
+          await expect.poll(state).toEqual({ ...before, caret: end });
+          const mod = process.platform === "darwin" ? "Meta" : "Control";
+          await page.keyboard.press(mod + "+z");
+          const typed = before.source.slice(0, start) + prefix + before.source.slice(end);
+          await expect.poll(state).toEqual({ ...before, source: typed, caret: prefixEnd });
+          await page.keyboard.press(mod + "+Shift+z");
+          await expect.poll(state).toEqual({ ...before, caret: end });
+          let argument, activeParameterReported;
+          if (callParameters) {
+            const active = page.locator(".cm-lsp-signature strong");
+            if (callParameters.existing) {
+              const [first, second] = callParameters.existing;
+              await select(first, first);
+              await expect(active).toHaveText(callParameters.first, { timeout: 10_000 });
+              await select(second, second);
+              const lines = before.source.slice(0, second).split("\n");
+              const secondPosition = `${lines.length - 1}:${lines.at(-1).length}`;
+              const response = () => signatures.get(secondPosition);
+              await expect.poll(() => response()?.signatures?.length, { timeout: 10_000 }).toBeGreaterThan(0);
+              const help = response();
+              const signature = help.signatures[help.activeSignature ?? 0];
+              activeParameterReported = (signature.activeParameter ?? help.activeParameter) != null;
+              if (!activeParameterReported) await expect(page.locator(".cm-lsp-signature")).toHaveText(signature.label);
+            } else {
+              await select(start, end);
+              await page.keyboard.insertText("checkout(");
+              const call = before.source.slice(0, start) + "checkout(";
+              const suffix = before.source.slice(end);
+              await expect.poll(async () => (await state()).source).toBe(call + suffix);
+              await expect(active).toHaveText(callParameters.first, { timeout: 10_000 });
+              await page.keyboard.insertText(callParameters.typed);
+              await expect.poll(async () => (await state()).source).toBe(call + callParameters.typed + suffix);
+            }
+            if (activeParameterReported !== false) {
+              await expect(active).toHaveText(callParameters.second, { timeout: 10_000 });
+              argument = await active.textContent();
+            }
+          }
+          expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
+          value = { accepted: end, undone: prefixEnd, active: argument, activeParameterReported, viewport: before.height, scroll: before.scroll };
+          break;
+        }
         case "completion-pick":await page.locator(".cm-tooltip-autocomplete li").filter({hasText:request.title}).first().click();break;
         case "completion-cancel":await editor(request.path).press("Escape");await page.waitForFunction(()=>document.querySelector(".workspace-menu-status")?.textContent.includes("Completion cancelled"));break;
         case "completion-drain":await page.waitForTimeout(150);value=await workspaceStatus().textContent();break;
