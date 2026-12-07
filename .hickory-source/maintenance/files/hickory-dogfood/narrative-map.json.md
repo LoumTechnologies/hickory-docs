@@ -110669,6 +110669,27 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ]
     },
     {
+      "id": "history-scope",
+      "output": "crates/hickory-cli/src/serve/python_agent.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/src/serve/python_agent.rs.md",
+      "symbol": "Select the branch and restrict broadened search",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "history-scan",
+      "output": "crates/hickory-cli/src/serve/python_agent.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/src/serve/python_agent.rs.md",
+      "symbol": "Read bounded session records",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "history-passage",
+      "output": "crates/hickory-cli/src/serve/python_agent.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/src/serve/python_agent.rs.md",
+      "symbol": "Return a passage from its recorded bytes",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "f-89d47ddc390d-Review",
       "output": "crates/hickory-cli/src/serve/python_agent.rs",
       "page": ".hickory-source/mechanisms/crates/hickory-cli/src/serve/python_agent.rs.md",

@@ -9,6 +9,16 @@ Reopen a conversation after changing branches. The recorded selected branch must
 
 The session retains prompts, responses, actions, observations and branch relationships as document evidence. The selected branch determines the conversation reading. Python owns current conversation/context construction; Rust provides supervision, tool boundaries, transport and recording. Abandoned work remains historical rather than silently becoming current context.
 
+The built-in Python agent can search prior user messages, answers and selected
+recorded results. Search starts on the selected ancestry, respecting forks from a
+user message. An open folder permits an explicit workspace-history search. Opening
+a hit returns its captured excerpt, session, turn, source revision and range.
+The host links that read to the context manifest. Tool receipts appear in the Agent
+pane. Historical results carry no authority to act and do not establish current
+source or runtime behavior. A partial search reports that more evidence may exist.
+See the [history reader construction](../../../mechanisms/crates/hickory-cli/src/serve/python_agent.rs.md#history-scope)
+and the [confined HTTP witness](../../../mechanisms/crates/hickory-cli/tests/serve_python_agent.rs.md).
+
 ## Limits of the evidence
 
 Opaque provider delivery and hidden model state are not reconstructed by a retained session.

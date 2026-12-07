@@ -166,7 +166,7 @@ fn observe_startup_source(root: &FsPath, relative: &str) -> ApiResult<String> {
 
 // A symlink substituted after the initial path check cannot redirect a read.
 #[cfg(unix)]
-fn open_startup_file(root: &FsPath, relative: &str, _path: &FsPath) -> std::io::Result<std::fs::File> {
+pub(super) fn open_startup_file(root: &FsPath, relative: &str, _path: &FsPath) -> std::io::Result<std::fs::File> {
     use std::{ffi::CString, os::fd::{AsRawFd, FromRawFd}, os::unix::fs::OpenOptionsExt};
     let mut directory = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
@@ -185,7 +185,7 @@ fn open_startup_file(root: &FsPath, relative: &str, _path: &FsPath) -> std::io::
 }
 
 #[cfg(not(unix))]
-fn open_startup_file(root: &FsPath, _relative: &str, path: &FsPath) -> std::io::Result<std::fs::File> {
+pub(super) fn open_startup_file(root: &FsPath, _relative: &str, path: &FsPath) -> std::io::Result<std::fs::File> {
     if !path.canonicalize()?.starts_with(root) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "path leaves the workspace"));
     }

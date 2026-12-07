@@ -55,6 +55,27 @@ impl Host<'_> {
             sources,
         })
     }
+    async fn history_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
+        ensure!(
+            self.review.ui_tools().iter().any(|tool| tool["name"] == name),
+            "This client does not advertise history tools"
+        );
+        let (mut result, capture) = self.review.history_tool(name, args.clone()).await?;
+        if let Some(capture) = capture {
+            let mut source = self.context_store.store.register("session_history", &capture.locator)?;
+            source.revision = capture.revision;
+            let nodes = self.context_store.store.import_chunks_anchored(
+                source,
+                hick_context_store::span(capture.start, capture.start + capture.text.len()),
+                &capture.text,
+                &hick_context_store::fresh_id(),
+                false,
+            )?;
+            result["context_references"] = json!(nodes.into_iter().map(|node| node.id).collect::<Vec<_>>());
+        }
+        Ok(result)
+    }
+
     async fn tool(&mut self, params: &Value) -> Result<Value> {
         if self.private.is_some()
             && !matches!(
@@ -72,6 +93,9 @@ impl Host<'_> {
         let name = params["name"]
             .as_str()
             .context("Tool name must be a string")?;
+        if matches!(name, "history_search" | "history_read") {
+            return self.history_tool(name, &params["arguments"]).await;
+        }
         if matches!(name, "propose_workspace_changes" | "git_status") {
             ensure!(
                 self.review.ui_tools().iter().any(|tool| tool["name"] == name),
@@ -637,14 +661,25 @@ impl Host<'_> {
                     result = Err(error);
                 }
                 self.record_ui_verifications()?;
-                metadata(
-                    &self.session,
-                    "python-tool-result",
-                    &json!({
-                        "actor":"host-observed", "name":name,
-                        "result":result.as_ref().ok(), "error":result.as_ref().err().map(|e| format!("{e:#}"))
-                    }),
-                )?;
+                if matches!(name.as_str(), "history_search" | "history_read") && self.private.is_none() {
+                    // The ordinary conversation reader can reopen this retained tool result.
+                    let text = match &result {
+                        Ok(value) => value.to_string(),
+                        Err(error) => format!("{error:#}"),
+                    };
+                    append(&self.session, SessionEvent::ToolResult {
+                        name: &name, ok: ok && result.is_ok(), text: &text,
+                    })?;
+                } else {
+                    metadata(
+                        &self.session,
+                        "python-tool-result",
+                        &json!({
+                            "actor":"host-observed", "name":name,
+                            "result":result.as_ref().ok(), "error":result.as_ref().err().map(|e| format!("{e:#}"))
+                        }),
+                    )?;
+                }
                 (self.on_event)(AgentEvent::ToolFinished {
                     name,
                     ok: ok && result.is_ok(),

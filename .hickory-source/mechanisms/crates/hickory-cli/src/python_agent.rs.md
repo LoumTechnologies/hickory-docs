@@ -154,7 +154,17 @@ pub struct Proposal {
 <a id="f-609d98dd1fad-Review"></a>
 ### `Review`
 
+The history adapter returns a bounded passage and its coordinates to the host.
+The host alone admits those bytes to the context store.
+
 <storycode:copy id="f-609d98dd1fad-Review">
+pub struct HistoryCapture {
+    pub locator: String,
+    pub revision: String,
+    pub start: usize,
+    pub text: String,
+}
+
 #[async_trait::async_trait]
 pub trait Review: Send {
     /// Explicit host promise: approval does not import ordinary editor/runtime context.
@@ -166,6 +176,11 @@ pub trait Review: Send {
     }
     async fn ui_call(&mut self, _name: &str, _arguments: Value) -> Result<Value> {
         bail!("No originating UI window is attached to this agent")
+    }
+    async fn history_tool(&mut self, _name: &str, _arguments: Value)
+        -> Result<(Value, Option<HistoryCapture>)>
+    {
+        bail!("This agent has no retained history tools")
     }
     async fn approve(&mut self, proposal: &Proposal) -> Result<bool>;
     fn context_inbox(&self) -> Option<Arc<std::sync::Mutex<crate::context_updates::Inbox>>> {

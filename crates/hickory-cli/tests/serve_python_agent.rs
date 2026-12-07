@@ -313,6 +313,67 @@ async fn conversation_title_arrives_after_turn_and_survives_restart() {
     assert!(turns[1].get("title").is_none());
 }
 
+// The provider can recover a receipt absent from normal replay. The same
+// request from a user-message fork needs explicit workspace scope to see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn python_history_search_reads_exact_branch_bound_receipts() {
+    use hickory_agent::{HickSessionLog, SessionEvent, SessionLog};
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    let path = app.root.join("sessions/retained.md");
+    let subject = app.root.join("note.md");
+    let record = HickSessionLog::create_for(&path, Some(&subject)).unwrap();
+    record.record(SessionEvent::UserTurn {
+        text: "Earlier request", turn: "retained", parent: None, parent_is_user: false,
+        goal_assigned: false, provider: "fixture", model: "fixture",
+    });
+    record.record(SessionEvent::Context {
+        kind: "python-runtime", data: &json!({"backend":"python"}),
+    });
+    record.record(SessionEvent::Context {
+        kind: "python-tool-result", data: &json!({"name":"read_doc","result":"save witness Ω exact","error":null}),
+    });
+    record.record(SessionEvent::Assistant {prose:"Earlier answer",action:None,reasoning:None});
+    record.record(SessionEvent::End);
+    record.check().unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let model = Model::new([
+        json!({"tool":"history_search","arguments":{"query":"save witness","kind":"tool-result"}}),
+        json!({"tool":"history_read","arguments":{"id":"invented"}}),
+        json!({"python":"hits = tool('history_search', {'query':'save witness','workspace':True})['matches']\nprint(tool('history_read', {'id': hits[0]['id']}))"}),
+        json!({"done":"Read the original receipt."}),
+    ]);
+    app.state.agent.set_llm_override(model.clone());
+    let (status, started) = app.request("POST", &app.route(""), json!({
+        "backend":"python", "prompt":"Find the previous read receipt",
+        "parent_id":"retained", "parent_is_user":true, "fork":true
+    })).await;
+    assert_eq!(status, 202, "{started}");
+    let finished = app.wait(started["session_id"].as_str().unwrap()).await;
+    assert_eq!(finished["status"], "ok", "{finished}");
+    let sent = model.requests.lock().unwrap();
+    let texts = |i: usize| sent[i].iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!texts(0).contains("save witness Ω exact"));
+    assert!(texts(1).contains(r#""matches": []"#), "A user-only fork must exclude its parent's receipt");
+    assert!(texts(2).contains("Search history again and use a returned passage ID."));
+    assert!(texts(3).contains("workspace_history") && texts(3).contains("sessions/retained.md"));
+    assert!(texts(3).contains("context_references"), "The passage must carry a host context reference");
+    let disk = std::fs::read_to_string(app.root.join(finished["session"].as_str().unwrap())).unwrap();
+    assert!(disk.contains("save witness Ω exact") && disk.contains("history_read"));
+    let route = format!("/api/sessions/view?path={}", finished["session"].as_str().unwrap());
+    let (status, view) = app.request("GET", &route, Value::Null).await;
+    assert_eq!(status, 200, "{view}");
+    let steps = view["view"]["turns"][0]["steps"].as_array().unwrap();
+    let read = steps.iter().find(|step| step["kind"] == "tool-result"
+        && step["name"] == "history_read" && step["ok"] == true).unwrap();
+    let result: Value = serde_json::from_str(read["text"].as_str().unwrap()).unwrap();
+    let start = result["byte_start"].as_u64().unwrap() as usize;
+    let end = result["byte_end"].as_u64().unwrap() as usize;
+    assert_eq!(result["text"], &before[start..end]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
 // Contract: .hickory-source/frontends/contract.md
 #[tokio::test(flavor = "multi_thread")]
 async fn python_git_status_is_read_only_and_answers_with_bare_markdown() {

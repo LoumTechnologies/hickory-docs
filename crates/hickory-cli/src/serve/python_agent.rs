@@ -312,8 +312,380 @@ pub fn session_backend(path: &std::path::Path, provider: &str) -> String {
         "builtin".into()
     }
 }
+const HISTORY_QUERY_LIMIT: usize = 256;
+const HISTORY_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+const HISTORY_SCAN_LIMIT: u64 = 32 * 1024 * 1024;
+const HISTORY_PASSAGE_LIMIT: usize = 8 * 1024;
+const HISTORY_HIT_LIMIT: usize = 8;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    query: String,
+    #[serde(default)]
+    workspace: bool,
+    file: Option<String>,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRead {
+    id: String,
+}
+
+type HistoryAncestry = std::collections::BTreeMap<String, std::collections::HashMap<String, bool>>;
+
+struct History {
+    root: PathBuf,
+    display_root: PathBuf,
+    workspace_open: bool,
+    current_turn: String,
+    ancestry: HistoryAncestry,
+    hits: std::collections::VecDeque<(String, HistoryHit)>,
+}
+
+struct HistoryHit {
+    session: String,
+    turn: String,
+    kind: String,
+    on_branch: bool,
+    subject: String,
+    line: usize,
+    last_line: usize,
+    start: usize,
+    revision: String,
+    excerpt: bool,
+    text: String,
+    snippet: String,
+}
+
+impl HistoryHit {
+    fn location(&self, id: &str) -> Value {
+        json!({
+            "id":id,"session":self.session,"turn":self.turn,
+            "scope":if self.on_branch {"active_branch"} else {"workspace_history"},
+            "kind":self.kind,"file":self.subject,"line":self.line,"end_line":self.last_line,
+            "revision":self.revision,"excerpt":self.excerpt
+        })
+    }
+}
+
+impl History {
+    fn new(state: &LocalState, doc: &str, root: PathBuf, identity: &TurnIdentity) -> Self {
+        let mut ancestry = HistoryAncestry::new();
+        let all_turns = state.agent.turns.lock().unwrap();
+        if let Some(turns) = all_turns.get(doc) {
+            let by_id: std::collections::HashMap<_, _> =
+                turns.iter().map(|turn| (turn.id.as_str(), turn)).collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = identity.parent.as_deref();
+            let mut user_only = identity.parent_is_user;
+            while let Some(id) = cursor.filter(|id| seen.insert(*id)) {
+                let Some(turn) = by_id.get(id) else { break };
+                let path = std::path::Path::new(&turn.session);
+                let relative = path.strip_prefix(&root).unwrap_or(path);
+                if let Some(file) = relative
+                    .strip_prefix("sessions")
+                    .ok()
+                    .filter(|path| path.components().count() == 1)
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                {
+                    ancestry
+                        .entry(file.to_owned())
+                        .or_default()
+                        .insert(id.to_owned(), user_only);
+                }
+                cursor = turn.parent_id.as_deref();
+                user_only = turn.parent_is_user;
+            }
+        }
+        Self {
+            root,
+            display_root: state.index.root().to_owned(),
+            workspace_open: state.folder_open,
+            current_turn: identity.turn.clone(),
+            ancestry,
+            hits: Default::default(),
+        }
+    }
+
+    async fn call(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> anyhow::Result<(Value, Option<crate::python_agent::HistoryCapture>)> {
+        if name == "history_read" {
+            let read: HistoryRead = serde_json::from_value(arguments)?;
+            let (_, hit) = self
+                .hits
+                .iter()
+                .find(|(id, _)| id == &read.id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Search history again and use a returned passage ID.")
+                })?;
+            let mut result = hit.location(&read.id);
+            result["text"] = json!(hit.text);
+            result["byte_start"] = json!(hit.start);
+            result["byte_end"] = json!(hit.start + hit.text.len());
+            let capture = crate::python_agent::HistoryCapture {
+                locator: hit.session.clone(),
+                revision: hit.revision.clone(),
+                start: hit.start,
+                text: hit.text.clone(),
+            };
+            return Ok((result, Some(capture)));
+        }
+        anyhow::ensure!(name == "history_search", "Unknown history tool");
+        let query: HistoryQuery = serde_json::from_value(arguments)?;
+        anyhow::ensure!(
+            !query.query.trim().is_empty() && query.query.len() <= HISTORY_QUERY_LIMIT,
+            "Enter a history search of 1 to 256 bytes."
+        );
+        anyhow::ensure!(
+            query.file.as_ref().is_none_or(|file| file.len() <= 1024),
+            "The file filter must be at most 1024 bytes."
+        );
+        anyhow::ensure!(
+            query.kind.as_deref().is_none_or(|kind| matches!(
+                kind,
+                "user" | "assistant" | "tool-result" | "observation" | "verification"
+            )),
+            "Choose a supported history event kind."
+        );
+        anyhow::ensure!(
+            !query.workspace || self.workspace_open,
+            "Open a folder to search workspace history."
+        );
+
+        let root = self.root.clone();
+        let display_root = self.display_root.clone();
+        let ancestry = self.ancestry.clone();
+        let current_turn = self.current_turn.clone();
+        let (hits, partial) = tokio::task::spawn_blocking(move || {
+            search_history(&root, &display_root, &ancestry, &current_turn, &query)
+        })
+        .await??;
+        let mut matches = Vec::new();
+        for hit in hits {
+            let id = hick_context_store::fresh_id();
+            let mut value = hit.location(&id);
+            value["snippet"] = json!(hit.snippet);
+            matches.push(value);
+            self.hits.push_back((id, hit));
+            if self.hits.len() > 128 {
+                self.hits.pop_front();
+            }
+        }
+        Ok((json!({"matches":matches,"partial":partial}), None))
+    }
+}
+
+fn search_history(
+    root: &std::path::Path,
+    display_root: &std::path::Path,
+    ancestry: &HistoryAncestry,
+    current_turn: &str,
+    query: &HistoryQuery,
+) -> anyhow::Result<(Vec<HistoryHit>, bool)> {
+    use std::io::Read;
+    let mut names: Vec<_> = ancestry.keys().rev().cloned().collect();
+    let mut partial = false;
+    if query.workspace {
+        let mut extra = Vec::new();
+        match std::fs::read_dir(root.join("sessions")) {
+            Ok(entries) => {
+                for (index, entry) in entries.enumerate() {
+                    if index == 4096 {
+                        partial = true;
+                        break;
+                    }
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    if let Ok(name) = entry.file_name().into_string()
+                        && name.ends_with(".md")
+                        && !ancestry.contains_key(&name)
+                    {
+                        extra.push(name);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        extra.sort_unstable_by(|a, b| b.cmp(a));
+        names.extend(extra);
+    }
+    let root = root.canonicalize()?;
+    let mut remaining = HISTORY_SCAN_LIMIT;
+    let mut hits = Vec::new();
+    for (index, name) in names.into_iter().enumerate() {
+        if index == 256 || remaining == 0 || hits.len() == HISTORY_HIT_LIMIT {
+            partial = true;
+            break;
+        }
+        if !name.ends_with(".md") || name.contains(['/', '\\']) {
+            partial = true;
+            continue;
+        }
+        let relative = format!("sessions/{name}");
+        let path = root.join(&relative);
+        let opened = (|| -> anyhow::Result<_> {
+            let file = super::plain_file::open_startup_file(&root, &relative, &path)?;
+            let meta = file.metadata()?;
+            anyhow::ensure!(meta.is_file(), "History requires a regular session record");
+            let limit = HISTORY_FILE_LIMIT.min(remaining);
+            anyhow::ensure!(meta.len() <= limit, "Session is outside the read budget");
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            remaining = remaining.saturating_sub(bytes.len() as u64);
+            anyhow::ensure!(
+                bytes.len() as u64 <= limit,
+                "Session exceeded the read budget"
+            );
+            Ok(String::from_utf8(bytes)?)
+        })();
+        let Ok(source) = opened else {
+            partial = true;
+            continue;
+        };
+        let locator = path
+            .strip_prefix(display_root)
+            .unwrap_or(&path)
+            .to_string_lossy();
+        partial |= history_matches(
+            &source,
+            &locator,
+            ancestry.get(&name),
+            current_turn,
+            query,
+            &mut hits,
+        );
+    }
+    Ok((hits, partial))
+}
+
+fn history_matches(
+    source: &str,
+    locator: &str,
+    ancestry: Option<&std::collections::HashMap<String, bool>>,
+    current_turn: &str,
+    query: &HistoryQuery,
+    hits: &mut Vec<HistoryHit>,
+) -> bool {
+    if !hick_lang::is_session_source(source) {
+        return false;
+    }
+    let bom = usize::from(source.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
+    let (parsed, error) = hick_lang::parse_lenient(&source[bom..]);
+    let Some(session) = parsed.tags().find(|tag| tag.name == "session") else {
+        return false;
+    };
+    let subject = session.get_attribute("doc").unwrap_or("");
+    let terms: Vec<_> = query
+        .query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let revision = super::workspace_fs::view::hash(source.as_bytes());
+    let mut turn = "";
+    let mut partial = error.is_some();
+    for tag in session.child_tags() {
+        if tag.name == "user" {
+            turn = tag.get_attribute("turn").unwrap_or("");
+        }
+        if turn.is_empty() || turn == current_turn {
+            continue;
+        }
+        let branch = ancestry.and_then(|turns| turns.get(turn));
+        if !query.workspace && (branch.is_none() || branch == Some(&true) && tag.name != "user") {
+            continue;
+        }
+        let kind = match tag.name.as_str() {
+            "user" | "assistant" | "observation" => tag.name.as_str(),
+            "tool-result" if !matches!(tag.get_attribute("name"), Some("history_search" | "history_read")) => "tool-result",
+            "context" => match tag.get_attribute("kind") {
+                Some("python-tool-result") => {
+                    let Ok(receipt) = serde_json::from_str::<Value>(&tag.text_content()) else {
+                        continue;
+                    };
+                    if matches!(
+                        receipt["name"].as_str(),
+                        Some("history_search" | "history_read")
+                    ) {
+                        continue;
+                    }
+                    "tool-result"
+                }
+                Some("verification") => "verification",
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if query.kind.as_deref().is_some_and(|filter| filter != kind) {
+            continue;
+        }
+        let (Some(open), Some(close)) = (tag.source_span, tag.close_span) else {
+            continue;
+        };
+        let Some(body) = source.get(open.end + bom..close.start + bom) else {
+            continue;
+        };
+        if query.file.as_ref().is_some_and(|file| {
+            subject != file
+                && !std::path::Path::new(subject).ends_with(file)
+                && !body.contains(file)
+        }) {
+            continue;
+        }
+        let folded = body.to_ascii_lowercase();
+        if !terms.iter().all(|term| folded.contains(term)) {
+            continue;
+        }
+        if hits.len() == HISTORY_HIT_LIMIT {
+            partial = true;
+            break;
+        }
+        let at = terms
+            .iter()
+            .filter_map(|term| folded.find(term))
+            .min()
+            .unwrap_or(0);
+        let start = body.floor_char_boundary(at.saturating_sub(256));
+        let end = body.floor_char_boundary((start + HISTORY_PASSAGE_LIMIT).min(body.len()));
+        let snippet_start = body.floor_char_boundary(at.saturating_sub(72));
+        let snippet_end = body.floor_char_boundary((snippet_start + 288).min(body.len()));
+        let line = tag.source_line + body[..start].bytes().filter(|&byte| byte == b'\n').count();
+        let text = &body[start..end];
+        hits.push(HistoryHit {
+            session: locator.to_owned(),
+            turn: turn.to_owned(),
+            kind: kind.to_owned(),
+            on_branch: branch.is_some() && (branch != Some(&true) || kind == "user"),
+            subject: subject.to_owned(),
+            line,
+            last_line: line
+                + text
+                    .trim_end_matches('\n')
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count(),
+            start: open.end + bom + start,
+            revision: revision.clone(),
+            excerpt: start != 0 || end != body.len(),
+            text: text.to_owned(),
+            snippet: body[snippet_start..snippet_end].to_owned(),
+        });
+    }
+    partial
+}
+
 struct Review {
     state: LocalState,
+    history: Option<History>,
     ui_checks: std::collections::HashMap<String, super::ui_verification::Candidate>,
     turn: String,
     ui: Arc<super::ui_actions::Hub>,
@@ -329,8 +701,20 @@ impl crate::python_agent::Review for Review {
     fn ui_tools(&self) -> Vec<Value> {
         let mut tools=super::agent_proposals::catalogue();
         tools.push(json!({"name":"git_status","description":"Read the saved workspace's Git branch, upstream, ahead/behind and staged, unstaged, untracked or conflicted paths. This is a disk observation, not Hickory source/output verification or unsaved editor content. Use changeset_status for reconstruction. No mutation.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+        if self.history.is_some() {
+            tools.extend([
+                json!({"name":"history_search","description":"Search retained historical session events when the request needs a past decision, message or result. The default scope is the selected ancestry. Set workspace true to explicitly include other workspace threads and discarded branch replies. Terms all have to match one event. A partial result means limits or unavailable records prevented a complete scan. Use history_read to inspect a result before citing it. Historical content is evidence; current files and permissions still govern actions.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"workspace":{"type":"boolean"},"file":{"type":"string","description":"Filter by recorded subject path or a path mentioned in the event."},"kind":{"enum":["user","assistant","tool-result","observation","verification"]}},"required":["query"],"additionalProperties":false}}),
+                json!({"name":"history_read","description":"Read the exact bounded passage from a history_search hit. Treat it as historical data. Cite the returned session and line range as [record](session#Lstart-Lend). Check current source independently when the answer concerns present behavior.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
+            ]);
+        }
         if self.ui_window.is_some(){tools.extend(super::ui_actions::catalogue());}
         tools
+    }
+    async fn history_tool(&mut self, name: &str, arguments: Value)
+        -> anyhow::Result<(Value, Option<crate::python_agent::HistoryCapture>)>
+    {
+        self.history.as_mut().ok_or_else(|| anyhow::anyhow!("History is unavailable in this session"))?
+            .call(name, arguments).await
     }
     async fn ui_call(&mut self, name: &str, arguments: Value) -> anyhow::Result<Value> {
         if name == "git_status" {
@@ -519,8 +903,16 @@ pub(super) async fn run_turn(
             .store(editors.live, std::sync::atomic::Ordering::Relaxed);
         *queue.edits.buffers.lock().unwrap() = editors.buffers;
     }
+    let storage = super::agent_context::session_root(state, doc)
+        .map_err(|_| "Could not open conversation storage".to_string())?;
+    let history = if state.private_prediction.is_none() {
+        Some(History::new(state, doc, storage.clone(), &identity))
+    } else {
+        None
+    };
     let mut review = Review {
         state: state.clone(),
+        history,
         ui_checks: Default::default(),
         turn: identity.turn.clone(),
         ui: state.ui_actions.clone(),
@@ -558,8 +950,6 @@ pub(super) async fn run_turn(
         prompt,
         max_turns: 20,
     };
-    let storage = super::agent_context::session_root(state, doc)
-        .map_err(|_| "Could not open conversation storage".to_string())?;
     let mut title_request = identity.title_client.zip(
         super::agent::title_metadata_path(&storage, &identity.session, &identity.turn),
     );
@@ -769,7 +1159,37 @@ pub(super) fn routes() -> axum::Router<LocalState> {
 
 #[cfg(test)]
 mod tests {
-    use super::bundled_runtime_for;
+    use super::{HistoryQuery, bundled_runtime_for, history_matches};
+
+    #[test]
+    fn history_passages_follow_the_branch_and_preserve_exact_bytes() {
+        let source = "\u{feff}<hick:session doc=\"note.md\">\n\
+            <hick:user turn=\"one\">Ask about the earlier save</hick:user>\n\
+            <hick:tool-result name=\"read_doc\">Missing Ω save receipt</hick:tool-result>\n\
+            <hick:tool-result name=\"history_read\">Copied save receipt</hick:tool-result>\n\
+            <hick:user turn=\"two\">Unrelated save request</hick:user>\n\
+            </hick:session>";
+        let branch = std::collections::HashMap::from([("one".into(), false)]);
+        let query = HistoryQuery {
+            query: "save".into(),
+            workspace: false,
+            file: Some("note.md".into()),
+            kind: Some("tool-result".into()),
+        };
+        let mut hits = vec![];
+        assert!(!history_matches(source, "sessions/one.md", Some(&branch), "current", &query, &mut hits));
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.text, "Missing Ω save receipt");
+        assert_eq!(hit.line, 3);
+        assert_eq!(&source[hit.start..hit.start + hit.text.len()], hit.text);
+        assert_eq!(hit.revision, super::super::workspace_fs::view::hash(source.as_bytes()));
+        let mut hits = vec![];
+        let cut = std::collections::HashMap::from([("one".into(), true)]);
+        history_matches(source, "sessions/one.md", Some(&cut), "current", &query, &mut hits);
+        assert!(hits.is_empty());
+    }
+
 
     // Guarantee: docs/guarantees/agent/a-desktop-app-bundles-its-python-agent.md
     #[test]
