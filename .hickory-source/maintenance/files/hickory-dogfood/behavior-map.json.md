@@ -36268,6 +36268,19 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
+    "crates/hick-editor/src/linked_fields.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "425bf41f248e480c41d0863eec7fa35ee1c90051632f92c68b21327f5769d085",
+      "construction": "fragments",
+      "fragments": [
+        "editor-linked-field-plan",
+        "editor-linked-field-plan-test"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-editor/src/lib.rs": {
       "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
       "owner": "shared",

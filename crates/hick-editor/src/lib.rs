@@ -3,6 +3,8 @@ pub mod collaboration;
 
 #[cfg(feature = "ffi")]
 mod ffi;
+#[cfg(any(feature = "ffi", test))]
+mod linked_fields;
 #[cfg(feature = "ffi")]
 mod layout_ffi;
 #[cfg(all(feature = "ffi", target_arch = "wasm32"))]

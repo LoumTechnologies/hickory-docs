@@ -14,6 +14,7 @@ public sealed class HickoryEditor : UserControl
     private const int Overscan = 24;
     private readonly EditorBuffer buffer;
     private readonly EditHistory history = new();
+    private LinkedState? linked;
     private EditorBuffer.Snapshot snapshot;
     private readonly NativeText input;
     private readonly VScrollBar scroll = new() { Dock = DockStyle.Right };
@@ -175,7 +176,7 @@ public sealed class HickoryEditor : UserControl
         if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
             parked is not null || pendingProjectionSelection is not null) return null;
         var selected = Selection();
-        if (selected.Start != selected.End || input.SelectionLength != 0) return null;
+        if (selected.Start != selected.End || input.SelectionLength != 0 || linked?.Contains(selected.Range) == true) return null;
         var local = input.GetPositionFromCharIndex(input.SelectionStart);
         var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
         return input.ClientRectangle.IntersectsWith(bounds)
@@ -184,13 +185,29 @@ public sealed class HickoryEditor : UserControl
 
     public void FocusWorkspaceSource() => input.Focus();
 
-    public bool CompleteWorkspaceSource(long revision, long caret, IReadOnlyList<ReplicaSourceEdit> edits, long selected)
+    public bool CompleteWorkspaceSource(long revision, long caret, IReadOnlyList<ReplicaSourceEdit> edits, long selected,
+        WorkspaceLinkedField[]? fields = null)
     {
         if (revision != WorkspaceRevision || ReadWorkspaceCaret()?.Offset != caret || input.ReadOnly || buffer.IsReplica ||
             selected < 0 || edits.Count > EditorBuffer.Snapshot.MatchLimit) return false;
+        var selection = new WindowSelection(selected, selected);
+        LinkedState? next = null;
+        if (fields is { Length: > 0 })
+        {
+            if (fields.Length > LinkedState.Limit || fields.Any(field => field.From < 0 || field.To < field.From || field.Index < 0))
+                return false;
+            var first = fields.Where(field => field.Index > 0).OrderBy(field => field.Index).FirstOrDefault();
+            if (first.Index == 0 || first.To != selected) return false;
+            selection = new WindowSelection(first.From, first.To);
+            next = new LinkedState((WorkspaceLinkedField[])fields.Clone(), first.Index);
+        }
         var batch = ReplacementBatch.Prepare(snapshot, edits);
         if (batch is null || !batch.CanPlaceCaret(snapshot, selected)) return false;
-        return batch.Forward.Length == 0 ? RevealSourceOffset(selected) : ApplyReplacementBatch(snapshot, batch, selected);
+        if (batch.Forward.Length > 0) return ApplyReplacementBatch(snapshot, batch, selection, next);
+        if (next is not null && !snapshot.ValidateLinkedFields(next)) return false;
+        linked = next;
+        RevealHistorySelection(selection);
+        return true;
     }
 
     /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
@@ -218,6 +235,7 @@ public sealed class HickoryEditor : UserControl
         workspaceEpoch++;
         generation++;
         history.Clear();
+        linked = null;
         pendingProjectionSelection = null;
         previousSelection = null;
         var current = buffer.Capture();
@@ -925,6 +943,7 @@ public sealed class HickoryEditor : UserControl
             snapshot != expected || cell.Span is not { } span) return false;
         var before = Selection();
         if (!buffer.ReplaceMarkdownCell(expected, cell, replacement, out var update)) return false;
+        linked = null;
 
         long Shift(long offset) => offset <= span.Start ? offset
             : offset >= span.End ? offset + replacement.Length - (span.End - span.Start)
@@ -1142,11 +1161,18 @@ public sealed class HickoryEditor : UserControl
         var ambiguousWrap = window.HasWraps && (
             source.Start == source.End && replacement.Length == 0 ||
             window.IntersectsWrap(edit.Before) && edit.Text.Contains('\n') && edit.Before != before);
+        if (!ambiguousWrap && linked?.Contains(source) == true)
+        {
+            var prior = originalSelection ?? source;
+            if (!EditLinked(source, replacement, prior, deferProjection: true)) QueueLinkedProjection(prior);
+            return;
+        }
         var original = input.ReadOnly || ambiguousWrap ? null : snapshot.Read(source);
         byte[]? update = null;
         var committed = original is not null && buffer.Replace(snapshot, source, replacement, out update);
         if (committed)
         {
+            linked = null;
             var current = buffer.Capture();
             snapshot.Dispose();
             snapshot = current;
@@ -1274,21 +1300,26 @@ public sealed class HickoryEditor : UserControl
     private bool CanReplayHistory(bool undo) => !IsDisposed && !installing && !input.ReadOnly && !input.Composing &&
         (buffer.IsReplica ? buffer.CanReplay(undo) : history.Available(undo));
 
-    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch, long? completionCaret = null)
+    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch,
+        WindowSelection? completionSelection = null, LinkedState? linkedAfter = null,
+        WindowSelection? priorSelection = null, bool deferProjection = false)
     {
         if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
         if (batch.Forward.Length == 0) return true;
         FlushPendingProjection();
-        var before = Selection();
-        if (!buffer.ReplaceMany(captured, batch.Forward, out var update)) return false;
+        var before = priorSelection ?? Selection();
+        var linkedBefore = linked;
+        if (!buffer.ReplaceMany(captured, batch.Forward, out var update, linkedAfter)) return false;
         AdoptSourceChange();
-        var after = completionCaret.HasValue ? new WindowSelection(completionCaret.Value, completionCaret.Value) : batch.MapSelection(before);
+        linked = linkedAfter;
+        var after = completionSelection ?? batch.MapSelection(before);
         after = after with {
             Start = snapshot.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
             End = snapshot.SplitsCrlf(after.End) ? after.End + 1 : after.End,
         };
-        if (!buffer.IsReplica) history.Record(batch, before, after);
-        RevealHistorySelection(after);
+        if (!buffer.IsReplica) history.Record(batch, before, after, linkedBefore, linkedAfter);
+        if (deferProjection) QueueLinkedProjection(after);
+        else RevealHistorySelection(after);
         if (buffer.IsReplica)
         {
             // Room mirrors consume each range in the result of the preceding edit.
@@ -1300,6 +1331,48 @@ public sealed class HickoryEditor : UserControl
             PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
                 { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End });
         }
+        return true;
+    }
+
+    private void QueueLinkedProjection(WindowSelection selection)
+    {
+        pendingProjectionSelection = selection;
+        var projection = ++generation;
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed && projection == generation) FlushPendingProjection();
+        });
+    }
+
+    private bool EditLinked(SourceSpan range, string text, WindowSelection before, bool deferProjection)
+    {
+        if (linked is not { } current || input.ReadOnly || snapshot.PlanLinkedEdit(current, range, text) is not { } plan ||
+            ReplacementBatch.Prepare(snapshot, plan.Edits) is not { } batch) return false;
+        if (batch.Forward.Length > 0)
+            return ApplyReplacementBatch(snapshot, batch, plan.Selection, plan.Next, before, deferProjection);
+        if (deferProjection) QueueLinkedProjection(plan.Selection);
+        else RevealHistorySelection(plan.Selection);
+        return true;
+    }
+
+    private bool HandleLinkedKey(Keys keys)
+    {
+        if (linked is not { } current || input.ReadOnly || input.Composing) return false;
+        if (keys == Keys.Escape) { linked = null; return true; }
+        if (keys != Keys.Tab && keys != (Keys.Shift | Keys.Tab)) return false;
+        FlushPendingProjection();
+        if (!current.Contains(Selection().Range)) return false;
+        var backward = keys != Keys.Tab;
+        var fields = current.Fields.Where(field => field.Index > 0);
+        var next = backward ? fields.Where(field => field.Index < current.Active).OrderByDescending(field => field.Index).FirstOrDefault()
+            : fields.Where(field => field.Index > current.Active).OrderBy(field => field.Index).FirstOrDefault();
+        if (next.Index == 0)
+        {
+            if (backward) return false;
+            next = current.Fields.First(field => field.Index == 0);
+        }
+        linked = next.Index == 0 ? null : current with { Active = next.Index };
+        RevealHistorySelection(new WindowSelection(next.From, next.To));
         return true;
     }
 
@@ -1321,8 +1394,9 @@ public sealed class HickoryEditor : UserControl
             PublishReplicaUpdate(update);
             return true;
         }
-        if (!history.Replay(buffer, snapshot, undo, out var selected, out var edit)) return false;
+        if (!history.Replay(buffer, snapshot, undo, out var selected, out var edit, out var restored)) return false;
         AdoptSourceChange();
+        linked = restored;
         RevealHistorySelection(selected);
         if (edit.Batch is { } batch)
             PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
@@ -1334,6 +1408,7 @@ public sealed class HickoryEditor : UserControl
 
     private void AdoptSourceChange()
     {
+        linked = null;
         var current = buffer.Capture();
         snapshot.Dispose();
         snapshot = current;
@@ -1402,8 +1477,14 @@ public sealed class HickoryEditor : UserControl
     {
         var previous = before ?? selected;
         if (IsDisposed || installing || input.ReadOnly || Selection() != previous || snapshot != captured) return true;
+        if (linked?.Contains(selected) == true)
+        {
+            EditLinked(selected, replacement, previous, deferProjection: false);
+            return true;
+        }
         original ??= captured.Read(selected);
         if (original is null || !buffer.Replace(captured, selected, replacement, out var update)) return true;
+        linked = null;
         var current = buffer.Capture();
         snapshot.Dispose();
         snapshot = current;
@@ -1637,6 +1718,7 @@ public sealed class HickoryEditor : UserControl
         protected override bool ProcessCmdKey(ref Message message, Keys keys)
         {
             if (Composing) return base.ProcessCmdKey(ref message, keys);
+            if (!owner.installing && owner.HandleLinkedKey(keys)) return true;
             if (!owner.installing && owner.workspaceCaretKey?.Invoke(keys) == true) return true;
             if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
             {
@@ -1754,7 +1836,7 @@ public sealed class HickoryEditor : UserControl
             if (!owner.installing && message.Msg == keyDown)
             {
                 var key = (Keys)(int)message.WParam;
-                if (owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
+                if (owner.HandleLinkedKey(key | ModifierKeys) || owner.workspaceCaretKey?.Invoke(key | ModifierKeys) == true || TrySelectionShortcut(key | ModifierKeys) ||
                     (ModifierKeys == Keys.None &&
                     ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
             }

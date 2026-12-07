@@ -5937,8 +5937,22 @@ and `signature.png` captures beside it.
 The focused Qt `--completion-only` witness accepted a member and import in
 one batch with exact native Undo and Redo. It also exercised a moved caret,
 a retired source revision, read-only source and a caret inside a surrogate pair.
-The WinForms host and native control cross-compiled with the native editor
-enabled. Mounted Windows acceptance and native linked fields remain open.
+
+Flat linked completion fields select the first editable field after
+acceptance. Committed input updates each mirror in one native history
+entry. Tab and Shift+Tab traverse fields, and the final Tab places the
+caret at the provider's exit position. Undo and Redo restore source and
+selection together. The Qt witness commits Japanese IME input and
+rejects field metadata whose mirrors disagree.
+
+In the mounted Qt workspace on Debian 13, a controlled LSP provider
+offered a completion with two mirrors, a second field, and an import.
+Native keys accepted the completion, edited both mirrors in one batch,
+undid and redid both operations, and traversed the fields in both
+directions. The pane kept its bounds and the file retained its saved bytes.
+See `target/issue137-kde-linked/receipt.json`. The WinForms host and
+native control cross-compiled with the native editor enabled. Mounted
+Windows acceptance and nested or computed native desktop fields remain open.
 
 ### Inline reading in the Rust-backed browser
 

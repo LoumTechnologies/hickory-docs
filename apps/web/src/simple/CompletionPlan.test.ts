@@ -73,3 +73,17 @@ it('keeps punctuation already in a native completion and only retriggers after t
     edits: [{ from: 5, to: 7, text: 'checkout(' }], caret: 14, typed: '(',
   });
 });
+
+it('passes flat mirrors and the first editable field to the native draft', () => {
+  const item = { label: 'value', insertTextFormat: 2, insertText: 'value(${1:arg}, $1)$0' };
+  const result = planDesktopCompletion('hick:///a.py', 'a.py', item, { text: 'va\n', writable: true }, 0, 2, {
+    text: 'value(arg, arg)', selection: { from: 6, to: 9 }, fields: [
+      { index: 1, from: 6, to: 9, id: 0, choices: [] },
+      { index: 1, from: 11, to: 14, id: 1, choices: [] },
+      { index: 0, from: 15, to: 15, id: 2, choices: [] },
+    ],
+  }, true);
+  expect(result).toEqual({ edits: [{ from: 0, to: 2, text: 'value(arg, arg)' }], caret: 9, typed: '', fields: [
+    { from: 6, to: 9, index: 1 }, { from: 11, to: 14, index: 1 }, { from: 15, to: 15, index: 0 },
+  ] });
+});

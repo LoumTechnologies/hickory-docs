@@ -497,16 +497,32 @@ internal sealed class NativeSourceBridge
             !CurrentCaret(pane, request.Revision, request.Sequence)) return false;
         pane.ChoicePending = false;
         CompletionEdit[]? edits;
-        try { edits = JsonSerializer.Deserialize<CompletionEdit[]>(content, Json); }
+        WorkspaceLinkedField[]? fields = null;
+        try
+        {
+            using var payload = JsonDocument.Parse(content);
+            var root = payload.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+                edits = root.Deserialize<CompletionEdit[]>(Json);
+            else if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("edits", out var rows) &&
+                root.TryGetProperty("fields", out var ranges))
+            {
+                edits = rows.Deserialize<CompletionEdit[]>(Json);
+                fields = ranges.Deserialize<WorkspaceLinkedField[]>(Json);
+                if (fields is not { Length: > 0 and <= 4096 }) return false;
+            }
+            else return false;
+        }
         catch (JsonException) { return false; }
-        return ApplyCaretEdits(request.Id, pane, request.Revision, edits, request.Caret);
+        return ApplyCaretEdits(request.Id, pane, request.Revision, edits, request.Caret, fields: fields);
     }
 
-    private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "")
+    private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "",
+        WorkspaceLinkedField[]? fields = null)
     {
         if (edits is null || edits.Length > 10_000 || edits.Any(edit => edit?.Text is null)) return false;
         if (!pane.Editor.CompleteWorkspaceSource(revision, pane.LanguageCaret!.Value,
-            edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), caret)) return false;
+            edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), caret, fields)) return false;
         var changed = pane.Editor.WorkspaceRevision != revision;
         if (typed.Length != 0 && changed) pane.BatchContinuation = (revision, typed);
         DismissCaret(id, pane);

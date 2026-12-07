@@ -523,6 +523,50 @@ pub(crate) unsafe extern "C" fn hick_editor_replace_utf16_many(
         Err(EditError::StaleSnapshot) => STALE,
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_validate_linked_fields(
+    base: *const Snapshot, input: *const u8, len: usize, count: usize,
+    fields: *const crate::linked_fields::LinkedField, field_count: usize,
+) -> bool {
+    // SAFETY: the caller retains the base and both readable arrays for the call.
+    let Some(base) = (unsafe { base.as_ref() }) else { return false };
+    if fields.is_null() || field_count == 0 || field_count > crate::linked_fields::FIELD_LIMIT || count > 10_000 {
+        return false;
+    }
+    let fields = unsafe { slice::from_raw_parts(fields, field_count) };
+    if count == 0 {
+        return crate::linked_fields::fields_valid(base, fields).is_some();
+    }
+    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else { return false };
+    let mut preview = Buffer { current: base.clone() };
+    preview.replace_many(base, edits).is_ok()
+        && crate::linked_fields::fields_valid(&preview.snapshot(), fields).is_some()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_plan_linked_edit(
+    base: *const Snapshot, fields: *const crate::linked_fields::LinkedField, field_count: usize,
+    active: usize, range: HickEditorRange, input: *const u8, len: usize,
+    next: *mut crate::linked_fields::LinkedField, edits: *mut crate::linked_fields::LinkedReplacement,
+    caret: *mut usize,
+) -> usize {
+    // SAFETY: the caller retains the base and all buffers. The writable arrays
+    // are disjoint from the inputs and each hold at least field_count records.
+    let (Some(base), Some(text)) = (unsafe { base.as_ref() }, unsafe { utf8(input, len) }) else { return 0 };
+    if fields.is_null() || field_count == 0 || field_count > crate::linked_fields::FIELD_LIMIT ||
+        next.is_null() || edits.is_null() || caret.is_null() {
+        return 0;
+    }
+    let fields = unsafe { slice::from_raw_parts(fields, field_count) };
+    let Some(plan) = crate::linked_fields::plan(base, fields, active, range.start..range.end, text) else { return 0 };
+    unsafe {
+        ptr::copy_nonoverlapping(plan.fields.as_ptr(), next, plan.fields.len());
+        ptr::copy_nonoverlapping(plan.edits.as_ptr(), edits, plan.edits.len());
+        caret.write(plan.caret);
+    }
+    plan.edits.len()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

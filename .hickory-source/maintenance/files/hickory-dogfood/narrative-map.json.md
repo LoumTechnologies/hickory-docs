@@ -2229,6 +2229,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-linked-field-plan",
+      "output": "crates/hick-editor/src/linked_fields.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Plan a linked edit against the retained source",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-linked-field-plan-test",
+      "output": "crates/hick-editor/src/linked_fields.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Exercise Unicode boundaries and shared insertion offsets",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-buffer-snapshots",
       "output": "crates/hick-editor/src/lib.rs",
       "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",

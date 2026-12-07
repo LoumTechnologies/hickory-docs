@@ -104,6 +104,57 @@ void verifyWorkspaceCompletion() {
     std::puts("Verified Qt workspace completion batch, caret and revision guards, focus, and exact Undo/Redo.");
 }
 
+void verifyWorkspaceLinkedFields() {
+    Editor editor("va\n");
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto *input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(2) && QTest::qWaitFor([&] { return editor.workspaceCaret().has_value(); }),
+            "The linked fixture has no native caret.");
+    std::vector<Editor::WorkspaceEdit> reported;
+    require(editor.onWorkspaceEdit([&](Editor::WorkspaceEdit edit) { reported.push_back(std::move(edit)); }),
+            "The linked fixture did not attach workspace edits.");
+    const auto original = editor.captureSource();
+    const std::vector<Editor::SourceReplacement> edits{{{0, 2}, QStringLiteral("value(arg, arg, end)")}};
+    const std::vector<HickEditorLinkedField> fields{{6, 9, 1}, {11, 14, 1}, {16, 19, 2}, {20, 20, 0}};
+    const auto exact = [&](const QByteArray& expected, std::size_t anchor, std::size_t caret) {
+        const auto selected = editor.sourceSelection();
+        return selected.anchor == anchor && selected.caret == caret && hick_editor_snapshot_equal_bytes(editor.captureSource().get(),
+            reinterpret_cast<const uint8_t*>(expected.constData()), expected.size());
+    };
+    auto rejected = fields;
+    rejected[1].to = 13;
+    require(!editor.completeWorkspaceSource(original.get(), 2, edits, 9, rejected) && exact("va\n", 2, 2),
+            "An invalid field layout changed the source.");
+    require(editor.completeWorkspaceSource(original.get(), 2, edits, 9, fields) && exact("value(arg, arg, end)\n", 6, 9),
+            "The completion did not select the first field.");
+    require(editor.undo() && exact("va\n", 2, 2) && editor.redo() && exact("value(arg, arg, end)\n", 6, 9),
+            "Completion Undo and Redo missed the linked selection.");
+    QInputMethodEvent preedit(QStringLiteral("候"), {});
+    QApplication::sendEvent(input, &preedit);
+    require(hick_editor_utf16_length(editor.captureSource().get()) == 21, "Marked text changed the retained source.");
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("猫"));
+    QApplication::sendEvent(input, &commit);
+    require(QTest::qWaitFor([&] { return exact(QStringLiteral("value(猫, 猫, end)\n").toUtf8(), 7, 7); }),
+            "Committed input did not update both mirrors.");
+    require(editor.undo() && exact("value(arg, arg, end)\n", 6, 9) && editor.redo() &&
+            exact(QStringLiteral("value(猫, 猫, end)\n").toUtf8(), 7, 7), "Mirror Undo and Redo missed the linked edit.");
+    const auto mirrored = QStringLiteral("value(猫, 猫, end)\n").toUtf8();
+    QTest::keyClick(input, Qt::Key_Tab);
+    require(exact(mirrored, 12, 15) && input->hasFocus(), "Tab did not select the second field.");
+    QTest::keyClick(input, Qt::Key_Tab, Qt::ShiftModifier);
+    require(exact(mirrored, 6, 7), "Shift+Tab did not return to the first field.");
+    QTest::keyClick(input, Qt::Key_Tab);
+    QTest::keyClick(input, Qt::Key_Tab);
+    require(exact(mirrored, 16, 16) && editor.workspaceCaret(), "Tab did not exit at the final caret.");
+    require(QTest::qWaitFor([&] { return reported.size() == 6; }) && reported[3].batch.size() == 2 &&
+            reported[3].caret == 7, "The workspace did not receive one native mirror batch.");
+    std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
+}
+
 void verifyFind(const QByteArray& blazor) {
     const auto boundary = QByteArray(65'534, 'x');
     const auto needle = QStringLiteral("🐝Marker");
@@ -3250,6 +3301,7 @@ int main(int argc, char** argv) {
         const auto args = app.arguments();
         if (args == QStringList{args.first(), QStringLiteral("--completion-only")}) {
             verifyWorkspaceCompletion();
+            verifyWorkspaceLinkedFields();
             return 0;
         }
 #ifdef HICK_EDITOR_QT_ROOMS

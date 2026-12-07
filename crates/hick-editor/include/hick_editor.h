@@ -107,6 +107,19 @@ int32_t hick_editor_restore(HickEditorBuffer *buffer, const HickEditorSnapshot *
 int32_t hick_editor_replace_utf16_many(HickEditorBuffer *buffer, const HickEditorSnapshot *base,
                                        const uint8_t *input, size_t len, size_t count);
 
+/* Validate flat fields against the private result of a packed edit. A zero
+ * count checks the base itself. Tab order index 0 is the single exit point. */
+typedef struct HickEditorLinkedField { size_t from, to, index; } HickEditorLinkedField;
+typedef struct HickEditorLinkedReplacement { size_t from, to, copies; } HickEditorLinkedReplacement;
+bool hick_editor_validate_linked_fields(const HickEditorSnapshot *base, const uint8_t *input,
+    size_t len, size_t count, const HickEditorLinkedField *fields, size_t field_count);
+/* Plan the same edit in each mirror. The result is the number of replacements
+ * or zero on refusal. next and edits each hold field_count records and are
+ * separate from the inputs. All ranges and the returned caret use UTF-16. */
+size_t hick_editor_plan_linked_edit(const HickEditorSnapshot *base, const HickEditorLinkedField *fields,
+    size_t field_count, size_t active, HickEditorRange range, const uint8_t *input, size_t len,
+    HickEditorLinkedField *next, HickEditorLinkedReplacement *edits, size_t *caret);
+
 /* These exports require Cargo features ffi and markdown. The UTF-8 JSON
  * byte slice belongs to the returned table index until it is closed. */
 typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;

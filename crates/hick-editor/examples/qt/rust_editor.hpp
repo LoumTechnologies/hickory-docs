@@ -58,7 +58,8 @@ public:
     struct WorkspaceCaret { std::size_t offset; QRect rect; };
     std::optional<WorkspaceCaret> workspaceCaret() const;
     bool completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
-        const std::vector<SourceReplacement>& edits, std::size_t selected);
+        const std::vector<SourceReplacement>& edits, std::size_t selected,
+        const std::vector<HickEditorLinkedField>& fields = {});
 
     struct SourceStyle {
         HickEditorRange range;
@@ -142,11 +143,17 @@ private:
         Selection before;
         Selection after;
     };
+    struct LinkedState {
+        std::vector<HickEditorLinkedField> fields;
+        std::size_t active;
+    };
+    using Linked = std::shared_ptr<const LinkedState>;
     struct BatchEdit {
         std::vector<SourceReplacement> forward;
         std::vector<SourceReplacement> inverse;
         Selection before;
         Selection after;
+        Linked linkedBefore{}, linkedAfter{};
     };
     using HistoryEdit = std::variant<Edit, BatchEdit>;
 
@@ -204,7 +211,11 @@ private:
     bool replace(HickEditorRange range, const QString& replacement, bool joinPrevious = false);
     bool replaceAll(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges, const QString& text);
     bool splitsCrlf(std::size_t offset) const;
-    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected);
+    bool writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared = {});
+    bool linkedContains(HickEditorRange range) const;
+    bool linkedKey(const QKeyEvent& event, bool pressed);
+    bool editLinked(HickEditorRange range, const QString& text, Selection before, bool deferProjection);
+    Linked linked_;
     bool replay(bool backward);
     void refreshStyles();
     void scheduleBlocks();

@@ -947,6 +947,7 @@ bool Editor::synchronizeWorkspaceSource(const HickEditorSnapshot* expected, cons
     keyEditRun_.reset();
     selectionGoalX_.reset();
     history_.clear();
+    linked_.reset();
     historyPosition_ = 0;
     longScroll_->setValue(0);
     setSourceStyles({});
@@ -1451,7 +1452,7 @@ std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
     const auto selected = selection();
-    if (selected.anchor != selected.caret) return std::nullopt;
+    if (selected.anchor != selected.caret || linkedContains({selected.caret, selected.caret})) return std::nullopt;
     const auto rect = control_->cursorRect();
     if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
     return WorkspaceCaret{selected.caret, rect};
@@ -2114,7 +2115,9 @@ bool Editor::editWrapBoundary(QKeyEvent& key) {
     const auto edge = row.start + std::size_t(neighbor);
     const HickEditorRange range{std::min(edge, at), std::max(edge, at)};
     const auto original = read(range);
-    if (!original || !replace(range, {})) return false;
+    if (!original) return false;
+    if (linkedContains(range)) return editLinked(range, {}, {at, at}, false);
+    if (!replace(range, {})) return false;
     beforeEdit_.reset();
     record({range.start, *original, {}, {at, at}, {range.start, range.start}});
     installNearSelection({range.start, range.start});
@@ -2124,7 +2127,7 @@ bool Editor::editWrapBoundary(QKeyEvent& key) {
 bool Editor::eventFilter(QObject* target, QEvent* event) {
     if (find_ && target == control_ && event->type() == QEvent::ReadOnlyChange) find_->updateReplace();
     if (find_ && target == control_->viewport() && event->type() == QEvent::Resize) find_->align();
-    if (target == control_ && softWrap_ != SoftWrap::Off && repairSelection_ && !control_->composing()
+    if (target == control_ && (softWrap_ != SoftWrap::Off || linked_) && repairSelection_ && !control_->composing()
         && (event->type() == QEvent::KeyPress || event->type() == QEvent::InputMethod)) {
         installNearSelection(*repairSelection_);
     }
@@ -2180,6 +2183,10 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
     }
     if (target == control_ && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
         auto* key = static_cast<QKeyEvent*>(event);
+        if (linkedKey(*key, event->type() == QEvent::KeyPress)) {
+            key->accept();
+            return true;
+        }
         for (const auto& command : commands) {
             if (!key->matches(command.key)
                 || (command.key == QKeySequence::Delete && (!parked_ || parked_->anchor == parked_->caret))) continue;
@@ -2452,7 +2459,7 @@ void Editor::queueWindowRepair(Selection selected, bool followCaret) {
 void Editor::commit(int offset, int removed, int added) {
     if (installing_) return;
     const auto priorSelection = std::exchange(beforeEdit_, std::nullopt);
-    if (softWrap_ != SoftWrap::Off && repairSelection_) {
+    if ((softWrap_ != SoftWrap::Off || linked_) && repairSelection_) {
         queueWindowRepair(*repairSelection_, true);
         return;
     }
@@ -2476,6 +2483,11 @@ void Editor::commit(int offset, int removed, int added) {
         return;
     }
     if (!window_.removedCr.empty() || window_.clippedCrlf) replacement.replace(u'\n', QStringLiteral("\r\n"));
+    if (linkedContains({start, end})) {
+        const auto before = priorSelection.value_or(Selection{start, end});
+        if (!editLinked({start, end}, replacement, before, true)) queueWindowRepair(before, true);
+        return;
+    }
     const auto original = read({start, end});
     if (!original) {
         queueWindowRepair({start, start});
@@ -2580,6 +2592,11 @@ bool Editor::replaceSelectedText(QString replacement, bool cut) {
     }
     const auto original = read(range);
     if (!original || !replacement.isValidUtf16()) return false;
+    if (linkedContains(range)) {
+        if (!editLinked(range, replacement, selected, false)) return false;
+        if (cut && !original->isEmpty()) QApplication::clipboard()->setText(*original);
+        return true;
+    }
     const auto caret = range.start + std::size_t(replacement.size());
     if (*original != replacement) {
         if (!replace(range, replacement)) return false;
@@ -2680,6 +2697,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     auto base = workspaceEdit_ ? captureSource() : SourceSnapshot(nullptr, hick_editor_release);
     if (hick_editor_replace(buffer_.get(), snapshot_.get(), range.start, range.end,
                             reinterpret_cast<const uint8_t*>(utf8.constData()), utf8.size()) != HICK_EDITOR_OK) return false;
+    linked_.reset();
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_snapshot(buffer_.get()));
     if (base) {
@@ -2699,13 +2717,89 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     return true;
 }
 
+bool Editor::linkedContains(HickEditorRange range) const {
+    return linked_ && std::any_of(linked_->fields.begin(), linked_->fields.end(), [&](const auto& field) {
+        return field.index == linked_->active && field.from <= range.start && range.end <= field.to;
+    });
+}
+
+bool Editor::linkedKey(const QKeyEvent& event, bool pressed) {
+    if (!linked_ || control_->isReadOnly() || control_->composing()) return false;
+    if (event.key() == Qt::Key_Escape && event.modifiers() == Qt::NoModifier) {
+        if (pressed) linked_.reset();
+        return true;
+    }
+    const bool backward = (event.key() == Qt::Key_Tab || event.key() == Qt::Key_Backtab) && event.modifiers() == Qt::ShiftModifier;
+    if (!backward && !(event.key() == Qt::Key_Tab && event.modifiers() == Qt::NoModifier)) return false;
+    const auto current = selection();
+    if (!linkedContains({std::min(current.anchor, current.caret), std::max(current.anchor, current.caret)})) return false;
+    const HickEditorLinkedField* next = nullptr;
+    const HickEditorLinkedField* exit = nullptr;
+    for (const auto& field : linked_->fields) {
+        if (field.index == 0) exit = &field;
+        else if (backward && field.index < linked_->active && (!next || field.index > next->index)) next = &field;
+        else if (!backward && field.index > linked_->active && (!next || field.index < next->index)) next = &field;
+    }
+    if (!next && !backward) next = exit;
+    if (!next) return false;
+    if (pressed) {
+        const Selection selected{next->from, next->to};
+        linked_ = next->index ? std::make_shared<LinkedState>(LinkedState{linked_->fields, next->index}) : Linked{};
+        installNearSelection(selected);
+    }
+    return true;
+}
+
+bool Editor::editLinked(HickEditorRange range, const QString& text, Selection before, bool deferProjection) {
+    if (!linked_ || control_->isReadOnly() || !text.isValidUtf16()) return false;
+    const auto utf8 = text.toUtf8();
+    auto next = std::make_shared<LinkedState>(*linked_);
+    std::vector<HickEditorLinkedReplacement> mapped(next->fields.size());
+    std::size_t caret = 0;
+    const auto count = hick_editor_plan_linked_edit(snapshot_.get(), linked_->fields.data(), mapped.size(), linked_->active,
+        range, reinterpret_cast<const uint8_t*>(utf8.constData()), utf8.size(), next->fields.data(), mapped.data(), &caret);
+    if (!count) return false;
+    BatchEdit batch{{}, {}, before, {caret, caret}, linked_, next};
+    std::int64_t shift = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& edit = mapped[i];
+        const auto original = read({edit.from, edit.to});
+        if (!original) return false;
+        const auto inserted = text.repeated(qsizetype(edit.copies));
+        const auto start = std::size_t(std::int64_t(edit.from) + shift);
+        const auto end = start + std::size_t(inserted.size());
+        shift = std::int64_t(end) - std::int64_t(edit.to);
+        batch.forward.push_back({{edit.from, edit.to}, inserted});
+        batch.inverse.push_back({{start, end}, *original});
+    }
+    QScopedValueRollback guard(installing_, true);
+    if (!writeBatch(batch.forward, batch.after)) return false;
+    linked_ = batch.linkedAfter;
+    const auto selected = batch.after;
+    appendHistory(std::move(batch));
+    if (deferProjection) queueWindowRepair(selected, true);
+    else installNearSelection(selected);
+    return true;
+}
+
 bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::size_t caret,
-                                      const std::vector<SourceReplacement>& edits, std::size_t selected) {
+                                      const std::vector<SourceReplacement>& edits, std::size_t selected,
+                                      const std::vector<HickEditorLinkedField>& fields) {
     const auto current = workspaceCaret();
     if (!current || current->offset != caret || control_->isReadOnly() || !workspaceEdit_ ||
         !hick_editor_snapshot_matches(expected, snapshot_.get())) return false;
     const auto before = selection();
     BatchEdit batch{{}, {}, before, {selected, selected}};
+    batch.linkedBefore = linked_;
+    if (!fields.empty()) {
+        const HickEditorLinkedField* first = nullptr;
+        for (const auto& field : fields) {
+            if (field.index && (!first || field.index < first->index)) first = &field;
+        }
+        if (!first || first->to != selected) return false;
+        batch.after.anchor = first->from;
+        batch.linkedAfter = std::make_shared<LinkedState>(LinkedState{fields, first->index});
+    }
     std::int64_t delta = 0;
     std::size_t through = 0;
     for (const auto& edit : edits) {
@@ -2730,9 +2824,16 @@ bool Editor::completeWorkspaceSource(const HickEditorSnapshot* expected, std::si
         const auto at = std::size_t(std::int64_t(selected) - delta);
         if (!read({at, at})) return false;
     }
-    if (batch.forward.empty()) return reveal(selected);
+    if (batch.forward.empty()) {
+        if (batch.linkedAfter && !hick_editor_validate_linked_fields(snapshot_.get(), nullptr, 0, 0,
+            fields.data(), fields.size())) return false;
+        linked_ = batch.linkedAfter;
+        installNearSelection(batch.after);
+        return true;
+    }
     QScopedValueRollback guard(installing_, true);
-    if (!writeBatch(batch.forward, batch.after)) return false;
+    if (!writeBatch(batch.forward, batch.after, batch.linkedAfter)) return false;
+    linked_ = batch.linkedAfter;
     const auto after = batch.after;
     appendHistory(std::move(batch));
     installNearSelection(after);
@@ -2771,6 +2872,7 @@ bool Editor::replaceAll(const HickEditorSnapshot* source, const std::vector<Hick
     batch.after = {map(before.anchor), map(before.caret)};
     QScopedValueRollback guard(installing_, true);
     if (!writeBatch(batch.forward, batch.after)) return false;
+    linked_.reset();
     const auto after = batch.after;
 #ifdef HICK_EDITOR_QT_COLLABORATION
     if (!replica_)
@@ -2780,7 +2882,7 @@ bool Editor::replaceAll(const HickEditorSnapshot* source, const std::vector<Hick
     return true;
 }
 
-bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected) {
+bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& selected, const Linked& prepared) {
     QByteArray table, payload;
     for (const auto& edit : edits) {
         const auto bytes = edit.text.toUtf8();
@@ -2794,6 +2896,8 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     }
     table.append(payload);
     const auto* bytes = reinterpret_cast<const uint8_t*>(table.constData());
+    if (prepared && !hick_editor_validate_linked_fields(snapshot_.get(), bytes, table.size(), edits.size(),
+        prepared->fields.data(), prepared->fields.size())) return false;
     const auto normalizeSelection = [&] {
         if (splitsCrlf(selected.anchor)) ++selected.anchor;
         if (splitsCrlf(selected.caret)) ++selected.caret;
@@ -2895,7 +2999,9 @@ bool Editor::replay(bool backward) {
             if (!current || *current != expected[i].text) return false;
         }
         QScopedValueRollback guard(installing_, true);
-        if (!writeBatch(edits, selection)) return false;
+        const auto& restored = backward ? batch->linkedBefore : batch->linkedAfter;
+        if (!writeBatch(edits, selection, restored)) return false;
+        linked_ = restored;
         if (backward) --historyPosition_;
         else ++historyPosition_;
         installNearSelection(selection);

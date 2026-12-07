@@ -8,8 +8,20 @@ using Microsoft.Win32.SafeHandles;
 namespace Hickory.Editor;
 
 public sealed record ReplicaSourceEdit(long Start, long End, string Text);
+public readonly record struct WorkspaceLinkedField(long From, long To, long Index);
 
 internal readonly record struct SourceSpan(long Start, long End);
+
+internal sealed record LinkedState(WorkspaceLinkedField[] Fields, long Active)
+{
+    internal const int Limit = 4096;
+
+    internal bool Contains(SourceSpan range) => Fields.Any(field =>
+        field.Index == Active && field.From <= range.Start && range.End <= field.To);
+
+    internal NativeLinkedField[] NativeFields() => Fields.Select(field => new NativeLinkedField
+        { From = (nuint)field.From, To = (nuint)field.To, Index = (nuint)field.Index }).ToArray();
+}
 
 internal sealed class EditorBuffer : IDisposable
 {
@@ -94,7 +106,7 @@ internal sealed class EditorBuffer : IDisposable
             (nuint)before.End, bytes, (nuint)bytes.Length) == 0;
     }
 
-    internal bool ReplaceMany(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits, out byte[]? update)
+    internal bool ReplaceMany(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits, out byte[]? update, LinkedState? linked = null)
     {
         update = null;
         if (HasSavedPreview || !source.BelongsTo(this) || edits.Count == 0 || edits.Count > Snapshot.MatchLimit)
@@ -130,6 +142,7 @@ internal sealed class EditorBuffer : IDisposable
         var input = packed.GetBuffer();
         var length = (nuint)packed.Length;
         var count = (nuint)edits.Count;
+        if (linked is not null && !source.ValidateLinkedFields(linked, input, length, count)) return false;
         if (replica is null)
             return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
         update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
@@ -210,6 +223,36 @@ internal sealed class EditorBuffer : IDisposable
         internal long Length => checked((long)Native.hick_editor_utf16_length(Handle));
         internal long Lines => checked((long)Native.hick_editor_line_count(Handle));
         internal bool BelongsTo(EditorBuffer document) => owner == document && !Handle.IsClosed;
+
+        internal bool ValidateLinkedFields(LinkedState linked, byte[]? packed = null, nuint length = 0, nuint count = 0)
+        {
+            var fields = linked.NativeFields();
+            return Native.hick_editor_validate_linked_fields(Handle, packed, length, count, fields, (nuint)fields.Length);
+        }
+
+        internal (LinkedState Next, ReplicaSourceEdit[] Edits, WindowSelection Selection)? PlanLinkedEdit(
+            LinkedState linked, SourceSpan range, string text)
+        {
+            byte[] utf8;
+            try { utf8 = Utf8.GetBytes(text); }
+            catch (EncoderFallbackException) { return null; }
+            var fields = linked.NativeFields();
+            var next = new NativeLinkedField[fields.Length];
+            var edits = new NativeLinkedReplacement[fields.Length];
+            var bounds = new NativeRange { Start = (nuint)range.Start, End = (nuint)range.End };
+            var count = Native.hick_editor_plan_linked_edit(Handle, fields, (nuint)fields.Length, (nuint)linked.Active,
+                bounds, utf8, (nuint)utf8.Length, next, edits, out var caret);
+            if (count == 0 || count > (nuint)fields.Length) return null;
+            var replacements = new ReplicaSourceEdit[(int)count];
+            for (var index = 0; index < replacements.Length; index++)
+            {
+                var edit = edits[index];
+                var inserted = edit.Copies == 1 ? text : string.Concat(Enumerable.Repeat(text, (int)edit.Copies));
+                replacements[index] = new((long)edit.From, (long)edit.To, inserted);
+            }
+            var updated = next.Select(field => new WorkspaceLinkedField((long)field.From, (long)field.To, (long)field.Index)).ToArray();
+            return (new LinkedState(updated, linked.Active), replacements, new WindowSelection((long)caret, (long)caret));
+        }
 
         internal CodeWrapHandle? IndexCode()
         {
@@ -516,6 +559,12 @@ internal struct NativeWrapRow
     internal uint Indent;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeLinkedField { internal nuint From, To, Index; }
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeLinkedReplacement { internal nuint From, To, Copies; }
+
 internal static class Native
 {
     private const string Library = "hick_editor";
@@ -641,6 +690,16 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int hick_editor_replace_utf16_many(BufferHandle buffer,
         SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_validate_linked_fields(SnapshotHandle snapshot,
+        byte[]? packed, nuint length, nuint count, NativeLinkedField[] fields, nuint fieldCount);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint hick_editor_plan_linked_edit(SnapshotHandle snapshot, NativeLinkedField[] fields,
+        nuint fieldCount, nuint active, NativeRange range, byte[] text, nuint length,
+        [Out] NativeLinkedField[] next, [Out] NativeLinkedReplacement[] edits, out nuint caret);
 }
 internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
 {
@@ -717,7 +776,7 @@ internal sealed class EditHistory
 {
     private const int Capacity = 256;
     private sealed record Entry(long At, string Removed, string Inserted, WindowSelection Before, WindowSelection After,
-        ReplacementBatch? Batch = null);
+        ReplacementBatch? Batch = null, LinkedState? LinkedBefore = null, LinkedState? LinkedAfter = null);
     private readonly List<Entry> entries = [];
     private int position;
 
@@ -732,8 +791,9 @@ internal sealed class EditHistory
     internal void Record(long at, string removed, string inserted, WindowSelection before, WindowSelection after) =>
         Record(new Entry(at, removed, inserted, before, after));
 
-    internal void Record(ReplacementBatch batch, WindowSelection before, WindowSelection after) =>
-        Record(new Entry(0, "", "", before, after, batch));
+    internal void Record(ReplacementBatch batch, WindowSelection before, WindowSelection after,
+                         LinkedState? linkedBefore = null, LinkedState? linkedAfter = null) =>
+        Record(new Entry(0, "", "", before, after, batch, linkedBefore, linkedAfter));
 
     private void Record(Entry entry)
     {
@@ -747,10 +807,16 @@ internal sealed class EditHistory
         Replay(buffer, source, undo, out selected, out _);
 
     internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
-                         out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit)
+                         out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit) =>
+        Replay(buffer, source, undo, out selected, out edit, out _);
+
+    internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
+                         out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit,
+                         out LinkedState? linked)
     {
         selected = default;
         edit = default;
+        linked = null;
         if (!Available(undo)) return false;
         var entry = entries[undo ? position - 1 : position];
         if (entry.Batch is { } batch)
@@ -762,10 +828,12 @@ internal sealed class EditHistory
                 var span = new SourceSpan(writes[index].Start, writes[index].End);
                 if (source.Read(span) != originals[index].Text) return false;
             }
-            if (!buffer.ReplaceMany(source, writes, out _)) return false;
+            var restored = undo ? entry.LinkedBefore : entry.LinkedAfter;
+            if (!buffer.ReplaceMany(source, writes, out _, restored)) return false;
             position += undo ? -1 : 1;
             selected = undo ? entry.Before : entry.After;
             edit = (default, "", writes);
+            linked = restored;
             return true;
         }
         var expected = undo ? entry.Inserted : entry.Removed;

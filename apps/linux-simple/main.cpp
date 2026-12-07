@@ -446,12 +446,27 @@ public slots:
             !currentCaret(*pane, revision, sequence)) return false;
         pane->choicePending = false;
         const auto reading = QJsonDocument::fromJson(payload.toUtf8());
-        if (!reading.isArray()) return false;
-        return applyCaretEdits(id, *pane, reading.array(), selected);
+        if (reading.isArray()) return applyCaretEdits(id, *pane, reading.array(), selected);
+        if (!reading.isObject()) return false;
+        const auto edits = reading.object().value(QStringLiteral("edits"));
+        const auto fields = reading.object().value(QStringLiteral("fields")).toArray();
+        if (!edits.isArray() || fields.isEmpty() || fields.size() > 4096) return false;
+        std::vector<HickEditorLinkedField> linked;
+        linked.reserve(std::size_t(fields.size()));
+        for (const auto &entry : fields) {
+            const auto field = entry.toObject();
+            const auto from = field.value(QStringLiteral("from")).toInteger(-1);
+            const auto to = field.value(QStringLiteral("to")).toInteger(-1);
+            const auto index = field.value(QStringLiteral("index")).toInteger(-1);
+            if (from < 0 || to < from || index < 0) return false;
+            linked.push_back({std::size_t(from), std::size_t(to), std::size_t(index)});
+        }
+        return applyCaretEdits(id, *pane, edits.toArray(), selected, {}, linked);
     }
 
 private:
-    bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {})
+    bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {},
+                         const std::vector<HickEditorLinkedField> &fields = {})
     {
         if (selected < 0 || batch.size() > 10'000) return false;
         std::vector<hick_editor::Editor::SourceReplacement> edits;
@@ -465,7 +480,7 @@ private:
             edits.push_back({{std::size_t(from), std::size_t(to)}, text.toString()});
         }
         const auto accepted = pane.editor->completeWorkspaceSource(pane.delivered.get(), *pane.languageCaret,
-            edits, std::size_t(selected));
+            edits, std::size_t(selected), fields);
         if (accepted) {
             if (!typed.isEmpty() && !edits.empty()) pane.batchContinuation = std::make_pair(pane.revision, typed);
             dismissCaret(id, pane);

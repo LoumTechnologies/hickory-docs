@@ -4335,7 +4335,8 @@ function attachDesktopCaretLanguage(
         });
         if (!current() || !readSource()?.writable) return;
         const draft = planDesktopCompletion(uri, file.path, resolved, { text, writable: true }, from, caret, completionExpansion(resolved), insert);
-        apply(id, revision, sequence, JSON.stringify(draft.edits), draft.caret, accepted => {
+        const payload = draft.fields ? { edits: draft.edits, fields: draft.fields } : draft.edits;
+        apply(id, revision, sequence, JSON.stringify(payload), draft.caret, accepted => {
           if (!accepted && current()) buffer.setCompletionNotice("The source or caret changed. Request completions again.");
         });
       } catch (error) {

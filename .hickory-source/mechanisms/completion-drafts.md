@@ -30,7 +30,7 @@ can type the character without losing or delaying that input.
 import {planWorkspaceEdit,sourceChangeOffset,type ChangePlan,type SourceReplacement,type SourceSnapshot} from './ChangePlan';
 import {semanticPath} from './Intelligence';
 import type {SnippetField} from './SnippetExpansion';
-import type {SnippetSession} from './SnippetSession';
+import {beginSnippet,type SnippetSession} from './SnippetSession';
 import {beginParallelSnippet,rebaseParallelSnippet,type ParallelSnippet} from './ParallelSnippet';
 import {utf16ToPosition} from '../lsp/positions';
 export interface CompletionExpansion {text:string;selection?:{from:number;to:number};fields?:SnippetField[]}
@@ -89,11 +89,21 @@ export function planDesktopCompletion(uri: string, path: string, item: unknown, 
   const draft = planCompletion(uri, item, snapshot, from, caret, expansion, insert, punctuation);
   if (draft.path !== path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret)
     throw Error("Completion no longer matches the caret.");
-  if (draft.fields.some(field => field.index > 0) || draft.selection.from !== draft.selection.to)
-    throw Error("Linked completion fields are unavailable in this editor.");
   const patch = draft.plan.patches[0];
-  const selected = draft.selection.to;
   const after = patch?.after ?? snapshot.text;
+  if (draft.fields.some(field => field.index > 0)) {
+    if (draft.fields.some(field => field.transform || field.parent != null))
+      throw Error("This desktop editor cannot link nested or computed fields.");
+    const session = beginSnippet(after, draft.fields);
+    const first = session?.fields.find(field => field.id === session.current);
+    if (!session || !first) throw Error("The linked completion fields are invalid.");
+    const fields = session.fields.map(({ from, to, index }) => ({ from, to, index })).sort((left, right) => left.from - right.from);
+    if (fields.some((field, ordinal) => ordinal > 0 && fields[ordinal - 1].to > field.from))
+      throw Error("The linked completion fields overlap.");
+    return { edits: patch?.edits ?? [], caret: first.to, typed: "", fields };
+  }
+  if (draft.selection.from !== draft.selection.to) throw Error("The completion selection requires a linked field.");
+  const selected = draft.selection.to;
   return { edits: patch?.edits ?? [], caret: selected, typed: punctuation && after.endsWith(punctuation, selected) ? punctuation : "" };
 }
 
@@ -1154,6 +1164,20 @@ it('keeps punctuation already in a native completion and only retriggers after t
     { text: 'book.ch\n', writable: true }, 5, 7, undefined, true, '(')).toEqual({
     edits: [{ from: 5, to: 7, text: 'checkout(' }], caret: 14, typed: '(',
   });
+});
+
+it('passes flat mirrors and the first editable field to the native draft', () => {
+  const item = { label: 'value', insertTextFormat: 2, insertText: 'value(${1:arg}, $1)$0' };
+  const result = planDesktopCompletion('hick:///a.py', 'a.py', item, { text: 'va\n', writable: true }, 0, 2, {
+    text: 'value(arg, arg)', selection: { from: 6, to: 9 }, fields: [
+      { index: 1, from: 6, to: 9, id: 0, choices: [] },
+      { index: 1, from: 11, to: 14, id: 1, choices: [] },
+      { index: 0, from: 15, to: 15, id: 2, choices: [] },
+    ],
+  }, true);
+  expect(result).toEqual({ edits: [{ from: 0, to: 2, text: 'value(arg, arg)' }], caret: 9, typed: '', fields: [
+    { from: 6, to: 9, index: 1 }, { from: 11, to: 14, index: 1 }, { from: 15, to: 15, index: 0 },
+  ] });
 });
 </ui:copy>
 
