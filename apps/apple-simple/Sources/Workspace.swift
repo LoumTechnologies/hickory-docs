@@ -137,6 +137,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var renderOccurrences: (([NativeOccurrence]) -> Void)?
     #if os(iOS)
     @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
+    @ObservationIgnored var mobileCompletionKeyAvailable: (() -> Bool)?
     @ObservationIgnored var mobileCompletionInput: ((String, NSRange) -> String?)?
     @ObservationIgnored var mobileCompletionInputOwner: UUID?
     var mobileCompletionRequest = UUID()
@@ -396,8 +397,8 @@ struct StartupSourceObservation {
     @ObservationIgnored var inspectCoverage:((Int)->Void)?
     @ObservationIgnored var testIndex:SourceTestIndex?
     @ObservationIgnored var inspectTests:((Int)->Void)?
-    #if os(macOS)
     @ObservationIgnored var showCaretCompletions: (() -> Bool)?
+    #if os(macOS)
     @ObservationIgnored var showCaretSignature: (() -> Bool)?
     @ObservationIgnored var caretLanguageChanged: (() -> Void)?
     @ObservationIgnored var hasSourceKeyboardFocus: (() -> Bool)?

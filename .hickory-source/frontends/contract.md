@@ -5836,6 +5836,28 @@ Replay with `--mac-routed` and `--mac-rust-routed`; see
 `target/issue137-mac-routed-receipt.log` and
 `target/issue137-mac-rust-routed-receipt.log`.
 
+### Completion routing in the mounted iOS editors
+
+The UIKit and Rust-backed UIKit editors each passed all 40 controlled
+provider cases on an iPhone simulator. Each of the 32 typed trigger cases
+accepted a completion with Tab. Eight explicit cases opened Show Completions
+from Edit and accepted with Return. The mounted responder supplied and ran
+the key command. Undo
+restored the exact prefix and caret, and Redo restored the accepted source
+and caret. The editor stayed focused with the same viewport and scroll
+position. The saved files retained their original bytes.
+
+C accepted `priceCents` after `->` at UTF-16 offset 92. C++ accepted `cents`
+after `::` at 71. SCSS accepted `$accent` at 38 and the shell accepted
+`$HOME` at 20. The wire trace confirmed the provider and document URI for
+every case, including `README.md`. Replay with `scripts/test-ios-parity.py`
+and `--workflow routed-completions`. Add `--rust-editor` for the Rust-backed
+editor. The receipts are in
+`target/issue137-ios-routed-stock/routed-completions-receipt.json` and
+`target/issue137-ios-routed-rust/routed-completions-receipt.json`. The replay
+exercises the mounted commands and controlled providers. Physical keyboard
+and assistive technology behavior still need separate evidence.
+
 ### Inline reading in the Rust-backed browser
 
 Rust-backed Simple Browser displays semantic colours and source-bound

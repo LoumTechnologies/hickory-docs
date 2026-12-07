@@ -1483,6 +1483,8 @@ private final class SimpleTextView: UITextView {
     override var undoManager:UndoManager? {sourceUndoManager}
     var snippetActive:(()->Bool)?
     var snippetCommand:((Int)->Bool)?
+    var completionKeyAvailable: (() -> Bool)?
+    var handleCompletionKey: ((String) -> Bool)?
     var linkAtCaret: (() -> InlineLink?)?
     var openLink: ((InlineLink) -> Bool)?
     // UIKit retains native input and composition; hardware arrows only change selection.
@@ -1504,7 +1506,14 @@ private final class SimpleTextView: UITextView {
             command.discoverabilityTitle = "Open Link"
             commands.append(command)
         }
-        if snippetActive?()==true {
+        if completionKeyAvailable?() == true, submitMessage == nil {
+            for input in ["\t", "\r"] {
+                let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(insertCompletionKey(_:)))
+                command.discoverabilityTitle = "Accept completion"
+                command.wantsPriorityOverSystemBehavior = true
+                commands.append(command)
+            }
+        } else if snippetActive?()==true {
             for (input,flags) in [("\t",UIKeyModifierFlags()),("\t",.shift),(UIKeyCommand.inputEscape,UIKeyModifierFlags())] {
                 let command=UIKeyCommand(input:input,modifierFlags:flags,action:#selector(navigateTemplate(_:)));command.wantsPriorityOverSystemBehavior=true;commands.append(command)
             }
@@ -1530,6 +1539,11 @@ private final class SimpleTextView: UITextView {
         _ = openLink?(link)
     }
     @objc private func navigateTemplate(_ command:UIKeyCommand){guard markedTextRange==nil else{return};_ = snippetCommand?(command.input==UIKeyCommand.inputEscape ? 0:command.modifierFlags.contains(.shift) ? -1:1)}
+    @objc private func insertCompletionKey(_ command: UIKeyCommand) {
+        guard markedTextRange == nil else { return }
+        let text = command.input == "\r" ? "\n" : "\t"
+        if handleCompletionKey?(text) != true { insertText(text) }
+    }
     @objc private func moveIdentifier(_ command: UIKeyCommand) {
         guard markedTextRange == nil else { return }
         let key = command.modifierFlags.contains(.control) ? "editor.controlArrow" : "editor.altArrow"
@@ -2921,6 +2935,8 @@ import UIKit
             return self.buffer.followInlineLink(link)
         }
         text.snippetActive={ [weak self] in self?.buffer.snippets.isActive == true }
+        text.completionKeyAvailable = { [weak buffer] in buffer?.mobileCompletionKeyAvailable?() == true }
+        text.handleCompletionKey = { [weak buffer] input in buffer?.acceptMobileCompletionKey(input) == true }
         text.snippetCommand={ [weak self] direction in guard let self else{return false};return direction==0 ? self.buffer.snippets.finish():self.buffer.snippets.move(direction) }
 
         buffer.navigate = { [weak self] fraction in
@@ -5336,6 +5352,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
         surface.didLayoutViewport = { [weak self] in self?.measure() }
         surface.prepareSourceInput = { [weak buffer] range, text in buffer?.mobileCompletionInput?(text, range) }
+        surface.completionKeyAvailable = { [weak buffer] in buffer?.mobileCompletionKeyAvailable?() == true }
+        surface.handleCompletionKey = { [weak buffer] input in buffer?.acceptMobileCompletionKey(input) == true }
         surface.handleCommittedSourceInput = { [weak self] range, text, selection in
             guard let self, let buffer = self.buffer, self.canEdit, let snippet = buffer.snippets.active else { return false }
             let caret = selection.length == 0 ? selection.location : nil
@@ -6127,14 +6145,24 @@ struct NativeFindPanel: View {
 }
 
 #if os(iOS)
+private extension DocumentBuffer {
+    // UIKeyInput can bypass the delegate when a key command inserts text.
+    // Offer the key directly while the popup still owns this caret.
+    func acceptMobileCompletionKey(_ key: String) -> Bool {
+        guard mobileCompletionKeyAvailable?() == true else { return false }
+        return mobileCompletionInput?(key, selection) == ""
+    }
+}
+
 private struct MobileCaretLanguage: View {
     let buffer: DocumentBuffer
+    let acceptsCompletionKeys: Bool
     @State private var previous: Capture?
     @State private var offers: [NativeCompletion] = []
     @State private var hint: NativeParameterHint?
     @State private var shown: Context?
     @State private var inputOwner = UUID()
-    @State private var heldPunctuation: (id: UUID, item: NativeCompletion, character: String)?
+    @State private var heldInput: (id: UUID, item: NativeCompletion, text: String)?
 
     private struct Context: Equatable {
         let revision: UUID
@@ -6158,30 +6186,40 @@ private struct MobileCaretLanguage: View {
             buffer.sourceEditorState?()?.composing != true
     }
 
+    private var activeOffer: NativeCompletion? {
+        guard shown == context, let item = offers.first, canRestore(item),
+              buffer.selection.length == 0, buffer.multiRanges.count < 2,
+              buffer.mobileCaretFrame?() != nil else { return nil }
+        return item
+    }
+
     // An empty replacement consumes the input while the guarded provider
     // plan resolves. A second insertion at the same caret takes over.
     private func prepareInput(_ text: String, _ range: NSRange) -> String? {
         guard !text.isEmpty, range.length == 0, range == buffer.selection, buffer.multiRanges.count < 2,
               buffer.mobileCaretFrame?() != nil, let language = buffer.language else { return nil }
-        if let held = heldPunctuation {
-            heldPunctuation = nil
+        if let held = heldInput {
+            heldInput = nil
             language.cancelCompletion()
-            if canRestore(held.item) { return held.character + text }
+            if canRestore(held.item) { return held.text + text }
         }
-        guard shown == context, let item = offers.first, canRestore(item),
-              text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first,
-              CharacterSet.punctuationCharacters.contains(scalar) || CharacterSet.symbols.contains(scalar),
-              (item.original?["commitCharacters"] as? [String])?.contains(text) == true else { return nil }
+        guard let item = activeOffer else { return nil }
+        let completionKey = acceptsCompletionKeys && (text == "\t" || text == "\n" || text == "\r")
+        let commitPunctuation = text.unicodeScalars.count == 1 && text.unicodeScalars.first.map {
+            CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
+        } == true && (item.original?["commitCharacters"] as? [String])?.contains(text) == true
+        guard completionKey || commitPunctuation else { return nil }
         let id = UUID()
-        heldPunctuation = (id, item, text)
+        heldInput = (id, item, text)
         offers = []
         Task {
             await Task.yield()
-            guard heldPunctuation?.id == id else { return }
-            let applied = await language.accept(item, insertAtCaret: true, punctuation: text)
-            guard heldPunctuation?.id == id else { return }
-            heldPunctuation = nil
-            if applied, language.completionTriggers.contains(text) || text == "." {
+            guard heldInput?.id == id else { return }
+            let applied = await language.accept(item, insertAtCaret: text != "\t",
+                                                punctuation: completionKey ? nil : text)
+            guard heldInput?.id == id else { return }
+            heldInput = nil
+            if applied, !completionKey, language.completionTriggers.contains(text) || text == "." {
                 buffer.mobileCompletionRequest = UUID()
             } else if !applied, canRestore(item) {
                 let edit = NativeSourceEdit(range: range, text: text)
@@ -6232,16 +6270,26 @@ private struct MobileCaretLanguage: View {
         }
         .onAppear {
             buffer.mobileCompletionInputOwner = inputOwner
+            buffer.mobileCompletionKeyAvailable = { acceptsCompletionKeys && activeOffer != nil }
             buffer.mobileCompletionInput = prepareInput
+            buffer.showCaretCompletions = {
+                guard buffer.language != nil, !buffer.readOnly, !buffer.saving,
+                      !buffer.resourceDeleted, buffer.sourceEditorState?()?.composing == false else { return false }
+                buffer.focusSource?()
+                buffer.mobileCompletionRequest = UUID()
+                return true
+            }
         }
         .onDisappear {
-            if heldPunctuation != nil {
-                heldPunctuation = nil
+            if heldInput != nil {
+                heldInput = nil
                 buffer.language?.cancelCompletion()
             }
             if buffer.mobileCompletionInputOwner == inputOwner {
                 buffer.mobileCompletionInputOwner = nil
+                buffer.mobileCompletionKeyAvailable = nil
                 buffer.mobileCompletionInput = nil
+                buffer.showCaretCompletions = nil
             }
         }
         .task(id: key) {
@@ -6268,7 +6316,9 @@ private struct MobileCaretLanguage: View {
                 }.value
             }
             guard !Task.isCancelled, context == key else { return }
-            let trigger = typed.flatMap { language.completionTriggers.contains($0) || $0 == "." ? $0 : nil }
+            let trigger = typed?.unicodeScalars.last.map(String.init).flatMap {
+                language.completionTriggers.contains($0) || $0 == "." ? $0 : nil
+            }
             let identifier = typed?.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" } == true
             guard explicit || trigger != nil || identifier, !buffer.snippets.isActive else { return }
             let result = await language.complete(atCaret: true, trigger: trigger)
@@ -6495,7 +6545,9 @@ struct LanguageEditor: View {
                 }.allowsHitTesting(false).clipped()
             }
             #if os(iOS)
-            .overlay { MobileCaretLanguage(buffer: buffer).id(buffer.id) }
+            .overlay {
+                MobileCaretLanguage(buffer: buffer, acceptsCompletionKeys: submitMessage == nil).id(buffer.id)
+            }
             #endif
             GeometryReader { geometry in
                 Canvas { context, size in
@@ -6574,8 +6626,7 @@ struct LanguageEditor: View {
                             #if os(iOS)
                             Button("Show completions at caret") {
                                 language.showingSuggestions = false
-                                buffer.focusSource?()
-                                buffer.mobileCompletionRequest = UUID()
+                                _ = buffer.showCaretCompletions?()
                             }
                             #endif
                             Button("Next occurrence") { _ = language.moveOccurrence(forward: true) }

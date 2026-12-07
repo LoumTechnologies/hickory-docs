@@ -4911,6 +4911,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     /// Let the host handle a committed caret gesture after admission and before native insertion.
     public var prepareSourceInput: ((NSRange, String) -> String?)?
+    public var completionKeyAvailable: (() -> Bool)?
+    public var handleCompletionKey: ((String) -> Bool)?
     /// Called after native and marked input settle, while the retained source
     /// still holds the bytes that preceded the edit.
     public var handleCommittedSourceInput: ((NSRange, String, NSRange) -> Bool)?
@@ -6325,7 +6327,17 @@ private final class RustEditorTextView: UITextView {
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        guard !hasMarkedInput, surface?.fieldCommandsAvailable?() == true else { return super.keyCommands }
+        guard !hasMarkedInput else { return super.keyCommands }
+        if surface?.completionKeyAvailable?() == true {
+            let commands = ["\t", "\r"].map { input in
+                let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(insertCompletionKey(_:)))
+                command.discoverabilityTitle = "Accept completion"
+                command.wantsPriorityOverSystemBehavior = true
+                return command
+            }
+            return commands + (super.keyCommands ?? [])
+        }
+        guard surface?.fieldCommandsAvailable?() == true else { return super.keyCommands }
         let commands = [
             UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(nextField)),
             UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(previousField)),
@@ -6333,6 +6345,12 @@ private final class RustEditorTextView: UITextView {
         ]
         for command in commands { command.wantsPriorityOverSystemBehavior = true }
         return commands + (super.keyCommands ?? [])
+    }
+
+    @objc private func insertCompletionKey(_ command: UIKeyCommand) {
+        guard !hasMarkedInput else { return }
+        let text = command.input == "\r" ? "\n" : "\t"
+        if surface?.handleCompletionKey?(text) != true { insertText(text) }
     }
 
     @objc private func nextField() { if surface?.handleFieldCommand?(.next) != true { insertText("\t") } }

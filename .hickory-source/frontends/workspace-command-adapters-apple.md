@@ -24,12 +24,18 @@ The mounted editor keeps its primary range while the workspace records the
 rest. Expand resolves the roster together and combines overlapping ranges.
 Shrink restores the entire previous roster, even after that combination.
 
+Show Completions uses the mounted caret handler on both Apple platforms.
+The shared descriptor keeps the existing macOS shortcut customization entry
+and puts the command in the iOS Edit menu.
+
 <ui:copy id="simple-workspace-command-adapters-apple">
 import Foundation
 
+private let appleCompletionCommand = CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable")
+
 #if os(macOS)
 let macEditorCommandDescriptors = [
-    CommandDescriptor(id: "editor.complete", label: "Show Completions", group: "Edit", requires: "writable"),
+    appleCompletionCommand,
     CommandDescriptor(id: "editor.signature", label: "Show Parameter Hints", group: "Edit", requires: "editor"),
     CommandDescriptor(id: "editor.insertElement", label: "Insert element…", group: "Edit", requires: "writable"),
     CommandDescriptor(id: "shell.fileSearch", label: "Go to File…", group: "Edit", requires: "always"),
@@ -292,9 +298,9 @@ extension Workspace {
             handlers["file.newProject"] = { self.showProviderProject = true }
         }
         var descriptors = SimpleCommandCatalog.descriptors
+        handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }
         #if os(macOS)
         descriptors.insert(contentsOf: macEditorCommandDescriptors, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
-        handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }
         handlers["editor.signature"] = { _ = self.currentBuffer?.showCaretSignature?() }
         handlers["editor.insertElement"] = { self.currentBuffer?.openElementForm() }
         handlers["shell.fileSearch"] = { self.openEverywhere(scope: "file") }
@@ -308,6 +314,8 @@ extension Workspace {
         for step in ["continue", "over", "in", "out"] {
             handlers["debug." + step] = { self.debugger?.step(step) }
         }
+        #else
+        descriptors.insert(appleCompletionCommand, at: descriptors.firstIndex(where: { $0.id == "editor.tools" }) ?? descriptors.endIndex)
         #endif
         handlers.merge(ui){_,new in new}
         let commands = workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers,descriptors:descriptors)

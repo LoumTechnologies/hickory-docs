@@ -380,6 +380,117 @@ import WebKit
     }
 }
 
+// Reuse the browser and macOS provider profiles in a mounted iOS workspace.
+// Ask the responder for its active key command and send that command through
+// UIKit. The provider receipt separately proves which child owned the offer.
+extension UIKitParityAcceptanceTests {
+    private struct RoutedCompletionCase: Decodable {
+        let path: String
+        let source: String
+        let label: String
+        let prefix: String
+        let trigger: String
+        let anchor: Int
+    }
+
+    func testMountedRoutedCompletionKeys() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let profiles = try XCTUnwrap(environment["HICKORY_IOS_ROUTED_PROFILES"])
+        let cases = try JSONDecoder().decode([String: RoutedCompletionCase].self, from: Data(profiles.utf8))
+        let first = try XCTUnwrap(cases.keys.sorted().first.flatMap { cases[$0] })
+        let rust = environment["HICKORY_IOS_ROUTED_RUST"] == "1"
+        let mounted = try await MountedIOSWorkspace(marker: ".hickory-routed-completion-fixture",
+                                                    expected: "owned-routed-completion-v1\n", path: first.path)
+        defer { mounted.close() }
+        let engine = try XCTUnwrap(mounted.workspace.engine)
+        for language in cases.keys.sorted() {
+            let fixture = try XCTUnwrap(cases[language])
+            let file = try XCTUnwrap(MountedIOSWorkspace.file(fixture.path, in: mounted.workspace.rootFiles))
+            let buffer = try await mounted.workspace.loadBuffer(file)
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            buffer.usesMobileRustEditor = rust
+            #else
+            XCTAssertFalse(rust, "The Rust-backed iOS editor was not built.")
+            #endif
+            XCTAssertEqual(buffer.text, fixture.source, language)
+            mounted.workspace.showSource(file.path)
+            let editor = try await mounted.editor(buffer)
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            XCTAssertEqual(buffer.mobileRustEditor?.surface.editor === editor, rust, language)
+            #endif
+            XCTAssertTrue(editor.becomeFirstResponder(), language)
+            let service = try XCTUnwrap(buffer.language, language)
+            try await mounted.wait(language + " provider or input did not attach") {
+                !service.completionTriggers.isEmpty && buffer.mobileCompletionKeyAvailable != nil &&
+                    buffer.mobileCaretFrame?() != nil
+            }
+            let identity = try XCTUnwrap(buffer.sourceEditorState?()?.identity)
+            let from = fixture.anchor - fixture.trigger.utf16.count
+            let end = fixture.anchor + fixture.label.utf16.count
+            let replacement = NSRange(location: from, length: end - from)
+            XCTAssertTrue(buffer.applySourceEdits?([NativeSourceEdit(range: replacement, text: "")], fixture.source) == true)
+            let startCaret = NSRange(location: from, length: 0)
+            XCTAssertTrue(buffer.selectSourceRange?(startCaret, buffer.text) == true)
+            try await mounted.wait(language + " seed selection did not reach the editor") {
+                buffer.sourceEditorState?()?.selection == startCaret
+            }
+            // Let SwiftUI retain the collapsed initial input as its prior revision.
+            try await Task.sleep(for: .milliseconds(85))
+            if !fixture.trigger.isEmpty {
+                editor.insertText(fixture.trigger)
+                try await mounted.wait(language + " trigger did not open the popup") {
+                    buffer.mobileCompletionKeyAvailable?() == true
+                }
+            }
+            editor.insertText(fixture.prefix)
+            if fixture.trigger.isEmpty { try mounted.command("editor.complete") }
+            let typed = (fixture.source as NSString).replacingCharacters(
+                in: NSRange(location: fixture.anchor, length: fixture.label.utf16.count), with: fixture.prefix)
+            let prefixCaret = NSRange(location: fixture.anchor + fixture.prefix.utf16.count, length: 0)
+            try await mounted.wait(language + " popup did not update for the exact prefix") {
+                buffer.text == typed && buffer.sourceEditorState?()?.selection == prefixCaret &&
+                    buffer.mobileCompletionKeyAvailable?() == true
+            }
+            let frame = editor.frame, scroll = editor.contentOffset
+            let input = fixture.trigger.isEmpty ? "\r" : "\t"
+            let key = try XCTUnwrap(editor.keyCommands?.first {
+                $0.input == input && $0.discoverabilityTitle == "Accept completion" && $0.modifierFlags.isEmpty
+            }, language)
+            XCTAssertTrue(key.wantsPriorityOverSystemBehavior, language)
+            _ = editor.perform(key.action, with: key)
+            let acceptedCaret = NSRange(location: end, length: 0)
+            do {
+                try await mounted.wait(language + " native key did not accept its offer") {
+                    buffer.text == fixture.source && buffer.sourceEditorState?()?.selection == acceptedCaret
+                }
+            } catch {
+                XCTFail("\(language) after key: \(String(reflecting: buffer.text)) · \(service.completionNotice)")
+                throw error
+            }
+            XCTAssertTrue(buffer.undoSource?() == true, language)
+            XCTAssertEqual(buffer.text, typed, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret, language)
+            XCTAssertTrue(buffer.redoSource?() == true, language)
+            XCTAssertEqual(buffer.text, fixture.source, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, acceptedCaret, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity, language)
+            XCTAssertEqual(editor.frame, frame, language)
+            XCTAssertEqual(editor.contentOffset, scroll, language)
+            XCTAssertTrue(editor.isFirstResponder, language)
+            let saved = try await engine.file(file)
+            XCTAssertEqual(saved.content, fixture.source, language)
+            XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
+            let evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
+                "rust": rust, "typed": typed, "accepted": buffer.text, "selection": [end, end],
+                "screen": [frame.width, frame.height], "scroll": [scroll.x, scroll.y]]
+            let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
+            NSLog("HickoryUIKitParity routed-completion %@", String(decoding: bytes, as: UTF8.self))
+            mounted.workspace.close(nativeSourceTab(file.path))
+        }
+        NSLog("HickoryUIKitParity routed-completions-passed")
+    }
+}
+
 // Use the hosted workspace and its normal Edit commands on both iOS editor
 // variants. The controlled response isolates mounting and range adoption
 // from the parser, which has its own engine and coordinate witnesses.

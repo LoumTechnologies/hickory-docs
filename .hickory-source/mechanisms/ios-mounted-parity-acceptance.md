@@ -413,6 +413,117 @@ import WebKit
     }
 }
 
+// Reuse the browser and macOS provider profiles in a mounted iOS workspace.
+// Ask the responder for its active key command and send that command through
+// UIKit. The provider receipt separately proves which child owned the offer.
+extension UIKitParityAcceptanceTests {
+    private struct RoutedCompletionCase: Decodable {
+        let path: String
+        let source: String
+        let label: String
+        let prefix: String
+        let trigger: String
+        let anchor: Int
+    }
+
+    func testMountedRoutedCompletionKeys() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let profiles = try XCTUnwrap(environment["HICKORY_IOS_ROUTED_PROFILES"])
+        let cases = try JSONDecoder().decode([String: RoutedCompletionCase].self, from: Data(profiles.utf8))
+        let first = try XCTUnwrap(cases.keys.sorted().first.flatMap { cases[$0] })
+        let rust = environment["HICKORY_IOS_ROUTED_RUST"] == "1"
+        let mounted = try await MountedIOSWorkspace(marker: ".hickory-routed-completion-fixture",
+                                                    expected: "owned-routed-completion-v1\n", path: first.path)
+        defer { mounted.close() }
+        let engine = try XCTUnwrap(mounted.workspace.engine)
+        for language in cases.keys.sorted() {
+            let fixture = try XCTUnwrap(cases[language])
+            let file = try XCTUnwrap(MountedIOSWorkspace.file(fixture.path, in: mounted.workspace.rootFiles))
+            let buffer = try await mounted.workspace.loadBuffer(file)
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            buffer.usesMobileRustEditor = rust
+            #else
+            XCTAssertFalse(rust, "The Rust-backed iOS editor was not built.")
+            #endif
+            XCTAssertEqual(buffer.text, fixture.source, language)
+            mounted.workspace.showSource(file.path)
+            let editor = try await mounted.editor(buffer)
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            XCTAssertEqual(buffer.mobileRustEditor?.surface.editor === editor, rust, language)
+            #endif
+            XCTAssertTrue(editor.becomeFirstResponder(), language)
+            let service = try XCTUnwrap(buffer.language, language)
+            try await mounted.wait(language + " provider or input did not attach") {
+                !service.completionTriggers.isEmpty && buffer.mobileCompletionKeyAvailable != nil &&
+                    buffer.mobileCaretFrame?() != nil
+            }
+            let identity = try XCTUnwrap(buffer.sourceEditorState?()?.identity)
+            let from = fixture.anchor - fixture.trigger.utf16.count
+            let end = fixture.anchor + fixture.label.utf16.count
+            let replacement = NSRange(location: from, length: end - from)
+            XCTAssertTrue(buffer.applySourceEdits?([NativeSourceEdit(range: replacement, text: "")], fixture.source) == true)
+            let startCaret = NSRange(location: from, length: 0)
+            XCTAssertTrue(buffer.selectSourceRange?(startCaret, buffer.text) == true)
+            try await mounted.wait(language + " seed selection did not reach the editor") {
+                buffer.sourceEditorState?()?.selection == startCaret
+            }
+            // Let SwiftUI retain the collapsed initial input as its prior revision.
+            try await Task.sleep(for: .milliseconds(85))
+            if !fixture.trigger.isEmpty {
+                editor.insertText(fixture.trigger)
+                try await mounted.wait(language + " trigger did not open the popup") {
+                    buffer.mobileCompletionKeyAvailable?() == true
+                }
+            }
+            editor.insertText(fixture.prefix)
+            if fixture.trigger.isEmpty { try mounted.command("editor.complete") }
+            let typed = (fixture.source as NSString).replacingCharacters(
+                in: NSRange(location: fixture.anchor, length: fixture.label.utf16.count), with: fixture.prefix)
+            let prefixCaret = NSRange(location: fixture.anchor + fixture.prefix.utf16.count, length: 0)
+            try await mounted.wait(language + " popup did not update for the exact prefix") {
+                buffer.text == typed && buffer.sourceEditorState?()?.selection == prefixCaret &&
+                    buffer.mobileCompletionKeyAvailable?() == true
+            }
+            let frame = editor.frame, scroll = editor.contentOffset
+            let input = fixture.trigger.isEmpty ? "\r" : "\t"
+            let key = try XCTUnwrap(editor.keyCommands?.first {
+                $0.input == input && $0.discoverabilityTitle == "Accept completion" && $0.modifierFlags.isEmpty
+            }, language)
+            XCTAssertTrue(key.wantsPriorityOverSystemBehavior, language)
+            _ = editor.perform(key.action, with: key)
+            let acceptedCaret = NSRange(location: end, length: 0)
+            do {
+                try await mounted.wait(language + " native key did not accept its offer") {
+                    buffer.text == fixture.source && buffer.sourceEditorState?()?.selection == acceptedCaret
+                }
+            } catch {
+                XCTFail("\(language) after key: \(String(reflecting: buffer.text)) · \(service.completionNotice)")
+                throw error
+            }
+            XCTAssertTrue(buffer.undoSource?() == true, language)
+            XCTAssertEqual(buffer.text, typed, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, prefixCaret, language)
+            XCTAssertTrue(buffer.redoSource?() == true, language)
+            XCTAssertEqual(buffer.text, fixture.source, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.selection, acceptedCaret, language)
+            XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity, language)
+            XCTAssertEqual(editor.frame, frame, language)
+            XCTAssertEqual(editor.contentOffset, scroll, language)
+            XCTAssertTrue(editor.isFirstResponder, language)
+            let saved = try await engine.file(file)
+            XCTAssertEqual(saved.content, fixture.source, language)
+            XCTAssertFalse(editor.keyCommands?.contains { $0.discoverabilityTitle == "Accept completion" } == true)
+            let evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
+                "rust": rust, "typed": typed, "accepted": buffer.text, "selection": [end, end],
+                "screen": [frame.width, frame.height], "scroll": [scroll.x, scroll.y]]
+            let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
+            NSLog("HickoryUIKitParity routed-completion %@", String(decoding: bytes, as: UTF8.self))
+            mounted.workspace.close(nativeSourceTab(file.path))
+        }
+        NSLog("HickoryUIKitParity routed-completions-passed")
+    }
+}
+
 // Use the hosted workspace and its normal Edit commands on both iOS editor
 // variants. The controlled response isolates mounting and range adoption
 // from the parser, which has its own engine and coordinate witnesses.
@@ -4263,6 +4374,13 @@ It verifies the publication and inverse inside the mounted test and checks the
 restored authored namespace on the host. Pass a new `--receipt-dir` to retain
 this run without replacing an earlier result.
 
+The `routed-completions` case loads the shared language profiles and watches
+the routed child while the mounted iOS editor accepts through its Tab or
+Return key command. Use the current engine via `HICKORY_SIMPLE_TEST_ENGINE`.
+Add `--rust-editor` for the Rust-backed editor build, which keeps separate
+simulator build products. The receipt records each child, exact draft,
+caret, viewport and restored history.
+
 The `startup` case starts a controlled Python LSP child in the private fixture.
 It waits for an explicit test-only loopback gate after the editor has recorded
 its selection and scroll with UIKit's keyboard dismissed, then pairs the current
@@ -4378,6 +4496,7 @@ LIVE_STARTUP_AUTHORITY = {'startup-authority-live', 'startup-authority-live-retr
 RECORDED_CONSTRUCTION_SIDES = {'recorded-construction': 'assistant', 'recorded-construction-user': 'user'}
 RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-assistant': 'assistant'}
 WORKFLOWS = {
+    'routed-completions': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
@@ -4997,6 +5116,17 @@ def collect_coverage_fixture(origin, case='test_app.py::test_reading'):
 
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None):
     workspace.mkdir()
+    if workflow == 'routed-completions':
+        routed = load_script('test-source-completion-browser')
+        cases, servers, _ = routed.routed_fixtures(workspace, workspace.parent)
+        files = {case['path']: case['source'] for case in cases.values()}
+        files.update({
+            '.hick-lsp.json': json.dumps({'servers': servers}),
+            '.hickory-routed-completion-fixture': 'owned-routed-completion-v1\n',
+        })
+        for name, source in files.items():
+            (workspace/name).write_bytes(source.encode())
+        return files, None
     if workflow == 'specification-evidence':
         files = retained_coverage_files()
         (workspace/'.venv').symlink_to(python_env.resolve(),target_is_directory=True)
@@ -5150,7 +5280,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
     return files, sentinel
 
 def run_workflow(workflow, device, seed, temporary_device, candidate, derived, destination,
-                 python_env, slow_debug, receipt, recorded_fixtures=None):
+                 python_env, slow_debug, receipt, recorded_fixtures=None, rust_editor=False):
     fixture = load_script('test-simple-browser')
     method, markers = WORKFLOWS[workflow]
     taps = workflow_target(workflow) == RECORDED_RUN_TARGET
@@ -5197,6 +5327,9 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'routed-completions':
+            metadata['HICKORY_IOS_ROUTED_PROFILES'] = (folder/'routes.json').read_text()
+            metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow == 'specification-freshness':
             metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
         if workflow == 'specification-hickory':
@@ -5350,6 +5483,19 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     'asserted_milestones': markers, 'keyboard_input_verified': False,
                     'physical_input_verified': False, 'accessibility_verified': False,
                 }
+                if workflow == 'routed-completions':
+                    routed = load_script('test-source-completion-browser')
+                    cases = json.loads((folder/'routes.json').read_text())
+                    wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
+                    rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
+                            for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
+                    assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
+                    for row in rows:
+                        language = row['language']
+                        assert row['rust'] == rust_editor
+                        row['opened'] = routed.verify_routed_receipt(workspace, language, cases[language], wire)
+                    payload['mounted_key_commands_verified'] = True
+                    payload['routed_completion_cases'] = rows
                 if workflow == 'proposal-save':
                     payload['saved_namespace_restored'] = True
                 elif workflow in MANAGED_MOVE_WORKFLOWS:
@@ -5400,6 +5546,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             finally:
                 configured.unlink(missing_ok=True)
         finally:
+            if workflow == 'routed-completions' and (folder/'routes.jsonl').is_file():
+                shutil.copyfile(folder/'routes.jsonl', receipt/'routed-completions-provider.jsonl')
             if native_send and tool_result.is_file():
                 shutil.copyfile(tool_result, receipt/'proposal-native-send-tool-result.json')
             if python_definition or workflow == MANAGED_MOVE_DEFINITION_WORKFLOW:
@@ -5645,9 +5793,10 @@ def main():
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')
  parser.add_argument('--receipt-dir', type=Path, help='Create a new directory for this run and its lifecycle receipt')
  parser.add_argument('--slow-debug', action='store_true', help='Delay the owned Rust fixture to exercise staged admission')
+ parser.add_argument('--rust-editor', action='store_true', help='Use the Rust-backed iOS editor build')
  args=parser.parse_args()
  if args.appkit_startup or args.appkit_startup_authority:
-  if args.device or args.build or args.boot or args.temporary_device or args.workflow or args.slow_debug or not args.receipt_dir:
+  if args.device or args.build or args.boot or args.temporary_device or args.workflow or args.slow_debug or args.rust_editor or not args.receipt_dir:
    parser.error('AppKit startup cases require --receipt-dir and no simulator options')
   if args.appkit_startup and args.appkit_startup_authority:
    parser.error('Choose one AppKit startup case')
@@ -5698,13 +5847,20 @@ def main():
    if not args.boot:raise RuntimeError('Selected simulator is shutdown; coordinate resources before explicitly using --boot')
    run(['xcrun','simctl','boot',device]);booted_here=True
   run(['xcrun','simctl','bootstatus',device,'-b'])
-  derived=ROOT/'target/apple-simple-derived';destination='platform=iOS Simulator,id='+device
+  derived=ROOT/('target/apple-simple-rust-ios-derived' if args.rust_editor else 'target/apple-simple-derived')
+  destination='platform=iOS Simulator,id='+device
   workflows=list(dict.fromkeys(args.workflow or ['editing']))
   names=list(dict.fromkeys(workflow_target(workflow) for workflow in workflows))
   if args.build:
-   require_space(args.minimum_free_mib);run(['xcodegen','generate','--spec',str(ROOT/'apps/apple-simple/project.yml')])
+   require_space(args.minimum_free_mib)
+   spec = 'project-rust-ios.yml' if args.rust_editor else 'project.yml'
+   run(['xcodegen', 'generate', '--spec', str(ROOT/'apps/apple-simple'/spec)])
+   settings = ['CODE_SIGNING_ALLOWED=NO']
+   if args.rust_editor:
+    link_dir = subprocess.check_output(['just', '_apple-editor-link-dir', 'ios'], cwd=ROOT, text=True).strip()
+    settings.append('LIBRARY_SEARCH_PATHS=$(inherited) ' + link_dir)
    for name in names:
-    run(['xcodebuild','-project',str(ROOT/'apps/apple-simple/HickorySimple.xcodeproj'),'-scheme',SCHEMES[name],'-configuration','Debug','-destination',destination,'-derivedDataPath',str(derived),'-jobs','2','build-for-testing','CODE_SIGNING_ALLOWED=NO'])
+    run(['xcodebuild','-project',str(ROOT/'apps/apple-simple/HickorySimple.xcodeproj'),'-scheme',SCHEMES[name],'-configuration','Debug','-destination',destination,'-derivedDataPath',str(derived),'-jobs','2','build-for-testing',*settings])
   candidates={name:[] for name in names}
   for path in (derived/'Build/Products').glob('*.xctestrun'):
    value=plistlib.loads(path.read_bytes())
@@ -5715,7 +5871,7 @@ def main():
    try:
     require_space(args.minimum_free_mib)
     run_workflow(workflow, device, args.device, owned_device is not None, candidates[workflow_target(workflow)][0], derived,
-                 destination, args.python_env, args.slow_debug, receipt, args.recorded_fixtures)
+                 destination, args.python_env, args.slow_debug, receipt, args.recorded_fixtures, args.rust_editor)
    except (AssertionError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
     print(f'FAIL mounted UIKit {workflow}: {error}', flush=True)
     failures.append(workflow)
