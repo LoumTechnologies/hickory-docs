@@ -6112,6 +6112,31 @@ editor. The receipts are in
 exercises the mounted commands and controlled providers. Physical keyboard
 and assistive technology behavior still need separate evidence.
 
+Mounted UIKit also accepted completions from five installed providers. Typing
+`.` then `pC` offered `priceCents` from basedpyright at UTF-16 offset 159
+after Tab. The `.` then `pr` fixtures accepted `priceCents` from SourceKit-LSP
+at 202, clangd at 194 and csharp-ls at 226. Typing `<` then `PB` accepted
+`PriceBadge` from TypeScript Language Server at 74. Undo restored each typed
+prefix and caret. Redo restored each accepted draft and caret. The same editor
+kept focus, frame and scroll, and the saved bytes stayed unchanged.
+
+The installed-provider trace matched each trigger, document URI and narrowed
+request to the server's label. The Rust-backed editor passed all five providers
+in one workspace at the same caret offsets. Replay with
+`--workflow installed-completions` and add `--rust-editor` for the retained editor.
+See the completion receipts and provider traces under
+`target/issue137-ios-installed-stock-prepared` and
+`target/issue137-ios-installed-rust-mixed-final`. The witness sends a mounted UIKit key
+command.
+
+The C# offer also passed focused replays in both editors after the fixture
+project was built. In the Rust-backed editor, csharp-ls answered the period
+trigger in 8.6 seconds in isolation and 11.0 seconds in the mixed-language
+replay. An earlier mixed-language run returned `priceCents` but timed out waiting
+for the mounted popup. See the traces under `target/issue137-ios-installed-rust-csharp`,
+`target/issue137-ios-installed-rust-mixed-final` and
+`target/issue137-ios-installed-rust-prepared`.
+
 ### Completion routing in the mounted Android editors
 
 The Rust-backed Android editor opens language suggestions at the native

@@ -367,14 +367,14 @@ import WebKit
         return visit(window)
     }
 
-    func wait(_ message: String, until: () -> Bool) async throws {
+    func wait(_ message: String, details: (() -> String)? = nil, until: () -> Bool) async throws {
         let clock = ContinuousClock(), deadline = clock.now + .seconds(45)
         while clock.now < deadline {
             host.view.layoutIfNeeded()
             if until() { return }
             try await Task.sleep(for: .milliseconds(50))
         }
-        let detail = message + " · " + workspace.status
+        let detail = [message, workspace.status, details?()].compactMap { $0 }.joined(separator: " · ")
         XCTFail(detail)
         throw EngineError(message: detail)
     }
@@ -419,6 +419,8 @@ import WebKit
 // Reuse the browser and macOS provider profiles in a mounted iOS workspace.
 // Ask the responder for its active key command and send that command through
 // UIKit. The provider receipt separately proves which child owned the offer.
+// On a missing popup, retain the language status and native caret to distinguish
+// an empty reply from a lost responder or a detached caret.
 extension UIKitParityAcceptanceTests {
     private struct RoutedCompletionCase: Decodable {
         let path: String
@@ -474,7 +476,11 @@ extension UIKitParityAcceptanceTests {
             try await Task.sleep(for: .milliseconds(85))
             if !fixture.trigger.isEmpty {
                 editor.insertText(fixture.trigger)
-                try await mounted.wait(language + " trigger did not open the popup") {
+                try await mounted.wait(language + " trigger did not open the popup", details: {
+                    let caretFrame = String(describing: buffer.mobileCaretFrame?())
+                    return "\(service.caretCompletionMessage), focus=\(editor.isFirstResponder), "
+                        + "selection=\(editor.selectedRange), caret=\(caretFrame)"
+                }) {
                     buffer.mobileCompletionKeyAvailable?() == true
                 }
             }
@@ -4579,6 +4585,23 @@ Add `--rust-editor` for the Rust-backed editor build, which keeps separate
 simulator build products. The receipt records each child, exact draft,
 caret, viewport and restored history.
 
+Run `--workflow installed-completions` to exercise the same mounted input and
+history with basedpyright, SourceKit-LSP, TypeScript Language Server, csharp-ls
+and clangd. Set `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER` and
+`HICKORY_SIMPLE_TEST_TYPESCRIPT_PROVIDER` to their installed JavaScript entry
+points, and `HICKORY_SIMPLE_TEST_CSHARP_PROVIDER` to the installed executable.
+The C# fixture targets .NET 10. If the host defaults to another runtime, point
+`DOTNET_ROOT` and its architecture-specific override at .NET 10. Build the C#
+fixture before mounting so Roslyn can load its restored project assets on the
+first completion request.
+Repeat `--completion-language` with the required language IDs to rerun a subset
+of the installed cases when diagnosing a provider.
+`xcrun` finds the Swift and C++ executables. The proxy forwards original JSON-RPC
+bytes and records completion requests and replies. Match the requested document,
+the typed trigger and the narrowed caret before attributing the applied label to
+the installed provider. The launch marker and unchanged saved bytes are
+independent checks.
+
 The `startup` case starts a controlled Python LSP child in the private fixture.
 It waits for an explicit test-only loopback gate after the editor has recorded
 its selection and scroll with UIKit's keyboard dismissed, then pairs the current
@@ -4693,8 +4716,10 @@ STARTUP_AUTHORITY_MODES = {
 LIVE_STARTUP_AUTHORITY = {'startup-authority-live', 'startup-authority-live-retry'}
 RECORDED_CONSTRUCTION_SIDES = {'recorded-construction': 'assistant', 'recorded-construction-user': 'user'}
 RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-assistant': 'assistant'}
+INSTALLED_COMPLETION_LANGUAGES = ('python', 'swift', 'typescriptreact', 'csharp', 'cpp')
 WORKFLOWS = {
     'routed-completions': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
+    'installed-completions': ('testMountedRoutedCompletionKeys', ['routed-completions-passed']),
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
@@ -4763,14 +4788,16 @@ def workflow_target(workflow):
     ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness', 'specification-hickory'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
-DEFINITION_TRACE = r'''
-import json, signal, subprocess, sys
+PROVIDER_TRACE = r'''
+import json, signal, subprocess, sys, time
 from pathlib import Path
 from threading import Lock, Thread
 
 event_file = Path(sys.argv[1])
-provider = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-definitions = set()
+method = sys.argv[2]
+with event_file.with_suffix('.stderr.log').open('wb') as stderr:
+    provider = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+requests = set()
 guard = Lock()
 
 def terminate(*_):
@@ -4798,17 +4825,17 @@ def forward(source, target, outgoing):
             message = json.loads(body)
             with guard:
                 identifier = message.get('id')
-                if outgoing and message.get('method') == 'textDocument/definition':
-                    definitions.add(identifier)
+                if outgoing and message.get('method') == method:
+                    requests.add(identifier)
                     event = 'request'
-                elif not outgoing and identifier in definitions and 'method' not in message:
-                    definitions.remove(identifier)
+                elif not outgoing and identifier in requests and 'method' not in message:
+                    requests.remove(identifier)
                     event = 'response'
                 else:
                     event = None
                 if event:
                     with event_file.open('a') as receipt:
-                        receipt.write(json.dumps({'event': event, 'message': message})+'\n')
+                        receipt.write(json.dumps({'event': event, 'time': time.time(), 'message': message})+'\n')
             target.write(b''.join(headers)+body)
             target.flush()
     except BrokenPipeError:
@@ -4991,15 +5018,46 @@ def check_git_history(workspace, trace, head, baseline, saved):
     assert not any(row['method'] in {'PUT', 'PATCH', 'DELETE'} or row['path'] in {'/api/git/stage', '/api/git/unstage'} for row in rows), rows
     return sha
 
-def traced_definition_command(folder, workflow, command):
-    bridge = folder/f'{workflow}-trace.py'
-    bridge.write_text(DEFINITION_TRACE)
-    return [sys.executable, str(bridge), str(folder/f'{workflow}-provider.jsonl'), *command]
+def traced_provider_command(folder, name, command, method='textDocument/definition'):
+    bridge = folder/f'{name}-trace.py'
+    bridge.write_text(PROVIDER_TRACE)
+    return [sys.executable, str(bridge), str(folder/f'{name}-provider.jsonl'), method, *command]
 
 def provider_uri_path(uri):
     address = urllib.parse.urlsplit(uri)
     assert address.scheme == 'file' and not address.netloc, uri
     return Path(urllib.parse.unquote(address.path)).resolve()
+
+def check_installed_completion(workspace, language, case, installed):
+    provider = {name: value for name, value in installed.items() if name != 'launch'}
+    assert Path(installed['launch']).read_text() == provider['server'], provider
+    trace = workspace.parent/f'{language}-provider.jsonl'
+    source_path = (workspace/case['path']).resolve()
+    requests, replies = {}, {}
+    for line in trace.read_text().splitlines():
+        row = json.loads(line)
+        message = row['message']
+        if row['event'] == 'request':
+            params = message['params']
+            if provider_uri_path(params['textDocument']['uri']) == source_path:
+                requests[message['id']] = params
+        else:
+            result = message.get('result')
+            replies[message['id']] = result.get('items', []) if isinstance(result, dict) else result or []
+    trigger, offer = None, None
+    for identifier, params in requests.items():
+        position = params['position']
+        if position['line'] != case['line']:
+            continue
+        context = params.get('context') or {}
+        if position['character'] == case['character'] and context.get('triggerCharacter') == case['trigger']:
+            trigger = position
+        if position['character'] == case['character'] + len(case['prefix']):
+            if any(item['label'].strip() == case['label'] for item in replies.get(identifier, [])):
+                offer = position
+    assert trigger is not None and offer is not None, (language, case, requests, trace)
+    assert source_path.read_bytes() == case['source'].encode()
+    return {**provider, 'trigger_position': trigger, 'offer_position': offer}
 
 def check_python_definition(workspace):
     trace = workspace.parent/'python-definition-provider.jsonl'
@@ -5312,18 +5370,37 @@ def collect_coverage_fixture(origin, case='test_app.py::test_reading'):
         time.sleep(.2)
     raise RuntimeError("The owned collector run did not finish.")
 
-def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None):
+def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None,
+                     completion_languages=INSTALLED_COMPLETION_LANGUAGES):
     workspace.mkdir()
-    if workflow == 'routed-completions':
+    if workflow in {'routed-completions', 'installed-completions'}:
         routed = load_script('test-source-completion-browser')
-        cases, servers, _ = routed.routed_fixtures(workspace, workspace.parent)
+        folder = workspace.parent
+        if workflow == 'routed-completions':
+            cases, servers, _ = routed.routed_fixtures(workspace, folder)
+        else:
+            cases, servers, providers = {}, {}, {}
+            for language in completion_languages:
+                profile, server, launch, provider = routed.installed_member_fixture(workspace, folder, language)
+                cases.update(profile)
+                entry = server[language]
+                entry['command'] = traced_provider_command(folder, language, entry['command'], 'textDocument/completion')
+                servers[language] = entry
+                providers[language] = {**provider, 'launch': str(launch)}
+            if 'csharp' in completion_languages:
+                subprocess.run(['dotnet', 'build', '--nologo', str(workspace/'Reader.csproj')],
+                               check=True, cwd=workspace, timeout=90)
+            (folder/'routes.json').write_text(json.dumps(cases))
+            (folder/'installed-providers.json').write_text(json.dumps(providers))
         files = {case['path']: case['source'] for case in cases.values()}
         files.update({
             '.hick-lsp.json': json.dumps({'servers': servers}),
             '.hickory-routed-completion-fixture': 'owned-routed-completion-v1\n',
         })
         for name, source in files.items():
-            (workspace/name).write_bytes(source.encode())
+            path = workspace/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(source.encode())
         return files, None
     if workflow == 'specification-evidence':
         files = retained_coverage_files()
@@ -5354,7 +5431,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         provider = installed/'dist/pyright-langserver.js'
         node = shutil.which('node')
         assert node and provider.is_file(), 'The installed basedpyright fixture and local Node runtime are required'
-        command = traced_definition_command(workspace.parent, workflow, [node, str(provider), '--stdio'])
+        command = traced_provider_command(workspace.parent, workflow, [node, str(provider), '--stdio'])
         configuration = {'servers': {'python': {'command': command}}}
         files = {'main.py': PYTHON_CALLER, 'helper.py': PYTHON_DEFINITION, '.hick-lsp.json': json.dumps(configuration)}
         for path, source in files.items():
@@ -5431,7 +5508,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         (workspace/'node_modules/typescript').symlink_to(tools/'typescript', target_is_directory=True)
         command = ['node', str(server), '--stdio']
         if workflow == MANAGED_MOVE_DEFINITION_WORKFLOW:
-            command = traced_definition_command(workspace.parent, workflow, command)
+            command = traced_provider_command(workspace.parent, workflow, command)
         files = {
             '.hick-lsp.json': json.dumps({'servers': {'typescript': {'command': command}}}),
             'package.json': '{"type":"module"}',
@@ -5478,7 +5555,8 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
     return files, sentinel
 
 def run_workflow(workflow, device, seed, temporary_device, candidate, derived, destination,
-                 python_env, slow_debug, receipt, recorded_fixtures=None, rust_editor=False):
+                 python_env, slow_debug, receipt, recorded_fixtures=None, rust_editor=False,
+                 completion_languages=INSTALLED_COMPLETION_LANGUAGES):
     fixture = load_script('test-simple-browser')
     method, markers = WORKFLOWS[workflow]
     taps = workflow_target(workflow) == RECORDED_RUN_TARGET
@@ -5496,7 +5574,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                 paths.append(environment['PYTHONPATH'])
             environment['PYTHONPATH'] = os.pathsep.join(paths)
         else:
-            files, sentinel = prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures)
+            files, sentinel = prepare_workflow(workflow, workspace, python_env, slow_debug,
+                                               recorded_fixtures, completion_languages)
         recorded = workflow in RECORDED_FILES or workflow in RECORDED_CONSTRUCTION_SIDES
         if workflow in ('recorded-debug', 'recorded-run') or workflow in RECORDED_DEBUG_UI_SIDES:
             environment['PATH'] = str(python_env.resolve()/'bin') + os.pathsep + environment['PATH']
@@ -5525,7 +5604,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
-        if workflow == 'routed-completions':
+        if workflow in {'routed-completions', 'installed-completions'}:
             metadata['HICKORY_IOS_ROUTED_PROFILES'] = (folder/'routes.json').read_text()
             metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow == 'specification-freshness':
@@ -5681,17 +5760,23 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     'asserted_milestones': markers, 'keyboard_input_verified': False,
                     'physical_input_verified': False, 'accessibility_verified': False,
                 }
-                if workflow == 'routed-completions':
-                    routed = load_script('test-source-completion-browser')
+                if workflow in {'routed-completions', 'installed-completions'}:
                     cases = json.loads((folder/'routes.json').read_text())
-                    wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
+                    if workflow == 'routed-completions':
+                        routed = load_script('test-source-completion-browser')
+                        wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
+                    else:
+                        providers = json.loads((folder/'installed-providers.json').read_text())
                     for row in rows:
                         language = row['language']
                         assert row['rust'] == rust_editor
-                        row['opened'] = routed.verify_routed_receipt(workspace, language, cases[language], wire)
+                        if workflow == 'routed-completions':
+                            row['opened'] = routed.verify_routed_receipt(workspace, language, cases[language], wire)
+                        else:
+                            row['provider'] = check_installed_completion(workspace, language, cases[language], providers[language])
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
                 if workflow == 'proposal-save':
@@ -5746,6 +5831,10 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         finally:
             if workflow == 'routed-completions' and (folder/'routes.jsonl').is_file():
                 shutil.copyfile(folder/'routes.jsonl', receipt/'routed-completions-provider.jsonl')
+            if workflow == 'installed-completions':
+                for pattern in ('*-provider.jsonl', '*-provider.stderr.log'):
+                    for trace in folder.glob(pattern):
+                        shutil.copyfile(trace, receipt/trace.name)
             if native_send and tool_result.is_file():
                 shutil.copyfile(tool_result, receipt/'proposal-native-send-tool-result.json')
             if python_definition or workflow == MANAGED_MOVE_DEFINITION_WORKFLOW:
@@ -5987,12 +6076,16 @@ def main():
  parser.add_argument('--appkit-startup', action='store_true', help='Run only the mounted macOS startup workflow')
  parser.add_argument('--appkit-startup-authority', action='store_true', help='Hold file tree authority while mounting macOS source')
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
+ parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
+                     help='Run selected installed completion fixtures')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')
  parser.add_argument('--receipt-dir', type=Path, help='Create a new directory for this run and its lifecycle receipt')
  parser.add_argument('--slow-debug', action='store_true', help='Delay the owned Rust fixture to exercise staged admission')
  parser.add_argument('--rust-editor', action='store_true', help='Use the Rust-backed iOS editor build')
  args=parser.parse_args()
+ if args.completion_language and 'installed-completions' not in (args.workflow or []):
+  parser.error('--completion-language requires --workflow installed-completions')
  if args.appkit_startup or args.appkit_startup_authority:
   if args.device or args.build or args.boot or args.temporary_device or args.workflow or args.slow_debug or args.rust_editor or not args.receipt_dir:
    parser.error('AppKit startup cases require --receipt-dir and no simulator options')
@@ -6069,7 +6162,8 @@ def main():
    try:
     require_space(args.minimum_free_mib)
     run_workflow(workflow, device, args.device, owned_device is not None, candidates[workflow_target(workflow)][0], derived,
-                 destination, args.python_env, args.slow_debug, receipt, args.recorded_fixtures, args.rust_editor)
+                 destination, args.python_env, args.slow_debug, receipt, args.recorded_fixtures, args.rust_editor,
+                 tuple(dict.fromkeys(args.completion_language or INSTALLED_COMPLETION_LANGUAGES)))
    except (AssertionError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
     print(f'FAIL mounted UIKit {workflow}: {error}', flush=True)
     failures.append(workflow)

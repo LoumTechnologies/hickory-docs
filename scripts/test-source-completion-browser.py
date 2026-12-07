@@ -349,7 +349,7 @@ def grouped_snippet_acceptance(driver, root, path, source, size, events):
     print("PASS: grouped snippets retained both ordinal fields and mirrors through one Undo/Redo with one shared import")
 
 
-def android_provider_fixture(root, folder, language):
+def installed_member_fixture(root, folder, language):
     if language == "python":
         name = "basedpyright"
         server = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
@@ -401,7 +401,7 @@ def android_provider_fixture(root, folder, language):
         "path": path, "source": source, "label": label, "trigger": trigger, "prefix": prefix,
         "anchor": anchor, "line": preceding.count("\n"), "character": len(preceding.rsplit("\n", 1)[-1]),
     }
-    launch = folder / "provider-launch"
+    launch = folder / f"{language}-provider-launch"
     command = [
         sys.executable, "-c",
         "import os, sys; from pathlib import Path; "
@@ -713,7 +713,7 @@ def main():
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         installed_provider = None
         if android_language:
-            cases, servers, events, installed_provider = android_provider_fixture(root, folder, android_language)
+            cases, servers, events, installed_provider = installed_member_fixture(root, folder, android_language)
         elif routed:
             cases, servers, events = routed_fixtures(root, folder)
         elif members:

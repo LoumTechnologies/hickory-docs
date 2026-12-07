@@ -334,14 +334,14 @@ import WebKit
         return visit(window)
     }
 
-    func wait(_ message: String, until: () -> Bool) async throws {
+    func wait(_ message: String, details: (() -> String)? = nil, until: () -> Bool) async throws {
         let clock = ContinuousClock(), deadline = clock.now + .seconds(45)
         while clock.now < deadline {
             host.view.layoutIfNeeded()
             if until() { return }
             try await Task.sleep(for: .milliseconds(50))
         }
-        let detail = message + " · " + workspace.status
+        let detail = [message, workspace.status, details?()].compactMap { $0 }.joined(separator: " · ")
         XCTFail(detail)
         throw EngineError(message: detail)
     }
@@ -386,6 +386,8 @@ import WebKit
 // Reuse the browser and macOS provider profiles in a mounted iOS workspace.
 // Ask the responder for its active key command and send that command through
 // UIKit. The provider receipt separately proves which child owned the offer.
+// On a missing popup, retain the language status and native caret to distinguish
+// an empty reply from a lost responder or a detached caret.
 extension UIKitParityAcceptanceTests {
     private struct RoutedCompletionCase: Decodable {
         let path: String
@@ -441,7 +443,11 @@ extension UIKitParityAcceptanceTests {
             try await Task.sleep(for: .milliseconds(85))
             if !fixture.trigger.isEmpty {
                 editor.insertText(fixture.trigger)
-                try await mounted.wait(language + " trigger did not open the popup") {
+                try await mounted.wait(language + " trigger did not open the popup", details: {
+                    let caretFrame = String(describing: buffer.mobileCaretFrame?())
+                    return "\(service.caretCompletionMessage), focus=\(editor.isFirstResponder), "
+                        + "selection=\(editor.selectedRange), caret=\(caretFrame)"
+                }) {
                     buffer.mobileCompletionKeyAvailable?() == true
                 }
             }
