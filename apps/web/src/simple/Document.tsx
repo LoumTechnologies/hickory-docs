@@ -1,7 +1,7 @@
 import { useElementAuthoring } from './ElementAuthoring';
 import { useAuthorshipPaint, type RecordedAuthorship } from "../lib/attribution";
 import { applyDesktopSelection } from "./DesktopSourceSelection";
-import {sourceText,authoredSource,authoredTransactionSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
+import {sourceText,authoredSource,authoredTransactionSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement,type AuthoredEdit} from './SourceText';
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
@@ -845,17 +845,32 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const sourceCommand = (pane: string, base: number, anchor: number, caret: number, command: string, epoch: number, ticket: number) => {
         if (pane !== id || !readable() || base !== revision || !validEditorOffset(text, anchor) || !validEditorOffset(text, caret)) return;
         if (isSelectionCommand(command)) { select(base, anchor, caret, command, epoch, ticket); return; }
-        if (!allowed() || buffer.saving || review || !bridge.applyReviewedDraft || !isLineCommand(command)) return;
-        const backward = anchor > caret;
-        const plan = lineCommandEdit(text, { start: Math.min(anchor, caret), end: Math.max(anchor, caret),
-          direction: backward ? "backward" : "forward" }, authoredLineMap(text), command);
-        if (!plan) return;
-        const { change, target } = plan;
+        if (!allowed() || buffer.saving || review || !bridge.applyReviewedDraft) return;
+        const lines = authoredLineMap(text);
+        let edits: SourcePatch["edits"], afterAnchor: number, afterCaret: number;
+        if (command === "toggleLineComment") {
+          if (!Number.isSafeInteger(ticket) || ticket <= 0) return;
+          const changes = lineCommentChanges(text, Math.min(anchor, caret), Math.max(anchor, caret), lines, buffer.file.path);
+          if (!changes?.length) return;
+          const mapping = ChangeSet.of(changes, text.length);
+          edits = changes.map(({ from, to, insert }) => ({ from, to, text: insert }));
+          afterAnchor = mapping.mapPos(anchor, -1);
+          afterCaret = mapping.mapPos(caret, -1);
+        } else {
+          if (!isLineCommand(command)) return;
+          const backward = anchor > caret;
+          const plan = lineCommandEdit(text, { start: Math.min(anchor, caret), end: Math.max(anchor, caret),
+            direction: backward ? "backward" : "forward" }, lines, command);
+          if (!plan) return;
+          const { change, target } = plan;
+          edits = [{ from: change.at, to: change.at + change.removed.length, text: change.inserted }];
+          afterAnchor = backward ? target.end : target.start;
+          afterCaret = backward ? target.start : target.end;
+        }
         bridge.applyReviewedDraft(id, base, anchor, caret, JSON.stringify({
-          edits: [{ from: change.at, to: change.at + change.removed.length, text: change.inserted }],
-          anchor: backward ? target.end : target.start, caret: backward ? target.start : target.end,
+          edits, anchor: afterAnchor, caret: afterCaret, ...(command === "toggleLineComment" ? { commandTicket: ticket } : {}),
         }), accepted => {
-          if (!accepted && readable() && base === revision) buffer.setCompletionNotice("The native selection moved. Repeat the line command.");
+          if (!accepted && readable() && base === revision) buffer.setCompletionNotice("The native selection moved. Repeat the edit command.");
         });
       };
       const place = () => {
@@ -2920,21 +2935,54 @@ function rustSelectedLines(surface: RustSurface, selection: RustNativeSelection)
   return lines;
 }
 
-function editRustLineComments(buffer: Buffer, surface: RustSurface, selection: RustNativeSelection) {
-  const { text } = buffer;
-  const rows = rustSelectedLines(surface, selection);
-  if (!rows.length) return false;
-  const marker = lineCommentMarker(text, rows[0].start, rows.at(-1)!.start, buffer.file.path);
-  if (!marker) return false;
+// Keep delimiters and Markdown prose out of a line comment batch. The local
+// language rules examine every affected row before an editor changes source.
+function lineCommentChanges(text: string, from: number, to: number, lines: LineMap, path: string): AuthoredEdit[] | undefined {
+  const first = lines.at(from), through = lines.at(to);
+  if (first === undefined || through === undefined) return;
+  const last = through - Number(to > from && lines.row(through)?.start === to);
+  if (last - first >= 10_000) return;
+  const firstRow = lines.row(first), lastRow = lines.row(last);
+  if (!firstRow || !lastRow) return;
+  const marker = lineCommentMarker(text, firstRow.start, lastRow.start, path);
+  if (!marker) return;
+  const rows = Array.from({ length: last - first + 1 }, (_, index) => lines.row(first + index)!);
   const positions = rows.flatMap(({ start, end }) => {
     const body = text.slice(start, end), prefix = body.match(/^[ \t]*/)![0].length;
     return prefix < body.length || rows.length === 1 ? [start + prefix] : [];
   });
   const uncomment = positions.every(at => text.startsWith(marker, at));
-  const changes = positions.map(at => uncomment
-    ? { at, removed: marker + (text[at + marker.length] === " " ? " " : ""), inserted: "" }
-    : { at, removed: "", inserted: marker + " " });
-  return surface.replaceMatches(changes);
+  return positions.map(from => uncomment
+    ? { from, to: from + marker.length + Number(text[from + marker.length] === " "), insert: "" }
+    : { from, to: from, insert: marker + " " });
+}
+
+function editRustLineComments(buffer: Buffer, surface: RustSurface, selection: RustNativeSelection) {
+  const { text } = buffer;
+  const edits = lineCommentChanges(text, selection.start, selection.end, rustLineMap(surface), buffer.file.path);
+  return !!edits?.length && surface.replaceMatches(edits.map(({ from, to, insert }) =>
+    ({ at: from, removed: text.slice(from, to), inserted: insert })));
+}
+
+function editCodeMirrorLineComments(buffer: Buffer, view: EditorView) {
+  const { state } = view;
+  if (view.composing || state.readOnly || !state.facet(EditorView.editable)) return false;
+  const source = authoredSource(state), lines = authoredLineMap(source);
+  const edits = new Map<number, AuthoredEdit>();
+  for (const range of state.selection.ranges) {
+    const changes = lineCommentChanges(source, authoredOffset(state, range.from), authoredOffset(state, range.to), lines, buffer.file.path);
+    if (!changes) return false;
+    for (const change of changes) {
+      const existing = edits.get(change.from);
+      if (existing && (existing.to !== change.to || existing.insert !== change.insert)) return false;
+      edits.set(change.from, change);
+    }
+  }
+  if (!edits.size) return false;
+  const update = authoredChanges(state, [...edits.values()].sort((left, right) => left.from - right.from));
+  view.dispatch({ ...update, selection: state.selection.map(state.changes(update.changes), -1), scrollIntoView: true,
+    annotations: isolateHistory.of("full"), userEvent: "input.comment" });
+  return true;
 }
 
 function editRustIndent(source: string, surface: RustSurface, selection: RustNativeSelection, unit: string, backward: boolean) {
@@ -3234,6 +3282,7 @@ function runCodeMirrorEverydayCommand(buffer: Buffer, view: EditorView, command:
 }
 
 const browserEverydayKeys = (buffer: Buffer) => [
+  { key: "Mod-/", run: (view: EditorView) => editCodeMirrorLineComments(buffer, view) },
   { key: "Alt-ArrowUp", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesUp") },
   { key: "Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesDown") },
   { key: "Shift-Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "duplicateLines") },
@@ -3662,7 +3711,7 @@ import type { TablePanelProps } from "../components/TablePanel";
 import { tableOpeningWithFormats } from "../lib/tableFormats";
 import { smartEnter, enterMode, lineCommentMarker, typingLanguage } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
-import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Text, Transaction } from "@codemirror/state";
+import { ChangeSet, Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Text, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess,
   copyLineDown, deleteLine, isolateHistory, moveLineDown, moveLineUp } from "@codemirror/commands";

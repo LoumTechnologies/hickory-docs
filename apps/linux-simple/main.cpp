@@ -389,6 +389,11 @@ public slots:
             !pane->editor->isVisible() || anchor < 0 || caret < 0 ||
             anchor > 9007199254740991. || caret > 9007199254740991.) return false;
         const auto data = QJsonDocument::fromJson(content.toUtf8()).object();
+        if (data.contains(QStringLiteral("commandTicket"))) {
+            const auto ticket = data.value(QStringLiteral("commandTicket")).toInteger(-1);
+            if (ticket <= 0 || pane->pendingSourceCommandTicket != ticket) return false;
+            pane->pendingSourceCommandTicket = 0;
+        }
         const auto replacements = readReplacements(data.value(QStringLiteral("edits")).toArray());
         const auto afterAnchor = data.value(QStringLiteral("anchor")).toInteger(-1);
         const auto afterCaret = data.value(QStringLiteral("caret")).toInteger(-1);
@@ -667,19 +672,20 @@ public slots:
         if (!view) return false;
         pane->editor->textControl()->setFocus(Qt::ShortcutFocusReason);
         observeCommandSelection(*pane, view->selection);
-        pane->selectionPendingTicket = selection ? ++pane->selectionCommandTicket : 0;
+        const bool guarded = selection || command == QStringLiteral("toggleLineComment");
+        pane->pendingSourceCommandTicket = guarded ? ++pane->sourceCommandTicket : 0;
         emit sourceFocused(id);
         emit sourceCommandRequested(id, pane->revision, double(view->selection.anchor), double(view->selection.caret),
-            command, pane->selectionEpoch, pane->selectionPendingTicket);
+            command, pane->selectionEpoch, pane->pendingSourceCommandTicket);
         return true;
     }
 
     int applySelectionCommand(const QString &id, int revision, int ticket, int anchor, int caret)
     {
         auto pane = panes.find(id);
-        if (pane == panes.end() || pane->revision != revision || ticket <= 0 || pane->selectionPendingTicket != ticket) return -1;
+        if (pane == panes.end() || pane->revision != revision || ticket <= 0 || pane->pendingSourceCommandTicket != ticket) return -1;
         const auto view = pane->editor->workspaceView();
-        pane->selectionPendingTicket = 0;
+        pane->pendingSourceCommandTicket = 0;
         if (!view || pane->commandAnchor != view->selection.anchor || pane->commandCaret != view->selection.caret ||
             !revealPane(id, revision, anchor, caret, {})) return -1;
         return pane->selectionEpoch;
@@ -885,7 +891,7 @@ protected:
                 if (widget != text && widget != text->viewport()) continue;
                 if (type == QEvent::FocusIn || type == QEvent::MouseButtonPress) emit sourceFocused(pane.key());
                 if (type != QEvent::FocusIn) {
-                    pane->selectionPendingTicket = 0;
+                    pane->pendingSourceCommandTicket = 0;
                     clearHover(pane.key(), *pane);
                     dismissCaret(pane.key(), *pane);
                 }
@@ -1099,9 +1105,10 @@ private:
             return false;
         }
         if (pressed) clearHover(id, pane);
-        if (pressed && key->key() == Qt::Key_Escape) pane.selectionPendingTicket = 0;
+        if (pressed && key->key() == Qt::Key_Escape) pane.pendingSourceCommandTicket = 0;
         QString sourceCommand;
         if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_I) sourceCommand = QStringLiteral("expandSelection");
+        else if (modifiers == Qt::ControlModifier && key->key() == Qt::Key_Slash) sourceCommand = QStringLiteral("toggleLineComment");
         else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Up) sourceCommand = QStringLiteral("moveLinesUp");
         else if (modifiers == Qt::AltModifier && key->key() == Qt::Key_Down) sourceCommand = QStringLiteral("moveLinesDown");
         else if (modifiers == (Qt::AltModifier | Qt::ShiftModifier) && key->key() == Qt::Key_Down)
@@ -1247,7 +1254,7 @@ private:
         if (pane.commandAnchor == selection.anchor && pane.commandCaret == selection.caret) return;
         pane.commandAnchor = selection.anchor;
         pane.commandCaret = selection.caret;
-        pane.selectionPendingTicket = 0;
+        pane.pendingSourceCommandTicket = 0;
         ++pane.selectionEpoch;
     }
 
@@ -1329,8 +1336,8 @@ private:
         std::size_t commandAnchor = 0;
         std::size_t commandCaret = 0;
         int selectionEpoch = 0;
-        int selectionCommandTicket = 0;
-        int selectionPendingTicket = 0;
+        int sourceCommandTicket = 0;
+        int pendingSourceCommandTicket = 0;
         int hoverTicket = 0;
         std::optional<HoverProbe> hover;
         QVariantMap lastView;

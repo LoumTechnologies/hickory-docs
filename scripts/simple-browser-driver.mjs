@@ -513,8 +513,14 @@ try {
             await expect.poll(() => read(literateSource)).toEqual(after);
             await menu("Edit", "Shrink selection");
             await expect.poll(() => read(literateSource)).toEqual(before);
+            const commentedSource = literateSource.replace("    note", "    # note");
+            await field.press(`${focus}+Slash`);
+            const commented = { anchor: before.anchor + 2, head: before.head + 2 };
+            await expect.poll(() => read(commentedSource)).toEqual(commented);
+            await field.press(`${focus}+Slash`);
+            await expect.poll(() => read(literateSource)).toEqual(before);
             receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport,
-              nested: { before, after } });
+              nested: { before, after, commented } });
           }
           value = { receipts, saved: moved };
           break;

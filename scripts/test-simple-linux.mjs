@@ -17,12 +17,14 @@ const nativeRoom = process.argv.includes("--native-room-only");
 const nativeRich = process.argv.includes("--native-rich-only");
 const nativeLines = process.argv.includes("--native-lines-only");
 const nativeSelection = process.argv.includes("--native-selection-only");
+const nativeComments = process.argv.includes("--native-comments-only");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
 if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
 if (nativeRich) assert.ok(nativeEditor && !nativeRoom, "Native rich checks require the standalone Rust editor.");
 if (nativeLines) assert.ok(nativeEditor && !nativeRoom, "Native line checks require the standalone Rust editor.");
 if (nativeSelection) assert.ok(nativeEditor && !nativeRoom, "Native selection checks require the standalone Rust editor.");
+if (nativeComments) assert.ok(nativeEditor && !nativeRoom, "Native comment checks require the standalone Rust editor.");
 if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
 const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
@@ -36,12 +38,16 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
 const callSource = "note = '🧪'; total = combine(alpha, beta)\r\n";
 const literateSelectionSource = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n# Sample\r\n\r\n' +
   '```python\r\n' + callSource + '```\r\n\r\n<h:file path="sample.py">\r\n    ' + callSource + '</h:file>\r\n</h:doc>\r\n';
+const commentSource = "top = 1\r\n    alpha = '🧪'\r\n    beta = 2\r\nbottom = 3";
+const commentRegions = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n# Note 🧪\r\n\r\n' +
+  '```python\r\n    alpha = 1\r\n    beta = 2\r\n```\r\n\r\n<h:file path="main.cpp">\r\n' +
+  '    int main() {\r\n        return 0;\r\n    }\r\n</h:file>\r\n</h:doc>\r\n';
 const profileSource = [
   "# Workload", '<hick:file path="app.py">', "def hot():", "    return 1",
   "for _ in range(3):", "    hot()", "</hick:file>", "",
@@ -69,11 +75,13 @@ if (dotnetProfile) {
 const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
   : nativeSelection ? Buffer.from(callSource)
+  : nativeComments ? Buffer.from(commentSource)
   : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
 if (nativeSelection) await writeFile(join(project, "literate.md"), literateSelectionSource);
+if (nativeComments) await writeFile(join(project, "regions.md"), commentRegions);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
 const clipboardSource = "café 😀\r\nline β\r\n";
 if (nativeEditor) await writeFile(join(project, "clipboard.txt"), clipboardSource);
@@ -319,6 +327,106 @@ async function verifyNativeSelection(page, xdotool = args => run("xdotool", args
   } finally {
     await page.evaluate(() => { window.releaseSyntaxSelection?.(); window.restoreSelectionFetch(); });
   }
+}
+
+async function verifyNativeComments(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const trace = window.nativeComments = { views: [], requests: [], proposals: [], changes: [], replies: [], hold: false };
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.sourceCommandRequested.connect((id, revision, anchor, caret, command) => trace.requests.push({ id, revision, anchor, caret, command }));
+    bridge.sourceBatchEdited.connect((id, revision, edits) => trace.changes.push({ id, revision, edits }));
+    bridge.sourceEdited.connect((id, revision, start, end, text) => trace.changes.push({ id, revision, edits: [{ start, end, text }] }));
+    const apply = bridge.applyReviewedDraft.bind(bridge);
+    bridge.applyReviewedDraft = (id, revision, anchor, caret, payload, done) => {
+      trace.proposals.push({ id, revision });
+      const send = () => apply(id, revision, anchor, caret, payload, accepted => {
+        trace.replies.push({ id, revision, accepted });
+        done(accepted);
+      });
+      if (trace.hold) window.releaseNativeComment = send;
+      else send();
+    };
+  });
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const window = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(pid), "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  await xdotool(["windowfocus", "--sync", window]);
+  const key = value => xdotool(["key", "--clearmodifiers", value]);
+  const trace = () => page.evaluate(() => window.nativeComments);
+  let id, text, bounds;
+  const changes = [];
+  async function open(path, original) {
+    const previous = id;
+    await page.locator("[aria-label=Files]").getByTitle(path, { exact: true }).click();
+    await expect(pane).toBeVisible();
+    bounds = await pane.boundingBox();
+    assert.ok(bounds);
+    await xdotool(["mousemove", "--window", window, String(Math.round(bounds.x + 38)), String(Math.round(bounds.y + 11)), "click", "1"]);
+    id = (await until(async () => (await trace()).views.findLast(view => view.id !== previous), `native ${path}`)).id;
+    text = original;
+  }
+  const selection = (revision, anchor, caret) => until(async () => {
+    const view = (await trace()).views.at(-1);
+    return view?.id === id && view.revision === revision && view.anchor === anchor && view.caret === caret && view;
+  }, `comment selection at ${revision}: ${anchor}, ${caret}`);
+  async function reveal(revision, anchor, caret) {
+    assert.ok(await page.evaluate(async ({ id, revision, anchor, caret }) => new Promise(async resolve =>
+      (await window.hickoryQtSource).revealPane(id, revision, anchor, caret, "", resolve)), { id, revision, anchor, caret }));
+    await selection(revision, anchor, caret);
+  }
+  async function changed(revision, expected, anchor, caret) {
+    const batch = await until(async () => (await trace()).changes.find(change => change.id === id && change.revision === revision),
+      `comment batch at revision ${revision}`);
+    for (const edit of batch.edits.slice().reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+    assert.equal(text, expected);
+    const view = await selection(revision + 1, anchor, caret);
+    changes.push({ text, anchor: view.anchor, caret: view.caret, count: batch.edits.length });
+    assert.deepEqual(await pane.boundingBox(), bounds);
+  }
+  await open("plain.py", commentSource);
+  const alpha = text.indexOf("alpha") + 1, beta = text.indexOf("beta") + 3;
+  const commented = text.replace("alpha", "# alpha").replace("beta", "# beta");
+  await reveal(0, beta, alpha);
+  await key("ctrl+slash");
+  await changed(0, commented, beta + 4, alpha + 2);
+  await key("ctrl+slash");
+  await changed(1, commentSource, beta, alpha);
+  await key("ctrl+z");
+  await changed(2, commented, beta + 4, alpha + 2);
+  await key("ctrl+shift+z");
+  await changed(3, commentSource, beta, alpha);
+
+  await open("regions.md", commentRegions);
+  const left = text.indexOf("alpha") + 1, right = text.indexOf("beta") + 3;
+  const keyword = text.indexOf("return") + 1;
+  await reveal(0, right, left);
+  await key("ctrl+slash");
+  await changed(0, commentRegions.replace("alpha", "# alpha").replace("beta", "# beta"), right + 4, left + 2);
+  await key("ctrl+slash");
+  await changed(1, commentRegions, right, left);
+  await reveal(2, keyword, left);
+  await key("ctrl+slash");
+  await until(async () => (await trace()).requests.find(request => request.id === id && request.revision === 2 &&
+    request.anchor === keyword && request.caret === left && request.command === "toggleLineComment"), "a comment request spanning both languages");
+  assert.equal((await trace()).proposals.filter(proposal => proposal.id === id && proposal.revision === 2).length, 0);
+
+  await reveal(2, keyword + 3, keyword);
+  await key("ctrl+slash");
+  await changed(2, commentRegions.replace("return", "// return"), keyword + 6, keyword + 3);
+  await page.evaluate(() => { window.nativeComments.hold = true; });
+  await key("ctrl+slash");
+  await until(() => page.evaluate(() => !!window.releaseNativeComment), "the held comment batch");
+  await key("ctrl+Home");
+  await selection(3, 0, 0);
+  await reveal(3, keyword + 6, keyword + 3);
+  await page.evaluate(() => window.releaseNativeComment());
+  const refused = await until(async () => (await trace()).replies.find(reply => reply.id === id && reply.revision === 3), "obsolete native comment refusal");
+  assert.equal(refused.accepted, false);
+  assert.equal((await trace()).changes.length, changes.length);
+  assert.equal(await readFile(join(project, "plain.py"), "utf8"), commentSource);
+  assert.equal(await readFile(join(project, "regions.md"), "utf8"), commentRegions);
+  if (artifacts) await writeFile(join(artifacts, "comment-commands.json"), JSON.stringify({ changes, refused, bounds }, null, 2));
+  console.log("Native KDE comments, CRLF history, region boundaries and obsolete selection refusal passed.");
 }
 
 async function verifyNativeEditor(page) {
@@ -829,6 +937,7 @@ try {
   else if (nativeRich) await verifyNativeRich(page);
   else if (nativeLines) await verifyNativeLines(page);
   else if (nativeSelection) await verifyNativeSelection(page);
+  else if (nativeComments) await verifyNativeComments(page);
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);

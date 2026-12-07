@@ -10,7 +10,7 @@ import { parseHickDoc, proseFences } from "../editor/hickDoc";
 vi.mock("@xyflow/react/dist/style.css?inline", async () => ({ default: new TextDecoder().decode((await import("node:fs")).readFileSync("node_modules/@xyflow/react/dist/style.css")) }));
 import * as hickParser from "../editor/hickLang";
 import { render, waitFor, act, fireEvent } from "@testing-library/react";
-import { smartEnter } from "./SmartEnter";
+import { lineCommentMarker, smartEnter } from "./SmartEnter";
 import enterCases from "../../../simple-contract/enter-cases.json";
 import { EditorView } from "@codemirror/view";
 import { EditorSelection, EditorState } from "@codemirror/state";
@@ -278,6 +278,15 @@ describe("shared frontend layout contract", () => {
     expect(smartEnter(long, long.length, long.length, "x.py", "    ", "smart").text).toBe("\n");
     const line = "x".repeat(4097) + " {";
     expect(smartEnter(line, line.length, line.length, "x.js", "    ", "smart").text).toBe("\n");
+  });
+  it("allows line comments only in languages and regions that support them", () => {
+    expect(lineCommentMarker("{}", 0, 0, "settings.json")).toBeUndefined();
+    expect(lineCommentMarker("{}", 0, 0, "settings.jsonc")).toBe("//");
+    const source = "```json\r\n{}\r\n```\r\n\r\n```jsonc\r\n{}\r\n```\r\n";
+    const first = source.indexOf("{}"), last = source.lastIndexOf("{}");
+    expect(lineCommentMarker(source, first, first, "notes.md")).toBeUndefined();
+    expect(lineCommentMarker(source, last, last, "notes.md")).toBe("//");
+    expect(lineCommentMarker(source, first, last, "notes.md")).toBeUndefined();
   });
   it("uses live Enter settings in the mounted document with one-step undo", () => {
     // Contract: .hickory-source/frontends/contract.md

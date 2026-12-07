@@ -720,9 +720,12 @@ function matches(profile: Profile, pattern: string, text: string): boolean {
   if (!regex) { regex = new RegExp(pattern, profile.foldCase ? "i" : ""); compiled.set(key, regex); }
   return regex.test(text);
 }
-function profileFor(path: string): Profile | undefined {
+function languageName(path: string) {
   const name = path.split(/[\\/]/).pop()!.toLowerCase();
-  const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : name;
+  return name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : name;
+}
+function profileFor(path: string): Profile | undefined {
+  const ext = languageName(path);
   return (registry.profiles as Profile[]).find(profile => profile.names.includes(ext) && profile.blocks.every(pair => pair.length === 2 && pair.every(Boolean)) && profile.comments.every(Boolean) && profile.multiline.every(Boolean));
 }
 function outdent(prefix: string, unit: string): string {
@@ -852,8 +855,8 @@ class EditingRegion {
   private payloads: { name: string; profile?: Profile; scanner: EnterScanner }[] = [];
   private markdown: boolean;
 
-  constructor(path: string) {
-    this.profile = profileFor(path);
+  constructor(path: string, private readProfile = profileFor) {
+    this.profile = readProfile(path);
     this.markdown = /\.(md|markdown)$/i.test(path);
   }
 
@@ -892,7 +895,7 @@ class EditingRegion {
   }
 
   private reset(hint?: string) {
-    this.profile = hint ? profileFor(hint) : undefined;
+    this.profile = hint ? this.readProfile(hint) : undefined;
     this.scanner = new EnterScanner();
   }
 }
@@ -917,8 +920,8 @@ export function typingLanguage(source: string, at: number, path: string) {
 // Check each affected row in a single pass. One Toggle Line Comment command
 // may not cross a fence or change markup and code in the same transaction.
 export function lineCommentMarker(source: string, first: number, last: number, path: string) {
-  if (!/\.(md|markdown)$/i.test(path)) return profileFor(path)?.comments[0];
-  const region = new EditingRegion(path);
+  const region = new EditingRegion(path, hint => languageName(hint) === "json" ? undefined : profileFor(hint));
+  if (!/\.(md|markdown)$/i.test(path)) return region.profile?.comments[0];
   const end = source.indexOf("\n", last);
   if (last > registry.maxContext || (end < 0 ? source.length : end) > registry.maxContext) return;
   const rows = source.slice(0, end < 0 ? source.length : end).split("\n");

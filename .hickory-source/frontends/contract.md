@@ -4293,6 +4293,23 @@ newly paired call and moves the active argument from `amount` to
 `currency`. A separate controlled completion replay verifies that Tab
 still accepts a completion or moves to the next linked field.
 
+**Toggle Line Comment** uses the active language in both Simple Browser
+editors and the KDE and WinForms source panes. Use Cmd/Ctrl+/ in the browser
+or Ctrl+/ in the native desktop panes. The command checks all selected rows
+before editing. A span across a code boundary or strict JSON leaves the
+draft intact. When a native comment request is pending, moving the selection
+retires the request even if the selection returns to the original span.
+
+Mounted KDE added `# ` on two Python rows in one native edit and carried
+the backward UTF-16 anchor and caret from 34 and 14 to 38 and 16. Toggling
+again, Undo and Redo restored the exact selections and CRLF text. A Python
+fence used `# `, a nested C++ file used `// `, and a span crossing both
+produced no edit. A held comment request was refused. The editor bounds and
+saved files stayed intact. The focused scenario is
+`scripts/test-simple-linux.mjs --native-comments-only`. The browser replay
+checked the nested Python comment in both editors. The WinForms cross-build
+passed. Live WinForms comment input remains unverified.
+
 Both Simple Browser editor variants expose Expand selection, Shrink
 selection, Move lines up, Move lines down, Duplicate lines and Delete
 lines through Edit. Selection expansion uses the loaded source grammar

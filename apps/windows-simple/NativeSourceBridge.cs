@@ -44,8 +44,8 @@ internal sealed class NativeSourceBridge
         public long ViewRevision { get; set; } = -1;
         public (long Anchor, long Caret) CommandSelection { get; set; }
         public int SelectionEpoch { get; set; }
-        public int SelectionCommandTicket { get; set; }
-        public int SelectionPendingTicket { get; set; }
+        public int SourceCommandTicket { get; set; }
+        public int PendingSourceCommandTicket { get; set; }
         public int HoverTicket { get; set; }
         public HoverProbe? Hover { get; set; }
         public HickoryEditor.WorkspaceView? LastView { get; set; }
@@ -306,7 +306,7 @@ internal sealed class NativeSourceBridge
         {
             editor.WorkspaceCaretInvalidated += () =>
             {
-                pane.SelectionPendingTicket = 0;
+                pane.PendingSourceCommandTicket = 0;
                 ClearHover(message.Id, pane);
                 DismissCaret(message.Id, pane);
             };
@@ -695,6 +695,12 @@ internal sealed class NativeSourceBridge
             using var payload = JsonDocument.Parse(text);
             if (payload.RootElement.ValueKind != JsonValueKind.Object ||
                 !payload.RootElement.TryGetProperty("edits", out var rows)) return false;
+            if (payload.RootElement.TryGetProperty("commandTicket", out var commandTicket))
+            {
+                if (commandTicket.ValueKind != JsonValueKind.Number || !commandTicket.TryGetInt32(out var ticket) ||
+                    ticket <= 0 || pane.PendingSourceCommandTicket != ticket) return false;
+                pane.PendingSourceCommandTicket = 0;
+            }
             edits = rows.Deserialize<CompletionEdit[]>(Json);
             var hasAnchor = payload.RootElement.TryGetProperty("anchor", out var anchor);
             var hasCaret = payload.RootElement.TryGetProperty("caret", out var caret);
@@ -808,15 +814,15 @@ internal sealed class NativeSourceBridge
     {
         if (pane.CommandSelection == (view.Anchor, view.Caret)) return;
         pane.CommandSelection = (view.Anchor, view.Caret);
-        pane.SelectionPendingTicket = 0;
+        pane.PendingSourceCommandTicket = 0;
         pane.SelectionEpoch++;
     }
 
     private int ApplySelectionCommand(Request request, Pane pane)
     {
         if (pane.Room is not null || !pane.Editor.Visible || request.Revision != pane.DeliveredRevision ||
-            request.Sequence <= 0 || pane.SelectionPendingTicket != request.Sequence) return -1;
-        pane.SelectionPendingTicket = 0;
+            request.Sequence <= 0 || pane.PendingSourceCommandTicket != request.Sequence) return -1;
+        pane.PendingSourceCommandTicket = 0;
         if (pane.Editor.ReadWorkspaceView() is not { } before || pane.CommandSelection != (before.Anchor, before.Caret) ||
             !pane.Editor.RevealWorkspaceSelection(request.Revision, request.Anchor, request.Caret, null)) return -1;
         if (pane.Editor.ReadWorkspaceView() is { } after) ObserveCommandSelection(pane, after);
@@ -832,10 +838,11 @@ internal sealed class NativeSourceBridge
             pane.Editor.WorkspaceRevision != pane.DeliveredRevision || pane.Editor.ReadWorkspaceView() is not { } view) return false;
         pane.Editor.FocusWorkspaceSource();
         ObserveCommandSelection(pane, view);
-        pane.SelectionPendingTicket = selection ? ++pane.SelectionCommandTicket : 0;
+        var guarded = selection || command == "toggleLineComment";
+        pane.PendingSourceCommandTicket = guarded ? ++pane.SourceCommandTicket : 0;
         Post(new { channel = Channel, kind = "sourceFocused", pane.Page, id });
         Post(new { channel = Channel, kind = "sourceCommand", pane.Page, id, command,
-            revision = pane.DeliveredRevision, view.Anchor, view.Caret, epoch = pane.SelectionEpoch, sequence = pane.SelectionPendingTicket });
+            revision = pane.DeliveredRevision, view.Anchor, view.Caret, epoch = pane.SelectionEpoch, sequence = pane.PendingSourceCommandTicket });
         return true;
     }
 
@@ -843,10 +850,11 @@ internal sealed class NativeSourceBridge
     {
         if (keys == (Keys.Shift | Keys.F1)) return RequestHover(id, pane, pointer: false);
         ClearHover(id, pane);
-        if (keys == Keys.Escape) pane.SelectionPendingTicket = 0;
+        if (keys == Keys.Escape) pane.PendingSourceCommandTicket = 0;
         var sourceCommand = keys switch
         {
             Keys.Control | Keys.I => "expandSelection",
+            Keys.Control | Keys.OemQuestion => "toggleLineComment",
             Keys.Alt | Keys.Up => "moveLinesUp",
             Keys.Alt | Keys.Down => "moveLinesDown",
             Keys.Alt | Keys.Shift | Keys.Down => "duplicateLines",
