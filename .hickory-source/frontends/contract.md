@@ -4605,7 +4605,24 @@ also preserves the direction of a backward selection and checks refusal
 when the file becomes generated. The Apple and Android tests cover an
 unterminated final line and preserve the saved baseline.
 
-All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
+Every editor needs multiple selections for editing repeated text. Browser
+uses its established rectangular and multi-cursor commands. Apple and Android
+offer Select all matches in Find and column selection and additional cursors
+above or below in Edit, bounded to 256 selections. Apple broadcasts ordinary
+typing through one native undo transaction. Android broadcasts physical-keyboard
+typing and offers Apply to selections for touch input.
+
+Qt Find selects up to 256 matches in the current source buffer. Typing,
+pasting, Backspace and Delete apply through one native history step, with
+Undo and Redo restoring the group. Apple, Android and Qt retire secondary
+selections when IME composition starts. Qt column and adjacent-caret commands
+and native WinForms multiple selections remain open. The mounted Qt verifier
+opens Find on a CRLF source with `call(alpha, alpha)`. It shows the
+secondary selection, types `call(x, x)` through one two-edit workspace
+batch, and restores both ranges on Undo. It pastes and deletes one 🧪
+grapheme at each caret, then commits `犬` only at the primary caret through
+IME. Making the source read-only clears the secondary mark and preserves
+the exact bytes when a key is pressed.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
 

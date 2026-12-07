@@ -57,6 +57,88 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void verifySourceSelectionGroup() {
+    const auto baseline = QStringLiteral("# 🐝\r\ncall(alpha, alpha)\r\n");
+    const auto first = std::size_t(baseline.indexOf(QStringLiteral("alpha")));
+    Editor editor(baseline.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    editor.activateWindow();
+    auto* input = editor.textControl();
+    input->setFocus();
+    require(editor.reveal(first), "Could not place the selection-group fixture.");
+    editor.openFind();
+    auto* panel = editor.findChild<QFrame*>(QStringLiteral("source-find-panel"));
+    require(panel, "Find panel did not mount.");
+    auto* query = panel->findChild<QLineEdit*>(QStringLiteral("source-find-query"));
+    auto* choose = panel->findChild<QPushButton*>(QStringLiteral("source-find-select-matches"));
+    require(query && choose, "Find did not offer Select all matches.");
+    query->setText(QStringLiteral("alpha"));
+    QTest::mouseClick(choose, Qt::LeftButton);
+    require(QTest::qWaitFor([&] { return !panel->isVisible() && input->hasFocus(); }),
+        "Find did not mount the selection group and return editor focus.");
+
+    const auto read = [&](const QString& body, std::size_t anchor, std::size_t head) {
+        const auto expected = (QStringLiteral("# 🐝\r\ncall(") + body + QStringLiteral(")\r\n")).toUtf8();
+        const auto snapshot = editor.captureSource();
+        const auto selection = editor.sourceSelection();
+        if (!hick_editor_snapshot_equal_bytes(snapshot.get(),
+                reinterpret_cast<const uint8_t*>(expected.constData()), std::size_t(expected.size()))) {
+            qWarning() << "Expected" << QString::fromUtf8(expected) << "in source, projected" << input->toPlainText();
+            require(false, "Grouped input changed the wrong source ranges.");
+        }
+        require(selection.anchor == anchor && selection.caret == head, "Grouped input moved the primary selection incorrectly.");
+    };
+    read(QStringLiteral("alpha, alpha"), first, first + 5);
+    require(input->extraSelections().size() == 1, "The second selection was not visible in the projection.");
+
+    std::vector<Editor::WorkspaceEdit> delivered;
+    require(editor.onWorkspaceEdit([&](auto edit) { delivered.push_back(std::move(edit)); }),
+        "Group fixture could not mount the workspace observer.");
+    QTest::keyClicks(input, QStringLiteral("x"));
+    read(QStringLiteral("x, x"), first + 1, first + 1);
+    QCoreApplication::processEvents();
+    require(delivered.size() == 1 && delivered.front().batch.size() == 2, "Grouped input was not one workspace batch.");
+    require(editor.undo(), "Grouped typing had no undo step.");
+    read(QStringLiteral("alpha, alpha"), first, first + 5);
+    require(input->extraSelections().size() == 1, "Undo did not restore the second selection.");
+    require(editor.redo(), "Grouped typing had no redo step.");
+    read(QStringLiteral("x, x"), first + 1, first + 1);
+
+    QApplication::clipboard()->setText(QStringLiteral("🧪"));
+    const auto pasteShortcut = QKeySequence(QKeySequence::Paste)[0];
+    QKeyEvent paste(QEvent::KeyPress, pasteShortcut.key(), pasteShortcut.keyboardModifiers());
+    QApplication::sendEvent(input, &paste);
+    read(QStringLiteral("x🧪, x🧪"), first + 3, first + 3);
+    QTest::keyClick(input, Qt::Key_Backspace);
+    read(QStringLiteral("x, x"), first + 1, first + 1);
+    require(editor.undo(), "Grouped Backspace had no undo step.");
+    read(QStringLiteral("x🧪, x🧪"), first + 3, first + 3);
+
+    QInputMethodEvent marked(QStringLiteral("候"), {});
+    QApplication::sendEvent(input, &marked);
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("犬"));
+    QApplication::sendEvent(input, &commit);
+    QCoreApplication::processEvents();
+    read(QStringLiteral("x🧪犬, x🧪"), first + 4, first + 4);
+
+    editor.openFind();
+    query->setText(QStringLiteral("🧪"));
+    QTest::mouseClick(choose, Qt::LeftButton);
+    require(QTest::qWaitFor([&] { return !panel->isVisible() && input->extraSelections().size() == 1; }),
+        "Find did not select the two Unicode matches.");
+    input->setReadOnly(true);
+    require(input->extraSelections().isEmpty(), "Read-only source retained a writable selection group.");
+    QTest::keyClicks(input, QStringLiteral("z"));
+    input->setReadOnly(false);
+    const auto snapshot = editor.captureSource();
+    const auto expected = QStringLiteral("# 🐝\r\ncall(x🧪犬, x🧪)\r\n").toUtf8();
+    require(hick_editor_snapshot_equal_bytes(snapshot.get(),
+        reinterpret_cast<const uint8_t*>(expected.constData()), std::size_t(expected.size())),
+        "Typing into a retired read-only group changed source.");
+}
+
 void verifySourcePairs() {
     const auto text = QStringLiteral("# Notes 🧪\r\n```python\r\nresult = call\r\n```\r\n");
     const auto caret = std::size_t(text.indexOf(QStringLiteral("call"))) + 4;
@@ -3653,6 +3735,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--source-multiple-selections-only")}) {
+            verifySourceSelectionGroup();
+            std::puts("Verified Qt Find selections, grouped input, CRLF history, and literal IME commit.");
+            return 0;
+        }
         if (args == QStringList{args.first(), QStringLiteral("--source-pairs-only")}) {
             verifySourcePairs();
             std::puts("Verified Qt delimiter typing, tracked closers, exact CRLF history, clipboard, and IME input.");

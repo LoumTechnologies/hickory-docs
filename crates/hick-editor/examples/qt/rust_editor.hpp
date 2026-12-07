@@ -195,12 +195,17 @@ private:
     };
     using Linked = std::shared_ptr<const LinkedState>;
     bool validateLinked(const LinkedState& state, const QByteArray& bytes = {}, std::size_t count = 0) const;
+    struct SelectionGroup {
+        std::vector<Selection> ranges;
+        std::size_t primary = 0;
+    };
     struct BatchEdit {
         std::vector<SourceReplacement> forward;
         std::vector<SourceReplacement> inverse;
         Selection before;
         Selection after;
         Linked linkedBefore{}, linkedAfter{};
+        std::optional<SelectionGroup> groupBefore{}, groupAfter{};
     };
     using HistoryEdit = std::variant<Edit, BatchEdit>;
 
@@ -235,6 +240,12 @@ private:
     bool commandEnabled(QKeySequence::StandardKey key) const;
     bool runCommand(QKeySequence::StandardKey key);
     bool replaceSelectedText(QString replacement, bool cut = false);
+    bool selectSourceMatches(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges);
+    void clearSourceSelections();
+    bool editSourceSelections(const QString& replacement, int direction = 0);
+    bool editSourceSelectionKey(const QKeyEvent& key);
+    std::optional<HickEditorRange> adjacentGrapheme(std::size_t caret, int direction) const;
+    std::optional<SelectionGroup> sourceSelections_;
     struct KeyEditRun {
         bool insertion;
         std::size_t start;

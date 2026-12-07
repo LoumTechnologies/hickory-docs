@@ -145,6 +145,7 @@ FindResult findLiteral(const HickEditorSnapshot* source, const QString& query, s
     return scan(0, origin, length);
 }
 constexpr std::size_t replaceLimit = 10'000;
+constexpr std::size_t selectionLimit = 256;
 
 struct ReplaceMatches {
     std::vector<HickEditorRange> ranges;
@@ -152,7 +153,7 @@ struct ReplaceMatches {
 };
 
 ReplaceMatches allLiteralMatches(const HickEditorSnapshot* source, const QString& query, bool matchCase,
-                                 const QPromise<ReplaceMatches>& promise) {
+                                 const QPromise<ReplaceMatches>& promise, std::size_t limit = replaceLimit) {
     constexpr std::size_t window = 65'536;
     const auto length = hick_editor_utf16_length(source);
     const auto width = std::size_t(query.size());
@@ -173,16 +174,17 @@ ReplaceMatches allLiteralMatches(const HickEditorSnapshot* source, const QString
             ReplaceMatches& result;
             const QPromise<ReplaceMatches>& promise;
             std::size_t cut;
+            std::size_t limit;
             bool add(HickEditorRange range) const {
                 if (range.start >= cut || promise.isCanceled()) return false;
-                if (result.ranges.size() == replaceLimit) {
+                if (result.ranges.size() == limit) {
                     result.excess = true;
                     return false;
                 }
                 result.ranges.push_back(range);
                 return true;
             }
-        } collector{result, promise, cut};
+        } collector{result, promise, cut, limit};
 
         if (matchCase) {
             hick_editor_visit_literal_utf16(source, start, end,
@@ -362,6 +364,21 @@ protected:
     void paintEvent(QPaintEvent* event) override {
         QPlainTextEdit::paintEvent(event);
         if (composing_) return;
+        if (const auto& group = owner_->sourceSelections_) {
+            QPainter painter(viewport());
+            const auto ink = palette().color(QPalette::Text);
+            for (std::size_t i = 0; i < group->ranges.size(); ++i) {
+                const auto& selected = group->ranges[i];
+                if (i == group->primary || selected.anchor != selected.caret) continue;
+                const auto local = owner_->window_.local(selected.caret);
+                if (!local) continue;
+                QTextCursor cursor(document());
+                cursor.setPosition(*local);
+                auto rect = cursorRect(cursor);
+                rect.setWidth(2);
+                if (viewport()->rect().intersects(rect)) painter.fillRect(rect, ink);
+            }
+        }
         if (hick_editor_snapshot_matches(owner_->inlaySource_.get(), owner_->snapshot_.get())) paintInlayHints();
 #ifdef HICK_EDITOR_QT_COLLABORATION
         if (owner_->peerCarets_.empty()) return;
@@ -691,6 +708,8 @@ public:
         auto* next = new QPushButton(tr("Next"), this);
         auto* close = new QPushButton(QStringLiteral("×"), this);
         replaceAll_ = new QPushButton(tr("Replace all"), this);
+        selectMatches_ = new QPushButton(tr("Select all matches"), this);
+        selectMatches_->setObjectName(QStringLiteral("source-find-select-matches"));
         close->setAccessibleName(tr("Close Find"));
         query_->setPlaceholderText(tr("Find"));
         query_->setAccessibleName(tr("Find"));
@@ -707,7 +726,8 @@ public:
         layout->addWidget(matchCase_, 1, 1);
         layout->addWidget(replace_, 1, 2);
         layout->addWidget(replaceAll_, 1, 3);
-        layout->addWidget(status_, 2, 0, 1, 4);
+        layout->addWidget(status_, 2, 0, 1, 3);
+        layout->addWidget(selectMatches_, 2, 3);
         connect(query_, &QLineEdit::textChanged, this, [this] { invalidate(); });
         connect(matchCase_, &QCheckBox::toggled, this, [this] { invalidate(); });
         connect(replacement_, &QLineEdit::textChanged, this, [this] {
@@ -719,7 +739,8 @@ public:
         connect(previous, &QPushButton::clicked, this, [this] { find(true); });
         connect(next, &QPushButton::clicked, this, [this] { find(false); });
         connect(replace_, &QPushButton::clicked, this, [this] { replaceCurrent(); });
-        connect(replaceAll_, &QPushButton::clicked, this, [this] { replaceAll(); });
+        connect(replaceAll_, &QPushButton::clicked, this, [this] { findAll(false); });
+        connect(selectMatches_, &QPushButton::clicked, this, [this] { findAll(true); });
         connect(editor_->control_, &QPlainTextEdit::textChanged, this, [this] { updateReplace(); });
         connect(close, &QPushButton::clicked, this, [this] { dismiss(); });
         connect(editor_->control_, &QPlainTextEdit::selectionChanged, this, [this] { updateReplace(); });
@@ -774,6 +795,7 @@ public:
             if (!result) { status_->setText(tr("No matches.")); return; }
             match_ = result;
             matchedSource_ = source;
+            editor_->clearSourceSelections();
             editor_->installNearSelection({result->start, result->end});
             status_->clear();
             updateReplace();
@@ -788,7 +810,9 @@ public:
 
     void updateReplace() {
         replace_->setEnabled(canReplace());
-        replaceAll_->setEnabled(!job_ && !query_->text().isEmpty() && !editor_->control_->isReadOnly());
+        const bool canSearch = !job_ && !query_->text().isEmpty() && !editor_->control_->isReadOnly();
+        replaceAll_->setEnabled(canSearch);
+        selectMatches_->setEnabled(canSearch && bool(editor_->buffer_));
     }
 
 protected:
@@ -811,15 +835,16 @@ private:
         status_->setText(accepted ? tr("Replaced match.") : tr("Source or selection changed. Find again."));
     }
 
-    void replaceAll() {
+    void findAll(bool select) {
         invalidate();
+        const auto before = editor_->selection();
         const auto query = query_->text();
         const auto replacement = replacement_->text();
         if (editor_->control_->isReadOnly()) {
             status_->setText(tr("This source is read-only."));
             return;
         }
-        if (query.isEmpty() || !query.isValidUtf16() || !replacement.isValidUtf16() ||
+        if (query.isEmpty() || !query.isValidUtf16() || (!select && !replacement.isValidUtf16()) ||
             editor_->control_->composing()) return;
         auto source = std::shared_ptr<HickEditorSnapshot>(editor_->captureSource());
         auto promise = std::make_shared<QPromise<ReplaceMatches>>();
@@ -828,7 +853,7 @@ private:
         updateReplace();
         status_->setText(tr("Finding matches…"));
         promise->start();
-        connect(job, &QFutureWatcher<ReplaceMatches>::finished, this, [this, job, source, replacement] {
+        connect(job, &QFutureWatcher<ReplaceMatches>::finished, this, [this, job, source, replacement, select, before] {
             job->deleteLater();
             if (job_ != job) return;
             job_ = nullptr;
@@ -840,16 +865,22 @@ private:
                 return;
             }
             const auto result = job->result();
-            if (result.excess) status_->setText(tr("Too many matches. Narrow your search before replacing."));
+            if (result.excess) status_->setText(tr("Too many matches. Narrow your search."));
             else if (result.ranges.empty()) status_->setText(tr("No matches."));
-            else if (editor_->replaceAll(source.get(), result.ranges, replacement))
+            else if (select) {
+                const auto current = editor_->selection();
+                if (current.anchor == before.anchor && current.caret == before.caret &&
+                    editor_->selectSourceMatches(source.get(), result.ranges)) dismiss();
+                else status_->setText(tr("Source or selection changed. Find again."));
+            } else if (editor_->replaceAll(source.get(), result.ranges, replacement))
                 status_->setText(tr("Replaced %1 matches.").arg(result.ranges.size()));
             else status_->setText(tr("The replacement could not be applied."));
         });
         job->setFuture(promise->future());
         const bool matchCase = matchCase_->isChecked();
-        QThreadPool::globalInstance()->start([promise, source, query, matchCase] {
-            if (!promise->isCanceled()) promise->addResult(allLiteralMatches(source.get(), query, matchCase, *promise));
+        QThreadPool::globalInstance()->start([promise, source, query, matchCase, select] {
+            if (!promise->isCanceled()) promise->addResult(
+                allLiteralMatches(source.get(), query, matchCase, *promise, select ? selectionLimit : replaceLimit));
             promise->finish();
         });
     }
@@ -874,6 +905,7 @@ private:
     QLabel* status_;
     QPushButton* replace_;
     QPushButton* replaceAll_ = nullptr;
+    QPushButton* selectMatches_ = nullptr;
     QFutureWatcherBase* job_ = nullptr;
     std::shared_ptr<HickEditorSnapshot> matchedSource_;
     FindResult match_;
@@ -966,8 +998,13 @@ void Editor::mount() {
     connect(control_, &QPlainTextEdit::cursorPositionChanged, this, &Editor::scheduleBlocks);
     connect(control_, &QPlainTextEdit::selectionChanged, this, &Editor::scheduleBlocks);
     const auto verifyOccurrenceCaret = [this] {
-        if (installing_ || (occurrences_.empty() && delimiters_.empty())) return;
+        if (installing_) return;
         const auto selected = selection();
+        if (sourceSelections_) {
+            const auto primary = sourceSelections_->ranges[sourceSelections_->primary];
+            if (primary.anchor != selected.anchor || primary.caret != selected.caret) clearSourceSelections();
+        }
+        if (occurrences_.empty() && delimiters_.empty()) return;
         if (selected.anchor != occurrenceCaret_ || selected.caret != occurrenceCaret_) clearWorkspaceCaretMarks();
     };
     connect(control_, &QPlainTextEdit::cursorPositionChanged, this, verifyOccurrenceCaret);
@@ -1025,6 +1062,7 @@ bool Editor::synchronizeWorkspaceSource(const HickEditorSnapshot* expected, cons
     buffer_ = std::move(incoming);
     snapshot_ = std::move(source);
     sourcePairs_.clear();
+    sourceSelections_.reset();
     control_->cancelPointerSelection();
     beforeEdit_.reset();
     repairSelection_.reset();
@@ -1226,7 +1264,19 @@ void Editor::refreshCaretMarks() {
             appendMark(range, format);
         }
     }
+    if (sourceSelections_) {
+        QTextCharFormat format;
+        format.setBackground(control_->palette().color(QPalette::Highlight));
+        format.setForeground(control_->palette().color(QPalette::HighlightedText));
+        for (std::size_t i = 0; i < sourceSelections_->ranges.size(); ++i) {
+            if (i == sourceSelections_->primary) continue;
+            const auto range = sourceSelections_->ranges[i];
+            if (range.anchor != range.caret)
+                appendMark({std::min(range.anchor, range.caret), std::max(range.anchor, range.caret)}, format);
+        }
+    }
     control_->setExtraSelections(projected);
+    control_->viewport()->update();
 }
 
 std::optional<std::size_t> Editor::workspaceOccurrence(bool forward) const {
@@ -1740,6 +1790,10 @@ bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selectio
     if (!lineAt(selected.anchor) || !lineAt(selected.caret)) return false;
     if (viewport && (viewport->top < 0 || viewport->horizontal < 0 || viewport->column < 0 ||
         lineAt(viewport->origin) != units(viewport->top))) return false;
+    if (sourceSelections_) {
+        const auto& primary = sourceSelections_->ranges[sourceSelections_->primary];
+        if (primary.anchor != selected.anchor || primary.caret != selected.caret) clearSourceSelections();
+    }
     selectionGoalX_.reset();
     clearWorkspaceCaretMarks();
     if (!viewport) {
@@ -1772,7 +1826,7 @@ bool Editor::scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_
 // Linked field traversal can read a call signature at the moving end of the
 // selection. Edit commands still require the ordinary unselected caret.
 std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret(bool includeLinked) const {
-    if (installing_ || parked_ || repairSelection_ || control_->composing() ||
+    if (installing_ || parked_ || repairSelection_ || sourceSelections_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
     const auto selected = selection();
     const auto [from, to] = std::minmax(selected.anchor, selected.caret);
@@ -2170,6 +2224,7 @@ void Editor::projectSelection(Selection selected) {
 }
 
 void Editor::selectAll() {
+    clearSourceSelections();
     selectionGoalX_.reset();
     QScopedValueRollback guard(installing_, true);
     const auto v = control_->verticalScrollBar()->value();
@@ -2483,7 +2538,10 @@ bool Editor::editWrapBoundary(QKeyEvent& key) {
 }
 
 bool Editor::eventFilter(QObject* target, QEvent* event) {
-    if (find_ && target == control_ && event->type() == QEvent::ReadOnlyChange) find_->updateReplace();
+    if (target == control_ && event->type() == QEvent::ReadOnlyChange) {
+        if (control_->isReadOnly()) clearSourceSelections();
+        if (find_) find_->updateReplace();
+    }
     if (find_ && target == control_->viewport() && event->type() == QEvent::Resize) find_->align();
     if (target == control_ && (softWrap_ != SoftWrap::Off || linked_) && repairSelection_ && !control_->composing()
         && (event->type() == QEvent::KeyPress || event->type() == QEvent::InputMethod)) {
@@ -2539,6 +2597,9 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
             selectionGoalX_.reset();
         }
     }
+    if (sourceSelections_ && ((target == control_ && event->type() == QEvent::InputMethod) ||
+        ((target == control_ || target == control_->viewport()) && event->type() == QEvent::MouseButtonPress)))
+        clearSourceSelections();
     if (target == control_ && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
         auto* key = static_cast<QKeyEvent*>(event);
         if (linkedKey(*key, event->type() == QEvent::KeyPress)) {
@@ -2555,7 +2616,7 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
     }
     if (target == control_ && event->type() == QEvent::KeyPress) {
         auto* key = static_cast<QKeyEvent*>(event);
-        if (pairWorkspaceKey(*key) || editWrapBoundary(*key)) {
+        if (editSourceSelectionKey(*key) || pairWorkspaceKey(*key) || editWrapBoundary(*key)) {
             key->accept();
             return true;
         }
@@ -2929,8 +2990,9 @@ bool Editor::runCommand(QKeySequence::StandardKey key) {
         return true;
     }
     case QKeySequence::Cut: return replaceSelectedText({}, true);
-    case QKeySequence::Delete: return replaceSelectedText({});
-    case QKeySequence::Paste: return replaceSelectedText(QApplication::clipboard()->text());
+    case QKeySequence::Delete: return sourceSelections_ ? editSourceSelections({}, 1) : replaceSelectedText({});
+    case QKeySequence::Paste: return sourceSelections_ ? editSourceSelections(QApplication::clipboard()->text())
+                                                     : replaceSelectedText(QApplication::clipboard()->text());
     default: return false;
     }
 }
@@ -3059,6 +3121,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
     linked_.reset();
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+    sourceSelections_.reset();
     mapSourcePairs(range, std::size_t(replacement.size()));
     if (base) {
         const auto generation = workspaceGeneration_;
@@ -3314,6 +3377,7 @@ std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* exp
         Q_ASSERT(restored == HICK_EDITOR_OK);
         Q_UNUSED(restored);
         snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+        sourceSelections_.reset();
         for (auto edit = batch.forward.rbegin(); edit != batch.forward.rend(); ++edit)
             mapSourcePairs(edit->range, std::size_t(edit->text.size()));
         if (splitsCrlf(batch.after.anchor)) ++batch.after.anchor;
@@ -3454,6 +3518,131 @@ std::optional<QByteArray> Editor::packWorkspaceBatch(const std::vector<SourceRep
     return table;
 }
 
+bool Editor::selectSourceMatches(const HickEditorSnapshot* source, const std::vector<HickEditorRange>& ranges) {
+    if (!buffer_ || installing_ || control_->isReadOnly() || control_->composing() ||
+        !hick_editor_snapshot_matches(source, snapshot_.get()) || ranges.empty() || ranges.size() > selectionLimit)
+        return false;
+
+    SelectionGroup group;
+    const auto origin = selection().caret;
+    for (const auto& range : ranges) {
+        if (range.start >= range.end || (!group.ranges.empty() && range.start < group.ranges.back().caret) ||
+            splitsCrlf(range.start) || splitsCrlf(range.end) || !read(range)) return false;
+        group.ranges.push_back({range.start, range.end});
+    }
+    const auto first = std::lower_bound(ranges.begin(), ranges.end(), origin,
+        [](const auto& range, std::size_t offset) { return range.end <= offset; });
+    group.primary = first == ranges.end() ? 0 : std::size_t(first - ranges.begin());
+    const auto selected = group.ranges[group.primary];
+    linked_.reset();
+    sourceSelections_ = group.ranges.size() > 1 ? std::optional{std::move(group)} : std::nullopt;
+    clearWorkspaceCaretMarks();
+    installNearSelection(selected);
+    return true;
+}
+
+void Editor::clearSourceSelections() {
+    if (!sourceSelections_) return;
+    sourceSelections_.reset();
+    refreshCaretMarks();
+}
+
+std::optional<HickEditorRange> Editor::adjacentGrapheme(std::size_t caret, int direction) const {
+    if (direction < 0 ? caret == 0 : caret == hick_editor_utf16_length(snapshot_.get()))
+        return HickEditorRange{caret, caret};
+    std::size_t line = 0;
+    HickEditorRange row{};
+    if (hick_editor_line_at(snapshot_.get(), caret, &line) != HICK_EDITOR_OK ||
+        hick_editor_line_utf16(snapshot_.get(), line, &row) != HICK_EDITOR_OK) return std::nullopt;
+    if (direction < 0 && row.start == caret &&
+        (!line || hick_editor_line_utf16(snapshot_.get(), line - 1, &row) != HICK_EDITOR_OK)) return std::nullopt;
+    if (row.end - row.start > 65'536) return std::nullopt;
+    const auto text = read(row);
+    if (!text) return std::nullopt;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, *text);
+    finder.setPosition(qsizetype(caret - row.start));
+    const auto next = direction < 0 ? finder.toPreviousBoundary() : finder.toNextBoundary();
+    if (next < 0) return std::nullopt;
+    const auto edge = row.start + std::size_t(next);
+    return HickEditorRange{std::min(caret, edge), std::max(caret, edge)};
+}
+
+bool Editor::editSourceSelections(const QString& replacement, int direction) {
+    if (!sourceSelections_ || installing_ || control_->isReadOnly() || control_->composing() ||
+        !replacement.isValidUtf16()) return false;
+    const auto before = *sourceSelections_;
+    const auto primary = before.ranges[before.primary];
+    const auto current = selection();
+    if (primary.anchor != current.anchor || primary.caret != current.caret) return false;
+
+    std::vector<SourceReplacement> edits;
+    SelectionGroup after;
+    std::int64_t shift = 0;
+    for (std::size_t i = 0; i < before.ranges.size(); ++i) {
+        const auto selected = before.ranges[i];
+        const auto [from, to] = std::minmax(selected.anchor, selected.caret);
+        auto range = std::optional{HickEditorRange{from, to}};
+        if (from == to && direction) range = adjacentGrapheme(from, direction);
+        if (!range || (!edits.empty() && edits.back().range.end > range->start)) return false;
+        // Convert replacement line separators per target just as the single
+        // edit path does, without changing separators already in the draft.
+        auto text = replacement;
+        if (text.contains(u'\n')) {
+            std::size_t line = 0;
+            if (hick_editor_line_at(snapshot_.get(), range->start, &line) != HICK_EDITOR_OK) return false;
+            HickEditorRange row{};
+            if (hick_editor_line_utf16(snapshot_.get(), line, &row) != HICK_EDITOR_OK) return false;
+            const auto ending = row.end - row.start >= 2 ? read({row.end - 2, row.end}) : std::nullopt;
+            text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            if (ending == QStringLiteral("\r\n")) text.replace(QStringLiteral("\n"), QStringLiteral("\r\n"));
+        }
+        const auto caret = std::size_t(std::int64_t(range->start) + shift) + std::size_t(text.size());
+        if (range->start != range->end || !text.isEmpty()) {
+            shift += std::int64_t(text.size()) - std::int64_t(range->end - range->start);
+            edits.push_back({*range, std::move(text)});
+        }
+        if (after.ranges.empty() || after.ranges.back().caret != caret) after.ranges.push_back({caret, caret});
+        if (i == before.primary) after.primary = after.ranges.size() - 1;
+    }
+    if (edits.empty()) return true;
+    auto batch = prepareWorkspaceBatch(edits, after.ranges[after.primary], {});
+    if (!batch) return false;
+
+    QScopedValueRollback guard(installing_, true);
+    if (!writeBatch(batch->forward, batch->after)) return false;
+    for (auto& selected : after.ranges) {
+        if (splitsCrlf(selected.caret)) selected.anchor = ++selected.caret;
+    }
+    const auto selected = after.ranges[after.primary];
+    batch->groupBefore = before;
+    if (after.ranges.size() > 1) {
+        batch->groupAfter = after;
+        sourceSelections_ = std::move(after);
+    }
+    appendHistory(std::move(*batch));
+    installNearSelection(selected);
+    return true;
+}
+
+bool Editor::editSourceSelectionKey(const QKeyEvent& key) {
+    if (!sourceSelections_) return false;
+    if (key.key() == Qt::Key_Escape) {
+        clearSourceSelections();
+        return true;
+    }
+    const auto modifiers = key.modifiers() & ~Qt::KeypadModifier;
+    if (modifiers == Qt::NoModifier && (key.key() == Qt::Key_Backspace || key.key() == Qt::Key_Delete)) {
+        editSourceSelections({}, key.key() == Qt::Key_Backspace ? -1 : 1);
+        return true;
+    }
+    const auto text = key.text();
+    if (text.isEmpty() || !text.isValidUtf16() || (!text.front().isPrint() && !text.front().isHighSurrogate()) ||
+        modifiers.testFlag(Qt::MetaModifier) ||
+        (modifiers.testFlag(Qt::ControlModifier) && !modifiers.testFlag(Qt::GroupSwitchModifier))) return false;
+    editSourceSelections(text);
+    return true;
+}
+
 void Editor::mapSourcePairs(HickEditorRange edit, std::size_t inserted) {
     const auto replaced = [edit](std::size_t offset) { return edit.start <= offset && offset < edit.end; };
     sourcePairs_.erase(std::remove_if(sourcePairs_.begin(), sourcePairs_.end(), [&](const auto& pair) {
@@ -3541,6 +3730,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
         if (hick_editor_replace_utf16_many(buffer_.get(), snapshot_.get(), bytes, table.size(), edits.size()) != HICK_EDITOR_OK)
             return false;
         snapshot_.reset(hick_editor_snapshot(buffer_.get()));
+        sourceSelections_.reset();
         for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit)
             mapSourcePairs(edit->range, std::size_t(edit->text.size()));
         normalizeSelection();
@@ -3625,6 +3815,7 @@ bool Editor::replay(bool backward) {
         const auto& restored = backward ? batch->linkedBefore : batch->linkedAfter;
         if (!writeBatch(edits, selection, restored)) return false;
         linked_ = restored;
+        sourceSelections_ = backward ? batch->groupBefore : batch->groupAfter;
         if (backward) --historyPosition_;
         else ++historyPosition_;
         installNearSelection(selection);
