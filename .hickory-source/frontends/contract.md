@@ -5954,6 +5954,25 @@ See `target/issue137-kde-linked/receipt.json`. The WinForms host and
 native control cross-compiled with the native editor enabled. Mounted
 Windows acceptance and nested or computed native desktop fields remain open.
 
+Qt and WinForms also accept an advertised punctuation key for a prepared
+linked completion. The host validates the current row, caret and source
+revision and applies the completion, any import and field selection in one
+native batch. Unprepared keys continue as ordinary input. Clipboard-dependent
+snippets require explicit acceptance. While a linked field is active, its
+selection end supplies the call-hint position. Tab belongs to native field
+traversal and Escape dismisses both the linked session and its hint.
+
+In mounted KDE, the physical `(` key changed `va` to `value(arg, arg, end)`
+with an import in the same undoable batch. The editor selected UTF-16 range
+`[17,20)` and showed `first: str` in bold. Typing `x` updated both mirrors.
+Tab selected `[23,26)` and bolded `end: str`. Shift+Tab restored the first
+argument's hint, and a held answer for the second field could no longer
+publish. Undo and Redo restored the draft and field selection.
+After Escape, typing `z` changed the first argument alone and kept the
+second as `x`. The saved file retained `va`. See
+`target/issue137-linked-signature/receipt.json`, `first.png` and `second.png`.
+The focused Qt and completion-planner checks passed. The WinForms build passed.
+
 ### Caret occurrences in native desktop and browser editors
 
 The Qt and WinForms editors ask for occurrences through the workspace's

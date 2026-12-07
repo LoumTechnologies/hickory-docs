@@ -5445,8 +5445,9 @@ open and navigation history as a browser result.
 After resolving a choice,
 pass the guarded edit plan back to the native history as a single batch.
 Resolve documentation for the highlighted row with its original provider token.
-Only acceptance binds the editor's snippet context and can request clipboard
-values. Preview replies cannot replace a different row's documentation.
+Prepare commit keys only for the still-highlighted row. A snippet that needs
+clipboard context waits for explicit acceptance, which can request it. Preview
+replies cannot replace a different row's documentation.
 Read semantic colours independently of caret requests. Keep their source
 revision and provider identity through the reply. Delimiter reads share
 the browser grammar and retire with the caret ticket.
@@ -5621,8 +5622,11 @@ function attachDesktopCaretLanguage(
     inspect = undefined;
     if (!observation || !source || source.revision !== observation.revision) return;
     const { revision, sequence, caret, reason, typed } = observation;
+    // A native linked selection keeps its editing authority in the host. Its
+    // moving end can refresh the call hint while Tab still belongs to fields.
+    const linked = reason === "linked";
     const navigation = semanticQueries.find(query => reason === "navigation:" + query.kind);
-    present(id, revision, sequence, JSON.stringify({ rows: [], occurrences: [], delimiters: [],
+    present(id, revision, sequence, JSON.stringify({ rows: [], ...(!linked ? { occurrences: [], delimiters: [] } : {}),
       ...(navigation ? { navigation: true, hint: { label: ready ? "Searching…" : "Language services are still opening." } } : {}),
     }));
     if (caret < 0 || caret > source.text.length || reason === "dismiss" ||
@@ -5633,7 +5637,7 @@ function attachDesktopCaretLanguage(
     const currentSource = () => !disposed && active === ticket && readSource()?.revision === revision &&
       buffer.file === file && buffer.namespace === namespace && buffer.sourceRevision === sourceRevision &&
       buffer.text === text;
-    if (/[()[\]{}]/.test(text.slice(Math.max(0, caret - 1), caret + 1))) {
+    if (!linked && /[()[\]{}]/.test(text.slice(Math.max(0, caret - 1), caret + 1))) {
       const readDelimiter = (attempt: number) => {
         if (!currentSource()) return;
         const parsed = readEditorStructure(structureOwner, text, file.path, caret + 10_001);
@@ -5698,14 +5702,17 @@ function attachDesktopCaretLanguage(
     };
 
     function prepareCommitCharacters(index: number, item: CompletionItem, from: number) {
-      if (item.insertTextFormat === 2 || !Array.isArray(item.commitCharacters) || !readSource()?.writable) return;
+      if (!Array.isArray(item.commitCharacters) || !readSource()?.writable) return;
+      let expansion: ReturnType<typeof completionExpansion>;
+      try { expansion = completionExpansion(item); }
+      catch { return; }
       const plans: Record<string, ReturnType<typeof planDesktopCompletion>> = {};
       // Leave room in the popup message for the completion labels and documentation.
       let remaining = 65_536;
       for (const character of new Set(item.commitCharacters)) {
         if (typeof character !== "string" || character.length !== 1 || !/^[\p{P}\p{S}]$/u.test(character)) continue;
         try {
-          const plan = planDesktopCompletion(uri, file.path, item, { text, writable: true }, from, caret, undefined, true, character);
+          const plan = planDesktopCompletion(uri, file.path, item, { text, writable: true }, from, caret, expansion, true, character);
           remaining -= JSON.stringify(plan).length + 8;
           if (remaining < 0) break;
           plans[character] = plan;
@@ -5743,13 +5750,26 @@ function attachDesktopCaretLanguage(
           if (!details || !current() || selected !== index || !rows[index]) return;
           const resolved = { ...item, ...details };
           rows[index] = row(resolved, item.label);
-          prepareCommitCharacters(index, resolved, from);
+          if (resolved.insertTextFormat === 2 && Array.isArray(resolved.commitCharacters) && resolved.commitCharacters.length) {
+            // Resolve in advance for a native key, without reading the user's
+            // clipboard. A snippet that needs it remains an explicit choice.
+            const stillSelected = () => current() && selected === index;
+            void resolveSnippetCompletion(resolved, {
+              source: text, from: caret, to: caret, current: stillSelected, request: resolve,
+              clipboard: async () => { throw Error("Commit punctuation needs a snippet without clipboard context."); },
+            }).then(prepared => {
+              if (!stillSelected()) return;
+              prepareCommitCharacters(index, prepared, from);
+              publish();
+            }).catch(() => { /* The key remains ordinary native input. */ });
+          } else prepareCommitCharacters(index, resolved, from);
           publish();
         });
       };
       choose = (index, insert) => {
         const item = choices[index];
         if (!item || !current() || !readSource()?.writable) return;
+        selected = -1;
         choose = undefined;
         inspect = undefined;
         commits = undefined;
@@ -5780,7 +5800,7 @@ function attachDesktopCaretLanguage(
 
     timer = setTimeout(() => {
       if (!current()) return;
-      void provider.documentHighlight(uri, position).catch(() => []).then(highlights => {
+      if (!linked) void provider.documentHighlight(uri, position).catch(() => []).then(highlights => {
         if (current()) present(id, revision, sequence, JSON.stringify({ occurrences: sourceOccurrences(text, highlights) }));
       });
       void provider.signatureHelp(uri, position).catch(() => null).then(help => {

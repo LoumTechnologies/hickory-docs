@@ -70,8 +70,8 @@ public:
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
-    struct WorkspaceCaret { std::size_t offset; QRect rect; };
-    std::optional<WorkspaceCaret> workspaceCaret() const;
+    struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; };
+    std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
     struct Occurrence { HickEditorRange range; int kind; };
     bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
     bool setWorkspaceDelimiters(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
@@ -2314,14 +2314,18 @@ bool Editor::scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_
     return true;
 }
 
-std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
+// Linked field traversal can read a call signature at the moving end of the
+// selection. Edit commands still require the ordinary unselected caret.
+std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret(bool includeLinked) const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
     const auto selected = selection();
-    if (selected.anchor != selected.caret || linkedContains({selected.caret, selected.caret})) return std::nullopt;
+    const auto [from, to] = std::minmax(selected.anchor, selected.caret);
+    const bool linked = linkedContains({from, to});
+    if (!linked ? from != to : !includeLinked) return std::nullopt;
     const auto rect = control_->cursorRect();
     if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
-    return WorkspaceCaret{selected.caret, rect};
+    return WorkspaceCaret{selected.caret, rect, linked};
 }
 
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }
@@ -4789,11 +4793,15 @@ void verifyWorkspaceLinkedFields() {
             "An invalid field layout changed the source.");
     require(editor.completeWorkspaceSource(original.get(), 2, edits, 9, fields) && exact("value(arg, arg, end)\n", 6, 9),
             "The completion did not select the first field.");
+    const auto firstHint = editor.workspaceCaret(true);
+    require(firstHint && firstHint->linked && firstHint->offset == 9 && !editor.workspaceCaret(),
+            "The first field did not expose a read-only call hint position.");
     require(editor.undo() && exact("va\n", 2, 2) && editor.redo() && exact("value(arg, arg, end)\n", 6, 9),
             "Completion Undo and Redo missed the linked selection.");
     QInputMethodEvent preedit(QStringLiteral("候"), {});
     QApplication::sendEvent(input, &preedit);
-    require(hick_editor_utf16_length(editor.captureSource().get()) == 21, "Marked text changed the retained source.");
+    require(hick_editor_utf16_length(editor.captureSource().get()) == 21 && !editor.workspaceCaret(true),
+            "Marked text changed the source or exposed a provisional call hint position.");
     QInputMethodEvent commit;
     commit.setCommitString(QStringLiteral("猫"));
     QApplication::sendEvent(input, &commit);
@@ -4804,6 +4812,9 @@ void verifyWorkspaceLinkedFields() {
     const auto mirrored = QStringLiteral("value(猫, 猫, end)\n").toUtf8();
     QTest::keyClick(input, Qt::Key_Tab);
     require(exact(mirrored, 12, 15) && input->hasFocus(), "Tab did not select the second field.");
+    const auto nextHint = editor.workspaceCaret(true);
+    require(nextHint && nextHint->linked && nextHint->offset == 15 && !editor.workspaceCaret(),
+            "Tab did not move the read-only call hint position.");
     QTest::keyClick(input, Qt::Key_Tab, Qt::ShiftModifier);
     require(exact(mirrored, 6, 7), "Shift+Tab did not return to the first field.");
     QTest::keyClick(input, Qt::Key_Tab);

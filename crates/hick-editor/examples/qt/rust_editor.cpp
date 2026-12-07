@@ -1761,14 +1761,18 @@ bool Editor::scrollWorkspaceMinimap(const HickEditorSnapshot* source, std::size_
     return true;
 }
 
-std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret() const {
+// Linked field traversal can read a call signature at the moving end of the
+// selection. Edit commands still require the ordinary unselected caret.
+std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret(bool includeLinked) const {
     if (installing_ || parked_ || repairSelection_ || control_->composing() ||
         !control_->hasFocus() || !control_->isVisible()) return std::nullopt;
     const auto selected = selection();
-    if (selected.anchor != selected.caret || linkedContains({selected.caret, selected.caret})) return std::nullopt;
+    const auto [from, to] = std::minmax(selected.anchor, selected.caret);
+    const bool linked = linkedContains({from, to});
+    if (!linked ? from != to : !includeLinked) return std::nullopt;
     const auto rect = control_->cursorRect();
     if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
-    return WorkspaceCaret{selected.caret, rect};
+    return WorkspaceCaret{selected.caret, rect, linked};
 }
 
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }

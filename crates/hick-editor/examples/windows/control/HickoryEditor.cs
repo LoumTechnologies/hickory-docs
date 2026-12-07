@@ -349,16 +349,19 @@ public sealed class HickoryEditor : UserControl
         return true;
     }
 
-    public (long Offset, Rectangle Bounds)? ReadWorkspaceCaret()
+    // Call hints can read the active end of a linked selection without
+    // granting the edit authority of an ordinary collapsed caret.
+    public (long Offset, Rectangle Bounds, bool Linked)? ReadWorkspaceCaret(bool includeLinked = false)
     {
         if (IsDisposed || installing || input.Composing || !input.Focused || !input.Visible ||
             parked is not null || pendingProjectionSelection is not null) return null;
         var selected = Selection();
-        if (selected.Start != selected.End || input.SelectionLength != 0 || linked?.Contains(selected.Range) == true) return null;
-        var local = input.GetPositionFromCharIndex(input.SelectionStart);
+        var linkedField = linked?.Contains(selected.Range) == true;
+        if (linkedField ? !includeLinked : selected.Start != selected.End || input.SelectionLength != 0) return null;
+        var local = input.GetPositionFromCharIndex(input.SelectionStart + input.SelectionLength);
         var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
         return input.ClientRectangle.IntersectsWith(bounds)
-            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size)) : null;
+            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField) : null;
     }
 
     public void FocusWorkspaceSource() => input.Focus();
@@ -1743,7 +1746,12 @@ public sealed class HickoryEditor : UserControl
     private bool HandleLinkedKey(Keys keys)
     {
         if (linked is not { } current || input.ReadOnly || input.Composing) return false;
-        if (keys == Keys.Escape) { linked = null; return true; }
+        if (keys == Keys.Escape)
+        {
+            linked = null;
+            WorkspaceCaretInvalidated?.Invoke();
+            return true;
+        }
         if (keys != Keys.Tab && keys != (Keys.Shift | Keys.Tab)) return false;
         FlushPendingProjection();
         if (!current.Contains(Selection().Range)) return false;
@@ -1758,6 +1766,7 @@ public sealed class HickoryEditor : UserControl
         }
         linked = next.Index == 0 ? null : current with { Active = next.Index };
         RevealHistorySelection(new WindowSelection(next.From, next.To));
+        WorkspaceCaretChanged?.Invoke();
         return true;
     }
 

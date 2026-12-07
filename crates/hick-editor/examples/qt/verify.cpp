@@ -131,11 +131,15 @@ void verifyWorkspaceLinkedFields() {
             "An invalid field layout changed the source.");
     require(editor.completeWorkspaceSource(original.get(), 2, edits, 9, fields) && exact("value(arg, arg, end)\n", 6, 9),
             "The completion did not select the first field.");
+    const auto firstHint = editor.workspaceCaret(true);
+    require(firstHint && firstHint->linked && firstHint->offset == 9 && !editor.workspaceCaret(),
+            "The first field did not expose a read-only call hint position.");
     require(editor.undo() && exact("va\n", 2, 2) && editor.redo() && exact("value(arg, arg, end)\n", 6, 9),
             "Completion Undo and Redo missed the linked selection.");
     QInputMethodEvent preedit(QStringLiteral("候"), {});
     QApplication::sendEvent(input, &preedit);
-    require(hick_editor_utf16_length(editor.captureSource().get()) == 21, "Marked text changed the retained source.");
+    require(hick_editor_utf16_length(editor.captureSource().get()) == 21 && !editor.workspaceCaret(true),
+            "Marked text changed the source or exposed a provisional call hint position.");
     QInputMethodEvent commit;
     commit.setCommitString(QStringLiteral("猫"));
     QApplication::sendEvent(input, &commit);
@@ -146,6 +150,9 @@ void verifyWorkspaceLinkedFields() {
     const auto mirrored = QStringLiteral("value(猫, 猫, end)\n").toUtf8();
     QTest::keyClick(input, Qt::Key_Tab);
     require(exact(mirrored, 12, 15) && input->hasFocus(), "Tab did not select the second field.");
+    const auto nextHint = editor.workspaceCaret(true);
+    require(nextHint && nextHint->linked && nextHint->offset == 15 && !editor.workspaceCaret(),
+            "Tab did not move the read-only call hint position.");
     QTest::keyClick(input, Qt::Key_Tab, Qt::ShiftModifier);
     require(exact(mirrored, 6, 7), "Shift+Tab did not return to the first field.");
     QTest::keyClick(input, Qt::Key_Tab);

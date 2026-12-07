@@ -55,8 +55,8 @@ public:
     };
     bool onWorkspaceEdit(std::function<void(WorkspaceEdit)> notify);
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
-    struct WorkspaceCaret { std::size_t offset; QRect rect; };
-    std::optional<WorkspaceCaret> workspaceCaret() const;
+    struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; };
+    std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
     struct Occurrence { HickEditorRange range; int kind; };
     bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
     bool setWorkspaceDelimiters(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);

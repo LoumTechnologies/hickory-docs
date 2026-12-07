@@ -732,6 +732,7 @@ internal sealed class NativeSourceBridge
         public int Revision { get; set; }
         public long DeliveredRevision { get; set; }
         public long? LanguageCaret { get; set; }
+        public bool LanguageLinked { get; set; }
         public long LanguageRevision { get; set; } = -1;
         public long ViewRevision { get; set; } = -1;
         public HickoryEditor.WorkspaceView? LastView { get; set; }
@@ -1014,7 +1015,7 @@ internal sealed class NativeSourceBridge
     private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null,
         HickoryEditor.Occurrence[]? Occurrences = null, bool Navigation = false, long[][]? Delimiters = null);
     private sealed record CompletionEdit(long From, long To, string Text);
-    private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed);
+    private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed, WorkspaceLinkedField[]? Fields = null);
     private sealed record CaretCommits(int Index, Dictionary<string, CompletionBatch>? Plans);
 
     private sealed class CaretLanguagePopup : Panel
@@ -1164,10 +1165,11 @@ internal sealed class NativeSourceBridge
         }
     }
 
-    private bool CurrentCaret(Pane pane, long revision, int sequence) =>
+    private bool CurrentCaret(Pane pane, long revision, int sequence, bool includeLinked = false) =>
         pane.Room is null && pane.DeliveredRevision == revision && pane.Editor.WorkspaceRevision == revision &&
         pane.LanguageRevision == revision && pane.LanguageSequence == sequence && pane.LanguageCaret is long caret &&
-        pane.Editor.ReadWorkspaceCaret()?.Offset == caret;
+        pane.Editor.ReadWorkspaceCaret(includeLinked) is { } native && native.Offset == caret &&
+        native.Linked == pane.LanguageLinked;
 
     private bool RevealWorkspaceSelection(Request request, Pane pane)
     {
@@ -1189,8 +1191,8 @@ internal sealed class NativeSourceBridge
     private static void PlaceCaretPopup(Pane pane)
     {
         if (pane.Popup is null) return;
-        if (pane.Editor.ReadWorkspaceCaret() is { } native && native.Offset == pane.LanguageCaret &&
-            pane.LanguageRevision == pane.Editor.WorkspaceRevision)
+        if (pane.Editor.ReadWorkspaceCaret(includeLinked: true) is { } native && native.Offset == pane.LanguageCaret &&
+            pane.LanguageRevision == pane.Editor.WorkspaceRevision && native.Linked == pane.LanguageLinked)
             pane.Popup.Place(native.Bounds);
         else
             pane.Popup.Hide();
@@ -1202,6 +1204,7 @@ internal sealed class NativeSourceBridge
         pane.Popup?.Hide();
         if (pane.LanguageCaret is null) return;
         pane.LanguageCaret = null;
+        pane.LanguageLinked = false;
         pane.ChoicePending = pane.OfferRequested = false;
         pane.Navigating = false;
         Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
@@ -1237,8 +1240,9 @@ internal sealed class NativeSourceBridge
         if (pane.Editor.WorkspaceRevision != pane.DeliveredRevision) return;
         var revision = pane.Editor.WorkspaceRevision;
         ReportSourceView(id, pane, revision);
-        if (pane.Editor.ReadWorkspaceCaret() is not { } native) { DismissCaret(id, pane); return; }
-        if (reason == "caret" && pane.LanguageCaret == native.Offset && pane.LanguageRevision == revision)
+        if (pane.Editor.ReadWorkspaceCaret(includeLinked: true) is not { } native) { DismissCaret(id, pane); return; }
+        if (reason == "caret" && pane.LanguageCaret == native.Offset && pane.LanguageRevision == revision &&
+            pane.LanguageLinked == native.Linked)
         {
             PlaceCaretPopup(pane);
             return;
@@ -1250,21 +1254,25 @@ internal sealed class NativeSourceBridge
             popup.Hide();
         }
         pane.LanguageCaret = native.Offset;
+        pane.LanguageLinked = native.Linked;
         pane.LanguageRevision = revision;
         pane.ChoicePending = false;
-        pane.OfferRequested = reason != "caret";
-        pane.Navigating = reason.StartsWith("navigation:", StringComparison.Ordinal);
+        pane.OfferRequested = !native.Linked && reason != "caret";
+        pane.Navigating = !native.Linked && reason.StartsWith("navigation:", StringComparison.Ordinal);
         Post(new { channel = Channel, kind = "caretLanguage", pane.Page, id,
-            revision, sequence = ++pane.LanguageSequence, caret = native.Offset, reason, typed });
+            revision, sequence = ++pane.LanguageSequence, caret = native.Offset,
+            reason = native.Linked ? "linked" : reason, typed = native.Linked ? "" : typed });
     }
 
     private void PresentCaretLanguage(Request request, Pane pane)
     {
-        if (request.Text is not { Length: <= 1_048_576 } content || !CurrentCaret(pane, request.Revision, request.Sequence)) return;
+        if (request.Text is not { Length: <= 1_048_576 } content ||
+            !CurrentCaret(pane, request.Revision, request.Sequence, includeLinked: true)) return;
         CaretReading? reading;
         try { reading = JsonSerializer.Deserialize<CaretReading>(content, Json); }
         catch (JsonException) { return; }
         if (reading is null || reading.Rows is { Length: > 160 } || reading.Rows?.Any(row => row?.Label is null) == true) return;
+        if (pane.LanguageLinked && (reading.Rows is not { Length: 0 } || reading.Commits is not null || reading.Navigation)) return;
         if (reading.Occurrences is { } marks)
         {
             if (!pane.Editor.SetWorkspaceOccurrences(request.Revision, pane.LanguageCaret!.Value, marks)) return;
@@ -1383,7 +1391,7 @@ internal sealed class NativeSourceBridge
     private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "",
         WorkspaceLinkedField[]? fields = null)
     {
-        if (edits is null || edits.Length > 10_000 || edits.Any(edit => edit?.Text is null)) return false;
+        if (edits is null || edits.Length > 10_000 || edits.Any(edit => edit?.Text is null) || fields is { Length: 0 or > 4096 }) return false;
         if (!pane.Editor.CompleteWorkspaceSource(revision, pane.LanguageCaret!.Value,
             edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), caret, fields)) return false;
         var changed = pane.Editor.WorkspaceRevision != revision;
@@ -1401,7 +1409,7 @@ internal sealed class NativeSourceBridge
         var revision = pane.Editor.WorkspaceRevision;
         var typed = character.ToString();
         return CurrentCaret(pane, revision, pane.LanguageSequence) &&
-            ApplyCaretEdits(id, pane, revision, plan.Edits, plan.Caret, plan.Typed == typed ? typed : "");
+            ApplyCaretEdits(id, pane, revision, plan.Edits, plan.Caret, plan.Typed == typed ? typed : "", plan.Fields);
     }
 
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
