@@ -152,6 +152,10 @@ keyboard edit to the workspace after the corresponding source revision arrives.
 Moving the caret, closing the popup or losing focus retires that reading even
 if the source revision stays the same. Resolve the chosen row in the workspace,
 then check the source and caret again before making the native history entry.
+Use the current row's prepared batch for a provider commit character. A
+normal key event remains available when the batch is stale or still being
+prepared. Report the character to the language service after publishing
+the new draft, so the next completion uses the accepted text.
 
 <ui:copy id="linux-simple-workspace-window">
 #include <KAboutData>
@@ -276,6 +280,7 @@ public:
 
     void present(const QJsonObject &content)
     {
+        commits = content.value(QStringLiteral("commits")).toObject();
         const auto next = content.value(QStringLiteral("rows")).toArray();
         if (next != rows) {
             const auto previous = offers->currentRow();
@@ -312,6 +317,12 @@ public:
     bool containsRow(int row) const { return row >= 0 && row < offers->count(); }
     void move(int step) { offers->setCurrentRow((currentRow() + step + offers->count()) % offers->count()); }
 
+    QJsonObject commitPlan(const QString &character) const
+    {
+        if (!containsRow(currentRow()) || commits.value(QStringLiteral("index")).toInt(-1) != currentRow()) return {};
+        return commits.value(QStringLiteral("plans")).toObject().value(character).toObject();
+    }
+
     void place(QRect caret)
     {
         const auto area = parentWidget()->rect();
@@ -341,6 +352,7 @@ private:
     QListWidget *offers;
     QLabel *documentation;
     QJsonArray rows;
+    QJsonObject commits;
     bool hasHint = false;
 };
 
@@ -419,7 +431,11 @@ private:
                 {QStringLiteral("start"), double(part.range.start)}, {QStringLiteral("end"), double(part.range.end)},
                 {QStringLiteral("text"), part.text}});
             emit sourceBatchEdited(id, base, batch, double(edit.caret));
-            reportCaret(id, *pane);
+            const auto commit = std::exchange(pane->batchContinuation, std::nullopt);
+            if (commit && commit->first == base)
+                reportCaret(id, *pane, QStringLiteral("typed"), commit->second);
+            else
+                reportCaret(id, *pane);
         });
     }
 
@@ -591,8 +607,16 @@ public slots:
         pane->choicePending = false;
         const auto reading = QJsonDocument::fromJson(payload.toUtf8());
         if (!reading.isArray()) return false;
+        return applyCaretEdits(id, *pane, reading.array(), selected);
+    }
+
+private:
+    bool applyCaretEdits(const QString &id, Pane &pane, const QJsonArray &batch, int selected, const QString &typed = {})
+    {
+        if (selected < 0 || batch.size() > 10'000) return false;
         std::vector<hick_editor::Editor::SourceReplacement> edits;
-        for (const auto &entry : reading.array()) {
+        edits.reserve(std::size_t(batch.size()));
+        for (const auto &entry : batch) {
             const auto object = entry.toObject();
             const auto from = object.value(QStringLiteral("from")).toInteger(-1);
             const auto to = object.value(QStringLiteral("to")).toInteger(-1);
@@ -600,15 +624,18 @@ public slots:
             if (from < 0 || to < from || double(to) > 9007199254740991. || !text.isString()) return false;
             edits.push_back({{std::size_t(from), std::size_t(to)}, text.toString()});
         }
-        const auto accepted = pane->editor->completeWorkspaceSource(pane->delivered.get(), *pane->languageCaret,
+        const auto accepted = pane.editor->completeWorkspaceSource(pane.delivered.get(), *pane.languageCaret,
             edits, std::size_t(selected));
         if (accepted) {
-            dismissCaret(id, *pane);
-            queueSelection(id, pane->editor);
+            if (!typed.isEmpty() && !edits.empty()) pane.batchContinuation = std::make_pair(pane.revision, typed);
+            dismissCaret(id, pane);
+            if (!typed.isEmpty() && edits.empty()) reportCaret(id, pane, QStringLiteral("typed"), typed);
+            else queueSelection(id, pane.editor);
         }
         return accepted;
     }
 
+public slots:
     void closePane(const QString &id)
     {
         if (const auto request = pending.take(id)) {
@@ -751,6 +778,17 @@ private:
         emit caretCompletionChosen(id, pane.revision, pane.languageSequence, index, insert);
     }
 
+    bool commitCaretCharacter(const QString &id, Pane &pane, const QString &character)
+    {
+        if (character.size() != 1 || pane.choicePending || !pane.popup || !pane.popup->isVisible()) return false;
+        const auto plan = pane.popup->commitPlan(character);
+        if (plan.isEmpty() || !currentCaret(pane, pane.revision, pane.languageSequence)) return false;
+        const auto edits = plan.value(QStringLiteral("edits"));
+        const auto typed = plan.value(QStringLiteral("typed")).toString();
+        return edits.isArray() && applyCaretEdits(id, pane, edits.toArray(),
+            plan.value(QStringLiteral("caret")).toInt(-1), typed == character ? typed : QString());
+    }
+
     bool handleCaretKey(const QString &id, Pane &pane, QKeyEvent *key, bool pressed)
     {
         if (!pane.languageEnabled) return false;
@@ -761,6 +799,9 @@ private:
         } else if (modifiers == Qt::NoModifier && key->key() == Qt::Key_Escape &&
                    (pane.offerRequested || (pane.popup && pane.popup->isVisible()))) {
             if (pressed) dismissCaret(id, pane);
+        } else if (pressed && (modifiers == Qt::NoModifier || modifiers == Qt::ShiftModifier) &&
+                   key->count() == 1 && commitCaretCharacter(id, pane, key->text())) {
+            // The prepared batch already contains the key's input.
         } else {
             const auto value = key->key();
             const bool move = value == Qt::Key_Up || value == Qt::Key_Down;
@@ -905,6 +946,7 @@ private:
         bool languageEnabled = false;
         bool choicePending = false;
         bool offerRequested = false;
+        std::optional<std::pair<int, QString>> batchContinuation;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;
 #endif

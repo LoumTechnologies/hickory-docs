@@ -1,6 +1,6 @@
 import {expect,it} from 'vitest';
 import cases from '../../../simple-contract/completion-plan-cases.json';
-import {planCompletion,planCompletionGroup,type CompletionExpansion} from './CompletionPlan';
+import {planCompletion,planCompletionGroup,planDesktopCompletion,type CompletionExpansion} from './CompletionPlan';
 import derived from '../../../simple-contract/snippet-derived-cases.json';
 import {readSnippetTransform} from './SnippetTransform';
 import {beginSnippet,editSnippet} from './SnippetSession';
@@ -44,4 +44,32 @@ it('keeps fields for a source-equal snippet group without a text patch',()=>{
  expect(draft.parallel?.source).toBe(source);
  expect(draft.parallel?.primary).toBe(1);
  expect(draft.parallel?.peers.map(peer=>[peer.from,peer.selection.from,peer.selection.to])).toEqual([[0,0,2],[3,0,2]]);
+});
+
+it('prepares native punctuation and an import as one insert-range batch', () => {
+  const text = '😀\nbook.pCents\n';
+  const position = (character: number) => ({ line: 1, character });
+  const item = {
+    label: 'priceCents',
+    textEdit: { insert: { start: position(5), end: position(7) }, replace: { start: position(5), end: position(12) }, newText: 'priceCents' },
+    additionalTextEdits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import book\n' }],
+  };
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', item, { text, writable: true }, 8, 10, undefined, true, '.')).toEqual({
+    edits: [{ from: 0, to: 0, text: 'import book\n' }, { from: 8, to: 10, text: 'priceCents.' }],
+    caret: 31, typed: '.',
+  });
+  expect(() => planDesktopCompletion('hick:///a.py', 'different.py', item, { text, writable: true }, 8, 10, undefined, true, '.')).toThrow();
+  expect(() => planDesktopCompletion('hick:///a.py', 'a.py', item, { text, writable: false }, 8, 10, undefined, true, '.')).toThrow();
+});
+
+it('keeps punctuation already in a native completion and only retriggers after the caret passes it', () => {
+  const text = 'book.ch(\n';
+  const snapshot = { text, writable: true };
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', { label: 'checkout' }, snapshot, 5, 7, undefined, true, '(')).toEqual({
+    edits: [{ from: 5, to: 7, text: 'checkout' }], caret: 13, typed: '',
+  });
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', { label: 'checkout', insertText: 'checkout(' },
+    { text: 'book.ch\n', writable: true }, 5, 7, undefined, true, '(')).toEqual({
+    edits: [{ from: 5, to: 7, text: 'checkout(' }], caret: 14, typed: '(',
+  });
 });

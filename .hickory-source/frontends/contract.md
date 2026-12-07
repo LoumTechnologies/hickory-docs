@@ -5938,8 +5938,7 @@ The focused Qt `--completion-only` witness accepted a member and import in
 one batch with exact native Undo and Redo. It also exercised a moved caret,
 a retired source revision, read-only source and a caret inside a surrogate pair.
 The WinForms host and native control cross-compiled with the native editor
-enabled. Mounted Windows acceptance, native linked fields and commit
-punctuation remain open.
+enabled. Mounted Windows acceptance and native linked fields remain open.
 
 ### Inline reading in the Rust-backed browser
 
@@ -5992,6 +5991,20 @@ UTF-16 offset 37. Undo and Redo restored the two drafts, and the initial
 acceptance preserved focus and viewport. The Apple and Android draft
 witnesses check an opening parenthesis already present immediately before
 a linked field. Both iOS variants built for the arm64 simulator.
+
+Qt and WinForms prepare punctuation batches as the highlighted plain-text
+offer resolves. The native key applies the batch only for the same draft,
+caret and selected row. A key typed while preparation is pending remains
+literal. Once a prepared batch publishes its new draft, the inserted
+punctuation can trigger the next provider request.
+
+In mounted KDE with a controlled Python provider, typing `.` on `book.pC`
+accepted `book.priceCents.` and added `# imported` in one native batch.
+Undo and Redo restored the two drafts and their caret positions. The next
+provider request carried `.` at line 2, column 25. With another response
+held, typing `.q` kept `book.pH.q` after the old response arrived. The pane
+retained its bounds and the saved file kept its original bytes. See
+`target/issue137-kde-punctuation/receipt.json`.
 
 ### Linked fields in the Rust-backed iOS editor
 

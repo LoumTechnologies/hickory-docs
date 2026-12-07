@@ -38,6 +38,7 @@ internal sealed class NativeSourceBridge
         public bool LanguageQueued { get; set; }
         public bool OfferRequested { get; set; }
         public bool ChoicePending { get; set; }
+        public (long Revision, string Text)? BatchContinuation { get; set; }
         public CaretLanguagePopup? Popup { get; set; }
     }
 
@@ -219,6 +220,7 @@ internal sealed class NativeSourceBridge
             editor.WorkspaceCaretChanged += () => QueueCaret(message.Id, pane);
             editor.WorkspaceCaretInvalidated += () => DismissCaret(message.Id, pane);
             editor.SetWorkspaceCaretKeyHandler(keys => HandleCaretKey(message.Id, pane, keys));
+            editor.SetWorkspaceCaretTextHandler(text => CommitCaretCharacter(message.Id, pane, text));
             editor.WorkspaceEditDelivered += (edit, keyboard) =>
             {
                 if (edit.Batch is { } edits)
@@ -227,8 +229,15 @@ internal sealed class NativeSourceBridge
                     Post(new { channel = Channel, kind = "edit", message.Page, message.Id,
                         edit.BaseRevision, edit.Start, edit.End, edit.Text });
                 pane.DeliveredRevision = edit.BaseRevision + 1;
+                var continuation = pane.BatchContinuation;
+                pane.BatchContinuation = null;
                 if (editor.WorkspaceRevision == pane.DeliveredRevision)
-                    ReportCaret(message.Id, pane, keyboard ? "typed" : "caret", edit.Text);
+                {
+                    if (edit.Batch is not null && continuation is { } committed && committed.Revision == edit.BaseRevision)
+                        ReportCaret(message.Id, pane, "typed", committed.Text);
+                    else
+                        ReportCaret(message.Id, pane, keyboard ? "typed" : "caret", edit.Text);
+                }
             };
         }
         var wrapping = Environment.GetEnvironmentVariable("HICKORY_RUST_WRAP");
@@ -249,8 +258,10 @@ internal sealed class NativeSourceBridge
 
     private sealed record CaretRow(string Label, string Detail, string Info);
     private sealed record CaretHint(string Label, int[]? Active);
-    private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint);
+    private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null);
     private sealed record CompletionEdit(long From, long To, string Text);
+    private sealed record CompletionBatch(CompletionEdit[]? Edits, long Caret, string? Typed);
+    private sealed record CaretCommits(int Index, Dictionary<string, CompletionBatch>? Plans);
 
     private sealed class CaretLanguagePopup : Panel
     {
@@ -262,6 +273,7 @@ internal sealed class NativeSourceBridge
         };
         private readonly Label documentation = new() { AutoEllipsis = true };
         private CaretRow[] rows = [];
+        private CaretCommits? commits;
 
         public CaretLanguagePopup(HickoryEditor editor, Action<int> choose)
         {
@@ -278,6 +290,7 @@ internal sealed class NativeSourceBridge
 
         public void Present(CaretReading reading)
         {
+            commits = reading.Commits;
             var next = reading.Rows ?? [];
             if (!rows.SequenceEqual(next))
             {
@@ -320,6 +333,9 @@ internal sealed class NativeSourceBridge
         public int Index => offers.SelectedIndex;
         public bool Contains(int index) => index >= 0 && index < rows.Length;
         public void MoveSelection(int step) => offers.SelectedIndex = (Index + step + rows.Length) % rows.Length;
+
+        public CompletionBatch? CommitPlan(char character) => Contains(Index) && commits?.Index == Index
+            ? commits.Plans?.GetValueOrDefault(character.ToString()) : null;
 
         public void Place(Rectangle caret)
         {
@@ -483,12 +499,30 @@ internal sealed class NativeSourceBridge
         CompletionEdit[]? edits;
         try { edits = JsonSerializer.Deserialize<CompletionEdit[]>(content, Json); }
         catch (JsonException) { return false; }
+        return ApplyCaretEdits(request.Id, pane, request.Revision, edits, request.Caret);
+    }
+
+    private bool ApplyCaretEdits(Guid id, Pane pane, long revision, CompletionEdit[]? edits, long caret, string typed = "")
+    {
         if (edits is null || edits.Length > 10_000 || edits.Any(edit => edit?.Text is null)) return false;
-        if (!pane.Editor.CompleteWorkspaceSource(request.Revision, pane.LanguageCaret!.Value,
-            edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), request.Caret)) return false;
-        DismissCaret(request.Id, pane);
-        QueueCaret(request.Id, pane);
+        if (!pane.Editor.CompleteWorkspaceSource(revision, pane.LanguageCaret!.Value,
+            edits.Select(edit => new ReplicaSourceEdit(edit.From, edit.To, edit.Text)).ToArray(), caret)) return false;
+        var changed = pane.Editor.WorkspaceRevision != revision;
+        if (typed.Length != 0 && changed) pane.BatchContinuation = (revision, typed);
+        DismissCaret(id, pane);
+        if (typed.Length != 0 && !changed) ReportCaret(id, pane, "typed", typed);
+        else QueueCaret(id, pane);
         return true;
+    }
+
+    private bool CommitCaretCharacter(Guid id, Pane pane, char character)
+    {
+        if (pane.ChoicePending || pane.Popup is not { Visible: true } popup || popup.CommitPlan(character) is not { } plan)
+            return false;
+        var revision = pane.Editor.WorkspaceRevision;
+        var typed = character.ToString();
+        return CurrentCaret(pane, revision, pane.LanguageSequence) &&
+            ApplyCaretEdits(id, pane, revision, plan.Edits, plan.Caret, plan.Typed == typed ? typed : "");
     }
 
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)

@@ -55,6 +55,19 @@ export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,f
  const fields=(inserted.fields??[]).map(field=>{validateOffset(inserted.text,field.from);validateOffset(inserted.text,field.to);if(field.from>field.to)throw new Error('Invalid snippet field');return {...field,from:insertionFrom+field.from,to:insertionFrom+field.to};});
  return {path,before:source,plan,insertionFrom,fields,primary:{from,to,text:inserted.text},additional:unique,selection:{from:insertionFrom+selected.from,to:insertionFrom+selected.to}};
 }
+export function planDesktopCompletion(uri: string, path: string, item: unknown, snapshot: SourceSnapshot,
+  from: number, caret: number, expansion: CompletionExpansion | undefined, insert: boolean, punctuation?: string) {
+  const draft = planCompletion(uri, item, snapshot, from, caret, expansion, insert, punctuation);
+  if (draft.path !== path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret)
+    throw Error("Completion no longer matches the caret.");
+  if (draft.fields.some(field => field.index > 0) || draft.selection.from !== draft.selection.to)
+    throw Error("Linked completion fields are unavailable in this editor.");
+  const patch = draft.plan.patches[0];
+  const selected = draft.selection.to;
+  const after = patch?.after ?? snapshot.text;
+  return { edits: patch?.edits ?? [], caret: selected, typed: punctuation && after.endsWith(punctuation, selected) ? punctuation : "" };
+}
+
 function prepareCompletionGroup(uri:string,snapshot:SourceSnapshot,captures:readonly CapturedCompletion[]) {
  const first = captures[0];
  if (!first || captures.length < 2 || captures.length > 16) throw new Error("Select 2 to 16 carets for a completion group.");

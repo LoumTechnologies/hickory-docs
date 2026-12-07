@@ -1236,8 +1236,10 @@ public sealed class HickoryEditor : UserControl
     public event Action? WorkspaceCaretChanged;
     public event Action? WorkspaceCaretInvalidated;
     private Func<Keys, bool>? workspaceCaretKey;
+    private Func<char, bool>? workspaceCaretText;
 
     public void SetWorkspaceCaretKeyHandler(Func<Keys, bool> handler) => workspaceCaretKey = handler;
+    public void SetWorkspaceCaretTextHandler(Func<char, bool> handler) => workspaceCaretText = handler;
     public long WorkspaceRevision { get; private set; }
 
     public byte[]? ReplicaStateVector() => IsDisposed ? null : buffer.StateVector();
@@ -3491,6 +3493,8 @@ text back to the original source window in one transaction.
                 owner.FlushPendingProjection();
             if (message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
                 owner.HandleWrapBoundary(Keys.Back)) return;
+            if (!owner.installing && message.Msg == character && (ushort)message.LParam == 1 &&
+                owner.workspaceCaretText?.Invoke((char)(ushort)message.WParam) == true) return;
             if (message.Msg == character && ReplaceSelectionWithCharacter(
                 (char)(ushort)message.WParam, Math.Max(1, (int)(ushort)message.LParam))) return;
             if (!owner.installing && message.Msg == keyDown)

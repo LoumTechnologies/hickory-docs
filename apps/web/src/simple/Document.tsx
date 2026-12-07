@@ -3263,7 +3263,7 @@ import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
 import { completionPresentation, completions, providerCompletionMatches, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
-import { planCompletion } from "./CompletionPlan";
+import { planCompletion, planDesktopCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";
 import { advanceSnippet, beginSnippet, completeSnippet, editSnippet, nestSnippet, type SnippetSession } from "./SnippetSession";
 import { createSourceSnippetHistory } from "./SourceSnippets";
@@ -4253,7 +4253,8 @@ function attachDesktopCaretLanguage(
     const position = utf16ToPosition(text, caret);
     let rows: { label: string; detail: string; info: string }[] = [];
     let hint: { label: string; active?: [number, number] } | undefined;
-    const publish = () => { if (current()) present(id, revision, sequence, JSON.stringify({ rows, hint })); };
+    let commits: { index: number; plans: Record<string, ReturnType<typeof planDesktopCompletion>> } | undefined;
+    const publish = () => { if (current()) present(id, revision, sequence, JSON.stringify({ rows, hint, commits })); };
     const canInspect = provider.serverCapabilities?.completionProvider?.resolveProvider === true;
     const resolve = async (item: CompletionItem) =>
       await provider.request("completionItem/resolve", { ...item, textDocument: { uri } }) as CompletionItem;
@@ -4261,6 +4262,23 @@ function attachDesktopCaretLanguage(
       const { detail, info } = completionPresentation(item);
       return { label: label.slice(0, 512), detail: detail.slice(0, 512), info: info.slice(0, 4096) };
     };
+
+    function prepareCommitCharacters(index: number, item: CompletionItem, from: number) {
+      if (item.insertTextFormat === 2 || !Array.isArray(item.commitCharacters) || !readSource()?.writable) return;
+      const plans: Record<string, ReturnType<typeof planDesktopCompletion>> = {};
+      // Leave room in the popup message for the completion labels and documentation.
+      let remaining = 65_536;
+      for (const character of new Set(item.commitCharacters)) {
+        if (typeof character !== "string" || character.length !== 1 || !/^[\p{P}\p{S}]$/u.test(character)) continue;
+        try {
+          const plan = planDesktopCompletion(uri, file.path, item, { text, writable: true }, from, caret, undefined, true, character);
+          remaining -= JSON.stringify(plan).length + 8;
+          if (remaining < 0) break;
+          plans[character] = plan;
+        } catch { /* The native key continues as literal input for an invalid plan. */ }
+      }
+      if (Object.keys(plans).length) commits = { index, plans };
+    }
 
     async function readCompletions(from: number, prefix: string) {
       const context = trigger ? { triggerKind: 2 as const, triggerCharacter: trigger } : { triggerKind: 1 as const };
@@ -4279,13 +4297,19 @@ function attachDesktopCaretLanguage(
       let selected = -1;
       inspect = index => {
         const item = choices[index];
-        if (!item || selected === index || !current() || !canInspect) return;
+        if (!item || selected === index || !current()) return;
         selected = index;
+        if (commits) { commits = undefined; publish(); }
         let preview = inspected.get(index);
-        if (!preview) { preview = resolve(item).catch(() => undefined); inspected.set(index, preview); }
+        if (!preview) {
+          preview = canInspect ? resolve(item).catch(() => undefined) : Promise.resolve(item);
+          inspected.set(index, preview);
+        }
         void preview.then(details => {
           if (!details || !current() || selected !== index || !rows[index]) return;
-          rows[index] = row({ ...item, ...details }, item.label);
+          const resolved = { ...item, ...details };
+          rows[index] = row(resolved, item.label);
+          prepareCommitCharacters(index, resolved, from);
           publish();
         });
       };
@@ -4294,6 +4318,7 @@ function attachDesktopCaretLanguage(
         if (!item || !current() || !readSource()?.writable) return;
         choose = undefined;
         inspect = undefined;
+        commits = undefined;
         rows = [];
         publish();
         void accept(item, from, insert);
@@ -4309,13 +4334,8 @@ function attachDesktopCaretLanguage(
           request: resolve,
         });
         if (!current() || !readSource()?.writable) return;
-        const draft = planCompletion(uri, resolved, { text, writable: true }, from, caret, completionExpansion(resolved), insert);
-        if (draft.path !== file.path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret)
-          throw Error("Completion no longer matches the caret.");
-        if (draft.fields.some(field => field.index > 0) || draft.selection.from !== draft.selection.to)
-          throw Error("Linked completion fields are unavailable in this editor.");
-        const edits = draft.plan.patches[0]?.edits ?? [];
-        apply(id, revision, sequence, JSON.stringify(edits), draft.selection.to, accepted => {
+        const draft = planDesktopCompletion(uri, file.path, resolved, { text, writable: true }, from, caret, completionExpansion(resolved), insert);
+        apply(id, revision, sequence, JSON.stringify(draft.edits), draft.caret, accepted => {
           if (!accepted && current()) buffer.setCompletionNotice("The source or caret changed. Request completions again.");
         });
       } catch (error) {

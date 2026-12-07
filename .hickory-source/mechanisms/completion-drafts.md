@@ -20,6 +20,12 @@ Enter uses the provider's insert range to preserve the suffix at the caret.
 Tab uses its replace range. Both gestures admit the complete edit through
 the same source plan, including additional imports and snippet fields.
 
+Prepare native commit characters only from a resolved plain-text offer. The
+normal completion planner already knows the insert range, imports, and when the
+character is present in the result. Reuse its result so a native key can commit
+the batch immediately. When the plan is still unavailable, the native editor
+can type the character without losing or delaying that input.
+
 <ui:copy id="completion-draft-browser">
 import {planWorkspaceEdit,sourceChangeOffset,type ChangePlan,type SourceReplacement,type SourceSnapshot} from './ChangePlan';
 import {semanticPath} from './Intelligence';
@@ -78,6 +84,19 @@ export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,f
  const fields=(inserted.fields??[]).map(field=>{validateOffset(inserted.text,field.from);validateOffset(inserted.text,field.to);if(field.from>field.to)throw new Error('Invalid snippet field');return {...field,from:insertionFrom+field.from,to:insertionFrom+field.to};});
  return {path,before:source,plan,insertionFrom,fields,primary:{from,to,text:inserted.text},additional:unique,selection:{from:insertionFrom+selected.from,to:insertionFrom+selected.to}};
 }
+export function planDesktopCompletion(uri: string, path: string, item: unknown, snapshot: SourceSnapshot,
+  from: number, caret: number, expansion: CompletionExpansion | undefined, insert: boolean, punctuation?: string) {
+  const draft = planCompletion(uri, item, snapshot, from, caret, expansion, insert, punctuation);
+  if (draft.path !== path || !draft.primary || draft.primary.from > caret || draft.primary.to < caret)
+    throw Error("Completion no longer matches the caret.");
+  if (draft.fields.some(field => field.index > 0) || draft.selection.from !== draft.selection.to)
+    throw Error("Linked completion fields are unavailable in this editor.");
+  const patch = draft.plan.patches[0];
+  const selected = draft.selection.to;
+  const after = patch?.after ?? snapshot.text;
+  return { edits: patch?.edits ?? [], caret: selected, typed: punctuation && after.endsWith(punctuation, selected) ? punctuation : "" };
+}
+
 function prepareCompletionGroup(uri:string,snapshot:SourceSnapshot,captures:readonly CapturedCompletion[]) {
  const first = captures[0];
  if (!first || captures.length < 2 || captures.length > 16) throw new Error("Select 2 to 16 carets for a completion group.");
@@ -1063,7 +1082,7 @@ Require exact before/after source and UTF-16 selection, verify the inverse draft
 <ui:copy id="completion-draft-browser-witness">
 import {expect,it} from 'vitest';
 import cases from '../../../simple-contract/completion-plan-cases.json';
-import {planCompletion,planCompletionGroup,type CompletionExpansion} from './CompletionPlan';
+import {planCompletion,planCompletionGroup,planDesktopCompletion,type CompletionExpansion} from './CompletionPlan';
 import derived from '../../../simple-contract/snippet-derived-cases.json';
 import {readSnippetTransform} from './SnippetTransform';
 import {beginSnippet,editSnippet} from './SnippetSession';
@@ -1107,6 +1126,34 @@ it('keeps fields for a source-equal snippet group without a text patch',()=>{
  expect(draft.parallel?.source).toBe(source);
  expect(draft.parallel?.primary).toBe(1);
  expect(draft.parallel?.peers.map(peer=>[peer.from,peer.selection.from,peer.selection.to])).toEqual([[0,0,2],[3,0,2]]);
+});
+
+it('prepares native punctuation and an import as one insert-range batch', () => {
+  const text = '😀\nbook.pCents\n';
+  const position = (character: number) => ({ line: 1, character });
+  const item = {
+    label: 'priceCents',
+    textEdit: { insert: { start: position(5), end: position(7) }, replace: { start: position(5), end: position(12) }, newText: 'priceCents' },
+    additionalTextEdits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import book\n' }],
+  };
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', item, { text, writable: true }, 8, 10, undefined, true, '.')).toEqual({
+    edits: [{ from: 0, to: 0, text: 'import book\n' }, { from: 8, to: 10, text: 'priceCents.' }],
+    caret: 31, typed: '.',
+  });
+  expect(() => planDesktopCompletion('hick:///a.py', 'different.py', item, { text, writable: true }, 8, 10, undefined, true, '.')).toThrow();
+  expect(() => planDesktopCompletion('hick:///a.py', 'a.py', item, { text, writable: false }, 8, 10, undefined, true, '.')).toThrow();
+});
+
+it('keeps punctuation already in a native completion and only retriggers after the caret passes it', () => {
+  const text = 'book.ch(\n';
+  const snapshot = { text, writable: true };
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', { label: 'checkout' }, snapshot, 5, 7, undefined, true, '(')).toEqual({
+    edits: [{ from: 5, to: 7, text: 'checkout' }], caret: 13, typed: '',
+  });
+  expect(planDesktopCompletion('hick:///a.py', 'a.py', { label: 'checkout', insertText: 'checkout(' },
+    { text: 'book.ch\n', writable: true }, 5, 7, undefined, true, '(')).toEqual({
+    edits: [{ from: 5, to: 7, text: 'checkout(' }], caret: 14, typed: '(',
+  });
 });
 </ui:copy>
 
