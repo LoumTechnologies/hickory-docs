@@ -1922,7 +1922,8 @@ as the browser and mobile replays.
 
 If the workspace never reaches WebView2, read the visible WinForms status
 through UI Automation so the replay reports a host startup error even
-before the browser debugger can connect.
+before the browser debugger can connect. Include the end of the local
+engine log from the disposable workspace before the replay removes it.
 
 <ui:copy id="windows-window-smoke">
 import assert from "node:assert/strict";
@@ -2317,7 +2318,9 @@ try {
         .then(response => response.ok).catch(() => false);
     }, "WebView2", 75000);
   } catch (error) {
-    throw new Error(`${error.message} ${workspaceStartupStatus()}`, { cause: error });
+    const log = await readFile(join(temp, "engine", "engine", "engine.log"), "utf8").catch(() => "");
+    const details = log.trim().split(/\r?\n/).slice(-10).join("\n");
+    throw new Error([error.message, workspaceStartupStatus(), details].filter(Boolean).join("\n"), { cause: error });
   }
   browser = await chromium.connectOverCDP(debuggerOrigin, { noDefaults: true });
   const page = await eventually(() => browser.contexts().flatMap(context => context.pages())

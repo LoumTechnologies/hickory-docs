@@ -376,7 +376,9 @@ try {
         .then(response => response.ok).catch(() => false);
     }, "WebView2", 75000);
   } catch (error) {
-    throw new Error(`${error.message} ${workspaceStartupStatus()}`, { cause: error });
+    const log = await readFile(join(temp, "engine", "engine", "engine.log"), "utf8").catch(() => "");
+    const details = log.trim().split(/\r?\n/).slice(-10).join("\n");
+    throw new Error([error.message, workspaceStartupStatus(), details].filter(Boolean).join("\n"), { cause: error });
   }
   browser = await chromium.connectOverCDP(debuggerOrigin, { noDefaults: true });
   const page = await eventually(() => browser.contexts().flatMap(context => context.pages())
