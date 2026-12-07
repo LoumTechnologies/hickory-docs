@@ -1536,6 +1536,8 @@ public sealed class HickoryEditor : UserControl
     public event Action<WorkspaceEdit, bool>? WorkspaceEditDelivered;
     public event Action? WorkspaceCaretChanged;
     public event Action? WorkspaceCaretInvalidated;
+    public event Action? WorkspaceHoverRequested;
+    public event Action? WorkspaceHoverPointerInvalidated;
     private Func<Keys, bool>? workspaceCaretKey;
     private Func<char, bool>? workspaceCaretText;
 
@@ -1657,6 +1659,48 @@ public sealed class HickoryEditor : UserControl
     }
 
     public void FocusWorkspaceSource() => input.Focus();
+
+    public readonly record struct WorkspaceHoverTarget(long Offset, long Anchor, Point Point, bool Pointer);
+
+    public WorkspaceHoverTarget? ReadWorkspaceHover(bool pointer)
+    {
+        if (!pointer)
+        {
+            if (ReadWorkspaceCaret(includeLinked: true) is not { } caret) return null;
+            var point = input.PointToClient(PointToScreen(new Point(caret.Bounds.Left, caret.Bounds.Bottom)));
+            return new WorkspaceHoverTarget(caret.Offset, caret.Anchor, point, false);
+        }
+        if (IsDisposed || installing || input.Composing || !input.IsHandleCreated || !input.Visible ||
+            pendingProjectionSelection is not null || Control.MouseButtons != MouseButtons.None) return null;
+        var mouse = input.PointToClient(Control.MousePosition);
+        if (!input.ClientRectangle.Contains(mouse)) return null;
+        var local = input.GetCharIndexFromPosition(mouse);
+        if (local < 0 || local >= window.Text.Length || window.Text[local] is '\r' or '\n') return null;
+        if (local > 0 && char.IsLowSurrogate(window.Text[local])) local--;
+        var glyph = input.GetPositionFromCharIndex(local);
+        var next = local + (char.IsHighSurrogate(window.Text[local]) ? 2 : 1);
+        var edge = input.GetPositionFromCharIndex(next);
+        var end = edge.Y == glyph.Y ? edge.X : glyph.X + input.Font.Height;
+        if (mouse.Y < glyph.Y || mouse.Y >= glyph.Y + input.Font.Height || mouse.X < glyph.X || mouse.X >= end) return null;
+        var offset = window.Source(local);
+        return new WorkspaceHoverTarget(offset, offset, mouse, true);
+    }
+
+    public bool PresentWorkspaceHover(WorkspaceHoverTarget target, string documentation)
+    {
+        if (ReadWorkspaceHover(target.Pointer) != target || documentation.Length > 8192) return false;
+        var problems = WorkspaceDiagnosticText(target.Offset);
+        var label = problems.Length == 0 ? documentation : documentation.Length == 0 ? problems : problems + "\n\n" + documentation;
+        if (label.Length == 0) input.HideDiagnosticTooltip();
+        else input.ShowSourceTooltip(label, target.Point, target.Pointer);
+        return label.Length != 0;
+    }
+
+    public void HideWorkspaceHover() => input.HideDiagnosticTooltip();
+
+    private string WorkspaceDiagnosticText(long offset) => HasCurrentDiagnostics() ? string.Join("\n\n",
+        diagnostics.TakeWhile(mark => mark.From <= offset).Where(mark => offset < mark.To || offset == mark.From)
+            .Take(4).Select(mark => mark.Message)) : "";
 
     public readonly record struct Occurrence(long From, long To, int Kind);
 
@@ -3982,31 +4026,38 @@ text back to the original source window in one transaction.
         protected override void OnMouseHover(EventArgs e)
         {
             base.OnMouseHover(e);
-            if (!owner.HasCurrentDiagnostics() || MouseButtons != MouseButtons.None) return;
+            if (MouseButtons != MouseButtons.None) return;
+            owner.WorkspaceHoverRequested?.Invoke();
+            if (!owner.HasCurrentDiagnostics()) return;
             var point = PointToClient(MousePosition);
             var local = GetCharIndexFromPosition(point);
             var glyph = GetPositionFromCharIndex(local);
             if (!ClientRectangle.Contains(point) || point.Y < glyph.Y || point.Y >= glyph.Y + Font.Height ||
                 point.X > glyph.X + Font.Height) return;
             var source = owner.window.Source(local);
-            var messages = owner.diagnostics.TakeWhile(mark => mark.From <= source)
-                .Where(mark => source < mark.To || source == mark.From).Take(4).Select(mark => mark.Message);
-            var label = string.Join("\n\n", messages);
+            var label = owner.WorkspaceDiagnosticText(source);
             if (label.Length == 0) return;
+            ShowSourceTooltip(label, point, true);
+        }
+
+        internal void ShowSourceTooltip(string label, Point point, bool pointer)
+        {
             diagnosticTooltip ??= new ToolTip();
             tooltipPoint = point;
-            diagnosticTooltip.Show(label, this, point.X, point.Y + Font.Height, 6000);
+            diagnosticTooltip.Show(label, this, point.X, point.Y + (pointer ? Font.Height : 0), 6000);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             if (tooltipPoint is { } point && point != e.Location) HideDiagnosticTooltip();
+            owner.WorkspaceHoverPointerInvalidated?.Invoke();
             base.OnMouseMove(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             HideDiagnosticTooltip();
+            owner.WorkspaceHoverPointerInvalidated?.Invoke();
             base.OnMouseLeave(e);
         }
 

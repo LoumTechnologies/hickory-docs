@@ -81,6 +81,8 @@ public:
     bool synchronizeWorkspaceSource(const HickEditorSnapshot* expected, const QByteArray& utf8, Selection selection);
     struct WorkspaceCaret { std::size_t offset; QRect rect; bool linked = false; std::size_t anchor = 0; };
     std::optional<WorkspaceCaret> workspaceCaret(bool includeLinked = false) const;
+    std::optional<WorkspaceCaret> workspacePointerHover(const QPoint& viewportPoint) const;
+    QString workspaceDiagnosticText(std::size_t offset) const;
     struct Occurrence { HickEditorRange range; int kind; };
     bool setWorkspaceOccurrences(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
     bool setWorkspaceDelimiters(const HickEditorSnapshot* source, std::size_t caret, std::vector<Occurrence> marks);
@@ -2342,6 +2344,36 @@ std::optional<Editor::WorkspaceCaret> Editor::workspaceCaret(bool includeLinked)
     const auto rect = control_->cursorRect();
     if (!rect.intersects(control_->viewport()->rect())) return std::nullopt;
     return WorkspaceCaret{selected.caret, rect, linked, selected.anchor};
+}
+
+std::optional<Editor::WorkspaceCaret> Editor::workspacePointerHover(const QPoint& point) const {
+    if (installing_ || repairSelection_ || control_->composing() || !control_->isVisible() ||
+        !control_->viewport()->rect().contains(point)) return std::nullopt;
+    auto cursor = control_->cursorForPosition(point);
+    auto rect = control_->cursorRect(cursor);
+    if (point.x() < rect.left() && cursor.positionInBlock() > 0) {
+        cursor.movePosition(QTextCursor::PreviousCharacter);
+        rect = control_->cursorRect(cursor);
+    }
+    if (cursor.atBlockEnd() || point.y() < rect.top() || point.y() > rect.bottom() || point.x() < rect.left())
+        return std::nullopt;
+    auto next = cursor;
+    if (!next.movePosition(QTextCursor::NextCharacter)) return std::nullopt;
+    const auto right = control_->cursorRect(next);
+    const auto end = right.top() == rect.top() ? right.left() : rect.left() + control_->fontMetrics().averageCharWidth();
+    if (point.x() >= end) return std::nullopt;
+    const auto at = window_.source(cursor.position());
+    return WorkspaceCaret{at, rect, false, at};
+}
+
+QString Editor::workspaceDiagnosticText(std::size_t at) const {
+    if (!hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get())) return {};
+    QStringList messages;
+    for (const auto& [range, severity, message] : diagnostics_) {
+        if (range.start > at || messages.size() == 4) break;
+        if (range.end > at || range.start == at) messages.push_back(message);
+    }
+    return messages.join(QStringLiteral("\n\n"));
 }
 
 std::size_t Editor::lineCount() const { return hick_editor_line_count(snapshot_.get()); }

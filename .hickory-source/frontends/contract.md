@@ -6230,6 +6230,26 @@ current per-diagnostic source identity, a conflicting identity and boundaries
 within a surrogate pair or CRLF. The WinForms build checks the bridge and
 RichEdit code paths. Live WinForms painting and hover remain unverified.
 
+### Provider hover in native desktop panes
+
+KDE and WinForms request symbol documentation when the pointer rests over
+source text or when **Shift+F1** is pressed at the caret. The native tooltip
+includes any current diagnostic at that position. It opens beside the source
+without moving the selection or resizing the pane. The hover request has its
+own ticket so it can retire independently of completion. A reply can paint
+only for the current provider, draft, native position and viewport geometry.
+
+In mounted KDE, pointer dwell and **Shift+F1** both showed basedpyright's
+signature and docstring for `checkout`. The pointer tooltip also displayed
+the current type error. A controlled provider reply for `alpha` was held
+until `beta` documentation appeared under the pointer. Releasing the first
+reply left the `beta` tooltip alone, and replaying the first ticket directly
+against the native bridge was refused. The selection, file on disk and editor
+bounds stayed intact during hover. See
+`target/issue137-native-hover/receipt.json` and `genuine.png` in that directory.
+The focused Qt diagnostic widget check and the WinForms cross-build passed.
+Live WinForms hover remains unverified.
+
 ### Native desktop Quick Fix review
 
 On a current diagnostic, **Ctrl+.** opens the workspace action review in KDE

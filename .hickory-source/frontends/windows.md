@@ -722,6 +722,11 @@ internal sealed class NativeSourceBridge
     private (Guid Page, bool Studio, bool Dark, int[]? Semantic) editorPalette;
     private readonly bool collaboration = Environment.GetEnvironmentVariable("HICKORY_RUST_ROOM") == "1";
 
+    private sealed record HoverProbe(long Revision, HickoryEditor.WorkspaceHoverTarget Target)
+    {
+        public bool Painted { get; set; }
+    }
+
     private sealed class Pane(Guid page, HickoryEditor editor)
     {
         public Guid Page { get; } = page;
@@ -736,6 +741,8 @@ internal sealed class NativeSourceBridge
         public bool LanguageLinked { get; set; }
         public long LanguageRevision { get; set; } = -1;
         public long ViewRevision { get; set; } = -1;
+        public int HoverTicket { get; set; }
+        public HoverProbe? Hover { get; set; }
         public HickoryEditor.WorkspaceView? LastView { get; set; }
         public Rectangle Occlusion { get; set; }
         public int LanguageSequence { get; set; }
@@ -810,6 +817,7 @@ internal sealed class NativeSourceBridge
                     pane.Editor.SynchronizeWorkspaceSource(message.Revision, source, message.Caret);
                 if (replaced)
                 {
+                    ClearHover(message.Id, pane);
                     pane.DeliveredRevision = pane.Editor.WorkspaceRevision;
                     DismissCaret(message.Id, pane);
                     QueueCaret(message.Id, pane);
@@ -817,7 +825,9 @@ internal sealed class NativeSourceBridge
                 Reply(message, replaced);
                 break;
             case "place":
+                var previousBounds = pane.Editor.Bounds;
                 Place(pane.Editor, message);
+                if (pane.Editor.Bounds != previousBounds) ClearHover(message.Id, pane);
                 UpdateOcclusion(pane);
                 PlaceCaretPopup(pane);
                 QueueCaret(message.Id, pane);
@@ -872,6 +882,12 @@ internal sealed class NativeSourceBridge
                 break;
             case "caretLanguage":
                 PresentCaretLanguage(message, pane);
+                break;
+            case "sourceHover":
+                if (pane.Hover is { } hover && hover.Revision == message.Revision && pane.HoverTicket == message.Sequence &&
+                    pane.DeliveredRevision == hover.Revision && pane.Editor.WorkspaceRevision == hover.Revision &&
+                    message.Text is { Length: <= 8192 } documentation)
+                    hover.Painted |= pane.Editor.PresentWorkspaceHover(hover.Target, documentation);
                 break;
             case "requestNavigation":
                 if (pane.Room is null && pane.Editor.Visible && message.Query is { Length: <= 32 } query &&
@@ -967,10 +983,24 @@ internal sealed class NativeSourceBridge
         if (!editor.RevealSourceOffset(message.Caret)) return false;
         var pane = new Pane(message.Page, editor);
         panes.Add(message.Id, pane);
-        editor.WorkspaceCaretChanged += () => QueueCaret(message.Id, pane);
+        editor.WorkspaceCaretChanged += () =>
+        {
+            ClearHover(message.Id, pane);
+            QueueCaret(message.Id, pane);
+        };
         if (!live)
         {
-            editor.WorkspaceCaretInvalidated += () => DismissCaret(message.Id, pane);
+            editor.WorkspaceCaretInvalidated += () =>
+            {
+                ClearHover(message.Id, pane);
+                DismissCaret(message.Id, pane);
+            };
+            editor.WorkspaceHoverRequested += () => RequestHover(message.Id, pane, pointer: true);
+            editor.WorkspaceHoverPointerInvalidated += () =>
+            {
+                if (pane.Hover is { Target.Pointer: true } hover && editor.ReadWorkspaceHover(pointer: true) != hover.Target)
+                    ClearHover(message.Id, pane);
+            };
             editor.SetWorkspaceCaretKeyHandler(keys => HandleCaretKey(message.Id, pane, keys));
             editor.SetWorkspaceCaretTextHandler(text => CommitCaretCharacter(message.Id, pane, text));
             editor.WorkspaceEditDelivered += (edit, keyboard) =>
@@ -980,6 +1010,7 @@ internal sealed class NativeSourceBridge
                 else
                     Post(new { channel = Channel, kind = "edit", message.Page, message.Id,
                         edit.BaseRevision, edit.Start, edit.End, edit.Text });
+                ClearHover(message.Id, pane);
                 pane.DeliveredRevision = edit.BaseRevision + 1;
                 var continuation = pane.BatchContinuation;
                 pane.BatchContinuation = null;
@@ -1424,8 +1455,34 @@ internal sealed class NativeSourceBridge
             ApplyCaretEdits(id, pane, revision, plan.Edits, plan.Caret, plan.Typed == typed ? typed : "", plan.Fields);
     }
 
+    private void ClearHover(Guid id, Pane pane)
+    {
+        if (pane.Hover is not { } hover) return;
+        if (hover.Painted) pane.Editor.HideWorkspaceHover();
+        pane.Hover = null;
+        Post(new { channel = Channel, kind = "hoverChanged", pane.Page, id,
+            revision = pane.DeliveredRevision, ticket = ++pane.HoverTicket, offset = -1 });
+    }
+
+    private bool RequestHover(Guid id, Pane pane, bool pointer)
+    {
+        if (pane.Room is not null || pane.Editor.WorkspaceRevision != pane.DeliveredRevision ||
+            pane.Editor.ReadWorkspaceHover(pointer) is not { } target) return false;
+        if (pointer && pane.Hover is { } previous && previous.Revision == pane.DeliveredRevision && previous.Target == target)
+            return true;
+        ClearHover(id, pane);
+        var request = new HoverProbe(pane.DeliveredRevision, target);
+        pane.Hover = request;
+        if (!pointer) request.Painted = pane.Editor.PresentWorkspaceHover(target, "");
+        Post(new { channel = Channel, kind = "hoverChanged", pane.Page, id,
+            revision = request.Revision, ticket = ++pane.HoverTicket, offset = target.Offset });
+        return true;
+    }
+
     private bool HandleCaretKey(Guid id, Pane pane, Keys keys)
     {
+        if (keys == (Keys.Shift | Keys.F1)) return RequestHover(id, pane, pointer: false);
+        ClearHover(id, pane);
         if (keys == (Keys.Control | Keys.OemPeriod))
         {
             if (pane.Editor.ReadOnly || pane.Editor.ReadWorkspaceCaret() is null) return false;
@@ -1620,6 +1677,7 @@ internal sealed class NativeSourceBridge
           }
           const sourceEdited = signal(), sourceBatchEdited = signal(), sourceViewChanged = signal(), historyRequested = signal(), saveRequested = signal(),
             caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
+            sourceHoverChanged = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
           transport.addEventListener('message', ({data}) => {
             if (data?.channel !== channel || data.page !== page) return;
@@ -1628,6 +1686,7 @@ internal sealed class NativeSourceBridge
             if (data.kind === 'sourceView') sourceViewChanged.emit(data.id, data.revision, data.view);
             if (data.kind === 'historyRequested') historyRequested.emit(data.id, data.direction);
             if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
+            if (data.kind === 'hoverChanged') sourceHoverChanged.emit(data.id, data.revision, data.ticket, data.offset);
             if (data.kind === 'completionSelected') caretCompletionSelected.emit(data.id, data.revision, data.sequence, data.index);
             if (data.kind === 'completionChosen') caretCompletionChosen.emit(data.id, data.revision, data.sequence, data.index, data.insert);
             if (data.kind === 'save') saveRequested.emit(data.id);
@@ -1655,7 +1714,7 @@ internal sealed class NativeSourceBridge
             }
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, sourceViewChanged, historyRequested, saveRequested, roomEdited, roomAdmission, roomState,
-            caretLanguageChanged, caretCompletionSelected, caretCompletionChosen,
+            caretLanguageChanged, caretCompletionSelected, caretCompletionChosen, sourceHoverChanged,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
             setEditorPaletteWithSemantic: (text, dark, colors) => send('palette', page, {text, allow: dark, colors}),
@@ -1679,6 +1738,7 @@ internal sealed class NativeSourceBridge
             requestCaretCompletion: id => send('requestCompletion', id),
             requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),
             presentCaretLanguage: (id, revision, sequence, text) => send('caretLanguage', id, {revision, sequence, text}),
+            presentSourceHover: (id, revision, sequence, text) => send('sourceHover', id, {revision, sequence, text}),
             applyCaretCompletion: (id, revision, sequence, text, caret, done) => send('applyCompletion', id, {revision, sequence, text, caret}, done),
             closePane: id => send('close', id)
           });

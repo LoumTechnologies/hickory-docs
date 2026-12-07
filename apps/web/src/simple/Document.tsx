@@ -251,6 +251,8 @@ type DesktopLanguageBridge = {
   caretLanguageChanged: DesktopSignal<[string, number, number, number, string, string]>;
   caretCompletionSelected: DesktopSignal<[string, number, number, number]>;
   caretCompletionChosen: DesktopSignal<[string, number, number, number, boolean]>;
+  sourceHoverChanged: DesktopSignal<[string, number, number, number]>;
+  presentSourceHover(id: string, revision: number, sequence: number, text: string): void;
   presentCaretLanguage(id: string, revision: number, sequence: number, content: string): void;
   applyCaretCompletion(id: string, revision: number, sequence: number, edits: string, selection: number,
     done: (accepted: boolean) => void): void;
@@ -804,13 +806,14 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       bridge.saveRequested.connect(save);
       const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
+      const hover = attachDesktopHover(bridge, id, buffer, () => languageRef.current, sourceReading);
       const colors = attachDesktopSourceColors(bridge, id, buffer, () => languageRef.current, sourceReading);
       const inlays = attachDesktopInlayHints(bridge, id, buffer, () => languageRef.current, sourceReading,
         () => desktop.view, element.ownerDocument.documentElement);
       const diagnostics = attachDesktopDiagnostics(bridge, id, () => languageRef.current, sourceReading);
       bridge.sourceViewChanged?.connect(observeView);
       const unsubscribe = buffer.subscribe(() => { synchronize(); inlays?.refresh(); diagnostics?.(); });
-      const update = () => { synchronize(); colors?.refresh(); inlays?.refresh(); diagnostics?.(); caretLanguage?.refresh(); };
+      const update = () => { synchronize(); colors?.refresh(); inlays?.refresh(); diagnostics?.(); caretLanguage?.refresh(); hover?.refresh(); };
       refresh.current = update;
       const observer = new ResizeObserver(place);
       const stopReveal = onRevealLine(reveal);
@@ -824,6 +827,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         unsubscribe();
         if (refresh.current === update) refresh.current = undefined;
         caretLanguage?.dispose();
+        hover?.dispose();
         colors?.dispose();
         inlays?.dispose();
         bridge.sourceEdited.disconnect(edited);
@@ -4655,6 +4659,50 @@ function attachDesktopSourceColors(bridge: DesktopSourceBridge, id: string, buff
     read();
   }
   return { refresh, dispose() { active = undefined; clearTimeout(timer); stop(); } };
+}
+
+// Hover carries its own native hit test and ticket. It can retire without
+// clearing the completion list or moving the caret to the pointer.
+function attachDesktopHover(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
+  readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading) {
+  const { sourceHoverChanged, presentSourceHover } = bridge;
+  if (!sourceHoverChanged || !presentSourceHover) return;
+  const present = presentSourceHover.bind(bridge);
+  let observed: { revision: number; ticket: number; offset: number } | undefined;
+  let active: { observation: typeof observed; client: ReturnType<typeof useSimpleLanguage>["client"]; uri: string; ready: boolean } | undefined;
+  let closed = false;
+
+  function refresh() {
+    const observation = observed;
+    const source = readSource();
+    const { client, uri, ready } = readLanguage();
+    const readable = !!source && source.revision === observation?.revision && ready &&
+      sameDocumentUri(uri, documentUri(buffer.file.path));
+    if (active && active.observation === observation && active.client === client && active.uri === uri && active.ready === readable) return;
+    const previous = active;
+    const request = active = { observation, client, uri, ready: readable };
+    if (!observation || observation.offset < 0) return;
+    const { offset, revision, ticket } = observation;
+    if (previous?.observation === observation) present(id, revision, ticket, "");
+    if (!source || !readable || !client?.serverCapabilities?.hoverProvider || offset > source.text.length ||
+      beforeSplitScalar(source.text, offset) !== offset || (source.text[offset - 1] === "\r" && source.text[offset] === "\n")) return;
+    const file = buffer.file, namespace = buffer.namespace;
+    void client.hover(uri, utf16ToPosition(source.text, offset)).then(result => {
+      const current = readSource(), language = readLanguage();
+      if (closed || active !== request || current?.revision !== revision || current.text !== source.text ||
+        buffer.file !== file || buffer.namespace !== namespace || language.client !== client || language.uri !== uri || !language.ready) return;
+      const text = hoverText(result?.contents).trim().slice(0, 8192);
+      if (text) present(id, revision, ticket, text);
+    }).catch(() => {});
+  }
+  const changed = (pane: string, revision: number, ticket: number, offset: number) => {
+    if (pane !== id || closed || !Number.isSafeInteger(revision) || !Number.isSafeInteger(ticket) ||
+      !Number.isSafeInteger(offset) || ticket <= (observed?.ticket ?? -1)) return;
+    observed = { revision, ticket, offset };
+    refresh();
+  };
+  sourceHoverChanged.connect(changed);
+  return { refresh, dispose() { closed = true; sourceHoverChanged.disconnect(changed); } };
 }
 
 function attachDesktopCaretLanguage(

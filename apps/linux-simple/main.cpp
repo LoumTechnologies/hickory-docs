@@ -45,7 +45,11 @@
 #include <QScrollBar>
 #include <QTextCharFormat>
 #include <QHash>
+#include <QCursor>
+#include <QHelpEvent>
 #include <QKeyEvent>
+#include <QMouseEvent>
+#include <QToolTip>
 #include <QPromise>
 #include <QPointer>
 #include <QRandomGenerator>
@@ -271,6 +275,7 @@ private:
         editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
             auto pane = panes.find(id);
             if (pane == panes.end() || pane->editor != editor) return;
+            clearHover(id, *pane);
             pane->delivered = std::shared_ptr<HickEditorSnapshot>(std::move(edit.result));
             const auto base = pane->revision++;
             // Cursor signals may run ahead of the delivered draft during a
@@ -369,6 +374,7 @@ public slots:
         if (pane == panes.end() || pane->revision != base || caret < 0 || !source.isValidUtf16()) return false;
         const auto offset = std::size_t(caret);
         if (!pane->editor->synchronizeWorkspaceSource(pane->delivered.get(), source.toUtf8(), {offset, offset})) return false;
+        clearHover(id, *pane);
         pane->delivered = std::shared_ptr<HickEditorSnapshot>(pane->editor->captureSource());
         ++pane->revision;
         dismissCaret(id, *pane);
@@ -667,6 +673,15 @@ public slots:
         reportCaret(id, *pane, QStringLiteral("navigation:") + query, text);
     }
 
+    bool presentSourceHover(const QString &id, int revision, int ticket, const QString &text)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || !pane->hover || pane->hover->revision != revision || pane->hoverTicket != ticket ||
+            text.size() > 8192 || !currentHover(*pane)) return false;
+        paintHover(*pane, text);
+        return true;
+    }
+
     void presentCaretLanguage(const QString &id, int revision, int sequence, const QString &content)
     {
         auto pane = panes.find(id);
@@ -793,6 +808,7 @@ private:
 public slots:
     void closePane(const QString &id)
     {
+        if (auto existing = panes.find(id); existing != panes.end()) clearHover(id, *existing);
         if (const auto request = pending.take(id)) {
             request->addResult(false);
             request->finish();
@@ -817,12 +833,31 @@ protected:
         auto *widget = qobject_cast<QWidget *>(target);
         if (!widget) return false;
         const auto type = event->type();
+        if (type == QEvent::ToolTip || type == QEvent::MouseMove || type == QEvent::Leave ||
+            type == QEvent::Hide || type == QEvent::Resize || type == QEvent::Move) {
+            for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
+                auto *text = pane->editor->textControl();
+                if (widget != text && widget != text->viewport() && widget != pane->editor) continue;
+                if (type == QEvent::ToolTip) {
+                    // A viewport without diagnostics may let its help event bubble.
+                    // The parent has no second hit to request or invalidate.
+                    if (widget == text->viewport() && !QApplication::mouseButtons())
+                        requestHover(pane.key(), *pane, static_cast<QHelpEvent*>(event)->globalPos());
+                } else if (type != QEvent::MouseMove || (pane->hover && pane->hover->pointer &&
+                    *pane->hover->pointer != static_cast<QMouseEvent*>(event)->globalPosition().toPoint()))
+                    clearHover(pane.key(), *pane);
+                break;
+            }
+        }
         if (type == QEvent::FocusIn || type == QEvent::FocusOut || type == QEvent::InputMethod ||
             type == QEvent::MouseButtonPress) {
             for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
                 auto *text = pane->editor->textControl();
                 if (widget != text && widget != text->viewport()) continue;
-                if (type != QEvent::FocusIn) dismissCaret(pane.key(), *pane);
+                if (type != QEvent::FocusIn) {
+                    clearHover(pane.key(), *pane);
+                    dismissCaret(pane.key(), *pane);
+                }
                 if (type != QEvent::FocusOut) queueSelection(pane.key(), pane->editor);
                 break;
             }
@@ -859,6 +894,7 @@ signals:
     void sourceViewChanged(const QString &id, int base, const QVariantMap &view);
     void historyRequested(const QString &id, int direction);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
+    void sourceHoverChanged(const QString &id, int revision, int ticket, double offset);
     void caretLanguageChanged(const QString &id, int revision, int sequence, double caret, const QString &reason, const QString &typed);
     void caretCompletionSelected(const QString &id, int revision, int sequence, int index);
     void caretCompletionChosen(const QString &id, int revision, int sequence, int index, bool insert);
@@ -870,6 +906,65 @@ signals:
 #endif
 
 private:
+    // Pointer and keyboard requests share the visible-source check but keep
+    // their own location and lifetime, independent of the completion popup.
+    static std::optional<hick_editor::Editor::WorkspaceCaret> hoverTarget(const Pane &pane,
+        const std::optional<QPoint> &pointer)
+    {
+        if (!pane.languageEnabled || !pane.delivered || !pane.editor->isVisible()) return std::nullopt;
+        const auto source = pane.editor->captureSource();
+        if (!hick_editor_snapshot_matches(source.get(), pane.delivered.get())) return std::nullopt;
+        if (!pointer) return pane.editor->workspaceCaret(true);
+        auto *viewport = pane.editor->textControl()->viewport();
+        return pane.editor->workspacePointerHover(viewport->mapFromGlobal(*pointer));
+    }
+
+    static bool currentHover(const Pane &pane)
+    {
+        const auto &request = *pane.hover;
+        if (pane.revision != request.revision || (request.pointer && *request.pointer != QCursor::pos())) return false;
+        const auto target = hoverTarget(pane, request.pointer);
+        return target && target->offset == request.target.offset && target->anchor == request.target.anchor &&
+            target->rect == request.target.rect;
+    }
+
+    void clearHover(const QString &id, Pane &pane)
+    {
+        if (!pane.hover) return;
+        if (pane.hover->painted) QToolTip::hideText();
+        pane.hover.reset();
+        emit sourceHoverChanged(id, pane.revision, ++pane.hoverTicket, -1);
+    }
+
+    void paintHover(Pane &pane, const QString &text)
+    {
+        auto &request = *pane.hover;
+        const auto diagnostic = pane.editor->workspaceDiagnosticText(request.target.offset);
+        const auto label = diagnostic.isEmpty() ? text : text.isEmpty() ? diagnostic : diagnostic + QStringLiteral("\n\n") + text;
+        if (label.isEmpty()) {
+            if (request.painted) QToolTip::hideText();
+            request.painted = false;
+            return;
+        }
+        auto *viewport = pane.editor->textControl()->viewport();
+        const auto point = request.pointer.value_or(viewport->mapToGlobal(request.target.rect.bottomLeft()));
+        QToolTip::showText(point, QStringLiteral("<qt>") + label.toHtmlEscaped().replace(u'\n', QStringLiteral("<br/>")) +
+            QStringLiteral("</qt>"), viewport, QRect(), 6000);
+        request.painted = true;
+    }
+
+    bool requestHover(const QString &id, Pane &pane, const std::optional<QPoint> &pointer = {})
+    {
+        const auto target = hoverTarget(pane, pointer);
+        if (!target) return false;
+        if (pointer && pane.hover && pane.hover->pointer == pointer && currentHover(pane)) return true;
+        clearHover(id, pane);
+        pane.hover = HoverProbe{pane.revision, *target, pointer};
+        if (!pointer) paintHover(pane, {});
+        emit sourceHoverChanged(id, pane.revision, ++pane.hoverTicket, double(target->offset));
+        return true;
+    }
+
     static std::optional<hick_editor::Editor::WorkspaceCaret> nativeCaret(const Pane &pane, bool includeLinked = false)
     {
         if (!pane.languageEnabled || !pane.delivered) return std::nullopt;
@@ -965,6 +1060,11 @@ private:
     {
         if (!pane.languageEnabled) return false;
         const auto modifiers = key->modifiers() & ~Qt::KeypadModifier;
+        if (modifiers == Qt::ShiftModifier && key->key() == Qt::Key_F1) {
+            if (!pressed || requestHover(id, pane)) { key->accept(); return true; }
+            return false;
+        }
+        if (pressed) clearHover(id, pane);
         if (modifiers == (Qt::ControlModifier | Qt::AltModifier) &&
             (key->key() == Qt::Key_Left || key->key() == Qt::Key_Right)) {
             if (!pane.editor->workspaceView()) return false;
@@ -1096,12 +1196,16 @@ private:
 
     void watchSelection(const QString &id, hick_editor::Editor *editor)
     {
-        const auto observe = [this, id, editor] { queueSelection(id, editor); };
+        editor->textControl()->viewport()->setMouseTracking(true);
+        const auto observe = [this, id, editor] {
+            if (auto pane = panes.find(id); pane != panes.end()) clearHover(id, *pane);
+            queueSelection(id, editor);
+        };
         connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
         connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
-        const auto reposition = [this, id, editor] {
+        const auto reposition = [this, id, observe] {
             if (const auto pane = panes.constFind(id); pane != panes.cend()) placeCaretPopup(*pane);
-            queueSelection(id, editor);
+            observe();
         };
         for (auto *bar : {editor->documentScrollBar(), editor->longLineScrollBar(),
                 editor->textControl()->horizontalScrollBar(), editor->textControl()->verticalScrollBar()})
@@ -1148,12 +1252,21 @@ private:
 #endif
     }
 
+    struct HoverProbe {
+        int revision;
+        hick_editor::Editor::WorkspaceCaret target;
+        std::optional<QPoint> pointer;
+        bool painted = false;
+    };
+
     struct Pane {
         hick_editor::Editor *editor = nullptr;
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
         bool selectionPending = false;
         int viewRevision = -1;
+        int hoverTicket = 0;
+        std::optional<HoverProbe> hover;
         QVariantMap lastView;
         QRect occlusion;
         int authorshipRevision = -1;
