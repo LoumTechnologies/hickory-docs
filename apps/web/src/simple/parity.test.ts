@@ -35,7 +35,7 @@ import { validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validat
 import changeCases from "../../../simple-contract/change-plan-cases.json";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import * as reviews from "../lib/reviews";
-import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences, sourceSemanticColors } from "./Intelligence";
+import { workspaceAnalysisScope, searchCharacter, NavigationTrail, reportedProblems, nextWorkspaceProblem, sourceOccurrences, sourceInlayViewport, sourceSemanticColors } from "./Intelligence";
 import { openLocation, revealLine as queueReveal, claimReveal, claimRevealPosition, resetReveals } from "../lib/revealLine";
 import { useWorkspaceLsp } from "../lsp/useLsp";
 import { LspClient } from "../lsp/client";
@@ -1507,6 +1507,19 @@ describe("simple semantic navigation", () => {
       mark(2, 4, 9, 2), mark(1, 0, 5), mark(1, 0, 5, 3),
       mark(0, 2, 3), mark(0, 3, 4), mark(12, 0, 1), mark(2, 9, 4),
     ])).toEqual([{ from: 5, to: 10, kind: 3 }, { from: 18, to: 23, kind: 2 }]);
+  });
+  it("projects native inlays to the ends of only requested source rows", () => {
+    const project = sourceInlayViewport("skip\r\n🐝(x)\r\nlast");
+    const viewport = project(1, 1)!;
+    expect(viewport.range).toEqual({ start: { line: 1, character: 0 }, end: { line: 1, character: 5 } });
+    expect(viewport.rows([
+      { position: { line: 1, character: 3 }, label: [{ value: "count" }, { value: "=" }] },
+      { position: { line: 1, character: 5 }, label: " : Thing " },
+      { position: { line: 1, character: 1 }, label: "split scalar" },
+      { position: { line: 1, character: 6 }, label: "inside CRLF" },
+      { position: { line: 2, character: 0 }, label: "another row" },
+    ])).toEqual([{ end: 11, label: "count=  ·  : Thing" }]);
+    expect(project(2, 3)).toBeUndefined();
   });
   it("projects native semantic colors over exact UTF-16 ranges", () => {
     const legend = { tokenTypes: ["class", "parameter", "variable"], tokenModifiers: ["defaultLibrary"] };

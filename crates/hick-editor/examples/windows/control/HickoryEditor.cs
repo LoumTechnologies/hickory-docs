@@ -53,6 +53,22 @@ public sealed class HickoryEditor : UserControl
     private EditorBuffer.Snapshot? semanticSnapshot;
     private (SourceSpan Span, int Slot)[] semanticRanges = [];
     private int[] semanticPalette = [];
+    private EditorBuffer.Snapshot? inlaySnapshot;
+    private InlayHint[] inlayHints = [];
+
+    /// <summary>Draw labels after visible source rows without changing the RichEdit document.</summary>
+    public sealed record InlayHint(long End, string Label);
+
+    public void PresentInlayHints(long revision, InlayHint[] hints)
+    {
+        if (revision != WorkspaceRevision || hints.Length > 512) return;
+        foreach (var hint in hints)
+            if (hint?.Label is not { Length: > 0 and <= 320 } ||
+                snapshot.LineAt(hint.End) is null || snapshot.SplitsCrlf(hint.End)) return;
+        inlaySnapshot = hints.Length == 0 ? null : snapshot;
+        inlayHints = hints;
+        input.Invalidate();
+    }
 
     /// <summary>Install display ranges for the current source without rewriting the RichEdit text.</summary>
     public void PresentAuthorship(long[][] rows)
@@ -92,6 +108,12 @@ public sealed class HickoryEditor : UserControl
     {
         if (input.Composing) { deferredSourceColors = true; return; }
         deferredSourceColors = false;
+        if (inlaySnapshot is not null && inlaySnapshot != snapshot)
+        {
+            inlaySnapshot = null;
+            inlayHints = [];
+            input.Invalidate();
+        }
         if (!input.IsHandleCreated || input.TextLength == 0) return;
         var current = authorshipSnapshot == snapshot && !SystemInformation.HighContrast;
         var semantic = semanticSnapshot == snapshot && !SystemInformation.HighContrast && semanticPalette.Length == 7;
@@ -233,7 +255,7 @@ public sealed class HickoryEditor : UserControl
     public long SourceLineCount => snapshot.Lines;
 
     public readonly record struct WorkspaceView(long Anchor, long Caret, int Top, long Origin,
-        int Horizontal, int Column, bool BeforeWrap);
+        int Horizontal, int Column, bool BeforeWrap, long FirstVisible = 0, long LastVisible = 0);
 
     public WorkspaceView? ReadWorkspaceView()
     {
@@ -242,8 +264,12 @@ public sealed class HickoryEditor : UserControl
         var selected = Selection();
         var top = scroll.Value;
         if (snapshot.Line(top) is not { } row) return null;
-        return new WorkspaceView(selected.Start, selected.End, top, VisibleOrigin() ?? row.Start,
-            input.ReadScrollPosition().Width, 0, selected.BeforeWrap);
+        var origin = VisibleOrigin() ?? row.Start;
+        var bottom = input.GetCharIndexFromPosition(new Point(1, Math.Max(0, input.ClientSize.Height - 1)));
+        var firstVisible = snapshot.LineAt(origin) ?? top;
+        var lastVisible = snapshot.LineAt(window.Source(bottom)) ?? firstVisible;
+        return new WorkspaceView(selected.Start, selected.End, top, origin,
+            input.ReadScrollPosition().Width, 0, selected.BeforeWrap, firstVisible, Math.Max(firstVisible, lastVisible));
     }
 
     public bool RevealWorkspaceSelection(long revision, long anchor, long caret, WorkspaceView? viewport)
@@ -813,6 +839,28 @@ public sealed class HickoryEditor : UserControl
             };
             using var brush = new SolidBrush(color);
             graphics.FillRectangle(brush, Rectangle.Intersect(input.ClientRectangle, caret));
+        }
+    }
+
+    // Reproject each row through the current native window. An installation,
+    // edit or IME composition can retire the snapshot before the web relay runs.
+    private void PaintInlayHints(Graphics graphics)
+    {
+        if (inlaySnapshot != snapshot || installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        var content = Rectangle.Intersect(input.ClientRectangle, input.ReadFormattingRectangle());
+        var fg = input.ForeColor;
+        var bg = input.BackColor;
+        var color = SystemInformation.HighContrast ? fg :
+            Color.FromArgb((fg.R * 7 + bg.R * 3) / 10, (fg.G * 7 + bg.G * 3) / 10, (fg.B * 7 + bg.B * 3) / 10);
+        foreach (var hint in inlayHints)
+        {
+            if (window.Local(hint.End, beforeWrap: true) is not int local || window.Source(local) != hint.End) continue;
+            var point = input.GetPositionFromCharIndex(local);
+            var left = point.X + Math.Max(4, input.DeviceDpi / 12);
+            if (!content.Contains(point) || content.Right - left < input.DeviceDpi / 6) continue;
+            var bounds = new Rectangle(left, point.Y, content.Right - left, input.Font.Height);
+            TextRenderer.DrawText(graphics, hint.Label, input.Font, bounds, color,
+                TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -1852,12 +1900,17 @@ public sealed class HickoryEditor : UserControl
             if (delta != 0) SendMessage(Handle, ScrollLines, 0, delta);
         }
 
+        internal Rectangle ReadFormattingRectangle()
+        {
+            var rectangle = new NativeRect();
+            SendMessage(Handle, GetFormattingRectangle, 0, ref rectangle);
+            return Rectangle.FromLTRB(rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom);
+        }
+
         internal TextWindow WrapWindow(TextWindow window, SoftWrap mode, CodeWrapHandle? context)
         {
             if (!IsHandleCreated || RightToLeft == RightToLeft.Yes) return window;
-            var rectangle = new NativeRect();
-            SendMessage(Handle, GetFormattingRectangle, 0, ref rectangle);
-            var width = rectangle.Right - rectangle.Left;
+            var width = ReadFormattingRectangle().Width;
             if (width < 24) return window;
             var geometry = (width, DeviceDpi, Font, mode);
             if (wrapGeometry != geometry || wrapContext != context)
@@ -2092,13 +2145,14 @@ public sealed class HickoryEditor : UserControl
             finally { NativeTyping = typing; }
             if (message.Msg == mouseDown) owner.WorkspaceCaretChanged?.Invoke();
             if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
-            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0) &&
+            if ((owner.peerCarets.Count > 0 || owner.occurrences.Length > 0 || owner.delimiters.Length > 0 || owner.inlayHints.Length > 0) &&
                 IsHandleCreated && (message.Msg is paint or printClient))
             {
                 using var graphics = message.Msg == printClient && message.WParam != 0
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
                 owner.PaintWorkspaceCaretMarks(graphics);
                 owner.PaintPeerCarets(graphics);
+                owner.PaintInlayHints(graphics);
             }
         }
 

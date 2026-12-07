@@ -95,6 +95,8 @@ public:
     static std::shared_ptr<const SourceStyles> prepareStyles(SourceSnapshot source, std::vector<SourceStyle> spans);
     bool setSourceStyles(std::shared_ptr<const SourceStyles> styles);
     bool setSemanticStyles(std::shared_ptr<const SourceStyles> styles);
+    struct InlayHint { std::size_t end; QString label; };
+    bool setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints);
     struct SourceBlock {
         std::size_t firstLine;
         std::size_t endLine;
@@ -147,6 +149,8 @@ public:
         std::size_t origin;
         int horizontal;
         int column;
+        std::size_t firstVisible = 0;
+        std::size_t lastVisible = 0;
     };
     std::optional<WorkspaceView> workspaceView() const;
     bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
@@ -289,6 +293,8 @@ private:
     std::size_t workspaceGeneration_ = 0;
     std::shared_ptr<const SourceStyles> sourceStyles_;
     std::shared_ptr<const SourceStyles> semanticStyles_;
+    SourceSnapshot inlaySource_{nullptr, hick_editor_release};
+    std::vector<InlayHint> inlayHints_;
     bool styleRefreshPending_ = false;
     SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
     std::vector<Occurrence> occurrences_;
@@ -891,10 +897,12 @@ protected:
         return data;
     }
 
-#ifdef HICK_EDITOR_QT_COLLABORATION
     void paintEvent(QPaintEvent* event) override {
         QPlainTextEdit::paintEvent(event);
-        if (composing_ || owner_->peerCarets_.empty()) return;
+        if (composing_) return;
+        if (hick_editor_snapshot_matches(owner_->inlaySource_.get(), owner_->snapshot_.get())) paintInlayHints();
+#ifdef HICK_EDITOR_QT_COLLABORATION
+        if (owner_->peerCarets_.empty()) return;
         QPainter painter(viewport());
         for (auto peer = owner_->peerCarets_.cbegin(); peer != owner_->peerCarets_.cend(); ++peer) {
             const auto actor = peer.key();
@@ -910,8 +918,29 @@ protected:
                 painter.fillRect(rect, QColor::fromHsl(int((std::uint64_t(actor) * 137) % 360), 205, 115));
             }
         }
-    }
 #endif
+    }
+
+    void paintInlayHints() {
+        QPainter painter(viewport());
+        const auto area = viewport()->rect();
+        auto color = palette().color(QPalette::Text);
+        color.setAlpha(184);
+        painter.setPen(color);
+        const auto metrics = painter.fontMetrics();
+        for (const auto& hint : owner_->inlayHints_) {
+            const auto local = owner_->window_.local(hint.end, true);
+            if (!local || owner_->window_.source(*local) != hint.end) continue;
+            QTextCursor cursor(document());
+            cursor.setPosition(*local);
+            auto rect = cursorRect(cursor);
+            if (!area.intersects(rect) || rect.right() + 24 >= area.right()) continue;
+            rect.setLeft(rect.right() + 8);
+            rect.setRight(area.right() - 4);
+            painter.drawText(rect, Qt::AlignLeft | Qt::AlignVCenter,
+                             metrics.elidedText(hint.label, Qt::ElideRight, rect.width()));
+        }
+    }
 
     void inputMethodEvent(QInputMethodEvent* event) override {
         const bool next = !event->preeditString().isEmpty();
@@ -1550,9 +1579,29 @@ bool Editor::setSemanticStyles(std::shared_ptr<const SourceStyles> styles) {
     return true;
 }
 
+// Keep provider labels outside the document so native drawing owns clipping
+// and the input control retains its selection, composition and undo stack.
+bool Editor::setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints) {
+    if (!hick_editor_snapshot_matches(source, snapshot_.get()) || hints.size() > 512) return false;
+    for (const auto& [end, label] : hints) {
+        std::size_t line = 0;
+        if (label.isEmpty() || label.size() > 320 || !label.isValidUtf16() ||
+            hick_editor_line_at(source, end, &line) != HICK_EDITOR_OK || splitsCrlf(end)) return false;
+    }
+    inlaySource_ = hints.empty() ? SourceSnapshot{nullptr, hick_editor_release} : captureSource();
+    inlayHints_ = std::move(hints);
+    control_->viewport()->update();
+    return true;
+}
+
 void Editor::refreshStyles() {
     if (control_->composing()) { styleRefreshPending_ = true; return; }
     styleRefreshPending_ = false;
+    if (inlaySource_ && !hick_editor_snapshot_matches(inlaySource_.get(), snapshot_.get())) {
+        inlaySource_.reset();
+        inlayHints_.clear();
+        control_->viewport()->update();
+    }
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
     QScopedValueRollback guard(installing_, true);
@@ -2139,8 +2188,15 @@ std::optional<Editor::WorkspaceView> Editor::workspaceView() const {
     if (hick_editor_line_utf16(snapshot_.get(), units(top), &row) != HICK_EDITOR_OK) return std::nullopt;
     const auto origin = window_.seams.empty() ? row.start
         : window_.source(control_->cursorForPosition(QPoint(0, 0)).position());
+    const auto rect = control_->viewport()->rect();
+    const auto sourceAt = [this](QPoint point) {
+        return window_.source(control_->cursorForPosition(point).position());
+    };
+    std::size_t firstVisible = units(top), lastVisible = units(top);
+    hick_editor_line_at(snapshot_.get(), sourceAt(rect.topLeft()), &firstVisible);
+    hick_editor_line_at(snapshot_.get(), sourceAt(rect.bottomLeft()), &lastVisible);
     return WorkspaceView{selection(), top, origin,
-        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0};
+        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0, firstVisible, lastVisible};
 }
 
 bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
@@ -4597,6 +4653,41 @@ void verifyWorkspaceLinkedFields() {
     require(QTest::qWaitFor([&] { return reported.size() == 6; }) && reported[3].batch.size() == 2 &&
             reported[3].caret == 7, "The workspace did not receive one native mirror batch.");
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
+}
+
+// Read the blank part of the native viewport so a passing test requires
+// painted pixels and cannot succeed solely by storing an annotation.
+void verifyWorkspaceInlayHints() {
+    const auto text = QStringLiteral("x(🐝)\r\ny()\r\n") + QStringLiteral("next\r\n").repeated(70);
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    require(editor.reveal(0), "Inlay fixture caret could not be revealed.");
+    const auto view = editor.workspaceView();
+    require(view && view->firstVisible == 0 && view->lastVisible > 1 && view->lastVisible < 71,
+            "Inlay viewport did not report visible source rows.");
+    const auto source = editor.captureSource();
+    const auto region = QRect(80, 0, 470, QFontMetrics(input->font()).lineSpacing() * 2);
+    const auto pixels = [&] { return input->viewport()->grab(region).toImage(); };
+    const auto blank = pixels();
+    require(!editor.setInlayHints(source.get(), {{3, QStringLiteral("split scalar")}}) &&
+            !editor.setInlayHints(source.get(), {{6, QStringLiteral("split CRLF")}}),
+            "The inlay renderer accepted an invalid source boundary.");
+    const std::vector<Editor::InlayHint> hints{{5, QStringLiteral("quantity = 42")}};
+    require(editor.setInlayHints(source.get(), hints) && pixels() != blank,
+            "A source inlay did not paint beside the first row.");
+    require(editor.workspaceView()->selection.caret == view->selection.caret &&
+            editor.workspaceView()->origin == view->origin && !editor.canUndo() &&
+            hick_editor_snapshot_matches(source.get(), editor.captureSource().get()),
+            "The inlay changed the native caret, viewport, source or history.");
+    require(editor.setInlayHints(source.get(), {}) && pixels() == blank,
+            "Clearing an inlay left painted pixels.");
+    require(editor.setInlayHints(source.get(), hints), "Could not restore the inlay.");
+    require(editor.synchronizeWorkspaceSource(source.get(), ("#" + text).toUtf8(), {0, 0}) &&
+            !editor.setInlayHints(source.get(), hints) && pixels() == blank,
+            "An obsolete inlay remained after replacing the source.");
+    std::puts("Verified Qt painted inlay hints, source boundaries, and preservation of selection and history.");
 }
 
 void verifyWorkspaceOccurrences() {
@@ -8531,6 +8622,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
             verifyWorkspaceOccurrences();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--inlays-only")}) {
+            verifyWorkspaceInlayHints();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {

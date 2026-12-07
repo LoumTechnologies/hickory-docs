@@ -155,6 +155,41 @@ void verifyWorkspaceLinkedFields() {
     std::puts("Verified Qt completion fields, committed input, exact history, and Tab traversal.");
 }
 
+// Read the blank part of the native viewport so a passing test requires
+// painted pixels and cannot succeed solely by storing an annotation.
+void verifyWorkspaceInlayHints() {
+    const auto text = QStringLiteral("x(🐝)\r\ny()\r\n") + QStringLiteral("next\r\n").repeated(70);
+    Editor editor(text.toUtf8());
+    editor.resize(620, 260);
+    editor.show();
+    auto* input = editor.textControl();
+    require(editor.reveal(0), "Inlay fixture caret could not be revealed.");
+    const auto view = editor.workspaceView();
+    require(view && view->firstVisible == 0 && view->lastVisible > 1 && view->lastVisible < 71,
+            "Inlay viewport did not report visible source rows.");
+    const auto source = editor.captureSource();
+    const auto region = QRect(80, 0, 470, QFontMetrics(input->font()).lineSpacing() * 2);
+    const auto pixels = [&] { return input->viewport()->grab(region).toImage(); };
+    const auto blank = pixels();
+    require(!editor.setInlayHints(source.get(), {{3, QStringLiteral("split scalar")}}) &&
+            !editor.setInlayHints(source.get(), {{6, QStringLiteral("split CRLF")}}),
+            "The inlay renderer accepted an invalid source boundary.");
+    const std::vector<Editor::InlayHint> hints{{5, QStringLiteral("quantity = 42")}};
+    require(editor.setInlayHints(source.get(), hints) && pixels() != blank,
+            "A source inlay did not paint beside the first row.");
+    require(editor.workspaceView()->selection.caret == view->selection.caret &&
+            editor.workspaceView()->origin == view->origin && !editor.canUndo() &&
+            hick_editor_snapshot_matches(source.get(), editor.captureSource().get()),
+            "The inlay changed the native caret, viewport, source or history.");
+    require(editor.setInlayHints(source.get(), {}) && pixels() == blank,
+            "Clearing an inlay left painted pixels.");
+    require(editor.setInlayHints(source.get(), hints), "Could not restore the inlay.");
+    require(editor.synchronizeWorkspaceSource(source.get(), ("#" + text).toUtf8(), {0, 0}) &&
+            !editor.setInlayHints(source.get(), hints) && pixels() == blank,
+            "An obsolete inlay remained after replacing the source.");
+    std::puts("Verified Qt painted inlay hints, source boundaries, and preservation of selection and history.");
+}
+
 void verifyWorkspaceOccurrences() {
     const auto text = QStringLiteral("# 🐝\r\nvalue = 1\r\nprint(value)\r\nvalue = 2\r\n");
     const auto first = std::size_t(text.indexOf(QStringLiteral("value")));
@@ -3418,6 +3453,10 @@ int main(int argc, char** argv) {
         }
         if (args == QStringList{args.first(), QStringLiteral("--occurrences-only")}) {
             verifyWorkspaceOccurrences();
+            return 0;
+        }
+        if (args == QStringList{args.first(), QStringLiteral("--inlays-only")}) {
+            verifyWorkspaceInlayHints();
             return 0;
         }
         if (args == QStringList{args.first(), QStringLiteral("--navigation-only")}) {

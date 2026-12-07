@@ -6067,8 +6067,35 @@ The focused Qt widget test checked real format ranges with overlapping
 authorship and semantic colors, plus delimiter and occurrence marks in
 the same viewport. The Rust-backed browser's focused inline-reading
 replay passed. The WinForms build passed. Live Windows painting and
-native desktop inlays, diagnostics, and minimap landmarks still need
-work.
+native desktop diagnostics and minimap landmarks still need work.
+
+### Inlay hints in native desktop panes
+
+Qt and WinForms take visible source rows from the native editor. The workspace
+requests hints for those rows and discards replies after the viewport, draft or
+provider changes. The language bridge can still ask a child for its full virtual
+file to translate results back into the requested source range. The panes group
+labels at the ends of source rows and paint them in available space. The Edit
+menu's **Show inlay hints** setting clears and restores the native annotations.
+
+In mounted KDE, basedpyright supplied `: Book` and `amount=` for the Python
+fixture. The setting removed the native glyphs and restored them at the same
+pixel positions while the caret and viewport stayed put. Scrolling to rows 56
+through 98 brought in a new `: Book` hint at UTF-16 offset 3808. See
+`target/issue137-native-inlays/receipt.json` and the paired viewport captures.
+
+The mounted KDE replay checked that a controlled reply for rows 0 through 41
+could no longer paint after scrolling to rows 55 through 97. It then inserted
+`# draft\n` and received a hint on the new first row at UTF-16 offset 7. A reply
+for the previous draft arrived afterward and had no effect. The fixture on disk
+and the editor bounds stayed the same. See
+`target/issue137-native-inlays-held/receipt.json`.
+
+The focused Qt widget check compares viewport pixels before and after installing
+a hint, rejects offsets within a surrogate pair or CRLF, and checks that clearing
+or retiring the hint leaves the selection and history intact. The web projection
+test checks multipart labels and exact UTF-16 bounds. The Windows build covers the
+RichEdit path. Live WinForms inlay painting still needs verification.
 
 ### Provider commit punctuation
 

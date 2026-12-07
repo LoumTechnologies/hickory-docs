@@ -80,6 +80,8 @@ public:
     static std::shared_ptr<const SourceStyles> prepareStyles(SourceSnapshot source, std::vector<SourceStyle> spans);
     bool setSourceStyles(std::shared_ptr<const SourceStyles> styles);
     bool setSemanticStyles(std::shared_ptr<const SourceStyles> styles);
+    struct InlayHint { std::size_t end; QString label; };
+    bool setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints);
     struct SourceBlock {
         std::size_t firstLine;
         std::size_t endLine;
@@ -132,6 +134,8 @@ public:
         std::size_t origin;
         int horizontal;
         int column;
+        std::size_t firstVisible = 0;
+        std::size_t lastVisible = 0;
     };
     std::optional<WorkspaceView> workspaceView() const;
     bool revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
@@ -274,6 +278,8 @@ private:
     std::size_t workspaceGeneration_ = 0;
     std::shared_ptr<const SourceStyles> sourceStyles_;
     std::shared_ptr<const SourceStyles> semanticStyles_;
+    SourceSnapshot inlaySource_{nullptr, hick_editor_release};
+    std::vector<InlayHint> inlayHints_;
     bool styleRefreshPending_ = false;
     SourceSnapshot occurrenceSource_{nullptr, hick_editor_release};
     std::vector<Occurrence> occurrences_;

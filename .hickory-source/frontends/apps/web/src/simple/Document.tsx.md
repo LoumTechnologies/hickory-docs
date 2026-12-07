@@ -91,7 +91,7 @@ import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
 import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceSemanticColors, type SemanticQuery, type SemanticLocation } from "./Intelligence";
+import { semanticQueries, semanticPath, semanticLocations, querySemanticLocations, sourceOccurrences, sourceInlayViewport, sourceSemanticColors, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
 const terminalReadings = new WeakMap<Buffer, { revision: number; id: string; at: number; program: string; text: string }>();
@@ -1558,6 +1558,7 @@ type DesktopSourceBridge = {
   setReadOnly(id: string, value: boolean): void;
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
+  presentInlayHints?(id: string, revision: number, rows: {end: number; label: string}[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
   closePane(id: string): void;
@@ -1576,7 +1577,8 @@ type DesktopRoomBridge = DesktopSourceBridge & {
   roomEdited: DesktopSignal<[string, number, SourceReplacement[]]>;
   roomState: DesktopSignal<[string, string]>;
 };
-type DesktopViewport = {anchor: number; caret: number; top: number; origin: number; horizontal: number; column: number; beforeWrap: boolean};
+type DesktopViewport = {anchor: number; caret: number; top: number; origin: number; horizontal: number; column: number; beforeWrap: boolean;
+  firstVisible?: number; lastVisible?: number};
 type DesktopSource = {
   readonly view: DesktopViewport | undefined;
   readonly interaction: number;
@@ -1907,11 +1909,11 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
             viewport.origin > text.length || typeof viewport.beforeWrap !== "boolean") return;
         if (!applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor: viewport.anchor, caret: viewport.caret })) return;
         const before = viewed?.revision === revision ? viewed.viewport : undefined;
-        if (before && before.anchor === viewport.anchor && before.caret === viewport.caret && before.top === viewport.top &&
-            before.origin === viewport.origin && before.horizontal === viewport.horizontal && before.column === viewport.column &&
-            before.beforeWrap === viewport.beforeWrap) return;
         viewed = { revision, viewport };
-        interaction++;
+        if (!before || before.anchor !== viewport.anchor || before.caret !== viewport.caret || before.top !== viewport.top ||
+            before.origin !== viewport.origin || before.horizontal !== viewport.horizontal || before.column !== viewport.column ||
+            before.beforeWrap !== viewport.beforeWrap) interaction++;
+        inlays?.refresh();
       };
       const reveal = (path: string) => {
         if (path !== buffer.file.path || !readable() || !bridge.revealPane) return;
@@ -1946,14 +1948,16 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       bridge.sourceEdited.connect(edited);
       bridge.sourceBatchEdited?.connect(batchEdited);
       if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.connect(selected);
-      bridge.sourceViewChanged?.connect(observeView);
       bridge.historyRequested?.connect(history);
       bridge.saveRequested.connect(save);
-      const unsubscribe = buffer.subscribe(synchronize);
       const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
       const colors = attachDesktopSourceColors(bridge, id, buffer, () => languageRef.current, sourceReading);
-      const update = () => { synchronize(); colors?.refresh(); caretLanguage?.refresh(); };
+      const inlays = attachDesktopInlayHints(bridge, id, buffer, () => languageRef.current, sourceReading,
+        () => desktop.view, element.ownerDocument.documentElement);
+      bridge.sourceViewChanged?.connect(observeView);
+      const unsubscribe = buffer.subscribe(() => { synchronize(); inlays?.refresh(); });
+      const update = () => { synchronize(); colors?.refresh(); inlays?.refresh(); caretLanguage?.refresh(); };
       refresh.current = update;
       const observer = new ResizeObserver(place);
       const stopReveal = onRevealLine(reveal);
@@ -1966,6 +1970,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (refresh.current === update) refresh.current = undefined;
         caretLanguage?.dispose();
         colors?.dispose();
+        inlays?.dispose();
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
         if (!bridge.sourceViewChanged) bridge.sourceSelectionChanged?.disconnect(selected);
@@ -5235,8 +5240,79 @@ Read semantic colours independently of caret requests. Keep their source
 revision and provider identity through the reply. Delimiter reads share
 the browser grammar and retire with the caret ticket.
 
+Inlay hints follow the native viewport and the Edit menu setting. Keep a request
+bound to the visible source rows so a reply for the old viewport cannot replace
+the new one. Moving the caret within the same rows keeps the pending request.
+
 <ui:copy id="simple-desktop-caret-language">
 type DesktopSourceReading = () => { revision: number; text: string; writable: boolean } | undefined;
+
+function attachDesktopInlayHints(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
+  readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading,
+  readView: () => DesktopViewport | undefined, settings: HTMLElement) {
+  if (!bridge.presentInlayHints) return;
+  const present = bridge.presentInlayHints.bind(bridge);
+  const enabled = () => settings.dataset.editorInlayHints !== "off";
+  let active: { revision: number; text: string; file: Buffer["file"]; namespace: Buffer["namespace"];
+    provider: NonNullable<ReturnType<typeof useSimpleLanguage>["client"]>; uri: string } | undefined;
+  let project: ReturnType<typeof sourceInlayViewport> | undefined;
+  let viewport: [number, number] | undefined;
+  let stop = () => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ticket = 0;
+
+  function request() {
+    clearTimeout(timer);
+    const generation = ++ticket;
+    const reading = active, rows = viewport;
+    if (!reading || !rows) return;
+    const {provider, uri, revision, text, file, namespace} = reading;
+    if (!provider.serverCapabilities?.inlayHintProvider) { present(id, revision, []); return; }
+    const current = () => active === reading && ticket === generation && enabled() &&
+      readSource()?.revision === revision && buffer.text === text && buffer.file === file &&
+      buffer.namespace === namespace && readLanguage().client === provider && readLanguage().uri === uri && readLanguage().ready;
+    timer = setTimeout(async () => {
+      if (!current()) return;
+      const projection = (project ??= sourceInlayViewport(text))(...rows);
+      if (!projection) return;
+      const response = await provider.inlayHints(uri, projection.range).catch(() => null);
+      if (current() && Array.isArray(response)) present(id, revision, projection.rows(response));
+    }, 100);
+  }
+
+  function refresh() {
+    const source = readSource(), view = readView(), {client: provider, ready, uri} = readLanguage();
+    const {file, namespace} = buffer;
+    const eligible = source && provider && ready && enabled() && sameDocumentUri(uri, documentUri(file.path));
+    const previous = active;
+    if (!eligible || previous?.revision !== source.revision || previous.text !== source.text ||
+        previous.file !== file || previous.namespace !== namespace || previous.provider !== provider || previous.uri !== uri) {
+      clearTimeout(timer);
+      stop();
+      stop = () => {};
+      active = undefined;
+      project = undefined;
+      viewport = undefined;
+      if (previous && source) present(id, source.revision, []);
+      if (!eligible) return;
+      active = { revision: source.revision, text: source.text, file, namespace, provider, uri };
+      stop = provider.onServerCapabilities(request);
+    }
+    const first = view?.firstVisible, bottom = view?.lastVisible;
+    if (first === undefined || bottom === undefined || !Number.isSafeInteger(first) || !Number.isSafeInteger(bottom) ||
+        first < 0 || bottom < first) {
+      if (viewport) { viewport = undefined; request(); }
+      return;
+    }
+    const last = Math.min(bottom, first + 511);
+    if (viewport?.[0] === first && viewport[1] === last) return;
+    viewport = [first, last];
+    request();
+  }
+  const settingsObserver = new MutationObserver(refresh);
+  settingsObserver.observe(settings, { attributeFilter: ["data-editor-inlay-hints"] });
+  return { refresh, dispose() { active = undefined; clearTimeout(timer); stop(); settingsObserver.disconnect(); } };
+}
 
 function attachDesktopSourceColors(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
   readLanguage: () => ReturnType<typeof useSimpleLanguage>, readSource: DesktopSourceReading) {

@@ -747,7 +747,7 @@ internal sealed class NativeSourceBridge
     private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
         string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
         int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow,
-        long[][]? Ranges, int Sequence, string? Query, long Anchor, int[]? Colors);
+        long[][]? Ranges, int Sequence, string? Query, long Anchor, int[]? Colors, HickoryEditor.InlayHint[]? Hints);
 
     public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
 
@@ -825,6 +825,10 @@ internal sealed class NativeSourceBridge
             case "semanticColors":
                 if (pane.Room is null && message.Revision == pane.DeliveredRevision && message.Ranges is { } semantic)
                     pane.Editor.PresentSemanticColors(message.Revision, semantic);
+                break;
+            case "inlayHints":
+                if (pane.Room is null && message.Revision == pane.DeliveredRevision && message.Hints is { } hints)
+                    pane.Editor.PresentInlayHints(message.Revision, hints);
                 break;
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
@@ -1507,6 +1511,7 @@ internal sealed class NativeSourceBridge
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),
+            presentInlayHints: (id, revision, hints) => send('inlayHints', id, {revision, hints}),
             openFind: id => send('find', id),
             requestCaretCompletion: id => send('requestCompletion', id),
             requestCaretNavigation: (id, query, text) => send('requestNavigation', id, {query, text}),

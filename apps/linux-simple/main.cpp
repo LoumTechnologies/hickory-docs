@@ -381,6 +381,7 @@ public slots:
         pane->editor->raise();
         pane->editor->show();
         placeCaretPopup(*pane);
+        queueSelection(id, pane->editor);
     }
 
     bool revealPane(const QString &id, int revision, int anchor, int caret, const QString &saved)
@@ -440,6 +441,24 @@ public slots:
                 pane->authorshipRevision = revision;
             }
         }
+    }
+
+    // A queued web reply can outlive the current native revision during input.
+    void presentInlayHints(const QString &id, int revision, const QVariantList &rows)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || !pane->languageEnabled || pane->revision != revision ||
+            !pane->delivered || rows.size() > 512) return;
+        std::vector<hick_editor::Editor::InlayHint> hints;
+        hints.reserve(std::size_t(rows.size()));
+        for (const auto& row : rows) {
+            const auto data = row.toMap();
+            bool valid = false;
+            const auto end = data.value(QStringLiteral("end")).toLongLong(&valid);
+            if (!valid || end < 0) return;
+            hints.push_back({std::size_t(end), data.value(QStringLiteral("label")).toString()});
+        }
+        pane->editor->setInlayHints(pane->delivered.get(), std::move(hints));
     }
 
     void presentSemanticColors(const QString &id, int revision, const QVariantList &ranges)
@@ -887,7 +906,8 @@ private:
                 const QVariantMap reading{{QStringLiteral("anchor"), double(view->selection.anchor)},
                     {QStringLiteral("caret"), double(view->selection.caret)}, {QStringLiteral("top"), view->top},
                     {QStringLiteral("origin"), double(view->origin)}, {QStringLiteral("horizontal"), view->horizontal},
-                    {QStringLiteral("column"), view->column}, {QStringLiteral("beforeWrap"), view->selection.beforeWrap}};
+                    {QStringLiteral("column"), view->column}, {QStringLiteral("beforeWrap"), view->selection.beforeWrap},
+                    {QStringLiteral("firstVisible"), double(view->firstVisible)}, {QStringLiteral("lastVisible"), double(view->lastVisible)}};
                 if (pane->viewRevision != pane->revision || pane->lastView != reading) {
                     pane->viewRevision = pane->revision;
                     pane->lastView = reading;

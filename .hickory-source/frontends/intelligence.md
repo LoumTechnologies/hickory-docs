@@ -11,7 +11,8 @@ Use a closed vocabulary for declarations, definitions, types, implementations, u
 
 <ui:copy id="simple-intelligence-browser-vocabulary">
 import { Text } from "@codemirror/state";
-import type { LspLocation, LspClient } from "../lsp/client";
+import type { InlayHint, LspLocation, LspClient } from "../lsp/client";
+import { inlayText } from "../lsp/cmLspFeatures";
 import type { LspPosition, LspRange } from "../lsp/positions";
 import { decodeSemanticTokens, tokenRange, type SemanticLegend } from "../lsp/semanticTokens";
 export type SemanticLocation = LspLocation & { name?: string; kind?: number };
@@ -85,11 +86,14 @@ Use the same offset reader to project the semantic token legend into palette
 slots. The native formatter receives disjoint UTF-16 ranges and reuses the
 workspace's light or dark colours when the theme changes.
 
+An inlay response names a position inside a source row. Validate that position
+before gathering labels at the row's end so a malformed hint cannot appear on a
+neighboring line. The display receives text only and never uses a hint's edits.
+
 <ui:copy id="simple-intelligence-browser-query">
 interface SourceOccurrence { from: number; to: number; kind: number }
 
-function sourcePositionReader(source: string) {
-  const document = Text.of(source.split("\n"));
+function sourcePositionReader(source: string, document = Text.of(source.split("\n"))) {
   return (point: LspPosition) => {
     if (!Number.isSafeInteger(point?.line) || point.line < 0 || point.line >= document.lines ||
         !Number.isSafeInteger(point.character) || point.character < 0) return undefined;
@@ -99,6 +103,35 @@ function sourcePositionReader(source: string) {
     const at = row.from + point.character;
     if (/[\uD800-\uDBFF]/.test(source[at - 1] ?? "") && /[\uDC00-\uDFFF]/.test(source[at] ?? "")) return undefined;
     return at;
+  };
+}
+
+export function sourceInlayViewport(source: string) {
+  const document = Text.of(source.split("\n"));
+  const offset = sourcePositionReader(source, document);
+  const endOf = (line: number) => {
+    const row = document.line(line + 1);
+    return row.to - (line + 1 < document.lines && source[row.to - 1] === "\r" ? 1 : 0);
+  };
+  return (first: number, last: number) => {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 0 || last < first || last >= document.lines) return;
+    const range = { start: { line: first, character: 0 },
+      end: { line: last, character: endOf(last) - document.line(last + 1).from } };
+    return { range, rows(hints: InlayHint[]) {
+      const labels = new Map<number, string>();
+      for (const hint of hints.slice(0, 1024)) {
+        const point = hint?.position;
+        if (!point || point.line < first || point.line > last || offset(point) === undefined ||
+            !(typeof hint.label === "string" || Array.isArray(hint.label) && hint.label.every(part => typeof part?.value === "string"))) continue;
+        const label = inlayText(hint).replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").trim();
+        if (!label) continue;
+        const previous = labels.get(point.line);
+        if (previous && previous.length >= 320) continue;
+        const combined = previous ? previous + "  ·  " + label : label;
+        labels.set(point.line, combined.slice(0, 320).replace(/[\uD800-\uDBFF]$/, ""));
+      }
+      return [...labels].sort(([a], [b]) => a - b).map(([line, label]) => ({ end: endOf(line), label }));
+    } };
   };
 }
 

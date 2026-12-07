@@ -358,10 +358,12 @@ protected:
         return data;
     }
 
-#ifdef HICK_EDITOR_QT_COLLABORATION
     void paintEvent(QPaintEvent* event) override {
         QPlainTextEdit::paintEvent(event);
-        if (composing_ || owner_->peerCarets_.empty()) return;
+        if (composing_) return;
+        if (hick_editor_snapshot_matches(owner_->inlaySource_.get(), owner_->snapshot_.get())) paintInlayHints();
+#ifdef HICK_EDITOR_QT_COLLABORATION
+        if (owner_->peerCarets_.empty()) return;
         QPainter painter(viewport());
         for (auto peer = owner_->peerCarets_.cbegin(); peer != owner_->peerCarets_.cend(); ++peer) {
             const auto actor = peer.key();
@@ -377,8 +379,29 @@ protected:
                 painter.fillRect(rect, QColor::fromHsl(int((std::uint64_t(actor) * 137) % 360), 205, 115));
             }
         }
-    }
 #endif
+    }
+
+    void paintInlayHints() {
+        QPainter painter(viewport());
+        const auto area = viewport()->rect();
+        auto color = palette().color(QPalette::Text);
+        color.setAlpha(184);
+        painter.setPen(color);
+        const auto metrics = painter.fontMetrics();
+        for (const auto& hint : owner_->inlayHints_) {
+            const auto local = owner_->window_.local(hint.end, true);
+            if (!local || owner_->window_.source(*local) != hint.end) continue;
+            QTextCursor cursor(document());
+            cursor.setPosition(*local);
+            auto rect = cursorRect(cursor);
+            if (!area.intersects(rect) || rect.right() + 24 >= area.right()) continue;
+            rect.setLeft(rect.right() + 8);
+            rect.setRight(area.right() - 4);
+            painter.drawText(rect, Qt::AlignLeft | Qt::AlignVCenter,
+                             metrics.elidedText(hint.label, Qt::ElideRight, rect.width()));
+        }
+    }
 
     void inputMethodEvent(QInputMethodEvent* event) override {
         const bool next = !event->preeditString().isEmpty();
@@ -1017,9 +1040,29 @@ bool Editor::setSemanticStyles(std::shared_ptr<const SourceStyles> styles) {
     return true;
 }
 
+// Keep provider labels outside the document so native drawing owns clipping
+// and the input control retains its selection, composition and undo stack.
+bool Editor::setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHint> hints) {
+    if (!hick_editor_snapshot_matches(source, snapshot_.get()) || hints.size() > 512) return false;
+    for (const auto& [end, label] : hints) {
+        std::size_t line = 0;
+        if (label.isEmpty() || label.size() > 320 || !label.isValidUtf16() ||
+            hick_editor_line_at(source, end, &line) != HICK_EDITOR_OK || splitsCrlf(end)) return false;
+    }
+    inlaySource_ = hints.empty() ? SourceSnapshot{nullptr, hick_editor_release} : captureSource();
+    inlayHints_ = std::move(hints);
+    control_->viewport()->update();
+    return true;
+}
+
 void Editor::refreshStyles() {
     if (control_->composing()) { styleRefreshPending_ = true; return; }
     styleRefreshPending_ = false;
+    if (inlaySource_ && !hick_editor_snapshot_matches(inlaySource_.get(), snapshot_.get())) {
+        inlaySource_.reset();
+        inlayHints_.clear();
+        control_->viewport()->update();
+    }
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
     QScopedValueRollback guard(installing_, true);
@@ -1606,8 +1649,15 @@ std::optional<Editor::WorkspaceView> Editor::workspaceView() const {
     if (hick_editor_line_utf16(snapshot_.get(), units(top), &row) != HICK_EDITOR_OK) return std::nullopt;
     const auto origin = window_.seams.empty() ? row.start
         : window_.source(control_->cursorForPosition(QPoint(0, 0)).position());
+    const auto rect = control_->viewport()->rect();
+    const auto sourceAt = [this](QPoint point) {
+        return window_.source(control_->cursorForPosition(point).position());
+    };
+    std::size_t firstVisible = units(top), lastVisible = units(top);
+    hick_editor_line_at(snapshot_.get(), sourceAt(rect.topLeft()), &firstVisible);
+    hick_editor_line_at(snapshot_.get(), sourceAt(rect.bottomLeft()), &lastVisible);
     return WorkspaceView{selection(), top, origin,
-        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0};
+        control_->horizontalScrollBar()->value(), horizontalRow_ ? longScroll_->value() : 0, firstVisible, lastVisible};
 }
 
 bool Editor::revealWorkspaceSelection(const HickEditorSnapshot* source, Selection selected,
