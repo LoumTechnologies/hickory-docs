@@ -6108,14 +6108,17 @@ must return to the contributor. The browser variants at both entries and
 both AppKit and UIKit editor variants replayed this from `chapter%#.md`.
 The child saw the narrowed prefix at line 2, column 16. Tab and Redo landed
 at UTF-16 offset 142. Undo restored `book.pr` at offset 134, and the late
-documentation reply left the selected popup unchanged. The Rust-backed
-Android editor replayed the ASCII fixture at offsets 143 and 135 and
-compared the popup pixels after the delayed reply. Both saved Markdown
-files stayed exact, and the Python output stayed virtual. On the standard
-Android editor, the replay reached the correct caret and the period input
-left the text unchanged. The contributor case still needs mounted coverage
-there and on KDE and Windows. See the replays and position map witness
-under `target/issue137-contributor-completion/`.
+documentation reply left the selected popup unchanged. Both Android
+editors replayed the ASCII fixture at offsets 143 and 135 and compared
+the popup pixels after the delayed reply. Standard Android used the
+fixture keyboard after the default input method consumed the injected
+period. The mounted KDE editor reached those same ASCII offsets through
+native Tab, Undo and Redo. Its screenshot bytes matched before and after
+the delayed documentation reply, and the editor bounds and focus held.
+Both saved Markdown files stayed exact across the replays, and the Python
+output stayed virtual. The contributor case still needs mounted Windows
+coverage. See the receipts under `target/issue137-contributor-completion/`,
+`target/issue137-compose-contributor/` and `target/issue137-qt-contributor/`.
 
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
