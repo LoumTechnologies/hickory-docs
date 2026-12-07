@@ -312,6 +312,7 @@ impl Session {
     ) -> Result<Self> {
         let root = root.to_path_buf();
         let root_uri = path_to_file_uri(&root);
+        let root_for_reader = file_uri_to_path(&root_uri).unwrap_or_else(|| root.clone());
 
         // 64 KiB each way: a completion response over a large file is the
         // biggest thing that crosses here, and a pipe too small to hold one
@@ -365,7 +366,6 @@ impl Session {
             }
         });
 
-        let root_for_reader = root.clone();
         let reader = tokio::spawn(async move {
             let mut stream = BufReader::new(&mut bridge_read);
             let mut initialized_tx = Some(initialized_tx);

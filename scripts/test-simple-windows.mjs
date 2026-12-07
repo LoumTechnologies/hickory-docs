@@ -274,20 +274,24 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   const replyIds = new Set();
   const documentationReplies = new Set();
+  const diagnostics = new Set();
   let holdSignature = false;
   let heldSignatureId;
   let retiredSignatureReply = false;
   page.on("websocket", socket => {
+    const completionRequests = new Set();
     function lsp(payload) {
       return Buffer.isBuffer(payload) && payload[0] === 2
         ? JSON.parse(payload.subarray(1).toString()) : null;
     }
     socket.on("framesent", ({ payload }) => {
       const request = lsp(payload);
-      if (request?.method?.startsWith("textDocument/")) {
+      const completion = request?.method === "hick/completion" || request?.method === "textDocument/completion";
+      if (completion || request?.method?.startsWith("textDocument/")) {
         const { textDocument, position, context } = request.params ?? {};
         requests.push({ method: request.method, uri: textDocument?.uri, position, context });
       }
+      if (completion) completionRequests.add(request.id);
       if (request?.method === "completionItem/resolve" && request.params.label === profile.heldDocumentation) {
         replyIds.add(request.id);
       }
@@ -298,6 +302,15 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     });
     socket.on("framereceived", ({ payload }) => {
       const reply = lsp(payload);
+      if (reply?.method === "textDocument/publishDiagnostics") {
+        diagnostics.add(reply.params.uri);
+        requests.push({ publication: reply.params.uri });
+      }
+      if (completionRequests.delete(reply?.id)) {
+        const items = reply.result?.items ?? reply.result;
+        requests.push({ completion: Array.isArray(items) ? items.map(item => item.label) : null,
+          error: reply.error?.message });
+      }
       if (replyIds.has(reply?.id) && reply.result?.documentation) documentationReplies.add(reply.id);
       if (heldSignatureId !== undefined && reply?.id === heldSignatureId && reply.result === null) {
         retiredSignatureReply = true;
@@ -341,6 +354,8 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     const reading = await trace();
     return reading.views.findLast(view => view.id === reading.contributor);
   }, "native contributor viewport");
+  const authoredUri = "hick:///" + encodeURIComponent(profile.path);
+  await eventually(() => diagnostics.has(authoredUri), "diagnostics addressed to the opened contributor");
   const { id, revision } = nativeView;
   assert.equal(await page.evaluate(async ({ id, revision, end }) => {
     const bridge = await window.hickoryWinFormsSource;

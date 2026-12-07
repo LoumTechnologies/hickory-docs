@@ -424,6 +424,12 @@ impl HubState {
 <a id="f-a429fedbabb9-impl-Session"></a>
 ### `impl-Session`
 
+The writer keeps the canonical filesystem root. The reader compares addresses
+in the form decoded from `file:` URIs, which omit the extended-length prefix
+that Windows adds when it canonicalizes local paths. This lets authored
+locations and edit targets return to their `hick:` identity, even when the
+target file does not exist yet.
+
 <storycode:copy id="f-a429fedbabb9-impl-Session">
 impl Session {
     /// Start the in-process server rooted at `root`, delivering what it says
@@ -435,6 +441,7 @@ impl Session {
     ) -> Result<Self> {
         let root = root.to_path_buf();
         let root_uri = path_to_file_uri(&root);
+        let root_for_reader = file_uri_to_path(&root_uri).unwrap_or_else(|| root.clone());
 
         // 64 KiB each way: a completion response over a large file is the
         // biggest thing that crosses here, and a pipe too small to hold one
@@ -488,7 +495,6 @@ impl Session {
             }
         });
 
-        let root_for_reader = root.clone();
         let reader = tokio::spawn(async move {
             let mut stream = BufReader::new(&mut bridge_read);
             let mut initialized_tx = Some(initialized_tx);
