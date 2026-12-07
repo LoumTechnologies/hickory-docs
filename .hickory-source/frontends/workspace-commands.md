@@ -337,6 +337,42 @@ command still brings Files into view.
     "requires": "template"
   },
   {
+    "id": "editor.expandSelection",
+    "label": "Expand selection",
+    "group": "Edit",
+    "requires": "editor"
+  },
+  {
+    "id": "editor.shrinkSelection",
+    "label": "Shrink selection",
+    "group": "Edit",
+    "requires": "editor"
+  },
+  {
+    "id": "editor.moveLinesUp",
+    "label": "Move lines up",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
+    "id": "editor.moveLinesDown",
+    "label": "Move lines down",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
+    "id": "editor.duplicateLines",
+    "label": "Duplicate lines",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
+    "id": "editor.deleteLines",
+    "label": "Delete lines",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
     "id": "editor.rectangle",
     "label": "Column selection",
     "group": "Edit",

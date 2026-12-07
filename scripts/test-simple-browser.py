@@ -1665,6 +1665,11 @@ if __name__ == "__main__":
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
         rust_everyday = "--rust-everyday-only" in sys.argv
+        editor_commands = "--editor-commands-only" in sys.argv
+        if editor_commands:
+            command_path = "editor_commands.py"
+            command_source = "def total():\r\n    value = combine(alpha, beta)\n    return value\r\n# tail 🧪"
+            (folder / command_path).write_bytes(command_source.encode())
         if rust_everyday:
             everyday_sources = {
                 "rust_edit.cpp": "int value() \r\n",
@@ -1970,11 +1975,15 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not editor_commands and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif editor_commands:
+                receipt = driver.act("editor-commands", url=driver.url, path=command_path, source=command_source)
+                assert (folder / command_path).read_bytes() == receipt["saved"].encode()
+                print(json.dumps(receipt))
             elif rust_everyday:
                 receipt = driver.act("rust-everyday", url=driver.url, sources=everyday_sources)
                 assert (folder / "rust_edit.cpp").read_bytes() == receipt["savedCpp"].encode()

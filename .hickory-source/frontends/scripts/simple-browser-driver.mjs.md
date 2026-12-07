@@ -316,6 +316,163 @@ try {
           value = await state();
           break;
         }
+        case "editor-commands": {
+          const url = new URL(request.url);
+          const source = request.source, path = request.path;
+          const alpha = source.indexOf("alpha"), start = source.indexOf("    value");
+          const selected = { anchor: alpha + 4, head: alpha + 1 };
+          const moved = "def total():\r\n    return value\n    value = combine(alpha, beta)\r\n# tail 🧪";
+          const duplicated = source.replace("    value = combine(alpha, beta)\n",
+            "    value = combine(alpha, beta)\n    value = combine(alpha, beta)\n");
+          const focus = process.platform === "darwin" ? "Meta" : "Control";
+          const receipts = [];
+          for (const rust of [false, true]) {
+            if (rust) {
+              url.searchParams.set("source-editor", "rust");
+              await observeRustEditor();
+            }
+            await page.goto(url.href);
+            if (rust) await page.waitForFunction(() => window.rustEditorInstantiated === true);
+            await page.getByRole("button", { name: path, exact: true }).click();
+            const field = rust
+              ? page.getByRole("textbox", { name: path, exact: true }).and(page.locator("textarea.rust-editor-field"))
+              : editor(path);
+            await expect(field).toBeVisible();
+            const original = await field.elementHandle();
+            async function select(selection, draft = source) {
+              if (rust) {
+                const displayed = at => draft.slice(0, at).replaceAll("\r\n", "\n").length;
+                await field.evaluate((input, [anchor, head]) => {
+                  input.focus({ preventScroll: true });
+                  input.setSelectionRange(Math.min(anchor, head), Math.max(anchor, head), anchor > head ? "backward" : "forward");
+                  input.dispatchEvent(new Event("select"));
+                }, [displayed(selection.anchor), displayed(selection.head)]);
+              } else await field.evaluate(async (node, { anchor, head }) => {
+                const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+                const { editorOffset } = await import("/src/simple/SourceText.ts");
+                const view = EditorView.findFromDOM(node);
+                view.dispatch({ selection: { anchor: editorOffset(view.state, anchor), head: editorOffset(view.state, head) }, userEvent: "select" });
+                view.focus();
+              }, selection);
+            }
+            async function read(expectedSource) {
+              const display = expectedSource.replaceAll("\r\n", "\n");
+              if (rust) {
+                await expect(field).toHaveValue(display);
+                return field.evaluate((input, draft) => {
+                  const raw = position => {
+                    let from = 0;
+                    while (position > 0) {
+                      if (draft[from] === "\r" && draft[from + 1] === "\n") from++;
+                      from++; position--;
+                    }
+                    return from;
+                  };
+                  const a = raw(input.selectionStart), b = raw(input.selectionEnd);
+                  return { anchor: input.selectionDirection === "backward" ? b : a, head: input.selectionDirection === "backward" ? a : b };
+                }, expectedSource);
+              }
+              const state = await field.evaluate(async node => {
+                const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+                const { authoredSource, authoredSelection } = await import("/src/simple/SourceText.ts");
+                const view = EditorView.findFromDOM(node);
+                return { source: authoredSource(view.state), selection: authoredSelection(view.state)[0] };
+              });
+              expect(state.source).toBe(expectedSource);
+              return state.selection;
+            }
+            const viewport = () => field.evaluate(node => {
+              const frame = node.closest(".rust-editor, .cm-scroller");
+              return { width: frame.clientWidth, height: frame.clientHeight, top: frame.scrollTop };
+            });
+            const initialViewport = await viewport();
+            await select(selected);
+            await menu("Edit", "Expand selection");
+            const token = { anchor: alpha + 5, head: alpha };
+            expect(await read(source)).toEqual(token);
+            await menu("Edit", "Expand selection");
+            const args = await read(source);
+            expect(args.anchor).toBeGreaterThan(token.anchor);
+            expect(args.head).toBeLessThanOrEqual(token.head);
+            expect(source.slice(args.head, args.anchor)).toContain("alpha, beta");
+            await menu("Edit", "Shrink selection");
+            expect(await read(source)).toEqual(token);
+            await menu("Edit", "Shrink selection");
+            expect(await read(source)).toEqual(selected);
+
+            await menu("Edit", "Expand selection");
+            await select({ anchor: start, head: start });
+            await select(token);
+            await menu("Edit", "Shrink selection");
+            expect(await read(source)).toEqual(token);
+
+            let multipleSelections = false;
+            if (!rust) {
+              const other = source.indexOf("value", source.indexOf("return"));
+              const setRanges = selections => field.evaluate(async (node, selections) => {
+                const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+                const { editorOffset } = await import("/src/simple/SourceText.ts");
+                const view = EditorView.findFromDOM(node), EditorSelection = view.state.selection.constructor;
+                view.dispatch({ selection: EditorSelection.create(selections.map(({ anchor, head }) =>
+                  EditorSelection.range(editorOffset(view.state, anchor), editorOffset(view.state, head))), 1) });
+                view.focus();
+              }, selections);
+              const getRanges = () => field.evaluate(async node => {
+                const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+                const { authoredSelection } = await import("/src/simple/SourceText.ts");
+                const view = EditorView.findFromDOM(node);
+                return { ranges: authoredSelection(view.state), primary: view.state.selection.mainIndex };
+              });
+              const initialRanges = [selected, { anchor: other + 1, head: other + 3 }];
+              await setRanges(initialRanges);
+              await menu("Edit", "Expand selection");
+              expect(await getRanges()).toEqual({ ranges: [token, { anchor: other, head: other + 5 }], primary: 1 });
+              await menu("Edit", "Shrink selection");
+              expect(await getRanges()).toEqual({ ranges: initialRanges, primary: 1 });
+              multipleSelections = true;
+            }
+
+            const end = source.indexOf("# tail");
+            await select({ anchor: end + 6, head: end + 2 });
+            await menu("Edit", "Duplicate lines");
+            const tailCopy = source + "\r\n# tail 🧪", tailDelta = tailCopy.lastIndexOf("# tail") - end;
+            expect(await read(tailCopy)).toEqual({ anchor: end + 6 + tailDelta, head: end + 2 + tailDelta });
+            await menu("Edit", "Delete lines");
+            await read(source);
+
+            await select(selected);
+            await page.keyboard.press("Alt+ArrowDown");
+            const delta = moved.indexOf("alpha") - alpha;
+            expect(await read(moved)).toEqual({ anchor: selected.anchor + delta, head: selected.head + delta });
+            await menu("Edit", "Move lines up");
+            expect(await read(source)).toEqual(selected);
+            await menu("Edit", "Duplicate lines");
+            const copied = duplicated.lastIndexOf("alpha") - alpha;
+            expect(await read(duplicated)).toEqual({ anchor: selected.anchor + copied, head: selected.head + copied });
+            await menu("Edit", "Delete lines");
+            await read(source);
+            await page.keyboard.press(focus + "+z");
+            expect(await read(duplicated)).toEqual({ anchor: selected.anchor + copied, head: selected.head + copied });
+            await page.keyboard.press(focus + "+z");
+            expect(await read(source)).toEqual(selected);
+            await menu("Edit", "Move lines down");
+            const departure = await read(moved);
+            expect(departure).toEqual({ anchor: selected.anchor + delta, head: selected.head + delta });
+            expect(await viewport()).toEqual(initialViewport);
+            expect(await field.evaluate((node, previous) => node === previous, original)).toBe(true);
+            if (rust) {
+              await page.keyboard.press(focus + "+z");
+              expect(await read(source)).toEqual(selected);
+              await page.keyboard.press(focus + "+Shift+z");
+              expect(await read(moved)).toEqual(departure);
+              await menu("File", "Save");
+              await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+            }
+            receipts.push({ editor: rust ? "Rust" : "CodeMirror", token, args, departure, multipleSelections, viewport: initialViewport });
+          }
+          value = { receipts, saved: moved };
+          break;
+        }
         case "rust-everyday": {
           const url = new URL(request.url);
           url.searchParams.set("source-editor", "rust");

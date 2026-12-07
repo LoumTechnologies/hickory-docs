@@ -119,6 +119,8 @@ interface Selection extends Span {
   upstream?: true;
 }
 
+type SelectionTarget = Span & Partial<Pick<Selection, "direction" | "upstream">>;
+
 interface SourceChange { at: number; removed: string; inserted: string }
 
 interface SourceEdit {
@@ -2406,15 +2408,16 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return true;
   }
 
-  function selectRange(range: Span) {
+  function selectRange(range: SelectionTarget) {
     historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
       || range.start < 0 || range.end < range.start || range.end > snapshot.length
       || snapshot.lineAt(range.start) === undefined || snapshot.lineAt(range.end) === undefined) return false;
     interaction++;
     verticalGoal = undefined;
-    showSelection({ ...range, direction: "forward" }, true);
-    buffer.publishCaret?.(snapshot, range.end);
+    const direction = range.direction ?? "forward";
+    showSelection({ ...range, direction }, true);
+    buffer.publishCaret?.(snapshot, direction === "backward" ? range.start : range.end);
     return true;
   }
 
@@ -2426,7 +2429,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       after: { start: end, end, direction: "none" } }, reveal);
   }
 
-  function replaceMatches(changes: readonly SourceChange[], selection?: Span, onReplay?: SourceEdit["onReplay"]) {
+  function replaceMatches(changes: readonly SourceChange[], selection?: SelectionTarget, onReplay?: SourceEdit["onReplay"]) {
     if (detached || composing || input.readOnly || !changes.length) return false;
     if (changes.some(({ at, removed }) => snapshot.read({ start: at, end: at + removed.length }) !== removed)) return false;
     const before = selected();
@@ -2434,7 +2437,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const length = changes.reduce((size, edit) => size + edit.inserted.length - edit.removed.length, snapshot.length);
       if (![selection.start, selection.end].every(offset => Number.isSafeInteger(offset) && offset >= 0 && offset <= length)
         || selection.start > selection.end) return false;
-      return commit({ changes, before, after: { ...selection, direction: selection.start === selection.end ? "none" : "forward" }, onReplay });
+      return commit({ changes, before, after: { ...selection, direction: selection.start === selection.end ? "none" : selection.direction ?? "forward" }, onReplay });
     }
     function translate(offset: number) {
       let delta = 0;

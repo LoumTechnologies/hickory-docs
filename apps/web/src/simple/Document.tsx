@@ -2410,16 +2410,13 @@ function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   const path = buffer.file.path;
   useLayoutEffect(() => {
     const layer = rail.current;
-    const language = languageFromPath(path);
-    if (!layer || !language || text.length > 200_000) return;
+    if (!layer || !languageFromPath(path) || text.length > 200_000) return;
     const { surface } = pane, { input, viewport } = surface;
     const window = input.ownerDocument.defaultView;
     if (!window) return;
     const document = input.ownerDocument;
     const overlay = layer;
-    const grammar = language;
     const scan = 10_000, bracket = /[()[\]{}]/;
-    let parserState: EditorState | undefined;
     let lastCaret: number | undefined;
     let match: ReturnType<typeof matchBrackets>;
     let frame = 0;
@@ -2440,17 +2437,15 @@ function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
       }
       if (lastCaret !== end) {
         if (attemptedCaret !== end) { attemptedCaret = end; attempts = 0; }
-        if (!parserState) {
-          if (!parserForLanguage(grammar)) return;
-          parserState = EditorState.create({ doc: text, extensions: [EditorState.lineSeparator.of("\n"), ...languageExtensions(grammar)] });
-        }
-        const tree = ensureSyntaxTree(parserState, Math.min(text.length, end + scan + 1), 8);
-        if (!tree) {
+        const parsed = readEditorStructure(surface, text, path, end + scan + 1);
+        if (parsed === undefined) return;
+        if (!parsed) {
           overlay.replaceChildren();
           clearTimeout(parseTimer);
           if (++attempts < 5) parseTimer = setTimeout(schedule, 35);
           return;
         }
+        const { tree, state: parserState } = parsed;
         lastCaret = end;
         const candidate = matchBrackets(parserState, end, -1)
           ?? (end > 0 ? matchBrackets(parserState, end - 1, 1) : null)
@@ -2617,6 +2612,207 @@ function editRustIndent(source: string, surface: RustSurface, selection: RustNat
   return !changes.length || surface.replaceMatches(changes);
 }
 
+const lineCommands = {
+  moveLinesUp: moveLineUp, moveLinesDown: moveLineDown, duplicateLines: copyLineDown, deleteLines: deleteLine,
+};
+type LineCommand = keyof typeof lineCommands;
+type SelectionCommand = "expandSelection" | "shrinkSelection";
+type EverydayCommand = LineCommand | SelectionCommand;
+type LineMap = { at: (offset: number) => number | undefined; row: (index: number) => Span | undefined };
+
+function isLineCommand(command: string): command is LineCommand {
+  return Object.hasOwn(lineCommands, command);
+}
+
+function lineCommandEdit(source: string, selection: RustNativeSelection, lines: LineMap, command: LineCommand) {
+  const start = lines.at(selection.start), end = lines.at(selection.end);
+  if (start === undefined || end === undefined) return;
+  const first = lines.row(start), endRow = lines.row(end);
+  const lastIndex = end - Number(selection.end > selection.start && selection.end === endRow?.start);
+  const last = lines.row(lastIndex);
+  if (!first || !last) return;
+  const previous = lines.row(start - 1), next = lines.row(lastIndex + 1);
+  const selected = (delta: number, ending: number): RustNativeSelection => ({
+    start: selection.start + delta,
+    end: selection.end <= last.end ? selection.end + delta : last.end + delta + ending,
+    direction: selection.direction,
+  });
+  const proposal = (at: number, to: number, inserted: string, target: RustNativeSelection) =>
+    ({ change: { at, removed: source.slice(at, to), inserted }, target });
+  const body = source.slice(first.start, last.end);
+  if (command === "deleteLines") {
+    const at = next || !previous ? first.start : previous.end;
+    return proposal(at, next?.start ?? last.end, "", { start: at, end: at, direction: "none" });
+  }
+  if (command === "duplicateLines") {
+    const separator = next ? source.slice(last.end, next.start) : previous ? source.slice(previous.end, first.start) : "\n";
+    const inserted = separator + body;
+    return proposal(last.end, last.end, inserted, selected(inserted.length, next ? separator.length : 0));
+  }
+  if (command === "moveLinesUp" && previous) {
+    const separator = source.slice(previous.end, first.start);
+    return proposal(previous.start, last.end, body + separator + source.slice(previous.start, previous.end),
+      selected(previous.start - first.start, separator.length));
+  }
+  if (command === "moveLinesDown" && next) {
+    const separator = source.slice(last.end, next.start), peer = source.slice(next.start, next.end);
+    const ending = (lines.row(lastIndex + 2)?.start ?? next.end) - next.end;
+    return proposal(first.start, next.end, peer + separator + body, selected(peer.length + separator.length, ending));
+  }
+}
+
+function rustLineMap(surface: RustSurface): LineMap {
+  return {
+    at: offset => surface.positionAt(offset)?.line,
+    row: line => {
+      if (line < 0 || line >= surface.lineCount()) return;
+      const start = surface.offsetAt({ line, character: 0 });
+      const end = surface.offsetAt({ line, character: surface.lineLength(line) });
+      return start === undefined || end === undefined ? undefined : { start, end };
+    },
+  };
+}
+
+// A shrink step belongs to one uninterrupted expansion sequence. Navigation
+// or editing outside the sequence retires it, even if the caret later returns.
+class SelectionExpansion<T> {
+  private previous: T[] = [];
+  private current: T | undefined;
+
+  constructor(private equal: (left: T, right: T) => boolean) {}
+
+  observe(selection: T) {
+    if (this.current !== undefined && !this.equal(this.current, selection)) this.clear();
+  }
+
+  clear() { this.previous = []; this.current = undefined; }
+
+  move(selection: T, expand: boolean, wider: () => T | undefined, apply: (selection: T) => boolean) {
+    this.observe(selection);
+    const next = expand ? wider() : this.previous.pop();
+    if (!next || this.equal(next, selection)) return true;
+    if (expand) this.previous.push(selection);
+    this.current = next;
+    if (apply(next)) return true;
+    this.clear();
+    return false;
+  }
+}
+
+const editorStructure = new WeakMap<object, { path: string; source: string; state?: EditorState }>();
+
+function readEditorStructure(editor: object, source: string, path: string, through: number) {
+  let cached = editorStructure.get(editor);
+  if (cached?.source !== source || cached.path !== path) {
+    const language = languageFromPath(path);
+    const state = language && source.length <= 200_000 && parserForLanguage(language)
+      ? EditorState.create({ doc: source, extensions: [EditorState.lineSeparator.of("\n"), ...languageExtensions(language)] })
+      : undefined;
+    cached = { source, path, state };
+    editorStructure.set(editor, cached);
+  }
+  if (cached.state) {
+    const tree = ensureSyntaxTree(cached.state, Math.min(source.length, through), 8);
+    return tree ? { tree, state: cached.state } : null;
+  }
+}
+
+function widerSourceRange(source: string, selection: Span, lines: LineMap, tree?: Tree): Span | undefined {
+  let best: Span | undefined;
+  const boundary = (offset: number) => beforeSplitScalar(source, offset) === offset &&
+    !(source[offset - 1] === "\r" && source[offset] === "\n");
+  const consider = (start: number, end: number) => {
+    if (start > selection.start || end < selection.end || (start === selection.start && end === selection.end) ||
+      !boundary(start) || !boundary(end)) return;
+    if (!best || end - start < best.end - best.start) best = { start, end };
+  };
+  if (tree) {
+    // At token edges either adjacent nonempty node can own the position.
+    for (const side of [1, -1] as const) {
+      for (let node = tree.resolveInner(selection.start, side); node.parent; node = node.parent) {
+        if (!node.type.isError) consider(node.from, node.to);
+      }
+    }
+    if (best) return best;
+  }
+  const line = lines.at(selection.start), row = line === undefined ? undefined : lines.row(line);
+  if (row && selection.end <= row.end) {
+    if (!tree && selection.start === selection.end) {
+      const text = source.slice(row.start, row.end), at = selection.start - row.start;
+      const before = text.slice(0, at).match(/[\p{ID_Continue}$]+$/u)?.[0].length ?? 0;
+      const after = text.slice(at).match(/^[\p{ID_Continue}$]+/u)?.[0].length ?? 0;
+      consider(selection.start - before, selection.start + after);
+    }
+    consider(row.start, row.end);
+  }
+  consider(0, source.length);
+  return best;
+}
+
+const rustEditorCommands = new WeakMap<RustSurface, (command: EverydayCommand) => boolean>();
+const browserExpansions = new WeakMap<EditorView, SelectionExpansion<EditorSelection>>();
+const sameNativeSelection = (a: RustNativeSelection, b: RustNativeSelection) =>
+  a.start === b.start && a.end === b.end && (a.start === a.end || a.direction === b.direction);
+
+function codeMirrorLineMap(doc: EditorState["doc"], offset = (value: number) => value, index = (value: number) => value): LineMap {
+  return {
+    at: position => doc.lineAt(index(position)).number - 1,
+    row: index => {
+      if (index < 0 || index >= doc.lines) return;
+      const line = doc.line(index + 1);
+      return { start: offset(line.from), end: offset(line.to) };
+    },
+  };
+}
+
+function runCodeMirrorEverydayCommand(buffer: Buffer, view: EditorView, command: EverydayCommand) {
+  if (view.composing) return false;
+  const { state } = view;
+  if (isLineCommand(command)) {
+    if (state.readOnly || !state.facet(EditorView.editable)) return false;
+    if (state.selection.ranges.length > 1) return lineCommands[command](view);
+    const source = authoredSource(state), range = state.selection.main;
+    const raw = (position: number) => authoredOffset(state, position);
+    const lines = codeMirrorLineMap(state.doc, raw, position => editorOffset(state, position));
+    const edit = lineCommandEdit(source, { start: raw(range.from), end: raw(range.to),
+      direction: range.anchor > range.head ? "backward" : "forward" }, lines, command);
+    if (!edit) return true;
+    const { change, target } = edit;
+    const next = source.slice(0, change.at) + change.inserted + source.slice(change.at + change.removed.length);
+    const from = editorOffsetIn(next, target.start), to = editorOffsetIn(next, target.end);
+    const selection = target.direction === "backward" ? { anchor: to, head: from } : { anchor: from, head: to };
+    if (next === source) { view.dispatch({ selection, scrollIntoView: true }); return true; }
+    view.dispatch({ ...authoredChanges(state, [{ from: change.at, to: change.at + change.removed.length, insert: change.inserted }]),
+      selection, scrollIntoView: true, annotations: isolateHistory.of("full"), userEvent: "input.line" });
+    return authoredSource(view.state) === next;
+  }
+  let steps = browserExpansions.get(view);
+  if (!steps) { steps = new SelectionExpansion((a, b) => a.eq(b)); browserExpansions.set(view, steps); }
+  return steps.move(state.selection, command === "expandSelection", () => {
+    const source = state.doc.toString();
+    const through = state.selection.ranges.at(-1)!.to + 10_000;
+    const tree = readEditorStructure(view, source, buffer.file.path, through)?.tree;
+    const lines = codeMirrorLineMap(state.doc);
+    const ranges = state.selection.ranges.map(range => {
+      const wider = widerSourceRange(source, { start: range.from, end: range.to }, lines, tree);
+      return !wider ? range : range.anchor > range.head ? EditorSelection.range(wider.end, wider.start)
+        : EditorSelection.range(wider.start, wider.end);
+    });
+    return EditorSelection.create(ranges, state.selection.mainIndex);
+  }, selection => {
+    view.dispatch({ selection, scrollIntoView: true, userEvent: "select" });
+    return view.state.selection.eq(selection);
+  });
+}
+
+const browserEverydayKeys = (buffer: Buffer) => [
+  { key: "Alt-ArrowUp", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesUp") },
+  { key: "Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "moveLinesDown") },
+  { key: "Shift-Alt-ArrowDown", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "duplicateLines") },
+  { key: "Mod-Shift-k", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "deleteLines") },
+  { key: "Mod-i", run: (view: EditorView) => runCodeMirrorEverydayCommand(buffer, view, "expandSelection") },
+];
+
 function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
   useLayoutEffect(() => {
     const { surface } = pane;
@@ -2626,13 +2822,54 @@ function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) 
     // all selected lines must not change what the inverse Shift-Tab removes.
     const unit = simpleIndent(buffer.base);
     surface.setInputPlanner(rustInputPlanner(buffer, pane, unit));
+    const expansions = new SelectionExpansion(sameNativeSelection), lines = rustLineMap(surface);
+    let revision = buffer.sourceRevision, path = buffer.file.path;
+    const observe = () => {
+      if (buffer.sourceRevision !== revision || buffer.file.path !== path || surface.isComposing()) {
+        expansions.clear();
+        revision = buffer.sourceRevision;
+        path = buffer.file.path;
+      } else expansions.observe(surface.selection());
+    };
+    const run = (command: EverydayCommand) => {
+      if (surface.isComposing() || currentRustSource(buffer) !== pane) return false;
+      observe();
+      const selection = surface.selection(), { text } = buffer;
+      if (isLineCommand(command)) {
+        if (buffer.readonly || buffer.saving) return false;
+        const edit = lineCommandEdit(text, selection, lines, command);
+        if (!edit) return true;
+        const { change, target } = edit;
+        return change.removed === change.inserted ? surface.selectRange(target) : surface.replaceMatches([change], target);
+      }
+      return expansions.move(selection, command === "expandSelection", () => {
+        const tree = readEditorStructure(surface, text, path, selection.end + 10_000)?.tree;
+        const wider = widerSourceRange(text, selection, lines, tree);
+        if (wider) return { ...wider, direction: selection.direction === "backward" ? "backward" : "forward" };
+      }, target => surface.selectRange(target));
+    };
+    rustEditorCommands.set(surface, run);
+    const selectionEvents = ["select", "selectionchange", "compositionstart"];
+    for (const event of selectionEvents) input.addEventListener(event, observe);
+    const unsubscribe = buffer.subscribe(observe);
     const key = (event: KeyboardEvent) => {
       if (event.key === "Escape") { leaveWithTab = true; return; }
       if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
       const leave = leaveWithTab;
       leaveWithTab = false;
-      if (event.defaultPrevented || event.isComposing || surface.isComposing() ||
-        buffer.readonly || currentRustSource(buffer) !== pane) return;
+      if (event.defaultPrevented || event.isComposing || surface.isComposing() || currentRustSource(buffer) !== pane) return;
+      const command = event.altKey && !event.ctrlKey && !event.metaKey
+        ? event.key === "ArrowDown" ? (event.shiftKey ? "duplicateLines" : "moveLinesDown")
+          : event.key === "ArrowUp" && !event.shiftKey ? "moveLinesUp" : undefined
+        : (event.metaKey || event.ctrlKey) && !event.altKey
+          ? event.key.toLowerCase() === "k" && event.shiftKey ? "deleteLines"
+            : event.key.toLowerCase() === "i" && !event.shiftKey ? "expandSelection" : undefined
+          : undefined;
+      if (command) {
+        if (run(command)) { event.preventDefault(); event.stopImmediatePropagation(); }
+        return;
+      }
+      if (buffer.readonly) return;
       const tab = event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey;
       const comment = event.key === "/" && !event.altKey && !event.shiftKey && (event.metaKey || event.ctrlKey);
       if (tab && leave || !tab && !comment) return;
@@ -2643,6 +2880,9 @@ function RustEditingInput({ buffer, pane }: { buffer: Buffer; pane: RustPane }) 
     input.addEventListener("keydown", key);
     return () => {
       input.removeEventListener("keydown", key);
+      for (const event of selectionEvents) input.removeEventListener(event, observe);
+      unsubscribe();
+      if (rustEditorCommands.get(surface) === run) rustEditorCommands.delete(surface);
       surface.setInputPlanner();
     };
   }, [buffer, pane]);
@@ -2981,9 +3221,11 @@ import { smartEnter, enterMode, lineCommentMarker, typingLanguage } from "./Smar
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
 import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
-import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess } from "@codemirror/commands";
+import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess,
+  copyLineDown, deleteLine, isolateHistory, moveLineDown, moveLineUp } from "@codemirror/commands";
 import { codeFolding, ensureSyntaxTree, foldKeymap, foldService, foldGutter, indentUnit, matchBrackets } from "@codemirror/language";
 import { getStyleTags, tags as syntaxTags } from "@lezer/highlight";
+import type { Tree } from "@lezer/common";
 import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { completionKeymap, startCompletion } from "@codemirror/autocomplete";
 import { useSimpleLanguage, useHasWorkspaceLanguages } from "./WorkspaceLanguages";
@@ -3263,10 +3505,14 @@ export function sourceSnippetContext(buffer: Buffer | undefined) {
     snippetChoices: !!menu?.choices,
   };
 }
-export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo") {
+export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo"|EverydayCommand) {
   const rust = currentRustSource(buffer);
   if (rust) {
     if (command === "tools") return inspectRustCaret.get(buffer)?.() ?? false;
+    if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
+      rust.surface.input.focus({ preventScroll: true });
+      return rustEditorCommands.get(rust.surface)?.(command) ?? false;
+    }
     return (command === "undo" || command === "redo") && !buffer.readonly && !buffer.resourceDeleted
       && !(buffer.liveRoom && buffer.saving) && rust.surface.replay(command === "undo");
   }
@@ -3274,6 +3520,9 @@ export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cu
   if(command==="undo")return !buffer.readonly&&undo(view);
   if(command==="redo")return !buffer.readonly&&redo(view);
   if(command==="tools")return startCompletion(view);
+  if (isLineCommand(command) || command === "expandSelection" || command === "shrinkSelection") {
+    return runCodeMirrorEverydayCommand(buffer, view, command);
+  }
   if(command==="snippetNext")return moveSourceSnippet(view,1);
   if(command==="snippetPrevious")return moveSourceSnippet(view,-1);
   if(command==="snippetChoices")return openSourceSnippetChoices(view);
@@ -3491,7 +3740,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           return query && !query.literal ? { effects: setSearchQuery.of(new SearchQuery({ ...query, literal: true })) } : null;
         }),
         foldService.of((state, from) => localFold(state, from, usesLiteratePresentation(buffer))), EditorView.lineWrapping, language.of([]), prose.of([]), completion.of(completions({})),
-        keymap.of([...wordNavigationKeys, { key: "Enter", run: view => simpleEnter(view, buffer.file.path) }, { key: "Tab", run: simpleTab, shift: indentLess }, { key: "Ctrl-Space", run: startCompletion }, ...searchKeymap, ...foldKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap]),
+        keymap.of([...wordNavigationKeys, ...browserEverydayKeys(buffer), { key: "Enter", run: view => simpleEnter(view, buffer.file.path) }, { key: "Tab", run: simpleTab, shift: indentLess }, { key: "Ctrl-Space", run: startCompletion }, ...searchKeymap, ...foldKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap]),
         permission.of([EditorState.readOnly.of(buffer.readonly), EditorView.editable.of(!buffer.readonly)]),
         // Rich widgets also dispatch transactions. A recorded or provisional
         // source can only receive the exact text held by its buffer.
@@ -3500,6 +3749,9 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           && authoredSource(transaction.state) !== buffer.text ? [] : transaction),
         address.of(EditorView.contentAttributes.of({ "aria-label": buffer.file.path, tabindex: "0" })),
         EditorView.updateListener.of(update => {
+          const expansion = browserExpansions.get(update.view);
+          if (update.docChanged || authoredSource(update.startState) !== authoredSource(update.state) || update.view.composing) expansion?.clear();
+          else if (update.selectionSet) expansion?.observe(update.state.selection);
           if(update.selectionSet){const held=editors.get(buffer);if(held)held.interaction++;}
           if (update.selectionSet || update.docChanged) {
             const caret = authoredOffset(update.state, update.state.selection.main.head);

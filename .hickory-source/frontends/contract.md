@@ -4293,6 +4293,24 @@ newly paired call and moves the active argument from `amount` to
 `currency`. A separate controlled completion replay verifies that Tab
 still accepts a completion or moves to the next linked field.
 
+Both Simple Browser editor variants expose Expand selection, Shrink
+selection, Move lines up, Move lines down, Duplicate lines and Delete
+lines through Edit. Selection expansion uses the loaded source grammar
+within a bounded parse. It falls back to a word, line or whole document
+where the grammar supplies no larger range. Shrink retraces the current
+sequence, and another selection or edit retires it. Line commands use the
+authored separators. Move or duplicate keeps anchor and head with the
+selected text.
+
+In Chromium, both editors grow the backward Python selection from
+`alpha` to `(alpha, beta)` and shrink it to the original subrange.
+CodeMirror expands and shrinks two selections together while retaining
+the primary selection. Both move, duplicate and delete lines in a file
+with mixed LF and CRLF, including an unterminated final line, and
+preserve the viewport and editor identity. The explicit Rust-editor save
+retains the mixed separators and the exact emoji bytes. These replays
+exercise the two Simple Browser editors.
+
 All editors support multiple selections. Browser uses its established rectangular and multi-cursor commands. Native Find offers Select all matches; Edit offers column selection and additional cursors above/below, bounded to 256 selections. Apple broadcasts ordinary typing through one native undo transaction. Android broadcasts physical-keyboard typing and offers explicit Apply to selections for touch input. IME composition retires secondary native selections, preserving normal platform composition.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
