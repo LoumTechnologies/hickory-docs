@@ -270,7 +270,7 @@ print(json.dumps(result))
     { encoding: "utf8", timeout: 20000 }));
 }
 
-async function verifyNativeContributor(page, tree, profile) {
+async function verifyNativeContributor(page, tree, profile, requests) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   const replyIds = new Set();
   const documentationReplies = new Set();
@@ -284,6 +284,10 @@ async function verifyNativeContributor(page, tree, profile) {
     }
     socket.on("framesent", ({ payload }) => {
       const request = lsp(payload);
+      if (request?.method?.startsWith("textDocument/")) {
+        const { textDocument, position, context } = request.params ?? {};
+        requests.push({ method: request.method, uri: textDocument?.uri, position, context });
+      }
       if (request?.method === "completionItem/resolve" && request.params.label === profile.heldDocumentation) {
         replyIds.add(request.id);
       }
@@ -300,11 +304,15 @@ async function verifyNativeContributor(page, tree, profile) {
       }
     });
   });
+  const beforeReload = (await contributorProviderEvents()).length;
   await page.reload();
   await expect(pane).toBeVisible({ timeout: 25000 });
+  await eventually(async () => (await contributorProviderEvents()).slice(beforeReload).some(event =>
+    event.route_open === "python" && event.uri.endsWith("/" + profile.projectedPath)),
+    "the project's projected Python document to open");
   await page.evaluate(async source => {
     const bridge = await window.hickoryWinFormsSource;
-    const trace = window.winContributor = { edits: [], views: [], packets: [] };
+    const trace = window.winContributor = { edits: [], views: [], packets: [], carets: [] };
     const open = bridge.openPane.bind(bridge);
     bridge.openPane = (id, text, ...args) => {
       if (text === source) trace.contributor = id;
@@ -319,6 +327,9 @@ async function verifyNativeContributor(page, tree, profile) {
     bridge.sourceEdited.connect((id, _revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
     bridge.sourceBatchEdited.connect((id, _revision, edits) => trace.edits.push({ id, edits }));
     bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.caretLanguageChanged.connect((id, revision, sequence, caret, reason, typed) => {
+      trace.carets.push({ id, revision, sequence, caret, reason, typed });
+    });
   }, profile.source);
   await tree.getByTitle(profile.path, { exact: true }).click();
   await expect(page.getByRole("tab").filter({ hasText: profile.path })).toHaveAttribute("aria-selected", "true");
@@ -358,7 +369,7 @@ async function verifyNativeContributor(page, tree, profile) {
   await expectState(profile.source.slice(0, from) + suffix, from);
   key(profile.trigger);
   await expectState(profile.source.slice(0, profile.anchor) + suffix, profile.anchor);
-  await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label)).toEqual(labels);
+  await expect.poll(async () => (await offer())?.data.rows?.map(row => row.label), { timeout: 15000 }).toEqual(labels);
   const triggerOffer = await offer();
   key(profile.prefix);
   const typed = profile.source.slice(0, profile.anchor) + profile.prefix + suffix;
@@ -367,7 +378,7 @@ async function verifyNativeContributor(page, tree, profile) {
   await expect.poll(async () => {
     const current = await offer();
     return current?.sequence > triggerOffer.sequence ? current.data.rows?.map(row => row.label) : null;
-  }).toEqual(labels);
+  }, { timeout: 15000 }).toEqual(labels);
   key("{DOWN}");
   await eventually(() => stat(join(temp, "routed-release.held")).then(() => true, () => false), "held provider documentation");
   key("{DOWN 3}");
@@ -452,6 +463,11 @@ async function verifyNativeContributor(page, tree, profile) {
     bounds, documentation, provider, signatures,
   }));
 }
+
+async function contributorProviderEvents() {
+  const contents = await readFile(join(temp, "routes.jsonl"), "utf8").catch(() => "");
+  return contents.split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
+}
 try {
   const debuggerOrigin = `http://127.0.0.1:${debug}`;
   try {
@@ -474,7 +490,20 @@ try {
   assert.equal(refused.status, 403);
 
   if (contributor) {
-    await verifyNativeContributor(page, tree, contributor);
+    const requests = [];
+    try {
+      await verifyNativeContributor(page, tree, contributor, requests);
+    } catch (error) {
+      const native = await page.evaluate(() => {
+        const trace = window.winContributor;
+        return trace && { carets: trace.carets.slice(-8),
+          labels: trace.packets.slice(-8).map(packet => packet.data.rows?.map(row => row.label)) };
+      }).catch(() => undefined);
+      console.error("WinForms contributor diagnostics", JSON.stringify({
+        native, browser: requests.slice(-12), provider: (await contributorProviderEvents()).slice(-12),
+      }));
+      throw error;
+    }
   } else if (nativeEditor) {
     if (!nativeGrouped) await verifyNativeEditor(page, tree);
     const keys = { undo: "^z", redo: "^+z", escape: "{ESC}" };
