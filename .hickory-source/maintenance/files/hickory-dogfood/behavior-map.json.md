@@ -62002,6 +62002,17 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "linux-simple-host-test"
       ]
     },
+    "scripts/simple-native-grouped-editing.mjs": {
+      "source": ".hickory-source/frontends/linux.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "test",
+      "sha256": "4723981dddde9b4a629cea8fe57bce219b5d2429e45caa8747faba5b1976de16",
+      "construction": "fragments",
+      "fragments": [
+        "desktop-grouped-editing-smoke"
+      ]
+    },
     "scripts/test-simple-linux.mjs": {
       "source": ".hickory-source/frontends/linux.md",
       "owner": "simple-frontends",

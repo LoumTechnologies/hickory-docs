@@ -2587,6 +2587,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "desktop-grouped-editing-smoke",
+      "output": "scripts/simple-native-grouped-editing.mjs",
+      "page": ".hickory-source/frontends/linux.md",
+      "symbol": "desktop-grouped-editing-smoke",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "linux-simple-smoke",
       "output": "scripts/test-simple-linux.mjs",
       "page": ".hickory-source/frontends/linux.md",

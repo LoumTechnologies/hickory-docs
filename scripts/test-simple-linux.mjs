@@ -11,6 +11,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
 
+import { groupedFile, groupedSource, verifyDesktopGroupedEditing } from "./simple-native-grouped-editing.mjs";
+
 const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
@@ -18,6 +20,8 @@ const nativeRich = process.argv.includes("--native-rich-only");
 const nativeLines = process.argv.includes("--native-lines-only");
 const nativeSelection = process.argv.includes("--native-selection-only");
 const nativeComments = process.argv.includes("--native-comments-only");
+const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
+if (nativeGrouped) assert.ok(nativeEditor && !nativeRoom, "Native grouped editing requires the standalone Rust editor.");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
 if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
@@ -38,7 +42,7 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = nativeGrouped ? groupedFile : profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
 const callSource = "note = '🧪'; total = combine(alpha, beta)\r\n";
@@ -72,7 +76,8 @@ if (dotnetProfile) {
     '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>' +
     '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>');
 }
-const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
+const fixture = nativeGrouped ? Buffer.from(groupedSource)
+  : profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
   : nativeSelection ? Buffer.from(callSource)
   : nativeComments ? Buffer.from(commentSource)
@@ -80,6 +85,8 @@ const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : prof
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+const groupedPath = join(project, groupedFile);
+if (nativeEditor && !nativeGrouped) await writeFile(groupedPath, groupedSource);
 if (nativeSelection) await writeFile(join(project, "literate.md"), literateSelectionSource);
 if (nativeComments) await writeFile(join(project, "regions.md"), commentRegions);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
@@ -154,6 +161,21 @@ let browser;
 async function menu(page, group, action) {
   await page.locator("nav").getByText(group, { exact: true }).click();
   await page.getByRole("button", { name: action, exact: true }).click();
+}
+
+async function verifyKdeGroupedEditing(page) {
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const handle = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid),
+    "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  const keys = { undo: "ctrl+z", redo: "ctrl+shift+z", escape: "Escape" };
+  const result = await verifyDesktopGroupedEditing({
+    page, source: groupedPath, bridgeName: "hickoryQtSource",
+    focus: bounds => xdotool(["windowfocus", "--sync", handle, "mousemove", "--window", handle,
+      String(Math.round(bounds.x + 20)), String(Math.round(bounds.y + 10)), "click", "1"]),
+    key: action => xdotool(["key", "--clearmodifiers", keys[action] ?? action]),
+  });
+  if (artifacts) await writeFile(join(artifacts, "grouped-editing.json"), JSON.stringify(result, null, 2));
+  console.log("KDE grouped-editing receipt", JSON.stringify(result));
 }
 
 async function verifyNativeLines(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
@@ -939,8 +961,11 @@ try {
   else if (nativeSelection) await verifyNativeSelection(page);
   else if (nativeComments) await verifyNativeComments(page);
   else if (nativeRoom) await verifyNativeRoom(page);
-  else if (nativeEditor) await verifyNativeEditor(page);
-  else await verifyBrowserEditor(page);
+  else if (nativeGrouped) await verifyKdeGroupedEditing(page);
+  else if (nativeEditor) {
+    await verifyNativeEditor(page);
+    await verifyKdeGroupedEditing(page);
+  } else await verifyBrowserEditor(page);
 } finally {
   try {
     if (browser) await browser.close();

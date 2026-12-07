@@ -2223,6 +2223,127 @@ Use `--profile-dotnet-only` with the .NET 10 SDK and dotnet-trace to start a
 Release capture from a project Files row and inspect the sampled method
 through the same Qt workspace.
 
+The native grouped-editing witness uses the same source fixture and expected
+batches in KDE and WinForms. The bridge selects the original range and reports
+what the native editor delivered. The visible Edit menu creates the group and
+native keyboard input edits it. Each command keeps the pane geometry in place.
+Undo and Redo report exact replacement batches, and only the explicit File
+menu Save changes the fixture on disk.
+
+<ui:copy id="desktop-grouped-editing-smoke">
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
+
+export const groupedFile = "grouped.txt";
+export const groupedSource = "pq🙂xy\r\ns\r\nuvwx\n";
+
+export async function verifyDesktopGroupedEditing({ page, source, bridgeName, focus, key }) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const open = page.locator("[aria-label=Files]").getByTitle(groupedFile, { exact: true });
+  await expect(open).toBeVisible({ timeout: 25000 });
+  await page.evaluate(async name => {
+    const bridge = await window[name];
+    const trace = window.desktopGroupedEditing = { views: [], batches: [], singles: [] };
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.sourceBatchEdited.connect((id, revision, edits) => trace.batches.push({ id, revision, edits }));
+    bridge.sourceEdited.connect((id, revision) => trace.singles.push({ id, revision }));
+  }, bridgeName);
+  await open.click();
+  await expect(page.getByRole("tab", { name: /grouped\.txt/ })).toHaveAttribute("aria-selected", "true");
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const bounds = await pane.boundingBox();
+  assert.ok(bounds);
+  await focus(bounds);
+  const trace = () => page.evaluate(() => window.desktopGroupedEditing);
+  let id;
+  await expect.poll(async () => {
+    id = (await trace()).views.at(-1)?.id;
+    return !!id;
+  }, { message: "The native fixture publishes its viewport", timeout: 15000 }).toBe(true);
+  let revision = 0;
+
+  async function menu(group, action) {
+    await page.locator("nav").getByText(group, { exact: true }).click();
+    await page.getByRole("button", { name: action, exact: true }).click();
+  }
+
+  async function selection(anchor, caret, ordered = false) {
+    await expect.poll(async () => {
+      const view = (await trace()).views.findLast(view => view.id === id);
+      if (!view || view.revision !== revision) return null;
+      return ordered ? [Math.min(view.anchor, view.caret), Math.max(view.anchor, view.caret)] : [view.anchor, view.caret];
+    }, { message: "The native source selection is exact" }).toEqual([anchor, caret]);
+  }
+
+  async function reveal(anchor, caret = anchor) {
+    assert.equal(await page.evaluate(({ bridgeName, id, revision, anchor, caret }) =>
+      new Promise(async resolve => (await window[bridgeName]).revealPane(id, revision, anchor, caret, "", resolve)),
+    { bridgeName, id, revision, anchor, caret }), true);
+    await selection(anchor, caret);
+  }
+
+  async function batch(expected) {
+    await expect.poll(async () =>
+      (await trace()).batches.find(batch => batch.id === id && batch.revision === revision)?.edits ?? null,
+    { message: "One guarded native batch contains the exact source edits" }).toEqual(expected);
+    revision++;
+  }
+
+  const edit = (start, end, text) => ({ start, end, text });
+  const short = groupedSource.indexOf("s\r\n");
+  const last = groupedSource.indexOf("uvwx");
+  const rectangle = [edit(2, 4, "z"), edit(short + 1, short + 1, "z"), edit(last + 3, last + 4, "z")];
+  const restoreRectangle = [edit(2, 3, "🙂"), edit(short, short + 1, ""), edit(last + 3, last + 4, "x")];
+
+  await reveal(4, last + 3);
+  await menu("Edit", "Column selection");
+  await selection(last + 3, last + 4, true);
+  await key("z");
+  await batch(rectangle);
+  await key("undo");
+  await batch(restoreRectangle);
+  await selection(last + 3, last + 4, true);
+  await key("redo");
+  await batch(rectangle);
+  await selection(last + 4, last + 4);
+  await key("undo");
+  await batch(restoreRectangle);
+
+  await key("escape");
+  await reveal(4);
+  await menu("Edit", "Add cursor below");
+  await selection(short + 1, short + 1);
+  await menu("Edit", "Add cursor below");
+  await selection(last + 4, last + 4);
+  await key("q");
+  await batch([edit(4, 4, "q"), edit(short + 1, short + 1, "q"), edit(last + 4, last + 4, "q")]);
+  await key("undo");
+  await batch([edit(4, 5, ""), edit(short + 2, short + 3, ""), edit(last + 6, last + 7, "")]);
+
+  await key("escape");
+  await reveal(last + 3);
+  await menu("Edit", "Add cursor above");
+  await selection(short + 1, short + 1);
+  await menu("Edit", "Add cursor above");
+  await selection(2, 2);
+  await key("r");
+  await batch([edit(2, 2, "r"), edit(short + 1, short + 1, "r"), edit(last + 3, last + 3, "r")]);
+  await selection(3, 3);
+
+  const reading = await trace();
+  assert.equal(reading.batches.filter(batch => batch.id === id).length, revision);
+  assert.deepEqual(reading.singles.filter(edit => edit.id === id), []);
+  assert.deepEqual(await pane.boundingBox(), bounds);
+  assert.deepEqual(await readFile(source), Buffer.from(groupedSource));
+  await menu("File", "Save");
+  await expect.poll(() => readFile(source, "utf8"), { message: "The guarded save preserves mixed source endings" })
+    .toBe("pqr🙂xy\r\nsr\r\nuvwrx\n");
+  return { ranges: rectangle, undo: restoreRectangle, batches: revision, primary: [3, 3], bounds };
+}
+</ui:copy>
+<ui:file path="scripts/simple-native-grouped-editing.mjs"><ui:paste select="#desktop-grouped-editing-smoke"/></ui:file>
+
 <ui:copy id="linux-simple-smoke">
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -2237,6 +2358,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
 
+import { groupedFile, groupedSource, verifyDesktopGroupedEditing } from "./simple-native-grouped-editing.mjs";
+
 const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
@@ -2244,6 +2367,8 @@ const nativeRich = process.argv.includes("--native-rich-only");
 const nativeLines = process.argv.includes("--native-lines-only");
 const nativeSelection = process.argv.includes("--native-selection-only");
 const nativeComments = process.argv.includes("--native-comments-only");
+const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
+if (nativeGrouped) assert.ok(nativeEditor && !nativeRoom, "Native grouped editing requires the standalone Rust editor.");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
 if (profileOnly) assert.ok(!hostOnly && !nativeEditor && !nativeRoom, "Use the packaged Qt workspace with its browser editor.");
@@ -2264,7 +2389,7 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
+const file = nativeGrouped ? groupedFile : profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
 const callSource = "note = '🧪'; total = combine(alpha, beta)\r\n";
@@ -2298,7 +2423,8 @@ if (dotnetProfile) {
     '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>' +
     '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>');
 }
-const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
+const fixture = nativeGrouped ? Buffer.from(groupedSource)
+  : profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
   : nativeSelection ? Buffer.from(callSource)
   : nativeComments ? Buffer.from(commentSource)
@@ -2306,6 +2432,8 @@ const fixture = profileOnly ? Buffer.from(dotnetProfile ? managedDocument : prof
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+const groupedPath = join(project, groupedFile);
+if (nativeEditor && !nativeGrouped) await writeFile(groupedPath, groupedSource);
 if (nativeSelection) await writeFile(join(project, "literate.md"), literateSelectionSource);
 if (nativeComments) await writeFile(join(project, "regions.md"), commentRegions);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
@@ -2380,6 +2508,21 @@ let browser;
 async function menu(page, group, action) {
   await page.locator("nav").getByText(group, { exact: true }).click();
   await page.getByRole("button", { name: action, exact: true }).click();
+}
+
+async function verifyKdeGroupedEditing(page) {
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const handle = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid),
+    "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  const keys = { undo: "ctrl+z", redo: "ctrl+shift+z", escape: "Escape" };
+  const result = await verifyDesktopGroupedEditing({
+    page, source: groupedPath, bridgeName: "hickoryQtSource",
+    focus: bounds => xdotool(["windowfocus", "--sync", handle, "mousemove", "--window", handle,
+      String(Math.round(bounds.x + 20)), String(Math.round(bounds.y + 10)), "click", "1"]),
+    key: action => xdotool(["key", "--clearmodifiers", keys[action] ?? action]),
+  });
+  if (artifacts) await writeFile(join(artifacts, "grouped-editing.json"), JSON.stringify(result, null, 2));
+  console.log("KDE grouped-editing receipt", JSON.stringify(result));
 }
 
 async function verifyNativeLines(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
@@ -3165,8 +3308,11 @@ try {
   else if (nativeSelection) await verifyNativeSelection(page);
   else if (nativeComments) await verifyNativeComments(page);
   else if (nativeRoom) await verifyNativeRoom(page);
-  else if (nativeEditor) await verifyNativeEditor(page);
-  else await verifyBrowserEditor(page);
+  else if (nativeGrouped) await verifyKdeGroupedEditing(page);
+  else if (nativeEditor) {
+    await verifyNativeEditor(page);
+    await verifyKdeGroupedEditing(page);
+  } else await verifyBrowserEditor(page);
 } finally {
   try {
     if (browser) await browser.close();

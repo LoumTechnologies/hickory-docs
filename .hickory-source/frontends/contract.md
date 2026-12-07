@@ -4633,8 +4633,12 @@ column test replaces three slices across `pq🙂xy`, `s` and `uvwx`, producing
 `pqZxy`, `sZ` and `uvwZ` with their CRLF endings intact. The adjacent-caret
 test checks the clamped short row and recovery of the longer-row column.
 The WinForms managed verifier checks bounded matching, grapheme-safe edits
-and the same column boundaries through the Rust ABI. The desktop Edit
-menu and RichEdit input fixture still need mounted application runs.
+and the same column boundaries through the Rust ABI. The KDE and WinForms
+application smoke tests share a grouped-editing witness. It drives the native
+editor through the visible Edit menu and expects seven exact batches through
+typing, Undo and Redo before checking a mixed-ending file saved via File.
+The `--native-grouped-editing-only` flag runs this witness alone. Both
+application runs still need mounted receipts.
 
 The mounted Rust-backed Simple Browser witness uses the real engine and
 Wasm editor in Chromium, Firefox and WebKit. Find turns `call(alpha, alpha)`

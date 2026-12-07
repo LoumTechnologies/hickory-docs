@@ -9,6 +9,8 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
 
+import { groupedFile, groupedSource, verifyDesktopGroupedEditing } from "./simple-native-grouped-editing.mjs";
+
 async function eventually(probe, label, timeout = 45000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -22,17 +24,21 @@ async function eventually(probe, label, timeout = 45000) {
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
-const name = "note + #é.txt";
-const source = join(workspace, name);
 const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
-const nativeRoom = nativeEditor && process.env.HICKORY_RUST_ROOM === "1";
+const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
+assert.ok(!nativeGrouped || nativeEditor, "Native grouped editing requires the standalone Rust editor.");
+const name = nativeGrouped ? groupedFile : "note + #é.txt";
+const source = join(workspace, name);
+const groupedPath = join(workspace, groupedFile);
+const nativeRoom = !nativeGrouped && nativeEditor && process.env.HICKORY_RUST_ROOM === "1";
 const roomName = "room.md";
 const roomSource = join(workspace, roomName);
 const roomBaseline = "one 😀\r\nsecond café";
-const fixture = nativeEditor
+const fixture = nativeGrouped ? Buffer.from(groupedSource) : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+if (nativeEditor && !nativeGrouped) await writeFile(groupedPath, groupedSource);
 if (nativeRoom) await writeFile(roomSource, roomBaseline);
 await writeFile(join(workspace, "sibling.txt"), "same workspace\n");
 await writeFile(join(workspace, "author.md"), [
@@ -52,6 +58,7 @@ const app = spawn(resolve("target/simple-windows/app/HickorySimple.exe"), [sourc
   env: {
     ...process.env,
     HICKORY_STATE_DIR: join(temp, "engine"),
+    ...(nativeGrouped ? { HICKORY_RUST_ROOM: "0" } : {}),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debug}`,
   },
   stdio: "ignore",
@@ -218,7 +225,14 @@ try {
   assert.equal(refused.status, 403);
 
   if (nativeEditor) {
-    await verifyNativeEditor(page, tree);
+    if (!nativeGrouped) await verifyNativeEditor(page, tree);
+    const keys = { undo: "^z", redo: "^+z", escape: "{ESC}" };
+    const grouped = await verifyDesktopGroupedEditing({
+      page, source: groupedPath, bridgeName: "hickoryWinFormsSource",
+      focus: () => sendNativeKeys("{HOME}"),
+      key: action => sendNativeKeys(keys[action] ?? action),
+    });
+    console.log("WinForms grouped-editing receipt", JSON.stringify(grouped));
     if (nativeRoom) await verifyNativeRoom(page, tree, endpoint);
   } else {
     const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(name)}]`));
@@ -243,7 +257,9 @@ try {
   assert.equal(exit?.[0], 0, "Closing the last window should stop the app.");
   await eventually(() => fetch(endpoint, { signal: AbortSignal.timeout(1000) })
     .then(() => false).catch(() => true), "the workspace host to detach", 10000);
-  console.log(nativeEditor ? `Native WinForms saved an exact edit in ${fixture.length} bytes.` : "WinForms workspace smoke passed.");
+  if (!nativeGrouped) {
+    console.log(nativeEditor ? `Native WinForms saved an exact edit in ${fixture.length} bytes.` : "WinForms workspace smoke passed.");
+  }
   if (nativeRoom) console.log("Native WinForms and Yjs converged, and native Undo preserved the peer edit.");
 } finally {
   try {
