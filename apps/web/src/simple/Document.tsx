@@ -1842,6 +1842,271 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
   </div></>;
 }
 
+function RustInlineLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const session = useSimpleLanguage(buffer);
+  const { client, ready, uri, diagnostics, diagnosticSource } = session;
+  const { text, sourceRevision, namespace, resourceDeleted } = buffer;
+  const path = buffer.file.path;
+  const rail = useRef<HTMLDivElement>(null);
+  const diagnosticsRef = useRef({ diagnostics, diagnosticSource });
+  diagnosticsRef.current = { diagnostics, diagnosticSource };
+  const redraw = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    const layer = rail.current;
+    if (!client || !ready || !layer || resourceDeleted || !sameDocumentUri(uri, documentUri(path))) return;
+    const provider = client, overlay = layer;
+    const { surface } = pane;
+    const { viewport, input } = surface;
+    const window = input.ownerDocument.defaultView;
+    if (!window) return;
+    let retired = false, frame = 0, tokenTicket = 0, hintTicket = 0;
+    let semantic = new Map<number, SemanticToken[]>();
+    let hints = new Map<number, InlayHint[]>();
+    let hintViewport = "";
+    let semanticTimer: ReturnType<typeof setTimeout> | undefined;
+    let hintTimer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => !retired && currentRustSource(buffer) === pane && buffer.sourceRevision === sourceRevision &&
+      buffer.file.path === path && buffer.namespace === namespace && !buffer.resourceDeleted;
+    const document = input.ownerDocument;
+    const spanAt = (range: LspRange) => {
+      if (!range?.start || !range.end) return;
+      const start = surface.offsetAt(range.start), end = surface.offsetAt(range.end);
+      if (start === undefined || end === undefined || start >= end ||
+        beforeSplitScalar(text, start) !== start || beforeSplitScalar(text, end) !== end) return;
+      return { start, end };
+    };
+    function addRow<T>(map: Map<number, T[]>, line: number, item: T) {
+      const row = map.get(line);
+      if (row) row.push(item);
+      else map.set(line, [item]);
+    }
+    function tokenRead() {
+      clearTimeout(semanticTimer);
+      const ticket = ++tokenTicket;
+      const legend = semanticLegend(provider);
+      if (!legend) return;
+      semanticTimer = setTimeout(async () => {
+        if (!current()) return;
+        const data = await provider.semanticTokens(uri).catch(() => null);
+        if (!current() || ticket !== tokenTicket || !data || data.length % 5 !== 0 || data.length > 1_000_000 ||
+          !data.every(value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff)) return;
+        const rows = new Map<number, SemanticToken[]>();
+        for (const token of decodeSemanticTokens(data, legend)) addRow(rows, token.line, token);
+        semantic = rows;
+        schedule();
+      }, 130);
+    }
+    function hintRead(first: number, last: number) {
+      const key = first + ":" + last;
+      if (!provider.serverCapabilities?.inlayHintProvider || key === hintViewport) return;
+      hintViewport = key;
+      clearTimeout(hintTimer);
+      const ticket = ++hintTicket;
+      hintTimer = setTimeout(async () => {
+        if (!current()) return;
+        const answer = await provider.inlayHints(uri, {
+          start: { line: first, character: 0 }, end: { line: last, character: surface.lineLength(last) },
+        }).catch(() => null);
+        if (!current() || ticket !== hintTicket) return;
+        if (!answer) { hintViewport = ""; return; }
+        const rows = new Map<number, InlayHint[]>();
+        for (const hint of answer.slice(0, 1024)) {
+          const position = hint?.position;
+          if (!position || position.line < first || position.line > last || surface.offsetAt(position) === undefined ||
+            !(typeof hint.label === "string" || Array.isArray(hint.label) && hint.label.every(part => typeof part?.value === "string"))) continue;
+          addRow(rows, position.line, hint);
+        }
+        hints = rows;
+        schedule();
+      }, 100);
+    }
+    function locate(element: HTMLElement, rect: { x: number; y: number; width: number; height: number }) {
+      Object.assign(element.style, { left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+    }
+    function paint() {
+      frame = 0;
+      const children: HTMLElement[] = [];
+      const rows = current() && !surface.isComposing() ? surface.visibleRows() : [];
+      const visible = rows.length ? surface.visiblePreviewOffsets() : undefined;
+      if (visible) {
+        hintRead(rows[0].line, rows[rows.length - 1].line);
+        const bounded = ({ start, end }: Span) => start >= visible.start && end <= visible.end;
+        for (const row of rows) {
+          for (const token of semantic.get(row.line) ?? []) {
+            if (token.type === "variable" && !token.modifiers.includes("defaultLibrary")) continue;
+            const range = spanAt(tokenRange(token));
+            if (!range || !bounded(range)) continue;
+            const rect = surface.inlineRect(range);
+            if (!rect) continue;
+            const mark = document.createElement("span");
+            mark.className = "simple-rust-semantic";
+            mark.dataset.type = token.type;
+            if (token.modifiers.includes("defaultLibrary")) mark.dataset.standardLibrary = "true";
+            mark.dataset.start = String(range.start);
+            mark.setAttribute("aria-hidden", "true");
+            mark.textContent = text.slice(range.start, range.end);
+            locate(mark, rect);
+            children.push(mark);
+          }
+          const labels = (hints.get(row.line) ?? []).filter(hint => {
+            const offset = surface.offsetAt(hint.position);
+            return offset !== undefined && offset >= visible.start && offset <= visible.end && beforeSplitScalar(text, offset) === offset;
+          }).map(hint => inlayText(hint).trim()).filter(Boolean);
+          if (!labels.length) continue;
+          const end = surface.offsetAt({ line: row.line, character: surface.lineLength(row.line) });
+          const rect = end === undefined ? undefined : surface.caretRect(end);
+          if (!rect || rect.x + 30 >= viewport.clientWidth) continue;
+          const hint = document.createElement("span");
+          hint.className = "simple-rust-inlay";
+          hint.dataset.line = String(row.line);
+          const label = labels.join("  ·  ");
+          hint.textContent = label.slice(0, beforeSplitScalar(label, Math.min(320, label.length)));
+          locate(hint, { ...rect, x: rect.x + 8, width: viewport.clientWidth - rect.x - 12 });
+          children.push(hint);
+        }
+        const reported = diagnosticsRef.current;
+        for (const diagnostic of reported.diagnostics.slice(0, 4096)) {
+          if ((diagnosticBoundSource(diagnostic) ?? reported.diagnosticSource) !== text) continue;
+          const range = spanAt(diagnostic.range);
+          if (!range || !bounded(range)) continue;
+          const rect = surface.occurrenceRect(range);
+          if (!rect) continue;
+          const mark = document.createElement("span");
+          mark.className = "simple-rust-diagnostic";
+          mark.dataset.severity = String(diagnostic.severity ?? 1);
+          mark.dataset.start = String(range.start);
+          mark.setAttribute("aria-hidden", "true");
+          locate(mark, rect);
+          children.push(mark);
+        }
+      }
+      overlay.replaceChildren(...children);
+    }
+    function schedule() { if (!frame) frame = window!.requestAnimationFrame(paint); }
+    redraw.current = schedule;
+    const unsubscribe = provider.onServerCapabilities(() => { hintViewport = ""; tokenRead(); schedule(); });
+    const observer = new ResizeObserver(schedule);
+    observer.observe(viewport);
+    const events = ["focus", "blur", "select", "selectionchange", "input", "keyup", "pointerup", "scroll", "compositionstart", "compositionend"];
+    for (const event of events) input.addEventListener(event, schedule);
+    viewport.addEventListener("scroll", schedule, { passive: true });
+    const stopPresence = surface.observePresence(schedule);
+    tokenRead();
+    schedule();
+    return () => {
+      retired = true;
+      redraw.current = () => {};
+      unsubscribe();
+      stopPresence?.();
+      clearTimeout(semanticTimer);
+      clearTimeout(hintTimer);
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+      for (const event of events) input.removeEventListener(event, schedule);
+      viewport.removeEventListener("scroll", schedule);
+      overlay.replaceChildren();
+    };
+  }, [buffer, pane, client, ready, uri, path, namespace, text, sourceRevision, resourceDeleted]);
+  useLayoutEffect(() => redraw.current(), [diagnostics, diagnosticSource]);
+  return <div className="simple-rust-inline-language" ref={rail} />;
+}
+
+function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
+  const rail = useRef<HTMLDivElement>(null);
+  const { text, sourceRevision, namespace } = buffer;
+  const path = buffer.file.path;
+  useLayoutEffect(() => {
+    const layer = rail.current;
+    const language = languageFromPath(path);
+    if (!layer || !language || text.length > 200_000) return;
+    const { surface } = pane, { input, viewport } = surface;
+    const window = input.ownerDocument.defaultView;
+    if (!window) return;
+    const document = input.ownerDocument;
+    const overlay = layer;
+    const grammar = language;
+    const scan = 10_000, bracket = /[()[\]{}]/;
+    let parserState: EditorState | undefined;
+    let lastCaret: number | undefined;
+    let match: ReturnType<typeof matchBrackets>;
+    let frame = 0;
+    let parseTimer: ReturnType<typeof setTimeout> | undefined;
+    let attemptedCaret: number | undefined, attempts = 0;
+    function paint() {
+      frame = 0;
+      const { start, end } = surface.selection();
+      const applicable = currentRustSource(buffer) === pane && buffer.sourceRevision === sourceRevision &&
+        buffer.namespace === namespace && buffer.file.path === path && input === document.activeElement &&
+        !surface.isComposing() && start === end && bracket.test(text.slice(Math.max(0, end - 1), end + 1));
+      if (!applicable) {
+        lastCaret = undefined;
+        attemptedCaret = undefined;
+        match = null;
+        overlay.replaceChildren();
+        return;
+      }
+      if (lastCaret !== end) {
+        if (attemptedCaret !== end) { attemptedCaret = end; attempts = 0; }
+        if (!parserState) {
+          if (!parserForLanguage(grammar)) return;
+          parserState = EditorState.create({ doc: text, extensions: [EditorState.lineSeparator.of("\n"), ...languageExtensions(grammar)] });
+        }
+        const tree = ensureSyntaxTree(parserState, Math.min(text.length, end + scan + 1), 8);
+        if (!tree) {
+          overlay.replaceChildren();
+          clearTimeout(parseTimer);
+          if (++attempts < 5) parseTimer = setTimeout(schedule, 35);
+          return;
+        }
+        lastCaret = end;
+        const candidate = matchBrackets(parserState, end, -1)
+          ?? (end > 0 ? matchBrackets(parserState, end - 1, 1) : null)
+          ?? matchBrackets(parserState, end, 1)
+          ?? (end < text.length ? matchBrackets(parserState, end + 1, -1) : null);
+        let node = candidate ? tree.resolveInner(candidate.start.from, 1) : null;
+        match = candidate;
+        while (node) {
+          if (getStyleTags(node)?.tags.some(tag => tag.set.some(base =>
+            base === syntaxTags.string || base === syntaxTags.comment || base === syntaxTags.regexp))) {
+            match = null;
+            break;
+          }
+          node = node.parent;
+        }
+      }
+      const marks: HTMLSpanElement[] = [];
+      for (const range of [match?.start, match?.end]) {
+        if (!range) continue;
+        const rect = surface.occurrenceRect({ start: range.from, end: range.to });
+        if (!rect) continue;
+        const mark = document.createElement("span");
+        mark.className = "simple-rust-delimiter";
+        mark.dataset.match = String(match?.matched);
+        mark.dataset.start = String(range.from);
+        Object.assign(mark.style, { left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+        marks.push(mark);
+      }
+      overlay.replaceChildren(...marks);
+    }
+    function schedule() { if (!frame) frame = window!.requestAnimationFrame(paint); }
+    const events = ["focus", "blur", "select", "selectionchange", "input", "keyup", "pointerup", "scroll", "compositionstart", "compositionend"];
+    for (const event of events) input.addEventListener(event, schedule);
+    viewport.addEventListener("scroll", schedule, { passive: true });
+    const observer = new ResizeObserver(schedule);
+    observer.observe(viewport);
+    schedule();
+    return () => {
+      window.cancelAnimationFrame(frame);
+      clearTimeout(parseTimer);
+      observer.disconnect();
+      for (const event of events) input.removeEventListener(event, schedule);
+      viewport.removeEventListener("scroll", schedule);
+      overlay.replaceChildren();
+    };
+  }, [buffer, pane, path, text, sourceRevision, namespace]);
+  return <div className="simple-rust-delimiters" ref={rail} aria-hidden="true" />;
+}
+
 // Both Rust hosts run Find through the active pane, including its edit lease
 // and composition guard. The panel shares the mounted textarea's lifetime.
 function RustDocumentBody({ buffer, host, active, openingText }: {
@@ -1861,12 +2126,17 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
     event.stopPropagation();
     openFind(buffer);
   }}>
-    <div className="simple-rust-source-host" ref={host}>
-      {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
-      {active && <RustOccurrences buffer={buffer} pane={active} />}
-      {active && <RustCaretLanguage buffer={buffer} pane={active} />}
+    <div className="editor-row">
+      <div className="simple-rust-source-host" ref={host}>
+        {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
+        {active && <RustInlineLanguage buffer={buffer} pane={active} />}
+        {active && <RustDelimiters buffer={buffer} pane={active} />}
+        {active && <RustOccurrences buffer={buffer} pane={active} />}
+        {active && <RustCaretLanguage buffer={buffer} pane={active} />}
+        {active && <RustRichRail buffer={buffer} surface={active.surface} />}
+      </div>
+      {!buffer.transient && (active ? <Minimap buffer={buffer} rust={active} /> : <div className="minimap" aria-hidden="true" />)}
     </div>
-    {active && <RustRichRail buffer={buffer} surface={active.surface} />}
     {!!findRequest && active && <RustFind buffer={buffer} pane={active} focusRequest={findRequest} close={() => {
       setFindRequest(0);
       focusSourceEditor(buffer);
@@ -2153,12 +2423,16 @@ import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayou
 import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess } from "@codemirror/commands";
-import { codeFolding, foldKeymap, foldService, foldGutter, indentUnit } from "@codemirror/language";
+import { codeFolding, ensureSyntaxTree, foldKeymap, foldService, foldGutter, indentUnit, matchBrackets } from "@codemirror/language";
+import { getStyleTags, tags as syntaxTags } from "@lezer/highlight";
 import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { completionKeymap, startCompletion } from "@codemirror/autocomplete";
 import { useSimpleLanguage, useHasWorkspaceLanguages } from "./WorkspaceLanguages";
 import { lspSupport, setLspDiagnostics, diagnosticRanges } from "../lsp/cmLsp";
-import { activeParameter, lspFeatures, signatureLabel } from "../lsp/cmLspFeatures";
+import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel } from "../lsp/cmLspFeatures";
+import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
+import type { InlayHint } from "../lsp/client";
+import type { LspRange } from "../lsp/positions";
 import { completionMatches, completionPresentation, completions, providerCompletionTrigger, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
 import { planCompletion } from "./CompletionPlan";
@@ -2175,7 +2449,7 @@ import { sameDocumentUri,documentUri } from "../lsp/documentUri";
 import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
 import { Buffer } from "./buffers";
 import { hickLangReady, loadHickLang } from "../editor/hickLang";
-import { languageFromPath } from "../editor/languages";
+import { languageExtensions, languageFromPath, parserForLanguage } from "../editor/languages";
 import { isDebuggable, isRunOnlyScript, supportsBreakpoints } from "../debug/languages";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 import { IDLE_SESSION } from "../debug/useDebugger";
@@ -2932,46 +3206,125 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     {buffer.error && <div role="alert" className="notice">{buffer.error}</div>}
   </div>;
 }
-function Minimap({ buffer, specificationMarks }: { buffer: Buffer; specificationMarks: readonly SpecificationMark[] }) {
+function Minimap({ buffer, specificationMarks = noSpecificationMarks, rust }: {
+  buffer: Buffer; specificationMarks?: readonly SpecificationMark[]; rust?: RustPane;
+}) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const { client, ready, uri } = useSimpleLanguage(buffer);
+  const [symbols, setSymbols] = useState<{ sourceRevision: number; uri: string; namespace: string; rows: number[] }>();
+  const { text, sourceRevision, namespace, resourceDeleted } = buffer;
+  const path = buffer.file.path;
+  const marks = symbols?.sourceRevision === sourceRevision && symbols.uri === uri && symbols.namespace === namespace ? symbols.rows : undefined;
   useEffect(() => {
-    const view = editors.get(buffer)!.view, element = canvas.current!;
+    if (!client || !ready || resourceDeleted || !sameDocumentUri(uri, documentUri(path))) return;
+    let retired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ticket = 0;
+    const current = () => !retired && buffer.sourceRevision === sourceRevision && buffer.namespace === namespace &&
+      buffer.file.path === path && !buffer.resourceDeleted;
+    const refresh = () => {
+      clearTimeout(timer);
+      const attempt = ++ticket;
+      if (!client.serverCapabilities?.documentSymbolProvider) return;
+      timer = setTimeout(async () => {
+        if (!current()) return;
+        try {
+          const result = await client.documentSymbols(uri);
+          if (!current() || attempt !== ticket) return;
+          const doc = rust ? undefined : editors.get(buffer)?.view.state.doc;
+          const rows = new Set<number>();
+          for (const location of semanticLocations(result, uri)) {
+            if (!sameDocumentUri(location.uri, uri) || !location.name || !location.kind ||
+              ![2, 3, 4, 5, 6, 9, 10, 11, 12, 23].includes(location.kind)) continue;
+            const position = location.range.start;
+            if (rust) {
+              const at = rust.surface.offsetAt(position);
+              if (at === undefined || beforeSplitScalar(text, at) !== at) continue;
+            } else {
+              if (!doc || position.line >= doc.lines) continue;
+              const line = doc.line(position.line + 1);
+              if (position.character > line.length || beforeSplitScalar(line.text, position.character) !== position.character) continue;
+            }
+            rows.add(position.line);
+          }
+          setSymbols({ sourceRevision, uri, namespace, rows: [...rows] });
+        } catch { /* The source overview stays available. */ }
+      }, 160);
+    };
+    const unsubscribe = client.onServerCapabilities(refresh);
+    refresh();
+    return () => { retired = true; clearTimeout(timer); unsubscribe(); };
+  }, [buffer, client, ready, uri, path, text, sourceRevision, namespace, resourceDeleted, rust]);
+
+  useEffect(() => {
+    const rustSurface = rust?.surface, view = rust ? undefined : editors.get(buffer)?.view;
+    const viewport = rustSurface?.viewport ?? view?.scrollDOM;
+    const element = canvas.current;
+    if (!element || !viewport) return;
     const draw = () => {
       const height = element.clientHeight, width = 40;
       element.width = width * devicePixelRatio; element.height = height * devicePixelRatio;
-      const context = element.getContext("2d"); if (!context || !height) return;
+      const context = element.getContext("2d");
+      if (!context || !height) return;
+      const doc = view?.state.doc;
+      const lines = rustSurface?.lineCount() ?? doc?.lines;
+      if (!lines) return;
+      const palette = getComputedStyle(element);
       context.scale(devicePixelRatio, devicePixelRatio);
-      const doc = view.state.doc, rows = Math.min(doc.lines, Math.ceil(height / 2));
-      context.fillStyle = getComputedStyle(element).color;
+      const rows = Math.min(lines, Math.ceil(height / 2));
+      context.fillStyle = palette.color;
+      context.globalAlpha = .5;
       for (let row = 0; row < rows; row++) {
-        const line = doc.line(1 + Math.floor(row * doc.lines / rows));
-        context.globalAlpha = .5;
-        context.fillRect(2, row * height / rows, Math.min(36, line.length * .65), 1);
+        const index = Math.floor(row * lines / rows);
+        const length = rustSurface?.lineLength(index) ?? doc?.line(index + 1).length ?? 0;
+        context.fillRect(2, row * height / rows, Math.min(36, length * .65), 1);
+      }
+      context.globalAlpha = .9;
+      context.fillStyle = palette.color;
+      for (const row of marks ?? []) {
+        if (row < lines) context.fillRect(0, row / lines * height, 7, 2);
       }
       context.globalAlpha = .85;
-      context.fillStyle = getComputedStyle(element).getPropertyValue("--spec-mark").trim() || "#976013";
+      context.fillStyle = palette.getPropertyValue("--spec-mark").trim() || "#976013";
       for (const { first, last, status } of specificationMarks) {
         const markWidth = status === "uncovered" ? 6 : status === "unknown" ? 4 : 2;
-        context.fillRect(width - markWidth, (first - 1) / doc.lines * height,
-          markWidth, Math.max(2, (last - first + 1) / doc.lines * height));
+        context.fillRect(width - markWidth, (first - 1) / lines * height,
+          markWidth, Math.max(2, (last - first + 1) / lines * height));
       }
-      context.fillStyle = getComputedStyle(element).color;
-      const first = view.lineBlockAtHeight(view.scrollDOM.scrollTop).from;
-      const last = view.lineBlockAtHeight(Math.min(view.contentHeight, view.scrollDOM.scrollTop + view.scrollDOM.clientHeight)).to;
+      let first = 0, last = 0;
+      if (rustSurface) {
+        const visible = rustSurface.visibleRows();
+        first = visible[0]?.line ?? 0;
+        last = visible.at(-1)?.line ?? first;
+      } else if (view && doc) {
+        first = doc.lineAt(view.lineBlockAtHeight(viewport.scrollTop).from).number - 1;
+        last = doc.lineAt(view.lineBlockAtHeight(Math.min(view.contentHeight, viewport.scrollTop + viewport.clientHeight)).to).number - 1;
+      }
+      context.fillStyle = palette.color;
       context.globalAlpha = .18;
-      context.fillRect(0, (doc.lineAt(first).number - 1) / doc.lines * height, width,
-        Math.max(4, (doc.lineAt(last).number - doc.lineAt(first).number + 1) / doc.lines * height));
+      context.fillRect(0, first / lines * height, width, Math.max(4, (last - first + 1) / lines * height));
     };
-    const observer = new ResizeObserver(draw); observer.observe(element);
-    view.scrollDOM.addEventListener("scroll", draw); draw();
-    return () => { observer.disconnect(); view.scrollDOM.removeEventListener("scroll", draw); };
-  }, [buffer, buffer.text, specificationMarks]);
+    const observer = new ResizeObserver(draw);
+    observer.observe(element);
+    viewport.addEventListener("scroll", draw, { passive: true });
+    draw();
+    return () => { observer.disconnect(); viewport.removeEventListener("scroll", draw); };
+  }, [buffer, text, specificationMarks, rust, marks]);
+
   const jump = (fraction: number) => {
-    const view = editors.get(buffer)!.view;
+    if (rust) {
+      if (currentRustSource(buffer) !== rust) return;
+      const lines = rust.surface.lineCount();
+      rust.surface.scrollToLine(Math.max(0, Math.min(lines - 1, Math.floor(fraction * lines))));
+      return;
+    }
+    const view = editors.get(buffer)?.view;
+    if (!view) return;
     const line = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, 1 + Math.floor(fraction * view.state.doc.lines))));
     view.dispatch({ effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
   };
   return <canvas ref={canvas} className="minimap" role="navigation" aria-label="Document minimap" tabIndex={0}
+    data-landmarks={marks?.join(",") ?? ""}
     onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); jump((event.clientY - event.currentTarget.getBoundingClientRect().top) / event.currentTarget.clientHeight); }}
     onPointerMove={event => { if (event.buttons) jump((event.clientY - event.currentTarget.getBoundingClientRect().top) / event.currentTarget.clientHeight); }}
     onKeyDown={event => { if (event.key === "Home" || event.key === "End") { event.preventDefault(); jump(event.key === "Home" ? 0 : 1); } }} />;

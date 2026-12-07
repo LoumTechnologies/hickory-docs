@@ -326,8 +326,27 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 }
 .simple-rust-occurrences > span { position: absolute; background: var(--lsp-highlight); }
 .simple-rust-occurrences > [data-kind="write"] { box-shadow: inset 0 -2px currentColor; }
+.simple-rust-delimiters { position: absolute; inset: 0; z-index: 11; pointer-events: none; overflow: hidden; }
+.simple-rust-delimiter { position: absolute; box-sizing: border-box; border: 1px solid var(--editor-property); }
+.simple-rust-delimiter[data-match="false"] { border-color: light-dark(#af2336, #ff8794); }
+.simple-rust-inline-language { position: absolute; inset: 0; z-index: 12; overflow: hidden; pointer-events: none; }
+.simple-rust-inline-language > span { position: absolute; box-sizing: border-box; white-space: pre; }
+.simple-rust-semantic { font: var(--rust-editor-font-size, 13px)/18px var(--editor-font); color: transparent; }
+.simple-rust-semantic:is([data-type="keyword"], [data-type="modifier"]) { color: var(--editor-keyword); }
+.simple-rust-semantic:is([data-type="string"], [data-type="regexp"]) { color: var(--editor-string); }
+.simple-rust-semantic:is([data-type="number"], [data-type="enumMember"]) { color: var(--editor-number); }
+.simple-rust-semantic[data-type="comment"] { color: var(--editor-comment); }
+.simple-rust-semantic:is([data-type="function"], [data-type="method"], [data-type="macro"]) { color: var(--editor-function); }
+.simple-rust-semantic:is([data-type="class"], [data-type="struct"], [data-type="type"], [data-type="interface"], [data-type="enum"], [data-type="typeParameter"]) { color: var(--editor-type); }
+.simple-rust-semantic:is([data-type="property"], [data-type="parameter"]) { color: var(--editor-property); }
+.simple-rust-semantic:is([data-type="namespace"], [data-type="decorator"], [data-standard-library]) { color: var(--editor-type); }
+.simple-rust-inlay { overflow: hidden; text-overflow: ellipsis; color: var(--editor-gutter); font: 12px/18px var(--editor-font); }
+[data-editor-inlay-hints="off"] :is(.simple-rust-inlay, .cm-lsp-inlay) { display: none; }
+.simple-rust-diagnostic { border-block-end: 2px dotted light-dark(#af2336, #ff8794); }
+.simple-rust-diagnostic[data-severity="2"] { border-color: light-dark(#895800, #ffd17d); }
+.simple-rust-diagnostic:is([data-severity="3"], [data-severity="4"]) { border-color: var(--editor-property); }
 .simple-rust-completion {
-  position: absolute; z-index: 12; width: min(340px, 100%);
+  position: absolute; z-index: 13; width: min(340px, 100%);
   background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 4px;
   box-shadow: 0 2px 8px #0003; font-size: 13px;
 }
@@ -337,7 +356,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-completion [aria-selected="true"] { background: Highlight; color: HighlightText; }
 .simple-rust-completion small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .simple-rust-completion-info { max-height: 70px; overflow: auto; white-space: pre-wrap; padding: 4px 6px; border-top: 1px solid GrayText; }
-.simple-rust-signature { position: absolute; z-index: 11; inset-inline-end: 16px; inset-block-end: 8px; }
+.simple-rust-signature { position: absolute; z-index: 13; inset-inline-end: 16px; inset-block-end: 8px; }
 .simple-rust-equation-rail {
   position: absolute; inset: 0; z-index: 10; pointer-events: none;
 }

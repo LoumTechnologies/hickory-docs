@@ -5620,6 +5620,36 @@ The browser displayed the signature with its default first-argument emphasis.
 Replay with `python3 scripts/test-source-completion-browser.py` and the
 `--swift-cpp`, `--tsx`, `--css` or `--csharp` option.
 
+### Inline reading in the Rust-backed browser
+
+Rust-backed Simple Browser displays semantic colours and source-bound
+diagnostics over its native textarea. Parameter and type hints use space
+after the source on their row. The Edit menu toggles hints without changing
+the layout. The minimap samples the retained source and marks classes,
+functions and other structural symbols. Its pointer and keyboard navigation
+scroll the viewport while retaining the source selection.
+
+In mounted Chromium with basedpyright, `: Book`, `amount=` and the
+assignment diagnostic at UTF-16 offset 184 appeared while a semantic reply
+was held. Inserting `# draft\n` moved the class name from `[6,10)` to
+`[14,18)`. The subsequent semantic reply used the new range, and releasing
+the older reply left the new marks in place. Selecting `[14,18)` left that
+range to the native selection. The unused-parameter warning and semantic
+colour at `amount` shared the same rectangle. Selecting `amount` left the
+warning visible and let the native selection paint the text. The delimiters at 168 and 178 matched even
+with a `)` inside the quoted argument at 176. Moving the caret into the
+quoted text cleared the marks. Delimiter matching uses a bounded grammar
+parse for sources up to 200,000 UTF-16 units.
+
+The zero-based minimap landmarks moved from `0,2,72` to `1,3,73`. Home
+and End reached both ends of the minimap. Undo restored the initial source
+and caret 0, with the original textarea focused, an 813-by-666-pixel
+viewport, scroll top 0, and the file bytes unchanged. Replay with
+`python3 scripts/test-simple-browser.py --rust-inline-reading-only` and
+the basedpyright entry point in `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
+The replay also reopens the same file in CodeMirror and verifies landmarks
+and the inlay toggle with its original 783-by-666-pixel viewport.
+
 ### Provider commit punctuation
 
 For a provider row that advertises a commit character, let the guarded draft

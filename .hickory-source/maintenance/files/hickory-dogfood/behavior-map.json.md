@@ -62129,6 +62129,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "simple-browser-rust-link-fields",
         "simple-browser-rust-provider-offers",
         "simple-browser-rust-completion-input",
+        "simple-browser-rust-inline-language",
+        "simple-browser-rust-delimiters",
         "simple-browser-rust-document-body",
         "simple-browser-rust-find",
         "simple-1a4a59fc95-0",

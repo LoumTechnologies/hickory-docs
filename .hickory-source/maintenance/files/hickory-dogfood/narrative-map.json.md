@@ -1798,6 +1798,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "simple-browser-rust-inline-language",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Paint provider annotations in the existing Rust viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-delimiters",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Match delimiters using the source grammar",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "simple-browser-rust-document-body",
       "output": "apps/web/src/simple/Document.tsx",
       "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",

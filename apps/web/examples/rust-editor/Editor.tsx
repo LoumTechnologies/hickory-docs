@@ -70,6 +70,9 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     inlineRect: surface.inlineRect,
     occurrenceRect: surface.occurrenceRect,
     caretRect: surface.caretRect,
+    lineCount: surface.lineCount,
+    lineLength: surface.lineLength,
+    scrollToLine: surface.scrollToLine,
     blockRect: surface.blockRect,
     observePresence: (listener: () => void) => buffer.observeCarets?.(listener),
     update(name: string, readonly: boolean) {
@@ -2290,6 +2293,19 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return sourceInlineRect({ start: offset, end: offset });
   }
 
+  function lineCount() { return snapshot.lines; }
+
+  function lineLength(index: number) {
+    const line = snapshot.line(index);
+    return line ? contentEnd(line) - line.start : 0;
+  }
+
+  function scrollToLine(index: number) {
+    if (detached || composing || !snapshot.line(index)) return;
+    const top = lineTop(index) - (viewport.clientHeight - ROW_HEIGHT) / 2;
+    verticalViewport.top = Math.max(0, top);
+  }
+
   function sourceInlineRect(range: Span) {
     const row = snapshot.lineAt(range.start);
     if (row === undefined) return;
@@ -2586,6 +2602,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   return {
     suspend, resume, dispose, history, publishHistory, replayCommand, position, offsetAt, isComposing: () => composing,
     revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
+    lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
     selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput,

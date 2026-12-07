@@ -1679,6 +1679,9 @@ export function createRustEditorSurface(parent: HTMLElement, buffer: EditorDocum
     inlineRect: surface.inlineRect,
     occurrenceRect: surface.occurrenceRect,
     caretRect: surface.caretRect,
+    lineCount: surface.lineCount,
+    lineLength: surface.lineLength,
+    scrollToLine: surface.scrollToLine,
     blockRect: surface.blockRect,
     observePresence: (listener: () => void) => buffer.observeCarets?.(listener),
     update(name: string, readonly: boolean) {
@@ -3884,6 +3887,10 @@ decode every inline entry, including distant formulas. Defer that preview query
 until the measured rows publish; source input and selection stay available.
 The wrapped workspace replay exercises this ordering in all browser engines.
 
+The minimap samples line lengths directly from the open Rust snapshot.
+Translate a minimap jump into the same logical scroll position used by
+the native viewport so high and wrapped documents retain their selection.
+
 A language tool can prepare a larger source batch from settled native input.
 Give it source offsets before the Rust snapshot changes. A refused plan can
 restore the textarea immediately, and an accepted one has one undo entry
@@ -4096,6 +4103,19 @@ as inline decorations to anchor a popup at the caret.
   function caretRect(offset: number) {
     if (detached || composing) return;
     return sourceInlineRect({ start: offset, end: offset });
+  }
+
+  function lineCount() { return snapshot.lines; }
+
+  function lineLength(index: number) {
+    const line = snapshot.line(index);
+    return line ? contentEnd(line) - line.start : 0;
+  }
+
+  function scrollToLine(index: number) {
+    if (detached || composing || !snapshot.line(index)) return;
+    const top = lineTop(index) - (viewport.clientHeight - ROW_HEIGHT) / 2;
+    verticalViewport.top = Math.max(0, top);
   }
 
   function sourceInlineRect(range: Span) {
@@ -4394,6 +4414,7 @@ as inline decorations to anchor a popup at the caret.
   return {
     suspend, resume, dispose, history, publishHistory, replayCommand, position, offsetAt, isComposing: () => composing,
     revealLocation, visibleRows, visiblePreviewOffsets, sourceY, inlineRect, occurrenceRect, caretRect, blockRect,
+    lineCount, lineLength, scrollToLine,
     setSoftWrap, setProseParagraphs,
     get softWrap() { return softWrap; },
     selection: selected, selectRange, replaceMatch, replaceMatches, setSourceInput,

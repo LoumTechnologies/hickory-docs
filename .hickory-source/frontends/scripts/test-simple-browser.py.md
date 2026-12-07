@@ -41,6 +41,12 @@ JavaScript entry point set by `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`. It opens
 a plain Python file and checks the original bytes after moving between
 occurrences in the Rust textarea.
 
+The focused `--rust-inline-reading-only` replay holds semantic colours while
+the real Python provider reports parameter and type hints, diagnostics and
+minimap landmarks. Editing before those colours arrive checks the draft
+guard. Selection, the Edit menu's inlay setting, minimap navigation and
+native Undo operate on the same textarea.
+
 The focused `--rust-room-only` path builds the optional WebAssembly package
 and opens a registered source from Files. Hold the first sync, check the
 read-only preview, then verify that the same input becomes editable. A second
@@ -1816,6 +1822,19 @@ if __name__ == "__main__":
         rust_code_model = "--rust-code-model-only" in sys.argv
         rust_room = "--rust-room-only" in sys.argv
         rust_occurrences = "--rust-occurrences-only" in sys.argv
+        rust_inline_reading = "--rust-inline-reading-only" in sys.argv
+        if rust_inline_reading:
+            reading_path = "inline_reading.py"
+            reading_source = '''class Book:
+    priceCents: int = 799
+    def checkout(self, amount: int, currency: str) -> str:
+        return currency
+
+book = Book()
+currency = book.checkout(2, "USD)")
+cost: int = "wrong"
+''' + "# Keep the final landmark below the first viewport.\n" * 64 + "def tail() -> int:\n    return 7\n"
+            (folder / reading_path).write_bytes(reading_source.encode())
         if rust_occurrences:
             occurrence_path = "shadowed.py"
             occurrence_source = '''def outer():
@@ -1885,7 +1904,7 @@ function buildDiagram({sourceIndex}) {
         if "--managed-formatting-only" in sys.argv:
             managed_formatting_fixture(folder)
         installed_provider = os.environ.get("HICKORY_SIMPLE_TEST_PYTHON_PROVIDER")
-        if (rust_occurrences or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
+        if (rust_occurrences or rust_inline_reading or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
                 or "--workspace-changes-only" in sys.argv and installed_provider):
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             if not provider.is_file():
@@ -2057,11 +2076,16 @@ raise RuntimeError('wrong assistant fence')
                 serve = ["preview"] + output
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not any(
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not any(
                 flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_inline_reading:
+                receipt = driver.act("rust-inline-reading", url=driver.url, path=reading_path, source=reading_source,
+                                     badOffset=reading_source.index('"wrong"'), landmarks="0,2,72", shifted="1,3,73")
+                assert (folder / reading_path).read_bytes() == reading_source.encode()
+                print(json.dumps({key: value for key, value in receipt.items() if key != "source"}))
             elif rust_occurrences:
                 driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
                            outer=[[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]],

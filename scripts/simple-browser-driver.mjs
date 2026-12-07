@@ -259,6 +259,143 @@ try {
           value = await state();
           break;
         }
+        case "rust-inline-reading": {
+          let held, holding = true;
+          const decode = message => typeof message !== "string" && message[0] === 2
+            ? JSON.parse(message.subarray(1).toString()) : undefined;
+          await page.routeWebSocket(/.*/, route => {
+            const server = route.connectToServer();
+            const semanticRequests = new Set();
+            route.onMessage(message => {
+              const frame = decode(message);
+              if (frame?.method === "textDocument/semanticTokens/full") semanticRequests.add(frame.id);
+              server.send(message);
+            });
+            server.onMessage(message => {
+              const frame = decode(message);
+              if (frame && semanticRequests.delete(frame.id) && holding && frame.result?.data?.length) {
+                held = () => route.send(message);
+              } else route.send(message);
+            });
+          });
+          const url = new URL(request.url);
+          url.searchParams.set("source-editor", "rust");
+          await observeRustEditor();
+          await page.goto(url.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(field).toHaveValue(request.source);
+          await field.focus();
+          const original = await field.elementHandle();
+          const read = () => field.evaluate(input => {
+            const viewport = input.closest(".rust-editor");
+            return { source: input.value, selection: [input.selectionStart, input.selectionEnd], focus: input === document.activeElement,
+              top: viewport.scrollTop, width: viewport.clientWidth, height: viewport.clientHeight };
+          });
+          const select = (start, end = start) => field.evaluate((input, [from, to]) => {
+            input.focus();
+            input.setSelectionRange(from, to);
+            input.dispatchEvent(new Event("select"));
+          }, [start, end]);
+          const hint = page.locator(".simple-rust-inlay").filter({ hasText: ": Book" }).first();
+          const parameter = page.locator(".simple-rust-inlay").filter({ hasText: "amount=" }).first();
+          const minimap = page.getByRole("navigation", { name: "Document minimap" });
+          const semantic = page.locator('.simple-rust-semantic[data-type="class"]').filter({ hasText: "Book" }).first();
+          const diagnostic = page.locator(`.simple-rust-diagnostic[data-start="${request.badOffset}"]`);
+          await expect.poll(() => !!held, { timeout: 20_000 }).toBe(true);
+          await expect(hint).toBeVisible({ timeout: 15_000 });
+          await expect(parameter).toBeVisible({ timeout: 15_000 });
+          await expect(diagnostic).toBeVisible({ timeout: 15_000 });
+          await expect(minimap).toHaveAttribute("data-landmarks", request.landmarks);
+          await expect(semantic).toHaveCount(0);
+          await select(0);
+          const baseline = await read();
+
+          const prefix = "# draft\n";
+          holding = false;
+          await page.keyboard.insertText(prefix);
+          await expect(semantic).toHaveAttribute("data-start", String(6 + prefix.length), { timeout: 15_000 });
+          await expect(hint).toBeVisible({ timeout: 15_000 });
+          await expect(minimap).toHaveAttribute("data-landmarks", request.shifted);
+          held();
+          await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await expect(semantic).toHaveAttribute("data-start", String(6 + prefix.length));
+          expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          expect(await read()).toEqual({ ...baseline, source: prefix + request.source, selection: [prefix.length, prefix.length] });
+          const foreground = await field.evaluate(input => getComputedStyle(input).color);
+          expect(await semantic.evaluate(mark => getComputedStyle(mark).color)).not.toBe(foreground);
+
+          const amount = prefix.length + request.source.indexOf("amount: int");
+          const amountToken = page.locator(`.simple-rust-semantic[data-type="parameter"][data-start="${amount}"]`);
+          const amountWarning = page.locator(`.simple-rust-diagnostic[data-start="${amount}"][data-severity="2"]`);
+          await expect(amountToken).toBeVisible();
+          await expect(amountWarning).toBeVisible({ timeout: 15_000 });
+          expect(await amountToken.boundingBox()).toEqual(await amountWarning.boundingBox());
+          await select(amount, amount + "amount".length);
+          await expect(amountToken).toHaveCount(0);
+          await expect(amountWarning).toBeVisible();
+
+          await select(6 + prefix.length, 10 + prefix.length);
+          await expect(page.locator(`.simple-rust-semantic[data-start="${6 + prefix.length}"]`)).toHaveCount(0);
+          expect((await read()).selection).toEqual([6 + prefix.length, 10 + prefix.length]);
+          await select(prefix.length);
+          await expect(semantic).toHaveAttribute("data-start", String(6 + prefix.length));
+
+          const open = prefix.length + request.source.indexOf('checkout(2') + 'checkout'.length;
+          const insideString = prefix.length + request.source.indexOf('USD)') + 'USD'.length;
+          const close = insideString + 2;
+          const bracketMarks = () => page.locator('.simple-rust-delimiter[data-match="true"]')
+            .evaluateAll(elements => elements.map(element => Number(element.dataset.start)).sort((a, b) => a - b));
+          await select(open + 1);
+          await expect.poll(bracketMarks).toEqual([open, close]);
+          await select(insideString + 1);
+          await expect(page.locator(".simple-rust-delimiter")).toHaveCount(0);
+          await select(prefix.length);
+
+          const edit = page.getByRole("navigation", { name: "Menu" }).getByText("Edit", { exact: true });
+          await edit.click();
+          const toggle = page.getByRole("checkbox", { name: "Show inlay hints" });
+          await toggle.uncheck();
+          await expect(hint).toBeHidden();
+          await expect(semantic).toBeVisible();
+          await toggle.check();
+          await expect(hint).toBeVisible();
+          await page.keyboard.press("Escape");
+          await minimap.press("End");
+          await expect.poll(async () => (await read()).top).toBeGreaterThan(0);
+          await minimap.press("Home");
+          await expect.poll(async () => (await read()).top).toBe(0);
+          await field.focus();
+          expect((await read()).selection).toEqual([prefix.length, prefix.length]);
+          await field.press((process.platform === "darwin" ? "Meta" : "Control") + "+z");
+          await expect.poll(read).toEqual(baseline);
+          const rustReceipt = await read();
+
+          url.searchParams.delete("source-editor");
+          url.searchParams.set("path", request.path);
+          await page.goto(url.href);
+          const cm = editor(request.path);
+          await cm.waitFor();
+          await expect(minimap).toHaveAttribute("data-landmarks", request.landmarks, { timeout: 15_000 });
+          const cmHint = page.locator(".cm-lsp-inlay").filter({ hasText: ": Book" }).first();
+          await expect(cmHint).toBeVisible({ timeout: 15_000 });
+          const cmNode = await cm.elementHandle();
+          const cmSize = () => cm.evaluate(node => {
+            const viewport = node.closest(".cm-editor").querySelector(".cm-scroller");
+            return [viewport.clientWidth, viewport.clientHeight, viewport.scrollTop];
+          });
+          const beforeToggle = await cmSize();
+          await edit.click();
+          await toggle.uncheck();
+          await expect(cmHint).toBeHidden();
+          await toggle.check();
+          await expect(cmHint).toBeVisible();
+          expect(await cmSize()).toEqual(beforeToggle);
+          expect(await cm.evaluate((node, previous) => node === previous, cmNode)).toBe(true);
+          value = { ...rustReceipt, codeMirrorViewport: beforeToggle };
+          break;
+        }
         case "rust-occurrences": {
           let held, holding = false;
           const decode = message => typeof message !== "string" && message[0] === 2

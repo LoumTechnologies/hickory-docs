@@ -56,6 +56,7 @@ import {AgentProposalReview} from "./AgentProposalView";
 import {prepareRecordedPatch,proposalEditorContext,type ProposalSelection,type ReviewRecordedPatch} from "./AgentProposalAdapter";
 import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move, remove, split, update, dock, dropEdge, type Edge, type Axis, type Layout } from "./layout";
 const editorPaletteKey = "editor.palette";
+const editorInlayHintsKey = "editor.inlayHints";
 type EditorPaletteFamily = "classic" | "studio";
 type NativePaletteBridge = { setEditorPalette?: (palette: EditorPaletteFamily, dark: boolean) => void };
 const host = window as Window & {
@@ -92,6 +93,7 @@ function applyAppearance(value: string | null) {
 
 try {
   editorPalette = localStorage.getItem(editorPaletteKey) === "studio" ? "studio" : "classic";
+  document.documentElement.dataset.editorInlayHints = localStorage.getItem(editorInlayHintsKey) === "off" ? "off" : "on";
   applyAppearance(localStorage.getItem(appearanceKey));
 } catch {
   // The workspace can still use the system mode if storage is disabled.
@@ -142,8 +144,19 @@ function EditorSettings() {
   const [error, setError] = useState("");
   const [palette, setPalette] = useState(() => editorPalette);
   const [enter, setEnter] = useState(enterMode);
+  const [inlayHints, setInlayHints] = useState(() => document.documentElement.dataset.editorInlayHints !== "off");
   const [modes, setModes] = useState(() => ({ control: wordNavigationMode("control"), alt: wordNavigationMode("alt") }));
   return <fieldset><legend>Editor settings</legend>
+    <label><input type="checkbox" checked={inlayHints} onChange={event => {
+      const enabled = event.target.checked;
+      const value = enabled ? "on" : "off";
+      try {
+        localStorage.setItem(editorInlayHintsKey, value);
+        document.documentElement.dataset.editorInlayHints = value;
+        setInlayHints(enabled);
+        setError("");
+      } catch { setError("Cannot save editor settings. Allow local storage in this browser, then try again."); }
+    }} /> Show inlay hints</label>
     <label>Color theme<select value={palette} onChange={event => {
       const value = event.target.value === "studio" ? "studio" : "classic";
       try {
