@@ -4343,6 +4343,15 @@ also verifies the restored backward primary selection. The Rust-backed Mac
 editor expands two independent carets to separate words and restores both
 carets. UIKit and Rust-backed iOS render the secondary range, merge the two
 ranges, and render the restored secondary range again after Shrink.
+Android Rust draws secondary ranges behind the native glyphs and projects
+their endpoints through the retained text window. Its mounted emulator
+fixture checks the highlight pixels and readable glyphs on a CRLF row with
+emoji earlier in the source. It verifies the primary selection stays put
+and that an edited revision refuses the old secondary ranges.
+Android Simple on the emulator mounts the Rust view for
+`total = combine(alpha, alpha)`. Find selects both `alpha` matches,
+Expand selects `(alpha, alpha)`, and Shrink restores both readable
+highlights. The saved file retains its CRLF separators and exact bytes.
 
 Through the running engine, a plain-file draft selects `(alpha, beta)`
 around `alpha` in Python, TypeScript with JSX, C# and Rust. The Python

@@ -36861,6 +36861,18 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
+    "crates/hick-editor/examples/android/src/main/kotlin/com/hickorydocs/simple/FixtureMathAppearance.kt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "34b604e4c89af6ff5870a6e2c9771d87deebf8d1e3f58ae557e326f5ca1bb89c",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-fixture-math-appearance"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt": {
       "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
       "owner": "shared",

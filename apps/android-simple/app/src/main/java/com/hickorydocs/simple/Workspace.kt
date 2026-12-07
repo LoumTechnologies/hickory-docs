@@ -122,6 +122,7 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var showSnippetTools by mutableStateOf(false)
     var focusSource: (() -> Unit)? = null
     internal var sourcePosition by mutableStateOf<((Int) -> Pair<Long, Long>?)?>(null)
+    internal var selectMountedSource: ((TextRange, String) -> Boolean)? = null
     internal var sourceEdited: ((String, List<NativeSourceEdit>, TextRange) -> Unit)? = null
     internal var liveSource: WorkspaceLiveSource? = null
     internal var liveSourceStatus by mutableStateOf<String?>(null)
@@ -238,6 +239,7 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
             recordRetainedSelection(selection)
             return true
         }
+        if (selectMountedSource?.invoke(selection, source) == false) return false
         if (!applyingMulti) clearMulti()
         val previousSelection=state.selection
         if (revealStructure) clearFolds()

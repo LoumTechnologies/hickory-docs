@@ -747,6 +747,12 @@ window in the same view. Undo and Redo replay only local transactions, then
 resolve the same anchors and send the resulting update to peers. Duplicate
 packets leave history alone.
 
+Draw secondary selections behind the native glyphs. Project authored offsets
+through the current window so CRLF and soft-wrap breaks use native layout
+geometry. A source change or active composition hides the previous overlay
+without changing the native selection or the input connection. The mounted
+fixture checks painted pixels and refuses to reuse an edited snapshot.
+
 <androideditor:copy id="editor-android-compose-mount">
 package org.hickorydocs.editor
 
@@ -757,6 +763,7 @@ import android.graphics.Typeface
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.icu.text.BreakIterator
 import android.os.Build
@@ -1114,6 +1121,22 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     internal var roomCaretChanged: ((SourceSelection?) -> Unit)? = null
     private var peerCarets = emptyMap<UInt, Long>()
     private val peerPaint = Paint()
+    private var secondaryBase: EditorSnapshot? = null
+    private var secondarySelections = emptyList<SourceSelection>()
+    private val secondaryPaint = Paint()
+    private val secondaryPath = Path()
+
+    /** Paint authored ranges for this exact revision without altering the native primary selection. */
+    fun presentSecondarySelections(expected: EditorSnapshot, ranges: List<SourceSelection>): Boolean {
+        if (!active || !snapshot.matches(expected)) return false
+        if (ranges.isEmpty() && secondarySelections.isEmpty()) return true
+        if (ranges.any { !visibleBoundary(it.anchor) || !visibleBoundary(it.caret) }) return false
+        if (secondaryBase === snapshot && secondarySelections == ranges) return true
+        secondaryBase = snapshot.takeIf { ranges.isNotEmpty() }
+        secondarySelections = ranges.toList()
+        invalidate()
+        return true
+    }
 
     internal fun setRoomCarets(carets: Map<UInt, Long>) {
         if (peerCarets == carets) return
@@ -1122,13 +1145,17 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     override fun onDraw(canvas: Canvas) {
+        val textLayout = layout
+        val showSecondary = secondaryBase === snapshot && composition == null &&
+            BaseInputConnection.getComposingSpanStart(editableText) < 0
+        if (showSecondary && textLayout != null) {
+            val saved = clipTextViewport(canvas)
+            drawSecondarySelections(canvas, textLayout)
+            canvas.restoreToCount(saved)
+        }
         super.onDraw(canvas)
-        if (peerCarets.isEmpty()) return
-        val textLayout = layout ?: return
-        val saved = canvas.save()
-        val left = scrollX + totalPaddingLeft
-        val top = scrollY + totalPaddingTop
-        canvas.clipRect(left, top, scrollX + width - totalPaddingRight, scrollY + height - totalPaddingBottom)
+        if (peerCarets.isEmpty() || textLayout == null) return
+        val saved = clipTextViewport(canvas)
         for ((client, offset) in peerCarets) {
             val local = window.local(offset) ?: continue
             val row = textLayout.getLineForOffset(local)
@@ -1141,6 +1168,41 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 else -> Color.rgb(5, 120, 86)
             }
             canvas.drawRect(x, y.toFloat(), x + resources.displayMetrics.density * 2, bottom.toFloat(), peerPaint)
+        }
+        canvas.restoreToCount(saved)
+    }
+
+    private fun clipTextViewport(canvas: Canvas): Int {
+        val saved = canvas.save()
+        canvas.clipRect(scrollX + totalPaddingLeft, scrollY + totalPaddingTop,
+            scrollX + width - totalPaddingRight, scrollY + height - totalPaddingBottom)
+        return saved
+    }
+
+    private fun drawSecondarySelections(canvas: Canvas, textLayout: android.text.Layout) {
+        val start = window.source(0)
+        val end = window.source(window.text.length)
+        val saved = canvas.save()
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        for (range in secondarySelections) {
+            if (range.anchor == range.caret) {
+                val at = window.local(range.caret, range.beforeWrap) ?: continue
+                val row = textLayout.getLineForOffset(at)
+                val x = textLayout.getPrimaryHorizontal(at)
+                secondaryPaint.color = highlightColor or Color.BLACK
+                canvas.drawRect(x, textLayout.getLineTop(row).toFloat(),
+                    x + resources.displayMetrics.density * 2, textLayout.getLineBottom(row).toFloat(), secondaryPaint)
+            } else {
+                val from = maxOf(start, minOf(range.anchor, range.caret))
+                val to = minOf(end, maxOf(range.anchor, range.caret))
+                if (from >= to) continue
+                val left = window.local(from) ?: continue
+                val right = window.local(to, beforeSeam = true) ?: continue
+                secondaryPath.reset()
+                textLayout.getSelectionPath(left, right, secondaryPath)
+                secondaryPaint.color = highlightColor
+                canvas.drawPath(secondaryPath, secondaryPaint)
+            }
         }
         canvas.restoreToCount(saved)
     }
@@ -4455,6 +4517,7 @@ rendering rather than counting a missing frame callback as success.
                     rust.replaceSource(it, from, to, "third🐝")
                 } == true
                 "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
+                "secondary-selections" -> sourceCommandResult = verifySecondarySelections(rust)
                 "batch" -> sourceCommandResult = retainedSource?.let {
                     rust.replaceSourceMany(it, listOf(
                         SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
@@ -4488,6 +4551,54 @@ rendering rather than counting a missing frame callback as success.
         val composedPixels = intent.getBooleanExtra("composedPixels", false)
         val immediatePasteUnits = if (largePaste) view.length() else null
         view.postOnAnimation { view.postOnAnimation { record(token, composedPixels, immediatePasteUnits) } }
+    }
+
+    private fun verifySecondarySelections(view: RustEditorView): Boolean {
+        val initial = "a😀\r\nsecond café\r\n"
+        val primary = SourceSelection(0, 0)
+        val range = SourceSelection(5, 11)
+        val caret = SourceSelection(12, 12)
+        val color = view.highlightColor
+        val textColors = view.textColors
+
+        fun pixels(): IntArray {
+            val image = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            return try {
+                view.draw(Canvas(image))
+                val pixels = IntArray(image.width * image.height)
+                image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+                pixels
+            } finally { image.recycle() }
+        }
+
+        try {
+            view.setHighlightColor(Color.MAGENTA)
+            view.setTextColor(Color.BLACK)
+            return view.sourceSnapshot().use { base ->
+                if (base.read(0, base.length) != initial || !view.selectSource(base, primary)) return false
+                val unmarked = pixels()
+                if (unmarked.any { it == Color.MAGENTA }) return false
+                if (!view.presentSecondarySelections(base, listOf(range))) return false
+                val marked = pixels()
+                val highlight = marked.indices.filter { marked[it] == Color.MAGENTA }
+                if (highlight.isEmpty()) return false
+                val x = highlight.minOf { it % view.width }..highlight.maxOf { it % view.width }
+                val y = highlight.first() / view.width..highlight.last() / view.width
+                val glyphsReadable = y.any { row -> x.any { column ->
+                    val at = row * view.width + column
+                    unmarked[at] == Color.BLACK && marked[at] == Color.BLACK
+                } }
+                if (!glyphsReadable || !view.presentSecondarySelections(base, listOf(range, caret)) ||
+                    pixels().count { it == Color.MAGENTA } <= highlight.size || view.sourceSelection() != primary ||
+                    !view.sourceSnapshot().use { it.matches(base) }) return false
+                if (!view.replaceSource(base, 0, 1, "z") ||
+                    view.presentSecondarySelections(base, listOf(range, caret)) || pixels().any { it == Color.MAGENTA }) return false
+                view.sourceSnapshot().use { it.read(0, it.length) == "z" + initial.drop(1) }
+            }
+        } finally {
+            view.setHighlightColor(color)
+            view.setTextColor(textColors)
+        }
     }
 
     private fun verifyModelEdits(): Boolean {
@@ -4899,6 +5010,7 @@ def main():
     focus.add_argument("--large-paste-only", action="store_true")
     focus.add_argument("--arrows-only", action="store_true")
     focus.add_argument("--host-only", action="store_true")
+    focus.add_argument("--secondary-selection-only", action="store_true")
     focus.add_argument("--replicas-only", action="store_true")
     focus.add_argument("--wrapped-replicas-only", action="store_true")
     focus.add_argument("--wrap-only", action="store_true")
@@ -5927,6 +6039,13 @@ def main():
             record("wrap-large-edit", accept=lambda state: state["source"] == "x" + code)
             print(f"Android native wrapping edited a {len(source)}-byte file and kept the bounded viewport.")
             return
+        if args.secondary_selection_only:
+            assert activate("host")["source"] == "a😀\r\nsecond café\r\n"
+            result = record("host-secondary-selections", "--es", "sourceCommand", "secondary-selections")
+            assert result["sourceCommandResult"], result
+            (args.output / "secondary-selections.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Verified painted secondary ranges and carets, an unchanged primary, and stale revision refusal.")
+            return
         if args.host_only:
             verify_host_commands(evidence)
             (args.output / "host.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
@@ -6067,6 +6186,21 @@ if __name__ == "__main__":
 <androideditor:file path="crates/hick-editor/examples/android/build.gradle.kts"><androideditor:paste select="#editor-android-gradle-build"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/gradle.properties"><androideditor:paste select="#editor-android-gradle-properties"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/src/main/AndroidManifest.xml"><androideditor:paste select="#editor-android-fixture-manifest"/></androideditor:file>
+The fixture shares the math renderer with the workspace. Supply the light
+preview defaults locally so the fixture can build without the workspace shell.
+
+<androideditor:copy id="editor-android-fixture-math-appearance">
+package com.hickorydocs.simple
+
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.graphics.Color
+
+internal data class FixtureEditorPalette(val background: Color)
+internal val LocalIDEEditorPalette = compositionLocalOf { FixtureEditorPalette(Color.White) }
+internal val LocalWorkspaceDark = compositionLocalOf { false }
+</androideditor:copy>
+
+<androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/com/hickorydocs/simple/FixtureMathAppearance.kt"><androideditor:paste select="#editor-android-fixture-math-appearance"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt"><androideditor:paste select="#editor-android-fixture-mount"/><androideditor:paste select="#editor-android-live-pair"/><androideditor:paste select="#editor-android-fixture-open"/><androideditor:paste select="#editor-android-fixture-rich"/><androideditor:paste select="#editor-android-fixture-benchmark"/><androideditor:paste select="#editor-android-fixture-record"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/verify.py"><androideditor:paste select="#editor-android-adb-replay"/><androideditor:paste select="#editor-android-room-replay"/><androideditor:paste select="#editor-android-adb-main"/></androideditor:file>
 

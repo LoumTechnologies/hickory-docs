@@ -144,10 +144,15 @@ internal fun WorkspaceFileEditor(
     LaunchedEffect(view, failed, engine) {
         val mounted = view ?: return@LaunchedEffect
         if (failed) return@LaunchedEffect
-        snapshotFlow { Triple(buffer.state.text, buffer.state.selection, buffer.startupObservation) }
-            .collect { (source, selection, observed) ->
-                if (!binding.synchronize(mounted, source, selection)) failed = true
-                else if (!observed) binding.joinAfterStartup(mounted, engine, current)
+        snapshotFlow {
+            RustWorkspaceProjection(buffer.state.text, buffer.state.selection, buffer.startupObservation,
+                buffer.sourceSelection, buffer.multiRanges)
+        }.collect { projection ->
+            if (!binding.synchronize(mounted, projection.source, projection.mirrorSelection)) failed = true
+            else {
+                binding.presentSecondarySelections(mounted, projection.selection, projection.ranges)
+                if (!projection.observed) binding.joinAfterStartup(mounted, engine, current)
+        }
         }
     }
     val mounted = view
@@ -172,15 +177,18 @@ internal fun WorkspaceFileEditor(
         val requestFocus: () -> Unit = { mounted?.requestFocus(); Unit }
         val sourcePosition = binding::sourcePosition
         val sourceEdited = binding::workspaceEdited
+        val selectMountedSource = binding::selectWorkspaceRange
         if (mounted != null && !failed) {
             buffer.focusSource = requestFocus
             buffer.sourcePosition = sourcePosition
             buffer.sourceEdited = sourceEdited
+            buffer.selectMountedSource = selectMountedSource
         }
         onDispose {
             if (buffer.focusSource === requestFocus) buffer.focusSource = null
             if (buffer.sourcePosition === sourcePosition) buffer.sourcePosition = null
             if (buffer.sourceEdited === sourceEdited) buffer.sourceEdited = null
+            if (buffer.selectMountedSource === selectMountedSource) buffer.selectMountedSource = null
         }
     }
 
@@ -229,6 +237,14 @@ internal fun WorkspaceFileEditor(
         }
     }
 }
+
+private data class RustWorkspaceProjection(
+    val source: CharSequence,
+    val mirrorSelection: TextRange,
+    val observed: Boolean,
+    val selection: TextRange,
+    val ranges: List<NativeSourceEdit>,
+)
 
 private data class RustMarkdownReading(
     val base: EditorSnapshot,
@@ -711,6 +727,16 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         }
     }
 
+    fun presentSecondarySelections(editor: RustEditorView, primary: TextRange, ranges: List<NativeSourceEdit>) {
+        if (editor !== view || !currentText() || primary != buffer.sourceSelection || ranges != buffer.multiRanges) return
+        val first = ranges.firstOrNull()
+        val secondary = if (first != null && first.from == primary.min && first.to == primary.max &&
+            editor.sourceSelection().asTextRange() == primary && buffer.matchesSource(buffer.multiSource)) {
+            ranges.drop(1).map { SourceSelection(it.from.toLong(), it.to.toLong()) }
+        } else emptyList()
+        editor.sourceSnapshot().use { editor.presentSecondarySelections(it, secondary) }
+    }
+
     fun captureFind(): MountedFindSnapshot? {
         val editor = view ?: return null
         if (!currentText()) return null
@@ -905,16 +931,34 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         previewSelection = selection
         if (synchronizing || !currentText()) return
         val next = selection.asTextRange()
+        if (retained == null && workspaceSelection != buffer.state.selection) return
+        val primary = buffer.multiRanges.firstOrNull()
+        if (!buffer.applyingMulti && primary != null && (primary.from != next.min || primary.to != next.max)) {
+            buffer.clearMulti()
+            view?.let { presentSecondarySelections(it, buffer.sourceSelection, emptyList()) }
+        }
         if (retained != null) {
             buffer.recordRetainedSelection(next)
             return
         }
-        if (workspaceSelection != buffer.state.selection) return
         if (next == workspaceSelection || next.max > mirror.length) return
         buffer.state.edit { this.selection = next }
         buffer.advanceSourceRevision()
         workspaceSelection = next
         workspaceText = buffer.state.text
+    }
+
+    fun selectWorkspaceRange(selection: TextRange, expected: String): Boolean {
+        val editor = view ?: return false
+        if (synchronizing || !currentText() || expected != mirror) return false
+        synchronizing = true
+        try {
+            if (!editor.sourceSnapshot().use { editor.selectSource(it, selection.asSourceSelection()) }) return false
+            workspaceSelection = selection
+            return true
+        } finally {
+            synchronizing = false
+        }
     }
 
     fun synchronize(editor: RustEditorView, source: CharSequence, selection: TextRange): Boolean {

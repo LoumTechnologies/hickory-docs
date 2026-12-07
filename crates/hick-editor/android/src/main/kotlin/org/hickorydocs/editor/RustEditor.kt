@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.icu.text.BreakIterator
 import android.os.Build
@@ -285,6 +286,22 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     internal var roomCaretChanged: ((SourceSelection?) -> Unit)? = null
     private var peerCarets = emptyMap<UInt, Long>()
     private val peerPaint = Paint()
+    private var secondaryBase: EditorSnapshot? = null
+    private var secondarySelections = emptyList<SourceSelection>()
+    private val secondaryPaint = Paint()
+    private val secondaryPath = Path()
+
+    /** Paint authored ranges for this exact revision without altering the native primary selection. */
+    fun presentSecondarySelections(expected: EditorSnapshot, ranges: List<SourceSelection>): Boolean {
+        if (!active || !snapshot.matches(expected)) return false
+        if (ranges.isEmpty() && secondarySelections.isEmpty()) return true
+        if (ranges.any { !visibleBoundary(it.anchor) || !visibleBoundary(it.caret) }) return false
+        if (secondaryBase === snapshot && secondarySelections == ranges) return true
+        secondaryBase = snapshot.takeIf { ranges.isNotEmpty() }
+        secondarySelections = ranges.toList()
+        invalidate()
+        return true
+    }
 
     internal fun setRoomCarets(carets: Map<UInt, Long>) {
         if (peerCarets == carets) return
@@ -293,13 +310,17 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     override fun onDraw(canvas: Canvas) {
+        val textLayout = layout
+        val showSecondary = secondaryBase === snapshot && composition == null &&
+            BaseInputConnection.getComposingSpanStart(editableText) < 0
+        if (showSecondary && textLayout != null) {
+            val saved = clipTextViewport(canvas)
+            drawSecondarySelections(canvas, textLayout)
+            canvas.restoreToCount(saved)
+        }
         super.onDraw(canvas)
-        if (peerCarets.isEmpty()) return
-        val textLayout = layout ?: return
-        val saved = canvas.save()
-        val left = scrollX + totalPaddingLeft
-        val top = scrollY + totalPaddingTop
-        canvas.clipRect(left, top, scrollX + width - totalPaddingRight, scrollY + height - totalPaddingBottom)
+        if (peerCarets.isEmpty() || textLayout == null) return
+        val saved = clipTextViewport(canvas)
         for ((client, offset) in peerCarets) {
             val local = window.local(offset) ?: continue
             val row = textLayout.getLineForOffset(local)
@@ -312,6 +333,41 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 else -> Color.rgb(5, 120, 86)
             }
             canvas.drawRect(x, y.toFloat(), x + resources.displayMetrics.density * 2, bottom.toFloat(), peerPaint)
+        }
+        canvas.restoreToCount(saved)
+    }
+
+    private fun clipTextViewport(canvas: Canvas): Int {
+        val saved = canvas.save()
+        canvas.clipRect(scrollX + totalPaddingLeft, scrollY + totalPaddingTop,
+            scrollX + width - totalPaddingRight, scrollY + height - totalPaddingBottom)
+        return saved
+    }
+
+    private fun drawSecondarySelections(canvas: Canvas, textLayout: android.text.Layout) {
+        val start = window.source(0)
+        val end = window.source(window.text.length)
+        val saved = canvas.save()
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        for (range in secondarySelections) {
+            if (range.anchor == range.caret) {
+                val at = window.local(range.caret, range.beforeWrap) ?: continue
+                val row = textLayout.getLineForOffset(at)
+                val x = textLayout.getPrimaryHorizontal(at)
+                secondaryPaint.color = highlightColor or Color.BLACK
+                canvas.drawRect(x, textLayout.getLineTop(row).toFloat(),
+                    x + resources.displayMetrics.density * 2, textLayout.getLineBottom(row).toFloat(), secondaryPaint)
+            } else {
+                val from = maxOf(start, minOf(range.anchor, range.caret))
+                val to = minOf(end, maxOf(range.anchor, range.caret))
+                if (from >= to) continue
+                val left = window.local(from) ?: continue
+                val right = window.local(to, beforeSeam = true) ?: continue
+                secondaryPath.reset()
+                textLayout.getSelectionPath(left, right, secondaryPath)
+                secondaryPaint.color = highlightColor
+                canvas.drawPath(secondaryPath, secondaryPaint)
+            }
         }
         canvas.restoreToCount(saved)
     }

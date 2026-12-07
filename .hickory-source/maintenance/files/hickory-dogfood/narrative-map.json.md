@@ -614,6 +614,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-android-fixture-math-appearance",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/com/hickorydocs/simple/FixtureMathAppearance.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Supply the fixture math renderer default appearance",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-android-fixture-mount",
       "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
       "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",

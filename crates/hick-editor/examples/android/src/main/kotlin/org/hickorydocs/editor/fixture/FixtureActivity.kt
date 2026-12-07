@@ -900,6 +900,7 @@ class FixtureActivity : ComponentActivity() {
                     rust.replaceSource(it, from, to, "third🐝")
                 } == true
                 "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
+                "secondary-selections" -> sourceCommandResult = verifySecondarySelections(rust)
                 "batch" -> sourceCommandResult = retainedSource?.let {
                     rust.replaceSourceMany(it, listOf(
                         SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
@@ -933,6 +934,54 @@ class FixtureActivity : ComponentActivity() {
         val composedPixels = intent.getBooleanExtra("composedPixels", false)
         val immediatePasteUnits = if (largePaste) view.length() else null
         view.postOnAnimation { view.postOnAnimation { record(token, composedPixels, immediatePasteUnits) } }
+    }
+
+    private fun verifySecondarySelections(view: RustEditorView): Boolean {
+        val initial = "a😀\r\nsecond café\r\n"
+        val primary = SourceSelection(0, 0)
+        val range = SourceSelection(5, 11)
+        val caret = SourceSelection(12, 12)
+        val color = view.highlightColor
+        val textColors = view.textColors
+
+        fun pixels(): IntArray {
+            val image = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            return try {
+                view.draw(Canvas(image))
+                val pixels = IntArray(image.width * image.height)
+                image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+                pixels
+            } finally { image.recycle() }
+        }
+
+        try {
+            view.setHighlightColor(Color.MAGENTA)
+            view.setTextColor(Color.BLACK)
+            return view.sourceSnapshot().use { base ->
+                if (base.read(0, base.length) != initial || !view.selectSource(base, primary)) return false
+                val unmarked = pixels()
+                if (unmarked.any { it == Color.MAGENTA }) return false
+                if (!view.presentSecondarySelections(base, listOf(range))) return false
+                val marked = pixels()
+                val highlight = marked.indices.filter { marked[it] == Color.MAGENTA }
+                if (highlight.isEmpty()) return false
+                val x = highlight.minOf { it % view.width }..highlight.maxOf { it % view.width }
+                val y = highlight.first() / view.width..highlight.last() / view.width
+                val glyphsReadable = y.any { row -> x.any { column ->
+                    val at = row * view.width + column
+                    unmarked[at] == Color.BLACK && marked[at] == Color.BLACK
+                } }
+                if (!glyphsReadable || !view.presentSecondarySelections(base, listOf(range, caret)) ||
+                    pixels().count { it == Color.MAGENTA } <= highlight.size || view.sourceSelection() != primary ||
+                    !view.sourceSnapshot().use { it.matches(base) }) return false
+                if (!view.replaceSource(base, 0, 1, "z") ||
+                    view.presentSecondarySelections(base, listOf(range, caret)) || pixels().any { it == Color.MAGENTA }) return false
+                view.sourceSnapshot().use { it.read(0, it.length) == "z" + initial.drop(1) }
+            }
+        } finally {
+            view.setHighlightColor(color)
+            view.setTextColor(textColors)
+        }
     }
 
     private fun verifyModelEdits(): Boolean {

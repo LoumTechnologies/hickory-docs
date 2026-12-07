@@ -139,6 +139,7 @@ def main():
     focus.add_argument("--large-paste-only", action="store_true")
     focus.add_argument("--arrows-only", action="store_true")
     focus.add_argument("--host-only", action="store_true")
+    focus.add_argument("--secondary-selection-only", action="store_true")
     focus.add_argument("--replicas-only", action="store_true")
     focus.add_argument("--wrapped-replicas-only", action="store_true")
     focus.add_argument("--wrap-only", action="store_true")
@@ -1166,6 +1167,13 @@ def main():
             key("keyevent", "KEYCODE_X")
             record("wrap-large-edit", accept=lambda state: state["source"] == "x" + code)
             print(f"Android native wrapping edited a {len(source)}-byte file and kept the bounded viewport.")
+            return
+        if args.secondary_selection_only:
+            assert activate("host")["source"] == "a😀\r\nsecond café\r\n"
+            result = record("host-secondary-selections", "--es", "sourceCommand", "secondary-selections")
+            assert result["sourceCommandResult"], result
+            (args.output / "secondary-selections.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Verified painted secondary ranges and carets, an unchanged primary, and stale revision refusal.")
             return
         if args.host_only:
             verify_host_commands(evidence)
