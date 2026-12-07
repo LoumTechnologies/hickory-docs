@@ -298,6 +298,15 @@ An Undo must restore the prefix and its caret in the same text view. The
 driver checks the associated child process's language ID and saved bytes
 outside AppKit, so a local keyword suggestion cannot satisfy the witness.
 
+Installed providers can return other members before the target when the prefix
+is empty. Require a popup for the trigger, then the target at the typed caret.
+The host driver checks the genuine provider response separately. Walk the
+workspace tree for the Swift package's nested file and allow a cold provider
+time to answer its first request.
+The Python, C++ and Swift cases then type a call in the same editor. Check that the
+paired closer stays beyond the caret and that the signature emphasizes the
+next parameter after the first argument and comma.
+
 <ui:copy id="mac-caret-routed-completion-tests">
 #if os(macOS)
 import SwiftUI
@@ -326,6 +335,14 @@ extension MacCaretCompletionTests {
         let engine = try Engine(address: origin)
         let files = try await engine.files().tree
         let rust = environment["HICKORY_RUST_EDITOR"] == "1"
+        let installed = environment["HICKORY_MAC_ROUTED_INSTALLED"] == "1"
+        func findFile(_ path: String, in nodes: [FileNode]) -> FileNode? {
+            for node in nodes {
+                if exactUTF8(node.path, path) { return node }
+                if let child = findFile(path, in: node.children ?? []) { return child }
+            }
+            return nil
+        }
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 380),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -335,9 +352,10 @@ extension MacCaretCompletionTests {
         for language in cases.keys.sorted() {
             guard let fixture = cases[language] else { continue }
             do {
-                let file = try XCTUnwrap(files.first { $0.path == fixture.path }, fixture.path)
+                let file = try XCTUnwrap(findFile(fixture.path, in: files), fixture.path)
                 receipts[language] = try await replayRoutedCompletion(fixture, file: file, language: language,
-                                                                      engine: engine, window: window, rust: rust)
+                                                                      engine: engine, window: window,
+                                                                      rust: rust, installed: installed)
             } catch {
                 receipts[language] = ["error": error.localizedDescription]
                 XCTFail("\(language): \(error.localizedDescription)")
@@ -347,12 +365,12 @@ extension MacCaretCompletionTests {
     }
 
     private func replayRoutedCompletion(_ fixture: RoutedCase, file: FileNode, language: String,
-                                        engine: Engine, window: NSWindow, rust: Bool) async throws -> [String: Any] {
+                                        engine: Engine, window: NSWindow, rust: Bool, installed: Bool) async throws -> [String: Any] {
         func require(_ condition: Bool, _ message: String) throws {
             if !condition { throw EngineError(message: message) }
         }
         func settle(_ condition: () -> Bool) async {
-            let deadline = Date().addingTimeInterval(4)
+            let deadline = Date().addingTimeInterval(installed ? 26 : 4)
             while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
         }
         let loaded = try await engine.file(file)
@@ -415,12 +433,15 @@ extension MacCaretCompletionTests {
         input.insertText("", replacementRange: replacement)
         let viewport = scroll.contentView.bounds
         func offered() -> Bool {
-            popup.offers.first?.label == fixture.label && popup.offers.first?.detail == "Controlled " + language
+            guard let item = popup.offers.first else { return false }
+            return item.label.trimmingCharacters(in: .whitespaces) == fixture.label &&
+                (installed || item.detail == "Controlled " + language)
         }
+        func triggerOffered() -> Bool { installed ? !popup.offers.isEmpty : offered() }
         if !fixture.trigger.isEmpty {
             try type(fixture.trigger)
-            await settle(offered)
-            try require(offered(), "The trigger did not open its provider offer: \(service.caretCompletionMessage)")
+            await settle(triggerOffered)
+            try require(triggerOffered(), "The trigger did not open its provider offer: \(service.caretCompletionMessage)")
         }
         try type(fixture.prefix)
         if fixture.trigger.isEmpty {
@@ -444,8 +465,44 @@ extension MacCaretCompletionTests {
                     input.selectedRange() == completedCaret, "Redo did not restore the completion and caret.")
         try require(window.firstResponder === input && scroll.contentView.bounds == viewport,
                     "Completion moved focus or the viewport.")
-        return ["typed": typed, "accepted": buffer.text, "selection": [end, end],
-                "viewport": [viewport.width, viewport.height], "scroll": [viewport.minX, viewport.minY]]
+        var receipt: [String: Any] = ["typed": typed, "accepted": buffer.text, "selection": [end, end],
+                                      "viewport": [viewport.width, viewport.height],
+                                      "scroll": [viewport.minX, viewport.minY]]
+        let callFixture: (arguments: String, parameters: [String])?
+        switch language {
+        case "python": callFixture = ("1, ", ["amount: int", "currency: str"])
+        case "cpp": callFixture = ("1, ", ["int amount", "int currency"])
+        case "swift": callFixture = ("amount: 1, ", ["amount: Int", "currency: String"])
+        default: callFixture = nil
+        }
+        if installed, let callFixture {
+            let member = NSRange(location: fixture.anchor, length: fixture.label.utf16.count)
+            try require(select(member), "The editor did not select the completed member.")
+            input.insertText("checkout", replacementRange: member)
+            try type("(")
+            let arguments = callFixture.arguments
+            let parameters = callFixture.parameters
+            let calls = ["checkout(", "checkout(" + arguments]
+            var signatures: [[String: Any]] = []
+            for (index, call) in calls.enumerated() {
+                if index > 0 { try type(arguments) }
+                let draft = (fixture.source as NSString).replacingCharacters(in: member, with: call + ")")
+                let caret = fixture.anchor + call.utf16.count
+                try require(buffer.text == draft && input.selectedRange() == NSRange(location: caret, length: 0),
+                            "Typing the call changed a different range or lost its closer.")
+                func highlighted() -> String? {
+                    guard let signature = popup.signature, let active = signature.active else { return nil }
+                    return String(signature.label[active])
+                }
+                await settle { highlighted() == parameters[index] }
+                try require(highlighted() == parameters[index], "The call hint did not emphasize \(parameters[index]).")
+                try require(window.firstResponder === input && scroll.contentView.bounds == viewport,
+                            "The call hint moved focus or the viewport.")
+                signatures.append(["source": draft, "selection": [caret, caret], "activeParameter": parameters[index]])
+            }
+            receipt["signatures"] = signatures
+        }
+        return receipt
     }
 }
 #endif

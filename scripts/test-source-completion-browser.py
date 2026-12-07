@@ -11,8 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 ROOT=Path(__file__).resolve().parents[1]
+
+INSTALLED_COMPLETION_LANGUAGES = ("python", "swift", "typescriptreact", "csharp", "cpp")
 
 TYPESCRIPT_PATH = "main.ts"
 TYPESCRIPT_FRAGMENT = "export const result = hickUniqueAn\n"
@@ -90,6 +93,74 @@ int main() { return Prices::priceCents; }
                        check=True, timeout=120)
     return sources, servers
 
+
+PROVIDER_TRACE = r'''
+import json, signal, subprocess, sys, time
+from pathlib import Path
+from threading import Lock, Thread
+
+event_file = Path(sys.argv[1])
+method = sys.argv[2]
+with event_file.with_suffix('.stderr.log').open('wb') as stderr:
+    provider = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+requests = set()
+guard = Lock()
+
+def terminate(*_):
+    raise SystemExit
+
+signal.signal(signal.SIGTERM, terminate)
+
+def forward(source, target, outgoing):
+    try:
+        while True:
+            headers = []
+            length = None
+            while line := source.readline():
+                headers.append(line)
+                if not line.strip():
+                    break
+                key, value = line.split(b':', 1)
+                if key.strip().lower() == b'content-length':
+                    length = int(value.strip())
+            if length is None:
+                return
+            body = source.read(length)
+            if len(body) != length:
+                return
+            message = json.loads(body)
+            with guard:
+                identifier = message.get('id')
+                if outgoing and message.get('method') == method:
+                    requests.add(identifier)
+                    event = 'request'
+                elif not outgoing and identifier in requests and 'method' not in message:
+                    requests.remove(identifier)
+                    event = 'response'
+                else:
+                    event = None
+                if event:
+                    with event_file.open('a') as receipt:
+                        receipt.write(json.dumps({'event': event, 'time': time.time(), 'message': message})+'\n')
+            target.write(b''.join(headers)+body)
+            target.flush()
+    except BrokenPipeError:
+        return
+
+reader = Thread(target=forward, args=(provider.stdout, sys.stdout.buffer, False), daemon=True)
+reader.start()
+try:
+    forward(sys.stdin.buffer, provider.stdin, True)
+finally:
+    provider.stdin.close()
+    if provider.poll() is None:
+        provider.terminate()
+    try:
+        provider.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        provider.kill()
+        provider.wait()
+'''
 
 ROUTED_CASES = {
     "bats": ("smoke.bats", '@test "message" {\n  run echo ready\n}\n', "echo", ""),
@@ -179,11 +250,12 @@ def verify_routed_receipt(root, language, case, observed):
     return opened
 
 
-def mac_routed_acceptance(root, folder, cases, events, origin, *, rust):
+def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installed=None):
     receipt_path = folder / "appkit.json"
     host = "Rust-backed AppKit" if rust else "AppKit"
     environment = {**os.environ, "HICKORY_RUST_EDITOR": "1" if rust else "0",
                    "HICKORY_EDITOR_COLLABORATION": "0",
+                   "HICKORY_MAC_ROUTED_INSTALLED": str(int(installed is not None)),
                    "HICKORY_MAC_ROUTED_ENGINE": origin,
                    "HICKORY_MAC_ROUTED_CASES": str(folder / "routes.json"),
                    "HICKORY_MAC_ROUTED_RECEIPT": str(receipt_path)}
@@ -197,19 +269,23 @@ def mac_routed_acceptance(root, folder, cases, events, origin, *, rust):
         "--scratch-path", "target/apple-simple-appkit-spm",
     ]
     completed = subprocess.run(command + options, cwd=ROOT, env=environment, timeout=420)
-    if not receipt_path.exists() or not events.exists():
+    if not receipt_path.exists() or (installed is None and not events.exists()):
         raise RuntimeError(f"AppKit replay exited {completed.returncode} without a mounted provider receipt.")
     receipts = json.loads(receipt_path.read_text())
-    observed = [json.loads(line) for line in events.read_text().splitlines()]
+    observed = [json.loads(line) for line in events.read_text().splitlines()] if installed is None else None
     failed = []
     for language, case in cases.items():
         try:
             receipt = receipts[language]
             if "error" in receipt:
                 raise AssertionError(receipt["error"])
-            opened = verify_routed_receipt(root, language, case, observed)
-            print(json.dumps({"language": language, "host": host, "provider": "controlled child LSP",
-                              "trigger": case["trigger"] or "Complete", "opened": opened, **receipt}), flush=True)
+            if installed is None:
+                provider = {"provider": "controlled child LSP",
+                            "opened": verify_routed_receipt(root, language, case, observed)}
+            else:
+                provider = {"provider": check_installed_completion(root, language, case, installed[language])}
+            print(json.dumps({"language": language, "host": host, **provider,
+                              "trigger": case["trigger"] or "Complete", **receipt}), flush=True)
         except (AssertionError, KeyError, OSError) as error:
             failed.append(language)
             print(json.dumps({"language": language, "host": host, "error": str(error)}), flush=True)
@@ -411,6 +487,63 @@ def installed_member_fixture(root, folder, language):
     return {language: case}, {language: {"command": command}}, launch, {
         "name": name, "version": version, "server": str(server),
     }
+
+
+def traced_provider_command(folder, name, command, method='textDocument/definition'):
+    bridge = folder/f'{name}-trace.py'
+    bridge.write_text(PROVIDER_TRACE)
+    return [sys.executable, str(bridge), str(folder/f'{name}-provider.jsonl'), method, *command]
+
+def provider_uri_path(uri):
+    address = urllib.parse.urlsplit(uri)
+    assert address.scheme == 'file' and not address.netloc, uri
+    return Path(urllib.parse.unquote(address.path)).resolve()
+
+def check_installed_completion(workspace, language, case, installed):
+    provider = {name: value for name, value in installed.items() if name != 'launch'}
+    assert Path(installed['launch']).read_text() == provider['server'], provider
+    trace = workspace.parent/f'{language}-provider.jsonl'
+    source_path = (workspace/case['path']).resolve()
+    requests, replies = {}, {}
+    for line in trace.read_text().splitlines():
+        row = json.loads(line)
+        message = row['message']
+        if row['event'] == 'request':
+            params = message['params']
+            if provider_uri_path(params['textDocument']['uri']) == source_path:
+                requests[message['id']] = params
+        else:
+            result = message.get('result')
+            replies[message['id']] = result.get('items', []) if isinstance(result, dict) else result or []
+    trigger, offer = None, None
+    for identifier, params in requests.items():
+        position = params['position']
+        if position['line'] != case['line']:
+            continue
+        context = params.get('context') or {}
+        if position['character'] == case['character'] and context.get('triggerCharacter') == case['trigger']:
+            trigger = position
+        if position['character'] == case['character'] + len(case['prefix']):
+            if any(item['label'].strip() == case['label'] for item in replies.get(identifier, [])):
+                offer = position
+    assert trigger is not None and offer is not None, (language, case, requests, trace)
+    assert source_path.read_bytes() == case['source'].encode()
+    return {**provider, 'trigger_position': trigger, 'offer_position': offer}
+
+def installed_completion_fixtures(root, folder, languages):
+    cases, servers, providers = {}, {}, {}
+    for language in languages:
+        profile, server, launch, provider = installed_member_fixture(root, folder, language)
+        cases.update(profile)
+        entry = server[language]
+        entry["command"] = traced_provider_command(folder, language, entry["command"], "textDocument/completion")
+        servers[language] = entry
+        providers[language] = {**provider, "launch": str(launch)}
+    if "csharp" in languages:
+        subprocess.run(["dotnet", "build", "--nologo", str(root / "Reader.csproj")],
+                       check=True, cwd=root, timeout=90)
+    (folder / "routes.json").write_text(json.dumps(cases))
+    return cases, servers, providers
 
 
 def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None):
@@ -695,8 +828,9 @@ def main():
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
         rust_routed = "--rust-routed" in sys.argv
-        mac_rust_routed = "--mac-rust-routed" in sys.argv
-        mac_routed = mac_rust_routed or "--mac-routed" in sys.argv
+        mac_installed = "--mac-installed" in sys.argv or "--mac-rust-installed" in sys.argv
+        mac_rust_routed = "--mac-rust-routed" in sys.argv or "--mac-rust-installed" in sys.argv
+        mac_routed = mac_installed or mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
         android_languages = {"python": "python", "tsx": "typescriptreact", "swift": "swift", "cpp": "cpp", "csharp": "csharp"}
         android_providers = {
@@ -712,7 +846,11 @@ def main():
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         installed_provider = None
-        if android_language:
+        mac_providers = None
+        events = None
+        if mac_installed:
+            cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)
+        elif android_language:
             cases, servers, events, installed_provider = installed_member_fixture(root, folder, android_language)
         elif routed:
             cases, servers, events = routed_fixtures(root, folder)
@@ -771,7 +909,7 @@ book
             processes.append(engine)
             backend = fixture.origin(engine)
             if mac_routed:
-                mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed)
+                mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed, installed=mac_providers)
                 return
             config = "vite.config.ts" if root_routed else "vite.simple.config.ts"
             mode = ["--mode", "test"] if root_routed else []

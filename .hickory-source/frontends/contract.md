@@ -6090,6 +6090,24 @@ Replay with `--mac-routed` and `--mac-rust-routed`; see
 `target/issue137-mac-routed-receipt.log` and
 `target/issue137-mac-rust-routed-receipt.log`.
 
+Both mounted AppKit editors also passed the same five installed providers.
+The recorded replies offered `priceCents` with `.` then `pC` in basedpyright
+and `.` then `pr` in SourceKit-LSP, clangd and csharp-ls. Tab landed at
+UTF-16 offsets 159, 202, 194 and 226 respectively. TypeScript Language Server
+offered `PriceBadge` after `<` then `PB` and Tab landed at 74. Undo and Redo
+restored the exact draft and caret. The editors kept focus, their 720×380
+and 620×380 viewports, scroll position and unchanged saved bytes.
+Replay with `--mac-installed` and `--mac-rust-installed`. See the member
+receipts under `target/issue137-mac-installed/`.
+
+Both editors kept the caret before the tracked `)` and updated the call hint
+after the first argument and comma. Basedpyright moved from `amount: int`
+to `currency: str` at offsets 158 and 161. SourceKit-LSP moved from
+`amount: Int` to `currency: String` at 201 and 212. clangd moved from
+`int amount` to `int currency` at 193 and 196. The editor retained focus
+and viewport through both positions. See `stock-signatures.log` and
+`rust-signatures.log` in the same directory.
+
 ### Completion routing in the mounted iOS editors
 
 The UIKit and Rust-backed UIKit editors each passed all 40 controlled

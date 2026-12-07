@@ -4587,7 +4587,8 @@ caret, viewport and restored history.
 
 Run `--workflow installed-completions` to exercise the same mounted input and
 history with basedpyright, SourceKit-LSP, TypeScript Language Server, csharp-ls
-and clangd. Set `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER` and
+and clangd. UIKit and AppKit share the [installed fixtures and wire checks](source-completion-acceptance.md).
+Set `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER` and
 `HICKORY_SIMPLE_TEST_TYPESCRIPT_PROVIDER` to their installed JavaScript entry
 points, and `HICKORY_SIMPLE_TEST_CSHARP_PROVIDER` to the installed executable.
 The C# fixture targets .NET 10. If the host defaults to another runtime, point
@@ -4788,74 +4789,6 @@ def workflow_target(workflow):
     ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness', 'specification-hickory'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
-PROVIDER_TRACE = r'''
-import json, signal, subprocess, sys, time
-from pathlib import Path
-from threading import Lock, Thread
-
-event_file = Path(sys.argv[1])
-method = sys.argv[2]
-with event_file.with_suffix('.stderr.log').open('wb') as stderr:
-    provider = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
-requests = set()
-guard = Lock()
-
-def terminate(*_):
-    raise SystemExit
-
-signal.signal(signal.SIGTERM, terminate)
-
-def forward(source, target, outgoing):
-    try:
-        while True:
-            headers = []
-            length = None
-            while line := source.readline():
-                headers.append(line)
-                if not line.strip():
-                    break
-                key, value = line.split(b':', 1)
-                if key.strip().lower() == b'content-length':
-                    length = int(value.strip())
-            if length is None:
-                return
-            body = source.read(length)
-            if len(body) != length:
-                return
-            message = json.loads(body)
-            with guard:
-                identifier = message.get('id')
-                if outgoing and message.get('method') == method:
-                    requests.add(identifier)
-                    event = 'request'
-                elif not outgoing and identifier in requests and 'method' not in message:
-                    requests.remove(identifier)
-                    event = 'response'
-                else:
-                    event = None
-                if event:
-                    with event_file.open('a') as receipt:
-                        receipt.write(json.dumps({'event': event, 'time': time.time(), 'message': message})+'\n')
-            target.write(b''.join(headers)+body)
-            target.flush()
-    except BrokenPipeError:
-        return
-
-reader = Thread(target=forward, args=(provider.stdout, sys.stdout.buffer, False), daemon=True)
-reader.start()
-try:
-    forward(sys.stdin.buffer, provider.stdin, True)
-finally:
-    provider.stdin.close()
-    if provider.poll() is None:
-        provider.terminate()
-    try:
-        provider.wait(timeout=4)
-    except subprocess.TimeoutExpired:
-        provider.kill()
-        provider.wait()
-'''
-
 STARTUP_PROVIDER = r'''
 import json
 from pathlib import Path
@@ -5018,48 +4951,8 @@ def check_git_history(workspace, trace, head, baseline, saved):
     assert not any(row['method'] in {'PUT', 'PATCH', 'DELETE'} or row['path'] in {'/api/git/stage', '/api/git/unstage'} for row in rows), rows
     return sha
 
-def traced_provider_command(folder, name, command, method='textDocument/definition'):
-    bridge = folder/f'{name}-trace.py'
-    bridge.write_text(PROVIDER_TRACE)
-    return [sys.executable, str(bridge), str(folder/f'{name}-provider.jsonl'), method, *command]
-
-def provider_uri_path(uri):
-    address = urllib.parse.urlsplit(uri)
-    assert address.scheme == 'file' and not address.netloc, uri
-    return Path(urllib.parse.unquote(address.path)).resolve()
-
-def check_installed_completion(workspace, language, case, installed):
-    provider = {name: value for name, value in installed.items() if name != 'launch'}
-    assert Path(installed['launch']).read_text() == provider['server'], provider
-    trace = workspace.parent/f'{language}-provider.jsonl'
-    source_path = (workspace/case['path']).resolve()
-    requests, replies = {}, {}
-    for line in trace.read_text().splitlines():
-        row = json.loads(line)
-        message = row['message']
-        if row['event'] == 'request':
-            params = message['params']
-            if provider_uri_path(params['textDocument']['uri']) == source_path:
-                requests[message['id']] = params
-        else:
-            result = message.get('result')
-            replies[message['id']] = result.get('items', []) if isinstance(result, dict) else result or []
-    trigger, offer = None, None
-    for identifier, params in requests.items():
-        position = params['position']
-        if position['line'] != case['line']:
-            continue
-        context = params.get('context') or {}
-        if position['character'] == case['character'] and context.get('triggerCharacter') == case['trigger']:
-            trigger = position
-        if position['character'] == case['character'] + len(case['prefix']):
-            if any(item['label'].strip() == case['label'] for item in replies.get(identifier, [])):
-                offer = position
-    assert trigger is not None and offer is not None, (language, case, requests, trace)
-    assert source_path.read_bytes() == case['source'].encode()
-    return {**provider, 'trigger_position': trigger, 'offer_position': offer}
-
 def check_python_definition(workspace):
+    provider_uri_path = load_script('test-source-completion-browser').provider_uri_path
     trace = workspace.parent/'python-definition-provider.jsonl'
     rows = [json.loads(line) for line in trace.read_text().splitlines()]
     request, response = rows
@@ -5078,6 +4971,7 @@ def check_python_definition(workspace):
     return position, target
 
 def check_managed_move_definition(folder):
+    provider_uri_path = load_script('test-source-completion-browser').provider_uri_path
     trace = folder/f'{MANAGED_MOVE_DEFINITION_WORKFLOW}-provider.jsonl'
     rows = [json.loads(line) for line in trace.read_text().splitlines()]
     requests = [row['message'] for row in rows if row['event'] == 'request']
@@ -5379,18 +5273,9 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         if workflow == 'routed-completions':
             cases, servers, _ = routed.routed_fixtures(workspace, folder)
         else:
-            cases, servers, providers = {}, {}, {}
-            for language in completion_languages:
-                profile, server, launch, provider = routed.installed_member_fixture(workspace, folder, language)
-                cases.update(profile)
-                entry = server[language]
-                entry['command'] = traced_provider_command(folder, language, entry['command'], 'textDocument/completion')
-                servers[language] = entry
-                providers[language] = {**provider, 'launch': str(launch)}
-            if 'csharp' in completion_languages:
-                subprocess.run(['dotnet', 'build', '--nologo', str(workspace/'Reader.csproj')],
-                               check=True, cwd=workspace, timeout=90)
-            (folder/'routes.json').write_text(json.dumps(cases))
+            cases, servers, providers = routed.installed_completion_fixtures(
+                workspace, folder, completion_languages,
+            )
             (folder/'installed-providers.json').write_text(json.dumps(providers))
         files = {case['path']: case['source'] for case in cases.values()}
         files.update({
@@ -5431,7 +5316,8 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         provider = installed/'dist/pyright-langserver.js'
         node = shutil.which('node')
         assert node and provider.is_file(), 'The installed basedpyright fixture and local Node runtime are required'
-        command = traced_provider_command(workspace.parent, workflow, [node, str(provider), '--stdio'])
+        trace = load_script('test-source-completion-browser').traced_provider_command
+        command = trace(workspace.parent, workflow, [node, str(provider), '--stdio'])
         configuration = {'servers': {'python': {'command': command}}}
         files = {'main.py': PYTHON_CALLER, 'helper.py': PYTHON_DEFINITION, '.hick-lsp.json': json.dumps(configuration)}
         for path, source in files.items():
@@ -5508,7 +5394,8 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         (workspace/'node_modules/typescript').symlink_to(tools/'typescript', target_is_directory=True)
         command = ['node', str(server), '--stdio']
         if workflow == MANAGED_MOVE_DEFINITION_WORKFLOW:
-            command = traced_provider_command(workspace.parent, workflow, command)
+            trace = load_script('test-source-completion-browser').traced_provider_command
+            command = trace(workspace.parent, workflow, command)
         files = {
             '.hick-lsp.json': json.dumps({'servers': {'typescript': {'command': command}}}),
             'package.json': '{"type":"module"}',
@@ -5765,8 +5652,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
+                    routed = load_script('test-source-completion-browser')
                     if workflow == 'routed-completions':
-                        routed = load_script('test-source-completion-browser')
                         wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
                     else:
                         providers = json.loads((folder/'installed-providers.json').read_text())
@@ -5776,7 +5663,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                         if workflow == 'routed-completions':
                             row['opened'] = routed.verify_routed_receipt(workspace, language, cases[language], wire)
                         else:
-                            row['provider'] = check_installed_completion(workspace, language, cases[language], providers[language])
+                            row['provider'] = routed.check_installed_completion(workspace, language, cases[language], providers[language])
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
                 if workflow == 'proposal-save':
