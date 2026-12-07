@@ -3484,10 +3484,12 @@ try {
           let declared = false;
           let narrowed = false;
           const documentationReplies = new Set();
+          const signatureReplies = [];
           const completionWire = [];
           function observe(socket) {
             const requests = new Map();
             const documentationRequests = new Map();
+            const signatureRequests = new Map();
             const decode = data => typeof data !== "string" && data[0] === 2 ? JSON.parse(data.subarray(1).toString()) : null;
             socket.on("framesent", ({ payload }) => {
               const frame = decode(payload);
@@ -3496,6 +3498,8 @@ try {
                 if (request.layout) completionWire.push({ request: frame.params });
               } else if (frame?.method === "completionItem/resolve") {
                 documentationRequests.set(frame.id, frame.params.label);
+              } else if (frame?.method === "textDocument/signatureHelp") {
+                signatureRequests.set(frame.id, frame.params.position);
               }
             });
             socket.on("framereceived", ({ payload }) => {
@@ -3504,6 +3508,11 @@ try {
               if (documentationRequests.has(frame.id)) {
                 if (frame.result?.documentation) documentationReplies.add(documentationRequests.get(frame.id));
                 documentationRequests.delete(frame.id);
+              }
+              const signaturePosition = signatureRequests.get(frame.id);
+              if (signaturePosition) {
+                signatureReplies.push({ position: signaturePosition, result: frame.result, error: frame.error });
+                signatureRequests.delete(frame.id);
               }
               if (frame.method === "hick/serverCapabilities" &&
                 frame.params?.capabilities?.completionProvider?.triggerCharacters?.includes(trigger.at(-1))) declared = true;
@@ -3614,8 +3623,52 @@ try {
             await expect.poll(state).toEqual({ ...before, source: typed, selection: [caret, caret] });
             await page.keyboard.press(mod + "+Shift+z");
             await expect.poll(state).toEqual(accepted);
+            let signature;
+            if (request.callParameters) {
+              const parameters = request.callParameters;
+              const select = (start, end = start) => content.evaluate((node, { rust, start, end }) => {
+                if (rust) {
+                  node.setSelectionRange(start, end);
+                  node.dispatchEvent(new Event("select"));
+                } else node.cmTile.root.view.dispatch({ selection: { anchor: start, head: end } });
+              }, { rust, start, end });
+              await select(start, end);
+              await page.keyboard.insertText("checkout(");
+              const opening = before.source.slice(0, start) + "checkout(";
+              const suffix = before.source.slice(end);
+              const active = page.locator(".cm-lsp-signature strong");
+              await expect.poll(state).toEqual({ ...before, source: opening + suffix,
+                selection: [opening.length, opening.length] });
+              await expect(active).toHaveText(parameters.first, { timeout: 8_000 });
+              await page.keyboard.insertText(parameters.typed);
+              const next = opening + parameters.typed;
+              await expect.poll(state).toEqual({ ...before, source: next + suffix,
+                selection: [next.length, next.length] });
+              await expect(active).toHaveText(parameters.second, { timeout: 8_000 });
+              const signatureGate = request.documentationGate + ".signature";
+              const repliesBeforeHold = signatureReplies.length;
+              await writeFile(signatureGate + "-armed", "");
+              await select(opening.length);
+              await expect.poll(() => stat(signatureGate + "-held").then(() => true, () => false)).toBe(true);
+              await select(next.length);
+              await page.keyboard.insertText("2");
+              const changed = next + "2";
+              await expect.poll(state).toEqual({ ...before, source: changed + suffix,
+                selection: [changed.length, changed.length] });
+              await expect(active).toHaveText(parameters.second, { timeout: 8_000 });
+              await writeFile(signatureGate, "");
+              const firstColumn = request.character + "checkout(".length;
+              await expect.poll(() => signatureReplies.slice(repliesBeforeHold).find(reply =>
+                reply.position.line === request.line && reply.position.character === firstColumn
+              )?.result).toBeNull();
+              await expect(active).toHaveText(parameters.second);
+              expect(await state()).toEqual({ ...before, source: changed + suffix,
+                selection: [changed.length, changed.length] });
+              signature = { source: changed + suffix, caret: changed.length,
+                parameter: await active.textContent(), staleReplyRetired: true };
+            }
             expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
-            value = { before: before.source, typed, accepted, selectedDocumentation };
+            value = { before: before.source, typed, accepted, selectedDocumentation, signature };
           } catch (error) {
             if (request.layout) error.message += "\nCompletion wire " + JSON.stringify(completionWire.slice(-12));
             throw error;

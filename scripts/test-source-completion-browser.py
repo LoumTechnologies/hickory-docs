@@ -250,9 +250,12 @@ def completion_selection_fixtures(root, folder):
     return cases, servers, events
 
 
-def authored_completion_fixtures(root, folder, layout, *, ascii_only=False):
+def authored_completion_fixtures(root, folder, layout, *, ascii_only=False, call=False):
     cases, servers, events = completion_selection_fixtures(root, folder)
     case = cases["python"]
+    if call:
+        case["callParameters"] = {"first": "amount", "second": "currency", "typed": "11, "}
+        (folder / "routes.json").write_text(json.dumps(cases))
     output = case["path"]
     body = case["source"]
     # Only the Markdown owns these bytes. The engine opens an in-memory child.
@@ -315,6 +318,14 @@ def verify_routed_receipt(root, language, case, observed):
                                              "character": case["projectedCharacter"] + len(case["prefix"])}
                    for event in reached_member), reached_member
         assert not (root / output).exists()
+    if call := case.get("callParameters"):
+        signatures = [row for row in observed if row.get("route_signature") == language]
+        first = case["projectedCharacter"] + len("checkout(")
+        for active, column in enumerate((first, first + len(call["typed"]))):
+            assert any(event["activeParameter"] == active
+                       and event["position"] == {"line": case["projectedLine"], "character": column}
+                       and urllib.parse.urlsplit(event["uri"]).path.endswith("/" + case["projectedPath"])
+                       for event in signatures), signatures
     if project := case.get("projectPath"):
         assert (root / project).read_bytes() == case["projectSource"].encode()
     return opened
@@ -989,8 +1000,11 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        authored_layout = next((layout for layout in ("nested", "assembled", "contributor")
-                                if f"--{layout}-completion" in sys.argv), None)
+        contributor_call = "--contributor-signature" in sys.argv
+        authored_layout = "contributor" if contributor_call else next(
+            (layout for layout in ("nested", "assembled", "contributor")
+             if f"--{layout}-completion" in sys.argv), None,
+        )
         browser_selection = bool(authored_layout) or "--browser-completion-selection" in sys.argv
         rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)
         mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
@@ -1019,7 +1033,7 @@ def main():
         events = None
         if authored_layout:
             cases, servers, events = authored_completion_fixtures(root, folder, authored_layout,
-                                                               ascii_only=android_routed)
+                                                               ascii_only=android_routed, call=contributor_call)
         elif mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:

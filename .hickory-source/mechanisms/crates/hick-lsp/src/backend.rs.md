@@ -4024,13 +4024,29 @@ impl LanguageServer for HickBackend {
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
-        let Some(result) = self
-            .positional("textDocument/signatureHelp", &uri, pos, None)
-            .await
-        else {
+        if !self.await_caret_projection(&uri).await {
             return Ok(None);
+        }
+        let method = "textDocument/signatureHelp";
+        // A copy in a separate Markdown input can lack its own virtual file.
+        // Ask its one exact editable projection before a Markdown inspection.
+        let result = if self.virtual_target(&uri, pos).await.is_none()
+            && let Some((revision, (output, language, caret))) =
+                self.contributor_caret_target(&uri, pos).await
+        {
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            let result = self.child_request_result(method, &output, &language, caret, None).await;
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            result.ok().flatten()
+        } else {
+            self.positional(method, &uri, pos, None).await
         };
-        Ok(serde_json::from_value(result).ok())
+        // Parameter offsets index the provider's signature label.
+        Ok(result.and_then(|result| serde_json::from_value(result).ok()))
     }
 
     async fn goto_type_definition(

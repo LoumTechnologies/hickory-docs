@@ -76,7 +76,36 @@ while True:
         result = {"capabilities": {
             "textDocumentSync": 1, "completionProvider": {"triggerCharacters": [trigger[-1]] if trigger else [],
                 "resolveProvider": bool(route.get("deferredDocumentation"))},
+            **({"signatureHelpProvider":{"triggerCharacters":["(", ","],
+                                        "retriggerCharacters":[","]}} if route.get("callParameters") else {}),
         }}
+    elif method == "textDocument/signatureHelp" and route and route.get("callParameters"):
+        uri, position = params["textDocument"]["uri"], params["position"]
+        source = documents.get(uri, "").split("\n")
+        row, column = position["line"], position["character"]
+        result = None
+        if row == route["line"] and row < len(source) and uri.endswith("/" + route["path"]):
+            before = source[row][:column]
+            if "book.checkout(" in before:
+                arguments = before.split("book.checkout(", 1)[1]
+                active = 1 if "," in arguments else 0
+                event({"route_signature": language, "uri": uri, "position": position, "activeParameter": active})
+                result = {"signatures":[{"label":"checkout(amount, currency)",
+                                         "parameters":[{"label":"amount"},{"label":"currency"}]}],
+                          "activeSignature":0,"activeParameter":active}
+                signature_gate = Path(gate + ".signature")
+                armed = signature_gate.with_suffix(".signature-armed")
+                if active == 0 and armed.exists():
+                    armed.unlink()
+                    def release_signature(identity=identity, result=result, signature_gate=signature_gate):
+                        signature_gate.with_suffix(".signature-held").touch()
+                        deadline = time.monotonic() + 10
+                        while not signature_gate.exists() and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        send({"jsonrpc": "2.0", "id": identity,
+                              "result": result if signature_gate.exists() else None})
+                    threading.Thread(target=release_signature, daemon=True).start()
+                    continue
     elif method == "textDocument/completion" and route is not None:
         result = routed_completion(params)
     elif method == "completionItem/resolve" and route is not None:

@@ -1463,7 +1463,12 @@ the surrounding tags, the other occurrence in prose and the saved source
 intact. The replay also checks that no output appears on disk. Use
 `--contributor-completion` to open the separate project entry first, then
 edit a copy fragment in its contributing Markdown file. Check both saved
-files and preserve literal `#` and `%` in the contributor's path.
+files and preserve literal `#` and `%` in the contributor's path. In the
+browser, `--contributor-signature` also types a call after completion.
+Check both active arguments in the mounted editor and their exact projected
+columns at the provider. Hold an earlier call hint while the contributor
+changes. The stale provider reply reaches the workspace but cannot replace
+the active argument.
 
 Use `--android-completion-selection` or `--android-rust-completion-selection`
 to replay deferred documentation. Physical arrow events select the held
@@ -1725,9 +1730,12 @@ def completion_selection_fixtures(root, folder):
     return cases, servers, events
 
 
-def authored_completion_fixtures(root, folder, layout, *, ascii_only=False):
+def authored_completion_fixtures(root, folder, layout, *, ascii_only=False, call=False):
     cases, servers, events = completion_selection_fixtures(root, folder)
     case = cases["python"]
+    if call:
+        case["callParameters"] = {"first": "amount", "second": "currency", "typed": "11, "}
+        (folder / "routes.json").write_text(json.dumps(cases))
     output = case["path"]
     body = case["source"]
     # Only the Markdown owns these bytes. The engine opens an in-memory child.
@@ -1790,6 +1798,14 @@ def verify_routed_receipt(root, language, case, observed):
                                              "character": case["projectedCharacter"] + len(case["prefix"])}
                    for event in reached_member), reached_member
         assert not (root / output).exists()
+    if call := case.get("callParameters"):
+        signatures = [row for row in observed if row.get("route_signature") == language]
+        first = case["projectedCharacter"] + len("checkout(")
+        for active, column in enumerate((first, first + len(call["typed"]))):
+            assert any(event["activeParameter"] == active
+                       and event["position"] == {"line": case["projectedLine"], "character": column}
+                       and urllib.parse.urlsplit(event["uri"]).path.endswith("/" + case["projectedPath"])
+                       for event in signatures), signatures
     if project := case.get("projectPath"):
         assert (root / project).read_bytes() == case["projectSource"].encode()
     return opened
@@ -2464,8 +2480,11 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        authored_layout = next((layout for layout in ("nested", "assembled", "contributor")
-                                if f"--{layout}-completion" in sys.argv), None)
+        contributor_call = "--contributor-signature" in sys.argv
+        authored_layout = "contributor" if contributor_call else next(
+            (layout for layout in ("nested", "assembled", "contributor")
+             if f"--{layout}-completion" in sys.argv), None,
+        )
         browser_selection = bool(authored_layout) or "--browser-completion-selection" in sys.argv
         rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)
         mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
@@ -2494,7 +2513,7 @@ def main():
         events = None
         if authored_layout:
             cases, servers, events = authored_completion_fixtures(root, folder, authored_layout,
-                                                               ascii_only=android_routed)
+                                                               ascii_only=android_routed, call=contributor_call)
         elif mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:

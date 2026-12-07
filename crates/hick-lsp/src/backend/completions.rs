@@ -504,7 +504,23 @@ impl HickBackend {
         targets.next().is_none().then_some(target)
     }
 
-    async fn await_completion_projection(&self, origin: &Url) -> bool {
+    pub(super) async fn contributor_caret_target(
+        &self,
+        origin: &Url,
+        caret: Position,
+    ) -> Option<(String, (Url, String, Position))> {
+        let (project, source_revision) = self.completion_project(origin).await?;
+        if !self.await_caret_projection(&project).await {
+            return None;
+        }
+        let revision = self.provider_source_revision().await;
+        let target = self
+            .contributed_completion_target(&project, origin, source_revision, caret)
+            .await?;
+        Some((revision, target))
+    }
+
+    pub(super) async fn await_caret_projection(&self, origin: &Url) -> bool {
         let (gate, hash) = {
             let documents = self.documents.read().await;
             let Some(entry) = documents.get(origin) else { return false; };
@@ -536,25 +552,18 @@ impl HickBackend {
     async fn provider_completion_with_programs(&self,params:CompletionParams,programs:Vec<u32>)->Result<Option<CompletionResponse>>{
         let source = params.text_document_position;
         let origin = source.text_document.uri;
-        if !self.await_completion_projection(&origin).await {
+        if !self.await_caret_projection(&origin).await {
             return Ok(None);
         }
-        let mut revision = self.provider_source_revision().await;
-        let mut target = self.virtual_target(&origin, source.position).await;
-        if target.is_none()
-            && let Some((project, source_revision)) = self.completion_project(&origin).await
-        {
-            if !self.await_completion_projection(&project).await {
+        let revision = self.provider_source_revision().await;
+        let (revision, (virtual_uri, language, position)) =
+            if let Some(target) = self.virtual_target(&origin, source.position).await {
+                (revision, target)
+            } else if let Some(target) = self.contributor_caret_target(&origin, source.position).await {
+                target
+            } else {
                 return Ok(None);
-            }
-            revision = self.provider_source_revision().await;
-            target = self
-                .contributed_completion_target(&project, &origin, source_revision, source.position)
-                .await;
-        }
-        let Some((virtual_uri, language, position)) = target else {
-            return Ok(None);
-        };
+            };
         let Some(root) = self.root_of(&virtual_uri).await else {
             return Ok(None);
         };

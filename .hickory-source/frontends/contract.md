@@ -6120,6 +6120,17 @@ output stayed virtual. The contributor case still needs mounted Windows
 coverage. See the receipts under `target/issue137-contributor-completion/`,
 `target/issue137-compose-contributor/` and `target/issue137-qt-contributor/`.
 
+Signature help follows that same exact contributor projection. In both
+Chromium editor variants at both entry points, the replay continued from
+completion into `book.checkout(`. Python received the call at line 2,
+column 23 and the second argument at column 27. The popup highlighted
+`amount` and then `currency`. Editing the second argument while an older
+first-argument answer was held left `currency` active at UTF-16 offset 146.
+The workspace returned an empty result for the obsolete request. The
+editor retained its focus and viewport, both saved Markdown files stayed
+exact, and the Python output stayed virtual. These are controlled provider
+replays under `target/issue137-contributor-signature/`.
+
 On API 36, both Android editors replayed the nested and assembled cases
 with an ASCII heading. Tab and Redo landed at UTF-16 offsets 186 and 156.
 Undo restored `book.pr` at offsets 178 and 148. The selected popup pixels
