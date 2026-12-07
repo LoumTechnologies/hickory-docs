@@ -4274,6 +4274,17 @@ editor keep their exact frames when the diagnostic opens. Chromium
 dispatches touch events for this replay. Both fixture files keep their
 original saved bytes.
 
+CodeMirror and the Rust-backed browser use the same language rules to
+pair brackets and quotes. With CodeMirror, the main browser and Simple
+Browser replays opened `result = call` in a CRLF Python file. The caret
+advanced from 19 to 20 inside `call()`, typing `x)` left `call(x)` at 22,
+and Backspace removed a second empty pair. Undo and Redo replayed that
+deletion. In a Python fence, a backward selection from 43 to 38 wrapped
+as `[price]` and stayed backward from 44 to 39. The saved bytes of both
+files stayed unchanged. In the Agent composer, pasting `[` inserted one
+character, while typing `[` at the same caret inserted `[]` with the caret
+between them. Neither action submitted the draft.
+
 The Rust-backed Simple Browser uses the source language's pairing and
 Smart Enter rules for native text input. It pairs supported brackets and
 quotes in code, wraps a selected span, skips a tracked closer, and removes

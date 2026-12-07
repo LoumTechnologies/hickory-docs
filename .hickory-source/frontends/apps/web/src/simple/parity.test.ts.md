@@ -19,6 +19,11 @@ The saved-result witness supplies the text from an adjacent output fence to the
 shared cell view while the server cell model is absent. It reads the result in
 the existing terminal and checks that the panel reports no run status.
 
+The paired-input witness uses the actual input handler of the mounted
+CodeMirror fallback. It checks authored CRLF bytes, backward selection,
+single-step history, and native Backspace. A separate case distinguishes
+the typed opener from clipboard or composition transactions.
+
 <ui:copy id="simple-c6aff51ad5-0">
 // Contract: .hickory-source/frontends/contract.md
 import { createElement, Fragment } from "react";
@@ -32,7 +37,7 @@ import { parseHickDoc, proseFences } from "../editor/hickDoc";
 vi.mock("@xyflow/react/dist/style.css?inline", async () => ({ default: new TextDecoder().decode((await import("node:fs")).readFileSync("node_modules/@xyflow/react/dist/style.css")) }));
 import * as hickParser from "../editor/hickLang";
 import { render, waitFor, act, fireEvent } from "@testing-library/react";
-import { lineCommentMarker, smartEnter } from "./SmartEnter";
+import { lineCommentMarker, smartEnter, sourceDelimiterPairs, sourcePairProposal } from "./SmartEnter";
 import enterCases from "../../../simple-contract/enter-cases.json";
 import { EditorView } from "@codemirror/view";
 import { EditorSelection, EditorState } from "@codemirror/state";
@@ -301,6 +306,70 @@ describe("shared frontend layout contract", () => {
     const line = "x".repeat(4097) + " {";
     expect(smartEnter(line, line.length, line.length, "x.js", "    ", "smart").text).toBe("\n");
   });
+  function typeAtCaret(view: EditorView, text: string, userEvent = "input.type") {
+    const { state } = view;
+    const { from, to } = state.selection.main;
+    return state.facet(EditorView.inputHandler).some(handler =>
+      handler(view, from, to, text, () => state.update(state.replaceSelection(text), { userEvent })));
+  }
+
+  it("pairs code in the mounted CodeMirror fallback with exact authored bytes and history", () => {
+    const source = "Notes 🧪\r\n```python\r\ncall(price)\r\n```\r\n";
+    const buffer = new Buffer({ path: "notes.md", name: "notes.md", dir: false }, source, "hash", () => {});
+    const screen = render(createElement(Document, { buffer }));
+    try {
+      const view = EditorView.findFromDOM(screen.container.querySelector(".cm-editor")!)!;
+      const start = view.state.doc.toString().indexOf("price");
+      act(() => view.dispatch({ selection: EditorSelection.single(start + 5, start) }));
+      act(() => { expect(typeAtCaret(view, "[")).toBe(true); });
+      expect(buffer.text).toBe(source.replace("price", "[price]"));
+      expect(view.state.selection.main.eq(EditorSelection.range(start + 6, start + 1))).toBe(true);
+      act(() => { expect(undo(view)).toBe(true); });
+      expect(buffer.text).toBe(source);
+      expect(view.state.selection.main.eq(EditorSelection.range(start + 5, start))).toBe(true);
+      act(() => { expect(redo(view)).toBe(true); });
+      expect(buffer.text).toBe(source.replace("price", "[price]"));
+      act(() => view.dispatch({ selection: EditorSelection.single(start + 6) }));
+      act(() => { expect(typeAtCaret(view, "(")).toBe(true); });
+      expect(buffer.text).toBe(source.replace("price", "[price()]"));
+      fireEvent.keyDown(view.contentDOM, { key: "Backspace", code: "Backspace" });
+      expect(buffer.text).toBe(source.replace("price", "[price]"));
+      expect(view.state.selection.main.head).toBe(start + 6);
+    } finally { screen.unmount(); }
+  });
+
+  it("skips only surviving tracked closers and leaves paste and marked input literal", () => {
+    const view = new EditorView({ doc: "call", parent: document.body,
+      selection: { anchor: 4 }, extensions: [sourceDelimiterPairs(() => "sample.py")] });
+    try {
+      expect(typeAtCaret(view, "(", "input.paste")).toBe(false);
+      expect(typeAtCaret(view, "(", "input.type.compose")).toBe(false);
+      expect(typeAtCaret(view, "(")).toBe(true);
+      view.dispatch({ changes: { from: 5, insert: "a" }, selection: { anchor: 6 }, userEvent: "input.type" });
+      expect(typeAtCaret(view, ")")).toBe(true);
+      expect(view.state.doc.toString()).toBe("call(a)");
+      expect(view.state.selection.main.head).toBe(7);
+
+      expect(typeAtCaret(view, "(")).toBe(true);
+      view.dispatch({ changes: { from: 8, to: 9, insert: "]" }, selection: { anchor: 8 } });
+      view.dispatch({ changes: { from: 8, to: 9, insert: ")" }, selection: { anchor: 8 } });
+      expect(typeAtCaret(view, ")")).toBe(false);
+      expect(view.state.doc.toString()).toBe("call(a)()");
+    } finally { view.destroy(); }
+  });
+
+  it("keeps code delimiters out of prose, region markers and mixed selections", () => {
+    const source = "Notes\r\n<h:file path=\"sample.py\">\r\ncall\r\n</h:file>";
+    const body = source.indexOf("call");
+    expect(sourcePairProposal(source, "draft.md", 0, 0, "[", [])).toBeUndefined();
+    expect(sourcePairProposal(source, "draft.md", body + 4, source.length, "[", [])).toBeUndefined();
+    expect(sourcePairProposal(source, "draft.md", source.lastIndexOf("</"), source.lastIndexOf("</"), "(", [])).toBeUndefined();
+    expect(sourcePairProposal(source, "draft.md", body + 4, body + 4, "(", [])?.change?.insert).toBe("()");
+    expect(sourcePairProposal("# note", "sample.py", 6, 6, "'", [])).toBeUndefined();
+    expect(sourcePairProposal("😀", "sample.py", 1, 1, "(", [])).toBeUndefined();
+    expect(sourcePairProposal("call\r\n", "sample.py", 5, 5, "(", [])).toBeUndefined();
+  });
+
   it("allows line comments only in languages and regions that support them", () => {
     expect(lineCommentMarker("{}", 0, 0, "settings.json")).toBeUndefined();
     expect(lineCommentMarker("{}", 0, 0, "settings.jsonc")).toBe("//");

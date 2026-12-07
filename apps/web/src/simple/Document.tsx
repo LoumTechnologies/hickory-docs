@@ -277,7 +277,7 @@ type DesktopSourceBridge = {
   presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
-  requestSourceCommand?(id: string, command: EverydayCommand): void;
+  requestSourceCommand?(id: string, command: EverydayCommand | "toggleLineComment"): void;
   applySelectionCommand?(id: string, revision: number, ticket: number, anchor: number, caret: number,
     done: (epoch: number | false) => void): void;
   closePane(id: string): void;
@@ -2854,10 +2854,7 @@ function RustDelimiters({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
 type RustInputPlanner = NonNullable<Parameters<RustSurface["setInputPlanner"]>[0]>;
 type RustInputChange = Parameters<RustInputPlanner>[0];
 type RustNativeSelection = Parameters<RustInputPlanner>[1];
-type RustPair = { open: number; close: number; opening: string; closing: string };
-const rustOpeningPairs = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
-
-function pairsAfterChange(pairs: RustPair[], { at, removed, inserted }: RustInputChange) {
+function pairsAfterChange(pairs: SourcePair[], { at, removed, inserted }: RustInputChange) {
   const end = at + removed.length, delta = inserted.length - removed.length;
   return pairs.flatMap(pair => {
     if (pair.open >= at && pair.open < end || pair.close >= at && pair.close < end) return [];
@@ -2867,14 +2864,14 @@ function pairsAfterChange(pairs: RustPair[], { at, removed, inserted }: RustInpu
 }
 
 function rustInputPlanner(buffer: Buffer, pane: RustPane, unit: string): RustInputPlanner {
-  let pairs: RustPair[] = [], revision = buffer.sourceRevision, path = buffer.file.path;
+  let pairs: SourcePair[] = [], revision = buffer.sourceRevision, path = buffer.file.path;
   return (native, before, after, kind) => {
     const { text, file } = buffer;
     if (currentRustSource(buffer) !== pane || buffer.readonly || pane.surface.isComposing()) return;
     if (revision !== buffer.sourceRevision || file.path !== path) pairs = [];
     const { at, removed, inserted } = native;
     const point = (offset: number): RustNativeSelection => ({ start: offset, end: offset, direction: "none" });
-    const prepare = (change: RustInputChange | null, selection: RustNativeSelection, add?: RustPair, skip?: RustPair) => {
+    const prepare = (change: RustInputChange | null, selection: RustNativeSelection, add?: SourcePair, skip?: SourcePair) => {
       const expected = change ? pairsAfterChange(pairs, change) : pairs.filter(pair => pair !== skip);
       if (add) expected.push(add);
       return { change, selection, isolate: change !== native, applied: (committed: readonly RustInputChange[]) => {
@@ -2894,33 +2891,16 @@ function rustInputPlanner(buffer: Buffer, pane: RustPane, unit: string): RustInp
         return prepare({ at, removed: text.slice(at, plan.to), inserted: plan.text }, point(plan.caret));
       }
     }
-    if (kind === "deleteContentBackward" && before.start === before.end && !inserted) {
-      const pair = pairs.find(item => item.open === at && item.close === at + removed.length &&
-        removed === item.opening && text[item.close] === item.closing);
-      if (pair) return prepare({ at, removed: pair.opening + pair.closing, inserted: "" }, point(at));
-    }
-    if (kind === "insertText" && inserted.length === 1) {
-      const quote = inserted === "'" || inserted === '"';
-      // An odd run of backslashes escapes this quote. Insert it before the
-      // tracked closer and let the next unescaped quote skip that closer.
-      let escapeStart = at;
-      while (quote && text[escapeStart - 1] === "\\") escapeStart--;
-      const skip = !removed && (at - escapeStart) % 2 === 0 &&
-        pairs.find(pair => pair.close === at && pair.closing === inserted && text[at] === inserted);
-      if (skip) return prepare(null, point(at + 1), undefined, skip);
-      // Check lexical context only for characters that might open a pair.
-      const closing = rustOpeningPairs.get(inserted);
-      if (closing || quote) {
-        const language = typingLanguage(text, at, file.path);
-        const end = at + removed.length, suffix = text[end] ?? "";
-        const quoteAllowed = quote && language?.quotes.includes(inserted) &&
-          (removed ? !removed.includes(inserted) && !/[\r\n]/.test(removed) : !/[\p{ID_Continue}\\]/u.test(text[at - 1] ?? ""));
-        if (language && (closing || quoteAllowed) && (removed || !suffix || /[\s)\]}:,;]/.test(suffix))) {
-          const close = closing ?? inserted;
-          const open = { open: at, close: end + 1, opening: inserted, closing: close };
-          const selection = removed ? { start: at + 1, end: end + 1, direction: before.direction } : point(at + 1);
-          return prepare({ at, removed, inserted: inserted + removed + close }, selection, open);
-        }
+    const exact = at === before.start && at + removed.length === before.end;
+    const backward = kind === "deleteContentBackward" && !inserted && before.start === before.end &&
+      removed.length === 1 && at + 1 === before.start;
+    if (backward || exact && kind === "insertText" && inserted.length === 1) {
+      const pair = sourcePairProposal(text, file.path, before.start, before.end, backward ? null : inserted, pairs);
+      if (pair) {
+        const { start, end } = pair.selection;
+        const change = pair.change;
+        return prepare(change && { at: change.from, removed: text.slice(change.from, change.to), inserted: change.insert },
+          start === end ? point(start) : { start, end, direction: before.direction }, pair.add, pair.skip);
       }
     }
     if (pairs.length) return prepare(native, after);
@@ -3718,7 +3698,7 @@ function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane:
 import { createPortal } from "react-dom";
 import type { TablePanelProps } from "../components/TablePanel";
 import { tableOpeningWithFormats } from "../lib/tableFormats";
-import { smartEnter, enterMode, lineCommentMarker, typingLanguage } from "./SmartEnter";
+import { smartEnter, enterMode, lineCommentMarker, sourceDelimiterPairs, sourcePairProposal, type SourcePair } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
 import { ChangeSet, Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Text, Transaction } from "@codemirror/state";
 import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
@@ -4281,7 +4261,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     if (!cached) {
       const language = new Compartment(), prose = new Compartment(), completion=new Compartment(), address=new Compartment(), permission=new Compartment();
       const view = new EditorView({ dispatchTransactions:dispatchSourceSnippetTransactions,state: EditorState.create({ doc: buffer.text, ...(buffer.recoveryView?{selection:EditorSelection.single(editorOffsetIn(buffer.text,buffer.recoveryView.selection.anchor),editorOffsetIn(buffer.text,buffer.recoveryView.selection.head))}:{}), extensions: [
-        sourceText(buffer.text), specificationField, specificationNumbers, specificationPaint, history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
+        sourceText(buffer.text), sourceDelimiterPairs(() => buffer.file.path), specificationField, specificationNumbers, specificationPaint, history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
           const line = breakpointLine(editor.state, editor.state.doc.lineAt(block.from).number - 1);
           if (line === null) return false;
           event.preventDefault(); editors.get(buffer)?.toggleBreakpoint?.(line); return true;

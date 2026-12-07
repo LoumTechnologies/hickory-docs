@@ -1,3 +1,7 @@
+import { EditorSelection, MapMode, Prec, StateEffect, StateField } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { isolateHistory } from "@codemirror/commands";
+import { readParallelSourceSnippet, readSourceSnippet } from "./SourceSnippets";
 import registry from "../../../simple-contract/enter-rules.json";
 export type EnterMode = "smart" | "copy" | "none";
 export type EnterPlan = { from: number; to: number; text: string; caret: number };
@@ -166,19 +170,21 @@ class EditingRegion {
 
 // Read a bounded prefix for pairing. An incomplete literal or comment owns
 // its characters, and unsupported formats keep ordinary native typing.
-export function typingLanguage(source: string, at: number, path: string) {
+function typingLanguage(source: string, at: number, end: number, path: string) {
   if (at > registry.maxContext) return;
+  const lineStart = at === 0 ? 0 : source.lastIndexOf("\n", at - 1) + 1;
+  const lineEnd = source.indexOf("\n", at);
+  const rowEnd = lineEnd < 0 ? source.length : lineEnd;
+  if (end > rowEnd || rowEnd - lineStart > registry.maxLine || /[\r\n]/.test(source.slice(at, end))) return;
   const region = new EditingRegion(path);
-  const rows = source.slice(0, at).split("\n");
-  for (const [index, raw] of rows.entries()) {
-    const row = raw.replace(/\r$/, "");
+  for (const row of source.slice(0, lineStart).split("\n")) {
     if (row.length > registry.maxLine) return;
-    if (region.enter(row)) {
-      if (index === rows.length - 1) return;
-    } else if (region.profile) region.scanner.clean(row, region.profile);
+    if (!region.enter(row)) region.profile && region.scanner.clean(row, region.profile);
   }
-  if (!region.profile || region.scanner.block || region.scanner.quoted || region.scanner.commented) return;
-  return { quotes: region.profile.id === "rust" ? region.profile.quotes.replace("'", "") : region.profile.quotes };
+  if (region.enter(source.slice(lineStart, rowEnd)) || !region.profile) return;
+  region.scanner.clean(source.slice(lineStart, at), region.profile);
+  if (region.scanner.block || region.scanner.quoted || region.scanner.commented) return;
+  return region.profile.id === "rust" ? region.profile.quotes.replace("'", "") : region.profile.quotes;
 }
 
 // Check each affected row in a single pass. One Toggle Line Comment command
@@ -232,4 +238,113 @@ export function smartEnter(source: string, from: number, to: number, path: strin
     return { from, to: to + whitespace, text, caret: from + eol.length + (openingHere ? result.indent.length : top.indent.length) };
   }
   return fallback(result.indent);
+}
+
+export type SourcePair = { open: number; close: number; opening: string; closing: string };
+type SourcePairPlan = {
+  change: { from: number; to: number; insert: string } | null;
+  selection: { start: number; end: number };
+  add?: SourcePair;
+  skip?: SourcePair;
+};
+const openingPairs = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
+const isQuote = (key: string) => key === "'" || key === '"';
+
+function sourcePairBoundary(source: string, offset: number) {
+  if (!Number.isInteger(offset) || offset < 0 || offset > source.length) return false;
+  const previous = source.charCodeAt(offset - 1), next = source.charCodeAt(offset);
+  return !(previous === 13 && next === 10 ||
+    previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff);
+}
+
+export function sourcePairProposal(source: string, path: string, from: number, to: number, typed: string | null,
+  pairs: readonly SourcePair[]): SourcePairPlan | undefined {
+  if (from > to || !sourcePairBoundary(source, from) || !sourcePairBoundary(source, to)) return;
+  const point = (offset: number) => ({ start: offset, end: offset });
+  const live = (pair: SourcePair) => source[pair.open] === pair.opening && source[pair.close] === pair.closing;
+  if (typed === null) {
+    const remove = from === to && pairs.find(pair => pair.open === from - 1 && pair.close === from && live(pair));
+    if (remove) return { change: { from: remove.open, to: remove.close + 1, insert: "" }, selection: point(remove.open) };
+    return;
+  }
+  const quote = isQuote(typed);
+  let escapeStart = from;
+  while (quote && source[escapeStart - 1] === "\\") escapeStart--;
+  const skip = from === to && (from - escapeStart) % 2 === 0 &&
+    pairs.find(pair => pair.close === from && pair.closing === typed && live(pair));
+  if (skip) return { change: null, selection: point(from + 1), skip };
+  const close = openingPairs.get(typed) ?? (quote ? typed : undefined);
+  if (!close) return;
+  const quotes = typingLanguage(source, from, to, path);
+  if (quotes === undefined) return;
+  const selected = source.slice(from, to), suffix = source[to] ?? "";
+  const prefix = source.slice(Math.max(0, from - 2), from);
+  if (quote && (!quotes.includes(typed) || (selected ? selected.includes(typed) : /[\p{ID_Continue}\\]$/u.test(prefix)))) return;
+  if (!selected && suffix && !/[\s)\]}:,;]/.test(suffix)) return;
+  return {
+    change: { from, to, insert: typed + selected + close },
+    selection: { start: from + 1, end: to + 1 },
+    add: { open: from, close: to + 1, opening: typed, closing: close },
+  };
+}
+
+type EditorPair = SourcePair & { path: string };
+const addPair = StateEffect.define<EditorPair>();
+const consumePair = StateEffect.define<SourcePair>();
+const editorPairs = StateField.define<readonly EditorPair[]>({
+  create: () => [],
+  update(pairs, transaction) {
+    if (!pairs.length && !transaction.effects.some(effect => effect.is(addPair))) return pairs;
+    const consumed = transaction.effects.find(effect => effect.is(consumePair))?.value;
+    const next = pairs.flatMap(pair => {
+      if (pair === consumed) return [];
+      const open = transaction.changes.mapPos(pair.open, 1, MapMode.TrackAfter);
+      const close = transaction.changes.mapPos(pair.close, 1, MapMode.TrackAfter);
+      return open === null || close === null ? [] : [{ ...pair, open, close }];
+    });
+    for (const effect of transaction.effects) {
+      if (!effect.is(addPair) || !transaction.docChanged) continue;
+      const pair = effect.value;
+      if (pair.close < transaction.newDoc.length && transaction.newDoc.sliceString(pair.open, pair.open + 1) === pair.opening &&
+          transaction.newDoc.sliceString(pair.close, pair.close + 1) === pair.closing) next.push(pair);
+    }
+    return next.slice(-256);
+  },
+});
+
+export function sourceDelimiterPairs(path: () => string) {
+  function apply(view: EditorView, typed: string | null) {
+    const { state } = view;
+    if (state.readOnly || !state.facet(EditorView.editable) || state.selection.ranges.length !== 1 ||
+        view.compositionStarted || readSourceSnippet(view) || readParallelSourceSnippet(state)) return false;
+    const { from, to, anchor, head } = state.selection.main;
+    const line = state.doc.lineAt(from);
+    if (from > registry.maxContext || to > line.to || line.length > registry.maxLine) return false;
+    const address = path(), pairs = state.field(editorPairs).filter(pair => pair.path === address);
+    if (typed === null && !pairs.length) return false;
+    const plan = sourcePairProposal(state.doc.sliceString(0, line.to), address, from, to, typed, pairs);
+    if (!plan) return false;
+    const { start, end } = plan.selection;
+    const selection = anchor > head ? EditorSelection.single(end, start) : EditorSelection.single(start, end);
+    view.dispatch({
+      changes: plan.change ?? undefined,
+      selection,
+      effects: plan.add ? addPair.of({ ...plan.add, path: address }) : plan.skip ? consumePair.of(plan.skip) : [],
+      annotations: isolateHistory.of("full"),
+      userEvent: plan.change ? typed === null ? "delete.backward" : "input.type" : "select",
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  return [
+    editorPairs,
+    Prec.low(EditorView.inputHandler.of((view, from, to, text, insert) => {
+      if (text.length !== 1 || !isQuote(text) && !openingPairs.has(text) && !")]}".includes(text) ||
+          from !== view.state.selection.main.from || to !== view.state.selection.main.to) return false;
+      const input = insert();
+      return input.isUserEvent("input.type") && !input.isUserEvent("input.type.compose") && apply(view, text);
+    })),
+    Prec.high(keymap.of([{ key: "Backspace", run: view => apply(view, null) }])),
+  ];
 }
