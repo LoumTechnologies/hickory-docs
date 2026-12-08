@@ -31,12 +31,21 @@ The Rust editor replay reads the mounted source field and its viewport. It
 repeats the action after Undo and types into the same draft while the review
 is open. The old review must refuse Apply and leave that newer draft intact.
 
+The Android emulator replay opens the production Edit menu, enters the draft
+through the mounted editor and checks the review, Apply and workspace history.
+The host compares the editor's reported text and saved bytes and compiles the
+actual organized draft. The Android review is modal, so this replay observes
+caret position and editor bounds after dismissal.
+The controller replay can advance the draft behind that modal review. It
+checks stale-source refusal with the same genuine provider proposal.
+
 ## Keep the fixture and compiler outside the user's source
 
 <ui:copy id="provider-refactor-host-driver">
 #!/usr/bin/env python3
 """Genuine edits-only TypeScript refactoring through one simple host."""
 import argparse,importlib.util,json,os,re,socket,subprocess,tempfile,time,xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 # The new-file refactoring is a namespace proposal. Its explicit Save and both
@@ -109,14 +118,16 @@ def rust_import_organization(driver, root, artifacts):
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
- parser.add_argument('host',choices=['browser','apple','android'])
+ parser.add_argument('host',choices=['browser','apple','android','android-mounted'])
  parser.add_argument('--skip-build',action='store_true')
  parser.add_argument('--organize-imports-only',action='store_true')
  parser.add_argument('--browser-root',action='store_true')
  parser.add_argument('--rust-editor',action='store_true')
  args=parser.parse_args()
- if args.rust_editor and (args.host!='browser' or not args.organize_imports_only):
-  parser.error('--rust-editor requires browser --organize-imports-only')
+ if args.host=='android-mounted' and not args.organize_imports_only:
+  parser.error('android-mounted requires --organize-imports-only')
+ if args.rust_editor and (args.host not in ('browser','android-mounted') or not args.organize_imports_only):
+  parser.error('--rust-editor requires browser or android-mounted with --organize-imports-only')
  cases=[IMPORT_ORGANIZATION] if args.organize_imports_only else CASES
  tools=Path(os.environ.get('HICKORY_REFACTOR_TOOLS', ROOT/'target/refactor-provider/node_modules')).resolve()
  server=tools/'typescript-language-server/lib/cli.mjs';compiler=tools/'typescript/lib/tsc.js'
@@ -132,7 +143,8 @@ def main():
   env={**os.environ,'HICKORY_STATE_DIR':str(folder/'state')}
   with socket.socket() as reservation:reservation.bind(('127.0.0.1',0));port=reservation.getsockname()[1]
   engine_path=os.environ.get('HICKORY_SIMPLE_TEST_ENGINE', str(ROOT/'target/source-edit-focus/debug/examples/engine_client'))
-  engine=fixture.start([engine_path,str(root),'window',f'http://127.0.0.1:{port}'],env=env);processes.append(engine)
+  browser_origin=[] if args.host=='android-mounted' else [f'http://127.0.0.1:{port}']
+  engine=fixture.start([engine_path,str(root),'window',*browser_origin],env=env);processes.append(engine)
   try:
    origin=fixture.origin(engine)
    if args.host=='browser':
@@ -155,6 +167,14 @@ def main():
      driver.act('change-close');assert driver.act('construction-source',path=path)==changed;assert driver.act('editor-is-retained',path=path) and driver.act('editor-size',path=path)==size
      if case.get('created'):
       driver.act('open',path=case['created']);(artifacts/case['created']).write_text(driver.act('construction-source',path=case['created']))
+   elif args.host=='android-mounted':
+    spec=importlib.util.spec_from_file_location('source_completion', ROOT/'scripts/test-source-completion-browser.py')
+    android=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(android)
+    case=IMPORT_ORGANIZATION
+    source=android.android_routed_acceptance(root, {}, None, lambda: nullcontext(origin),
+      rust=args.rust_editor, organize_case=case)
+    (artifacts/case['path']).write_text(source, encoding='utf-8')
    else:
     env.update(HICKORY_REFACTOR_ORIGIN=origin,HICKORY_REFACTOR_WORKSPACE=str(root),HICKORY_REFACTOR_ARTIFACTS=str(artifacts));name='testGenuineExtractAndGenerationKeepDirtyEditorAndHistory' if args.host=='apple' else 'genuineExtractAndGenerationKeepDirtyEditorAndHistory';report=folder/'native.xml'
     if args.host=='apple':
@@ -264,6 +284,28 @@ class ProviderRefactorTest {
   try{for(i in 0 until cases.length()){
    val item=cases.getJSONObject(i);val path=item.getString("path");val source=item.getString("source");val selected=item.getString("selection");val title=item.getString("title");val b=w.loadBuffer(tree.first{it.path==path});w.show(path);val state=b.state;val scroll=b.sourceScroll;b.state.edit{replace(length,length,"// retained dirty\n")};b.advanceSourceRevision();val draft=b.text;assertEquals(source+"// retained dirty\n",draft);val start=draft.indexOf(selected);b.state.edit{selection=TextRange(start,start+selected.length)};val selection=b.state.selection
    val descriptors=commandDescriptors(javaClass.classLoader!!.getResourceAsStream("commands.json")!!.bufferedReader().use{it.readText()});val command=w.commands(descriptors).first{it.id==item.optString("command","symbol.actions")};assertNull(command.reason);command.run();withTimeout(30000){while(w.changes.choices.none{it.optString("title")==title}){w.changes.prepare(w);if(w.changes.choices.none{it.optString("title")==title})delay(50)}};w.changes.choose(w.changes.choices.indexOfFirst{it.optString("title")==title},w);if(item.has("resources"))assertNotNull(w.resourceChanges.notice,w.resourceChanges.review)else assertNotNull(w.changes.notice,w.changes.plan);assertEquals(draft,b.text);assertEquals(selection,b.state.selection);assertEquals(source,java.io.File(root,path).readText());if(item.has("created"))assertFalse(java.io.File(root,item.getString("created")).exists());if(item.has("resources"))w.resourceChanges.apply(w)else w.changes.apply(w);val changed=b.text;assertTrue(w.changes.notice,changed.contains(item.getString("expected")));assertTrue(changed.contains("// retained dirty"));java.io.File(artifacts,path).writeText(changed);w.changes.open("undo",w);if(item.has("resources")){withTimeout(30000){while(w.resourceChanges.review==null)delay(20)};w.resourceChanges.apply(w)};assertEquals(draft,b.text);if(item.has("created")){assertFalse(java.io.File(root,item.getString("created")).exists());assertEquals(source,java.io.File(root,path).readText())};w.changes.open("redo",w);if(item.has("resources")){withTimeout(30000){while(w.resourceChanges.review==null)delay(20)};w.resourceChanges.apply(w)};assertEquals(changed,b.text);w.changes.close(w);assertSame(state,b.state);assertSame(scroll,b.sourceScroll);if(!item.has("resources"))assertEquals(source,java.io.File(root,path).readText());if(item.has("created")){val created=item.getString("created");java.io.File(artifacts,created).writeText(w.buffers[created]?.text?:error("Created editor missing"))}
+   if (item.optString("command") == "symbol.organizeImports") {
+    w.changes.open("undo", w)
+    assertEquals(draft, b.text)
+    command.run()
+    withTimeout(30000) {
+     while(w.changes.choices.none { it.optString("title") == title }) {
+      w.changes.prepare(w)
+      if(w.changes.choices.none { it.optString("title") == title }) delay(50)
+     }
+    }
+    w.changes.choose(w.changes.choices.indexOfFirst { it.optString("title") == title }, w)
+    assertNotNull(w.changes.notice, w.changes.plan)
+    b.state.edit { replace(length, length, "!") }
+    b.advanceSourceRevision()
+    w.changes.apply(w)
+    assertTrue(w.changes.notice, w.changes.notice.contains("changed. Prepare again."))
+    assertEquals(draft + "!", b.text)
+    assertSame(state, b.state)
+    assertSame(scroll, b.sourceScroll)
+    assertArrayEquals(source.toByteArray(Charsets.UTF_8), java.io.File(root, path).readBytes())
+    w.changes.close(w)
+   }
   }}finally{w.buffers.values.forEach{it.language?.close()};scope.cancel()}
  }
 }

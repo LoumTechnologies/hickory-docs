@@ -8229,6 +8229,21 @@ HICKORY_RUST_EDITOR=1 QT_QPA_PLATFORM=xcb xvfb-run -a -s '-screen 0 1280x900x24'
   node scripts/test-simple-linux.mjs --native-organize-imports-only
 ```
 
+On an Android 36 x86-64 emulator, both the stock Compose and Rust-backed
+editors opened the provider action from Edit, displayed the before and after
+source, and sorted the same imports through Apply. Native key input appended
+the dirty comment before review. Workspace Undo and Redo restored the exact
+drafts, with line 5, column 1 and the editor bounds unchanged after each
+dialog closed. Both saved files stayed exact and both organized drafts passed
+strict TypeScript compilation. A separate stock Compose controller replay
+advanced the draft while the modal review was open, refused stale Apply, and
+kept the newer text in the same state object with the original saved bytes.
+
+Run `python3 scripts/test-provider-refactor-host.py android-mounted --organize-imports-only`
+against an owned emulator with a hardware keyboard and the stock APK. Add
+`--rust-editor` for the Rust-backed APK. Use the `android` host for the
+controller replay.
+
 ### Review the complete provider action family
 
 The shared action menu now reaches source cleanup and generation through the
