@@ -2063,9 +2063,15 @@ function sendNativeKeys(keys, { focusEditor = true } = {}) {
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+    Add-Type -Namespace HickoryReplay -Name Windows -MemberDefinition @'
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+'@
     $window = Get-Process -Id ${app.pid}
-    $shell = New-Object -ComObject WScript.Shell
-    if (!$shell.AppActivate($window.Id)) { throw 'The WinForms workspace did not take focus.' }
+    if ([HickoryReplay.Windows]::GetForegroundWindow() -ne $window.MainWindowHandle) {
+      $shell = New-Object -ComObject WScript.Shell
+      if (!$shell.AppActivate($window.Id)) { throw 'The WinForms workspace did not take focus.' }
+    }
     if (${focusEditor ? "$true" : "$false"}) {
       $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
       $name = [System.Windows.Automation.PropertyCondition]::new(
@@ -2075,7 +2081,7 @@ function sendNativeKeys(keys, { focusEditor = true } = {}) {
       $editor.SetFocus()
     }
     [System.Windows.Forms.SendKeys]::SendWait('${keys}')
-  `], { timeout: 20000 });
+  `], { timeout: 20000, windowsHide: true });
 }
 
 async function verifyCanceledOpen(page) {
@@ -2216,6 +2222,8 @@ and checks both saved Markdown files and the virtual output. Wait
 until the deferred reply actually reaches WebView2 before checking the
 selected native row. The committed punctuation must reach caret language
 services as typing so the child provider's trigger can start completion.
+The keyboard driver leaves an already active window alone. Verify Down
+through the native popup's selection event before waiting for documentation.
 The bridge must return the opened contributor's exact
 workspace URI in diagnostic publications. On failure, record both supported
 completion request shapes and the labels or error the browser received.
@@ -2306,7 +2314,7 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     "the project's projected Python document to open");
   await page.evaluate(async source => {
     const bridge = await window.hickoryWinFormsSource;
-    const trace = window.winContributor = { edits: [], views: [], packets: [], carets: [] };
+    const trace = window.winContributor = { edits: [], views: [], packets: [], carets: [], selections: [] };
     const open = bridge.openPane.bind(bridge);
     bridge.openPane = (id, text, ...args) => {
       if (text === source) trace.contributor = id;
@@ -2323,6 +2331,9 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
     bridge.caretLanguageChanged.connect((id, revision, sequence, caret, reason, typed) => {
       trace.carets.push({ id, revision, sequence, caret, reason, typed });
+    });
+    bridge.caretCompletionSelected.connect((id, revision, sequence, index) => {
+      trace.selections.push({ id, revision, sequence, index });
     });
   }, profile.source);
   await tree.getByTitle(profile.path, { exact: true }).click();
@@ -2377,9 +2388,14 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     const current = await offer();
     return current?.sequence > triggerOffer.sequence ? current.data.rows?.map(row => row.label) : null;
   }, { timeout: 15000 }).toEqual(labels);
+  const prefixOffer = await offer();
   key("{DOWN}");
+  await expect.poll(async () => (await trace()).selections.findLast(row => row.id === id)?.index).toBe(1);
+  assert.equal((await trace()).selections.at(-1).sequence, prefixOffer.sequence);
+  await expectState(typed, typedCaret);
   await eventually(() => stat(join(temp, "routed-release.held")).then(() => true, () => false), "held provider documentation");
   key("{DOWN 3}");
+  await expect.poll(async () => (await trace()).selections.findLast(row => row.id === id)?.index).toBe(labels.length - 1);
   const documentation = profile.deferredDocumentation[profile.label];
   await expect.poll(async () => (await offer())?.data.rows?.at(-1)?.info).toContain(documentation);
   const selected = await offer();
@@ -2409,7 +2425,7 @@ async function verifyNativeContributor(page, tree, profile, requests) {
           [System.Windows.Automation.AutomationElement]::NameProperty, 'Call signature')
         $signature = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
         if ($null -ne $signature -and !$signature.Current.IsOffscreen) { $signature.Current.HelpText }
-      `], { encoding: "utf8", timeout: 10000 }).trim();
+      `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim();
     }
     key(`{BACKSPACE ${profile.label.length}}checkout{(}`);
     const closer = await eventually(async () => {
@@ -2497,7 +2513,7 @@ try {
     } catch (error) {
       const native = await page.evaluate(() => {
         const trace = window.winContributor;
-        return trace && { carets: trace.carets.slice(-8),
+        return trace && { carets: trace.carets.slice(-8), selections: trace.selections.slice(-8),
           labels: trace.packets.slice(-8).map(packet => packet.data.rows?.map(row => row.label)) };
       }).catch(() => undefined);
       console.error("WinForms contributor diagnostics", JSON.stringify({
