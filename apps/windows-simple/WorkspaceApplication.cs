@@ -12,6 +12,7 @@ internal sealed class WorkspaceApplication : ApplicationContext
     private readonly string profile;
     private WorkspaceHost? host;
     private Task<CoreWebView2Environment>? environment;
+    private bool disposed;
 
     public WorkspaceApplication(WorkspaceLaunch launch)
     {
@@ -92,8 +93,9 @@ internal sealed class WorkspaceApplication : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !disposed)
         {
+            disposed = true;
             host?.Dispose();
             if (launch.Port == 0)
             {

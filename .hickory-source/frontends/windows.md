@@ -347,6 +347,10 @@ internal sealed class WorkspaceHost : IDisposable
 
 The application owns the workspace process. File → New Window starts a separate process at the native workspace chooser. A fixed port and per-workspace profile allow editor sessions to be recovered when reopening the workspace. The port-zero development option gets a temporary profile.
 
+The WinForms thread context and the caller's `using` scope can both dispose
+the application context. Close the workspace process and remove the temporary
+profile once. [WinForms thread cleanup](https://source.dot.net/System.Windows.Forms/System/Windows/Forms/Application.ThreadContext.cs.html)
+
 The mounted replay build passes its loopback debugger port through WebView2
 environment options for temporary local profiles. Elevated runners require
 the application API for this setting. Normal builds omit that test entry
@@ -367,6 +371,7 @@ internal sealed class WorkspaceApplication : ApplicationContext
     private readonly string profile;
     private WorkspaceHost? host;
     private Task<CoreWebView2Environment>? environment;
+    private bool disposed;
 
     public WorkspaceApplication(WorkspaceLaunch launch)
     {
@@ -447,8 +452,9 @@ internal sealed class WorkspaceApplication : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !disposed)
         {
+            disposed = true;
             host?.Dispose();
             if (launch.Port == 0)
             {
