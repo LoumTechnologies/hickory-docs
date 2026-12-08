@@ -16,6 +16,8 @@ The navigation option uses basedpyright for native definition and references
 and checks Back and Forward through the Windows editor.
 The quick-fix option uses clangd's actual diagnostic and exercises the native
 review admission check with current and obsolete drafts.
+The rename option uses basedpyright to apply and reject grouped reviews
+while both source panes are mounted.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -35,7 +37,7 @@ on:
       contributor_replay:
         description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences, routes, navigation, quick-fix]
+        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -148,7 +150,9 @@ jobs:
         shell: bash
         run: |
           HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
-          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences || "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ]]; then
+          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences ||
+                "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ||
+                "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == rename ]]; then
             provider=target/simple-windows/occurrence-provider
             mkdir -p "$provider"
             npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
@@ -158,6 +162,8 @@ jobs:
             node scripts/test-simple-windows.mjs --native-routed-completion-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ]]; then
             node scripts/test-simple-windows.mjs --native-navigation-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == rename ]]; then
+            node scripts/test-simple-windows.mjs --native-rename-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == quick-fix ]]; then
             clangd_path="$(command -v clangd || true)"
             if [[ -z "$clangd_path" ]]; then

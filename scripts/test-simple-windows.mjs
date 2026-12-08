@@ -30,9 +30,10 @@ const nativeContributor = nativeContributorSignature || nativeContributorOccurre
 const nativeRouted = process.argv.includes("--native-routed-completion-only");
 const nativeNavigation = process.argv.includes("--native-navigation-only");
 const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix;
+const nativeRename = process.argv.includes("--native-rename-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix].filter(Boolean).length <= 1,
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename].filter(Boolean).length <= 1,
   "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
@@ -42,6 +43,7 @@ const contributor = nativeContributorOccurrences ? await contributorOccurrenceFi
 const routed = nativeRouted ? routedCompletionFixtures() : null;
 const navigation = nativeNavigation ? await navigationFixture() : null;
 const quickFix = nativeQuickFix ? await quickFixFixture() : null;
+const rename = nativeRename ? await renameFixture() : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -484,21 +486,171 @@ async function revealNativeCaret(page, id, revision, caret) {
   }, { id, revision, caret });
 }
 
-async function navigationFixture() {
+async function configurePythonProvider() {
   const provider = process.env.HICKORY_SIMPLE_TEST_PYTHON_PROVIDER;
   assert.ok(provider && (await stat(provider)).isFile(),
     "Set HICKORY_SIMPLE_TEST_PYTHON_PROVIDER to the basedpyright entry point.");
+  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
+    servers: { python: { command: [process.execPath, resolve(provider), "--stdio"] } },
+  }));
+}
+
+async function navigationFixture() {
+  await configurePythonProvider();
   const origin = {
     path: "navigation.py",
     source: "from semantic_target import value\n" +
       Array.from({ length: 85 }, (_, index) => `# retained line ${index + 1}\n`).join("") + "print(value)\n",
   };
   const target = { path: "semantic_target.py", source: "prefix = 0; value = 42\n" };
-  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
-    servers: { python: { command: [process.execPath, resolve(provider), "--stdio"] } },
-  }));
   for (const file of [origin, target]) await writeFile(join(workspace, file.path), file.source);
   return { origin, target };
+}
+
+async function renameFixture() {
+  await configurePythonProvider();
+  const files = [
+    { path: "renamea.py", source: "value = 42\n" },
+    { path: "renameb.py", source: "from renamea import value\nprint(value)\n" },
+  ];
+  for (const file of files) await writeFile(join(workspace, file.path), file.source);
+  return files;
+}
+
+async function verifyNativeRename(page, tree, files) {
+  const host = ".simple-rust-source-host";
+  const dialog = page.getByRole("dialog", { name: "Workspace change preview" });
+  await expect(page.locator(host)).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const review = window.winRename = { batches: [] };
+    const apply = bridge.applyReviewedDraftGroup.bind(bridge);
+    bridge.applyReviewedDraftGroup = (text, done) => {
+      const batch = { drafts: JSON.parse(text) };
+      review.batches.push(batch);
+      const send = () => apply(text, accepted => {
+        batch.accepted = accepted;
+        done(accepted);
+      });
+      if (review.hold) review.release = send;
+      else send();
+    };
+  });
+  const batches = () => page.evaluate(() => window.winRename.batches);
+  const tab = file => page.getByRole("tab").filter({ hasText: file.path });
+  const [owner, peer] = files;
+  for (const file of files) {
+    await tree.getByTitle(file.path, { exact: true }).click();
+    await expect(tab(file)).toHaveAttribute("aria-selected", "true");
+  }
+  // Drop the declaration tab at the right edge of the existing group.
+  // Both native fields must stay mounted throughout admission.
+  await tab(owner).evaluate(element => {
+    const target = element.closest("section.group").querySelector('[role="tabpanel"]');
+    const dataTransfer = new DataTransfer();
+    element.closest(".tab").dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer }));
+    const bounds = target.getBoundingClientRect();
+    target.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer,
+      clientX: bounds.right - 1, clientY: bounds.top + bounds.height / 2 }));
+  });
+  await expect(page.locator(host)).toHaveCount(2);
+  const pane = file => page.locator("section.group").filter({ has: tab(file) }).locator(host);
+  const bounds = {};
+  const views = {};
+  for (const file of files) {
+    await expect(pane(file)).toBeVisible();
+    bounds[file.path] = await pane(file).boundingBox();
+    views[file.path] = await eventually(async () => {
+      const reading = await trace();
+      const opened = reading.opens.findLast(row => row.text === file.source);
+      return opened && reading.views.findLast(row => row.id === opened.id);
+    }, file.path + " mounted native viewport");
+  }
+  const view = async file => (await trace()).views.findLast(row => row.id === views[file.path].id);
+  const exact = (reading, file) => nativeSourceState(reading, views[file.path].id, file.source).source;
+  const expectDrafts = drafts => expect.poll(async () => {
+    const reading = await trace();
+    return files.map(file => exact(reading, file));
+  }).toEqual(drafts);
+  const editCommand = async name => {
+    await page.locator("nav").getByText("Edit", { exact: true }).click();
+    await page.getByRole("button", { name, exact: true }).click();
+  };
+  const close = async () => {
+    await dialog.getByRole("button", { name: "Close change preview" }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const applyButton = dialog.getByRole("button", { name: "Apply to source drafts" });
+  const focusAt = async (file, offset) => {
+    const { id, revision } = await view(file);
+    assert.equal(await revealNativeCaret(page, id, revision, offset), true);
+    await expect.poll(async () => {
+      const state = nativeSourceState(await trace(), id, file.source);
+      return { focus: state.focus, selection: state.selection };
+    }).toEqual({ focus: id, selection: [offset, offset] });
+  };
+  const originals = files.map(file => file.source);
+  const renamed = originals.map(source => source.replaceAll("value", "quantity"));
+  async function prepare(name) {
+    await tab(owner).click();
+    await focusAt(owner, 1);
+    await editCommand("Rename symbol");
+    await dialog.getByRole("textbox", { name: "New symbol name" }).fill(name);
+    await dialog.getByRole("button", { name: "Prepare rename" }).click();
+    await expect(applyButton).toBeVisible({ timeout: 20000 });
+    const choices = await dialog.getByRole("combobox", { name: "Preview source file" })
+      .locator("option").allTextContents();
+    assert.deepEqual(choices.sort(), files.map(file => file.path).sort());
+  }
+  async function history(direction, expected) {
+    await editCommand(direction + " workspace change");
+    await expect(dialog.getByRole("status")).toContainText(`Workspace ${direction.toLowerCase()} applied to 2 drafts`);
+    await expectDrafts(expected);
+    await close();
+  }
+  await prepare("quantity");
+  await applyButton.click();
+  await expect(dialog.getByRole("status")).toContainText("Applied 2 source drafts");
+  await expectDrafts(renamed);
+  const applied = (await batches()).at(-1);
+  assert.equal(applied.accepted, true);
+  assert.equal(applied.drafts.length, 2);
+  await close();
+  await history("Undo", originals);
+  await history("Redo", renamed);
+  await history("Undo", originals);
+  const refused = [];
+  for (const file of [peer, owner]) {
+    await prepare("retired");
+    await page.evaluate(() => { window.winRename.hold = true; window.winRename.release = null; });
+    await applyButton.click();
+    await eventually(() => page.evaluate(() => typeof window.winRename.release === "function"),
+      "held two-pane rename");
+    const offset = file.source.length;
+    await focusAt(file, offset);
+    sendNativeKeys(" ", { focusEditor: false });
+    const newer = files.map(entry => entry === file ? entry.source + " " : entry.source);
+    await expectDrafts(newer);
+    await page.evaluate(() => { window.winRename.hold = false; window.winRename.release(); });
+    await expect(dialog.getByRole("status")).toContainText("native source revision, selection or composition changed");
+    await expectDrafts(newer);
+    const rejected = (await batches()).at(-1);
+    assert.equal(rejected.drafts.length, 2);
+    assert.equal(rejected.accepted, false);
+    refused.push(file.path);
+    await close();
+    await focusAt(file, offset + 1);
+    sendNativeKeys("^z", { focusEditor: false });
+    await expectDrafts(originals);
+  }
+  for (const file of files) {
+    assert.deepEqual(await pane(file).boundingBox(), bounds[file.path]);
+    assert.ok((await readFile(join(workspace, file.path))).equals(Buffer.from(file.source)));
+  }
+  console.log("WinForms native rename receipt", JSON.stringify({
+    files: files.map(file => file.path), renamed, refused, bounds, savedBytesPreserved: true,
+  }));
 }
 
 async function quickFixFixture() {
@@ -995,6 +1147,8 @@ try {
     await verifyNativeNavigation(page, tree, navigation);
   } else if (quickFix) {
     await verifyNativeQuickFix(page, tree, quickFix);
+  } else if (rename) {
+    await verifyNativeRename(page, tree, rename);
   } else if (contributor) {
     const requests = [];
     try {
@@ -1037,7 +1191,7 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed || navigation || quickFix) {
+  if (contributor || routed || navigation || quickFix || rename) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
     { message: "The editor replay should leave a clean workspace." }).toBe(true);
