@@ -32,7 +32,8 @@ stand in for selecting the record whose source hash the execution must bind.
 Run `python3 scripts/test-simple-browser.py --draft-fence-debug-only` with
 debugpy in `target/thread-debug-env` to check the unsent path. It runs a fence,
 stops and steps on draft lines, then edits while paused. The mounted editor
-and recorded turns are checked after the old stop is retired.
+and recorded turns are checked after the old stop is retired. Use the
+browser driver's platform Undo shortcut to restore the draft.
 
 The focused `--conversation-history-only` flow organizes recorded turns through
 the real engine and sidebar. Favoriting a follow-up stars its original
@@ -1558,7 +1559,7 @@ def draft_fence_debug_acceptance(driver, folder, backend):
     eventually(lambda: driver.act("recorded-fence-position", path=path), None)
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("source-text-state", path=path)["source"] == "Edited: " + source
-    driver.act("source-text-type", path=path, key="Control+z")
+    driver.act("undo", path=path)
     assert driver.act("source-text-state", path=path)["source"] == source
     assert driver.act("recorded-fence-position", path=path) is None
     with urlopen(backend + "/api/docs/workspace/agent/turns", timeout=5) as response:

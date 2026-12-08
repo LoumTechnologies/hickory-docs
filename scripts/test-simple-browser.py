@@ -1347,7 +1347,7 @@ def draft_fence_debug_acceptance(driver, folder, backend):
     eventually(lambda: driver.act("recorded-fence-position", path=path), None)
     assert driver.act("editor-is-retained", path=path)
     assert driver.act("source-text-state", path=path)["source"] == "Edited: " + source
-    driver.act("source-text-type", path=path, key="Control+z")
+    driver.act("undo", path=path)
     assert driver.act("source-text-state", path=path)["source"] == source
     assert driver.act("recorded-fence-position", path=path) is None
     with urlopen(backend + "/api/docs/workspace/agent/turns", timeout=5) as response:

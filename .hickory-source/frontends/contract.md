@@ -1949,6 +1949,19 @@ SwiftUI gutter controls on a disposable iPhone simulator. Its terminals showed
 editor texts and frames survived dismissal, and the archived bytes stayed
 unchanged. See `target/apple-recorded-run-uikit.pfP9mH/`.
 
+With the rebuilt engine, the main browser replay ran and debugged the
+selected recorded user and assistant fences with debugpy. Their outputs
+were `42` and `53`. Breakpoints and Step stayed on the selected fence,
+and Watch returned `41` and `52`. Continue exited with code 0 and kept the
+recorded editors and archived bytes intact. In Simple Browser, the
+unsent composer fence ran to `69`, stopped and stepped on its authored
+lines, and retired the stop when the draft was edited. Native platform
+Undo restored the draft without restoring that stop or creating a turn.
+Both browser entry points also applied and undid reviewed patches from
+each recorded side with exact saved and archived bytes. See the
+`agent-*-fence-*-current.log` and `recorded-patch-*-browser-current.log`
+receipts under `target/issue137-compose-contributor/`.
+
 Patch review admission discovers canonical ordinary unified-diff targets,
 derives ordered edits from guarded preimages and checks the entire proposed
 transition before sealing. The proposal publisher still owns Apply. The
