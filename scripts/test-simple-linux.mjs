@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -22,6 +22,8 @@ const nativeSelection = process.argv.includes("--native-selection-only");
 const nativeComments = process.argv.includes("--native-comments-only");
 const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
 const nativeFences = process.argv.includes("--native-fence-completion-only");
+const nativeImports = process.argv.includes("--native-organize-imports-only");
+if (nativeImports) assert.ok(nativeEditor && !nativeRoom, "Import replay requires the standalone Rust editor.");
 if (nativeFences) assert.ok(nativeEditor && !nativeRoom, "Native fence checks require the standalone Rust editor.");
 if (nativeGrouped) assert.ok(nativeEditor && !nativeRoom, "Native grouped editing requires the standalone Rust editor.");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
@@ -44,7 +46,10 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = nativeGrouped ? groupedFile : profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
+const importCase = nativeImports ? JSON.parse((await run("python3", ["-c",
+  "import json, runpy; print(json.dumps(runpy.run_path('scripts/test-provider-refactor-host.py')['IMPORT_ORGANIZATION']))",
+])).stdout) : null;
+const file = nativeGrouped ? groupedFile : nativeImports ? importCase.path : profileOnly ? "Workload.md" : nativeRich ? "rich.md" : nativeLines ? "lines.py" : nativeSelection || nativeComments ? "plain.py" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
 const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
 const callSource = "note = '🧪'; total = combine(alpha, beta)\r\n";
@@ -79,6 +84,7 @@ if (dotnetProfile) {
     '<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>');
 }
 const fixture = nativeGrouped ? Buffer.from(groupedSource)
+  : nativeImports ? Buffer.from(importCase.source + "// viewport padding\n".repeat(100))
   : profileOnly ? Buffer.from(dotnetProfile ? managedDocument : profileSource) : nativeRich ? Buffer.from(richSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
   : nativeSelection ? Buffer.from(callSource)
@@ -88,6 +94,21 @@ const fixture = nativeGrouped ? Buffer.from(groupedSource)
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+let importCompiler;
+if (nativeImports) {
+  const tools = resolve(process.env.HICKORY_REFACTOR_TOOLS ?? "target/refactor-provider/node_modules");
+  for (const [name, version] of [["typescript-language-server", "6.1.0"], ["typescript", "6.0.3"]]) {
+    assert.equal(JSON.parse(await readFile(join(tools, name, "package.json"), "utf8")).version, version);
+  }
+  importCompiler = join(tools, "typescript/lib/tsc.js");
+  await writeFile(join(project, "library.ts"), "export const unused = 99;\nexport const useful = 41;\nexport const zebra = 42;\n");
+  await writeFile(join(project, "tsconfig.json"), '{"compilerOptions":{"strict":true,"target":"ES2022"}}');
+  await mkdir(join(project, "node_modules"));
+  await symlink(join(tools, "typescript"), join(project, "node_modules/typescript"), "dir");
+  await writeFile(join(project, ".hick-lsp.json"), JSON.stringify({
+    servers: { typescript: { command: [process.execPath, join(tools, "typescript-language-server/lib/cli.mjs"), "--stdio"] } },
+  }));
+}
 const fencedFiles = [];
 if (nativeFences) {
   const provider = process.env.HICKORY_SIMPLE_TEST_PYTHON_PROVIDER;
@@ -185,6 +206,150 @@ let browser;
 async function menu(page, group, action) {
   await page.locator("nav").getByText(group, { exact: true }).click();
   await page.getByRole("button", { name: action, exact: true }).click();
+}
+
+// Read accepted native transactions and native view signals independently of
+// the WebView's success notice. Padding makes a scroll reset observable.
+async function verifyNativeOrganizeImports(page) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible();
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const trace = window.nativeImports = { views: [], typing: [], batches: [], reviews: [] };
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.sourceEdited.connect((id, revision, from, to, insert) => trace.typing.push({ id, revision, from, to, insert }));
+    bridge.sourceBatchEdited.connect((id, revision, edits) => trace.batches.push({ id, revision, edits }));
+    const apply = bridge.applyReviewedDraft.bind(bridge);
+    bridge.applyReviewedDraft = (id, revision, anchor, caret, payload, done) =>
+      apply(id, revision, anchor, caret, payload, accepted => {
+        trace.reviews.push({ id, revision, anchor, caret, accepted });
+        done(accepted);
+      });
+  });
+  const bounds = await pane.boundingBox(), original = await pane.elementHandle();
+  const xdo = (...args) => run("xdotool", args, { timeout: 5000 });
+  const handle = (await xdo("search", "--onlyvisible", "--all", "--pid", String(app.pid),
+    "--name", "^Hickory Docs")).stdout.trim().split("\n")[0];
+  await xdo("windowfocus", "--sync", handle, "mousemove", "--window", handle,
+    String(Math.round(bounds.x + 40)), String(Math.round(bounds.y + 14)), "click", "1");
+  const trace = () => page.evaluate(() => window.nativeImports);
+  const { id } = await until(async () => (await trace()).views.at(-1), "native TypeScript view");
+  const viewAt = (revision, anchor, caret) => until(async () => {
+    const view = (await trace()).views.at(-1);
+    return view?.id === id && view.revision === revision && view.anchor === anchor && view.caret === caret && view;
+  }, `native import selection at revision ${revision}: ${anchor}, ${caret}`);
+  async function reveal(revision, anchor, caret) {
+    assert.ok(await page.evaluate(async args => new Promise(async done =>
+      (await window.hickoryQtSource).revealPane(...args, done)), [id, revision, anchor, caret, ""]));
+    return viewAt(revision, anchor, caret);
+  }
+  const saved = fixture.toString(), suffix = "// retained dirty";
+  const draft = saved + suffix;
+  const changed = draft.replace("import { zebra, unused, useful }", importCase.expected);
+  const anchor = saved.indexOf(importCase.selection), caret = anchor + importCase.selection.length;
+  function applyEdits(text, edits) {
+    return edits.slice().reverse().reduce((result, { from, to, insert }) =>
+      result.slice(0, from) + insert + result.slice(to), text);
+  }
+  async function typeAtEnd(revision, text, addition) {
+    await reveal(revision, text.length, text.length);
+    await xdo("type", "--clearmodifiers", addition);
+    const after = revision + addition.length;
+    await viewAt(after, text.length + addition.length, text.length + addition.length);
+    const edits = (await trace()).typing.filter(edit => edit.id === id && edit.revision >= revision);
+    assert.equal(edits.length, addition.length);
+    assert.equal(edits.reduce((result, edit) => applyEdits(result, [edit]), text), text + addition);
+    return after;
+  }
+  const revision = await typeAtEnd(0, saved, suffix);
+  await reveal(revision, anchor, caret);
+  await page.evaluate(async ({ id, revision }) =>
+    (await window.hickoryQtSource).scrollMinimap(id, revision, 1, false), { id, revision });
+  const initial = await until(async () => {
+    const view = (await trace()).views.at(-1);
+    return view?.id === id && view.revision === revision && view.top === 1 && view;
+  }, "nonzero native viewport");
+  assert.deepEqual([initial.anchor, initial.caret], [anchor, caret]);
+  const panel = page.getByRole("dialog", { name: "Workspace change preview", exact: true });
+  const button = name => panel.getByRole("button", { name, exact: true });
+  const close = () => button("Close change preview").click();
+  async function prepare() {
+    await menu(page, "Edit", importCase.menu);
+    await until(async () => {
+      await button(importCase.prepare).click();
+      const notice = await until(async () => {
+        if (await button(importCase.title).isVisible()) return "ready";
+        const status = await panel.getByRole("status").textContent();
+        return !status?.startsWith("Preparing") && status;
+      }, "a TypeScript provider response");
+      if (notice.includes("with a connected language provider")) return false;
+      assert.equal(notice, "ready");
+      return true;
+    }, "a connected TypeScript provider");
+    await button(importCase.title).click();
+    await expect(button("Apply to source drafts")).toBeVisible();
+    await expect(panel.getByLabel("Preview source file").locator("option:checked")).toHaveText(file);
+    const preview = [draft, changed].map(text => text.split("\n").slice(0, 100).join("\n"));
+    assert.deepEqual(await panel.locator("pre").allTextContents(), preview);
+  }
+  async function retained(at, expectedView = initial) {
+    const view = await viewAt(at, expectedView.anchor, expectedView.caret);
+    for (const key of ["top", "origin", "horizontal", "column", "firstVisible", "lastVisible"]) {
+      assert.equal(view[key], expectedView[key], `retained native ${key} at revision ${at}`);
+    }
+    assert.ok(await pane.evaluate((element, original) => element === original, original));
+    assert.deepEqual(await pane.boundingBox(), bounds);
+    assert.deepEqual(await readFile(source), fixture);
+    return view;
+  }
+  await prepare();
+  await retained(revision);
+  assert.equal((await trace()).reviews.length, 0);
+  await button("Apply to source drafts").click();
+  await expect(panel).toContainText("Applied 1 source drafts");
+  await close();
+  await retained(revision + 1);
+
+  // Each native edit batch must transform exactly the preceding draft. Undo and
+  // Redo use the workspace menu, including the same native revision checks.
+  for (const [index, command] of ["Undo", "Redo", "Undo"].entries()) {
+    await menu(page, "Edit", `${command} workspace change`);
+    await expect(panel).toContainText(`Workspace ${command.toLowerCase()} applied to 1 drafts`);
+    await close();
+    await retained(revision + index + 2);
+  }
+  const { reviews, batches } = await trace();
+  assert.equal(reviews.length, 4);
+  assert.equal(batches.length, reviews.length);
+  let current = draft;
+  for (const [index, review] of reviews.entries()) {
+    assert.ok(review.accepted);
+    assert.deepEqual([review.id, review.revision, review.anchor, review.caret], [id, revision + index, anchor, caret]);
+    const batch = batches[index];
+    assert.deepEqual([batch.id, batch.revision], [id, review.revision]);
+    current = applyEdits(current, batch.edits.map(({ start, end, text }) => ({ from: start, to: end, insert: text })));
+    assert.equal(current, index % 2 === 0 ? changed : draft);
+  }
+
+  await prepare();
+  const latest = await typeAtEnd(revision + reviews.length, draft, "!");
+  const newer = await viewAt(latest, draft.length + 1, draft.length + 1);
+  await button("Apply to source drafts").click();
+  await expect(panel).toContainText("changed. Prepare the proposal again");
+  await close();
+  await retained(latest, newer);
+  assert.equal((await trace()).reviews.length, reviews.length);
+  assert.equal((await trace()).batches.length, batches.length);
+
+  const compiled = join(project, "reviewed.ts");
+  await writeFile(compiled, changed);
+  await run(process.execPath, [importCompiler, "--noEmit", "--strict", "--target", "ES2022",
+    "--module", "ESNext", "--moduleResolution", "bundler", "--ignoreConfig", compiled], { timeout: 30000 });
+  const receipt = { saved, draft, changed, refused: draft + "!", selection: [anchor, caret],
+    viewport: initial, revisions: reviews.map(review => review.revision), latest };
+  if (artifacts) await writeFile(join(artifacts, "organize-imports.json"), JSON.stringify(receipt, null, 2));
+  console.log("KDE native Organize imports passed review, Apply, workspace Undo/Redo, stale refusal, and strict TypeScript compilation.",
+    JSON.stringify({ selection: receipt.selection, viewport: initial, latest }));
 }
 
 async function verifyKdeGroupedEditing(page) {
@@ -1100,6 +1265,7 @@ try {
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeGrouped) await verifyKdeGroupedEditing(page);
   else if (nativeFences) await verifyNativeFenceCompletion(page);
+  else if (nativeImports) await verifyNativeOrganizeImports(page);
   else if (nativeEditor) {
     await verifyNativeEditor(page);
     await verifyKdeGroupedEditing(page);

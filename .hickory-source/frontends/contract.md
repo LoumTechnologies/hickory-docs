@@ -8208,6 +8208,27 @@ the native selection. Apply, workspace Undo and Redo retained the editor,
 viewport and saved bytes, and the exact resulting draft passed strict
 TypeScript compilation. Replay with the `apple` host in the same command.
 
+The mounted KDE/Qt Rust-backed editor passed the dedicated Edit → Organize
+imports command with the same provider and a plain `organize.ts`. The fixture
+adds scrollable padding and types an unsaved `// retained dirty` comment with
+X11 keys. Review displayed the exact before and after draft lines. Apply and
+workspace Undo, Redo and a second Undo emitted native edit batches that
+reconstructed the exact expected drafts. The UTF-16 selection `[82,95)`,
+top row 1, horizontal position and editor bounds held through those actions.
+A second review stayed open while the native editor appended `!`. Apply
+refused the obsolete proposal, emitted no further edit batch and retained
+the newer draft and viewport. Saved bytes stayed exact throughout. Strict
+TypeScript compilation accepted the organized draft.
+
+With the native KDE build and X11 replay dependencies installed, run:
+
+```sh
+npm install --prefix target/refactor-provider --no-save --no-package-lock \
+  typescript-language-server@6.1.0 typescript@6.0.3
+HICKORY_RUST_EDITOR=1 QT_QPA_PLATFORM=xcb xvfb-run -a -s '-screen 0 1280x900x24' \
+  node scripts/test-simple-linux.mjs --native-organize-imports-only
+```
+
 ### Review the complete provider action family
 
 The shared action menu now reaches source cleanup and generation through the
