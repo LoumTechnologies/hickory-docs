@@ -6132,9 +6132,18 @@ period. The mounted KDE editor reached those same ASCII offsets through
 native Tab, Undo and Redo. Its screenshot bytes matched before and after
 the delayed documentation reply, and the editor bounds and focus held.
 Both saved Markdown files stayed exact across the replays, and the Python
-output stayed virtual. The contributor case still needs mounted Windows
-coverage. See the receipts under `target/issue137-contributor-completion/`,
+output stayed virtual. See the receipts under `target/issue137-contributor-completion/`,
 `target/issue137-compose-contributor/` and `target/issue137-qt-contributor/`.
+
+Mounted WinForms offered the same five members after typing `.` and `pr`
+in the ASCII contributor. Down selected each successive row at the same
+source caret. The reply for `priceCents` arrived before the held
+`priceBeforeTax` documentation and stayed selected when that earlier
+reply arrived. Tab and Redo reached offset 143, and Undo returned to
+`book.pr` at 135. The replay reached `book.checkout(` at offset 142 and
+received the first argument from the Python provider. UI Automation
+returned an empty RichEdit HelpText for the active parameter in that run.
+[Mounted Windows replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47963852767)
 
 Signature help follows that same exact contributor projection. In both
 Chromium editor variants at both entry points, the replay continued from

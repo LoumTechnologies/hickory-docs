@@ -438,10 +438,13 @@ async function verifyNativeContributor(page, tree, profile, requests) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $window = Get-Process -Id ${app.pid}
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-        $name = [System.Windows.Automation.PropertyCondition]::new(
-          [System.Windows.Automation.AutomationElement]::NameProperty, 'Call signature')
-        $signature = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
-        if ($null -ne $signature -and !$signature.Current.IsOffscreen) { $signature.Current.HelpText }
+        $any = [System.Windows.Automation.Condition]::TrueCondition
+        foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $any)) {
+          if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Call signature[.] .+[.] Active parameter (.+)$') {
+            $Matches[1]
+            break
+          }
+        }
       `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim();
     }
     key(`{BACKSPACE ${profile.label.length}}checkout{(}`);

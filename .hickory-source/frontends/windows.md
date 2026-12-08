@@ -1105,12 +1105,12 @@ internal sealed class NativeSourceBridge
         public CaretLanguagePopup(HickoryEditor editor, Action<int> choose)
         {
             Visible = false;
+            AccessibleRole = AccessibleRole.Grouping;
             BorderStyle = BorderStyle.FixedSingle;
             SetStyle(ControlStyles.Selectable, false);
             BackColor = SystemColors.Window;
             ForeColor = SystemColors.WindowText;
             offers = new PassiveList(choose) { AccessibleName = "Completions", IntegralHeight = false, TabStop = false };
-            signature.QueryAccessibilityHelp += (_, help) => help.HelpString = signature.AccessibleDescription;
             Controls.AddRange([signature, offers, documentation]);
             editor.Controls.Add(this);
             offers.SelectedIndexChanged += (_, _) => UpdateDocumentation();
@@ -1141,7 +1141,7 @@ internal sealed class NativeSourceBridge
 
             signature.Clear();
             signature.Text = reading.Hint?.Label ?? "";
-            signature.AccessibleDescription = "";
+            string? activeParameter = null;
             signature.SelectAll();
             signature.SelectionFont = signature.Font;
             signature.Select(0, 0);
@@ -1151,7 +1151,19 @@ internal sealed class NativeSourceBridge
                 using var emphasis = new Font(signature.Font, FontStyle.Bold);
                 signature.SelectionFont = emphasis;
                 signature.Select(0, 0);
-                signature.AccessibleDescription = signature.Text.Substring(start, end - start);
+                activeParameter = signature.Text.Substring(start, end - start);
+            }
+            // RichEdit's auxiliary HelpText is not consistent across UI
+            // Automation providers. Name the native popup group after its
+            // signature and active argument without shifting focus.
+            var popupName = reading.Navigation ? "Source locations" : "Completions";
+            if (!reading.Navigation && signature.TextLength > 0)
+                popupName = "Call signature. " + signature.Text +
+                  (activeParameter is null ? "" : ". Active parameter " + activeParameter);
+            if (AccessibleName != popupName)
+            {
+                AccessibleName = popupName;
+                AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
             }
             signature.BackColor = BackColor;
         }
@@ -2421,10 +2433,13 @@ async function verifyNativeContributor(page, tree, profile, requests) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $window = Get-Process -Id ${app.pid}
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-        $name = [System.Windows.Automation.PropertyCondition]::new(
-          [System.Windows.Automation.AutomationElement]::NameProperty, 'Call signature')
-        $signature = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
-        if ($null -ne $signature -and !$signature.Current.IsOffscreen) { $signature.Current.HelpText }
+        $any = [System.Windows.Automation.Condition]::TrueCondition
+        foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $any)) {
+          if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Call signature[.] .+[.] Active parameter (.+)$') {
+            $Matches[1]
+            break
+          }
+        }
       `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim();
     }
     key(`{BACKSPACE ${profile.label.length}}checkout{(}`);
