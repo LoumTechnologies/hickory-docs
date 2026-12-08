@@ -82,9 +82,11 @@ def main():
  args=parser.parse_args()
  if args.host=='android-mounted' and not args.organize_imports_only:
   parser.error('android-mounted requires --organize-imports-only')
- if args.rust_editor and (args.host not in ('browser','android-mounted') or not args.organize_imports_only):
-  parser.error('--rust-editor requires browser or android-mounted with --organize-imports-only')
+ if args.rust_editor and (args.host=='android' or not args.organize_imports_only):
+  parser.error('--rust-editor requires browser, apple or android-mounted with --organize-imports-only')
  cases=[IMPORT_ORGANIZATION] if args.organize_imports_only else CASES
+ if args.host=='apple' and args.rust_editor:
+  cases=[{**IMPORT_ORGANIZATION, 'source': IMPORT_ORGANIZATION['source']+'// viewport padding\n'*100}]
  tools=Path(os.environ.get('HICKORY_REFACTOR_TOOLS', ROOT/'target/refactor-provider/node_modules')).resolve()
  server=tools/'typescript-language-server/lib/cli.mjs';compiler=tools/'typescript/lib/tsc.js'
  for package,version in [('typescript-language-server','6.1.0'),('typescript','6.0.3')]:assert json.loads((tools/package/'package.json').read_text())['version']==version
@@ -133,9 +135,13 @@ def main():
    else:
     env.update(HICKORY_REFACTOR_ORIGIN=origin,HICKORY_REFACTOR_WORKSPACE=str(root),HICKORY_REFACTOR_ARTIFACTS=str(artifacts));name='testGenuineExtractAndGenerationKeepDirtyEditorAndHistory' if args.host=='apple' else 'genuineExtractAndGenerationKeepDirtyEditorAndHistory';report=folder/'native.xml'
     if args.host=='apple':
-     # The mounted witness drives NSTextView. Use the separate AppKit build.
-     env['HICKORY_RUST_EDITOR']='0'
-     command=['swift','test','--jobs','2','--package-path','apps/apple-simple','--scratch-path','target/apple-simple-appkit-spm','--filter','ProviderRefactorTests.'+name+'$','--xunit-output',str(report)]+(['--skip-build'] if args.skip_build else [])
+     env['HICKORY_RUST_EDITOR']=str(int(args.rust_editor))
+     if args.rust_editor:
+      name='testGenuineOrganizeImportsInRustEditor'
+      command=['just','_apple-simple-swift','test','--jobs','2']
+     else:
+      command=['swift','test','--jobs','2','--package-path','apps/apple-simple','--scratch-path','target/apple-simple-appkit-spm']
+     command+=['--filter','ProviderRefactorTests.'+name+'$','--xunit-output',str(report)]+(['--skip-build'] if args.skip_build else [])
     else:report=ROOT/'apps/android-simple/app/build/test-results/testDebugUnitTest/TEST-com.hickorydocs.simple.ProviderRefactorTest.xml';command=[str(ROOT/'target/simple-android-gradle'),'-Pandroid.builder.sdkDownload=false',':app:testDebugUnitTest','--tests','com.hickorydocs.simple.ProviderRefactorTest.'+name,'--rerun']
     report.unlink(missing_ok=True);log=ROOT/'target'/f'provider-refactor-{args.host}-actual.log'
     with log.open('w') as output:result=subprocess.run(command,cwd=ROOT,env=env,stdout=output,stderr=subprocess.STDOUT,timeout=600)
@@ -150,7 +156,7 @@ def main():
    cache=root/'.hick-cache'
    if args.organize_imports_only:
     changed=(artifacts/IMPORT_ORGANIZATION['path']).read_bytes()
-    expected='// 😀 import order\nimport { unused, useful, zebra } from "./library";\nconsole.log(useful, zebra);\n// retained dirty\n'
+    expected=cases[0]['source'].replace('{ zebra, unused, useful }', '{ unused, useful, zebra }')+'// retained dirty\n'
     assert changed==expected.encode(), changed
     assert not (cache/'resource-changes').exists()
     print(f'PASS {args.host}: genuine Organize imports preserved the dirty draft and saved bytes through review, Apply, Undo and Redo. TypeScript accepted the exact resulting draft.')
