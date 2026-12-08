@@ -3629,7 +3629,45 @@ try {
           }
           break;
         }
+        case "rust-review-source": {
+          if (request.url) {
+            await observeRustEditor();
+            const url = new URL(request.url);
+            url.searchParams.set("source-editor", "rust");
+            await page.goto(url.href);
+            await page.waitForFunction(() => window.rustEditorInstantiated === true);
+            await page.getByRole("button", { name: request.path, exact: true }).click();
+          }
+          const field = page.getByRole("textbox", { name: request.path, exact: true })
+            .and(page.locator("textarea.rust-editor-field"));
+          if (request.url) rememberedEditors.set(request.path, await field.elementHandle());
+          if (request.append !== undefined) {
+            await field.focus();
+            await field.evaluate(input => input.setSelectionRange(input.value.length, input.value.length));
+            await page.keyboard.insertText(request.append);
+          }
+          if (request.anchor !== undefined) {
+            await field.evaluate((input, { anchor, head }) => {
+              input.focus({ preventScroll: true });
+              input.setSelectionRange(Math.min(anchor, head), Math.max(anchor, head), anchor > head ? "backward" : "forward");
+              input.dispatchEvent(new Event("select"));
+            }, request);
+          }
+          if (request.source !== undefined) await expect(field).toHaveValue(request.source);
+          value = await field.evaluate((input, original) => {
+            const viewport = input.closest(".rust-editor");
+            const backward = input.selectionDirection === "backward";
+            return {
+              source: input.value, anchor: backward ? input.selectionEnd : input.selectionStart,
+              head: backward ? input.selectionStart : input.selectionEnd,
+              x: viewport.scrollLeft, y: viewport.scrollTop,
+              width: viewport.clientWidth, height: viewport.clientHeight, retained: input === original,
+            };
+          }, rememberedEditors.get(request.path));
+          break;
+        }
         case "change-open": await menu("Edit", request.command || "Rename symbol"); await page.getByRole("dialog",{name:"Workspace change preview",exact:true}).waitFor(); break;
+        case "change-notice": value = await page.getByRole("dialog", { name: "Workspace change preview", exact: true }).innerText(); break;
         case "action-choose": {
           const panel=page.getByRole("dialog",{name:"Workspace change preview",exact:true});await panel.getByRole("button",{name:request.title,exact:true}).click();await panel.getByRole("button",{name:request.resources?"Save reviewed source resources":"Apply to source drafts",exact:true}).waitFor();value=await panel.innerText();break;
         }

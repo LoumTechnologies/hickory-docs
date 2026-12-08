@@ -8196,6 +8196,13 @@ under TypeScript's strict mode. Replay with
 `python3 scripts/test-provider-refactor-host.py browser --organize-imports-only`
 and add `--browser-root` for `/`.
 
+The same replay passed at both entry points in the Rust-backed editor.
+The preview preserved the selection and viewport, and Apply, Undo and Redo
+retained the mounted editor and exact draft history. In a second review,
+typing `// typed during review` before Apply caused the old proposal to
+be refused. The newer draft and saved file stayed exact. Add `--rust-editor`
+to the browser replay to exercise this path.
+
 Mounted macOS AppKit replayed the same file and command. Review preserved
 the native selection. Apply, workspace Undo and Redo retained the editor,
 viewport and saved bytes, and the exact resulting draft passed strict

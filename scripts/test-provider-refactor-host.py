@@ -24,13 +24,63 @@ IMPORT_ORGANIZATION = {
  'prepare': 'Prepare import organization',
 }
 
+def rust_import_organization(driver, root, artifacts):
+ case=IMPORT_ORGANIZATION
+ path=case['path']
+ dirty='// retained dirty\n'
+ draft=case['source']+dirty
+ changed=draft.replace('{ zebra, unused, useful }', '{ unused, useful, zebra }')
+ anchor=len(draft[:draft.index(case['selection'])].encode('utf-16-le'))//2
+ head=anchor+len(case['selection'])
+
+ def read(source, **kwargs):
+  state=driver.act('rust-review-source',path=path,source=source,**kwargs)
+  assert state['retained'], state
+  assert (root/path).read_bytes()==case['source'].encode()
+  return state
+
+ def prepare():
+  driver.act('change-open',command=case['menu'])
+  deadline=time.monotonic()+30
+  while case['title'] not in (reading:=driver.act('change-prepare',command=case['prepare'])):
+   assert time.monotonic()<deadline, reading
+   time.sleep(.05)
+  driver.act('action-choose',title=case['title'])
+
+ before=read(draft,url=driver.url,append=dirty,anchor=anchor,head=head)
+ assert (before['anchor'],before['head'])==(anchor,head), before
+ prepare()
+ assert read(draft)==before
+ driver.act('change-apply')
+ assert 'Applied 1 source drafts' in driver.act('change-notice')
+ driver.act('change-close')
+ applied=read(changed)
+ for command, source in [('Undo',draft),('Redo',changed),('Undo',draft)]:
+  driver.act('change-open',command=f'{command} workspace change')
+  assert f'Workspace {command.lower()} applied to 1 drafts' in driver.act('change-notice')
+  driver.act('change-close')
+  state=read(source)
+  assert all(state[key]==before[key] for key in ('x','y','width','height')), state
+ assert all(applied[key]==before[key] for key in ('x','y','width','height')), applied
+ (artifacts/path).write_bytes(changed.encode())
+
+ prepare()
+ latest=read(draft+'// typed during review\n',append='// typed during review\n')
+ driver.act('change-apply')
+ assert 'changed' in driver.act('change-notice')
+ driver.act('change-close')
+ assert read(latest['source'])==latest
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
  parser.add_argument('host',choices=['browser','apple','android'])
  parser.add_argument('--skip-build',action='store_true')
  parser.add_argument('--organize-imports-only',action='store_true')
  parser.add_argument('--browser-root',action='store_true')
+ parser.add_argument('--rust-editor',action='store_true')
  args=parser.parse_args()
+ if args.rust_editor and (args.host!='browser' or not args.organize_imports_only):
+  parser.error('--rust-editor requires browser --organize-imports-only')
  cases=[IMPORT_ORGANIZATION] if args.organize_imports_only else CASES
  tools=Path(os.environ.get('HICKORY_REFACTOR_TOOLS', ROOT/'target/refactor-provider/node_modules')).resolve()
  server=tools/'typescript-language-server/lib/cli.mjs';compiler=tools/'typescript/lib/tsc.js'
@@ -50,10 +100,12 @@ def main():
   try:
    origin=fixture.origin(engine)
    if args.host=='browser':
-    config=['--config','vite.config.ts','--mode','test'] if args.browser_root else ['--config','vite.simple.config.ts']
+    config=['--config','vite.config.ts','--mode','test'] if args.browser_root and not args.rust_editor else ['--config','vite.simple.config.ts']
     entry='/' if args.browser_root else '/simple.html'
-    vite=fixture.start(['node','node_modules/vite/bin/vite.js',*config,'--host','127.0.0.1','--port',str(port),'--strictPort'],cwd=ROOT/'apps/web',env={**env,'HICKORY_API_ORIGIN':origin});processes.append(vite);driver=fixture.BrowserDriver(fixture.origin(vite)+entry)
-    for case in cases:
+    vite=fixture.start(['node','node_modules/vite/bin/vite.js',*config,'--host','127.0.0.1','--port',str(port),'--strictPort'],cwd=ROOT/'apps/web',env={**env,'HICKORY_API_ORIGIN':origin});processes.append(vite);driver=fixture.BrowserDriver(fixture.origin(vite)+entry,navigate=not args.rust_editor)
+    if args.rust_editor:
+     rust_import_organization(driver,root,artifacts)
+    for case in ([] if args.rust_editor else cases):
      path=case['path'];draft=case['source']+'// retained dirty\n';start=len(draft[:draft.index(case['selection'])].encode('utf-16-le'))//2;driver.act('open',path=path);driver.act('remember-editor',path=path);driver.act('construction-set-source',path=path,source=draft);position=driver.act('editor-position',path=path,anchor=start,head=start+len(case['selection'].encode('utf-16-le'))//2);size=driver.act('editor-size',path=path);driver.act('change-open',command=case.get('menu','Refactor and quick fixes'));deadline=time.monotonic()+30
      while case['title'] not in (reading:=driver.act('change-prepare',command=case.get('prepare','Prepare provider actions'))):
       assert time.monotonic()<deadline,reading;time.sleep(.05)
