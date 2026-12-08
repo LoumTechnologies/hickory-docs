@@ -97,6 +97,8 @@ while True:
     if method=="exit":sys.exit(0)
     if identity is None:continue
     if method == "initialize" and route is not None:
+        if "snippet" in route:
+            event({"route_root": language, "uri": params.get("rootUri")})
         trigger = route["trigger"]
         result = {"capabilities": {
             "textDocumentSync": 1, "completionProvider": {"triggerCharacters": [trigger[-1]] if trigger else [],

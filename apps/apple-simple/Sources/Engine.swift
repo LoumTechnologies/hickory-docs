@@ -866,14 +866,27 @@ struct NativeDependencyReading: Equatable {
     private let ownsConnection: Bool
     private var subscription: UUID?
     private let uri: String
+    // Local completion planning uses the editor path. Composer requests only
+    // use the private address held by this connection.
+    private let sourceURI: String
+    private let ownerCurrent: @MainActor () -> Bool
     private var refreshTask: Task<Void, Never>?
     private var version = 1
     private var sent = ""
     private var legend: [String] = []
     private var epoch = UUID()
-    init(engine: Engine, buffer: DocumentBuffer, connection: NativeLanguageConnection? = nil) {
-        self.connection = connection ?? NativeLanguageConnection(engine:engine); ownsConnection = connection == nil
-        self.buffer = buffer; uri = languageURI(buffer.file.path)
+    init(engine: Engine, buffer: DocumentBuffer, connection: NativeLanguageConnection? = nil,
+         ownerCurrent: @escaping @MainActor () -> Bool = { true }) {
+        self.ownerCurrent = ownerCurrent
+        let workspaceConnection = buffer.isAgentDraft ? nil : connection
+        self.connection = workspaceConnection ?? NativeLanguageConnection(engine: engine)
+        ownsConnection = workspaceConnection == nil
+        self.buffer = buffer
+        let sourceURI = languageURI(buffer.file.path)
+        self.sourceURI = sourceURI
+        uri = buffer.isAgentDraft
+            ? "hick-draft:///\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()).md"
+            : sourceURI
     }
     func start() {
         close(); epoch = UUID(); sent = buffer?.text ?? ""; version = 1; status = "Language server connecting…"
@@ -930,8 +943,13 @@ struct NativeDependencyReading: Equatable {
         }
     }
     private func request(_ method: String, _ params: [String:Any]) async throws -> Any {
-        guard let owner=subscription else {throw EngineError(message:"Language source is closed. Retry language services.")}
-        return try await connection.request(method,params:params,owner:owner)
+        guard ownerCurrent() else { throw CancellationError() }
+        guard let owner = subscription else {
+            throw EngineError(message: "Language source is closed. Retry language services.")
+        }
+        let result = try await connection.request(method, params: params, owner: owner)
+        guard ownerCurrent(), subscription == owner else { throw CancellationError() }
+        return result
     }
     private func sync() {
         guard let text = buffer?.text, !exactUTF8(text,sent) else { return }
@@ -1053,13 +1071,13 @@ struct NativeDependencyReading: Equatable {
     }
     // Background reads depend on source and connection, never the current caret or popup.
     func readOutline(source: String) async throws -> [SemanticLocation] {
-        guard let buffer, exactUTF8(languageURI(buffer.file.path),uri), exactUTF8(buffer.text,source) else { throw EngineError(message:"Source changed before analysis. Run again.") }
+        guard let buffer, !buffer.isAgentDraft, exactUTF8(languageURI(buffer.file.path),sourceURI), exactUTF8(buffer.text,source) else { throw EngineError(message:"Source changed before analysis. Run again.") }
         sync(); let current = epoch
         let ack=try await request("hick/captureDocument",["textDocument":["uri":uri,"languageId":"hick","version":version,"text":source]])
-        guard epoch==current,exactUTF8(languageURI(buffer.file.path),uri),exactUTF8(buffer.text,source) else{throw EngineError(message:"Source or provider changed during preparation. Run again.")}
+        guard epoch==current,exactUTF8(languageURI(buffer.file.path),sourceURI),exactUTF8(buffer.text,source) else{throw EngineError(message:"Source or provider changed during preparation. Run again.")}
         try validateNativeSourcePreparation(ack,source:source,requireParsed:buffer.file.doc_id != nil)
         let result = try await request("textDocument/documentSymbol", ["textDocument":["uri":uri]])
-        guard epoch == current, exactUTF8(languageURI(buffer.file.path),uri), exactUTF8(buffer.text,source) else { throw EngineError(message:"Source or provider changed during analysis. Run again.") }
+        guard epoch == current, exactUTF8(languageURI(buffer.file.path),sourceURI), exactUTF8(buffer.text,source) else { throw EngineError(message:"Source or provider changed during analysis. Run again.") }
         return semanticLocations(result,defaultURI:uri).filter {$0.uri == uri}
     }
     func navigate(_ query: SemanticQuery) async {
@@ -1145,7 +1163,7 @@ struct NativeDependencyReading: Equatable {
             buffer.openSemanticLocation?(location) { [weak self, weak buffer] in
                 guard let self, let buffer else { return false }
                 return self.locationOpening == opening && self.navigationID == query && self.epoch == provider
-                    && exactUTF8(languageURI(buffer.file.path), self.uri) && buffer.sourceEditIdentity == revision
+                    && exactUTF8(languageURI(buffer.file.path), self.sourceURI) && buffer.sourceEditIdentity == revision
                     && exactUTF8(buffer.text, self.locationSource) && buffer.selection == self.locationSelection
                     && self.locations.contains(location)
                     && (self.locationSymbolQuery == nil || exactUTF8(self.locationSymbolQuery, self.symbolQuery))
@@ -1188,9 +1206,9 @@ struct NativeDependencyReading: Equatable {
     }
     var proposalIdentity: UUID { epoch }
     func propose(_ kind: String, name: String) async throws -> Any {
-        guard let buffer, !buffer.readOnly, !buffer.resourceDeleted, !buffer.saving, exactUTF8(languageURI(buffer.file.path),uri), subscription != nil else { throw EngineError(message: "Choose writable source with a connected language provider.") }
+        guard let buffer, !buffer.isAgentDraft, !buffer.readOnly, !buffer.resourceDeleted, !buffer.saving, exactUTF8(languageURI(buffer.file.path),sourceURI), subscription != nil else { throw EngineError(message: "Choose writable source with a connected language provider.") }
         sync(); let source = buffer.text, selection = buffer.selection, identity = epoch,revision=buffer.sourceEditIdentity,selectionRevision=buffer.selectionIdentity
-        func current()->Bool {self.buffer === buffer && epoch==identity && buffer.sourceEditIdentity==revision && buffer.selectionIdentity==selectionRevision && exactUTF8(languageURI(buffer.file.path),uri) && exactUTF8(buffer.text,source) && buffer.selection==selection && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving}
+        func current()->Bool {self.buffer === buffer && epoch==identity && buffer.sourceEditIdentity==revision && buffer.selectionIdentity==selectionRevision && exactUTF8(languageURI(buffer.file.path),sourceURI) && exactUTF8(buffer.text,source) && buffer.selection==selection && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving}
         var params: [String:Any] = ["textDocument":["uri":uri]]
         let method: String
         switch kind {
@@ -1216,7 +1234,7 @@ struct NativeDependencyReading: Equatable {
     func resolveProposal(_ action:[String:Any]) async throws->[String:Any] {
         let data=action["data"] as? [String:Any]
         if data?["hickory_action"] as? String == nil && ((action["edit"] != nil && !(action["edit"] is NSNull)) || action["data"] == nil || action["data"] is NSNull) {return action}
-        guard let buffer,!buffer.readOnly,subscription != nil else{throw EngineError(message:"Choose writable source with a connected language provider.")}
+        guard let buffer,!buffer.isAgentDraft,!buffer.readOnly,subscription != nil else{throw EngineError(message:"Choose writable source with a connected language provider.")}
         sync();let source=buffer.text,selection=buffer.selection,identity=epoch
         var params=action;params["textDocument"]=["uri":uri]
         let result=try await request("codeAction/resolve",params)
@@ -1237,8 +1255,8 @@ struct NativeDependencyReading: Equatable {
         let snapshot = buffer.sourceRevision
         let source = await completionSource(snapshot)
         func current() -> Bool {
-            self.buffer === buffer && buffer.language === self && !buffer.readOnly && !buffer.resourceDeleted
-                && exactUTF8(languageURI(buffer.file.path), uri) && exactUTF8(buffer.text, source)
+            ownerCurrent() && self.buffer === buffer && buffer.language === self && !buffer.readOnly && !buffer.resourceDeleted
+                && exactUTF8(languageURI(buffer.file.path), sourceURI) && exactUTF8(buffer.text, source)
                 && buffer.sourceEditIdentity == revision && buffer.selectionIdentity == selectionRevision
                 && buffer.selection == selection && epoch == connectionEpoch && completionID == id
         }
@@ -1406,7 +1424,7 @@ struct NativeDependencyReading: Equatable {
         if item["data"]==nil || item["data"] is NSNull{return item}
         guard let buffer,!buffer.readOnly,!buffer.saving,!buffer.resourceDeleted,subscription != nil else{throw EngineError(message:"Choose writable source with a connected language provider.")}
         sync();let source=buffer.text,selection=buffer.selection,identity=epoch,revision=buffer.sourceEditIdentity,selectionRevision=buffer.selectionIdentity,acceptance=acceptingCompletion
-        func current()->Bool{self.buffer === buffer && epoch==identity && acceptingCompletion==acceptance && buffer.sourceEditIdentity==revision && buffer.selectionIdentity==selectionRevision && !buffer.readOnly && !buffer.saving && !buffer.resourceDeleted && exactUTF8(languageURI(buffer.file.path),uri) && exactUTF8(buffer.text,source) && buffer.selection==selection}
+        func current()->Bool{self.buffer === buffer && epoch==identity && acceptingCompletion==acceptance && buffer.sourceEditIdentity==revision && buffer.selectionIdentity==selectionRevision && !buffer.readOnly && !buffer.saving && !buffer.resourceDeleted && exactUTF8(languageURI(buffer.file.path),sourceURI) && exactUTF8(buffer.text,source) && buffer.selection==selection}
         return try await resolveSnippetCompletion(item,source:source,from:selection.location,to:NSMaxRange(selection),current:current,request:{try await self.requestResolvedCompletion($0)},clipboard:snippetClipboardReader)
     }
     private func completionRevision(_ item:[String:Any],hash:String)->String? {
@@ -1473,7 +1491,7 @@ struct NativeDependencyReading: Equatable {
             let notice=try snippetContextNotice(item)
             if !notice.isEmpty,!notices.contains(notice){notices.append(notice)}
             let expansion=needsClipboard ? CompletionExpansion(text:"") : try completionExpansion(item,budget:&budget)
-            return try planCompletion(uri,item:item,snapshot:snapshot,from:prefixes[index].location,to:NSMaxRange(carets[index]),expansion:expansion)
+            return try planCompletion(sourceURI,item:item,snapshot:snapshot,from:prefixes[index].location,to:NSMaxRange(carets[index]),expansion:expansion)
         }
         for (index,caret) in carets.enumerated() {
             try requireCurrent()
@@ -1543,8 +1561,8 @@ struct NativeDependencyReading: Equatable {
         let request=UUID(),identity=epoch,revision=buffer.sourceEditIdentity,selectionRevision=buffer.selectionIdentity,snippetIntent=buffer.snippets.intent;acceptingCompletion=request;completionPending=true;completionNotice="Resolving completion…"
         defer{if acceptingCompletion==request{completionPending=false}}
         func current()->Bool {
-            guard acceptingCompletion==request,self.buffer===buffer,epoch==identity,buffer.sourceEditIdentity==revision,
-                  buffer.selectionIdentity==selectionRevision,!buffer.resourceDeleted,exactUTF8(languageURI(buffer.file.path),uri),
+            guard ownerCurrent(),acceptingCompletion==request,self.buffer===buffer,epoch==identity,buffer.sourceEditIdentity==revision,
+                  buffer.selectionIdentity==selectionRevision,!buffer.resourceDeleted,exactUTF8(languageURI(buffer.file.path),sourceURI),
                   buffer.snippets.intent==snippetIntent,buffer.language===self,!buffer.readOnly,!buffer.saving,
                   exactUTF8(buffer.text,completion.source),buffer.selection==completion.selection else{return false}
             if multiple {
@@ -1565,7 +1583,7 @@ struct NativeDependencyReading: Equatable {
                 let resolved=try await (resolution ?? {try await self.resolveCompletion($0)})(original)
                 guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}
                 contextNotice=try snippetContextNotice(resolved)
-                let initialDraft=try planCompletion(uri,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved),insertAtCaret:insertAtCaret,punctuation:punctuation)
+                let initialDraft=try planCompletion(sourceURI,item:resolved,snapshot:SourceSnapshot(text:completion.source,writable:!buffer.readOnly && !buffer.saving),from:completion.range.location,to:NSMaxRange(completion.range),expansion:try completionExpansion(resolved),insertAtCaret:insertAtCaret,punctuation:punctuation)
                 draft=try buffer.snippets.prepareCompletion(initialDraft)
             }
             guard current() else{throw EngineError(message:"Source, cursor or provider changed. Request completions again.")}

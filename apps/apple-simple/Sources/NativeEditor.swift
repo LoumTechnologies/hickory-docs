@@ -1457,7 +1457,8 @@ final class SimpleMacTextView: NSTextView {
     private var wordSelection = SimpleWordSelection()
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
-        if event.charactersIgnoringModifiers == "\r", modifiers.isEmpty, !hasMarkedText(), let submitMessage {
+        if event.charactersIgnoringModifiers == "\r", modifiers.isEmpty, !hasMarkedText(),
+           let submitMessage, !composerReturnEditsDraft(string, caret: selectedRange().location) {
             submitMessage(); return
         }
         if event.charactersIgnoringModifiers == "\r", modifiers == [.command, .shift],
@@ -1605,7 +1606,7 @@ private final class SimpleTextView: UITextView {
             let newline = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(insertComposerNewline))
             newline.wantsPriorityOverSystemBehavior = true
             commands.append(newline)
-            let command = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(sendMessage))
+            let command = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(composerReturn))
             command.discoverabilityTitle = "Send message"
             command.wantsPriorityOverSystemBehavior = true
             commands.append(command)
@@ -1615,8 +1616,8 @@ private final class SimpleTextView: UITextView {
             command.discoverabilityTitle = "Open Link"
             commands.append(command)
         }
-        if completionKeyAvailable?() == true, submitMessage == nil {
-            for input in ["\t", "\r"] {
+        if completionKeyAvailable?() == true {
+            for input in submitMessage == nil ? ["\t", "\r"] : ["\t"] {
                 let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(insertCompletionKey(_:)))
                 command.discoverabilityTitle = "Accept completion"
                 command.wantsPriorityOverSystemBehavior = true
@@ -1650,7 +1651,15 @@ private final class SimpleTextView: UITextView {
         guard isEditable, markedTextRange == nil else { return }
         insertText("\n")
     }
-    @objc private func sendMessage() { guard markedTextRange == nil else { return }; submitMessage?() }
+    @objc private func composerReturn() {
+        guard markedTextRange == nil else { return }
+        if handleCompletionKey?("\n") == true { return }
+        if composerReturnEditsDraft(text ?? "", caret: selectedRange.location) {
+            insertText("\n")
+        } else {
+            submitMessage?()
+        }
+    }
     @objc private func openCaretLink() {
         guard markedTextRange == nil, let link = linkAtCaret?() else { return }
         _ = openLink?(link)
@@ -6417,7 +6426,6 @@ private struct MobileParameterHint: UIViewRepresentable {
 
 private struct MobileCaretLanguage: View {
     let buffer: DocumentBuffer
-    let acceptsCompletionKeys: Bool
     @State private var previous: Capture?
     @State private var offers: [NativeCompletion] = []
     @State private var selected = 0
@@ -6466,7 +6474,7 @@ private struct MobileCaretLanguage: View {
     }
 
     private func control(_ input: String) {
-        guard acceptsCompletionKeys, activeOffer != nil else { return }
+        guard activeOffer != nil else { return }
         switch input {
         case UIKeyCommand.inputUpArrow: selected = (selected + offers.count - 1) % offers.count
         case UIKeyCommand.inputDownArrow: selected = (selected + 1) % offers.count
@@ -6489,7 +6497,7 @@ private struct MobileCaretLanguage: View {
             if canRestore(held.item) { return held.text + text }
         }
         guard let item = activeOffer else { return nil }
-        let completionKey = acceptsCompletionKeys && (text == "\t" || text == "\n" || text == "\r")
+        let completionKey = text == "\t" || text == "\n" || text == "\r"
         let commitPunctuation = text.unicodeScalars.count == 1 && text.unicodeScalars.first.map {
             CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
         } == true && (item.original?["commitCharacters"] as? [String])?.contains(text) == true
@@ -6592,7 +6600,7 @@ private struct MobileCaretLanguage: View {
         }
         .onAppear {
             buffer.mobileCompletionInputOwner = inputOwner
-            buffer.mobileCompletionKeyAvailable = { acceptsCompletionKeys && activeOffer != nil }
+            buffer.mobileCompletionKeyAvailable = { activeOffer != nil }
             buffer.mobileCompletionInput = prepareInput
             buffer.mobileCompletionControl = control
             buffer.showCaretCompletions = {
@@ -6891,7 +6899,7 @@ struct LanguageEditor: View {
             }
             #if os(iOS)
             .overlay {
-                MobileCaretLanguage(buffer: buffer, acceptsCompletionKeys: submitMessage == nil).id(buffer.id)
+                MobileCaretLanguage(buffer: buffer).id(buffer.id)
             }
             #endif
             GeometryReader { geometry in

@@ -6184,7 +6184,7 @@ Native UIKit and Android fence completion use the manual Simple frontends
 workflow. Choose `ios` or `android` with the `fences` replay to run the two
 layouts on both editor variants.
 
-### Linked completion fields in the browser Agent composer
+### Linked completion fields in the Agent composer
 
 Mounted Chromium at `/` and `/simple.html` requested completion in the
 Python fence of an unsent Agent message. A controlled Python provider
@@ -6197,6 +6197,18 @@ field selection, then Tab placed the caret at offset 46. The surrounding
 prose and fence delimiters stayed exact. No Python file appeared in the
 workspace. Replay with `scripts/test-source-completion-browser.py
 --agent-draft-snippet`. Add `--browser-root` for the main entry.
+
+Mounted AppKit exercised the same controlled snippet in the native Agent
+pane. Return accepted the offer, selected UTF-16 offsets 22 through 29,
+and editing the first field to \`book\` updated its mirror. Two Undo commands
+restored \`inv\` and offset 25. Redo and Tab reached offset 46. A subsequent
+Return inserted a newline in the fence. The same AppKit editor retained
+focus and the draft preserved its empty saved base. The child provider
+used a private root outside the workspace. The saved
+\`conversation/draft.md\` sentinel stayed byte-identical and no Python file
+appeared in the workspace. Replay with
+\`scripts/test-source-completion-browser.py --mac-agent-draft-snippet\`.
+UIKit source type-checks for the iOS simulator.
 
 ### Generated Python occurrence reading in the browser
 

@@ -1349,6 +1349,7 @@ private final class EditingRegion {
     var profile: EnterProfile?
     var scanner = EnterScanner()
     private var fence = ""
+    var inFence: Bool { !fence.isEmpty }
     private var payloads: [(name: String, profile: EnterProfile?, scanner: EnterScanner)] = []
     private let markdown: Bool
     private let readProfile: (String) -> EnterProfile?
@@ -1557,6 +1558,20 @@ func lineCommentMarker(_ source: NSString, first: Int, last: Int, through: Int, 
         marker = candidate
     }
     return marker
+}
+
+// A long or unclassifiable draft keeps Return in the editor. Send is
+// still available as an explicit action.
+func composerReturnEditsDraft(_ source: String, caret: Int) -> Bool {
+    let text = source as NSString
+    guard (0...text.length).contains(caret), let rules = SimpleEnterRules.shared else { return true }
+    let line = text.lineRange(for: NSRange(location: caret, length: 0))
+    guard NSMaxRange(line) <= rules.maxContext else { return true }
+    let region = EditingRegion("draft.md", readProfile: { _ in nil })
+    for row in text.substring(to: line.location).components(separatedBy: "\n") {
+        _ = region.enter(row)
+    }
+    return !region.enter(text.substring(with: line)) && region.inFence
 }
 
 func smartEnter(_ source: String, range: NSRange, path: String, unit: String, mode: String, rules: SimpleEnterRules? = .shared) -> SimpleEnterPlan {

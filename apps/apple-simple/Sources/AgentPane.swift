@@ -877,6 +877,7 @@ struct AgentPane: View {
     var workspaceID: String? = nil
     var reviewPatch: ((DocumentBuffer, NativeRecordedMessageSource, Int) -> Void)? = nil
     var openProjectProposals: (() -> Void)? = nil
+    var workspaceEpoch: UUID? = nil
     var workspaceCurrent: @MainActor () -> Bool = { true }
     private struct OpenReview: Identifiable {
         let turn: String
@@ -884,6 +885,14 @@ struct AgentPane: View {
         var id: String { change.id }
     }
     @State private var openReview: OpenReview?
+    @State private var draftLanguage: NativeLanguage?
+    private struct DraftLanguageScope: Equatable {
+        let session: ObjectIdentifier
+        let origin: URL
+        let root: ExactSourceText?
+        let workspace: ExactSourceText?
+        let epoch: UUID?
+    }
     private enum ConversationAnchor: Hashable { case latest }
     #if os(iOS)
     @State private var recordedInspection: NativeDebugInspector?
@@ -1085,9 +1094,28 @@ struct AgentPane: View {
         return nil
         #endif
     }
+    private func updateDraftLanguage(_ scope: DraftLanguageScope?) {
+        let buffer = session.draft
+        if let draftLanguage {
+            if buffer.language === draftLanguage { buffer.language = nil }
+            draftLanguage.close()
+            self.draftLanguage = nil
+        }
+        guard scope != nil, let engine, workspaceCurrent() else { return }
+        let language = NativeLanguage(engine: engine, buffer: buffer, ownerCurrent: workspaceCurrent)
+        draftLanguage = language
+        buffer.language = language
+        language.start()
+    }
+
     private var composer: some View {
         let buffer = session.draft
         let revision = buffer.sourceEditIdentity
+        let languageScope = buffer.text.isEmpty ? nil : engine.map {
+            DraftLanguageScope(session: ObjectIdentifier($0.session), origin: $0.origin,
+                               root: workspaceAddress.map(ExactSourceText.init),
+                               workspace: workspaceID.map(ExactSourceText.init), epoch: workspaceEpoch)
+        }
         let source = NativeRecordedMessageSource(turn: "draft", side: .user, workspace: workspaceAddress, workspaceID: workspaceID, draft: true) {
             workspaceCurrent() && buffer.sourceEditIdentity == revision
         }
@@ -1097,7 +1125,12 @@ struct AgentPane: View {
             .onChange(of: revision) { _, _ in
                 debugger?.retireAgentDraft(buffer)
             }
-            .onDisappear { debugger?.retireAgentDraft(buffer) }
+            .onAppear { updateDraftLanguage(languageScope) }
+            .onChange(of: languageScope) { _, scope in updateDraftLanguage(scope) }
+            .onDisappear {
+                debugger?.retireAgentDraft(buffer)
+                updateDraftLanguage(nil)
+            }
     }
 
     private func message(_ buffer: DocumentBuffer, turn: String, side: RecordedMessageSide) -> some View {

@@ -331,6 +331,18 @@ def verify_routed_receipt(root, language, case, observed):
     return opened
 
 
+def verify_agent_draft_snippet(root, draft_file, events):
+    observed = [json.loads(line) for line in events.read_text().splitlines()]
+    scopes = [row["uri"] for row in observed if row.get("route_root") == "python"]
+    completions = [row["uri"] for row in observed if row.get("route_completion") == "python" and row["prefix"] == "inv"]
+    assert len(scopes) == 1 and scopes[0].startswith("file:///"), observed
+    scope = scopes[0].rstrip("/")
+    assert not scope.startswith(root.as_uri().rstrip("/") + "/") and scope != root.as_uri(), observed
+    assert completions and all(uri.rsplit("/", 1)[0] == scope for uri in completions), observed
+    assert draft_file.read_bytes() == b"Saved document stays separate.\r\n"
+    assert not list(root.rglob("*.py"))
+
+
 def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installed=None):
     receipt_path = folder / "appkit.json"
     host = "Rust-backed AppKit" if rust else "AppKit"
@@ -1203,7 +1215,8 @@ def main():
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
         draft_python = "--agent-draft-python" in sys.argv
-        draft_snippet = "--agent-draft-snippet" in sys.argv
+        mac_draft_snippet = "--mac-agent-draft-snippet" in sys.argv
+        draft_snippet = "--agent-draft-snippet" in sys.argv or mac_draft_snippet
         fence_python = "ordinary" if draft_python else next((kind for kind, flag in (
             ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
         ) if flag in sys.argv), None)
@@ -1256,6 +1269,9 @@ def main():
         events = None
         if draft_snippet:
             source = "Example 🐝\n\n```python\ninv\n```\n\nAfter code"
+            draft_file = root / "conversation/draft.md"
+            draft_file.parent.mkdir()
+            draft_file.write_bytes(b"Saved document stays separate.\r\n")
             routes = folder / "draft-snippet-routes.json"
             routes.write_text(json.dumps({"python": {
                 "path": "0.py", "label": "invoke", "trigger": "", "line": 0, "character": 0,
@@ -1359,6 +1375,18 @@ book
             engine = start_engine(ui)
             processes.append(engine)
             backend = fixture.origin(engine)
+            if mac_draft_snippet:
+                env = {**os.environ, "HICKORY_MAC_DRAFT_ENGINE": backend,
+                       "HICKORY_MAC_DRAFT_SOURCE": source, "HICKORY_RUST_EDITOR": "0"}
+                test = "MacCaretCompletionTests/testMountedAgentDraftCompletion"
+                if bundle := env.get("HICKORY_MAC_DRAFT_TEST_BUNDLE"):
+                    args = ["xcrun", "xctest", "-XCTest", "HickorySimpleTests." + test, bundle]
+                else:
+                    args = ["swift", "test", "--package-path", "apps/apple-simple",
+                            "--scratch-path", "target/apple-simple-appkit-spm", "--filter", test]
+                subprocess.run(args, cwd=ROOT, env=env, check=True, timeout=420)
+                verify_agent_draft_snippet(root, draft_file, events)
+                return
             if mac_routed:
                 mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed, installed=mac_providers)
                 return
@@ -1375,9 +1403,7 @@ book
             driver=fixture.BrowserDriver(fixture.origin(vite)+page, navigate=not (members or rust_snippet or rust_python or fence_python or routed))
             if draft_snippet:
                 receipt = driver.act("agent-draft-snippet", source=source)
-                assert not list(root.glob("*.py"))
-                observed = [json.loads(line) for line in events.read_text().splitlines()]
-                assert any(row.get("route_completion") == "python" and row["prefix"] == "inv" for row in observed), observed
+                verify_agent_draft_snippet(root, draft_file, events)
                 print(json.dumps({"entry": driver.url, **receipt}, ensure_ascii=False))
                 return
             if routed:

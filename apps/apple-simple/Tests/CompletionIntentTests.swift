@@ -17,6 +17,86 @@ import XCTest
 import AppKit
 
 @MainActor final class MacCaretCompletionTests: XCTestCase {
+    func testMountedAgentDraftCompletion() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_MAC_DRAFT_ENGINE"],
+              let source = environment["HICKORY_MAC_DRAFT_SOURCE"] else {
+            throw XCTSkip("Run the source completion fixture with --mac-agent-draft-snippet.")
+        }
+        let engine = try Engine(address: origin)
+        let session = AgentSession()
+        session.prompt = source
+        let host = NSHostingView(rootView: AgentPane(engine: engine, session: session))
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 650),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+
+        func findComposer(_ view: NSView) -> SimpleMacTextView? {
+            if let text = view as? SimpleMacTextView, text.accessibilityLabel() == session.draft.file.path { return text }
+            return view.subviews.lazy.compactMap(findComposer).first
+        }
+        func settle(_ condition: () -> Bool) async throws {
+            for _ in 0..<250 {
+                host.layoutSubtreeIfNeeded()
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await settle { findComposer(host) != nil && session.draft.language != nil }
+        let input = try XCTUnwrap(findComposer(host))
+        let service = try XCTUnwrap(session.draft.language)
+        let scroll = try XCTUnwrap(input.enclosingScrollView)
+        let popup = MacCaretLanguage(buffer: session.draft, input: input, scroll: scroll)
+        XCTAssertTrue(window.makeFirstResponder(input))
+        try await settle { service.status.hasPrefix("LSP") }
+        guard service.status.hasPrefix("LSP") else { throw EngineError(message: service.status) }
+        var submissions = 0
+        input.submitMessage = { submissions += 1 }
+        let range = (source as NSString).range(of: "inv")
+        let selection = NSRange(location: NSMaxRange(range), length: 0)
+        input.setSelectedRange(selection)
+        input.scrollRangeToVisible(selection)
+        XCTAssertEqual(session.draft.selection, selection)
+        XCTAssertTrue(session.draft.showCaretCompletions?() == true)
+        try await settle { popup.offers.first?.label == "invoke" }
+        guard popup.offers.first?.label == "invoke" else {
+            throw EngineError(message: service.caretCompletionMessage)
+        }
+        func press(_ value: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code))
+            if !popup.route(event) { input.keyDown(with: event) }
+        }
+        try press("\r", code: 36)
+        let inserted = (source as NSString).replacingCharacters(in: range, with: "message = print(message)")
+        try await settle { session.prompt == inserted }
+        guard session.prompt == inserted else { throw EngineError(message: service.completionNotice) }
+        XCTAssertEqual(input.selectedRange(), NSRange(location: range.location, length: 7))
+        let field = input.selectedRange()
+        input.insertText("book", replacementRange: field)
+        XCTAssertEqual(session.prompt, (source as NSString).replacingCharacters(in: range, with: "book = print(book)"))
+        input.undoManager?.undo()
+        XCTAssertEqual(session.prompt, inserted)
+        XCTAssertEqual(input.selectedRange(), field)
+        input.undoManager?.undo()
+        XCTAssertEqual(session.prompt, source)
+        XCTAssertEqual(input.selectedRange(), selection)
+        input.undoManager?.redo()
+        XCTAssertEqual(session.prompt, inserted)
+        try press("\t", code: 48)
+        XCTAssertEqual(input.selectedRange(), NSRange(location: range.location + 24, length: 0))
+        try press("\r", code: 36)
+        XCTAssertEqual(submissions, 0)
+        XCTAssertEqual(session.prompt, (source as NSString).replacingCharacters(in: range, with: "message = print(message)\n"))
+        XCTAssertTrue(window.firstResponder === input)
+        XCTAssertTrue(findComposer(host) === input)
+        XCTAssertEqual(session.draft.base, "")
+    }
+
     func testMountedOccurrencesRejectAnOlderBindingReply() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

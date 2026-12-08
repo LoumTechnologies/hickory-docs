@@ -792,7 +792,7 @@ struct PaneView: View {
                 Task { await workspace.agentProposals.prepareRecordedPatch(workspace, message: buffer, source: source, openingLine: line) }
             }, openProjectProposals: {
                 Task { await workspace.agentProposals.open(workspace) }
-            }, workspaceCurrent: { [weak workspace] in
+            }, workspaceEpoch: epoch, workspaceCurrent: { [weak workspace] in
                 guard let workspace else { return false }
                 return workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceRootAddress, root)
                     && exactUTF8(workspace.sourceWorkspaceID, id)
