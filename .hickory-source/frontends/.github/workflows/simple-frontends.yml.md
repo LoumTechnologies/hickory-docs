@@ -10,6 +10,8 @@ A manual dispatch builds the Rust-backed editor and runs a focused
 contributor replay on the selected GitHub-hosted Windows image. Completion
 and signature use the controlled Python server. The occurrence replay
 uses a pinned basedpyright release and holds one reply at the WebSocket.
+The routes option drives the shared controlled completion inventory through
+native keystrokes. Leave the optional language list blank to run all 40.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -27,10 +29,14 @@ on:
   workflow_dispatch:
     inputs:
       contributor_replay:
-        description: WinForms contributor replay
+        description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences]
+        options: [completion, signature, occurrences, routes]
         default: completion
+      routed_language_ids:
+        description: Comma-separated language IDs for a focused routes retest
+        type: string
+        default: ''
       windows_image:
         description: Hosted Windows image for the focused replay
         type: choice
@@ -129,11 +135,12 @@ jobs:
       - uses: actions/setup-python@v5
         if: github.event_name == 'workflow_dispatch'
         with: { python-version: '3.12' }
-      - name: Verify native WinForms contributor editing
+      - name: Verify the focused native WinForms replay
         if: github.event_name == 'workflow_dispatch'
         env:
           HICKORY_RUST_EDITOR: '1'
           HICKORY_WINDOWS_CONTRIBUTOR_REPLAY: ${{ inputs.contributor_replay }}
+          HICKORY_SIMPLE_TEST_ROUTED_IDS: ${{ inputs.routed_language_ids }}
         shell: bash
         run: |
           HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
@@ -143,7 +150,11 @@ jobs:
             npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
             export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$(cygpath -w "$PWD/$provider/node_modules/basedpyright/langserver.index.js")"
           fi
-          node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
+          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == routes ]]; then
+            node scripts/test-simple-windows.mjs --native-routed-completion-only
+          else
+            node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
+          fi
   linux:
     needs: [changes]
     if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')

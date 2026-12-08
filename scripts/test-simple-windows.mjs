@@ -27,14 +27,16 @@ const nativeContributorSignature = process.argv.includes("--native-contributor-s
 const nativeContributorOccurrences = process.argv.includes("--native-contributor-occurrences-only");
 const nativeContributor = nativeContributorSignature || nativeContributorOccurrences ||
   process.argv.includes("--native-contributor-completion-only");
-const focusedNative = nativeGrouped || nativeContributor;
+const nativeRouted = process.argv.includes("--native-routed-completion-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok(!nativeContributor || !nativeGrouped, "Select one focused native replay.");
+assert.ok([nativeGrouped, nativeContributor, nativeRouted].filter(Boolean).length <= 1, "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
 const contributor = nativeContributorOccurrences ? await contributorOccurrenceFixture()
   : nativeContributor ? contributorFixture("prepare") : null;
+const routed = nativeRouted ? routedCompletionFixtures() : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -103,6 +105,7 @@ function workspaceWindowStatus() {
 }
 
 function sendNativeKeys(keys, { focusEditor = true } = {}) {
+  const encodedKeys = Buffer.from(keys, "utf8").toString("base64");
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -123,7 +126,8 @@ function sendNativeKeys(keys, { focusEditor = true } = {}) {
       if ($null -eq $editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
       $editor.SetFocus()
     }
-    [System.Windows.Forms.SendKeys]::SendWait('${keys}')
+    $keys = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedKeys}'))
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
   `], { timeout: 20000, windowsHide: true });
 }
 
@@ -409,6 +413,145 @@ print(json.dumps(result))
     { encoding: "utf8", timeout: 20000 }));
 }
 
+function routedCompletionFixtures() {
+  const program = `
+import json
+import runpy
+import sys
+from pathlib import Path
+
+fixtures = runpy.run_path(sys.argv[1])
+folder = Path(sys.argv[2])
+root = folder / "workspace"
+cases, servers, _ = fixtures["routed_fixtures"](root, folder)
+(root / ".hick-lsp.json").write_text(json.dumps({"servers": servers}), encoding="utf-8")
+print(json.dumps(cases))
+`;
+  return JSON.parse(execFileSync(process.env.HICKORY_SIMPLE_TEST_PYTHON ?? "python",
+    ["-c", program, resolve("scripts/test-source-completion-browser.py"), temp],
+    { encoding: "utf8", timeout: 20000 }));
+}
+
+async function watchNativeSources(page, contributorSource = null) {
+  await page.evaluate(async contributor => {
+    const bridge = await window.hickoryWinFormsSource;
+    const trace = window.winContributor = { opens: [], edits: [], views: [], packets: [], carets: [], selections: [] };
+    const open = bridge.openPane.bind(bridge);
+    bridge.openPane = (id, text, ...args) => {
+      trace.opens.push({ id, text });
+      if (text === contributor) trace.contributor = id;
+      return open(id, text, ...args);
+    };
+    const present = bridge.presentCaretLanguage.bind(bridge);
+    bridge.presentCaretLanguage = (id, revision, sequence, text) => {
+      trace.packets.push({ id, revision, sequence, data: JSON.parse(text) });
+      return present(id, revision, sequence, text);
+    };
+    bridge.sourceFocused.connect(id => { trace.focus = id; });
+    bridge.sourceEdited.connect((id, _revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
+    bridge.sourceBatchEdited.connect((id, _revision, edits) => trace.edits.push({ id, edits }));
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.caretLanguageChanged.connect((id, revision, sequence, caret, reason, typed) => {
+      trace.carets.push({ id, revision, sequence, caret, reason, typed });
+    });
+    bridge.caretCompletionSelected.connect((id, revision, sequence, index) => {
+      trace.selections.push({ id, revision, sequence, index });
+    });
+  }, contributorSource);
+  return () => page.evaluate(() => window.winContributor);
+}
+
+function nativeSourceState(reading, id, original) {
+  let source = original;
+  for (const row of reading.edits.filter(row => row.id === id)) {
+    for (const { start, end, text } of [...row.edits].reverse()) {
+      source = source.slice(0, start) + text + source.slice(end);
+    }
+  }
+  const view = reading.views.findLast(view => view.id === id);
+  return { source, selection: view ? [view.anchor, view.caret] : null, focus: reading.focus };
+}
+
+async function revealNativeCaret(page, id, revision, caret) {
+  return page.evaluate(async ({ id, revision, caret }) => {
+    const bridge = await window.hickoryWinFormsSource;
+    return new Promise(resolve => bridge.revealPane(id, revision, caret, caret, "", resolve));
+  }, { id, revision, caret });
+}
+
+async function verifyNativeRoutedCompletion(page, tree, cases) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
+  // SendKeys treats these punctuation marks as control syntax. Escape only
+  // typed source text, so the explicit completion shortcut remains a chord.
+  const type = source => key(source.replace(/[+^%~(){}\[\]]/g, mark => "{" + mark + "}"));
+  for (const [language, profile] of Object.entries(cases)) {
+    const { path, source, anchor, label, trigger, prefix } = profile;
+    console.log("WinForms completion route", language, path);
+    await tree.getByTitle(path, { exact: true }).click();
+    await expect(page.getByRole("tab").filter({ hasText: path })).toHaveAttribute("aria-selected", "true");
+    await expect(pane).toBeVisible();
+    const native = await eventually(async () => {
+      const reading = await trace();
+      const opened = reading.opens.findLast(entry => entry.text === source);
+      return opened && reading.views.findLast(view => view.id === opened.id);
+    }, language + " native viewport");
+    const { id, revision } = native;
+    const end = anchor + label.length;
+    const start = anchor - trigger.length;
+    const left = source.slice(0, start);
+    const right = source.slice(end);
+    const typed = left + trigger + prefix + right;
+    const typedCaret = anchor + prefix.length;
+    const expectState = (draft, caret) => expect.poll(async () => nativeSourceState(await trace(), id, source))
+      .toEqual({ source: draft, selection: [caret, caret], focus: id });
+    await eventually(async () => (await contributorProviderEvents()).some(event =>
+      event.route_open === language && event.languageId === language), language + " provider open");
+    assert.equal(await revealNativeCaret(page, id, revision, end), true, language + " caret reveal");
+    await expectState(source, end);
+    const bounds = await pane.boundingBox();
+    key(`{BACKSPACE ${end - start}}`);
+    await expectState(left + right, start);
+    if (trigger) {
+      type(trigger);
+      await expectState(left + trigger + right, anchor);
+      await eventually(async () => (await contributorProviderEvents()).some(event =>
+        event.route_completion === language && event.prefix === "" &&
+        event.context?.triggerCharacter === trigger.at(-1)), language + " punctuation request", 15000);
+    }
+    type(prefix);
+    await expectState(typed, typedCaret);
+    if (!trigger) key("^ ");
+    await expect.poll(async () => {
+      const reading = await trace();
+      const caret = reading.carets.findLast(row => row.id === id && row.caret === typedCaret);
+      return reading.packets.findLast(row => row.id === id && row.sequence === caret?.sequence &&
+        row.data.rows)?.data.rows.map(row => row.label);
+    }, { timeout: 15000 }).toEqual([label]);
+    const completion = (await contributorProviderEvents()).find(event => event.route_completion === language &&
+      event.prefix === prefix && event.position.line === profile.line &&
+      event.position.character === profile.character + prefix.length);
+    assert.ok(completion, language + " exact provider prefix and position");
+    key(trigger ? "{TAB}" : "{ENTER}");
+    await expectState(source, end);
+    key("^z");
+    await expectState(typed, typedCaret);
+    key("^+z");
+    await expectState(source, end);
+    const last = (await trace()).views.findLast(view => view.id === id);
+    assert.equal(last.firstVisible, native.firstVisible);
+    assert.equal(last.horizontal, native.horizontal);
+    assert.deepEqual(await pane.boundingBox(), bounds);
+    assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(source)));
+    console.log("WinForms routed completion receipt", JSON.stringify({
+      language, path, trigger, prefix, typed, accepted: source, selection: [end, end], bounds,
+    }));
+  }
+  console.log("WinForms routed completion count", Object.keys(cases).length);
+}
+
 async function verifyNativeContributor(page, tree, profile, requests) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   const replyIds = new Set();
@@ -465,34 +608,10 @@ async function verifyNativeContributor(page, tree, profile, requests) {
       event.route_open === "python" && event.uri.endsWith("/" + profile.projectedPath)),
       "the project's projected Python document to open");
   }
-  await page.evaluate(async source => {
-    const bridge = await window.hickoryWinFormsSource;
-    const trace = window.winContributor = { edits: [], views: [], packets: [], carets: [], selections: [] };
-    const open = bridge.openPane.bind(bridge);
-    bridge.openPane = (id, text, ...args) => {
-      if (text === source) trace.contributor = id;
-      return open(id, text, ...args);
-    };
-    const present = bridge.presentCaretLanguage.bind(bridge);
-    bridge.presentCaretLanguage = (id, revision, sequence, text) => {
-      trace.packets.push({ id, revision, sequence, data: JSON.parse(text) });
-      return present(id, revision, sequence, text);
-    };
-    bridge.sourceFocused.connect(id => { trace.focus = id; });
-    bridge.sourceEdited.connect((id, _revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
-    bridge.sourceBatchEdited.connect((id, _revision, edits) => trace.edits.push({ id, edits }));
-    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
-    bridge.caretLanguageChanged.connect((id, revision, sequence, caret, reason, typed) => {
-      trace.carets.push({ id, revision, sequence, caret, reason, typed });
-    });
-    bridge.caretCompletionSelected.connect((id, revision, sequence, index) => {
-      trace.selections.push({ id, revision, sequence, index });
-    });
-  }, profile.source);
+  const trace = await watchNativeSources(page, profile.source);
   await tree.getByTitle(profile.path, { exact: true }).click();
   await expect(page.getByRole("tab").filter({ hasText: profile.path })).toHaveAttribute("aria-selected", "true");
   await expect(pane).toBeVisible();
-  const trace = () => page.evaluate(() => window.winContributor);
   const bounds = await pane.boundingBox();
   const nativeView = await eventually(async () => {
     const reading = await trace();
@@ -506,22 +625,9 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   const authoredUri = "hick:///" + encodeURIComponent(profile.path);
   await eventually(() => diagnostics.has(authoredUri), "diagnostics addressed to the opened contributor");
   const end = profile.anchor + profile.label.length;
-  assert.equal(await page.evaluate(async ({ id, revision, end }) => {
-    const bridge = await window.hickoryWinFormsSource;
-    return new Promise(resolve => bridge.revealPane(id, revision, end, end, "", resolve));
-  }, { id, revision, end }), true, "The native contributor could not reveal the target member.");
+  assert.equal(await revealNativeCaret(page, id, revision, end), true, "The native contributor could not reveal the target member.");
   const key = keys => sendNativeKeys(keys, { focusEditor: false });
-  const state = async () => {
-    const reading = await trace();
-    let source = profile.source;
-    for (const row of reading.edits.filter(row => row.id === id)) {
-      for (const { start, end, text } of [...row.edits].reverse()) {
-        source = source.slice(0, start) + text + source.slice(end);
-      }
-    }
-    const view = reading.views.findLast(view => view.id === id);
-    return { source, selection: view ? [view.anchor, view.caret] : null, focus: reading.focus };
-  };
+  const state = async () => nativeSourceState(await trace(), id, profile.source);
   const expectState = (source, caret) => expect.poll(state).toEqual({ source, selection: [caret, caret], focus: id });
   const from = profile.anchor - profile.trigger.length;
   const suffix = profile.source.slice(end);
@@ -663,7 +769,9 @@ try {
   const refused = await fetch(endpoint, { headers: { Origin: "https://other.example" } });
   assert.equal(refused.status, 403);
 
-  if (contributor) {
+  if (routed) {
+    await verifyNativeRoutedCompletion(page, tree, routed);
+  } else if (contributor) {
     const requests = [];
     try {
       await verifyNativeContributor(page, tree, contributor, requests);
@@ -705,10 +813,10 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor) {
+  if (contributor || routed) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
-    { message: "The contributor replay should leave a clean workspace." }).toBe(true);
+    { message: "The completion replay should leave a clean workspace." }).toBe(true);
   }
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     `if (-not (Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`],
