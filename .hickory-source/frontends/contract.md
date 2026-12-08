@@ -6194,6 +6194,27 @@ the main entry, and `--stock-source-editor` for CodeMirror. See
 The existing clangd hover replay also passed for keyboard and touch
 diagnostics, gutter overflow and stale Quick Fix refusal.
 
+### Editing constructed code in a browser patch
+
+The mounted CodeMirror source editor passed this replay in both the main
+browser and Simple Browser. Open the patch's **Render embedded content**
+gutter action. The before pane stays read-only. Type `(` after `render`
+in the after pane. The editor shows `render()` with a collapsed selection
+at authored UTF-16 offset 19. Deliver a browser paste event containing
+`1,\r\n   2,\n   3`. The selection moves to offset 33 and stays focused.
+
+After the patch reaches **Up to date**, materialize the outer document from
+its current authored text. The reconstructed `x.py` is
+`# 🐝 stable\nrender(1,\r\n   2,\n   3)\n`. Undo restores the paired text
+and offset 19. Redo restores the pasted bytes and offset 33 in the same
+inner DOM editor. The scratch workspace file stays byte-identical on disk.
+
+Replay with `python3 scripts/test-simple-browser.py --patch-editing-only`.
+Add `--browser-root` for the main entry. The clipboard payload is a browser
+paste event. The Rust-backed outer editor's rich-content action is still
+needed for this scenario.
+
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

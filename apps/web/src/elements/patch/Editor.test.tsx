@@ -10,6 +10,7 @@ import type { RenderedSlot } from "../../editor/rendered";
 import type { SlotContext } from "../types";
 import { UiActions } from "../../lib/uiActions";
 import { UiActionContext } from "../../lib/uiActionBridge";
+import { authoredSource, editorOffset, sourceText } from "../../simple/SourceText";
 import { PatchEditor } from "./Editor";
 
 vi.mock("../../api/client", () => ({ request: vi.fn() }));
@@ -25,10 +26,10 @@ const source = `<hick:project/><hick:file id="base" path="app.py">old\n</hick:fi
 +new
 </hick:patch>`;
 function mount(text = source, readOnly = false, registry?: UiActions) {
-  const view = new EditorView({ state: EditorState.create({ doc: text, extensions: [EditorState.readOnly.of(readOnly)] }) }); views.push(view);
+  const view = new EditorView({ state: EditorState.create({ doc: text, extensions: [sourceText(text), EditorState.readOnly.of(readOnly)] }) }); views.push(view);
   const block = parseHickDoc(text).blocks.find(block => block.name === "patch")!;
   const slot: RenderedSlot = { key: "patch-0", el: document.createElement("div"), kind: "patch", index: 0,
-    at: block.from, span: [block.from, block.to], text: text.slice(block.contentFrom, block.contentTo), renderer: "", asserts: [] };
+    at: editorOffset(view.state, block.from), span: [editorOffset(view.state, block.from), editorOffset(view.state, block.to)], text: text.slice(block.contentFrom, block.contentTo), renderer: "", asserts: [] };
   const cx: SlotContext = { view, path: "project.md", docId: "untitled", execBlocks: [], diagramBlocks: [], runningCells: new Set(), replaying: [], replaceBlockContent: vi.fn() };
   const ui = render(registry ? <UiActionContext.Provider value={registry}><PatchEditor slot={slot} cx={cx} /></UiActionContext.Provider> : <PatchEditor slot={slot} cx={cx} />);
   const inner = () => EditorView.findFromDOM(ui.container.querySelector<HTMLElement>(".comparison-side:last-child .cm-editor")!)!;
@@ -118,4 +119,18 @@ it("does not adopt an inspection error from a retired document owner", async () 
   await screen.findByText("app.py · Up to date");
   await act(async () => { reject(Error("retired inspection failed")); });
   expect(screen.queryByText("retired inspection failed")).toBeNull();
+});
+
+it("reconstructs mixed draft line endings from the regenerated patch", async () => {
+  const { ui, view, inner } = mount("# 🐝\r\n\r\n" + source);
+  await waitFor(() => expect(ui.container.querySelector(".comparison-side .cm-editor")).not.toBeNull());
+  inner().dispatch({ selection: { anchor: 3 } });
+  fireEvent.paste(inner().contentDOM, { clipboardData: { getData: () => "\r\nsecond\nthird" } });
+  await screen.findByText("app.py · Up to date");
+  const authored = authoredSource(view.state);
+  expect(authored.startsWith("# 🐝\r\n\r\n")).toBe(true);
+  const project = materializeProject("project.md", { "project.md": authored });
+  const output = new TextDecoder().decode(new Uint8Array(project.new[0].bytes));
+  expect(output).toBe("new\r\nsecond\nthird\n");
+  expect(authoredSource(inner().state)).toBe(output);
 });

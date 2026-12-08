@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { useUiCommands, useUiRevision } from "../../lib/uiActionBridge";
 import { useUiReading } from "../../lib/uiReading";
 import { request } from "../../api/client";
+import { authoredOffset, authoredReplacement, authoredSource } from "../../simple/SourceText";
 import { ComparisonEditor } from "../../components/ComparisonEditor";
 import { DiffView } from "../../components/DiffView";
 import { parseHickDoc } from "../../editor/hickDoc";
@@ -46,12 +47,13 @@ function OwnedPatchEditor({ slot, cx }: Props) {
     setError(""); setLoading(true);
     try {
       if (!cx.view) throw new Error("Open the source editor to inspect this patch.");
-      const source = cx.view.state.doc.toString();
+      const source = authoredSource(cx.view.state);
+      const at = authoredOffset(cx.view.state, slot.at);
       const context = cx.capturedProject ? { entry: cx.capturedProject.entry, sources: { ...cx.capturedProject.sources, [cx.capturedProject.document ?? cx.capturedProject.entry]: source } } : cx.docId && cx.docId !== "untitled"
         ? await request<{ entry: string; sources: Record<string, string> }>("POST", `/api/docs/${encodeURIComponent(cx.docId)}/project`, { source })
         : { entry: "project.md", sources: { "project.md": source } };
       const project = materializeProject(context.entry, context.sources, cx.capturedProject?.input);
-      const id = parseHickDoc(source).blocks.find(b => b.name === "patch" && b.from === slot.at)?.attrs.id;
+      const id = parseHickDoc(source).blocks.find(b => b.name === "patch" && b.from === at)?.attrs.id;
       if (!id || !project.local_states[id]) throw new Error("Give this patch an explicit id before editing its constructed code.");
       const state = project.local_states[id];
       const paths = patchPaths(state);
@@ -62,7 +64,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
   };
   useEffect(() => { void inspect(); return () => { loadGeneration.current++; }; }, [cx.view, cx.docId, cx.capturedProject?.sources, cx.capturedProject?.input]);
   useEffect(() => {
-    if (capture && !draft && cx.view?.state.doc.toString() !== capture.source) void inspect();
+    if (capture && !draft && cx.view && authoredSource(cx.view.state) !== capture.source) void inspect();
   }, [slot.text]);
   const save = async () => {
     setError("");
@@ -71,7 +73,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
       if (!capture || !draft || !cx.view) return;
       if (contextRevision !== capture.contextRevision) throw Error("The captured project changed. Reload this patch before saving its draft.");
       if (cx.view.state.readOnly && !cx.capturedProject?.editPatch) throw new Error("This source is read-only. Fork it before editing.");
-      if (cx.view.state.doc.toString() !== capture.source) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
+      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
       const state = capture.project.local_states[capture.id];
       const text = draft.sources.find(s => s.id === draft[side])!.text;
       const newEntries = state.new.map(e => e.path === path ? { ...e, bytes: [...new TextEncoder().encode(text)], origins: [] } : e);
@@ -92,6 +94,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
       } else sources = regenerateProjectPatch(capture.entry, capture.sources, input, capture.id, newEntries);
       const replacement = sources[cx.capturedProject?.document ?? capture.entry];
       const project = materializeProject(capture.entry, sources, input);
+      const transaction = authoredReplacement(cx.view.state, replacement);
       if (cx.capturedProject?.editPatch) {
         cx.capturedProject.editPatch(sources);
         cx.capturedProject.draftPending?.(capture.id, false);
@@ -103,16 +106,12 @@ function OwnedPatchEditor({ slot, cx }: Props) {
         await request("POST",`/api/docs/${encodeURIComponent(cx.docId)}/project/apply`,{baseline:capture.sources,documents:sources,expected:{entries}});
       }
       if (!mounted.current || currentCallbacks.current !== callbacks) return;
-      if (cx.view.state.doc.toString() !== capture.source) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
-      // Change only the differing source span so surrounding selections and
-      // rendered editors retain their positions, focus and undo history.
-      let from = 0, suffix = 0;
-      while (from < capture.source.length && from < replacement.length && capture.source[from] === replacement[from]) from++;
-      if (from > 0 && /[\uD800-\uDBFF]/.test(capture.source[from - 1])) from--;
-      while (suffix < capture.source.length - from && suffix < replacement.length - from && capture.source[capture.source.length - suffix - 1] === replacement[replacement.length - suffix - 1]) suffix++;
-      if (suffix > 0 && /[\uDC00-\uDFFF]/.test(capture.source[capture.source.length - suffix])) suffix--;
+      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
+      cx.view.dispatch({ ...transaction, ...(!cx.capturedProject?.editPatch ? {
+        userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch",
+      } : {}) });
+      if (authoredSource(cx.view.state) !== replacement) throw new Error("The document did not accept the regenerated patch. The draft is unsaved.");
       setCapture({ ...capture, sources, source: replacement, project });
-      cx.view.dispatch({ changes: { from, to: capture.source.length - suffix, insert: replacement.slice(from, replacement.length - suffix) }, ...(!cx.capturedProject?.editPatch ? {userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch"} : {}) });
       if (latestDraft.current === draft) { setDraft(null); draftAssisted.current = false; }
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (mounted.current) setSaving(false); }

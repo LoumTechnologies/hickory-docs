@@ -2756,6 +2756,69 @@ try {
           await editor("sample.txt").waitFor();
           value = { height, opened: await editor("sample.txt").innerText() }; break;
         }
+        case "patch-editing": {
+          await page.getByRole("button", { name: "Render embedded content", exact: true }).click();
+          const expected = "# 🐝 stable\nrender\n";
+          const paired = "# 🐝 stable\nrender()\n";
+          const pasted = "# 🐝 stable\nrender(1,\r\n   2,\n   3)\n";
+          const undo = process.platform === "darwin" ? "Meta+z" : "Control+z";
+          const redo = process.platform === "darwin" ? "Meta+Shift+z" : "Control+Shift+z";
+          const patch = page.getByRole("region", { name: "Project patch editor" });
+          const original = patch.getByLabel("Before this patch", { exact: true });
+          const draft = patch.getByLabel("After this patch", { exact: true });
+          await expect(draft).toBeEditable();
+          await expect(original).toHaveAttribute("contenteditable", "false");
+          const instance = await draft.elementHandle();
+          const options = patch.locator('summary[aria-label="Patch options"]');
+          const state = () => draft.evaluate(async node => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { authoredSource, authoredSelection } = await import("/src/simple/SourceText.ts");
+            const { state } = EditorView.findFromDOM(node);
+            return { source: authoredSource(state), selection: authoredSelection(state), focus: node === node.getRootNode().activeElement };
+          });
+          expect((await state()).source).toBe(expected);
+          await draft.getByText("render", { exact: true }).click();
+          await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowRight" : "End");
+          await page.keyboard.insertText("(");
+          const caret = expected.indexOf("render") + "render(".length;
+          await expect.poll(state).toEqual({ source: paired, selection: [{ anchor: caret, head: caret }], focus: true });
+          await options.click();
+          await expect(patch.getByText("x.py · Up to date", { exact: true })).toBeVisible();
+          await options.click();
+          await draft.focus();
+          await draft.evaluate(node => {
+            const data = new DataTransfer();
+            data.setData("text/plain", "1,\r\n   2,\n   3");
+            node.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+          });
+          const pastedCaret = caret + "1,\r\n   2,\n   3".length;
+          await expect.poll(state).toEqual({ source: pasted, selection: [{ anchor: pastedCaret, head: pastedCaret }], focus: true });
+          // Let the normal patch revalidation reconcile the draft before touching history.
+          await options.click();
+          await expect(patch.getByText("x.py · Up to date", { exact: true })).toBeVisible();
+          const outer = editor(request.path);
+          const built = await outer.evaluate(async (node, path) => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { authoredSource } = await import("/src/simple/SourceText.ts");
+            const { materializeProject } = await import("/src/editor/hickLang.ts");
+            const source = authoredSource(EditorView.findFromDOM(node).state);
+            const file = materializeProject(path, { [path]: source }).new.find(entry => entry.path === "x.py");
+            return new TextDecoder().decode(new Uint8Array(file.bytes));
+          }, request.path);
+          expect(built).toBe(pasted);
+          await options.click();
+          await draft.focus();
+          await expect.poll(state).toEqual({ source: pasted, selection: [{ anchor: pastedCaret, head: pastedCaret }], focus: true });
+          await page.keyboard.press(undo);
+          await expect.poll(state).toEqual({ source: paired, selection: [{ anchor: caret, head: caret }], focus: true });
+          await page.keyboard.press(redo);
+          await expect.poll(state).toEqual({ source: pasted, selection: [{ anchor: pastedCaret, head: pastedCaret }], focus: true });
+          expect(await draft.evaluate((node, mounted) => node === mounted, instance)).toBe(true);
+          await expect(original.getByText("renderOld", { exact: true })).toBeVisible();
+          await expect(patch.getByRole("alert")).toHaveCount(0);
+          value = { input: expected, paired, caret, pasted, pastedCaret, constructed: built };
+          break;
+        }
         case "inline-feature-state": {
           if (request.kind === "diagram") {
             const graph = page.locator(".rendered-diagram");
@@ -2767,6 +2830,7 @@ try {
             value = await content.evaluate(node => ({ keywords: [...node.querySelectorAll(".tok-keyword")].map(token => token.textContent), colored: getComputedStyle(node.querySelector(".tok-keyword")).color !== getComputedStyle(node).color }));
           } else {
             const patch = page.locator('[aria-label="Project patch editor"]');
+            await page.getByRole("button", { name: "Render embedded content", exact: true }).click();
             await patch.locator(".comparison-panes .cm-content").first().waitFor();
             value = { editors: await patch.locator(".cm-content").count(), code: await patch.locator(".cm-content").allTextContents(), alerts: await patch.getByRole("alert").allTextContents() };
           }

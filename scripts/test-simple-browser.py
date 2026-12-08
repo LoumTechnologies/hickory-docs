@@ -1566,6 +1566,16 @@ def element_authoring_acceptance(driver, folder):
     assert (folder / path).read_bytes() == source.encode()
 
 
+def patch_editing_acceptance(driver, folder):
+    path = "patch.md"
+    original = (folder / path).read_bytes()
+    driver.act("open", path=path)
+    receipt = driver.act("patch-editing", path=path)
+    assert receipt["constructed"] == "# 🐝 stable\nrender(1,\r\n   2,\n   3)\n", receipt
+    assert (folder / path).read_bytes() == original, "The unsaved source document must stay off disk"
+    print(json.dumps(receipt, ensure_ascii=False))
+
+
 def inline_features_acceptance(driver, folder):
     # These observations go through real DOM controls and exact workspace bytes.
     for path, kind in [("diagram.md", "diagram"), ("fenced.md", "syntax"), ("patch.md", "patch")]:
@@ -1665,6 +1675,9 @@ if __name__ == "__main__":
         (folder / "diagram.md").write_text('<hick:diagram renderer="graph">{"topology":{"nodes":[{"id":"a","href":"sample.txt"},{"id":"b"},{"id":"c"}],"edges":[{"from":"a","to":"b"}]},"layout":{"a":{"x":0,"y":0},"b":{"x":180,"y":0},"c":{"x":360,"y":0}}}</hick:diagram>')
         (folder / "fenced.md").write_text('# Fenced section\n\n```python\ndef coupon():\n    return "café 😀"\n```\n')
         (folder / "patch.md").write_text('<hick:project/>\n<hick:file id="base" path="x.py">\nprint(1)\n</hick:file>\n```patch id="change" after="base"\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-print(1)\n+print(2)\n```\n')
+        if "--patch-editing-only" in sys.argv:
+            (folder / "patch.md").write_bytes(('<hick:project/>\n<hick:file id="base" path="x.py">\n# 🐝 stable\nrenderOld\n</hick:file>\n'
+                '```patch id="change" after="base"\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n # 🐝 stable\n-renderOld\n+render\n```\n\n# Neighbor stays\n').encode())
         table_source = (ROOT / "examples/simple-ui/tables.md").read_text()
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
@@ -2219,6 +2232,8 @@ raise RuntimeError('wrong assistant fence')
             elif "--element-authoring-only" in sys.argv:
                 element_authoring_acceptance(driver, folder)
                 print("Browser: source previews, gutter edits, two Undo steps, editor geometry and unchanged disk bytes passed")
+            elif "--patch-editing-only" in sys.argv:
+                patch_editing_acceptance(driver, folder)
             elif "--inline-features-only" in sys.argv:
                 inline_features_acceptance(driver, folder)
                 print("Browser: real inline diagram, fenced syntax colors, heading fold and editable project patch passed")

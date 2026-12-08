@@ -20,6 +20,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { useUiCommands, useUiRevision } from "../../lib/uiActionBridge";
 import { useUiReading } from "../../lib/uiReading";
 import { request } from "../../api/client";
+import { authoredOffset, authoredReplacement, authoredSource } from "../../simple/SourceText";
 import { ComparisonEditor } from "../../components/ComparisonEditor";
 import { DiffView } from "../../components/DiffView";
 import { parseHickDoc } from "../../editor/hickDoc";
@@ -57,6 +58,12 @@ export function PatchEditor(props: Props) {
 <a id="f-dc5641c063e3-OwnedPatchEditor"></a>
 ### `OwnedPatchEditor`
 
+Read and regenerate the project from the outer editor's authored text.
+Translate the widget's displayed offset before identifying the patch in
+that text. Revalidate the draft as a whole project and publish an authored
+transaction to the outer editor so patch payload endings survive replay.
+Check the resulting text before clearing the draft.
+
 <storycode:copy id="f-dc5641c063e3-OwnedPatchEditor">
 function OwnedPatchEditor({ slot, cx }: Props) {
   const callbacks = useMemo(() => crypto.randomUUID(), [cx.capturedProject?.editPatch, cx.capturedProject?.draftPending]);
@@ -79,12 +86,13 @@ function OwnedPatchEditor({ slot, cx }: Props) {
     setError(""); setLoading(true);
     try {
       if (!cx.view) throw new Error("Open the source editor to inspect this patch.");
-      const source = cx.view.state.doc.toString();
+      const source = authoredSource(cx.view.state);
+      const at = authoredOffset(cx.view.state, slot.at);
       const context = cx.capturedProject ? { entry: cx.capturedProject.entry, sources: { ...cx.capturedProject.sources, [cx.capturedProject.document ?? cx.capturedProject.entry]: source } } : cx.docId && cx.docId !== "untitled"
         ? await request<{ entry: string; sources: Record<string, string> }>("POST", `/api/docs/${encodeURIComponent(cx.docId)}/project`, { source })
         : { entry: "project.md", sources: { "project.md": source } };
       const project = materializeProject(context.entry, context.sources, cx.capturedProject?.input);
-      const id = parseHickDoc(source).blocks.find(b => b.name === "patch" && b.from === slot.at)?.attrs.id;
+      const id = parseHickDoc(source).blocks.find(b => b.name === "patch" && b.from === at)?.attrs.id;
       if (!id || !project.local_states[id]) throw new Error("Give this patch an explicit id before editing its constructed code.");
       const state = project.local_states[id];
       const paths = patchPaths(state);
@@ -95,7 +103,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
   };
   useEffect(() => { void inspect(); return () => { loadGeneration.current++; }; }, [cx.view, cx.docId, cx.capturedProject?.sources, cx.capturedProject?.input]);
   useEffect(() => {
-    if (capture && !draft && cx.view?.state.doc.toString() !== capture.source) void inspect();
+    if (capture && !draft && cx.view && authoredSource(cx.view.state) !== capture.source) void inspect();
   }, [slot.text]);
   const save = async () => {
     setError("");
@@ -104,7 +112,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
       if (!capture || !draft || !cx.view) return;
       if (contextRevision !== capture.contextRevision) throw Error("The captured project changed. Reload this patch before saving its draft.");
       if (cx.view.state.readOnly && !cx.capturedProject?.editPatch) throw new Error("This source is read-only. Fork it before editing.");
-      if (cx.view.state.doc.toString() !== capture.source) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
+      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
       const state = capture.project.local_states[capture.id];
       const text = draft.sources.find(s => s.id === draft[side])!.text;
       const newEntries = state.new.map(e => e.path === path ? { ...e, bytes: [...new TextEncoder().encode(text)], origins: [] } : e);
@@ -125,6 +133,7 @@ function OwnedPatchEditor({ slot, cx }: Props) {
       } else sources = regenerateProjectPatch(capture.entry, capture.sources, input, capture.id, newEntries);
       const replacement = sources[cx.capturedProject?.document ?? capture.entry];
       const project = materializeProject(capture.entry, sources, input);
+      const transaction = authoredReplacement(cx.view.state, replacement);
       if (cx.capturedProject?.editPatch) {
         cx.capturedProject.editPatch(sources);
         cx.capturedProject.draftPending?.(capture.id, false);
@@ -136,16 +145,12 @@ function OwnedPatchEditor({ slot, cx }: Props) {
         await request("POST",`/api/docs/${encodeURIComponent(cx.docId)}/project/apply`,{baseline:capture.sources,documents:sources,expected:{entries}});
       }
       if (!mounted.current || currentCallbacks.current !== callbacks) return;
-      if (cx.view.state.doc.toString() !== capture.source) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
-      // Change only the differing source span so surrounding selections and
-      // rendered editors retain their positions, focus and undo history.
-      let from = 0, suffix = 0;
-      while (from < capture.source.length && from < replacement.length && capture.source[from] === replacement[from]) from++;
-      if (from > 0 && /[\uD800-\uDBFF]/.test(capture.source[from - 1])) from--;
-      while (suffix < capture.source.length - from && suffix < replacement.length - from && capture.source[capture.source.length - suffix - 1] === replacement[replacement.length - suffix - 1]) suffix++;
-      if (suffix > 0 && /[\uDC00-\uDFFF]/.test(capture.source[capture.source.length - suffix])) suffix--;
+      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
+      cx.view.dispatch({ ...transaction, ...(!cx.capturedProject?.editPatch ? {
+        userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch",
+      } : {}) });
+      if (authoredSource(cx.view.state) !== replacement) throw new Error("The document did not accept the regenerated patch. The draft is unsaved.");
       setCapture({ ...capture, sources, source: replacement, project });
-      cx.view.dispatch({ changes: { from, to: capture.source.length - suffix, insert: replacement.slice(from, replacement.length - suffix) }, ...(!cx.capturedProject?.editPatch ? {userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch"} : {}) });
       if (latestDraft.current === draft) { setDraft(null); draftAssisted.current = false; }
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (mounted.current) setSaving(false); }
@@ -273,6 +278,7 @@ import type { RenderedSlot } from "../../editor/rendered";
 import type { SlotContext } from "../types";
 import { UiActions } from "../../lib/uiActions";
 import { UiActionContext } from "../../lib/uiActionBridge";
+import { authoredSource, editorOffset, sourceText } from "../../simple/SourceText";
 import { PatchEditor } from "./Editor";
 
 vi.mock("../../api/client", () => ({ request: vi.fn() }));
@@ -313,10 +319,10 @@ const source = `<hick:project/><hick:file id="base" path="app.py">old\n</hick:fi
 
 <storycode:copy id="f-dc4ea70ab787-mount">
 function mount(text = source, readOnly = false, registry?: UiActions) {
-  const view = new EditorView({ state: EditorState.create({ doc: text, extensions: [EditorState.readOnly.of(readOnly)] }) }); views.push(view);
+  const view = new EditorView({ state: EditorState.create({ doc: text, extensions: [sourceText(text), EditorState.readOnly.of(readOnly)] }) }); views.push(view);
   const block = parseHickDoc(text).blocks.find(block => block.name === "patch")!;
   const slot: RenderedSlot = { key: "patch-0", el: document.createElement("div"), kind: "patch", index: 0,
-    at: block.from, span: [block.from, block.to], text: text.slice(block.contentFrom, block.contentTo), renderer: "", asserts: [] };
+    at: editorOffset(view.state, block.from), span: [editorOffset(view.state, block.from), editorOffset(view.state, block.to)], text: text.slice(block.contentFrom, block.contentTo), renderer: "", asserts: [] };
   const cx: SlotContext = { view, path: "project.md", docId: "untitled", execBlocks: [], diagramBlocks: [], runningCells: new Set(), replaying: [], replaceBlockContent: vi.fn() };
   const ui = render(registry ? <UiActionContext.Provider value={registry}><PatchEditor slot={slot} cx={cx} /></UiActionContext.Provider> : <PatchEditor slot={slot} cx={cx} />);
   const inner = () => EditorView.findFromDOM(ui.container.querySelector<HTMLElement>(".comparison-side:last-child .cm-editor")!)!;
@@ -439,11 +445,35 @@ it("does not adopt an inspection error from a retired document owner", async () 
 });
 </storycode:copy>
 
+### Rebuild the project from the edited patch source
+
+The comparison draft uses its own history and normalized display. Wait for
+the patch to regenerate, then materialize the outer editor's authored bytes
+to prove that the draft and its reconstructed file agree. A CRLF before
+the patch also exercises the widget's offset mapping.
+
+<storycode:copy id="patch-editor-test-rebuild-authored">
+
+it("reconstructs mixed draft line endings from the regenerated patch", async () => {
+  const { ui, view, inner } = mount("# 🐝\r\n\r\n" + source);
+  await waitFor(() => expect(ui.container.querySelector(".comparison-side .cm-editor")).not.toBeNull());
+  inner().dispatch({ selection: { anchor: 3 } });
+  fireEvent.paste(inner().contentDOM, { clipboardData: { getData: () => "\r\nsecond\nthird" } });
+  await screen.findByText("app.py · Up to date");
+  const authored = authoredSource(view.state);
+  expect(authored.startsWith("# 🐝\r\n\r\n")).toBe(true);
+  const project = materializeProject("project.md", { "project.md": authored });
+  const output = new TextDecoder().decode(new Uint8Array(project.new[0].bytes));
+  expect(output).toBe("new\r\nsecond\nthird\n");
+  expect(authoredSource(inner().state)).toBe(output);
+});
+</storycode:copy>
+
 ### Assemble `apps/web/src/elements/patch/Editor.test.tsx`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="apps/web/src/elements/patch/Editor.test.tsx"><storycode:paste select="#f-dc4ea70ab787-expression_statement"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-2"/><storycode:paste select="#f-dc4ea70ab787-views"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-3"/><storycode:paste select="#f-dc4ea70ab787-source"/><storycode:paste select="#f-dc4ea70ab787-mount"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-4"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-5"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-6"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-7"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-8"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-9"/></storycode:file>
+<storycode:file path="apps/web/src/elements/patch/Editor.test.tsx"><storycode:paste select="#f-dc4ea70ab787-expression_statement"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-2"/><storycode:paste select="#f-dc4ea70ab787-views"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-3"/><storycode:paste select="#f-dc4ea70ab787-source"/><storycode:paste select="#f-dc4ea70ab787-mount"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-4"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-5"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-6"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-7"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-8"/><storycode:paste select="#f-dc4ea70ab787-expression_statement-9"/><storycode:paste select="#patch-editor-test-rebuild-authored"/></storycode:file>
 
 
 </storycode:doc>
