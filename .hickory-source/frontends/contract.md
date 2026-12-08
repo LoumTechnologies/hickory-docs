@@ -5991,6 +5991,17 @@ focused editor kept its bounds and the saved bytes stayed exact. See
 `occurrences-rust-mounted-ime-open.log` and the outer and inner captures
 under `target/issue137-compose-contributor/`.
 
+Both mounted Android editors also used Edit → Next Occurrence and
+Previous Occurrence with basedpyright and the keyboard open. The native
+caret moved from UTF-16 offset 17 to 31 and back. After moving to the
+shadowing declaration at 95, Next went to 120. At each stop the same
+editor retained focus and bounds, and the saved file stayed exact.
+Replay with `--android-occurrences` or `--android-rust-occurrences` in
+`scripts/test-source-completion-browser.py`. See
+`occurrences-stock-touch-tracked-stable.log` and
+`occurrences-rust-touch-tracked.log` under
+`target/issue137-compose-contributor/`.
+
 A controlled Android replay held the outer binding while the caret moved
 to the inner declaration. After the provider released the old reply,
 the visible inner highlight pixels were identical and Next Occurrence

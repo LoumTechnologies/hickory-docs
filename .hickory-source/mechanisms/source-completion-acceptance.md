@@ -1479,6 +1479,14 @@ the popup while the earlier reply is pending. Compare the on-screen popup
 pixels after the obsolete reply arrives, then accept by Tab and check native
 Undo and Redo with the same source and caret assertions as the other routes.
 
+Use `--android-occurrences` or `--android-rust-occurrences` with a
+mounted Android editor and the basedpyright entry point in
+`HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`. Move the caret to an outer binding,
+use the touch Edit menu in both directions, then repeat from the inner
+binding. Compare the focused source, exact caret, saved bytes and editor
+bounds with the same keyboard state. The disposable emulator uses its
+hardware keyboard for positioning the initial caret in each binding.
+
 <ui:copy id="source-completion-browser-engine-witness">
 """Exercise the completion popup through the actual engine and child providers."""
 from contextlib import contextmanager
@@ -2125,7 +2133,7 @@ def installed_completion_fixtures(root, folder, languages):
     return cases, servers, providers
 
 
-def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None):
+def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None, occurrence_only=False):
     serial = os.environ["HICKORY_ANDROID_TEST_SERIAL"]
     assert re.fullmatch(r"emulator-[0-9]+", serial), "Use an owned Android emulator."
     adb = os.environ.get("HICKORY_ANDROID_TEST_ADB", "adb")
@@ -2401,17 +2409,72 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         assert pixels(frame) == before_release, "The obsolete argument changed the current popup."
         return {"signatures": [first, current, latest], "late_signature_left_popup_intact": True}
 
+    def open_android_source(origin, path):
+        guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
+        shell("am", "force-stop", app)
+        shell("am", "start", "-W", "-n", app + "/.MainActivity",
+              "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", path)
+
+    def replay_occurrences(case, origin):
+        path, source = case["path"], case["source"]
+        open_android_source(origin, path)
+        mounted = visible(source, 0)
+        hierarchy = shell("dumpsys", "activity", "top")
+        assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
+        captures = []
+
+        def observe(offset, screenshot=None):
+            leading = source[:offset]
+            row, column = leading.count("\n"), len(leading.rsplit("\n", 1)[-1])
+            previous = None
+            # The keyboard flag and accessibility bounds come from separate
+            # reads. Wait for two matching samples after the menu closes so
+            # an IME transition cannot pair old bounds with new visibility.
+            for _ in range(5):
+                field = visible(source, row, column)
+                keyboard = b"mInputShown=true" in shell("dumpsys", "input_method")
+                reading = (bounds(field), keyboard)
+                if field.get("focused") != "true":
+                    previous = None
+                elif reading == previous:
+                    break
+                else:
+                    previous = reading
+            else:
+                raise AssertionError(f"The Android viewport did not settle at offset {offset}.")
+            capture = {"caret": offset, "bounds": reading[0], "keyboard_open": reading[1]}
+            if screenshot and (artifacts := os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS")):
+                folder = Path(artifacts)
+                folder.mkdir(parents=True, exist_ok=True)
+                variant = "rust" if rust else "compose"
+                image_path = folder / f"{variant}-occurrences-{screenshot}.png"
+                image_path.write_bytes(device("exec-out", "screencap", "-p"))
+                capture["screenshot"] = str(image_path)
+            captures.append(capture)
+
+        focus_at(mounted, source, 17)
+        observe(17, "outer")
+        command("Next Occurrence")
+        observe(31)
+        command("Previous Occurrence")
+        observe(17)
+        keys("KEYCODE_DPAD_RIGHT", 95 - 17)
+        observe(95, "inner")
+        command("Next Occurrence")
+        observe(120)
+        assert (root / path).read_bytes() == source.encode()
+        for keyboard in (False, True):
+            viewports = {row["bounds"] for row in captures if row["keyboard_open"] == keyboard}
+            assert len(viewports) <= 1, captures
+        print(json.dumps({"provider": "basedpyright", "rust": rust, "source": source, "touch_occurrences": captures}), flush=True)
+
     def replay_case(language, case, origin):
         source, label, trigger, prefix = (case[key] for key in ("source", "label", "trigger", "prefix"))
         at, row, column = case["anchor"], case["line"], case["character"]
         assert source.isascii()  # One native Right Arrow per fixture offset.
         start, end = at - len(trigger), at + len(label)
 
-        guest_origin = origin.replace("http://127.0.0.1:", "http://10.0.2.2:", 1)
-        shell("am", "force-stop", app)
-        shell("am", "start", "-W", "-n", app + "/.MainActivity",
-              "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file",
-              case.get("projectPath", case["path"]))
+        open_android_source(origin, case.get("projectPath", case["path"]))
         if case.get("projectPath"):
             visible(case["projectSource"], 0)
             contributor = next((node for node in tree() if node.get("text") == case["path"]), None)
@@ -2529,11 +2592,15 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         for language, case in cases.items():
             try:
                 with engine_origin() as origin:
-                    replay_case(language, case, origin)
+                    if occurrence_only:
+                        replay_occurrences(case, origin)
+                    else:
+                        replay_case(language, case, origin)
             except (AssertionError, ET.ParseError, subprocess.TimeoutExpired) as error:
                 failed.append(language)
                 print(json.dumps({"language": language, "rust": rust, "error": str(error)}), flush=True)
-        assert not failed, "Unverified Android completions: " + ", ".join(failed)
+        behavior = "occurrences" if occurrence_only else "completions"
+        assert not failed, f"Unverified Android {behavior}: " + ", ".join(failed)
     finally:
         try:
             shell("am", "force-stop", app)
@@ -2579,15 +2646,32 @@ def main():
         )
         android_rust_selection = "--android-rust-completion-selection" in sys.argv
         android_selection = android_rust_selection or "--android-completion-selection" in sys.argv
-        android_rust_routed = android_rust_provider or android_rust_selection or "--android-rust-routed" in sys.argv
-        android_routed = bool(android_language) or android_selection or android_rust_routed or "--android-routed" in sys.argv
+        android_rust_occurrences = "--android-rust-occurrences" in sys.argv
+        android_occurrences = android_rust_occurrences or "--android-occurrences" in sys.argv
+        android_rust_routed = android_rust_provider or android_rust_selection or android_rust_occurrences or "--android-rust-routed" in sys.argv
+        android_routed = bool(android_language) or android_selection or android_occurrences or android_rust_routed or "--android-routed" in sys.argv
         routed = android_routed or mac_routed or root_routed or rust_routed or browser_selection or "--routed" in sys.argv
         typescript = grouped or "--typescript" in sys.argv
         members = next((mode for mode in ("--swift-cpp", "--csharp", "--tsx", "--css") if mode in sys.argv), None)
         installed_provider = None
         mac_providers = None
         events = None
-        if authored_layout:
+        if android_occurrences:
+            path = "shadowed.py"
+            source = '''def outer():
+    total = 0
+    total += 1
+    note = "total"  # total
+    def inner():
+        total = 2
+        return total
+    return total
+'''
+            (root / path).write_bytes(source.encode())
+            provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
+            cases = {"python": {"source": source, "path": path}}
+            servers = {"python": {"command": ["node", str(provider), "--stdio"]}}
+        elif authored_layout:
             cases, servers, events = authored_completion_fixtures(root, folder, authored_layout,
                                                                ascii_only=android_routed, call=contributor_call)
         elif mac_selection or android_selection or browser_selection:
@@ -2645,7 +2729,7 @@ book
         try:
             if android_routed:
                 android_routed_acceptance(root, cases, events, android_engine_origin, rust=android_rust_routed,
-                                          installed_provider=installed_provider)
+                                          installed_provider=installed_provider, occurrence_only=android_occurrences)
                 return
             with socket.socket() as reservation:reservation.bind(("127.0.0.1",0));port=reservation.getsockname()[1]
             ui=f"http://127.0.0.1:{port}"
