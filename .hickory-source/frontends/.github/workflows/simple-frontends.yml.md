@@ -20,6 +20,10 @@ The rename option uses basedpyright to apply and reject grouped reviews
 while both source panes are mounted.
 The lines option checks directed native selections and exact line edits
 and history in a CRLF file.
+The fences option uses pinned basedpyright with ordinary and runnable
+Markdown fences. It drives the native popup and history, reads the
+active signature through Windows accessibility, and checks the saved
+Markdown and its neighboring fence.
 The inline option combines basedpyright annotations, a native inlay
 pixel comparison, keyboard hover and minimap navigation.
 
@@ -41,7 +45,7 @@ on:
       contributor_replay:
         description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines, inline]
+        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines, inline, fences]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -157,7 +161,8 @@ jobs:
           if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences ||
                 "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ||
                 "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == rename ||
-                "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == inline ]]; then
+                "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == inline ||
+                "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == fences ]]; then
             provider=target/simple-windows/occurrence-provider
             mkdir -p "$provider"
             npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
@@ -173,6 +178,8 @@ jobs:
             node scripts/test-simple-windows.mjs --native-lines-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == inline ]]; then
             node scripts/test-simple-windows.mjs --native-inline-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == fences ]]; then
+            node scripts/test-simple-windows.mjs --native-fence-completion-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == quick-fix ]]; then
             clangd_path="$(command -v clangd || true)"
             if [[ -z "$clangd_path" ]]; then

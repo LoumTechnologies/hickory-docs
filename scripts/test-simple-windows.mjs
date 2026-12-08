@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -28,21 +28,22 @@ const nativeContributorOccurrences = process.argv.includes("--native-contributor
 const nativeContributor = nativeContributorSignature || nativeContributorOccurrences ||
   process.argv.includes("--native-contributor-completion-only");
 const nativeRouted = process.argv.includes("--native-routed-completion-only");
+const nativeFences = process.argv.includes("--native-fence-completion-only");
 const nativeNavigation = process.argv.includes("--native-navigation-only");
 const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
 const nativeRename = process.argv.includes("--native-rename-only");
 const nativeLines = process.argv.includes("--native-lines-only");
 const nativeInline = process.argv.includes("--native-inline-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename || nativeLines || nativeInline;
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeFences || nativeNavigation || nativeQuickFix || nativeRename || nativeLines || nativeInline;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename, nativeLines, nativeInline].filter(Boolean).length <= 1,
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeFences, nativeNavigation, nativeQuickFix, nativeRename, nativeLines, nativeInline].filter(Boolean).length <= 1,
   "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
 const contributor = nativeContributorOccurrences ? await contributorOccurrenceFixture()
   : nativeContributor ? contributorFixture("prepare") : null;
-const routed = nativeRouted ? routedCompletionFixtures() : null;
+const routed = nativeRouted ? routedCompletionFixtures() : nativeFences ? await fenceCompletionFixtures() : null;
 const navigation = nativeNavigation ? await navigationFixture() : null;
 const quickFix = nativeQuickFix ? await quickFixFixture() : null;
 const rename = nativeRename ? await renameFixture() : null;
@@ -1125,8 +1126,71 @@ async function verifyNativeNavigation(page, tree, { origin, target }) {
   }));
 }
 
-async function verifyNativeRoutedCompletion(page, tree, cases) {
+async function fenceCompletionFixtures() {
+  await configurePythonProvider();
+  const cases = {};
+  for (const kind of ["ordinary", "runnable"]) {
+    const path = kind + ".md";
+    const info = kind === "runnable" ? 'python exec="true" id="book"' : "python";
+    const label = "priceCents";
+    const source = [
+      "# Notebook 🐝", "", "  ```" + info,
+      "  class Book:", "      priceCents: int = 799",
+      "      def checkout(self, amount: int, currency: str) -> str:",
+      "          return currency", "  book = Book()", "  book.priceCents",
+      "  ```", "", "```python", "neighbor = 1", "```", "",
+    ].join("\r\n");
+    const anchor = source.lastIndexOf(label);
+    const preceding = source.slice(0, anchor).split("\n");
+    cases[kind] = { path, source, anchor, label, trigger: ".", prefix: "pC",
+      line: preceding.length - 1, character: preceding.at(-1).length };
+    await writeFile(join(workspace, path), source);
+  }
+  return cases;
+}
+
+// This is the same mounted control used by the controlled contributor
+// replay. The accessibility label reads the displayed active parameter.
+function nativeParameter() {
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $window = Get-Process -Id ${app.pid}
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+    $any = [System.Windows.Automation.Condition]::TrueCondition
+    foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $any)) {
+      if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Call signature[.] .+[.] Active parameter (.+)$') {
+        $Matches[1]
+        break
+      }
+    }
+  `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim();
+}
+
+async function verifyNativeRoutedCompletion(page, tree, cases, { fences = false } = {}) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const replies = [];
+  if (fences) page.on("websocket", socket => {
+    const pending = new Map();
+    const frame = data => Buffer.isBuffer(data) && data[0] === 2
+      ? JSON.parse(data.subarray(1).toString()) : undefined;
+    socket.on("framesent", ({payload}) => {
+      const request = frame(payload);
+      if (request?.method === "hick/completion" || request?.method === "textDocument/completion") {
+        pending.set(request.id, request.params);
+      }
+    });
+    socket.on("framereceived", ({payload}) => {
+      const reply = frame(payload);
+      const params = pending.get(reply?.id);
+      if (!params) return;
+      pending.delete(reply.id);
+      const items = reply.result?.items ?? reply.result;
+      const labels = Array.isArray(items) ? items.map(item => item.label) : [];
+      replies.push({ uri: params.textDocument.uri, position: params.position, context: params.context, labels });
+    });
+  });
+  if (fences) await page.reload();
   await expect(pane).toBeVisible({ timeout: 25000 });
   const trace = await watchNativeSources(page);
   const key = keys => sendNativeKeys(keys, { focusEditor: false });
@@ -1153,48 +1217,89 @@ async function verifyNativeRoutedCompletion(page, tree, cases) {
     const typedCaret = anchor + prefix.length;
     const expectState = (draft, caret) => expect.poll(async () => nativeSourceState(await trace(), id, source))
       .toEqual({ source: draft, selection: [caret, caret], focus: id });
-    await eventually(async () => (await contributorProviderEvents()).some(event =>
+    const uri = "hick:///" + encodeURIComponent(path);
+    const fencedReply = (column, typedTrigger) => replies.find(reply => reply.uri === uri &&
+      reply.position.line === profile.line && reply.position.character === column &&
+      (!typedTrigger || reply.context?.triggerCharacter === trigger) && reply.labels.includes(label));
+    if (!fences) await eventually(async () => (await contributorProviderEvents()).some(event =>
       event.route_open === language && event.languageId === language), language + " provider open");
     assert.equal(await revealNativeCaret(page, id, revision, end), true, language + " caret reveal");
     await expectState(source, end);
     const bounds = await pane.boundingBox();
+    if (fences) {
+      await eventually(async () => {
+        key("^ ");
+        await delay(150);
+        return fencedReply(profile.character + label.length);
+      }, language + " mounted provider warmup", 20000);
+      key("{ESC}");
+    }
     key(`{BACKSPACE ${end - start}}`);
     await expectState(left + right, start);
     if (trigger) {
       type(trigger);
       await expectState(left + trigger + right, anchor);
-      await eventually(async () => (await contributorProviderEvents()).some(event =>
-        event.route_completion === language && event.prefix === "" &&
-        event.context?.triggerCharacter === trigger.at(-1)), language + " punctuation request", 15000);
+      await eventually(async () => fences ? fencedReply(profile.character, true) :
+        (await contributorProviderEvents()).some(event => event.route_completion === language && event.prefix === "" &&
+          event.context?.triggerCharacter === trigger.at(-1)), language + " punctuation request", 15000);
     }
     type(prefix);
     await expectState(typed, typedCaret);
     if (!trigger) key("^ ");
-    await expect.poll(async () => {
+    const prefixOffer = await eventually(async () => {
       const reading = await trace();
       const caret = reading.carets.findLast(row => row.id === id && row.caret === typedCaret);
-      return reading.packets.findLast(row => row.id === id && row.sequence === caret?.sequence &&
-        row.data.rows)?.data.rows.map(row => row.label);
-    }, { timeout: 15000 }).toEqual([label]);
-    const completion = (await contributorProviderEvents()).find(event => event.route_completion === language &&
-      event.prefix === prefix && event.position.line === profile.line &&
-      event.position.character === profile.character + prefix.length);
+      const packet = reading.packets.findLast(row => row.id === id && row.sequence === caret?.sequence && row.data.rows);
+      return packet?.data.rows.some(row => row.label === label) && packet;
+    }, language + " native prefix offer", 15000);
+    if (!fences) assert.deepEqual(prefixOffer.data.rows.map(row => row.label), [label]);
+    const completion = fences ? fencedReply(profile.character + prefix.length) :
+      (await contributorProviderEvents()).find(event => event.route_completion === language &&
+        event.prefix === prefix && event.position.line === profile.line &&
+        event.position.character === profile.character + prefix.length);
     assert.ok(completion, language + " exact provider prefix and position");
+    const index = prefixOffer.data.rows.findIndex(row => row.label === label);
+    if (index > 0) {
+      key(`{DOWN ${index}}`);
+      await expect.poll(async () => (await trace()).selections.findLast(row =>
+        row.id === id && row.sequence === prefixOffer.sequence)?.index).toBe(index);
+    }
     key(trigger ? "{TAB}" : "{ENTER}");
     await expectState(source, end);
     key("^z");
     await expectState(typed, typedCaret);
     key("^+z");
     await expectState(source, end);
+    const signatures = [];
+    if (fences) {
+      key(`{BACKSPACE ${label.length}}checkout{(}`);
+      const opening = "checkout(";
+      const before = source.slice(0, anchor);
+      const closer = await eventually(async () => {
+        const reading = nativeSourceState(await trace(), id, source);
+        if (reading.source === before + opening + right) return { text: "" };
+        if (reading.source === before + opening + ")" + right) return { text: ")" };
+      }, language + " native call opener");
+      for (const [entered, active] of [[opening, "amount: int"], [opening + "1, ", "currency: str"]]) {
+        if (entered !== opening) type("1, ");
+        const caret = anchor + entered.length;
+        await expectState(before + entered + closer.text + right, caret);
+        await expect.poll(nativeParameter).toBe(active);
+        signatures.push({ caret, active });
+      }
+      key(`${closer.text ? "{DELETE}" : ""}{BACKSPACE ${opening.length + 3}}${label}`);
+      await expectState(source, end);
+    }
     const last = (await trace()).views.findLast(view => view.id === id);
     assert.equal(last.firstVisible, native.firstVisible);
     assert.equal(last.horizontal, native.horizontal);
     assert.deepEqual(await pane.boundingBox(), bounds);
     assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(source)));
     console.log("WinForms routed completion receipt", JSON.stringify({
-      language, path, trigger, prefix, typed, accepted: source, selection: [end, end], bounds,
+      language, path, trigger, prefix, typed, accepted: source, selection: [end, end], bounds, signatures,
     }));
   }
+  if (fences) assert.ok(!(await readdir(workspace)).some(path => path.endsWith(".py")));
   console.log("WinForms routed completion count", Object.keys(cases).length);
 }
 
@@ -1324,21 +1429,6 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     const opening = "checkout(";
     const call = profile.callParameters;
     const prefix = profile.source.slice(0, profile.anchor);
-    function nativeParameter() {
-      return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
-        $ErrorActionPreference = 'Stop'
-        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-        $window = Get-Process -Id ${app.pid}
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-        $any = [System.Windows.Automation.Condition]::TrueCondition
-        foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $any)) {
-          if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Call signature[.] .+[.] Active parameter (.+)$') {
-            $Matches[1]
-            break
-          }
-        }
-      `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim();
-    }
     key(`{BACKSPACE ${profile.label.length}}checkout{(}`);
     const closer = await eventually(async () => {
       const observed = await state();
@@ -1416,7 +1506,7 @@ try {
   assert.equal(refused.status, 403);
 
   if (routed) {
-    await verifyNativeRoutedCompletion(page, tree, routed);
+    await verifyNativeRoutedCompletion(page, tree, routed, { fences: nativeFences });
   } else if (navigation) {
     await verifyNativeNavigation(page, tree, navigation);
   } else if (quickFix) {
