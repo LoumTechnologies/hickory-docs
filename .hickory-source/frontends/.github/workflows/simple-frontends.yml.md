@@ -24,6 +24,8 @@ The fences option uses pinned basedpyright with ordinary and runnable
 Markdown fences. It drives the native popup and history, reads the
 active signature through Windows accessibility, and checks the saved
 Markdown and its neighboring fence.
+Selecting KDE with the fences option uses an x64 Qt workspace and native
+X11 keystrokes for that same focused operation.
 The inline option combines basedpyright annotations, a native inlay
 pixel comparison, keyboard hover and minimap navigation.
 
@@ -42,8 +44,13 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
+      replay_platform:
+        description: Platform for the focused desktop replay
+        type: choice
+        options: [windows, kde]
+        default: windows
       contributor_replay:
-        description: Focused WinForms replay
+        description: Focused replay on the selected desktop platform
         type: choice
         options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines, inline, fences]
         default: completion
@@ -124,7 +131,7 @@ jobs:
       - run: just simple-test android
   windows:
     needs: [changes]
-    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.replay_platform != 'kde') || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
     runs-on: ${{ inputs.windows_image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
@@ -196,16 +203,14 @@ jobs:
           fi
   linux:
     needs: [changes]
-    if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'kde' && inputs.contributor_replay == 'fences') || github.event_name == 'push' || needs.changes.outputs.linux == 'true')
     name: Simple KDE ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     container: debian:13
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: x64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"arch":"x64","runner":"ubuntu-24.04"}]' || '[{"arch":"x64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]') }}
     steps:
       - name: Install the Debian KDE toolchain
         run: |
@@ -234,7 +239,19 @@ jobs:
           test -s "$katex/katex.min.js"
           test -s "$katex/katex.min.css"
           test -s "$katex/fonts/KaTeX_Main-Regular.woff2"
+      - name: Verify native KDE completion in Markdown fences
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HICKORY_RUST_EDITOR: '1'
+          QT_QPA_PLATFORM: xcb
+          QTWEBENGINE_DISABLE_SANDBOX: '1'
+        run: |
+          provider=target/simple-linux/fence-provider
+          npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
+          export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$PWD/$provider/node_modules/basedpyright/langserver.index.js"
+          xvfb-run -a -s '-screen 0 1280x900x24' node scripts/test-simple-linux.mjs --native-fence-completion-only
       - name: Save a large source through the native KDE window
+        if: github.event_name != 'workflow_dispatch'
         env:
           HICKORY_RUST_EDITOR: '1'
           QT_QPA_PLATFORM: xcb

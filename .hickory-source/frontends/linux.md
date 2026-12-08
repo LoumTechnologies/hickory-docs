@@ -2344,11 +2344,18 @@ export async function verifyDesktopGroupedEditing({ page, source, bridgeName, fo
 </ui:copy>
 <ui:file path="scripts/simple-native-grouped-editing.mjs"><ui:paste select="#desktop-grouped-editing-smoke"/></ui:file>
 
+Run `--native-fence-completion-only` with
+`HICKORY_SIMPLE_TEST_PYTHON_PROVIDER` set to the basedpyright entry point
+to exercise both ordinary and runnable Python fences. Use X11 keys for
+typing, popup acceptance and history. Compare the native caret and draft
+at each step and the saved files at the end. The adjacent code block stays
+in the same Markdown file.
+
 <ui:copy id="linux-simple-smoke">
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -2368,6 +2375,8 @@ const nativeLines = process.argv.includes("--native-lines-only");
 const nativeSelection = process.argv.includes("--native-selection-only");
 const nativeComments = process.argv.includes("--native-comments-only");
 const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
+const nativeFences = process.argv.includes("--native-fence-completion-only");
+if (nativeFences) assert.ok(nativeEditor && !nativeRoom, "Native fence checks require the standalone Rust editor.");
 if (nativeGrouped) assert.ok(nativeEditor && !nativeRoom, "Native grouped editing requires the standalone Rust editor.");
 const dotnetProfile = process.argv.includes("--profile-dotnet-only");
 const profileOnly = dotnetProfile || process.argv.includes("--profile-only");
@@ -2428,10 +2437,32 @@ const fixture = nativeGrouped ? Buffer.from(groupedSource)
   : nativeLines ? Buffer.from("top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4")
   : nativeSelection ? Buffer.from(callSource)
   : nativeComments ? Buffer.from(commentSource)
+  : nativeFences ? Buffer.from("Start here.\n")
   : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+const fencedFiles = [];
+if (nativeFences) {
+  const provider = process.env.HICKORY_SIMPLE_TEST_PYTHON_PROVIDER;
+  assert.ok(provider, "Set HICKORY_SIMPLE_TEST_PYTHON_PROVIDER to the basedpyright entry point.");
+  await access(provider);
+  await writeFile(join(project, ".hick-lsp.json"), JSON.stringify({
+    servers: { python: { command: [process.execPath, resolve(provider), "--stdio"] } },
+  }));
+  for (const kind of ["ordinary", "runnable"]) {
+    const header = kind === "runnable" ? 'python exec="true" id="book"' : "python";
+    const path = kind + ".md";
+    const text = [
+      "# Notebook 🐝", "", "```" + header, "class Book:",
+      "    priceCents: int = 799", "    def checkout(self, amount: int, currency: str) -> str:",
+      "        return currency", "book = Book()", "book.priceCents", "```", "",
+      "```python", "neighbor = 1", "```", "",
+    ].join("\r\n");
+    fencedFiles.push({ path, text, kind });
+    await writeFile(join(project, path), text);
+  }
+}
 const groupedPath = join(project, groupedFile);
 if (nativeEditor && !nativeGrouped) await writeFile(groupedPath, groupedSource);
 if (nativeSelection) await writeFile(join(project, "literate.md"), literateSelectionSource);
@@ -2599,6 +2630,119 @@ async function verifyNativeLines(page, xdotool = args => run("xdotool", args, { 
   assert.deepEqual(await readFile(source), fixture);
   if (artifacts) await writeFile(join(artifacts, "line-commands.json"), JSON.stringify({ changes, reply, bounds }, null, 2));
   console.log("Native KDE line moves, Edit menu, exact history and stale selection refusal passed.");
+}
+
+async function verifyNativeFenceCompletion(page) {
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const trace = window.nativeFences = { opens: [], views: [], edits: [], packets: [] };
+    const open = bridge.openPane.bind(bridge);
+    bridge.openPane = (id, text, ...args) => {
+      trace.opens.push({ id, text });
+      return open(id, text, ...args);
+    };
+    const present = bridge.presentCaretLanguage.bind(bridge);
+    bridge.presentCaretLanguage = (id, revision, sequence, payload) => {
+      trace.packets.push({ id, revision, ...JSON.parse(payload) });
+      return present(id, revision, sequence, payload);
+    };
+    bridge.sourceViewChanged.connect((id, revision, view) => trace.views.push({ id, revision, ...view }));
+    bridge.sourceFocused.connect(id => { trace.focus = id; });
+    bridge.sourceEdited.connect((id, revision, start, end, text) => trace.edits.push({ id, edits: [{ start, end, text }] }));
+    bridge.sourceBatchEdited.connect((id, revision, edits) => trace.edits.push({ id, edits }));
+  });
+  const trace = () => page.evaluate(() => window.nativeFences);
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const handle = (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid),
+    "--name", "^Hickory Docs"])).stdout.trim().split("\n")[0];
+  await xdotool(["windowfocus", "--sync", handle]);
+  const key = (...keys) => xdotool(["key", "--clearmodifiers", ...keys]);
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const tree = page.locator('[aria-label="Files"]');
+  const receipts = [];
+  const label = "priceCents", typedPrefix = "pC";
+  for (const { path, kind, text } of fencedFiles) {
+    await tree.getByTitle(path, { exact: true }).click();
+    await expect(pane).toBeVisible();
+    const bounds = await pane.boundingBox();
+    const opened = await until(async () => {
+      const reading = await trace();
+      const id = reading.opens.findLast(row => row.text === text)?.id;
+      return reading.views.findLast(row => row.id === id);
+    }, path + " mounted native viewport");
+    const { id, revision } = opened;
+    const anchor = text.lastIndexOf(label), end = anchor + label.length;
+    const beforeDot = text.slice(0, anchor - 1), suffix = text.slice(end);
+    assert.ok(await page.evaluate(async ({ id, revision, from, end }) => new Promise(async resolve =>
+      (await window.hickoryQtSource).revealPane(id, revision, from, end, "", resolve)),
+    { id, revision, from: anchor - 1, end }));
+    const state = async () => {
+      const reading = await trace();
+      const view = reading.views.findLast(row => row.id === id);
+      let draft = text;
+      for (const batch of reading.edits.filter(row => row.id === id)) {
+        for (const edit of [...batch.edits].reverse()) {
+          draft = draft.slice(0, edit.start) + edit.text + draft.slice(edit.end);
+        }
+      }
+      return { draft, selection: [view.anchor, view.caret], focus: reading.focus };
+    };
+    const check = (draft, from, to = from) => expect.poll(state).toEqual({ draft, selection: [from, to], focus: id });
+    const packet = async predicate => {
+      const reading = await trace();
+      const view = reading.views.findLast(row => row.id === id);
+      return reading.packets.findLast(row => row.id === id && row.revision === view.revision && predicate(row));
+    };
+    await check(text, anchor - 1, end);
+    await key("BackSpace");
+    await check(beforeDot + suffix, anchor - 1);
+    await key("period");
+    await check(beforeDot + "." + suffix, anchor);
+    await until(() => packet(row => row.rows?.some(item => item.label === label)), path + " period offer");
+    await key("p", "shift+c");
+    const typed = beforeDot + "." + typedPrefix + suffix;
+    const prefixCaret = anchor + typedPrefix.length;
+    await check(typed, prefixCaret);
+    const offer = await until(() => packet(row => row.rows?.some(item => item.label === label)), path + " prefix offer");
+    const index = offer.rows.findIndex(item => item.label === label);
+    if (index) await key(...Array(index).fill("Down"));
+    await key("Tab");
+    await check(text, end);
+    await key("ctrl+z");
+    await check(typed, prefixCaret);
+    await key("ctrl+shift+z");
+    await check(text, end);
+    await key(...Array(label.length).fill("BackSpace"), "c", "h", "e", "c", "k", "o", "u", "t", "parenleft");
+    const opening = beforeDot + ".checkout(";
+    const closer = await until(async () => {
+      const { draft } = await state();
+      if (draft === opening + suffix) return { text: "" };
+      if (draft === opening + ")" + suffix) return { text: ")" };
+    }, path + " call opener");
+    const signatures = [];
+    async function argument(typed, active) {
+      const caret = opening.length + typed.length;
+      await check(opening + typed + closer.text + suffix, caret);
+      await until(() => packet(row => row.hint?.active && row.hint.label.slice(...row.hint.active) === active),
+        path + " active argument " + active);
+      signatures.push({ caret, active });
+    }
+    await argument("", "amount: int");
+    await key("1", "comma", "space");
+    await argument("1, ", "currency: str");
+    await key(...(closer.text ? ["Delete"] : []), ...Array("checkout(1, ".length).fill("BackSpace"),
+      "p", "r", "i", "c", "e", "shift+c", "e", "n", "t", "s");
+    await check(text, end);
+    assert.deepEqual(await pane.boundingBox(), bounds);
+    const last = (await trace()).views.findLast(row => row.id === id);
+    assert.equal(last.firstVisible, opened.firstVisible);
+    assert.equal(last.horizontal, opened.horizontal);
+    assert.ok((await readFile(join(project, path))).equals(Buffer.from(text)));
+    receipts.push({ kind, path, accepted: end, undone: prefixCaret, signatures, bounds });
+  }
+  assert.ok(!(await readdir(project)).some(path => path.endsWith(".py")));
+  if (artifacts) await writeFile(join(artifacts, "fence-completion.json"), JSON.stringify(receipts, null, 2));
+  console.log("KDE native fence completion receipt", JSON.stringify(receipts));
 }
 
 async function verifyNativeSelection(page, xdotool = args => run("xdotool", args, { timeout: 3000 }), pid = app.pid) {
@@ -3309,6 +3453,7 @@ try {
   else if (nativeComments) await verifyNativeComments(page);
   else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeGrouped) await verifyKdeGroupedEditing(page);
+  else if (nativeFences) await verifyNativeFenceCompletion(page);
   else if (nativeEditor) {
     await verifyNativeEditor(page);
     await verifyKdeGroupedEditing(page);
