@@ -2275,7 +2275,29 @@ pub(crate) fn translate_edit_uris(
 <a id="f-c936496a03c1-translate_bare_ranges"></a>
 ### `translate_bare_ranges`
 
+An occurrence range in a project projection belongs in the asking editor
+only when the full range maps to a byte-identical slice of that source.
+Keep the provider's read or write kind when translating the coordinates.
+
 <storycode:copy id="f-c936496a03c1-translate_bare_ranges">
+fn contributor_highlights(
+    primary: &Url,
+    origin: &Url,
+    map: &PositionMap,
+    rows: Vec<serde_json::Value>,
+) -> Vec<DocumentHighlight> {
+    rows.into_iter().take(4000).filter_map(|row| {
+        let mut highlight: DocumentHighlight = serde_json::from_value(row).ok()?;
+        let (owner, range) = map.source_edit_range(highlight.range)?;
+        let address = crate::project::source_document_uri(primary, &owner?).ok()?;
+        if &address != origin || range.start == range.end {
+            return None;
+        }
+        highlight.range = range;
+        Some(highlight)
+    }).collect()
+}
+
 /// Normalize both provider symbol shapes into a single authored-document
 /// outline, keeping valid children even if their parent's selection is foreign.
 fn mapped_provider_outline(value: serde_json::Value, virtual_uri: &Url, map: &PositionMap) -> Vec<DocumentSymbol> {
@@ -3530,6 +3552,11 @@ root before removing that root. A reopened document can then load its current
 project from disk. Plain files use shared workspace roots, so closing one file
 leaves its workspace providers available to other files.
 
+Occurrence highlights for a copy-only contributor use the project's current
+Python or other language projection. Each returned range must come from one
+exact contributor slice. Keep cross-file locations available through Find
+References. An edit that retires the projection also retires its pending
+highlight result.
 
 <storycode:copy id="f-c936496a03c1-impl-LanguageServer-for-HickBackend">
 #[tower_lsp::async_trait]
@@ -4100,8 +4127,30 @@ impl LanguageServer for HickBackend {
     ) -> Result<Option<Vec<DocumentHighlight>>> {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
+        let method = "textDocument/documentHighlight";
+        if !self.await_caret_projection(&uri).await {
+            return Ok(None);
+        }
+        if self.virtual_target(&uri, pos).await.is_none()
+            && let Some((revision, (output, language, caret))) =
+                self.contributor_caret_target(&uri, pos).await
+        {
+            let origin = self.vfile_index.read().await.get(&output).map(|mapping| {
+                (mapping.hick_uri.clone(), mapping.position_map.clone())
+            });
+            let Some((primary, map)) = origin else { return Ok(None); };
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            let result = self.child_request_result(method, &output, &language, caret, None).await;
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            let Ok(Some(serde_json::Value::Array(rows))) = result else { return Ok(None); };
+            return Ok(Some(contributor_highlights(&primary, &uri, &map, rows)));
+        }
         let Some(serde_json::Value::Array(rows)) = self
-            .positional("textDocument/documentHighlight", &uri, pos, None)
+            .positional(method, &uri, pos, None)
             .await
         else {
             return Ok(None);

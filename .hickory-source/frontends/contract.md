@@ -6010,6 +6010,18 @@ with `python3 scripts/test-simple-browser.py --rust-occurrences-only` and the
 installed basedpyright JavaScript entry point in
 `HICKORY_SIMPLE_TEST_PYTHON_PROVIDER`.
 
+The language server also locates occurrences inside a copy-only contributor
+through its assembled file. In a protocol replay with basedpyright, the
+outer binding in `chapter%#.md` returned writes on zero-based lines 3 and
+4 at columns `[0,5)`, and a read on line 9 at columns `[6,11)`. The
+shadowing declaration returned a write on line 7 at columns `[4,9)` and a
+read on line 8 at columns `[11,16)`. The same-spelled string and comment
+and a read in the neighboring contributor stayed clear. The three saved
+sources stayed exact and the assembled Python file stayed virtual. The
+focused Rust witness also rejected a range crossing two contributors and
+verified that an edit retired the captured projection identity. See
+`target/issue137-compose-contributor/contributor-occurrences-lsp.log`.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

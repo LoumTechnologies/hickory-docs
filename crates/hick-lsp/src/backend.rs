@@ -224,6 +224,46 @@ mod overlay_refresh_tests {
   backend.process_document(&c,&copy("c","44")).await;assert_eq!(output(backend,&project).await,"value = 2\nvalue = 44\n");assert_eq!(backend.documents.read().await[&project].source_text,changed);
   assert_eq!(std::fs::read_to_string(dir.path().join("project.md")).unwrap(),original);assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(),copy("b","2"));assert!(!c.to_file_path().unwrap().exists());
  }
+
+ #[tokio::test]
+ async fn contributor_highlights_keep_exact_local_ranges_and_retire_after_edit() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = Url::from_file_path(directory.path().join("project.md")).unwrap();
+    let name = "chapter%#.md";
+    let contributor = crate::project::source_document_uri(&project, name).unwrap();
+    let source = copy("chapter", "1");
+    let authored_column = source.find("value").unwrap() as u32;
+    let entry = root("chapter%#.md neighbor.md", &["chapter", "neighbor"])
+        .replace("out.txt", "out.py");
+    std::fs::write(directory.path().join(name), &source).unwrap();
+    std::fs::write(directory.path().join("neighbor.md"), copy("neighbor", "2")).unwrap();
+
+    let (server, _) = tower_lsp::LspService::new(HickBackend::new);
+    let backend = server.inner();
+    backend.process_document(&project, &entry).await;
+    backend.process_document(&contributor, &source).await;
+    let authored = Position::new(0, authored_column);
+    assert!(backend.virtual_target(&contributor, authored).await.is_none());
+    let (revision, (output, language, caret)) = backend.contributor_caret_target(&contributor, authored)
+        .await.unwrap();
+    assert_eq!((language.as_str(), caret), ("python", Position::new(0, 0)));
+    let map = backend.vfile_index.read().await[&output].position_map.clone();
+    let row = |start: Position, end: Position, kind: DocumentHighlightKind| {
+        serde_json::to_value(DocumentHighlight { range: Range::new(start, end), kind: Some(kind) }).unwrap()
+    };
+    let highlights = contributor_highlights(&project, &contributor, &map, vec![
+        row(Position::new(0, 0), Position::new(0, 5), DocumentHighlightKind::WRITE),
+        row(Position::new(1, 0), Position::new(1, 5), DocumentHighlightKind::READ),
+        row(Position::new(0, 1), Position::new(1, 2), DocumentHighlightKind::TEXT),
+    ]);
+    assert_eq!(highlights, vec![DocumentHighlight {
+        range: Range::new(authored, Position::new(0, authored_column + 5)),
+        kind: Some(DocumentHighlightKind::WRITE),
+    }]);
+    assert!(backend.require_provider_revision(&revision).await.is_ok());
+    backend.process_document(&contributor, &copy("chapter", "42")).await;
+    assert!(backend.require_provider_revision(&revision).await.is_err());
+ }
 }
 /// Maps a virtual file URI back to the source .md document.
 #[derive(Clone)]
@@ -2243,6 +2283,24 @@ pub(crate) fn translate_edit_uris(
     }
     workspace(value, index)
 }
+fn contributor_highlights(
+    primary: &Url,
+    origin: &Url,
+    map: &PositionMap,
+    rows: Vec<serde_json::Value>,
+) -> Vec<DocumentHighlight> {
+    rows.into_iter().take(4000).filter_map(|row| {
+        let mut highlight: DocumentHighlight = serde_json::from_value(row).ok()?;
+        let (owner, range) = map.source_edit_range(highlight.range)?;
+        let address = crate::project::source_document_uri(primary, &owner?).ok()?;
+        if &address != origin || range.start == range.end {
+            return None;
+        }
+        highlight.range = range;
+        Some(highlight)
+    }).collect()
+}
+
 /// Normalize both provider symbol shapes into a single authored-document
 /// outline, keeping valid children even if their parent's selection is foreign.
 fn mapped_provider_outline(value: serde_json::Value, virtual_uri: &Url, map: &PositionMap) -> Vec<DocumentSymbol> {
@@ -3977,8 +4035,30 @@ impl LanguageServer for HickBackend {
     ) -> Result<Option<Vec<DocumentHighlight>>> {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
+        let method = "textDocument/documentHighlight";
+        if !self.await_caret_projection(&uri).await {
+            return Ok(None);
+        }
+        if self.virtual_target(&uri, pos).await.is_none()
+            && let Some((revision, (output, language, caret))) =
+                self.contributor_caret_target(&uri, pos).await
+        {
+            let origin = self.vfile_index.read().await.get(&output).map(|mapping| {
+                (mapping.hick_uri.clone(), mapping.position_map.clone())
+            });
+            let Some((primary, map)) = origin else { return Ok(None); };
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            let result = self.child_request_result(method, &output, &language, caret, None).await;
+            if self.require_provider_revision(&revision).await.is_err() {
+                return Ok(None);
+            }
+            let Ok(Some(serde_json::Value::Array(rows))) = result else { return Ok(None); };
+            return Ok(Some(contributor_highlights(&primary, &uri, &map, rows)));
+        }
         let Some(serde_json::Value::Array(rows)) = self
-            .positional("textDocument/documentHighlight", &uri, pos, None)
+            .positional(method, &uri, pos, None)
             .await
         else {
             return Ok(None);
