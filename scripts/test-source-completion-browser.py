@@ -1202,7 +1202,8 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
-        fence_python = next((kind for kind, flag in (
+        draft_python = "--agent-draft-python" in sys.argv
+        fence_python = "ordinary" if draft_python else next((kind for kind, flag in (
             ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
         ) if flag in sys.argv), None)
         fence_rust = bool(fence_python) and "--rust-editor" in sys.argv
@@ -1307,7 +1308,10 @@ book
                 source = fenced_python_source(body, fence_python)
             (root / path).write_bytes(source.encode())
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
-            servers = {"python": {"command": ["node", str(provider), "--stdio"]}}
+            command = ["node", str(provider), "--stdio"]
+            if draft_python:
+                command = traced_provider_command(folder, "draft", command, "initialize,textDocument/didOpen")
+            servers = {"python": {"command": command}}
         else:
             nested = "--nested" in sys.argv
             snippet = "--snippet" in sys.argv or nested or rust_snippet
@@ -1364,13 +1368,26 @@ book
                 member_acceptance(driver, root, saved, rust="--rust-editor" in sys.argv)
                 return
             if fence_python:
-                receipt = driver.act("member-and-call-completion", url=driver.url, path=path,
+                draft_path = root / "conversation/draft.md"
+                if draft_python:
+                    draft_path.parent.mkdir()
+                    draft_path.write_bytes(b"Saved document stays separate.\r\n")
+                receipt = driver.act("member-and-call-completion", url=driver.url,
+                                     path="conversation/draft.md" if draft_python else path,
+                                     draftSource=source if draft_python else None,
                                      label="priceCents", trigger=".", prefix="pC", rust=fence_rust,
                                      revealSource=fence_python == "runnable" and not fence_rust,
                                      callParameters={"typed": "1, ", "first": "amount: int", "second": "currency: str"})
                 assert (root / path).read_bytes() == source.encode()
                 assert not list(root.glob("*.py"))
-                print(json.dumps({"entry": driver.url, "kind": fence_python, "provider": "basedpyright", **receipt}))
+                if draft_python:
+                    assert draft_path.read_bytes() == b"Saved document stays separate.\r\n"
+                    trace = [json.loads(line)["message"] for line in (folder / "draft-provider.jsonl").read_text().splitlines()]
+                    opened = [frame["params"]["textDocument"] for frame in trace if frame.get("method") == "textDocument/didOpen"]
+                    assert any("class Book:" in item["text"] for item in opened), opened
+                    assert all("Notebook" not in item["text"] for item in opened), opened
+                    assert all(not provider_uri_path(item["uri"]).is_relative_to(root) for item in opened), opened
+                print(json.dumps({"entry": driver.url, "kind": "composer" if draft_python else fence_python, "provider": "basedpyright", **receipt}))
                 return
             if rust_snippet or rust_python:
                 reading = driver.act("rust-provider-completion", url=driver.url, path=path, source=source, snippet=rust_snippet)

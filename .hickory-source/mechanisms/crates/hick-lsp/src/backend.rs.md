@@ -3800,7 +3800,13 @@ impl LanguageServer for HickBackend {
             return;
         }
         self.close_vfiles_for(&uri, &[]).await;
-        if let Ok(root_uri) = self.staging.document_root_uri(&uri) {
+        let draft_directory = (uri.scheme() == "hick-draft").then(|| self.fenced_inspection_directory(&uri)).flatten();
+        let root_uri = if let Some(directory) = &draft_directory {
+            Url::from_directory_path(directory).ok().map(|root| root.to_string())
+        } else {
+            self.staging.document_root_uri(&uri).ok()
+        };
+        if let Some(root_uri) = root_uri {
             let children = self.dispatcher.lock().await.detach_root(&root_uri);
             let mut retiring = tokio::task::JoinSet::new();
             for child in children {
@@ -3808,7 +3814,11 @@ impl LanguageServer for HickBackend {
             }
             while retiring.join_next().await.is_some() {}
         }
-        self.staging.forget(&uri);
+        if let Some(directory) = draft_directory {
+            let _ = std::fs::remove_dir_all(directory);
+        } else {
+            self.staging.forget(&uri);
+        }
         let mut documents = self.documents.write().await;
         if documents
             .get(&uri)
@@ -3817,7 +3827,9 @@ impl LanguageServer for HickBackend {
             documents.remove(&uri);
         }
         drop(documents);drop(_guard);
-        self.refresh_project_roots(&uri).await;
+        if uri.scheme() != "hick-draft" {
+            self.refresh_project_roots(&uri).await;
+        }
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -4807,7 +4819,9 @@ impl HickBackend {
     }
     async fn prepare_document(&self, uri: &Url, source: &str, preparation: DocumentPreparation) {
         self.prepare_document_local(uri, source, preparation).await;
-        self.refresh_project_roots(uri).await;
+        if uri.scheme() != "hick-draft" {
+            self.refresh_project_roots(uri).await;
+        }
     }
     async fn prepare_document_local(
         &self,
@@ -4861,7 +4875,14 @@ impl HickBackend {
             }
         };
         let repair = matches!(preparation, DocumentPreparation::SavedImports { repair: true, .. });
-        self.process_document_source(uri, source, repair).await;
+        if uri.scheme() == "hick-draft" {
+            self.close_vfiles_for(uri, &[]).await;
+            if let Some(entry) = self.documents.write().await.get_mut(uri) {
+                entry.open_vfiles.clear();
+            }
+        } else {
+            self.process_document_source(uri, source, repair).await;
+        }
         self.sync_fenced_readings(uri,source,installed).await;
         let mut documents = self.documents.write().await;
         let entry = documents.get_mut(uri).filter(|entry|
@@ -4899,6 +4920,11 @@ demand from the current Markdown snapshot. It shares the inspection position
 map and the provider's fence identity without registering an extra child
 document or writing generated code.
 
+A composer draft enters through its own URI scheme. It only opens literal
+inspection documents under a private provider root. Project materialization,
+import staging, and workspace root refresh stay out of the draft path.
+Retiring the draft closes its child documents and provider root.
+
 <storycode:copy id="fenced-backend-readings">
 fn is_markdown_path(uri: &Url) -> bool {
     let path = uri.path().to_ascii_lowercase();
@@ -4929,7 +4955,13 @@ impl HickBackend {
         let Some(directory) = self.fenced_inspection_directory(uri) else {
             self.client.log_message(MessageType::WARNING,"Fenced language readings are unavailable: no private inspection URI scope").await;return;
         };
-        let root=self.plain_root_uri(uri).await;
+        let root = if uri.scheme() == "hick-draft" {
+            if std::fs::create_dir_all(&directory).is_err() { return; }
+            let Ok(root) = Url::from_directory_path(&directory) else { return; };
+            root.to_string()
+        } else {
+            self.plain_root_uri(uri).await
+        };
         for reading in prepared.readings {
             if lsp_command(&reading.language).is_err(){continue;}
             let Some(child_uri) = fenced_child_uri(&directory, &reading) else { continue; };

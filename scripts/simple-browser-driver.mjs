@@ -3839,11 +3839,14 @@ try {
           const offered = [];
           const signatures = new Map();
           const triggerCharacter = trigger.at(-1);
-          let declared = false;
+          let declared = false, draftUri;
           page.on("websocket", socket => {
             const decode = data => typeof data !== "string" && data[0] === 2 ? JSON.parse(data.subarray(1).toString()) : undefined;
             socket.on("framesent", ({ payload }) => {
               const frame = decode(payload);
+              if (request.draftSource && frame?.method === "textDocument/didOpen" && frame.params.textDocument.text === request.draftSource) {
+                draftUri = frame.params.textDocument.uri;
+              }
               if (["hick/completion", "textDocument/completion", "textDocument/signatureHelp"].includes(frame?.method)) {
                 requests.set(frame.id, frame);
               }
@@ -3865,7 +3868,17 @@ try {
             });
           });
           const url = new URL(request.url);
-          if (request.rust) {
+          if (request.draftSource) {
+            await page.goto(url.href);
+            await menu("View", "Agent");
+            await content.fill(request.draftSource);
+            await expect.poll(() => draftUri).toMatch(/^hick-draft:\/\/\/[0-9a-f]{32}\.md$/);
+            await content.evaluate((node, label) => {
+              const view = node.cmTile.root.view;
+              const anchor = view.state.doc.toString().lastIndexOf(label);
+              view.dispatch({ selection: { anchor }, scrollIntoView: true });
+            }, label);
+          } else if (request.rust) {
             await observeRustEditor();
             url.searchParams.set("source-editor", "rust");
             await page.goto(url.href);
@@ -3923,7 +3936,9 @@ try {
           await select(start - trigger.length, end);
           await page.keyboard.type(trigger);
           await expect(option).toBeVisible({ timeout: 15_000 });
-          expect(offered.some(({ position, context }) => position.character === column && context?.triggerCharacter === triggerCharacter)).toBe(true);
+          expect(offered.some(({ position, context, textDocument }) =>
+            position.character === column && context?.triggerCharacter === triggerCharacter &&
+            (!request.draftSource || textDocument.uri === draftUri))).toBe(true);
           await page.keyboard.type(prefix);
           const prefixEnd = start + prefix.length;
           await expect.poll(() => offered.some(({ position }) => position.character === column + prefix.length), { timeout: 18_000 }).toBe(true);
@@ -3937,7 +3952,16 @@ try {
           for (let step = 0; step < Math.abs(moves); step++) await page.keyboard.press(moves > 0 ? "ArrowDown" : "ArrowUp");
           await expect(option).toHaveAttribute("aria-selected", "true");
           await page.keyboard.press("Tab");
-          await expect.poll(state).toEqual({ ...before, caret: end });
+          try {
+            await expect.poll(state).toEqual({ ...before, caret: end });
+          } catch (error) {
+            const acceptance = await content.evaluate(async node => {
+              const { readCompletionAcceptance } = await import("/src/lsp/completionAcceptance.ts");
+              return readCompletionAcceptance(node.cmTile.root.view);
+            });
+            error.message += "\nCompletion outcome " + JSON.stringify(acceptance);
+            throw error;
+          }
           const mod = process.platform === "darwin" ? "Meta" : "Control";
           await page.keyboard.press(mod + "+z");
           const typed = before.source.slice(0, start) + prefix + before.source.slice(end);
@@ -3983,7 +4007,8 @@ try {
           }
           expect(await content.evaluate((node, previous) => node === previous, original)).toBe(true);
           value = { editor: request.rust ? "Rust-backed textarea" : "CodeMirror", accepted: end, undone: prefixEnd,
-            active: argument, activeParameterReported, viewport: before.height, scroll: before.scroll };
+            active: argument, activeParameterReported, viewport: before.height, scroll: before.scroll,
+            ...(draftUri ? { uri: draftUri } : {}) };
           break;
         }
         case "completion-pick":await page.locator(".cm-tooltip-autocomplete li").filter({hasText:request.title}).first().click();break;

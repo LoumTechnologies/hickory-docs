@@ -48,6 +48,7 @@ import { Compartment, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { completionStatus } from "@codemirror/autocomplete";
 import { enterEditsSource } from "./SmartEnter";
+import { DraftLanguages } from "./WorkspaceLanguages";
 import { Buffer, Buffers } from "./buffers";
 import type {AgentEditorContext} from "../api/agentTypes";
 import { projectionEstimate } from "../lib/contextProjection";
@@ -964,9 +965,11 @@ function RecordedMessage({ turn, side, buffer, recorded = true, reviewRecordedPa
 function DraftMessage({ buffer }: { buffer: Buffer }) {
   const source = buffer.text;
   const revision = buffer.sourceRevision;
-  return <Document buffer={buffer} renderTools={view =>
-    <RecordedFenceControls key={revision} source={source} turn="draft" side="user" view={view} draft
-      current={() => buffer.sourceRevision === revision && authoredSource(view.state) === source} />} />;
+  return <DraftLanguages buffer={buffer}>
+    <Document buffer={buffer} renderTools={view =>
+      <RecordedFenceControls key={revision} source={source} turn="draft" side="user" view={view} draft
+        current={() => buffer.sourceRevision === revision && authoredSource(view.state) === source} />} />
+  </DraftLanguages>;
 }
 
 function releaseFence(id: string) {

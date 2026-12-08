@@ -26,9 +26,15 @@ character is present in the result. Reuse its result so a native key can commit
 the batch immediately. When the plan is still unavailable, the native editor
 can type the character without losing or delaying that input.
 
+The composer passes its complete private URI as the edit identity. Prepare
+that edit against the captured draft in memory. Workspace edits still
+require a workspace source path, so a completion in a message cannot
+acquire or publish a workspace file.
+
 <ui:copy id="completion-draft-browser">
 import {planWorkspaceEdit,sourceChangeOffset,type ChangePlan,type SourceReplacement,type SourceSnapshot} from './ChangePlan';
 import {semanticPath} from './Intelligence';
+import {prepareEditorChanges} from '../editor/textInput';
 import type {SnippetField} from './SnippetExpansion';
 import {beginSnippet,completeSnippet,nestSnippet,type SnippetScope,type SnippetSession} from './SnippetSession';
 import {beginParallelSnippet,rebaseParallelSnippet,type ParallelSnippet} from './ParallelSnippet';
@@ -43,9 +49,26 @@ export function completionInsertion(item:unknown):string {
  const text=edit?edit.newText:value.insertText??value.label;
  if(typeof text!=='string')throw new Error('Missing completion insertion text');return text;
 }
+const privateDraftUri = (uri:string) => /^hick-draft:\/\/\/[0-9a-f]{32}\.md$/.test(uri);
+function planCompletionEdits(title:string, uri:string, path:string, snapshot:SourceSnapshot, replacements:SourceReplacement[]):ChangePlan {
+  if (privateDraftUri(uri)) {
+    if (replacements.length > 10000) throw new Error("Completion exceeds 10,000 replacements in the draft.");
+    const edits = replacements.slice().sort((a,b) => a.from - b.from || a.to - b.to);
+    if (edits.some((edit,index) => index > 0 && edit.from === edits[index - 1].from)) throw new Error("Overlapping draft completion edits.");
+    const {text:before} = snapshot;
+    const prepared = prepareEditorChanges(before, edits.map(edit => ({from:edit.from,to:edit.to,insert:edit.text})));
+    if ("reason" in prepared) throw new Error(prepared.reason);
+    return {title, patches:before === prepared.expected ? [] : [{path,before,after:prepared.expected,edits}]};
+  }
+  const changes = replacements.map(edit => ({
+    range:{start:utf16ToPosition(snapshot.text,edit.from),end:utf16ToPosition(snapshot.text,edit.to)}, newText:edit.text,
+  }));
+  return planWorkspaceEdit(title,{changes:{[uri]:changes}},new Map([[path,snapshot]]),true);
+}
+
 export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,from:number,to:number,expansion?:CompletionExpansion,insertAtCaret=false,punctuation?:string):CompletionDraft {
  const source=snapshot.text;if(!snapshot.writable)throw new Error("Completion source is generated, read-only or saving");
- const value=item as Record<string,unknown>|null,path=semanticPath(uri);if(!path||!value||typeof value!=='object')throw new Error('Unsupported completion source identity');
+ const value=item as Record<string,unknown>|null,path=privateDraftUri(uri)?uri:semanticPath(uri);if(!path||!value||typeof value!=='object')throw new Error('Unsupported completion source identity');
  if(value.command!==undefined&&value.command!==null)throw new Error('This completion requires a provider command; no edits were applied.');
  const format=value.insertTextFormat===undefined?1:value.insertTextFormat;if(format!==1&&format!==2)throw new Error('Unsupported completion insertion format');
  const rawText=completionInsertion(value);if(format===2&&!expansion)throw new Error('Snippet expansion unavailable; no edits were applied.');
@@ -77,8 +100,7 @@ export function planCompletion(uri:string,item:unknown,snapshot:SourceSnapshot,f
  // start precede that insertion, in the provider's declared additional order.
  const prefix=unique.filter(edit=>edit.from===from&&edit.to===from).map(edit=>edit.text).join('');
  const others=unique.filter(edit=>edit.from!==from||edit.to!==from),primary={from,to,text:prefix+inserted.text};
- const rawEdits=[primary,...others].map(edit=>({range:{start:utf16ToPosition(source,edit.from),end:utf16ToPosition(source,edit.to)},newText:edit.text}));
- const plan=planWorkspaceEdit(`Complete ${String(value.label)}`,{changes:{[uri]:rawEdits}},new Map([[path,snapshot]]),true);
+ const plan=planCompletionEdits(`Complete ${String(value.label)}`,uri,path,snapshot,[primary,...others]);
  const delta=others.filter(edit=>edit.from<from).reduce((sum,edit)=>sum+edit.text.length-(edit.to-edit.from),0),insertionFrom=from+delta+prefix.length;
  const selected=inserted.selection??{from:inserted.text.length,to:inserted.text.length};validateOffset(inserted.text,selected.from);validateOffset(inserted.text,selected.to);if(selected.from>selected.to)throw new Error('Completion selection runs backwards');
  const fields=(inserted.fields??[]).map(field=>{validateOffset(inserted.text,field.from);validateOffset(inserted.text,field.to);if(field.from>field.to)throw new Error('Invalid snippet field');return {...field,from:insertionFrom+field.from,to:insertionFrom+field.to};});
@@ -208,10 +230,7 @@ function prepareCompletionGroup(uri:string,snapshot:SourceSnapshot,captures:read
   edits.push({...primary,text});
  }
  edits.sort((a,b) => a.from - b.from || a.to - b.to);
- const changes = edits.map(edit => ({
-  range:{start:utf16ToPosition(source,edit.from),end:utf16ToPosition(source,edit.to)},newText:edit.text,
- }));
- const plan = planWorkspaceEdit(`Complete ${first.item.label}`,{changes:{[uri]:changes}},new Map([[expected.path,snapshot]]),true);
+ const plan = planCompletionEdits(`Complete ${first.item.label}`,uri,expected.path,snapshot,edits);
  const carets: number[] = [];
  const starts: number[] = [];
  let delta = 0;
@@ -1151,6 +1170,7 @@ These vectors name observable source bytes, caret/selection positions and whole-
 Require exact before/after source and UTF-16 selection, verify the inverse draft, and refuse every negative vector without a change proposal. A no-op still retains the before snapshot.
 
 <ui:copy id="completion-draft-browser-witness">
+import {planWorkspaceEdit} from "./ChangePlan";
 import {expect,it} from 'vitest';
 import cases from '../../../simple-contract/completion-plan-cases.json';
 import {desktopLinkedContext,planCompletion,planCompletionGroup,planDesktopCompletion,planDesktopLinkedCompletion,type CompletionExpansion} from './CompletionPlan';
@@ -1261,6 +1281,18 @@ it('relays a nested completion from the second native mirror with its own exit',
   expect([result.linked.anchor, result.caret]).toEqual([18,22]);
   const [scope] = result.linked.scopes;
   expect(result.fields.find(field => field.id === scope.exitId)).toMatchObject({ from: 23, to: 23, parent: 2, scopeExit: true });
+});
+
+it("applies a private completion only to its captured draft", () => {
+  const uri = "hick-draft:///0123456789abcdef0123456789abcdef.md";
+  const source = {text:"book.pC",writable:true};
+  const range = {start:{line:0,character:5},end:{line:0,character:7}};
+  const result = planCompletion(uri,{label:"priceCents",textEdit:{range,newText:"priceCents"}},source,5,7);
+  expect(result.plan.patches).toEqual([{
+    path:uri,before:"book.pC",after:"book.priceCents",edits:[{from:5,to:7,text:"priceCents"}],
+  }]);
+  expect(() => planWorkspaceEdit("Workspace edit",{changes:{[uri]:[{range,newText:"priceCents"}]}},new Map([[uri,source]])))
+    .toThrow("Unsupported source identity");
 });
 </ui:copy>
 

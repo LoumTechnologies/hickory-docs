@@ -316,12 +316,12 @@ virtual file.
  * own path; the server treats a file that is not a document as its own
  * virtual file.
  */
-export function useWorkspaceLsp(path: string, text: string): LspSession {
-  // Transient editors and views borrowing a workspace-owned session pass no path.
-  // They should never open their own workspace connection just to render text.
-  const enabled = path !== "";
+export function useWorkspaceLsp(path: string, text: string, draftUri?: string): LspSession {
+  // Only the composer passes an explicit private URI. Other transient
+  // editors and views borrowing a workspace-owned session pass no path.
+  const enabled = path !== "" || draftUri !== undefined;
   const client = useMemo(() => enabled ? workspaceLspClient() : null, [enabled]);
-  return useLspOver(client, path, text);
+  return useLspOver(client, path, text, "new", draftUri);
 }
 
 </storycode:copy>
@@ -331,8 +331,8 @@ export function useWorkspaceLsp(path: string, text: string): LspSession {
 Retain diagnostic messages independently of their positional authority. A versioned publication must match the last synchronized version and captures those exact source bytes. An unversioned publication remains readable but has no source-position proof. Pending local text changes make earlier positions stale; changing document identity cannot reuse another file's diagnostics.
 
 <storycode:copy id="f-5ad96644c888-useLspOver">
-function useLspOver(client: LspClient | null, docPath: string, text: string, projectContext = "new"): LspSession {
-  const uri = useMemo(() => documentUri(docPath, projectContext), [docPath, projectContext]);
+function useLspOver(client: LspClient | null, docPath: string, text: string, projectContext = "new", draftUri?: string): LspSession {
+  const uri = useMemo(() => draftUri ?? documentUri(docPath, projectContext), [docPath, projectContext, draftUri]);
   const [diagnosticSnapshot, setDiagnosticSnapshot] = useState<{ uri: string; diagnostics: LspDiagnostic[]; source?: string }>({ uri: "", diagnostics: [] });
   const [ready, setReady] = useState(false);
   const versionRef = useRef(1);
@@ -345,7 +345,7 @@ function useLspOver(client: LspClient | null, docPath: string, text: string, pro
 
   useEffect(() => {
     // No document path yet (the view is still loading): nothing to open.
-    if (!client || !docPath) return;
+    if (!client || (!docPath && !draftUri)) return;
     versionRef.current = 1;
     client.didOpen(uri, textRef.current, 1);
     lastSent.current = textRef.current;
@@ -391,7 +391,7 @@ function useLspOver(client: LspClient | null, docPath: string, text: string, pro
       client.didClose(uri);
       setReady(false);
     };
-  }, [client, uri, docPath]);
+  }, [client, uri, docPath, draftUri]);
 
   // Debounced full-text sync. Sending on every keystroke would make the bridge
   // re-weave the document per character.

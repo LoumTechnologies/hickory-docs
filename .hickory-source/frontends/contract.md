@@ -6205,6 +6205,21 @@ the main entry, and `--stock-source-editor` for CodeMirror. See
 The existing clangd hover replay also passed for keyboard and touch
 diagnostics, gutter overflow and stale Quick Fix refusal.
 
+### Python completion in an unsent browser Agent draft
+
+Main and Simple Browser opened the Agent draft on a private language-service
+address. Type `.` and `pC` after `book` inside its Python fence. Genuine
+basedpyright offered `priceCents`. Tab accepted it at UTF-16 offset 195,
+Undo restored `pC` at offset 187, and Redo restored the acceptance. The
+same editor retained focus and scroll. Typing `checkout(` and then `1, `
+showed the active argument move from `amount: int` to `currency: str`.
+
+The provider trace recorded fenced code under a private root outside the
+workspace. It contained no surrounding message heading. A saved file at
+`conversation/draft.md` in the same workspace stayed byte-identical.
+Replay with `python3 scripts/test-source-completion-browser.py --agent-draft-python`,
+adding `--browser-root` for Main Browser.
+
 ### Editing constructed code in a browser patch
 
 The mounted CodeMirror source editor passed this replay in both the main

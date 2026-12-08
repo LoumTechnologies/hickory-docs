@@ -858,6 +858,8 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     if (!cached || !session.client || !session.ready) return;
     const { view, language,completion } = cached;
     let providerCurrent = true;
+    const privateDraft = session.uri.startsWith("hick-draft:///");
+    const writable = () => !buffer.readonly && !buffer.saving && !buffer.resourceDeleted && (!buffer.transient || privateDraft);
     const positionAt = (offset: number, editor: EditorView) => utf16ToPosition(authoredSource(editor.state), authoredOffset(editor.state,offset));
     const offsetAt = (position: { line: number; character: number }, editor: EditorView) => editorOffset(editor.state,positionToUtf16(authoredSource(editor.state), position));
     view.dispatch({ effects: [language.reconfigure([
@@ -875,7 +877,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
         onNavigate: (target, originCurrent) => { if (!providerCurrent || !originCurrent?.()) return; if (sameDocumentUri(target.uri, session.uri)) {
           const anchor = offsetAt(target.range.start, view);
           view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
-        } else {
+        } else if (!privateDraft) {
           const path = semanticPath(target.uri);
           if (path) openProviderLocation(path, target.range.start.line + 1, target.range.start.character, originCurrent);
           else { const { anchor, head } = view.state.selection.main; setSemanticResult({ source: authoredSource(view.state), anchor, head, ticket: ++semanticTicket.current, message: "Provider target is outside authored workspace files.", locations: [target] }); }
@@ -883,10 +885,10 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       ...lspFeatures({ client: session.client, uri: session.uri, positionAt, offsetAt, inlayHints: true }),
     ]),completion.reconfigure(!buffer.readonly ? completions({ lsp: { client: session.client, uri: session.uri,transformPrograms:supportedSnippetTransformPrograms,
         positionAt: (offset, state) => utf16ToPosition(authoredSource(state), authoredOffset(state,offset)) },
-        lspItem:(item,context)=>sourceCompletion(item,context,{uri:session.uri,current:()=>providerCurrent,writable:()=>!buffer.readonly&&!buffer.saving&&!buffer.transient,
+        lspItem:(item,context)=>sourceCompletion(item,context,{uri:session.uri,current:()=>providerCurrent,writable,
           resolve:async original=>{
             const client=session.client!,uri=session.uri,source=authoredSource(view.state),doc=view.state.doc,selection=view.state.selection,revision=buffer.sourceRevision,file=buffer.file,path=file.path,namespace=buffer.namespace,intent=readSourceEditorIntent(view.state),job=readCompletionAcceptance(view)?.job;
-            const current=()=>providerCurrent&&buffer.namespace===namespace&&buffer.file===file&&buffer.file.path===path&&buffer.sourceRevision===revision&&!buffer.readonly&&!buffer.saving&&!buffer.resourceDeleted&&!buffer.transient&&view.dom.isConnected&&view.state.doc===doc&&view.state.selection.eq(selection)&&readSourceEditorIntent(view.state)===intent&&(!job||readCompletionAcceptance(view)?.job===job&&readCompletionAcceptance(view)?.phase==='resolving');
+            const current=()=>providerCurrent&&buffer.namespace===namespace&&buffer.file===file&&buffer.file.path===path&&buffer.sourceRevision===revision&&writable()&&view.dom.isConnected&&view.state.doc===doc&&view.state.selection.eq(selection)&&readSourceEditorIntent(view.state)===intent&&(!job||readCompletionAcceptance(view)?.job===job&&readCompletionAcceptance(view)?.phase==='resolving');
             return await resolveSnippetCompletion(original,{source,from:authoredOffset(view.state,selection.main.from),to:authoredOffset(view.state,selection.main.to),current,request:async item=>await client.request("completionItem/resolve",{...item,textDocument:{uri}}) as import("../lsp/client").CompletionItem});
           },
           group:{

@@ -1,3 +1,4 @@
+import {planWorkspaceEdit} from "./ChangePlan";
 import {expect,it} from 'vitest';
 import cases from '../../../simple-contract/completion-plan-cases.json';
 import {desktopLinkedContext,planCompletion,planCompletionGroup,planDesktopCompletion,planDesktopLinkedCompletion,type CompletionExpansion} from './CompletionPlan';
@@ -108,4 +109,16 @@ it('relays a nested completion from the second native mirror with its own exit',
   expect([result.linked.anchor, result.caret]).toEqual([18,22]);
   const [scope] = result.linked.scopes;
   expect(result.fields.find(field => field.id === scope.exitId)).toMatchObject({ from: 23, to: 23, parent: 2, scopeExit: true });
+});
+
+it("applies a private completion only to its captured draft", () => {
+  const uri = "hick-draft:///0123456789abcdef0123456789abcdef.md";
+  const source = {text:"book.pC",writable:true};
+  const range = {start:{line:0,character:5},end:{line:0,character:7}};
+  const result = planCompletion(uri,{label:"priceCents",textEdit:{range,newText:"priceCents"}},source,5,7);
+  expect(result.plan.patches).toEqual([{
+    path:uri,before:"book.pC",after:"book.priceCents",edits:[{from:5,to:7,text:"priceCents"}],
+  }]);
+  expect(() => planWorkspaceEdit("Workspace edit",{changes:{[uri]:[{range,newText:"priceCents"}]}},new Map([[uri,source]])))
+    .toThrow("Unsupported source identity");
 });

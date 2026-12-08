@@ -191,6 +191,18 @@ impl LspHub {
             .pointer("/params/textDocument/uri")
             .and_then(Value::as_str)
             .map(str::to_string);
+        if let Some(draft) = uri.as_deref().filter(|uri| {
+            uri.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("hick-draft"))
+        }) {
+            let canonical = draft.strip_prefix("hick-draft:///").and_then(|path| path.strip_suffix(".md"));
+            if !canonical.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                anyhow::bail!("invalid composer document address");
+            }
+            let owner = state.open.get(draft);
+            if !owner.map_or(method.as_deref() == Some("textDocument/didOpen"), |owners| owners.contains(&conn)) {
+                anyhow::bail!("composer document is not open on this connection");
+            }
+        }
         match (method.as_deref(), uri) {
             (Some("textDocument/didOpen"), Some(uri)) => {
                 let holders = state.open.entry(uri).or_default();
@@ -297,6 +309,14 @@ impl HubState {
             return;
         }
         let bytes = frame(&message);
+        if let Some(uri) = message.pointer("/params/uri").and_then(Value::as_str)
+            .filter(|uri| uri.starts_with("hick-draft:///"))
+        {
+            if let Some(owners) = self.open.get(uri) {
+                self.subscribers.retain(|conn, tx| !owners.contains(conn) || tx.send(bytes.clone()).is_ok());
+            }
+            return;
+        }
         self.subscribers
             .retain(|_, tx| tx.send(bytes.clone()).is_ok());
     }

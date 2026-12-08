@@ -14,8 +14,13 @@ Cache each buffer's problem projection by its available text and diagnostic snap
 
 Before reading an outline, the engine must acknowledge the exact UTF-8 snapshot. Session readiness alone can precede its debounced source synchronization. The acknowledgement rejects stale revisions and source effects; a plain source need not parse as a literate document. This preparation is independent of editor selection.
 
+The writable Agent draft owns one session with a private URI for as long as
+it has text. Its editor can borrow that session, while recorded messages and
+workspace file registries continue using their own rules. Only the engine's
+literal fence projection reaches a language provider.
+
 <ui:copy id="simple-workspace-language-owners">
-import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useWorkspaceLsp, type LspSession } from "../lsp/useLsp";
 import { documentUri } from "../lsp/documentUri";
 import type { Buffer, Buffers } from "./buffers";
@@ -59,6 +64,14 @@ class WorkspaceLanguages {
 }
 const languageContext = createContext<WorkspaceLanguages | null>(null);
 const emptyLanguageEntry = new LanguageEntry();
+const draftLanguageContext = createContext<{ buffer: Buffer; session: LspSession } | null>(null);
+
+export function DraftLanguages({ buffer, children }: { buffer: Buffer; children: React.ReactNode }) {
+  const draftUri = useMemo(() => `hick-draft:///${crypto.randomUUID().replaceAll("-", "")}.md`, [buffer]);
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
+  const session = useWorkspaceLsp("", buffer.text, buffer.text ? draftUri : undefined);
+  return <draftLanguageContext.Provider value={{ buffer, session }}>{children}</draftLanguageContext.Provider>;
+}
 function LanguageOwner({ buffer, registry }: { buffer: Buffer; registry: WorkspaceLanguages }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const suspended = buffer.languageSuspended;
@@ -78,12 +91,13 @@ export function SimpleLanguages({ buffers, children }: { buffers: Buffers; child
 }
 export function useSimpleLanguage(buffer: Buffer): LspSession {
   const registry = useContext(languageContext);
+  const draft = useContext(draftLanguageContext);
   // Standalone document surfaces (including conversation drafts) keep their
   // existing session. Workspace panes borrow the retained owner instead.
   const standalone = useWorkspaceLsp(registry || buffer.transient ? "" : buffer.file.path, buffer.text);
   const entry = registry?.entry(buffer) ?? emptyLanguageEntry;
   const shared = useSyncExternalStore(entry.subscribe, entry.read);
-  return registry ? shared : standalone;
+  return draft?.buffer === buffer ? draft.session : registry ? shared : standalone;
 }
 export function useWorkspaceLanguageLookup() {
   const registry = useContext(languageContext) ?? emptyWorkspace;
