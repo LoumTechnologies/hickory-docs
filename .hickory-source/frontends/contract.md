@@ -4478,7 +4478,15 @@ line, and Ctrl+Shift+K deleted the duplicate. Native Undo and Redo restored
 the exact text and selection. A line move held while the caret moved to the
 start of the document was refused. The pane and saved bytes stayed intact.
 The focused native scenario is `scripts/test-simple-linux.mjs --native-lines-only`.
-The WinForms cross-build passed. Live WinForms line commands remain unverified.
+
+Mounted WinForms used Shift+Left to create the same backward selection
+at anchor 29 and caret 24. Moving up carried it to 15 and 10. Moving
+down restored it, and Duplicate lines moved it to 41 and 36. Native
+Undo restored that backward selection after deleting the duplicate.
+Redo returned to a collapsed caret at 35. Moving to offset 0 while
+a line move was held caused the host to refuse the old edit. The
+viewport kept its bounds, and the saved CRLF and emoji bytes stayed
+exact. [Hosted WinForms line-command replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48119355987).
 
 The KDE and WinForms Edit menus also expand and shrink the native selection.
 **Ctrl+I** expands using the workspace grammar service, with local word, line
@@ -6001,6 +6009,14 @@ Replay with `--android-occurrences` or `--android-rust-occurrences` in
 `occurrences-stock-touch-tracked-stable.log` and
 `occurrences-rust-touch-tracked.log` under
 `target/issue137-compose-contributor/`.
+
+The Android accessibility API also invoked Next, Previous and Next
+Occurrence on the focused edit field of each variant. With basedpyright
+and the keyboard open, both moved through offsets 17, 31, 17, 95 and
+120 with stable bounds, focus and saved bytes. The probe called each
+named action through `AccessibilityNodeInfo.performAction`. See
+`occurrences-stock-accessibility-replay.log` and
+`occurrences-rust-accessibility-replay.log` in the same directory.
 
 A controlled Android replay held the outer binding while the caret moved
 to the inner declaration. After the provider released the old reply,
