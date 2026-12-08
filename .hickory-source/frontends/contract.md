@@ -6491,8 +6491,17 @@ while the workspace still held the selection from revision 2. Rapid key
 input had queued cursor events before their source deliveries. Queuing a view
 reading after each delivery lets it report the latest acknowledged source.
 Stale view readings still fail the snapshot check. The completed matrix
-observed the current native selection for every prefix. Windows still needs
-a mounted routing replay.
+observed the current native selection for every prefix.
+
+Mounted WinForms passed all 40 controlled routes on Windows Server 2025.
+Native input sent 32 typed triggers and eight Ctrl+Space requests. Tab or
+Enter accepted the current offer, Undo restored the exact typed prefix
+and caret, and Redo restored the source and acceptance caret. C accepted
+after `->` at UTF-16 offset 92 and C++ after `::` at 71. CSS accepted
+after `:` at 20, TSX after `<` at 31, and SCSS after `$` at 38.
+The focused editor retained its approximate 757-by-665-pixel viewport,
+scroll position and saved file bytes. The workspace shutdown passed.
+[Hosted WinForms route receipts](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48088173739).
 
 Standalone Qt and WinForms source panes request providers from the workspace
 after delivering the native edit. The local popup follows the caret and
