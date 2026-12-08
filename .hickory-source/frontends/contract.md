@@ -6156,10 +6156,7 @@ in the ASCII contributor. Down selected each successive row at the same
 source caret. The reply for `priceCents` arrived before the held
 `priceBeforeTax` documentation and stayed selected when that earlier
 reply arrived. Tab and Redo reached offset 143, and Undo returned to
-`book.pr` at 135. The replay reached `book.checkout(` at offset 142 and
-received the first argument from the Python provider. UI Automation
-returned an empty RichEdit HelpText for the active parameter in that run.
-[Mounted Windows replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47963852767)
+`book.pr` at 135. [Mounted Windows replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47963852767)
 
 A completion-only run on Windows 2022 confirmed the exact saved Markdown
 bytes, a virtual Python output, and unchanged editor bounds of approximately
@@ -6187,6 +6184,15 @@ unchanged. Native KDE repeated the call with the ASCII fixture and left
 empty result for the held request. The editor kept its focus and bounds.
 See the receipts under
 `target/issue137-native-contributor-signature/`.
+
+Mounted WinForms continued from completion into the ASCII call. UI
+Automation read `amount` at UTF-16 offset 142 and `currency` at 146 from
+the native popup's accessible name. After the held first-argument reply
+was released, the active parameter was still `currency` at offset 147.
+The replay restored the original draft through native input, compared both
+saved Markdown files, and confirmed that the Python output stayed virtual
+and the editor bounds held. The job timed out during window shutdown after
+emitting the editing receipt. [Windows signature receipt](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47965869459)
 
 Both UIKit variants replayed the Unicode contributor through native
 text entry and Edit → Show Parameter Hints. The mounted signature exposed
