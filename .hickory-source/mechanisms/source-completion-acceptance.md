@@ -2299,7 +2299,8 @@ def check_installed_fence_signature(workspace, language, case, entered, active_i
     return False
 
 
-def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None, occurrence_only=False):
+def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None,
+                              occurrence_only=False, organize_case=None):
     serial = os.environ["HICKORY_ANDROID_TEST_SERIAL"]
     assert re.fullmatch(r"emulator-[0-9]+", serial), "Use an owned Android emulator."
     adb = os.environ.get("HICKORY_ANDROID_TEST_ADB", "adb")
@@ -2581,6 +2582,79 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         shell("am", "start", "-W", "-n", app + "/.MainActivity",
               "--es", "hickory_api_origin", guest_origin, "--es", "hickory_open_file", path)
 
+    def replay_imports(case, origin):
+        path, source = case["path"], case["source"]
+        open_android_source(origin, path)
+        mounted = visible(source, 0)
+        hierarchy = shell("dumpsys", "activity", "top")
+        assert (b"org.hickorydocs.editor.RustEditorView" in hierarchy) == rust
+        tap(mounted)
+        chord("KEYCODE_MOVE_END")
+        suffix = "// retained dirty"
+        shell("input", "text", suffix.replace(" ", "%s"))
+        keys("KEYCODE_ENTER")
+        draft = source + suffix + "\n"
+        organized = draft.replace("import { zebra, unused, useful }", case["expected"])
+        row = draft.count("\n")
+        visible(draft, row, 0)
+        if b"mInputShown=true" in shell("dumpsys", "input_method"):
+            keys("KEYCODE_BACK")
+        frame = bounds(visible(draft, row, 0))
+
+        def control(label, *, contains=False, scroll=False):
+            for _ in range(12):
+                nodes = tree()
+                for node in nodes:
+                    text = node.get("text", "")
+                    if (label in text if contains else label == text):
+                        return node
+                if scroll:
+                    scrollable = next((item for item in nodes if item.get("scrollable") == "true"), None)
+                    if scrollable is not None:
+                        left, top, right, bottom = bounds(scrollable)
+                        x = str((left + right) // 2)
+                        shell("input", "swipe", x, str((top + 3 * bottom) // 4), x, str((3 * top + bottom) // 4), "240")
+            raise AssertionError(f"The import review did not show {label!r}")
+
+        def retained(text):
+            field = visible(text, row, 0)
+            assert bounds(field) == frame, (bounds(field), frame)
+            assert (root / path).read_bytes() == source.encode()
+            return field.get("text")
+
+        def history(direction, expected):
+            command(f"{direction} workspace change")
+            control(f"Workspace {direction.lower()} applied", contains=True)
+            tap(control("Close"))
+            retained(expected)
+
+        command(case["menu"])
+        for _ in range(4):
+            tap(control(case["prepare"]))
+            try:
+                tap(control(case["title"]))
+                break
+            except AssertionError:
+                if _ == 3:
+                    raise
+        control("import { zebra, unused, useful }", contains=True)
+        control(case["expected"], contains=True, scroll=True)
+        if folder := os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS"):
+            destination = Path(folder)
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / "organize-imports-preview.png").write_bytes(device("exec-out", "screencap", "-p"))
+        tap(control("Apply to source drafts", scroll=True))
+        control("Applied 1 source drafts", contains=True)
+        tap(control("Close"))
+        applied = retained(organized)
+        history("Undo", draft)
+        history("Redo", organized)
+        print(json.dumps({"provider": "typescript-language-server 6.1.0 / typescript 6.0.3",
+                          "rust": rust, "source": source, "draft": draft, "organized": organized,
+                          "editor_bounds": frame, "caret_line": row + 1, "caret_column": 1,
+                          "saved_bytes_preserved": True}), flush=True)
+        return applied
+
     def replay_occurrences(case, origin):
         path, source = case["path"], case["source"]
         open_android_source(origin, path)
@@ -2762,6 +2836,9 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                 shell("ime", "enable", fixture_ime)
                 shell("ime", "set", fixture_ime)
                 assert shell("settings", "get", "secure", "default_input_method").decode().strip() == fixture_ime
+        if organize_case is not None:
+            with engine_origin() as origin:
+                return replay_imports(organize_case, origin)
         failed = []
         for language, case in cases.items():
             try:

@@ -31,12 +31,19 @@ The Rust editor replay reads the mounted source field and its viewport. It
 repeats the action after Undo and types into the same draft while the review
 is open. The old review must refuse Apply and leave that newer draft intact.
 
+The Android emulator replay opens the production Edit menu, enters the draft
+through the mounted editor and checks the review, Apply and workspace history.
+The host compares the editor's reported text and saved bytes and compiles the
+actual organized draft. The Android review is modal, so this replay observes
+caret position and editor bounds after dismissal.
+
 ## Keep the fixture and compiler outside the user's source
 
 <ui:copy id="provider-refactor-host-driver">
 #!/usr/bin/env python3
 """Genuine edits-only TypeScript refactoring through one simple host."""
 import argparse,importlib.util,json,os,re,socket,subprocess,tempfile,time,xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 # The new-file refactoring is a namespace proposal. Its explicit Save and both
@@ -109,14 +116,16 @@ def rust_import_organization(driver, root, artifacts):
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
- parser.add_argument('host',choices=['browser','apple','android'])
+ parser.add_argument('host',choices=['browser','apple','android','android-mounted'])
  parser.add_argument('--skip-build',action='store_true')
  parser.add_argument('--organize-imports-only',action='store_true')
  parser.add_argument('--browser-root',action='store_true')
  parser.add_argument('--rust-editor',action='store_true')
  args=parser.parse_args()
- if args.rust_editor and (args.host!='browser' or not args.organize_imports_only):
-  parser.error('--rust-editor requires browser --organize-imports-only')
+ if args.host=='android-mounted' and not args.organize_imports_only:
+  parser.error('android-mounted requires --organize-imports-only')
+ if args.rust_editor and (args.host not in ('browser','android-mounted') or not args.organize_imports_only):
+  parser.error('--rust-editor requires browser or android-mounted with --organize-imports-only')
  cases=[IMPORT_ORGANIZATION] if args.organize_imports_only else CASES
  tools=Path(os.environ.get('HICKORY_REFACTOR_TOOLS', ROOT/'target/refactor-provider/node_modules')).resolve()
  server=tools/'typescript-language-server/lib/cli.mjs';compiler=tools/'typescript/lib/tsc.js'
@@ -155,6 +164,14 @@ def main():
      driver.act('change-close');assert driver.act('construction-source',path=path)==changed;assert driver.act('editor-is-retained',path=path) and driver.act('editor-size',path=path)==size
      if case.get('created'):
       driver.act('open',path=case['created']);(artifacts/case['created']).write_text(driver.act('construction-source',path=case['created']))
+   elif args.host=='android-mounted':
+    spec=importlib.util.spec_from_file_location('source_completion', ROOT/'scripts/test-source-completion-browser.py')
+    android=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(android)
+    case=IMPORT_ORGANIZATION
+    source=android.android_routed_acceptance(root, {}, None, lambda: nullcontext(origin),
+      rust=args.rust_editor, organize_case=case)
+    (artifacts/case['path']).write_text(source, encoding='utf-8')
    else:
     env.update(HICKORY_REFACTOR_ORIGIN=origin,HICKORY_REFACTOR_WORKSPACE=str(root),HICKORY_REFACTOR_ARTIFACTS=str(artifacts));name='testGenuineExtractAndGenerationKeepDirtyEditorAndHistory' if args.host=='apple' else 'genuineExtractAndGenerationKeepDirtyEditorAndHistory';report=folder/'native.xml'
     if args.host=='apple':
