@@ -2003,6 +2003,10 @@ its importer in two mounted split panes. Check the exact drafts through
 workspace Undo and Redo. Hold reviewed batches a second time and type
 in each pane in turn. Admission must reject the old pair as a group.
 
+Use `--native-lines-only` to extend a selection backward with Shift+Left.
+Move, duplicate, delete, Undo and Redo while checking the direction and
+the original CRLF bytes. Retire a held move by moving the native caret.
+
 If the workspace never reaches WebView2, read the visible WinForms status
 through UI Automation so the replay reports a host startup error even
 before the browser debugger can connect. Include the end of the local
@@ -2042,9 +2046,10 @@ const nativeRouted = process.argv.includes("--native-routed-completion-only");
 const nativeNavigation = process.argv.includes("--native-navigation-only");
 const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
 const nativeRename = process.argv.includes("--native-rename-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename;
+const nativeLines = process.argv.includes("--native-lines-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename || nativeLines;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename].filter(Boolean).length <= 1,
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename, nativeLines].filter(Boolean).length <= 1,
   "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
@@ -2055,6 +2060,7 @@ const routed = nativeRouted ? routedCompletionFixtures() : null;
 const navigation = nativeNavigation ? await navigationFixture() : null;
 const quickFix = nativeQuickFix ? await quickFixFixture() : null;
 const rename = nativeRename ? await renameFixture() : null;
+const lines = nativeLines ? { path: "lines.py", source: "top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4" } : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -2066,6 +2072,7 @@ const fixture = contributor ? Buffer.from(contributor.projectSource) : nativeGro
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
+if (lines) await writeFile(join(workspace, lines.path), lines.source);
 if (nativeEditor && !focusedNative) await writeFile(groupedPath, groupedSource);
 if (nativeRoom) await writeFile(roomSource, roomBaseline);
 await writeFile(join(workspace, "sibling.txt"), "same workspace\n");
@@ -2549,6 +2556,76 @@ async function renameFixture() {
   ];
   for (const file of files) await writeFile(join(workspace, file.path), file.source);
   return files;
+}
+
+async function verifyNativeLines(page, tree, { path, source }) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const apply = bridge.applyReviewedDraft.bind(bridge);
+    const line = window.winLines = { hold: false };
+    bridge.applyReviewedDraft = (id, revision, anchor, caret, text, done) => {
+      const send = () => apply(id, revision, anchor, caret, text, accepted => {
+        if (line.hold) line.acknowledged = accepted;
+        done(accepted);
+      });
+      if (line.hold) line.release = send;
+      else send();
+    };
+  });
+  await tree.getByTitle(path, { exact: true }).click();
+  await expect(page.getByRole("tab").filter({ hasText: path })).toHaveAttribute("aria-selected", "true");
+  const mounted = await eventually(async () => {
+    const reading = await trace();
+    const opened = reading.opens.findLast(row => row.text === source);
+    return opened && reading.views.findLast(row => row.id === opened.id);
+  }, "native line editor");
+  const { id, revision } = mounted;
+  const frame = await pane.boundingBox();
+  const [top, first, second, bottom] = source.split("\r\n");
+  const compose = (...rows) => rows.join("\r\n");
+  const secondAt = source.indexOf(second);
+  const movedAt = top.length + 2;
+  const duplicateAt = secondAt + second.length + 2;
+  const duplicated = compose(top, first, second, second, bottom);
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
+  const states = [];
+  async function expectState(text, anchor, caret) {
+    await expect.poll(async () => nativeSourceState(await trace(), id, source))
+      .toEqual({ source: text, selection: [anchor, caret], focus: id });
+    states.push({ text, anchor, caret });
+  }
+  assert.equal(await revealNativeCaret(page, id, revision, secondAt + 6), true);
+  key("+{LEFT 5}");
+  await expectState(source, secondAt + 6, secondAt + 1);
+  key("%{UP}");
+  await expectState(compose(top, second, first, bottom), movedAt + 6, movedAt + 1);
+  key("%{DOWN}");
+  await expectState(source, secondAt + 6, secondAt + 1);
+  await page.locator("nav").getByText("Edit", { exact: true }).click();
+  await page.getByRole("button", { name: "Duplicate lines", exact: true }).click();
+  await expectState(duplicated, duplicateAt + 6, duplicateAt + 1);
+  key("^+k");
+  await expectState(source, duplicateAt, duplicateAt);
+  key("^z");
+  await expectState(duplicated, duplicateAt + 6, duplicateAt + 1);
+  key("^+z");
+  await expectState(source, duplicateAt, duplicateAt);
+
+  await page.evaluate(() => { window.winLines.hold = true; });
+  const before = (await trace()).edits.length;
+  key("%{UP}");
+  await eventually(() => page.evaluate(() => typeof window.winLines.release === "function"), "held native line move");
+  key("^{HOME}");
+  await expectState(source, 0, 0);
+  await page.evaluate(() => window.winLines.release());
+  await expect.poll(() => page.evaluate(() => window.winLines.acknowledged)).toBe(false);
+  assert.equal((await trace()).edits.length, before);
+  assert.deepEqual(await pane.boundingBox(), frame);
+  assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(source)));
+  console.log("WinForms native line commands receipt", JSON.stringify({ states, frame, obsoleteMoveRefused: true }));
 }
 
 async function verifyNativeRename(page, tree, files) {
@@ -3186,6 +3263,8 @@ try {
     await verifyNativeQuickFix(page, tree, quickFix);
   } else if (rename) {
     await verifyNativeRename(page, tree, rename);
+  } else if (lines) {
+    await verifyNativeLines(page, tree, lines);
   } else if (contributor) {
     const requests = [];
     try {
@@ -3228,7 +3307,7 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed || navigation || quickFix || rename) {
+  if (contributor || routed || navigation || quickFix || rename || lines) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
     { message: "The editor replay should leave a clean workspace." }).toBe(true);

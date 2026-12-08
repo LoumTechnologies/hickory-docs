@@ -26,6 +26,7 @@ public sealed class HickoryEditor : UserControl
     private TextWindow window;
     private WindowSelection? parked;
     private LocalSpan? previousSelection;
+    private bool previousSelectionBackward;
     private int editDirection;
     private bool installing;
     private bool deferredViewport;
@@ -345,18 +346,18 @@ public sealed class HickoryEditor : UserControl
         var bottom = input.GetCharIndexFromPosition(new Point(1, Math.Max(0, input.ClientSize.Height - 1)));
         var firstVisible = snapshot.LineAt(origin) ?? top;
         var lastVisible = snapshot.LineAt(window.Source(bottom)) ?? firstVisible;
-        return new WorkspaceView(selected.Start, selected.End, top, origin,
+        return new WorkspaceView(selected.Anchor, selected.Caret, top, origin,
             input.ReadScrollPosition().Width, 0, selected.BeforeWrap, firstVisible, Math.Max(firstVisible, lastVisible));
     }
 
     public bool RevealWorkspaceSelection(long revision, long anchor, long caret, WorkspaceView? viewport)
     {
         if (IsDisposed || installing || input.Composing || pendingProjectionSelection is not null ||
-            revision != WorkspaceRevision || anchor > caret || snapshot.LineAt(anchor) is null ||
+            revision != WorkspaceRevision || snapshot.LineAt(anchor) is null ||
             snapshot.LineAt(caret) is null || snapshot.SplitsCrlf(anchor) || snapshot.SplitsCrlf(caret)) return false;
         if (viewport is { } saved && (saved.Top < 0 || saved.Horizontal < 0 ||
             snapshot.LineAt(saved.Origin) != saved.Top || snapshot.SplitsCrlf(saved.Origin))) return false;
-        var selection = new WindowSelection(anchor, caret, viewport?.BeforeWrap == true);
+        var selection = WindowSelection.Directed(anchor, caret, viewport?.BeforeWrap == true);
         ClearWorkspaceCaretMarks();
         if (viewport is not { } view)
         {
@@ -377,10 +378,10 @@ public sealed class HickoryEditor : UserControl
         var selected = Selection();
         var linkedField = linked?.Contains(selected.Range) == true;
         if (linkedField ? !includeLinked : selected.Start != selected.End || input.SelectionLength != 0) return null;
-        var local = input.GetPositionFromCharIndex(input.SelectionStart + input.SelectionLength);
+        var local = input.GetPositionFromCharIndex(input.SelectionStart + (selected.Backward ? 0 : input.SelectionLength));
         var bounds = new Rectangle(local.X, local.Y, 1, input.Font.Height);
         return input.ClientRectangle.IntersectsWith(bounds)
-            ? (selected.End, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField, selected.Start) : null;
+            ? (selected.Caret, new Rectangle(PointToClient(input.PointToScreen(local)), bounds.Size), linkedField, selected.Anchor) : null;
     }
 
     public void FocusWorkspaceSource() => input.Focus();
@@ -554,10 +555,10 @@ public sealed class HickoryEditor : UserControl
         if (target is not { } after) return ApplyReplacementBatch(snapshot, batch);
         // A line move places the caret relative to the moved text, which
         // differs from mapping it through an arbitrary replacement batch.
-        if (after.Anchor > after.Caret || !batch.CanPlaceCaret(snapshot, after.Anchor) ||
+        if (!batch.CanPlaceCaret(snapshot, after.Anchor) ||
             !batch.CanPlaceCaret(snapshot, after.Caret)) return false;
         if (batch.Forward.Length == 0) return RevealWorkspaceSelection(revision, after.Anchor, after.Caret, null);
-        return ApplyReplacementBatch(snapshot, batch, new WindowSelection(after.Anchor, after.Caret));
+        return ApplyReplacementBatch(snapshot, batch, WindowSelection.Directed(after.Anchor, after.Caret));
     }
 
     public sealed class PreparedWorkspaceDraft : IDisposable
@@ -1517,13 +1518,14 @@ public sealed class HickoryEditor : UserControl
     }
 
     private WindowSelection Selection() => input.CompositionSelection ?? pendingProjectionSelection ?? parked ??
-        window.Selection(new LocalSpan(input.SelectionStart, input.SelectionStart + input.SelectionLength));
+        (window.Selection(new LocalSpan(input.SelectionStart, input.SelectionStart + input.SelectionLength))
+            with { Backward = input.IsBackwardSelection });
 
     private void ProjectSelection(WindowSelection selected)
     {
         var projected = window.Project(selected);
         parked = window.Local(selected.Start).HasValue && window.Local(selected.End).HasValue ? null : selected;
-        input.Select(projected.Start, projected.End - projected.Start);
+        input.SelectDirected(projected.Start, projected.End - projected.Start, selected.Backward);
     }
 
     private long? VisibleOrigin()
@@ -1587,9 +1589,9 @@ public sealed class HickoryEditor : UserControl
             var last = Math.Max(first, Math.Min(snapshot.Lines - 1, (long)top + VisibleRows + Overscan));
             var startHint = keepSlice ? window.Start : (long?)null;
             var next = TextWindow.Load(snapshot, first, last, startHint);
-            if (reveal && next.Local(selected.End) is null && snapshot.LineAt(selected.End) is long line)
+            if (reveal && next.Local(selected.Caret) is null && snapshot.LineAt(selected.Caret) is long line)
             {
-                next = TextWindow.AtOffset(snapshot, line, selected.End);
+                next = TextWindow.AtOffset(snapshot, line, selected.Caret);
                 top = (int)Math.Min(int.MaxValue, line);
             }
             pendingProjectionSelection = null;
@@ -1641,10 +1643,11 @@ public sealed class HickoryEditor : UserControl
             return true;
         }
         if (parked is { } saved && saved.End - saved.Start <= TextWindow.Limit &&
-            snapshot.LineAt(saved.End) is long line)
+            snapshot.LineAt(saved.Caret) is long line)
             Install((int)Math.Min(line, MaximumTop), saved, reveal: true);
         if (parked is not null) return false;
         previousSelection = new LocalSpan(input.SelectionStart, input.SelectionStart + input.SelectionLength);
+        previousSelectionBackward = input.IsBackwardSelection;
         editDirection = direction;
         return true;
     }
@@ -1666,7 +1669,9 @@ public sealed class HickoryEditor : UserControl
     {
         if (installing || input.Composing || pendingProjectionSelection.HasValue) return;
         var before = previousSelection;
-        var originalSelection = before is { } selected ? window.Selection(selected) : (WindowSelection?)null;
+        var originalSelection = before is { } selected
+            ? window.Selection(selected) with { Backward = previousSelectionBackward }
+            : (WindowSelection?)null;
         previousSelection = null;
         if (parked is { } saved)
         {
@@ -1888,7 +1893,7 @@ public sealed class HickoryEditor : UserControl
         else
         {
             PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, typed?.ToString() ?? "")
-                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End }, keyboard: typed is not null);
+                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.Caret }, keyboard: typed is not null);
         }
         return true;
     }
@@ -2027,7 +2032,7 @@ public sealed class HickoryEditor : UserControl
         RevealHistorySelection(selected);
         if (edit.Batch is { } batch)
             PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
-                { Batch = Array.AsReadOnly(batch), Caret = selected.End });
+                { Batch = Array.AsReadOnly(batch), Caret = selected.Caret });
         else
             PublishWorkspaceEdit(edit.Range, edit.Text);
         return true;
@@ -2047,7 +2052,7 @@ public sealed class HickoryEditor : UserControl
 
     private void RevealHistorySelection(WindowSelection selected)
     {
-        var line = snapshot.LineAt(selected.End) ?? 0;
+        var line = snapshot.LineAt(selected.Caret) ?? 0;
         var top = scroll.Value;
         if (line < top || line >= (long)top + VisibleRows) top = (int)Math.Min(line, MaximumTop);
         Install(top, selected, reveal: true);
@@ -2257,6 +2262,21 @@ public sealed class HickoryEditor : UserControl
         private const int GetLineCount = 0x00ba;
         private const int ScrollLines = 0x00b6;
         private const int GetFormattingRectangle = 0x00b2;
+        private const int GetOleInterface = 0x043c; // EM_GETOLEINTERFACE
+        private const int StartActive = 1; // tomSelStartActive
+        private static readonly Guid TextDocumentInterface = new("8cc497c0-a1df-11ce-8098-00aa0047be5d");
+
+        // TOM interfaces inherit IDispatch. These slots are the published
+        // ITextDocument and ITextSelection vtables in the Windows SDK.
+        private const int GetTextSelectionSlot = 8;
+        private const int GetSelectionFlagsSlot = 58;
+        private const int SetSelectionFlagsSlot = 59;
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetSelection(nint document, out nint selection);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetSelectionFlags(nint selection, out int flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetSelectionFlags(nint selection, int flags);
 
         private readonly HickoryEditor owner;
         private (EditorBuffer.Snapshot Snapshot, WindowSelection Selection, char High)? pendingCharacter;
@@ -2285,6 +2305,46 @@ public sealed class HickoryEditor : UserControl
 
         internal int TopLine => (int)SendMessage(Handle, GetFirstVisibleLine, 0, 0);
         internal int NativeLineCount => (int)SendMessage(Handle, GetLineCount, 0, 0);
+
+        internal bool IsBackwardSelection => SelectionLength > 0 && ReadSelectionDirection(null);
+
+        internal void SelectDirected(int start, int length, bool backward)
+        {
+            Select(start, length);
+            if (length > 0) ReadSelectionDirection(backward);
+        }
+
+        // RichTextBox exposes sorted endpoints. The active end belongs to
+        // the native RichEdit selection, including keyboard and mouse input.
+        private bool ReadSelectionDirection(bool? writeBackward)
+        {
+            if (!IsHandleCreated) return false;
+            nint ole = 0, document = 0, selection = 0;
+            try
+            {
+                SendMessage(Handle, GetOleInterface, 0, ref ole);
+                if (ole == 0 || Marshal.QueryInterface(ole, in TextDocumentInterface, out document) < 0 ||
+                    Call<GetSelection>(document, GetTextSelectionSlot)(document, out selection) < 0 || selection == 0 ||
+                    Call<GetSelectionFlags>(selection, GetSelectionFlagsSlot)(selection, out var flags) < 0)
+                    return false;
+                if (writeBackward is bool requested)
+                {
+                    var next = requested ? flags | StartActive : flags & ~StartActive;
+                    if (next != flags && Call<SetSelectionFlags>(selection, SetSelectionFlagsSlot)(selection, next) >= 0)
+                        flags = next;
+                }
+                return (flags & StartActive) != 0;
+            }
+            finally
+            {
+                if (selection != 0) Marshal.Release(selection);
+                if (document != 0) Marshal.Release(document);
+                if (ole != 0) Marshal.Release(ole);
+            }
+        }
+
+        private static T Call<T>(nint pointer, int slot) where T : Delegate =>
+            Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(pointer), slot * IntPtr.Size));
 
         internal void HideDiagnosticTooltip()
         {
@@ -2375,6 +2435,7 @@ public sealed class HickoryEditor : UserControl
         {
             var start = SelectionStart;
             var length = SelectionLength;
+            var backward = IsBackwardSelection;
             var position = new NativeSize();
             SendMessage(Handle, 0x04dd, 0, ref position); // EM_GETSCROLLPOS
             var redraw = Visible;
@@ -2391,7 +2452,7 @@ public sealed class HickoryEditor : UserControl
             }
             finally
             {
-                Select(start, length);
+                SelectDirected(start, length, backward);
                 SendMessage(Handle, 0x04de, 0, ref position); // EM_SETSCROLLPOS
                 if (redraw)
                 {
@@ -2688,6 +2749,8 @@ public sealed class HickoryEditor : UserControl
 
         [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
         private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
+        private static extern nint SendMessage(nint window, int message, nint wParam, ref nint pointer);
         [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
         private static extern nint SendMessage(nint window, int message, nint wParam, ref NativeRect rectangle);
 

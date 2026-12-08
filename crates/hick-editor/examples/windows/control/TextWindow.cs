@@ -3,9 +3,13 @@ using System.Text;
 namespace Hickory.Editor;
 
 internal readonly record struct LocalSpan(int Start, int End);
-internal readonly record struct WindowSelection(long Start, long End, bool BeforeWrap = false)
+internal readonly record struct WindowSelection(long Start, long End, bool BeforeWrap = false, bool Backward = false)
 {
     internal SourceSpan Range => new(Start, End);
+    internal long Anchor => Backward ? End : Start;
+    internal long Caret => Backward ? Start : End;
+    internal static WindowSelection Directed(long anchor, long caret, bool beforeWrap = false) =>
+        new(Math.Min(anchor, caret), Math.Max(anchor, caret), beforeWrap, anchor > caret);
     public static implicit operator WindowSelection(SourceSpan range) => new(range.Start, range.End);
 }
 internal enum LineMotion { Start, End, Left, Right }

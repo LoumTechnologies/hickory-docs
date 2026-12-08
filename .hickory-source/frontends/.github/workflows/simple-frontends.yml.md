@@ -18,6 +18,8 @@ The quick-fix option uses clangd's actual diagnostic and exercises the native
 review admission check with current and obsolete drafts.
 The rename option uses basedpyright to apply and reject grouped reviews
 while both source panes are mounted.
+The lines option checks directed native selections and exact line edits
+and history in a CRLF file.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -37,7 +39,7 @@ on:
       contributor_replay:
         description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename]
+        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -164,6 +166,8 @@ jobs:
             node scripts/test-simple-windows.mjs --native-navigation-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == rename ]]; then
             node scripts/test-simple-windows.mjs --native-rename-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == lines ]]; then
+            node scripts/test-simple-windows.mjs --native-lines-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == quick-fix ]]; then
             clangd_path="$(command -v clangd || true)"
             if [[ -z "$clangd_path" ]]; then
