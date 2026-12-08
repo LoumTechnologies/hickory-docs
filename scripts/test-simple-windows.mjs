@@ -24,14 +24,17 @@ async function eventually(probe, label, timeout = 45000) {
 const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
 const nativeGrouped = process.argv.includes("--native-grouped-editing-only");
 const nativeContributorSignature = process.argv.includes("--native-contributor-signature-only");
-const nativeContributor = nativeContributorSignature || process.argv.includes("--native-contributor-completion-only");
+const nativeContributorOccurrences = process.argv.includes("--native-contributor-occurrences-only");
+const nativeContributor = nativeContributorSignature || nativeContributorOccurrences ||
+  process.argv.includes("--native-contributor-completion-only");
 const focusedNative = nativeGrouped || nativeContributor;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
 assert.ok(!nativeContributor || !nativeGrouped, "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
-const contributor = nativeContributor ? contributorFixture("prepare") : null;
+const contributor = nativeContributorOccurrences ? await contributorOccurrenceFixture()
+  : nativeContributor ? contributorFixture("prepare") : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -246,6 +249,127 @@ async function verifyNativeRoom(page, tree, endpoint) {
   }
 }
 
+async function contributorOccurrenceFixture() {
+  const provider = process.env.HICKORY_SIMPLE_TEST_PYTHON_PROVIDER;
+  assert.ok(provider && (await stat(provider)).isFile(), "Set HICKORY_SIMPLE_TEST_PYTHON_PROVIDER to the basedpyright entry point.");
+  const path = "chapter%#.md";
+  const projectPath = "project.md";
+  const neighbor = "neighbor.md";
+  const output = "reader.py";
+  const opening = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n';
+  const source = opening + '# Café 🐝\n<h:copy id="main">\n' +
+    'total = 0\ntotal += 1\nnote = "total"  # total\ndef inner():\n' +
+    '    total = 2\n    return total\nprint(total)\n</h:copy>\n</h:doc>\n';
+  const neighborSource = opening + '<h:copy id="neighbor">\nneighbor = total\n</h:copy>\n</h:doc>\n';
+  const projectSource = opening + `<h:project sources="${path} ${neighbor}"/>\n` +
+    `<h:file path="${output}"><h:paste select="#main"/><h:paste select="#neighbor"/></h:file>\n</h:doc>\n`;
+  await writeFile(join(workspace, path), source);
+  await writeFile(join(workspace, neighbor), neighborSource);
+  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
+    servers: { python: { command: [process.execPath, resolve(provider), "--stdio"] } },
+  }));
+  return { path, projectPath, projectSource, source, neighbor, neighborSource, output };
+}
+
+async function holdOuterOccurrenceReply(page, path) {
+  const hold = { armed: false, release: null };
+  const uri = "hick:///" + encodeURIComponent(path);
+  const frame = message => typeof message !== "string" && message[0] === 2
+    ? JSON.parse(message.subarray(1).toString()) : null;
+  await page.routeWebSocket(/\/api\/ws(?:\?|$)/, route => {
+    const server = route.connectToServer();
+    let pending;
+    route.onMessage(message => {
+      const request = frame(message);
+      if (hold.armed && request?.method === "textDocument/documentHighlight" &&
+          request.params.textDocument.uri === uri && request.params.position.line === 3) {
+        hold.armed = false;
+        pending = request.id;
+      }
+      server.send(message);
+    });
+    server.onMessage(message => {
+      const reply = frame(message);
+      if (pending !== undefined && reply?.id === pending) {
+        pending = undefined;
+        hold.release = () => {
+          route.send(message);
+          return reply.result;
+        };
+      } else route.send(message);
+    });
+  });
+  return hold;
+}
+
+async function verifyContributorOccurrences(page, pane, traced, profile, id, revision, hold) {
+  const bounds = await pane.boundingBox();
+  const lines = profile.source.split("\n");
+  const mark = (line, column, kind) => {
+    const from = lines.slice(0, line).join("\n").length + 1 + column;
+    return { from, to: from + 5, kind };
+  };
+  const outer = [mark(3, 0, 3), mark(4, 0, 3), mark(9, 6, 2)];
+  const inner = [mark(7, 4, 3), mark(8, 11, 2)];
+  const viewport = async () => (await traced()).views.findLast(view => view.id === id);
+  const expectCaret = offset => expect.poll(async () => {
+    const state = await viewport();
+    return [state?.anchor, state?.caret];
+  }).toEqual([offset, offset]);
+  const select = async offset => {
+    assert.equal(await page.evaluate(async ({ id, revision, offset }) => {
+      const bridge = await window.hickoryWinFormsSource;
+      return new Promise(resolve => bridge.revealPane(id, revision, offset, offset, "", resolve));
+    }, { id, revision, offset }), true);
+    await expectCaret(offset);
+  };
+  const currentMarks = async () => (await traced()).packets
+    .findLast(packet => packet.id === id && packet.data.occurrences)?.data.occurrences;
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
+  // The first request can beat the child's first open, so reveal the same
+  // current caret again after a reply with no projected ranges.
+  await eventually(async () => {
+    await select(outer[0].from);
+    for (let attempt = 0; attempt < 14; attempt++) {
+      if (JSON.stringify(await currentMarks()) === JSON.stringify(outer)) return true;
+      await delay(200);
+    }
+  }, "the outer binding's exact native ranges");
+  const startingViewport = await viewport();
+  key("^%{DOWN}");
+  await expectCaret(outer[1].from);
+  await expect.poll(currentMarks).toEqual(outer);
+  key("^%{UP}");
+  await expectCaret(outer[0].from);
+  await expect.poll(currentMarks).toEqual(outer);
+
+  hold.armed = true;
+  await select(outer[0].from + 1);
+  const release = await eventually(() => hold.release, "the held outer occurrence reply");
+  await select(inner[0].from);
+  await expect.poll(currentMarks).toEqual(inner);
+  assert.equal(release()?.length, outer.length);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await currentMarks(), inner);
+  key("^%{DOWN}");
+  await expectCaret(inner[1].from);
+  assert.deepEqual(await pane.boundingBox(), bounds);
+  const lastViewport = await viewport();
+  assert.ok(Number.isSafeInteger(lastViewport.firstVisible));
+  assert.equal(lastViewport.firstVisible, startingViewport.firstVisible);
+  assert.equal(lastViewport.horizontal, startingViewport.horizontal);
+  assert.equal((await traced()).focus, id);
+  assert.deepEqual((await traced()).edits, []);
+  for (const [path, text] of [[profile.path, profile.source], [profile.projectPath, profile.projectSource],
+    [profile.neighbor, profile.neighborSource]]) {
+    assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(text)));
+  }
+  assert.equal(await stat(join(workspace, profile.output)).then(() => true, () => false), false);
+  console.log("WinForms contributor occurrence receipt", JSON.stringify({ outer, inner, bounds,
+    firstVisibleRow: lastViewport.firstVisible, finalCaret: inner[1].from,
+    heldOuterReplyDidNotReplaceInnerMarks: true }));
+}
+
 function contributorFixture(action) {
   const program = `
 import json
@@ -323,12 +447,15 @@ async function verifyNativeContributor(page, tree, profile, requests) {
       }
     });
   });
+  const hold = nativeContributorOccurrences ? await holdOuterOccurrenceReply(page, profile.path) : null;
   const beforeReload = (await contributorProviderEvents()).length;
   await page.reload();
   await expect(pane).toBeVisible({ timeout: 25000 });
-  await eventually(async () => (await contributorProviderEvents()).slice(beforeReload).some(event =>
-    event.route_open === "python" && event.uri.endsWith("/" + profile.projectedPath)),
-    "the project's projected Python document to open");
+  if (!hold) {
+    await eventually(async () => (await contributorProviderEvents()).slice(beforeReload).some(event =>
+      event.route_open === "python" && event.uri.endsWith("/" + profile.projectedPath)),
+      "the project's projected Python document to open");
+  }
   await page.evaluate(async source => {
     const bridge = await window.hickoryWinFormsSource;
     const trace = window.winContributor = { edits: [], views: [], packets: [], carets: [], selections: [] };
@@ -358,13 +485,17 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   await expect(pane).toBeVisible();
   const trace = () => page.evaluate(() => window.winContributor);
   const bounds = await pane.boundingBox();
-  const end = profile.anchor + profile.label.length;
   const nativeView = await eventually(async () => {
     const reading = await trace();
     return reading.views.findLast(view => view.id === reading.contributor);
   }, "native contributor viewport");
+  if (hold) {
+    await verifyContributorOccurrences(page, pane, trace, profile, id, revision, hold);
+    return;
+  }
   const authoredUri = "hick:///" + encodeURIComponent(profile.path);
   await eventually(() => diagnostics.has(authoredUri), "diagnostics addressed to the opened contributor");
+  const end = profile.anchor + profile.label.length;
   const { id, revision } = nativeView;
   assert.equal(await page.evaluate(async ({ id, revision, end }) => {
     const bridge = await window.hickoryWinFormsSource;

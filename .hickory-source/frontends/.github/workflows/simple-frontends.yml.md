@@ -6,10 +6,10 @@ For maintainers iterating on the Apple, Android, Windows, KDE and browser editor
 Each platform job runs the same focused recipe available locally. Pull requests use the shared path selector. Every master push runs the jobs below. Windows builds the actual app folder and opens it in WebView2.
 The native Windows run uses the same installed shell, locates the Rust-backed
 field via Windows accessibility, and drives the large-file jump and Save keys.
-A manual dispatch runs the focused WinForms contributor completion or
-signature replay on the selected GitHub-hosted Windows image.
-It builds the Rust-backed editor and uses Python for the controlled language
-server, so maintainers can exercise Windows input without a local Windows host.
+A manual dispatch builds the Rust-backed editor and runs a focused
+contributor replay on the selected GitHub-hosted Windows image. Completion
+and signature use the controlled Python server. The occurrence replay
+uses a pinned basedpyright release and holds one reply at the WebSocket.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -29,7 +29,7 @@ on:
       contributor_replay:
         description: WinForms contributor replay
         type: choice
-        options: [completion, signature]
+        options: [completion, signature, occurrences]
         default: completion
       windows_image:
         description: Hosted Windows image for the focused replay
@@ -137,6 +137,12 @@ jobs:
         shell: bash
         run: |
           HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
+          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences ]]; then
+            provider=target/simple-windows/occurrence-provider
+            mkdir -p "$provider"
+            npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
+            export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$(cygpath -w "$PWD/$provider/node_modules/basedpyright/langserver.index.js")"
+          fi
           node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
   linux:
     needs: [changes]

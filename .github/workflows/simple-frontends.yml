@@ -9,7 +9,7 @@ on:
       contributor_replay:
         description: WinForms contributor replay
         type: choice
-        options: [completion, signature]
+        options: [completion, signature, occurrences]
         default: completion
       windows_image:
         description: Hosted Windows image for the focused replay
@@ -117,6 +117,12 @@ jobs:
         shell: bash
         run: |
           HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
+          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences ]]; then
+            provider=target/simple-windows/occurrence-provider
+            mkdir -p "$provider"
+            npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
+            export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$(cygpath -w "$PWD/$provider/node_modules/basedpyright/langserver.index.js")"
+          fi
           node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
   linux:
     needs: [changes]
