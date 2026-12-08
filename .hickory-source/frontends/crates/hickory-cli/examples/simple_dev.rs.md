@@ -324,6 +324,13 @@ path for the startup engine and for local workspace hosts the Apple app starts
 from its folder picker. This lets a newly opened workspace use the worker
 without installing anything in the selected folder.
 
+Native preview bundles depend on the same locked web packages as Vite.
+Check for the actual bundler and Vite entry point, not merely the presence of
+the installation directory: an empty or interrupted installation can leave
+that directory behind. Refresh missing or stale dependencies before any
+frontend prepares resources, so Apple and browser launches follow the same
+ordering. The resource preparation script itself remains offline.
+
 <ui:copy id="simple-3119f25e95-2">
 fn project_directory(root: &Path, supplied: Option<PathBuf>) -> Result<(PathBuf, bool)> {
     if let Some(path) = supplied {
@@ -562,6 +569,14 @@ async fn launch(platform: &str, session: &mut Session) -> Result<()> {
     }
 }
 
+fn web_dependencies_need_install(web: &Path) -> Result<bool> {
+    let installed = web.join("node_modules");
+    Ok(!installed.join(".bin/esbuild").is_file()
+        || !installed.join("vite/bin/vite.js").is_file()
+        || std::fs::metadata(web.join("package-lock.json"))?.modified()?
+            > std::fs::metadata(&installed)?.modified()?)
+}
+
 async fn frontend(
     platform: &str,
     root: &Path,
@@ -571,6 +586,17 @@ async fn frontend(
     file: Option<&str>,
     python: Option<&Path>,
 ) -> Result<()> {
+    let web = root.join("apps/web");
+    if web_dependencies_need_install(&web)? {
+        eprintln!("[simple-dev {platform}] Installing locked web dependencies");
+        session
+            .run(
+                cmd(if cfg!(windows) { "npm.cmd" } else { "npm" }, &["ci"])
+                    .current_dir(&web),
+            )
+            .await
+            .context("Could not install locked web dependencies for preview resources")?;
+    }
     if platform == "apple" {
         eprintln!("[simple-dev apple] Preparing native preview assets");
     }
@@ -582,20 +608,6 @@ async fn frontend(
         .await?;
     match platform {
         "browser" => {
-            let web = root.join("apps/web");
-            let installed = web.join("node_modules");
-            if !installed.exists()
-                || std::fs::metadata(web.join("package-lock.json"))?.modified()?
-                    > std::fs::metadata(&installed)?.modified()?
-            {
-                session
-                    .run(
-                        cmd(if cfg!(windows) { "npm.cmd" } else { "npm" }, &["ci"])
-                            .current_dir(&web),
-                    )
-                    .await?;
-                std::fs::File::create(installed.join(".simple-dev-installed"))?;
-            }
             let port = port.context("Browser launch requires its reserved port")?;
             let page = browser_page(port, file)?;
             println!("Browser: {page}");
@@ -1103,11 +1115,41 @@ These focused witnesses check default workspace reuse, explicit override refusal
 The startup witness uses a nested filename with spaces, Unicode and query
 punctuation. It checks the exact path survives browser URL decoding, and checks
 that invalid paths fail before a frontend can request another file.
+The dependency witness reproduces an empty installation directory, verifies
+that a missing bundler cannot pass the readiness check, and exercises reuse
+and invalidation when the lockfile changes.
 
 <ui:copy id="simple-3119f25e95-5">
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_dependencies_require_bundler_and_current_lockfile() {
+        let web = tempfile::tempdir().unwrap();
+        let installed = web.path().join("node_modules");
+        let lock = web.path().join("package-lock.json");
+        std::fs::write(&lock, "{}").unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir(&installed).unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir_all(installed.join("vite/bin")).unwrap();
+        std::fs::write(installed.join("vite/bin/vite.js"), "").unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir_all(installed.join(".bin")).unwrap();
+        std::fs::write(installed.join(".bin/esbuild"), "").unwrap();
+        let now = std::time::SystemTime::now();
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        assert!(!web_dependencies_need_install(web.path()).unwrap());
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(60))
+            .unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn apple_launch_installs_and_refreshes_preview_resources() {

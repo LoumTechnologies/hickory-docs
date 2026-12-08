@@ -447,6 +447,14 @@ async fn launch(platform: &str, session: &mut Session) -> Result<()> {
     }
 }
 
+fn web_dependencies_need_install(web: &Path) -> Result<bool> {
+    let installed = web.join("node_modules");
+    Ok(!installed.join(".bin/esbuild").is_file()
+        || !installed.join("vite/bin/vite.js").is_file()
+        || std::fs::metadata(web.join("package-lock.json"))?.modified()?
+            > std::fs::metadata(&installed)?.modified()?)
+}
+
 async fn frontend(
     platform: &str,
     root: &Path,
@@ -456,6 +464,17 @@ async fn frontend(
     file: Option<&str>,
     python: Option<&Path>,
 ) -> Result<()> {
+    let web = root.join("apps/web");
+    if web_dependencies_need_install(&web)? {
+        eprintln!("[simple-dev {platform}] Installing locked web dependencies");
+        session
+            .run(
+                cmd(if cfg!(windows) { "npm.cmd" } else { "npm" }, &["ci"])
+                    .current_dir(&web),
+            )
+            .await
+            .context("Could not install locked web dependencies for preview resources")?;
+    }
     if platform == "apple" {
         eprintln!("[simple-dev apple] Preparing native preview assets");
     }
@@ -467,20 +486,6 @@ async fn frontend(
         .await?;
     match platform {
         "browser" => {
-            let web = root.join("apps/web");
-            let installed = web.join("node_modules");
-            if !installed.exists()
-                || std::fs::metadata(web.join("package-lock.json"))?.modified()?
-                    > std::fs::metadata(&installed)?.modified()?
-            {
-                session
-                    .run(
-                        cmd(if cfg!(windows) { "npm.cmd" } else { "npm" }, &["ci"])
-                            .current_dir(&web),
-                    )
-                    .await?;
-                std::fs::File::create(installed.join(".simple-dev-installed"))?;
-            }
             let port = port.context("Browser launch requires its reserved port")?;
             let page = browser_page(port, file)?;
             println!("Browser: {page}");
@@ -970,6 +975,33 @@ async fn ios(session: &mut Session, api: &str, file: Option<&str>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_dependencies_require_bundler_and_current_lockfile() {
+        let web = tempfile::tempdir().unwrap();
+        let installed = web.path().join("node_modules");
+        let lock = web.path().join("package-lock.json");
+        std::fs::write(&lock, "{}").unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir(&installed).unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir_all(installed.join("vite/bin")).unwrap();
+        std::fs::write(installed.join("vite/bin/vite.js"), "").unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+        std::fs::create_dir_all(installed.join(".bin")).unwrap();
+        std::fs::write(installed.join(".bin/esbuild"), "").unwrap();
+        let now = std::time::SystemTime::now();
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        assert!(!web_dependencies_need_install(web.path()).unwrap());
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(60))
+            .unwrap();
+        assert!(web_dependencies_need_install(web.path()).unwrap());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn apple_launch_installs_and_refreshes_preview_resources() {
