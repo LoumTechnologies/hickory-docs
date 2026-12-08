@@ -4881,6 +4881,14 @@ The floating preview pages complete before/after text by source file. Applying u
 
 Every affected source must be retained before application. Rename and provider actions now acquire unopened targets as described below, before obtaining a fresh proposal. Provider support bounds offered refactorings and code-generation actions, and observed references do not establish exhaustive project analysis. Native compilation/model checks do not establish pointer, IME or accessibility acceptance on devices. The focused change checks passed: 14 browser model/editor cases, two Swift cases (including actual macOS editor undo), two Kotlin cases, TypeScript checking, iOS simulator compilation, reconstruction and ownership audit. The real-provider browser witness runs against the freshly built engine and confirms two-file rename preview/application, stationary geometry, unchanged disk, coordinated undo/redo and later-edit refusal. It also exposed the child initialization bug: an explicit workspace-folder identity is required to avoid basedpyright single-file rename mode; the shared bridge now supplies it.
 
+Mounted WinForms with basedpyright renamed `value` to `quantity` in
+`renamea.py` and both import and use in `renameb.py`. The focused
+replay checked both native text controls through Undo and Redo, then
+edited each pane in turn while Apply was held. Each obsolete Apply was
+refused and preserved the new draft byte and the other pane. Both saved
+files and pane bounds stayed unchanged. See the [focused WinForms rename
+run](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48134369541).
+
 ## Reports carry source evidence across shared connections
 
 The language bridge requests versioned child diagnostics and rejects explicit obsolete child versions. For a matching bridge-owned child version, each translated report carries an engine source digest beside its original provider data. Project contributors use their compiler-owned source bytes. Direct parser/lint reports bind their known authored input. A merged publication never fabricates a client version or relabels an old contributor with a newer hash. Unversioned child messages retain null evidence and do not become diagnostic context for code actions.
@@ -6160,11 +6168,21 @@ caret. The native accessibility label reported `amount: int` then
 `currency: str`. Both drafts and saved files returned to their original
 bytes, including the neighboring fence. The viewport stayed in place.
 See the [focused WinForms run](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48133299775).
+Mounted KDE x64 passed both CRLF fences with basedpyright 1.40.2.
+Native X11 keystrokes accepted `priceCents` at UTF-16 offset 183 or
+205. Undo restored `pC` at 175 or 197 and Redo restored the member.
+The hint highlighted `amount: int` and then `currency: str` while
+native focus, viewport and scroll stayed in place. The saved Markdown
+stayed exact, including its neighboring fence. See the [focused KDE
+run](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48135637984).
+
 The ordinary and runnable Android fixtures also passed a standalone
 basedpyright protocol check. Both recorded the period and prefix at
 zero-based Python line 6, columns 13 and 15. The call responses reported
 active parameters 0 and 1, and the saved Markdown stayed exact.
-Native UIKit, Android and KDE fence completion still need mounted replays.
+Native UIKit and Android fence completion use the manual Simple frontends
+workflow. Choose `ios` or `android` with the `fences` replay to run the two
+layouts on both editor variants.
 
 ### Generated Python occurrence reading in the browser
 

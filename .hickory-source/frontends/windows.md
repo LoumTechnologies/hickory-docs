@@ -2029,6 +2029,12 @@ through UI Automation so the replay reports a host startup error even
 before the browser debugger can connect. Include the end of the local
 engine log from the disposable workspace before the replay removes it.
 
+For the inlay pixel check, find the visible native source control by process,
+RichEdit class and fixture text. Keep that window handle and its screen
+rectangle through both toggle operations. The rename replay uses the same
+handle reader to observe the two native drafts. Both observations leave the
+editor and its source alone.
+
 <ui:copy id="windows-window-smoke">
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -2600,27 +2606,20 @@ async function inlineReadingFixture() {
   return { path, source };
 }
 
-function nativeInlayPixels() {
+function nativeInlayPixels({ left, top, width, height }) {
+  assert.ok(height >= 230 && width - 36 >= 180, "The editor cannot fit the inlay witness.");
   // Read only the disposable editor's source rows. Excluding the name,
   // toolbar and first text rows avoids caret blink during comparison.
   return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
-    $window = Get-Process -Id ${app.pid}
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-    $name = [System.Windows.Automation.PropertyCondition]::new(
-      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
-    $editor = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
-    if (!$editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
-    $bounds = $editor.Current.BoundingRectangle
-    $size = [System.Drawing.Size]::new([int]($bounds.Width - 36), 170)
-    if ($bounds.Height -lt 230 -or $size.Width -lt 180) { throw 'The editor cannot fit the inlay witness.' }
+    Add-Type -AssemblyName System.Drawing
+    $size = [System.Drawing.Size]::new(${width - 36}, 170)
     $bitmap = [System.Drawing.Bitmap]::new($size.Width, $size.Height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $bytes = [IO.MemoryStream]::new()
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
-      $graphics.CopyFromScreen([int]$bounds.X + 16, [int]$bounds.Y + 58, 0, 0, $size)
+      $graphics.CopyFromScreen(${left + 16}, ${top + 58}, 0, 0, $size)
       $bitmap.Save($bytes, [System.Drawing.Imaging.ImageFormat]::Png)
       [BitConverter]::ToString($sha256.ComputeHash($bytes.ToArray()))
     } finally {
@@ -2684,7 +2683,12 @@ async function verifyNativeInlineReading(page, tree, { path, source }, reports) 
     hints.some(row => row.label.includes("amount="));
   const hints = await observe("hints", hasHints);
   assert.equal(await revealNativeCaret(page, id, revision, 0), true);
-  const shown = nativeInlayPixels();
+  const nativeField = await eventually(
+    () => readNativeSourceFields().find(field => field.text === source.trimEnd()),
+    "visible native source control for the inline fixture",
+  );
+  const pixels = () => nativeInlayPixels(nativeField);
+  const shown = pixels();
   async function toggleHints(enabled) {
     await page.locator("nav").getByText("Edit", { exact: true }).click();
     const toggle = page.getByRole("checkbox", { name: "Show inlay hints" });
@@ -2697,9 +2701,10 @@ async function verifyNativeInlineReading(page, tree, { path, source }, reports) 
     }).toBe(enabled);
   }
   await toggleHints(false);
-  await expect.poll(nativeInlayPixels, { timeout: 10000 }).not.toBe(shown);
+  await expect.poll(pixels, { timeout: 10000 }).not.toBe(shown);
   await toggleHints(true);
-  await expect.poll(nativeInlayPixels, { timeout: 10000 }).toBe(shown);
+  await expect.poll(pixels, { timeout: 10000 }).toBe(shown);
+  assert.deepEqual(readNativeSourceFields([nativeField.handle]), [nativeField]);
 
   const opener = source.indexOf("print(") + "print".length;
   assert.equal(await revealNativeCaret(page, id, revision, opener), true);
@@ -2857,11 +2862,11 @@ async function verifyNativeRename(page, tree, files) {
   // Capture native window handles before opening the review. Reading a
   // RichEdit window leaves the current selection and focus alone.
   const nativeHandles = await eventually(() => {
-    const handles = readNativeSplitDrafts().map(row => row.handle);
+    const handles = readNativeSourceFields().map(row => row.handle);
     return handles.length === files.length && handles.every(handle => handle !== 0) && handles;
   }, "two native source fields before review");
   const expectDrafts = drafts => expect.poll(
-    () => readNativeSplitDrafts(nativeHandles).map(row => row.text), { timeout: 15000 },
+    () => readNativeSourceFields(nativeHandles).map(row => row.text), { timeout: 15000 },
   ).toEqual(nativeOrder.map(file => drafts[files.indexOf(file)].replace(/\n+$/, "")));
   const editCommand = async name => {
     await page.locator("nav").getByText("Edit", { exact: true }).click();
@@ -2952,7 +2957,7 @@ async function verifyNativeRename(page, tree, files) {
   }));
 }
 
-function readNativeSplitDrafts(handles = []) {
+function readNativeSourceFields(handles = []) {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
     Add-Type -TypeDefinition @'
@@ -2965,6 +2970,9 @@ public static class SourceFields {
     public sealed class Field {
         public long handle { get; set; }
         public int left { get; set; }
+        public int top { get; set; }
+        public int width { get; set; }
+        public int height { get; set; }
         public string text { get; set; }
     }
 
@@ -2996,7 +3004,10 @@ public static class SourceFields {
         const uint abortIfHung = 0x0002;
         if (SendMessageTimeout(window, getText, new IntPtr(text.Capacity), text, abortIfHung, 1000, out copied)
             == IntPtr.Zero) return null;
-        return new Field { handle = window.ToInt64(), left = bounds.Left, text = text.ToString() };
+        return new Field {
+            handle = window.ToInt64(), left = bounds.Left, top = bounds.Top,
+            width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top, text = text.ToString()
+        };
     }
 
     public static Field[] Read(IntPtr parent, uint process, long[] handles) {
@@ -3024,8 +3035,8 @@ public static class SourceFields {
   `], { encoding: "utf8", timeout: 12000, windowsHide: true });
   // RichEdit normalizes line breaks in its display control. Saved bytes
   // and exact authored edit offsets have independent assertions.
-  return JSON.parse(json).map(({ handle, text }) => ({
-    handle, text: text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""),
+  return JSON.parse(json).map(({ text, ...field }) => ({
+    ...field, text: text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""),
   }));
 }
 

@@ -35,6 +35,11 @@ check that the KaTeX code, stylesheet and a font reached that same prefix.
 Use a virtual Linux display to send a native edit and Save shortcut to the
 installed window, then compare the saved large file with the expected bytes.
 
+The iOS and Android fence dispatches run existing mounted replays in fresh
+simulator or emulator state. Each editor variant checks ordinary and runnable
+fences with the same pinned Python provider. The desktop and mobile dispatches
+select their own job so a focused run does not start the general checks.
+
 <ui:copy id="simple-9492fd1ec5-0">
 name: Simple frontends
 on:
@@ -45,12 +50,12 @@ on:
   workflow_dispatch:
     inputs:
       replay_platform:
-        description: Platform for the focused desktop replay
+        description: Platform for the focused replay
         type: choice
-        options: [windows, kde]
+        options: [windows, kde, ios, android]
         default: windows
       contributor_replay:
-        description: Focused replay on the selected desktop platform
+        description: Focused replay on the selected platform
         type: choice
         options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines, inline, fences]
         default: completion
@@ -129,9 +134,162 @@ jobs:
         with: { gradle-version: '9.3.1' }
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - run: just simple-test android
+  ios-fences:
+    if: github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'ios' && inputs.contributor_replay == 'fences'
+    name: Native iOS fences (${{ matrix.editor }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        editor: [stock, rust]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: apps/web/package-lock.json }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: dtolnay/rust-toolchain@1.96.1
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - name: Build the host engine and prepare the native resources
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        shell: bash
+        run: |
+          npm --prefix apps/web ci
+          python3 scripts/prepare-simple-resources.py
+          cargo build --locked -p hickory-cli --example engine_client
+          npm install --prefix target/fence-provider --no-save --no-package-lock basedpyright@1.40.2
+      - name: Replay ordinary and runnable fences in UIKit
+        env:
+          HICKORY_IOS_FENCE_EDITOR: ${{ matrix.editor }}
+        shell: bash
+        run: |
+          export HICKORY_SIMPLE_TEST_ENGINE="$PWD/target/debug/examples/engine_client"
+          export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$PWD/target/fence-provider/node_modules/basedpyright/langserver.index.js"
+          device="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          groups = json.load(sys.stdin)["devices"]
+          for runtime, entries in reversed(list(groups.items())):
+              if ".iOS-" in runtime:
+                  for device in entries:
+                      if device.get("isAvailable") and device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          sys.exit()
+          sys.exit("No available iPhone simulator on this runner")
+          ')"
+          flags=()
+          if [[ "$HICKORY_IOS_FENCE_EDITOR" == rust ]]; then
+            case "$(uname -m)" in
+              arm64) rustup target add aarch64-apple-ios-sim ;;
+              x86_64) rustup target add x86_64-apple-ios ;;
+            esac
+            flags+=(--rust-editor)
+          fi
+          replay=(python3 scripts/test-ios-parity.py --device "$device" --boot --temporary-device
+                  --workflow installed-completions --completion-language python "${flags[@]}")
+          status=0
+          "${replay[@]}" --build --completion-layout ordinary-fence --receipt-dir target/ios-fence-ordinary || status=$?
+          "${replay[@]}" --completion-layout runnable-fence --receipt-dir target/ios-fence-runnable || status=$?
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-fences-${{ matrix.editor }}
+          path: |
+            target/ios-fence-*/**/*.json
+            target/ios-fence-*/**/*.log
+          if-no-files-found: ignore
+  android-fences:
+    if: github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'android' && inputs.contributor_replay == 'fences'
+    name: Native Android fences (${{ matrix.editor }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        editor: [stock, rust]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.3.1' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: apps/web/package-lock.json }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: dtolnay/rust-toolchain@1.96.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the host engine and Android test app
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          HICKORY_ANDROID_FENCE_EDITOR: ${{ matrix.editor }}
+        shell: bash
+        run: |
+          sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'emulator' 'system-images;android-36;google_apis;x86_64'
+          npm --prefix apps/web ci
+          python3 scripts/prepare-simple-resources.py
+          cargo build --locked -p hickory-cli --example engine_client
+          npm install --prefix target/fence-provider --no-save --no-package-lock basedpyright@1.40.2
+          rustc --edition=2021 scripts/simple-android-gradle.rs -o target/simple-android-gradle
+          flags=()
+          if [[ "$HICKORY_ANDROID_FENCE_EDITOR" == rust ]]; then
+            ndk=28.2.13676358
+            sdkmanager "ndk;$ndk"
+            rustup target add x86_64-linux-android
+            bash crates/hick-editor/examples/android/build-jni.sh "$ANDROID_HOME/ndk/$ndk" target/android-fence-jni x86_64
+            flags+=("-PeditorJniDir=$PWD/target/android-fence-jni/jni")
+          fi
+          target/simple-android-gradle :app:assembleDebug "${flags[@]}"
+      - name: Replay ordinary and runnable fences in the Android app
+        env:
+          HICKORY_ANDROID_FENCE_EDITOR: ${{ matrix.editor }}
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/hickory-fence-avd"
+          mkdir -p "$ANDROID_AVD_HOME" target/android-fence-receipts
+          avdmanager create avd -n HickoryFence -k 'system-images;android-36;google_apis;x86_64' <<<no
+          export HICKORY_ANDROID_TEST_SERIAL=emulator-5580
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -avd HickoryFence -port 5580 -no-window -no-audio -no-snapshot -no-boot-anim \
+            -gpu swiftshader_indirect >target/android-fence-receipts/emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'adb -s "$HICKORY_ANDROID_TEST_SERIAL" emu kill >/dev/null 2>&1 || kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 180 adb -s "$HICKORY_ANDROID_TEST_SERIAL" wait-for-device
+          timeout 180 bash -c 'until [[ "$(adb -s "$HICKORY_ANDROID_TEST_SERIAL" shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb -s "$HICKORY_ANDROID_TEST_SERIAL" shell wm size 720x1600
+          adb -s "$HICKORY_ANDROID_TEST_SERIAL" shell wm density 320
+          adb -s "$HICKORY_ANDROID_TEST_SERIAL" shell input keyevent 82
+          adb -s "$HICKORY_ANDROID_TEST_SERIAL" install apps/android-simple/app/build/outputs/apk/debug/app-debug.apk
+          export HICKORY_SIMPLE_TEST_ENGINE="$PWD/target/debug/examples/engine_client"
+          export HICKORY_SIMPLE_TEST_PYTHON_PROVIDER="$PWD/target/fence-provider/node_modules/basedpyright/langserver.index.js"
+          prefix=--android-
+          if [[ "$HICKORY_ANDROID_FENCE_EDITOR" == rust ]]; then prefix=--android-rust-; fi
+          status=0
+          for layout in ordinary runnable; do
+            export HICKORY_ANDROID_TEST_ARTIFACTS="$PWD/target/android-fence-receipts/$layout"
+            python3 scripts/test-source-completion-browser.py "${prefix}${layout}-fence-python" |
+              tee "target/android-fence-receipts/$layout.jsonl" || status=$?
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-fences-${{ matrix.editor }}
+          path: target/android-fence-receipts/
+          if-no-files-found: ignore
   windows:
     needs: [changes]
-    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.replay_platform != 'kde') || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'windows') || github.event_name == 'push' || needs.changes.outputs.windows == 'true')
     runs-on: ${{ inputs.windows_image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
