@@ -1504,6 +1504,14 @@ mod macos {
 
 ### Confine the command on Linux
 
+Mount the approved directory and temporary home before remounting the sandbox
+root read-only. The remount leaves those separate mounts writable. A link whose
+target points above the grant now fails even when Bubblewrap created that
+target's parent directory in its temporary root. The focused Linux isolation
+test confirmed refusal of both direct and symlink writes outside the grant
+and a successful write inside it. The Agent pane HTTP witness still completed
+its approved Git command.
+
 Mount the approved directory at its real path and keep runtime mounts read-only. Use a private PID namespace for descendants. Filter socket creation as well as using a network namespace, since a socket file inside a bind mount could otherwise reach the host.
 
 <storycode:copy id="command-bubblewrap">
@@ -1566,6 +1574,7 @@ mod linux {
             .arg("--bind")
             .arg(&grant.cwd)
             .arg(&grant.cwd)
+            .args(["--remount-ro", "/"])
             .arg("--chdir")
             .arg(&grant.cwd);
         let mut filter = tempfile::tempfile()?;

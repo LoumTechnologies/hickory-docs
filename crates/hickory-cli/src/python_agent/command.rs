@@ -632,6 +632,7 @@ mod linux {
             .arg("--bind")
             .arg(&grant.cwd)
             .arg(&grant.cwd)
+            .args(["--remount-ro", "/"])
             .arg("--chdir")
             .arg(&grant.cwd);
         let mut filter = tempfile::tempfile()?;
