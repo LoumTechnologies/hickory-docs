@@ -14,7 +14,7 @@ on:
       contributor_replay:
         description: Focused replay on the selected platform
         type: choice
-        options: [completion, signature, occurrences, routes, navigation, quick-fix, rename, lines, inline, fences]
+        options: [completion, signature, occurrences, routes, navigation, quick-fix, organize-imports, rename, lines, inline, fences]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -302,6 +302,9 @@ jobs:
             node scripts/test-simple-windows.mjs --native-inline-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == fences ]]; then
             node scripts/test-simple-windows.mjs --native-fence-completion-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == organize-imports ]]; then
+            npm install --prefix target/refactor-provider --no-save --no-package-lock typescript-language-server@6.1.0 typescript@6.0.3
+            node scripts/test-simple-windows.mjs --native-organize-imports-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == quick-fix ]]; then
             clangd_path="$(command -v clangd || true)"
             if [[ -z "$clangd_path" ]]; then

@@ -31,13 +31,15 @@ const nativeRouted = process.argv.includes("--native-routed-completion-only");
 const nativeFences = process.argv.includes("--native-fence-completion-only");
 const nativeNavigation = process.argv.includes("--native-navigation-only");
 const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
+const nativeImports = process.argv.includes("--native-organize-imports-only");
 const nativeRename = process.argv.includes("--native-rename-only");
 const nativeLines = process.argv.includes("--native-lines-only");
 const nativeInline = process.argv.includes("--native-inline-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeFences || nativeNavigation || nativeQuickFix || nativeRename || nativeLines || nativeInline;
+const focused = [nativeGrouped, nativeContributor, nativeRouted, nativeFences, nativeNavigation,
+  nativeQuickFix, nativeImports, nativeRename, nativeLines, nativeInline].filter(Boolean);
+const focusedNative = focused.length > 0;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeFences, nativeNavigation, nativeQuickFix, nativeRename, nativeLines, nativeInline].filter(Boolean).length <= 1,
-  "Select one focused native replay.");
+assert.ok(focused.length <= 1, "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
@@ -46,6 +48,7 @@ const contributor = nativeContributorOccurrences ? await contributorOccurrenceFi
 const routed = nativeRouted ? routedCompletionFixtures() : nativeFences ? await fenceCompletionFixtures() : null;
 const navigation = nativeNavigation ? await navigationFixture() : null;
 const quickFix = nativeQuickFix ? await quickFixFixture() : null;
+const imports = nativeImports ? await organizeImportsFixture() : null;
 const rename = nativeRename ? await renameFixture() : null;
 const lines = nativeLines ? { path: "lines.py", source: "top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4" } : null;
 const inline = nativeInline ? await inlineReadingFixture() : null;
@@ -485,11 +488,29 @@ function nativeSourceState(reading, id, original) {
   return { source, selection: view ? [view.anchor, view.caret] : null, focus: reading.focus };
 }
 
-async function revealNativeCaret(page, id, revision, caret) {
-  return page.evaluate(async ({ id, revision, caret }) => {
+async function revealNativeCaret(page, id, revision, caret, anchor = caret) {
+  return page.evaluate(async ({ id, revision, caret, anchor }) => {
     const bridge = await window.hickoryWinFormsSource;
-    return new Promise(resolve => bridge.revealPane(id, revision, caret, caret, "", resolve));
-  }, { id, revision, caret });
+    return new Promise(resolve => bridge.revealPane(id, revision, anchor, caret, "", resolve));
+  }, { id, revision, caret, anchor });
+}
+
+async function organizeImportsFixture() {
+  const fixture = JSON.parse(execFileSync(process.env.HICKORY_SIMPLE_TEST_PYTHON ?? "python",
+    ["-c", "import json, runpy; print(json.dumps(runpy.run_path('scripts/test-provider-refactor-host.py')['IMPORT_ORGANIZATION']))"],
+    { encoding: "utf8", timeout: 20000 }));
+  const tools = resolve(process.env.HICKORY_REFACTOR_TOOLS ?? "target/refactor-provider/node_modules");
+  for (const [name, version] of [["typescript-language-server", "6.1.0"], ["typescript", "6.0.3"]]) {
+    assert.equal(JSON.parse(await readFile(join(tools, name, "package.json"), "utf8")).version, version);
+  }
+  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
+    servers: { typescript: { command: [process.execPath, join(tools, "typescript-language-server/lib/cli.mjs"), "--stdio"] } },
+  }));
+  await writeFile(join(workspace, "library.ts"), "export const unused = 99;\nexport const useful = 41;\nexport const zebra = 42;\n");
+  await writeFile(join(workspace, "tsconfig.json"), '{"compilerOptions":{"strict":true,"target":"ES2022"}}');
+  const padded = fixture.source + "// viewport padding\n".repeat(100);
+  await writeFile(join(workspace, fixture.path), padded);
+  return { ...fixture, source: padded, compiler: join(tools, "typescript/lib/tsc.js") };
 }
 
 async function configurePythonProvider() {
@@ -1098,6 +1119,120 @@ async function verifyNativeQuickFix(page, tree, { path, source }) {
   }));
 }
 
+async function verifyNativeOrganizeImports(page, tree, fixture) {
+  const { path, source, compiler } = fixture;
+  const trace = await watchNativeSources(page);
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await tree.getByTitle(path, { exact: true }).click();
+  await expect(pane).toBeVisible();
+  const mounted = await eventually(async () => {
+    const reading = await trace();
+    const opened = reading.opens.findLast(row => row.text === source);
+    return opened && reading.views.findLast(row => row.id === opened.id);
+  }, "native TypeScript pane");
+  const { id } = mounted;
+  const bounds = await pane.boundingBox(), editor = await pane.elementHandle();
+  const view = async () => (await trace()).views.findLast(row => row.id === id);
+  const state = async () => nativeSourceState(await trace(), id, source);
+  const key = text => sendNativeKeys(text, { focusEditor: false });
+  const selection = [source.indexOf(fixture.selection), source.indexOf(fixture.selection) + fixture.selection.length];
+  const draft = source + "// retained dirty";
+  const organized = draft.replace("import { zebra, unused, useful }", fixture.expected);
+  const dialog = page.getByRole("dialog", { name: "Workspace change preview", exact: true });
+  const button = name => dialog.getByRole("button", { name, exact: true });
+  const status = dialog.getByRole("status");
+  async function editMenu(name) {
+    await page.locator("nav").getByText("Edit", { exact: true }).click();
+    await page.getByRole("button", { name, exact: true }).click();
+  }
+  async function append(text, prior, next) {
+    assert.ok(await revealNativeCaret(page, id, (await view()).revision, prior.length));
+    key(text);
+    await expect.poll(async () => (await state()).source).toBe(next);
+    await expect.poll(async () => (await state()).selection).toEqual([next.length, next.length]);
+  }
+  await append("// retained dirty", source, draft);
+  const revision = (await view()).revision;
+  assert.ok(await revealNativeCaret(page, id, revision, selection[1], selection[0]));
+  await page.evaluate(async ({ id, revision }) =>
+    (await window.hickoryWinFormsSource).scrollMinimap(id, revision, 1, false), { id, revision });
+  const initial = await eventually(async () => {
+    const current = await view();
+    return current.firstVisible === 1 && current;
+  }, "scrolled native TypeScript viewport");
+  assert.deepEqual([initial.anchor, initial.caret], selection);
+  async function retained(expected, position = initial) {
+    await expect.poll(async () => {
+      const reading = await state();
+      return { source: reading.source, selection: reading.selection };
+    }).toEqual({ source: expected, selection: [position.anchor, position.caret] });
+    const current = await view();
+    for (const field of ["top", "origin", "horizontal", "column", "firstVisible", "lastVisible"]) {
+      assert.equal(current[field], position[field], `retained native ${field}`);
+    }
+    assert.ok(await pane.evaluate((element, editor) => element === editor, editor));
+    assert.deepEqual(await pane.boundingBox(), bounds);
+    assert.deepEqual(await readFile(join(workspace, path)), Buffer.from(source));
+  }
+  async function prepare() {
+    await editMenu(fixture.menu);
+    await eventually(async () => {
+      await button(fixture.prepare).click();
+      const answer = await eventually(async () => {
+        if (await button(fixture.title).isVisible()) return "ready";
+        const notice = await status.textContent();
+        return !notice?.startsWith("Preparing") && notice;
+      }, "TypeScript action response");
+      if (answer.includes("with a connected language provider")) return false;
+      assert.equal(answer, "ready");
+      return true;
+    }, "connected TypeScript provider");
+    await button(fixture.title).click();
+    await expect(button("Apply to source drafts")).toBeVisible();
+    await expect(dialog.getByLabel("Preview source file").locator("option:checked")).toHaveText(path);
+    const visible = [draft, organized].map(text => text.split("\n").slice(0, 100).join("\n"));
+    assert.deepEqual(await dialog.locator("pre").allTextContents(), visible);
+  }
+  const close = () => button("Close change preview").click();
+  await prepare();
+  await retained(draft);
+  await button("Apply to source drafts").click();
+  await expect(status).toContainText("Applied 1 source drafts");
+  await close();
+  await retained(organized);
+  for (const [direction, result] of [["Undo", draft], ["Redo", organized], ["Undo", draft]]) {
+    await editMenu(`${direction} workspace change`);
+    await expect(status).toContainText(`Workspace ${direction.toLowerCase()} applied to 1 drafts`);
+    await close();
+    await retained(result);
+  }
+
+  // The old review stays open while native input advances the draft.
+  // Refusal must preserve both the newer source and its viewport.
+  await prepare();
+  const newer = draft + "!";
+  await append("!", draft, newer);
+  const newerView = await view();
+  const editCount = (await trace()).edits.length;
+  await button("Apply to source drafts").click();
+  await expect(status).toContainText("changed. Prepare the proposal again");
+  await close();
+  await retained(newer, newerView);
+  assert.equal((await trace()).edits.length, editCount);
+  const candidate = join(workspace, "reviewed.ts");
+  await writeFile(candidate, organized);
+  execFileSync(process.execPath, [compiler, "--noEmit", "--strict", "--target", "ES2022", "--module", "ESNext",
+    "--moduleResolution", "bundler", "--ignoreConfig", candidate], { timeout: 30000 });
+  assert.ok(await revealNativeCaret(page, id, (await view()).revision, newer.length, source.length));
+  key("{BACKSPACE}");
+  await expect.poll(async () => (await state()).source).toBe(source);
+  assert.deepEqual(await readFile(join(workspace, path)), Buffer.from(source));
+  console.log("WinForms native Organize imports receipt", JSON.stringify({
+    selection, top: initial.top, firstVisible: initial.firstVisible, bounds, savedBytesPreserved: true,
+    staleRefused: true, strictTypeScript: true,
+  }));
+}
+
 async function verifyNativeNavigation(page, tree, { origin, target }) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   await expect(pane).toBeVisible({ timeout: 25000 });
@@ -1562,6 +1697,8 @@ try {
     await verifyNativeNavigation(page, tree, navigation);
   } else if (quickFix) {
     await verifyNativeQuickFix(page, tree, quickFix);
+  } else if (imports) {
+    await verifyNativeOrganizeImports(page, tree, imports);
   } else if (rename) {
     await verifyNativeRename(page, tree, rename);
   } else if (lines) {
@@ -1618,7 +1755,7 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed || navigation || quickFix || rename || lines || inline) {
+  if (contributor || routed || navigation || quickFix || imports || rename || lines || inline) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
     { message: "The editor replay should leave a clean workspace." }).toBe(true);
