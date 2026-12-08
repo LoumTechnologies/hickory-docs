@@ -6117,8 +6117,22 @@ Python member. `book.checkout(1, ` reported active argument index 1.
 Resolution of an offer captured before this edit was refused. Saved
 Markdown stayed exact, and no Python file appeared beside it. See
 `fence-completion-live.log` under `target/issue137-compose-contributor/`.
-This replay establishes provider behavior. Mounted completion, acceptance,
-and history in the frontend variants still need their own replays.
+In mounted Chromium at both `/` and `/simple.html`, CodeMirror and the
+Rust editor passed the same ordinary and runnable fence flows with
+basedpyright. CodeMirror opened the runnable body through Edit source text.
+Typing `.` and then `pC` offered the member in the existing popup. Tab
+accepted `book.priceCents` at UTF-16 offset 195 for the ordinary fence or
+217 for the runnable fence. Undo restored `book.pC` and offsets 187 or
+209, and Redo restored the accepted text and caret. The signature changed
+from `amount: int` to `currency: str`. The editor instance, focus,
+666-pixel viewport, scroll position and saved Markdown stayed intact.
+The adjacent fence stayed unchanged and no Python output appeared.
+Run `scripts/test-source-completion-browser.py` with `--fence-python` or
+`--runnable-fence-python`. Add `--rust-editor` or `--browser-root`
+to select those variants. The eight `fence-browser-*.log` receipts in
+the same directory identify the passing combinations. The older-engine
+control reached the typed period without a Python member popup.
+Native completion and history in fences still need mounted replays.
 
 ### Generated Python occurrence reading in the browser
 

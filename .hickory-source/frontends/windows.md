@@ -2834,8 +2834,15 @@ async function verifyNativeRename(page, tree, files) {
   }
   const view = async file => (await trace()).views.findLast(row => row.id === views[file.path].id);
   const nativeOrder = [...files].sort((left, right) => bounds[left.path].x - bounds[right.path].x);
-  const expectDrafts = drafts => expect.poll(() => readNativeSplitDrafts(), { timeout: 15000 }).toEqual(
-    nativeOrder.map(file => drafts[files.indexOf(file)].replace(/\n+$/, "")));
+  // Capture the controls while both panes are visible. The review dialog
+  // can occlude them without replacing either native document.
+  const nativeHandles = await eventually(() => {
+    const handles = readNativeSplitDrafts().map(row => row.handle);
+    return handles.length === files.length && handles.every(handle => handle !== 0) && handles;
+  }, "two native source fields before review");
+  const expectDrafts = drafts => expect.poll(
+    () => readNativeSplitDrafts(nativeHandles).map(row => row.text), { timeout: 15000 },
+  ).toEqual(nativeOrder.map(file => drafts[files.indexOf(file)].replace(/\n+$/, "")));
   const editCommand = async name => {
     await page.locator("nav").getByText("Edit", { exact: true }).click();
     await page.getByRole("button", { name, exact: true }).click();
@@ -2855,6 +2862,7 @@ async function verifyNativeRename(page, tree, files) {
   };
   const originals = files.map(file => file.source);
   const renamed = originals.map(source => source.replaceAll("value", "quantity"));
+  await expectDrafts(originals);
   async function prepare(name) {
     await tab(owner).click();
     await focusAt(owner, 1);
@@ -2924,31 +2932,45 @@ async function verifyNativeRename(page, tree, files) {
   }));
 }
 
-function readNativeSplitDrafts() {
+function readNativeSplitDrafts(handles = []) {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $window = Get-Process -Id ${app.pid}
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-    $name = [System.Windows.Automation.PropertyCondition]::new(
-      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
-    $editors = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $name) |
-      Where-Object { !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $window.Id } |
-      Sort-Object { $_.Current.BoundingRectangle.Left }
-    $texts = foreach ($editor in $editors) {
+    $handles = @(${handles.join(",")})
+    if ($handles.Count) {
+      $editors = foreach ($handle in $handles) {
+        [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle)
+      }
+    } else {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+      $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
+      $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $name)
+      $editors = for ($i = 0; $i -lt $found.Count; $i++) { $found[$i] }
+      $editors = $editors | Where-Object { $_.Current.ProcessId -eq $window.Id } |
+        Sort-Object { $_.Current.BoundingRectangle.Left }
+    }
+    $rows = foreach ($editor in $editors) {
+      if ($editor.Current.ProcessId -ne $window.Id -or $editor.Current.Name -ne 'Source editor') {
+        throw 'A retained source field no longer belongs to the fixture workspace.'
+      }
       $value = $null
-      if ($editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+      $text = if ($editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
         $value.Current.Value
       } else {
         $pattern = $editor.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
         $pattern.DocumentRange.GetText(-1)
       }
+      @{ handle = $editor.Current.NativeWindowHandle; text = $text }
     }
-    ConvertTo-Json -Compress -InputObject @($texts)
+    ConvertTo-Json -Compress -InputObject @($rows)
   `], { encoding: "utf8", timeout: 12000, windowsHide: true });
-  // RichEdit's accessibility range can include a terminal paragraph
-  // marker. Saved bytes and the exact edit offsets are checked separately.
-  return JSON.parse(json).map(text => text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""));
+  // RichEdit can include a terminal paragraph marker in its UIA range.
+  // Saved bytes and exact edit offsets have independent assertions.
+  return JSON.parse(json).map(({ handle, text }) => ({
+    handle, text: text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""),
+  }));
 }
 
 async function quickFixFixture() {

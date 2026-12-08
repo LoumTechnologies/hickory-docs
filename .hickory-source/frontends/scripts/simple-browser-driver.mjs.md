@@ -3844,6 +3844,10 @@ try {
           }
           await content.waitFor();
           await expect.poll(() => declared, { timeout: 30_000 }).toBe(true);
+          if (request.revealSource) {
+            await page.getByRole("button", { name: "Edit source text", exact: true }).click();
+            await expect(content.getByText("book.priceCents", { exact: false })).toBeVisible();
+          }
           await content.focus();
           const original = await content.elementHandle();
           const state = () => content.evaluate(node => {

@@ -1340,6 +1340,17 @@ class CompletionAcceptanceTest {
 
 ## Resolve through the actual engine and existing popup
 
+Run the installed basedpyright through the ordinary or runnable fenced
+Markdown editor with `--fence-python` or `--runnable-fence-python`.
+Add `--rust-editor` for the Rust textarea and `--browser-root` for
+Main Browser. In CodeMirror, the runnable fence uses its existing
+Edit source text gutter action before placing the caret. The member
+witness types a period and an abbreviated
+prefix, accepts with Tab, and compares exact draft and caret through
+Undo and Redo. It also checks the active argument on both sides of the
+comma. The saved Markdown stays byte-identical and the provider's
+scratch projection never becomes a workspace file.
+
 A controlled lazy child supplies standards-expanded completions and an import edit. The browser opens the real native popup, chooses its rendered item, checks the complete draft and exact caret, then uses one ordinary undo/redo. Retained editor identity, geometry and unchanged disk distinguish the interaction from a reconstructed editor or a hidden save. This is a protocol/UI witness, not a claim about the child's language analysis.
 
 The installed TypeScript language server mode starts with an unresolved
@@ -2623,6 +2634,11 @@ def main():
         snippet_group = "--snippet-group" in sys.argv
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
+        fence_python = next((kind for kind, flag in (
+            ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
+        ) if flag in sys.argv), None)
+        fence_rust = bool(fence_python) and "--rust-editor" in sys.argv
+        root_entry = "--browser-root" in sys.argv
         contributor_call = "--contributor-signature" in sys.argv
         authored_layout = "contributor" if contributor_call else next(
             (layout for layout in ("nested", "assembled", "contributor")
@@ -2687,8 +2703,8 @@ def main():
         elif typescript:
             path = TYPESCRIPT_PATH
             saved, servers = typescript_fixture(root, grouped)
-        elif rust_python:
-            path = "book.py"
+        elif rust_python or fence_python:
+            path = "book.md" if fence_python else "book.py"
             source = '''class Book:
     priceCents: int = 799
 
@@ -2698,6 +2714,14 @@ def main():
 book = Book()
 book
 '''
+            if fence_python:
+                attributes = ' exec="true" id="book"' if fence_python == "runnable" else ""
+                body = source.removesuffix("book\n") + "book.priceCents\n"
+                source = (
+                    "# Notebook 🐝\n\n  ```python" + attributes + "\n"
+                    + "".join("  " + line for line in body.splitlines(keepends=True))
+                    + "  ```\n\n```python\nneighbor = 1\n```\n"
+                )
             (root / path).write_bytes(source.encode())
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             servers = {"python": {"command": ["node", str(provider), "--stdio"]}}
@@ -2739,7 +2763,7 @@ book
             if mac_routed:
                 mac_routed_acceptance(root, folder, cases, events, backend, rust=mac_rust_routed, installed=mac_providers)
                 return
-            main_vite = root_routed and not rust_routed
+            main_vite = (root_routed and not rust_routed) or (root_entry and not fence_rust)
             config = "vite.config.ts" if main_vite else "vite.simple.config.ts"
             mode = ["--mode", "test"] if main_vite else []
             vite = fixture.start(
@@ -2748,13 +2772,22 @@ book
                 cwd=ROOT / "apps/web", env={**environment, "HICKORY_API_ORIGIN": backend},
             )
             processes.append(vite)
-            page = "/" if root_routed else "/simple.html"
-            driver=fixture.BrowserDriver(fixture.origin(vite)+page, navigate=not (members or rust_snippet or rust_python or routed))
+            page = "/" if root_routed or root_entry else "/simple.html"
+            driver=fixture.BrowserDriver(fixture.origin(vite)+page, navigate=not (members or rust_snippet or rust_python or fence_python or routed))
             if routed:
                 routed_acceptance(driver, root, cases, events, rust=rust_routed)
                 return
             if members:
                 member_acceptance(driver, root, saved, rust="--rust-editor" in sys.argv)
+                return
+            if fence_python:
+                receipt = driver.act("member-and-call-completion", url=driver.url, path=path,
+                                     label="priceCents", trigger=".", prefix="pC", rust=fence_rust,
+                                     revealSource=fence_python == "runnable" and not fence_rust,
+                                     callParameters={"typed": "1, ", "first": "amount: int", "second": "currency: str"})
+                assert (root / path).read_bytes() == source.encode()
+                assert not list(root.glob("*.py"))
+                print(json.dumps({"entry": driver.url, "kind": fence_python, "provider": "basedpyright", **receipt}))
                 return
             if rust_snippet or rust_python:
                 reading = driver.act("rust-provider-completion", url=driver.url, path=path, source=source, snippet=rust_snippet)
