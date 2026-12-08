@@ -1992,6 +1992,12 @@ the native popup. Use a long source file so Back must restore a nonzero
 viewport as well as the original selection. The local provider reads both
 saved Python files while the popup stays anchored to the active source.
 
+Use `--native-quick-fix-only` with clangd to follow a diagnostic into
+the reviewed source preview. Apply the exact semicolon, then verify
+workspace Undo and Redo. Hold a second Apply at native admission, type
+into the source and release the old batch. The source must keep the new
+input and reject the old review.
+
 If the workspace never reaches WebView2, read the visible WinForms status
 through UI Automation so the replay reports a host startup error even
 before the browser debugger can connect. Include the end of the local
@@ -2029,9 +2035,10 @@ const nativeContributor = nativeContributorSignature || nativeContributorOccurre
   process.argv.includes("--native-contributor-completion-only");
 const nativeRouted = process.argv.includes("--native-routed-completion-only");
 const nativeNavigation = process.argv.includes("--native-navigation-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation;
+const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation].filter(Boolean).length <= 1,
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix].filter(Boolean).length <= 1,
   "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
@@ -2040,6 +2047,7 @@ const contributor = nativeContributorOccurrences ? await contributorOccurrenceFi
   : nativeContributor ? contributorFixture("prepare") : null;
 const routed = nativeRouted ? routedCompletionFixtures() : null;
 const navigation = nativeNavigation ? await navigationFixture() : null;
+const quickFix = nativeQuickFix ? await quickFixFixture() : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -2522,6 +2530,125 @@ async function navigationFixture() {
   return { origin, target };
 }
 
+async function quickFixFixture() {
+  const provider = process.env.HICKORY_SIMPLE_TEST_CLANGD;
+  assert.ok(provider && (await stat(provider)).isFile(), "Set HICKORY_SIMPLE_TEST_CLANGD to the clangd executable.");
+  const file = { path: "problem.cpp", source: "int first() {\n    return 1\n}\n" };
+  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
+    servers: { cpp: { command: [resolve(provider), "--background-index=false", "--log=error"] } },
+  }));
+  await writeFile(join(workspace, file.path), file.source);
+  return file;
+}
+
+async function verifyNativeQuickFix(page, tree, { path, source }) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const dialog = page.getByRole("dialog", { name: "Workspace change preview" });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const review = window.winQuickFix = { diagnostics: [], admissions: [] };
+    const diagnostics = bridge.presentDiagnostics.bind(bridge);
+    bridge.presentDiagnostics = (id, revision, rows) => {
+      review.diagnostics.push({ id, revision, rows });
+      diagnostics(id, revision, rows);
+    };
+    const apply = bridge.applyReviewedDraft.bind(bridge);
+    bridge.applyReviewedDraft = (id, revision, anchor, caret, text, done) => {
+      const request = { id, revision, anchor, caret, draft: JSON.parse(text) };
+      review.admissions.push(request);
+      const send = () => apply(id, revision, anchor, caret, text, accepted => {
+        request.accepted = accepted;
+        done(accepted);
+      });
+      if (review.hold) review.release = send;
+      else send();
+    };
+  });
+  const review = () => page.evaluate(() => {
+    const { diagnostics, admissions } = window.winQuickFix;
+    return { diagnostics, admissions };
+  });
+  await tree.getByTitle(path, { exact: true }).click();
+  await expect(page.getByRole("tab").filter({ hasText: path })).toHaveAttribute("aria-selected", "true");
+  await expect(pane).toBeVisible();
+  const id = await eventually(async () => (await trace()).opens.findLast(entry => entry.text === source)?.id,
+    "native Clang diagnostic source");
+  const frame = await pane.boundingBox();
+  const index = source.indexOf("return 1") + "return 1".length;
+  const fixed = source.slice(0, index) + ";" + source.slice(index);
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
+  const view = async () => (await trace()).views.findLast(entry => entry.id === id);
+  const state = async () => nativeSourceState(await trace(), id, source);
+  const after = async text => expect.poll(async () => (await state()).source).toBe(text);
+  const close = async () => {
+    await dialog.getByRole("button", { name: "Close change preview" }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const applyButton = dialog.getByRole("button", { name: "Apply to source drafts" });
+  async function prepare() {
+    const current = await eventually(view, "current native source viewport");
+    const mark = await eventually(async () => (await review()).diagnostics
+      .findLast(row => row.id === id && row.revision === current.revision)?.rows
+      .find(row => /expected.*semicolon|expected.*';'/i.test(row.message)), "current clangd semicolon diagnostic");
+    assert.equal(await revealNativeCaret(page, id, current.revision, mark.from), true);
+    await expect.poll(async () => {
+      const now = await state();
+      return [now.focus, ...now.selection ?? []];
+    }).toEqual([id, mark.from, mark.from]);
+    key("^.");
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Prepare provider actions" }).click();
+    const fix = dialog.getByRole("button", { name: /semicolon|insert.*;/i });
+    await expect(fix).toBeVisible({ timeout: 15000 });
+    const action = await fix.textContent();
+    await fix.click();
+    await expect(applyButton).toBeVisible({ timeout: 15000 });
+    await expect(dialog.locator("pre").filter({ hasText: "return 1;" })).toBeVisible();
+    return { mark, action, revision: current.revision };
+  }
+  const prepared = await prepare();
+  await applyButton.click();
+  await expect(dialog.getByRole("status")).toContainText("Applied 1 source drafts");
+  await after(fixed);
+  await close();
+  async function changeHistory(direction, expected) {
+    await page.locator("nav").getByText("Edit", { exact: true }).click();
+    await page.getByRole("button", { name: `${direction} workspace change`, exact: true }).click();
+    await expect(dialog.getByRole("status")).toContainText(`Workspace ${direction.toLowerCase()} applied`);
+    await after(expected);
+    await close();
+  }
+  await changeHistory("Undo", source);
+  await changeHistory("Redo", fixed);
+  await changeHistory("Undo", source);
+
+  const stale = await prepare();
+  await page.evaluate(() => { window.winQuickFix.hold = true; });
+  await applyButton.click();
+  await eventually(() => page.evaluate(() => typeof window.winQuickFix.release === "function"), "held native review");
+  assert.equal(await revealNativeCaret(page, id, stale.revision, stale.mark.from), true);
+  key(" ");
+  const newer = source.slice(0, stale.mark.from) + " " + source.slice(stale.mark.from);
+  await after(newer);
+  await page.evaluate(() => window.winQuickFix.release());
+  await expect(dialog.getByRole("status")).toContainText("native source revision, selection or composition changed");
+  await after(newer);
+  const rejected = (await review()).admissions.at(-1);
+  assert.equal(rejected.accepted, false);
+  await close();
+  const active = await view();
+  assert.equal(await revealNativeCaret(page, id, active.revision, stale.mark.from + 1), true);
+  key("^z");
+  await after(source);
+  assert.deepEqual(await pane.boundingBox(), frame);
+  assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(source)));
+  console.log("WinForms native Quick Fix receipt", JSON.stringify({
+    prepared, stale, insertedAt: index, savedBytesPreserved: true, staleRefused: true, bounds: frame,
+  }));
+}
+
 async function verifyNativeNavigation(page, tree, { origin, target }) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   await expect(pane).toBeVisible({ timeout: 25000 });
@@ -2898,6 +3025,8 @@ try {
     await verifyNativeRoutedCompletion(page, tree, routed);
   } else if (navigation) {
     await verifyNativeNavigation(page, tree, navigation);
+  } else if (quickFix) {
+    await verifyNativeQuickFix(page, tree, quickFix);
   } else if (contributor) {
     const requests = [];
     try {
@@ -2940,7 +3069,7 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed || navigation) {
+  if (contributor || routed || navigation || quickFix) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
     { message: "The editor replay should leave a clean workspace." }).toBe(true);

@@ -14,6 +14,8 @@ The routes option drives the shared controlled completion inventory through
 native keystrokes. Leave the optional language list blank to run all 40.
 The navigation option uses basedpyright for native definition and references
 and checks Back and Forward through the Windows editor.
+The quick-fix option uses clangd's actual diagnostic and exercises the native
+review admission check with current and obsolete drafts.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -33,7 +35,7 @@ on:
       contributor_replay:
         description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences, routes, navigation]
+        options: [completion, signature, occurrences, routes, navigation, quick-fix]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -156,6 +158,17 @@ jobs:
             node scripts/test-simple-windows.mjs --native-routed-completion-only
           elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ]]; then
             node scripts/test-simple-windows.mjs --native-navigation-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == quick-fix ]]; then
+            clangd_path="$(command -v clangd || true)"
+            if [[ -z "$clangd_path" ]]; then
+              clangd_path="/c/Program Files/LLVM/bin/clangd.exe"
+              if [[ ! -f "$clangd_path" ]]; then
+                choco install llvm --yes --no-progress
+              fi
+            fi
+            "$clangd_path" --version
+            export HICKORY_SIMPLE_TEST_CLANGD="$(cygpath -w "$clangd_path")"
+            node scripts/test-simple-windows.mjs --native-quick-fix-only
           else
             node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
           fi
