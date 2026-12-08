@@ -495,6 +495,7 @@ async function verifyNativeContributor(page, tree, profile, requests) {
     const reading = await trace();
     return reading.views.findLast(view => view.id === reading.contributor);
   }, "native contributor viewport");
+  const { id, revision } = nativeView;
   if (hold) {
     await verifyContributorOccurrences(page, pane, trace, profile, id, revision, hold);
     return;
@@ -502,7 +503,6 @@ async function verifyNativeContributor(page, tree, profile, requests) {
   const authoredUri = "hick:///" + encodeURIComponent(profile.path);
   await eventually(() => diagnostics.has(authoredUri), "diagnostics addressed to the opened contributor");
   const end = profile.anchor + profile.label.length;
-  const { id, revision } = nativeView;
   assert.equal(await page.evaluate(async ({ id, revision, end }) => {
     const bridge = await window.hickoryWinFormsSource;
     return new Promise(resolve => bridge.revealPane(id, revision, end, end, "", resolve));
