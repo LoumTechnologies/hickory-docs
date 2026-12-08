@@ -6019,8 +6019,12 @@ read on line 8 at columns `[11,16)`. The same-spelled string and comment
 and a read in the neighboring contributor stayed clear. The three saved
 sources stayed exact and the assembled Python file stayed virtual. The
 focused Rust witness also rejected a range crossing two contributors and
-verified that an edit retired the captured projection identity. See
-`target/issue137-compose-contributor/contributor-occurrences-lsp.log`.
+verified that an edit retired the captured projection identity. A proxy
+held the real outer reply while the draft changed and the server delivered
+the inner ranges. Releasing the held message completed the original
+request with an empty result. See `contributor-occurrences-lsp.log` and
+`contributor-occurrences-lsp-held.log` under
+`target/issue137-compose-contributor/`.
 
 ### Rust-backed Simple Browser completion
 
@@ -6156,6 +6160,11 @@ reply arrived. Tab and Redo reached offset 143, and Undo returned to
 received the first argument from the Python provider. UI Automation
 returned an empty RichEdit HelpText for the active parameter in that run.
 [Mounted Windows replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47963852767)
+
+A completion-only run on Windows 2022 confirmed the exact saved Markdown
+bytes, a virtual Python output, and unchanged editor bounds of approximately
+757 by 665 pixels. The completion receipt preceded a timeout closing the
+workspace window. [Windows completion receipt](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47965875603)
 
 Signature help follows that same exact contributor projection. In both
 Chromium editor variants at both entry points, the replay continued from

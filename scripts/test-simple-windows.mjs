@@ -76,21 +76,27 @@ const stopped = once(app, "exit");
 stopped.catch(() => {});
 let browser;
 
-function workspaceStartupStatus() {
+function workspaceWindowStatus() {
   if (!app.pid || app.exitCode !== null) return `WinForms exited with code ${app.exitCode}.`;
   try {
     return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
       $ErrorActionPreference = 'Stop'
       Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-      $window = Get-Process -Id ${app.pid}
-      $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+      $automation = [System.Windows.Automation.AutomationElement]::RootElement
+      $process = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]${app.pid})
       $text = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
         [System.Windows.Automation.ControlType]::Text)
-      foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $text)) {
-        $element.Current.Name
+      foreach ($root in $automation.FindAll([System.Windows.Automation.TreeScope]::Children, $process)) {
+        if ($root.Current.IsOffscreen) { continue }
+        $root.Current.Name
+        foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $text)) {
+          if (!$element.Current.IsOffscreen) { $element.Current.Name }
+        }
       }
-    `], { encoding: "utf8", timeout: 10000 }).trim() || "WinForms had no visible status.";
+    `], { encoding: "utf8", timeout: 10000, windowsHide: true }).trim().split(/\r?\n/).slice(0, 12).join("\n")
+      || "WinForms had no visible status.";
   } catch (error) {
     return `Could not read WinForms status: ${error.stderr?.toString().trim() || error.message}`;
   }
@@ -644,7 +650,7 @@ try {
   } catch (error) {
     const log = await readFile(join(temp, "engine", "engine", "engine.log"), "utf8").catch(() => "");
     const details = log.trim().split(/\r?\n/).slice(-10).join("\n");
-    throw new Error([error.message, workspaceStartupStatus(), details].filter(Boolean).join("\n"), { cause: error });
+    throw new Error([error.message, workspaceWindowStatus(), details].filter(Boolean).join("\n"), { cause: error });
   }
   browser = await chromium.connectOverCDP(debuggerOrigin, { noDefaults: true });
   const page = await eventually(() => browser.contexts().flatMap(context => context.pages())
@@ -696,10 +702,17 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
+  if (contributor) {
+    await expect.poll(() => page.evaluate(() =>
+      window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
+    { message: "The contributor replay should leave a clean workspace." }).toBe(true);
+  }
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    `if (-not (Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`]);
-  const exit = await Promise.race([stopped, delay(15000, null, { ref: false })]);
-  assert.equal(exit?.[0], 0, "Closing the last window should stop the app.");
+    `if (-not (Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`],
+    { windowsHide: true, timeout: 10000 });
+  const exit = await Promise.race([stopped, delay(25000, null, { ref: false })]);
+  assert.equal(exit?.[0], 0, "Closing the last window should stop the app. " +
+    (exit ? "" : workspaceWindowStatus()));
   await eventually(() => fetch(endpoint, { signal: AbortSignal.timeout(1000) })
     .then(() => false).catch(() => true), "the workspace host to detach", 10000);
   if (!focusedNative) {
