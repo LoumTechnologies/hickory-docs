@@ -11,6 +11,9 @@ the caret and checks the resulting state after the request returns. The
 pairing cases use the bundled language rules and check the exact replacement,
 directed selection and one-shot typing attribution.
 
+Check that occurrence commands stay beside local Find and can navigate a
+read-only editor, but no longer dispatch after its context loses the editor.
+
 <ui:copy id="simple-workspace-commands-android-tests">
 package com.hickorydocs.simple
 import org.junit.Assert.*
@@ -28,6 +31,27 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 class WorkspaceCommandsTest {
+    @Test fun occurrenceCommandsStayBesideLocalFindAndAllowReadOnlySource() {
+        val bundled = commandDescriptors(checkNotNull(javaClass.classLoader?.getResourceAsStream("commands.json"))
+            .bufferedReader().use { it.readText() })
+        val edit = androidEditorCommandDescriptors(bundled).filter { it.group == "Edit" }
+        val ids = listOf("editor.nextOccurrence", "editor.previousOccurrence")
+        val find = edit.indexOfFirst { it.id == "edit.find" }
+        assertTrue(find >= 0)
+        assertEquals(ids, edit.drop(find + 1).take(2).map { it.id })
+        var context = CommandContext(true, false, false, false, false, false, true, 1)
+        val moves = mutableListOf<String>()
+        val commands = workspaceCommands({ context }, ids.associateWith { id -> { moves.add(id); Unit } }, edit)
+            .filter { it.id in ids }
+        commands.forEach {
+            assertNull(it.reason)
+            it.run()
+        }
+        context = context.copy(editor = false)
+        commands.forEach { it.run() }
+        assertEquals(ids, moves)
+    }
+
     @Test fun bundledCommandsRecheckContext() {
         val descriptors=commandDescriptors(javaClass.classLoader!!.getResourceAsStream("commands.json")!!.bufferedReader().use {it.readText()});assertTrue(descriptors.isNotEmpty())
         var context=CommandContext(true,true,true,false,false,false,true,1);var called=0

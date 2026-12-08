@@ -24,7 +24,9 @@ keeps its draft on the conversation and has no workspace file save target.
 Next Occurrence and Previous Occurrence use the current Android workspace
 buffer even when the Edit menu has taken focus. The command checks the
 buffer, selection, draft revision, and provider before moving the caret,
-then returns focus to that same editor.
+then returns focus to that same editor. Put both commands beside the
+local Find action so opening Edit with the keyboard visible does not
+require scrolling through project actions to reach them.
 
 <ui:copy id="simple-workspace-command-adapters-android">
 package com.hickorydocs.simple
@@ -274,6 +276,14 @@ private val androidSignatureCommand = CommandDescriptor("editor.signature", "Sho
 private val androidNextOccurrence = CommandDescriptor("editor.nextOccurrence", "Next Occurrence", "Edit", "editor")
 private val androidPreviousOccurrence = CommandDescriptor("editor.previousOccurrence", "Previous Occurrence", "Edit", "editor")
 
+internal fun androidEditorCommandDescriptors(descriptors: List<CommandDescriptor>): List<CommandDescriptor> =
+    descriptors.toMutableList().apply {
+        addAll(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size,
+            listOf(androidCompletionCommand, androidSignatureCommand))
+        val find = indexOfFirst { it.id == "edit.find" }
+        addAll(if (find < 0) size else find + 1, listOf(androidNextOccurrence, androidPreviousOccurrence))
+    }
+
 // Opening the touch menu can retire the editor's painted marks. Ask for the
 // current caret again and verify that the workspace still owns the reply.
 private suspend fun Workspace.moveOccurrence(forward: Boolean) {
@@ -333,10 +343,7 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     handlers["editor.previousOccurrence"] = { runCommand { moveOccurrence(false) } }
     for(query in SemanticQuery.entries)handlers["semantic."+query.name.replaceFirstChar {it.lowercase()}]={runCommand {currentBuffer?.language?.navigate(query)}}
     handlers.putAll(ui)
-    val androidDescriptors = descriptors.toMutableList().apply {
-        addAll(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size,
-            listOf(androidCompletionCommand, androidSignatureCommand, androidNextOccurrence, androidPreviousOccurrence))
-    }
+    val androidDescriptors = androidEditorCommandDescriptors(descriptors)
     return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null,commentEditor=commentCommandBuffer != null && enterRules != null)},handlers,androidDescriptors)
 }
 suspend fun Workspace.openEverywhere(target:SearchTarget,commands:List<WorkspaceCommand>) {
