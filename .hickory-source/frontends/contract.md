@@ -6122,9 +6122,14 @@ The controlled replies establish routing and completion interaction. Installed
 provider analysis and additional hosts require their own observations.
 
 The current browser root and `/simple.html` both load the same Simple
-application. The 40 CodeMirror cases also passed at `/` through the main web
-configuration, following retirement of the separate legacy UI. Replay with
-`--root-routed`. See `target/issue137-root-routed-receipt.log`.
+application. At `/`, the 40 CodeMirror and 40 Rust-backed cases passed.
+The Rust-backed field accepted C after `->` at UTF-16 offset 92, CSS
+after `:` at 20, and JSX after `<` at 31. The 813-by-666-pixel viewport
+kept scroll at zero. Both runs exercised the controlled provider, Undo,
+Redo and the exact saved bytes. Replay with `--root-routed` and add
+`--rust-routed` for the Rust-backed field. See
+`target/issue137-root-routed-receipt.log` and
+`target/issue137-compose-contributor/occurrences-root-rust-completion-routes.log`.
 
 In Chromium, both CodeMirror and the Rust-backed editor displayed selected
 documentation at `/` and `/simple.html`. The child withheld the reply for
