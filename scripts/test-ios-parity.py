@@ -52,6 +52,7 @@ WORKFLOWS = {
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
     'typescript-extraction': ('testMountedTypeScriptExtractionReplaysExactDraft', ['typescript-extraction-exact-history-passed']),
+    'typescript-organize-imports': ('testMountedTypeScriptOrganizeImports', ['typescript-organize-imports-history-and-stale-refusal-passed']),
     MANAGED_MOVE_WORKFLOW: ('testMountedManagedTypeScriptMovePublishesExactHistory', [
         'managed-typescript-move-preview-passed', 'managed-typescript-move-save-passed',
         'managed-typescript-move-inverse-passed', 'managed-typescript-move-redo-passed',
@@ -727,7 +728,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
             '.hickory-ios-quickfix': 'owned-quickfix-v1\n',
         }
         sentinel = None
-    elif workflow in {'typescript-extraction', *MANAGED_MOVE_WORKFLOWS}:
+    elif workflow in {'typescript-extraction', 'typescript-organize-imports', *MANAGED_MOVE_WORKFLOWS}:
         tools = ROOT/'target/refactor-provider/node_modules'
         server = tools/'typescript-language-server/lib/cli.mjs'
         for name, version in TYPESCRIPT_PROVIDER_VERSIONS.items():
@@ -758,6 +759,13 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
                 files = managed_move_publication(files)
                 files['.hickory-managed-move-fixture'] = 'owned-managed-move-definition-v1\n'
             subprocess.run(['git', '-C', str(workspace), 'init', '-q'], check=True)
+        elif workflow == 'typescript-organize-imports':
+            case = load_script('test-provider-refactor-host').IMPORT_ORGANIZATION
+            files.update({
+                case['path']: case['source'] + '// viewport padding\n' * 100,
+                'library.ts': 'export const unused = 99;\nexport const useful = 41;\nexport const zebra = 42;\n',
+                '.hickory-refactor-fixture': 'owned-refactor-v1\n',
+            })
         else:
             case = load_script('test-provider-refactor-host').CASES[0]
             files.update({case['path']: case['source'], '.hickory-refactor-fixture': 'owned-refactor-v1\n'})
@@ -833,6 +841,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'typescript-organize-imports':
+            metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow in COMPLETION_WORKFLOWS:
             routed = load_script('test-source-completion-browser')
             profiles = routed.completion_profiles_path(folder)
@@ -994,6 +1004,21 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     check_live_startup_authority(workspace.resolve(), authority_wire, observed)
                 for marker in markers:
                     assert observed.count('HickoryUIKitParity '+marker) == 1, marker
+                if workflow == 'typescript-organize-imports':
+                    path = load_script('test-provider-refactor-host').IMPORT_ORGANIZATION['path']
+                    assert (workspace/path).read_bytes() == files[path].encode()
+                    compiled = folder/'compiled'
+                    compiled.mkdir()
+                    (compiled/'library.ts').write_text(files['library.ts'])
+                    reviewed = compiled/path
+                    reviewed.write_text(files[path].replace('{ zebra, unused, useful }', '{ unused, useful, zebra }')
+                                        + '// retained dirty')
+                    expected = hashlib.sha256(reviewed.read_bytes()).hexdigest()
+                    assert f'typescript-organize-imports-history-and-stale-refusal-passed sha256={expected}' in observed
+                    compiler = ROOT/'target/refactor-provider/node_modules/typescript/lib/tsc.js'
+                    subprocess.run(['node', str(compiler), '--noEmit', '--strict', '--target', 'ES2022',
+                                    '--module', 'ESNext', '--moduleResolution', 'bundler', '--ignoreConfig',
+                                    str(reviewed)], check=True, timeout=60)
                 payload = {
                     'workflow': workflow, 'device': device, 'seed_device': seed, 'temporary_device': temporary_device,
                     'test': name, 'summary': summary, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),

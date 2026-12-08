@@ -289,7 +289,8 @@ import WebKit
     let window: UIWindow
     private weak var previous: UIWindow?
 
-    convenience init(marker: String, expected: String, path: String) async throws {
+    convenience init(marker: String, expected: String, path: String,
+                     beforeMount: (DocumentBuffer) -> Void = { _ in }) async throws {
         let origin = try XCTUnwrap(ProcessInfo.processInfo.environment["HICKORY_IOS_PARITY_ORIGIN"], "Use the owned iOS fixture")
         let workspace = Workspace()
         workspace.address = origin
@@ -298,7 +299,8 @@ import WebKit
         let ownership = try await engine.file(FileNode(name: marker, path: marker, dir: false))
         guard ownership.content == expected else { throw EngineError(message: "Refuse an unrelated workspace") }
         let file = try XCTUnwrap(Self.file(path, in: workspace.rootFiles))
-        _ = try await workspace.loadBuffer(file)
+        let buffer = try await workspace.loadBuffer(file)
+        beforeMount(buffer)
         workspace.showSource(path)
         try self.init(workspace: workspace)
     }
@@ -1573,6 +1575,101 @@ extension UIKitParityAcceptanceTests {
 }
 
 extension UIKitParityAcceptanceTests {
+    func testMountedTypeScriptOrganizeImports() async throws {
+        let path = "organize.ts"
+        let rust = ProcessInfo.processInfo.environment["HICKORY_IOS_ROUTED_RUST"] == "1"
+        let mounted = try await MountedIOSWorkspace(marker: ".hickory-refactor-fixture", expected: "owned-refactor-v1\n", path: path) { buffer in
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            buffer.usesMobileRustEditor = rust
+            #else
+            XCTAssertFalse(rust)
+            #endif
+        }
+        defer { mounted.close() }
+        let workspace = mounted.workspace, engine = try XCTUnwrap(workspace.engine)
+        let buffer = try XCTUnwrap(workspace.currentBuffer)
+        let editor = try await mounted.editor(buffer)
+        #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+        XCTAssertEqual(buffer.mobileRustEditor?.surface.editor === editor, rust)
+        #endif
+        let identity = try XCTUnwrap(buffer.sourceEditorState?()).identity
+        let saved = try await engine.file(buffer.file)
+        let draft = saved.content + "// retained dirty"
+        let organized = draft.replacingOccurrences(of: "{ zebra, unused, useful }", with: "{ unused, useful, zebra }")
+        XCTAssertNotEqual(draft, organized)
+        let changes = workspace.changes
+
+        func append(_ suffix: String, expected: String) async throws {
+            mounted.paste(suffix, into: editor)
+            try await mounted.wait("UIKit Paste did not update the current draft") {
+                exactUTF8(buffer.text, expected) && exactUTF8(editor.text, expected)
+            }
+            mounted.window.endEditing(true)
+            try await mounted.wait("The source editor did not release the keyboard") { !editor.isFirstResponder }
+        }
+        try await append("// retained dirty", expected: draft)
+        let selection = (draft as NSString).range(of: "useful, zebra")
+        XCTAssertEqual(selection, NSRange(location: 82, length: 13))
+        XCTAssertTrue(buffer.selectSourceRange?(selection, draft) == true)
+        try await mounted.wait("The selected call did not reach the mounted editor") {
+            buffer.sourceEditorState?()?.selection == selection && editor.selectedRange == selection
+        }
+        editor.setContentOffset(CGPoint(x: 0, y: 20), animated: false)
+        let viewport = editor.contentOffset
+        XCTAssertGreaterThan(viewport.y, 0)
+
+        func retained(_ text: String, selection expected: NSRange, viewport scroll: CGPoint) async throws {
+            try await mounted.wait("The mounted TypeScript draft or selection did not settle") {
+                exactUTF8(buffer.text, text) && exactUTF8(editor.text, text) &&
+                    buffer.sourceEditorState?()?.selection == expected && editor.selectedRange == expected
+            }
+            let current = try await mounted.editor(buffer)
+            XCTAssertTrue(current === editor)
+            XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+            XCTAssertEqual(editor.contentOffset.x, scroll.x, accuracy: 1)
+            XCTAssertEqual(editor.contentOffset.y, scroll.y, accuracy: 1)
+            let disk = try await engine.file(buffer.file)
+            XCTAssertEqual(disk.hash, saved.hash)
+            XCTAssertTrue(exactUTF8(disk.content, saved.content))
+        }
+        func prepare() async throws {
+            try mounted.command("symbol.organizeImports")
+            let title = "Organize Imports"
+            for _ in 0..<100 {
+                await changes.prepare(workspace)
+                if changes.choices.contains(where: { $0["title"] as? String == title }) { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let index = try XCTUnwrap(changes.choices.firstIndex { $0["title"] as? String == title }, changes.notice)
+            await changes.choose(index, workspace: workspace, expectedSnapshot: changes.actionSnapshot)
+            let plan = try XCTUnwrap(changes.plan, changes.notice)
+            XCTAssertEqual(plan.patches.count, 1)
+            let patch = try XCTUnwrap(plan.patches.first)
+            XCTAssertEqual(patch.path, path)
+            XCTAssertTrue(exactUTF8(patch.before, draft))
+            XCTAssertTrue(exactUTF8(patch.after, organized))
+        }
+        try await prepare()
+        try await retained(draft, selection: selection, viewport: viewport)
+        changes.apply(workspace)
+        try await retained(organized, selection: selection, viewport: viewport)
+        let appliedHash = SHA256.hash(data: Data(buffer.text.utf8)).map { String(format: "%02x", $0) }.joined()
+        for (command, text) in [("workspace.undo", draft), ("workspace.redo", organized), ("workspace.undo", draft)] {
+            try mounted.command(command)
+            try await retained(text, selection: selection, viewport: viewport)
+        }
+
+        try await prepare()
+        let newer = draft + "!"
+        try await append("!", expected: newer)
+        let updated = try XCTUnwrap(buffer.sourceEditorState?()).selection
+        let updatedViewport = editor.contentOffset
+        changes.apply(workspace)
+        XCTAssertTrue(changes.notice.contains("changed. Prepare again."), changes.notice)
+        try await retained(newer, selection: updated, viewport: updatedViewport)
+        NSLog("HickoryUIKitParity typescript-organize-imports-history-and-stale-refusal-passed sha256=\(appliedHash)")
+    }
+
     func testMountedTypeScriptExtractionReplaysExactDraft() async throws {
         let path = "crlf-extract.ts"
         let mounted = try await MountedIOSWorkspace(marker: ".hickory-refactor-fixture", expected: "owned-refactor-v1\n", path: path)

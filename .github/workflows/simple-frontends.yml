@@ -92,8 +92,8 @@ jobs:
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - run: just simple-test android
   ios-fences:
-    if: github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'ios' && inputs.contributor_replay == 'fences'
-    name: Native iOS fences (${{ matrix.editor }})
+    if: github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'ios' && (inputs.contributor_replay == 'fences' || inputs.contributor_replay == 'organize-imports')
+    name: Native iOS ${{ inputs.contributor_replay }} (${{ matrix.editor }})
     runs-on: macos-latest
     timeout-minutes: 45
     strategy:
@@ -113,15 +113,21 @@ jobs:
       - name: Build the host engine and prepare the native resources
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
+          HICKORY_IOS_REPLAY: ${{ inputs.contributor_replay }}
         shell: bash
         run: |
           npm --prefix apps/web ci
           python3 scripts/prepare-simple-resources.py
           cargo build --locked -p hickory-cli --example engine_client
-          npm install --prefix target/fence-provider --no-save --no-package-lock basedpyright@1.40.2
-      - name: Replay ordinary and runnable fences in UIKit
+          if [[ "$HICKORY_IOS_REPLAY" == organize-imports ]]; then
+            npm install --prefix target/refactor-provider --no-save --no-package-lock typescript-language-server@6.1.0 typescript@6.0.3
+          else
+            npm install --prefix target/fence-provider --no-save --no-package-lock basedpyright@1.40.2
+          fi
+      - name: Replay the selected workflow in UIKit
         env:
-          HICKORY_IOS_FENCE_EDITOR: ${{ matrix.editor }}
+          HICKORY_IOS_EDITOR: ${{ matrix.editor }}
+          HICKORY_IOS_REPLAY: ${{ inputs.contributor_replay }}
         shell: bash
         run: |
           export HICKORY_SIMPLE_TEST_ENGINE="$PWD/target/debug/examples/engine_client"
@@ -138,15 +144,19 @@ jobs:
           sys.exit("No available iPhone simulator on this runner")
           ')"
           flags=()
-          if [[ "$HICKORY_IOS_FENCE_EDITOR" == rust ]]; then
+          if [[ "$HICKORY_IOS_EDITOR" == rust ]]; then
             case "$(uname -m)" in
               arm64) rustup target add aarch64-apple-ios-sim ;;
               x86_64) rustup target add x86_64-apple-ios ;;
             esac
             flags+=(--rust-editor)
           fi
-          replay=(python3 scripts/test-ios-parity.py --device "$device" --boot --temporary-device
-                  --workflow installed-completions --completion-language python "${flags[@]}")
+          replay=(python3 scripts/test-ios-parity.py --device "$device" --boot --temporary-device "${flags[@]}")
+          if [[ "$HICKORY_IOS_REPLAY" == organize-imports ]]; then
+            "${replay[@]}" --build --workflow typescript-organize-imports --receipt-dir target/ios-organize-imports
+            exit
+          fi
+          replay+=(--workflow installed-completions --completion-language python)
           status=0
           "${replay[@]}" --build --completion-layout ordinary-fence --receipt-dir target/ios-fence-ordinary || status=$?
           "${replay[@]}" --completion-layout runnable-fence --receipt-dir target/ios-fence-runnable || status=$?
@@ -154,10 +164,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ios-fences-${{ matrix.editor }}
+          name: ios-${{ inputs.contributor_replay }}-${{ matrix.editor }}
           path: |
             target/ios-fence-*/**/*.json
             target/ios-fence-*/**/*.log
+            target/ios-organize-imports/**/*.json
+            target/ios-organize-imports/**/*.log
           if-no-files-found: ignore
   android-fences:
     if: github.event_name == 'workflow_dispatch' && inputs.replay_platform == 'android' && inputs.contributor_replay == 'fences'

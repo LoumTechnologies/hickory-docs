@@ -14,6 +14,12 @@ the private Python document. The outer harness checks that the authored
 Markdown keeps its saved bytes and no projected Python file is written.
 Add `--rust-editor` to choose the Rust-backed UIKit editor.
 
+The `typescript-organize-imports` replay shares the desktop import-order
+fixture. It sends the production workspace command after native Paste, then
+checks the retained native selection and scroll position through preview and
+workspace history. It pastes again while the next review is open to verify
+that a stale proposal cannot overwrite the newer draft.
+
 The fixture checks its supplied origin and source marker before mounting the real
 workspace in a UIWindow. A test-owned NSString item provider enters UIKit's
 Paste path. Undo and Redo must restore the exact replacement text and selection
@@ -331,7 +337,8 @@ import WebKit
     let window: UIWindow
     private weak var previous: UIWindow?
 
-    convenience init(marker: String, expected: String, path: String) async throws {
+    convenience init(marker: String, expected: String, path: String,
+                     beforeMount: (DocumentBuffer) -> Void = { _ in }) async throws {
         let origin = try XCTUnwrap(ProcessInfo.processInfo.environment["HICKORY_IOS_PARITY_ORIGIN"], "Use the owned iOS fixture")
         let workspace = Workspace()
         workspace.address = origin
@@ -340,7 +347,8 @@ import WebKit
         let ownership = try await engine.file(FileNode(name: marker, path: marker, dir: false))
         guard ownership.content == expected else { throw EngineError(message: "Refuse an unrelated workspace") }
         let file = try XCTUnwrap(Self.file(path, in: workspace.rootFiles))
-        _ = try await workspace.loadBuffer(file)
+        let buffer = try await workspace.loadBuffer(file)
+        beforeMount(buffer)
         workspace.showSource(path)
         try self.init(workspace: workspace)
     }
@@ -1656,6 +1664,101 @@ pre-arrival transaction. The full tree still provides workspace navigation.
 <ui:copy id="ios-mounted-typescript-history">
 
 extension UIKitParityAcceptanceTests {
+    func testMountedTypeScriptOrganizeImports() async throws {
+        let path = "organize.ts"
+        let rust = ProcessInfo.processInfo.environment["HICKORY_IOS_ROUTED_RUST"] == "1"
+        let mounted = try await MountedIOSWorkspace(marker: ".hickory-refactor-fixture", expected: "owned-refactor-v1\n", path: path) { buffer in
+            #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+            buffer.usesMobileRustEditor = rust
+            #else
+            XCTAssertFalse(rust)
+            #endif
+        }
+        defer { mounted.close() }
+        let workspace = mounted.workspace, engine = try XCTUnwrap(workspace.engine)
+        let buffer = try XCTUnwrap(workspace.currentBuffer)
+        let editor = try await mounted.editor(buffer)
+        #if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+        XCTAssertEqual(buffer.mobileRustEditor?.surface.editor === editor, rust)
+        #endif
+        let identity = try XCTUnwrap(buffer.sourceEditorState?()).identity
+        let saved = try await engine.file(buffer.file)
+        let draft = saved.content + "// retained dirty"
+        let organized = draft.replacingOccurrences(of: "{ zebra, unused, useful }", with: "{ unused, useful, zebra }")
+        XCTAssertNotEqual(draft, organized)
+        let changes = workspace.changes
+
+        func append(_ suffix: String, expected: String) async throws {
+            mounted.paste(suffix, into: editor)
+            try await mounted.wait("UIKit Paste did not update the current draft") {
+                exactUTF8(buffer.text, expected) && exactUTF8(editor.text, expected)
+            }
+            mounted.window.endEditing(true)
+            try await mounted.wait("The source editor did not release the keyboard") { !editor.isFirstResponder }
+        }
+        try await append("// retained dirty", expected: draft)
+        let selection = (draft as NSString).range(of: "useful, zebra")
+        XCTAssertEqual(selection, NSRange(location: 82, length: 13))
+        XCTAssertTrue(buffer.selectSourceRange?(selection, draft) == true)
+        try await mounted.wait("The selected call did not reach the mounted editor") {
+            buffer.sourceEditorState?()?.selection == selection && editor.selectedRange == selection
+        }
+        editor.setContentOffset(CGPoint(x: 0, y: 20), animated: false)
+        let viewport = editor.contentOffset
+        XCTAssertGreaterThan(viewport.y, 0)
+
+        func retained(_ text: String, selection expected: NSRange, viewport scroll: CGPoint) async throws {
+            try await mounted.wait("The mounted TypeScript draft or selection did not settle") {
+                exactUTF8(buffer.text, text) && exactUTF8(editor.text, text) &&
+                    buffer.sourceEditorState?()?.selection == expected && editor.selectedRange == expected
+            }
+            let current = try await mounted.editor(buffer)
+            XCTAssertTrue(current === editor)
+            XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+            XCTAssertEqual(editor.contentOffset.x, scroll.x, accuracy: 1)
+            XCTAssertEqual(editor.contentOffset.y, scroll.y, accuracy: 1)
+            let disk = try await engine.file(buffer.file)
+            XCTAssertEqual(disk.hash, saved.hash)
+            XCTAssertTrue(exactUTF8(disk.content, saved.content))
+        }
+        func prepare() async throws {
+            try mounted.command("symbol.organizeImports")
+            let title = "Organize Imports"
+            for _ in 0..<100 {
+                await changes.prepare(workspace)
+                if changes.choices.contains(where: { $0["title"] as? String == title }) { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let index = try XCTUnwrap(changes.choices.firstIndex { $0["title"] as? String == title }, changes.notice)
+            await changes.choose(index, workspace: workspace, expectedSnapshot: changes.actionSnapshot)
+            let plan = try XCTUnwrap(changes.plan, changes.notice)
+            XCTAssertEqual(plan.patches.count, 1)
+            let patch = try XCTUnwrap(plan.patches.first)
+            XCTAssertEqual(patch.path, path)
+            XCTAssertTrue(exactUTF8(patch.before, draft))
+            XCTAssertTrue(exactUTF8(patch.after, organized))
+        }
+        try await prepare()
+        try await retained(draft, selection: selection, viewport: viewport)
+        changes.apply(workspace)
+        try await retained(organized, selection: selection, viewport: viewport)
+        let appliedHash = SHA256.hash(data: Data(buffer.text.utf8)).map { String(format: "%02x", $0) }.joined()
+        for (command, text) in [("workspace.undo", draft), ("workspace.redo", organized), ("workspace.undo", draft)] {
+            try mounted.command(command)
+            try await retained(text, selection: selection, viewport: viewport)
+        }
+
+        try await prepare()
+        let newer = draft + "!"
+        try await append("!", expected: newer)
+        let updated = try XCTUnwrap(buffer.sourceEditorState?()).selection
+        let updatedViewport = editor.contentOffset
+        changes.apply(workspace)
+        XCTAssertTrue(changes.notice.contains("changed. Prepare again."), changes.notice)
+        try await retained(newer, selection: updated, viewport: updatedViewport)
+        NSLog("HickoryUIKitParity typescript-organize-imports-history-and-stale-refusal-passed sha256=\(appliedHash)")
+    }
+
     func testMountedTypeScriptExtractionReplaysExactDraft() async throws {
         let path = "crlf-extract.ts"
         let mounted = try await MountedIOSWorkspace(marker: ".hickory-refactor-fixture", expected: "owned-refactor-v1\n", path: path)
@@ -4918,6 +5021,7 @@ WORKFLOWS = {
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
     'typescript-extraction': ('testMountedTypeScriptExtractionReplaysExactDraft', ['typescript-extraction-exact-history-passed']),
+    'typescript-organize-imports': ('testMountedTypeScriptOrganizeImports', ['typescript-organize-imports-history-and-stale-refusal-passed']),
     MANAGED_MOVE_WORKFLOW: ('testMountedManagedTypeScriptMovePublishesExactHistory', [
         'managed-typescript-move-preview-passed', 'managed-typescript-move-save-passed',
         'managed-typescript-move-inverse-passed', 'managed-typescript-move-redo-passed',
@@ -5593,7 +5697,7 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
             '.hickory-ios-quickfix': 'owned-quickfix-v1\n',
         }
         sentinel = None
-    elif workflow in {'typescript-extraction', *MANAGED_MOVE_WORKFLOWS}:
+    elif workflow in {'typescript-extraction', 'typescript-organize-imports', *MANAGED_MOVE_WORKFLOWS}:
         tools = ROOT/'target/refactor-provider/node_modules'
         server = tools/'typescript-language-server/lib/cli.mjs'
         for name, version in TYPESCRIPT_PROVIDER_VERSIONS.items():
@@ -5624,6 +5728,13 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
                 files = managed_move_publication(files)
                 files['.hickory-managed-move-fixture'] = 'owned-managed-move-definition-v1\n'
             subprocess.run(['git', '-C', str(workspace), 'init', '-q'], check=True)
+        elif workflow == 'typescript-organize-imports':
+            case = load_script('test-provider-refactor-host').IMPORT_ORGANIZATION
+            files.update({
+                case['path']: case['source'] + '// viewport padding\n' * 100,
+                'library.ts': 'export const unused = 99;\nexport const useful = 41;\nexport const zebra = 42;\n',
+                '.hickory-refactor-fixture': 'owned-refactor-v1\n',
+            })
         else:
             case = load_script('test-provider-refactor-host').CASES[0]
             files.update({case['path']: case['source'], '.hickory-refactor-fixture': 'owned-refactor-v1\n'})
@@ -5699,6 +5810,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'typescript-organize-imports':
+            metadata['HICKORY_IOS_ROUTED_RUST'] = str(int(rust_editor))
         if workflow in COMPLETION_WORKFLOWS:
             routed = load_script('test-source-completion-browser')
             profiles = routed.completion_profiles_path(folder)
@@ -5860,6 +5973,21 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     check_live_startup_authority(workspace.resolve(), authority_wire, observed)
                 for marker in markers:
                     assert observed.count('HickoryUIKitParity '+marker) == 1, marker
+                if workflow == 'typescript-organize-imports':
+                    path = load_script('test-provider-refactor-host').IMPORT_ORGANIZATION['path']
+                    assert (workspace/path).read_bytes() == files[path].encode()
+                    compiled = folder/'compiled'
+                    compiled.mkdir()
+                    (compiled/'library.ts').write_text(files['library.ts'])
+                    reviewed = compiled/path
+                    reviewed.write_text(files[path].replace('{ zebra, unused, useful }', '{ unused, useful, zebra }')
+                                        + '// retained dirty')
+                    expected = hashlib.sha256(reviewed.read_bytes()).hexdigest()
+                    assert f'typescript-organize-imports-history-and-stale-refusal-passed sha256={expected}' in observed
+                    compiler = ROOT/'target/refactor-provider/node_modules/typescript/lib/tsc.js'
+                    subprocess.run(['node', str(compiler), '--noEmit', '--strict', '--target', 'ES2022',
+                                    '--module', 'ESNext', '--moduleResolution', 'bundler', '--ignoreConfig',
+                                    str(reviewed)], check=True, timeout=60)
                 payload = {
                     'workflow': workflow, 'device': device, 'seed_device': seed, 'temporary_device': temporary_device,
                     'test': name, 'summary': summary, 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
