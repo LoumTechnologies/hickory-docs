@@ -920,6 +920,13 @@ struct NativeDependencyReading: Equatable {
     var tokens: [NativeSemanticToken] = []
     private(set) var occurrences: [NativeOccurrence] = []
     private var occurrenceTask: Task<Void, Never>?
+    private(set) var minimapProvider: UUID?
+    private var minimapReading: (revision: UUID, landmarks: [SemanticLocation])?
+    var minimapLandmarks: [SemanticLocation] {
+        guard minimapProvider != nil, let minimapReading,
+              minimapReading.revision == buffer?.sourceEditIdentity else { return [] }
+        return minimapReading.landmarks
+    }
     private(set) var completionTriggers: Set<String> = []
     private var tokenSourceRevision=ExactSourceText("")
     var tokenSource:String {get {tokenSourceRevision.text} set {tokenSourceRevision=ExactSourceText(newValue)}}
@@ -977,6 +984,7 @@ struct NativeDependencyReading: Equatable {
         navigationID = UUID(); locations = []; locationStatus = ""
         diagnostics = []; diagnosticSource = ""; versionedEmptyDiagnostics = nil; hover = ""; signature = ""; inlayHints = []; inspectionID = UUID()
         epoch = UUID(); refreshTask?.cancel()
+        minimapProvider = nil; minimapReading = nil
         clearOccurrences()
         completionTriggers = []
         if let token=subscription { subscription=nil;connection.detach(token) }
@@ -984,6 +992,7 @@ struct NativeDependencyReading: Equatable {
     }
     private func failed(_ error: Error) {
         epoch=UUID();inspectionID=UUID();completionID=UUID();navigationID=UUID();diagnosticID=UUID()
+        minimapProvider = nil; minimapReading = nil
         clearOccurrences()
         completionTriggers = []
         versionedEmptyDiagnostics = nil
@@ -1016,6 +1025,9 @@ struct NativeDependencyReading: Equatable {
                   let params = object["params"] as? [String: Any], let caps = params["capabilities"] as? [String: Any] {
             completionTriggers = Set(((caps["completionProvider"] as? [String: Any])?["triggerCharacters"] as? [String] ?? []).filter { $0.unicodeScalars.count == 1 })
             legend = ((caps["semanticTokensProvider"] as? [String: Any])?["legend"] as? [String: Any])?["tokenTypes"] as? [String] ?? []
+            if caps["documentSymbolProvider"] as? Bool == true || caps["documentSymbolProvider"] is [String: Any] {
+                minimapProvider = epoch
+            }
             status = "LSP connected; checking semantic colors…"; changed()
         }
     }
@@ -1041,6 +1053,10 @@ Rename and formatting first prepare the exact captured source through `hick/capt
 A selected cross-file location carries its query, provider and originating
 editor snapshot into the workspace read. A newer result choice, source edit,
 caret or provider change can retire it while the destination is being read.
+
+The minimap observes document symbols after ordinary source synchronization.
+It uses the display revision for admission and leaves explicit source
+preparation for commands that require it.
 
 A source edit schedules a background refresh of an open completion list. If the author explicitly requests completion before that refresh starts, leave the newer request in charge of the list. The live Python witness changes the draft and immediately awaits completion through this path.
 
@@ -1163,6 +1179,25 @@ A source edit schedules a background refresh of an open completion list. If the 
             }
         }
     }
+    func refreshMinimapLandmarks(revision: UUID, provider: UUID) async {
+        guard let buffer, !buffer.isAgentDraft, buffer.language === self,
+              buffer.sourceEditIdentity == revision, minimapProvider == provider else { return }
+        let source = await completionSource(buffer.sourceRevision)
+        guard !Task.isCancelled, buffer.sourceEditIdentity == revision, minimapProvider == provider else { return }
+        sync()
+        guard let result = try? await request("textDocument/documentSymbol", ["textDocument": ["uri": uri]]),
+              !Task.isCancelled,
+              buffer.language === self, buffer.sourceEditIdentity == revision,
+              minimapProvider == provider else { return }
+        let widths = source.components(separatedBy: "\n").map { $0.utf16.count }
+        let landmarkKinds: Set<Int> = [2, 3, 4, 5, 6, 9, 10, 11, 12, 23]
+        let landmarks = semanticLocations(result, defaultURI: uri).lazy.filter { symbol in
+            symbol.uri == self.uri && symbol.name?.isEmpty == false && symbol.kind.map(landmarkKinds.contains) == true &&
+            widths.indices.contains(symbol.line) && symbol.character <= widths[symbol.line]
+        }
+        minimapReading = (revision, Array(landmarks.prefix(200)))
+    }
+
     // Background reads depend on source and connection, never the current caret or popup.
     func readOutline(source: String) async throws -> [SemanticLocation] {
         guard let buffer, !buffer.isAgentDraft, exactUTF8(languageURI(buffer.file.path),sourceURI), exactUTF8(buffer.text,source) else { throw EngineError(message:"Source changed before analysis. Run again.") }

@@ -7115,6 +7115,21 @@ replay passed with CodeMirror and the Rust editor. WinForms cross-builds on
 this host. Mounted WinForms and collaborative-room minimap behavior remain
 unverified.
 
+### Symbol landmarks in the Apple minimap
+
+The macOS and iOS minimaps paint named structural symbols in the existing
+preview. A mounted editor requests the outline independently of coloring
+and caret tools. The buffer's edit revision and provider connection retire
+old results. The marks use the current source line count, preserve the
+minimap width, and leave pointer and accessibility scrolling in place.
+
+With basedpyright and the generated Python fixture, both mounted macOS
+variants received `outer` and `inner` at zero-based lines 0 and 4. The
+selection, focused input and viewport stayed in place as the outline arrived.
+The generated Python file and its producer kept their exact bytes. Replay
+with `python3 scripts/test-simple-browser.py --mac-generated-occurrences-only`.
+Set `HICKORY_RUST_EDITOR=1` for the Rust-backed surface.
+
 ### Inlay hints in native desktop panes
 
 Qt and WinForms take visible source rows from the native editor. The workspace

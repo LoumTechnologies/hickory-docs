@@ -6703,6 +6703,13 @@ struct LanguageEditor: View {
     var presentRecordedInspection: ((NativeDebugInspector) -> Void)? = nil
     var submitMessage: (() -> Void)? = nil
     var buildWorkspace: Workspace? = nil
+    private struct MinimapRequest: Equatable {
+        let revision: UUID
+        let provider: UUID?
+    }
+    private var minimapRequest: MinimapRequest {
+        MinimapRequest(revision: buffer.sourceEditIdentity, provider: buffer.language?.minimapProvider)
+    }
     #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
     @State private var displayedRustSource: (file: UUID, revision: UUID, snapshot: RustEditorSnapshot)?
     private var rustSnapshot: RustEditorSnapshot? {
@@ -6905,6 +6912,11 @@ struct LanguageEditor: View {
             GeometryReader { geometry in
                 Canvas { context, size in
                     let count = max(1, gutterLineCount)
+                    for symbol in buffer.language?.minimapLandmarks ?? [] where symbol.line < count {
+                        let y = min(max(0, size.height - 3), Double(symbol.line) / Double(count) * size.height)
+                        context.fill(Path(CGRect(x: max(0, size.width - 5), y: y, width: 5, height: 3)),
+                                     with: .color(.accentColor))
+                    }
                     for passage in buffer.currentSpecificationPassages {
                         let width: Double = passage.status == "uncovered" ? 6 : passage.status == "unknown" ? 4 : 2
                         let top = Double(passage.first) / Double(count) * size.height
@@ -6933,8 +6945,15 @@ struct LanguageEditor: View {
                 }.contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { value in buffer.navigate?(min(1, max(0, value.location.y / max(1, geometry.size.height)))) })
                     .accessibilityLabel("Document minimap")
+                    .accessibilityValue("\(buffer.language?.minimapLandmarks.count ?? 0) symbol landmarks")
                     .accessibilityAdjustableAction { direction in buffer.navigate?(direction == .increment ? 1 : 0) }
             }.frame(width: 40)
+                .task(id: minimapRequest) { [request = minimapRequest] in
+                    guard let provider = request.provider else { return }
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    await buffer.language?.refreshMinimapLandmarks(revision: request.revision, provider: provider)
+                }
             if let debugger {
                 Rectangle().fill(.secondary.opacity(0.35)).frame(width: 6)
                     .modifier(StableResizeDrag(value: min(railWidth, railMaximum), horizontal: true, scale: -1, limits: 24...railMaximum) {

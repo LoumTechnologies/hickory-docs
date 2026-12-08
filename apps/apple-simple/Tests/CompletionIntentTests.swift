@@ -153,6 +153,13 @@ import AppKit
         language.start()
         try await settle { language.status.hasPrefix("LSP") }
         XCTAssertTrue(language.status.hasPrefix("LSP"), language.status)
+        let beforeLandmarks = (selection: input.selectedRange(), viewport: viewport.contentView.bounds)
+        try await settle { language.minimapLandmarks.count == 2 }
+        XCTAssertEqual(language.minimapLandmarks.map(\.name), ["outer", "inner"])
+        XCTAssertEqual(language.minimapLandmarks.map(\.line), [0, 4])
+        XCTAssertEqual(input.selectedRange(), beforeLandmarks.selection)
+        XCTAssertEqual(viewport.contentView.bounds, beforeLandmarks.viewport)
+        XCTAssertTrue(window.firstResponder === input)
         func move(_ location: Int, length: Int = 0) throws {
             let range = NSRange(location: location, length: length)
             XCTAssertTrue(buffer.selectSourceRange?(range, expected) == true)
