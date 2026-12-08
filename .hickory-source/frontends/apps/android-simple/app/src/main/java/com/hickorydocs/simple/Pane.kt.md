@@ -1170,6 +1170,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     patchCommentEngine: Engine? = null,
     showRunTerminal: ((String) -> Unit)? = null,
     buildWorkspace: Workspace? = null,
+    submitMessage: (() -> Unit)? = null,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
@@ -1243,7 +1244,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
 
     var completionInput by remember(buffer) { mutableStateOf<Triple<String, TextRange, String?>?>(null) }
     var completionRow by remember(buffer, completionInput) { mutableStateOf(0) }
-    DisposableEffect(buffer, recorded) {
+    DisposableEffect(buffer, recorded?.draft) {
         val completeAtCaret: () -> Unit = {
             if (buffer.language != null && !buffer.readOnly && !buffer.saving && buffer.state.composition == null) {
                 buffer.focusSource?.invoke()
@@ -1257,7 +1258,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                 signatureRequest++
             }
         }
-        if (recorded == null) {
+        if (recorded?.draft != false) {
             buffer.showCaretCompletions = completeAtCaret
             buffer.showCaretSignature = showSignature
         }
@@ -1835,6 +1836,12 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
                         (event.key == Key.Enter || event.key == Key.Tab)) {
                         chooseCompletion(activeOffers[completionRow.coerceIn(activeOffers.indices)], insertAtCaret = event.key != Key.Tab)
+                        true
+                    } else if (submitMessage != null && event.type == KeyEventType.KeyDown &&
+                        event.key == Key.Enter && !event.isShiftPressed && !event.isCtrlPressed &&
+                        !event.isAltPressed && !event.isMetaPressed && buffer.state.composition == null &&
+                        !composerReturnEditsDraft(buffer.text, selected.start, enterRules)) {
+                        submitMessage()
                         true
                     } else if (event.type == KeyEventType.KeyDown && activeOffers.isNotEmpty() &&
                         !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&

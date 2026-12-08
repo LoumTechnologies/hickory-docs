@@ -36,15 +36,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.key.isShiftPressed
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isAltPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -543,6 +534,12 @@ streaming answer has no recorded launch identity. The composer sends its
 current bytes to the draft fence route. The same gutter uses draft-relative
 breakpoints, and a revision change retires the runtime controls and marks
 without replacing the editor.
+A nonempty draft attaches an isolated language connection for the current
+workspace and conversation. It sends a private address to the provider and
+applies completion through the existing native draft transaction. The
+editor handles Return after the completion popup. In a fence it keeps
+editing, while from prose it submits the draft. Marked text retains the
+keyboard's normal composition behavior.
 Under the keyboard, the composer action measures before the scrollable editor.
 Send becomes Stop once the engine identifies the running turn. The same editor
 retains the draft through viewport changes. The workspace keeps answering
@@ -913,14 +910,31 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                     draft.agentDraftRevision == revision && draft.text == source
                 }
                 LaunchedEffect(revision, source) { session.debugger?.retireAgentDraft(draft) }
-                AgentDocument(session, draft, reading, workspace, Modifier.fillMaxWidth().height(140.dp).onPreviewKeyEvent { event ->
-                    if (event.key == Key.Enter && !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
-                        if (event.type == KeyEventType.KeyDown && engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                            session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }
+                val epoch = workspace.sourceNavigationEpoch
+                val languageEnabled = engine != null && source.isNotEmpty()
+                DisposableEffect(draft, engine, epoch, languageEnabled) {
+                    val language = engine?.takeIf { languageEnabled }?.let { server ->
+                        NativeLanguage(server, draft, scope, ownerCurrent = {
+                            workspace.engine === server && workspace.sourceNavigationEpoch == epoch
+                        }).also {
+                            draft.language = it
+                            it.start()
                         }
-                        true
-                    } else false
-                })
+                    }
+                    onDispose {
+                        if (draft.language === language) draft.language = null
+                        language?.close()
+                    }
+                }
+                AgentDocument(session, draft, reading, workspace, Modifier.fillMaxWidth().height(140.dp),
+                    submitMessage = {
+                        if (engine != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            session.send(engine, current = {
+                                workspace.engine === engine && workspace.sourceNavigationEpoch == epoch
+                            }) { simpleAgentContext(workspace) }
+                        }
+                    },
+                )
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 if (session.canStop) {
@@ -961,6 +975,7 @@ move the conversation. Changing a selection retains the draft buffer.
 <ui:copy id="simple-android-agent-message-controls">
 @Composable private fun AgentDocument(session: AgentSession, buffer: DocumentBuffer, reading: AgentFenceReading?, workspace: Workspace,
     modifier: Modifier = Modifier.fillMaxWidth().height((buffer.text.lines().size * 22 + 36).coerceIn(100, 420).dp),
+    submitMessage: (() -> Unit)? = null,
 ) {
     key(buffer) {
         val engine = workspace.engine
@@ -990,6 +1005,7 @@ move the conversation. Changing a selection retains the draft buffer.
             recordedRun = actions,
             recordedConstruction = construction,
             patchCommentEngine = engine.takeIf { reading != null && !reading.draft },
+            submitMessage = submitMessage,
         )
     }
 }

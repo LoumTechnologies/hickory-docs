@@ -1050,6 +1050,71 @@ import org.json.JSONObject
 import org.json.JSONArray
 import androidx.compose.ui.text.TextRange
 class CompletionAcceptanceTest {
+ @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+ @Test fun privateAgentDraftUsesProviderAndNativeHistory() = runBlocking {
+    val origin = System.getenv("HICKORY_ANDROID_DRAFT_ORIGIN")
+    val source = System.getenv("HICKORY_ANDROID_DRAFT_SOURCE")
+    org.junit.Assume.assumeTrue("Run --android-agent-draft-snippet", origin != null && source != null)
+    checkNotNull(origin)
+    checkNotNull(source)
+    val session = AgentSession()
+    session.prompt = source
+    val draft = session.draft
+    val start = source.indexOf("inv")
+    val originalSelection = TextRange(start + 3)
+    draft.state.edit { selection = originalSelection }
+    val rules = SimpleEnterRules(checkNotNull(javaClass.classLoader?.getResourceAsStream("enter-rules.json"))
+        .bufferedReader().use { it.readText() })
+    assertFalse(composerReturnEditsDraft(source, 0, rules))
+    assertTrue(composerReturnEditsDraft(source, originalSelection.start, rules))
+    assertFalse(composerReturnEditsDraft(source, source.indexOf("\u0060\u0060\u0060", start), rules))
+
+    var ownerCurrent = true
+    val language = NativeLanguage(Engine(origin), draft, this, ownerCurrent = { ownerCurrent })
+    draft.language = language
+    language.start()
+    try {
+        val offer = withTimeout(8000) {
+            var result: NativeLanguageCompletion?
+            do {
+                language.complete(atCaret = true)
+                result = language.suggestions.singleOrNull { it.label == "invoke" }
+                if (result == null) delay(100)
+            } while (result == null)
+            result
+        }
+        ownerCurrent = false
+        assertFalse(language.accept(offer) { error("A retired composer must not resolve an offer") })
+        assertEquals(source, draft.text)
+        assertEquals(originalSelection, draft.state.selection)
+        ownerCurrent = true
+
+        val applied = language.accept(offer)
+        assertTrue(language.completionNotice, applied)
+        val expanded = "message = print(message)"
+        val inserted = source.replaceRange(start, start + 3, expanded)
+        val field = TextRange(start, start + 7)
+        assertEquals(inserted, draft.text)
+        assertEquals(field, draft.state.selection)
+        assertTrue(draft.snippets.applyInput(inserted, field.start, field.end, "book"))
+        assertEquals(source.replaceRange(start, start + 3, "book = print(book)"), draft.text)
+        assertTrue(draft.snippets.undoSource())
+        assertEquals(inserted, draft.text)
+        assertEquals(field, draft.state.selection)
+        assertTrue(draft.snippets.undoSource())
+        assertEquals(source, draft.text)
+        assertEquals(originalSelection, draft.state.selection)
+        assertTrue(draft.snippets.redoSource())
+        assertEquals(inserted, draft.text)
+        assertTrue(draft.snippets.move(1))
+        assertEquals(TextRange(start + expanded.length), draft.state.selection)
+        assertEquals("", draft.base)
+    } finally {
+        language.close()
+        draft.language = null
+    }
+ }
+
  private fun edit(line:Int,from:Int,to:Int,text:String)=JSONObject().put("range",JSONObject().put("start",JSONObject().put("line",line).put("character",from)).put("end",JSONObject().put("line",line).put("character",to))).put("newText",text)
  @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
  @Test fun completeImportAndCaretAreOneUndo()=runBlocking {
@@ -2734,7 +2799,8 @@ def main():
         rust_python = "--rust-python" in sys.argv
         draft_python = "--agent-draft-python" in sys.argv
         mac_draft_snippet = "--mac-agent-draft-snippet" in sys.argv
-        draft_snippet = "--agent-draft-snippet" in sys.argv or mac_draft_snippet
+        android_draft_snippet = "--android-agent-draft-snippet" in sys.argv
+        draft_snippet = "--agent-draft-snippet" in sys.argv or mac_draft_snippet or android_draft_snippet
         fence_python = "ordinary" if draft_python else next((kind for kind, flag in (
             ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
         ) if flag in sys.argv), None)
@@ -2893,6 +2959,25 @@ book
             engine = start_engine(ui)
             processes.append(engine)
             backend = fixture.origin(engine)
+            if android_draft_snippet:
+                launcher = ROOT / "target/simple-android-gradle"
+                launcher.parent.mkdir(exist_ok=True)
+                if not launcher.is_file():
+                    subprocess.run(["rustc", "--edition=2021", "scripts/simple-android-gradle.rs",
+                                    "-o", str(launcher)], cwd=ROOT, check=True)
+                env = {**os.environ, "HICKORY_ANDROID_DRAFT_ORIGIN": backend,
+                       "HICKORY_ANDROID_DRAFT_SOURCE": source}
+                args = [str(launcher), ":app:testDebugUnitTest", "--tests",
+                        "com.hickorydocs.simple.CompletionAcceptanceTest.privateAgentDraftUsesProviderAndNativeHistory"]
+                if build_dir := env.get("HICKORY_ANDROID_DRAFT_BUILD_DIR"):
+                    args.append("-PeditorBuildDir=" + build_dir)
+                if jni_dir := env.get("HICKORY_ANDROID_DRAFT_JNI_DIR"):
+                    args.append("-PeditorJniDir=" + jni_dir)
+                if "--offline" in sys.argv:
+                    args.append("--offline")
+                subprocess.run(args, cwd=ROOT, env=env, check=True, timeout=420)
+                verify_agent_draft_snippet(root, draft_file, events)
+                return
             if mac_draft_snippet:
                 env = {**os.environ, "HICKORY_MAC_DRAFT_ENGINE": backend,
                        "HICKORY_MAC_DRAFT_SOURCE": source, "HICKORY_RUST_EDITOR": "0"}

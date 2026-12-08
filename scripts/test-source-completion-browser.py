@@ -1216,7 +1216,8 @@ def main():
         rust_python = "--rust-python" in sys.argv
         draft_python = "--agent-draft-python" in sys.argv
         mac_draft_snippet = "--mac-agent-draft-snippet" in sys.argv
-        draft_snippet = "--agent-draft-snippet" in sys.argv or mac_draft_snippet
+        android_draft_snippet = "--android-agent-draft-snippet" in sys.argv
+        draft_snippet = "--agent-draft-snippet" in sys.argv or mac_draft_snippet or android_draft_snippet
         fence_python = "ordinary" if draft_python else next((kind for kind, flag in (
             ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
         ) if flag in sys.argv), None)
@@ -1375,6 +1376,25 @@ book
             engine = start_engine(ui)
             processes.append(engine)
             backend = fixture.origin(engine)
+            if android_draft_snippet:
+                launcher = ROOT / "target/simple-android-gradle"
+                launcher.parent.mkdir(exist_ok=True)
+                if not launcher.is_file():
+                    subprocess.run(["rustc", "--edition=2021", "scripts/simple-android-gradle.rs",
+                                    "-o", str(launcher)], cwd=ROOT, check=True)
+                env = {**os.environ, "HICKORY_ANDROID_DRAFT_ORIGIN": backend,
+                       "HICKORY_ANDROID_DRAFT_SOURCE": source}
+                args = [str(launcher), ":app:testDebugUnitTest", "--tests",
+                        "com.hickorydocs.simple.CompletionAcceptanceTest.privateAgentDraftUsesProviderAndNativeHistory"]
+                if build_dir := env.get("HICKORY_ANDROID_DRAFT_BUILD_DIR"):
+                    args.append("-PeditorBuildDir=" + build_dir)
+                if jni_dir := env.get("HICKORY_ANDROID_DRAFT_JNI_DIR"):
+                    args.append("-PeditorJniDir=" + jni_dir)
+                if "--offline" in sys.argv:
+                    args.append("--offline")
+                subprocess.run(args, cwd=ROOT, env=env, check=True, timeout=420)
+                verify_agent_draft_snippet(root, draft_file, events)
+                return
             if mac_draft_snippet:
                 env = {**os.environ, "HICKORY_MAC_DRAFT_ENGINE": backend,
                        "HICKORY_MAC_DRAFT_SOURCE": source, "HICKORY_RUST_EDITOR": "0"}

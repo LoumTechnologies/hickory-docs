@@ -37,6 +37,7 @@ session starts with ordinary breakpoint behavior.
 <ui:copy id="simple-38d4bd61a8-0">
 package com.hickorydocs.simple
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withTimeout
@@ -2273,9 +2274,16 @@ internal fun validateNativeSourcePreparation(raw:JSONObject,source:String,requir
 }
 data class NativeDependencyReading(val title: String, val lines: List<String>, val definitionLine: Int?)
 
-class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuffer, private val scope: CoroutineScope, sharedConnection: NativeLanguageConnection? = null) {
-    val connection = sharedConnection ?: NativeLanguageConnection(engine,scope)
-    private val ownsConnection = sharedConnection == null
+class NativeLanguage(
+    private val engine: Engine,
+    private val buffer: DocumentBuffer,
+    private val scope: CoroutineScope,
+    sharedConnection: NativeLanguageConnection? = null,
+    private val ownerCurrent: () -> Boolean = { true },
+) {
+    private val workspaceConnection = sharedConnection.takeUnless { buffer.isAgentDraft }
+    val connection = workspaceConnection ?: NativeLanguageConnection(engine, scope)
+    private val ownsConnection = workspaceConnection == null
     private var subscription: UUID? = null
     var symbolQuery by mutableStateOf("")
     var locations by mutableStateOf<List<SemanticLocation>>(emptyList())
@@ -2302,7 +2310,10 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     var inlays by mutableStateOf<List<String>>(emptyList())
     var inspectionSource by mutableStateOf("")
     var inspectionSelection by mutableStateOf(androidx.compose.ui.text.TextRange.Zero)
-    private val uri = languageURI(buffer.file.path)
+    // The local edit plan retains the editor path. The provider sees the
+    // separate, connection-owned address of the unsent message.
+    private val sourceURI = languageURI(buffer.file.path)
+    private val uri = if (buffer.isAgentDraft) "hick-draft:///${UUID.randomUUID().toString().replace("-", "")}.md" else sourceURI
     private var epoch = 0
     private var inspection = 0
     private var completion = 0
@@ -2313,7 +2324,7 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         private set
     var caretProviderVersion by mutableIntStateOf(0)
         private set
-    private val opened get() = subscription != null && connection.active
+    private val opened get() = ownerCurrent() && subscription != null && connection.active
     private var diagnosticTicket = 0
     private var refresh: kotlinx.coroutines.Job? = null
     private var watcher: kotlinx.coroutines.Job? = null
@@ -2344,8 +2355,11 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
         versionedEmptyDiagnostics = null
     }
     private suspend fun request(method:String,params:JSONObject):Any {
-        val owner=subscription ?: error("Language source is closed. Retry language services.")
-        return connection.request(method,params,owner)
+        if (!ownerCurrent()) throw CancellationException()
+        val owner = subscription ?: error("Language source is closed. Retry language services.")
+        val result = connection.request(method, params, owner)
+        if (!ownerCurrent() || subscription != owner) throw CancellationException()
+        return result
     }
     private fun doc() = JSONObject().put("uri", uri)
     private fun sync() {
@@ -2419,13 +2433,13 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     // A read-only background query must not open UI or depend on the caret.
     suspend fun readOutline(source:String):List<SemanticLocation> {
-        check(languageURI(buffer.file.path)==uri&&buffer.text==source) {"Source changed before analysis. Run again."}
+        check(!buffer.isAgentDraft&&languageURI(buffer.file.path)==sourceURI&&buffer.text==source) {"Source changed before analysis. Run again."}
         sync();val current=epoch
         val ack=request("hick/captureDocument",JSONObject().put("textDocument",JSONObject().put("uri",uri).put("languageId","hick").put("version",version).put("text",source))) as? JSONObject ?: error("Source preparation acknowledgment is unavailable.")
-        check(epoch==current&&languageURI(buffer.file.path)==uri&&buffer.text==source){"Source or provider changed during preparation. Run again."}
+        check(epoch==current&&languageURI(buffer.file.path)==sourceURI&&buffer.text==source){"Source or provider changed during preparation. Run again."}
         validateNativeSourcePreparation(ack,source,requireParsed=buffer.file.docID!=null)
         val result=request("textDocument/documentSymbol",JSONObject().put("textDocument",doc()))
-        check(epoch==current && languageURI(buffer.file.path)==uri && buffer.text==source) {"Source or provider changed during analysis. Run again."}
+        check(epoch==current && languageURI(buffer.file.path)==sourceURI && buffer.text==source) {"Source or provider changed during analysis. Run again."}
         return semanticLocations(result,uri).filter {it.uri==uri}
     }
     suspend fun navigate(query: SemanticQuery) {
@@ -2574,9 +2588,9 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     val proposalIdentity: Int get() = epoch
     suspend fun propose(kind: String, name: String): Any {
-        check(opened && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving && languageURI(buffer.file.path)==uri) { "Choose writable source with a connected language provider." }
+        check(opened && !buffer.isAgentDraft && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving && languageURI(buffer.file.path)==sourceURI) { "Choose writable source with a connected language provider." }
         sync(); val source = buffer.text; val selection = buffer.state.selection; val identity = epoch;val revision=buffer.sourceRevision;val owner=buffer.file
-        fun current()=epoch==identity&&buffer.sourceRevision==revision&&buffer.file===owner&&languageURI(buffer.file.path)==uri&&buffer.text==source&&buffer.state.selection==selection&&!buffer.readOnly&&!buffer.resourceDeleted&&!buffer.saving&&buffer.state.composition==null
+        fun current()=epoch==identity&&buffer.sourceRevision==revision&&buffer.file===owner&&languageURI(buffer.file.path)==sourceURI&&buffer.text==source&&buffer.state.selection==selection&&!buffer.readOnly&&!buffer.resourceDeleted&&!buffer.saving&&buffer.state.composition==null
         val params = JSONObject().put("textDocument",doc())
         val method = when(kind) {
             "rename" -> { params.put("position",languagePosition(source,selection.min)).put("newName",name); "hick/rename" }
@@ -2607,7 +2621,7 @@ Resolution synchronizes the originating document and retains its exact source, s
     suspend fun resolveProposal(action:JSONObject):JSONObject {
         val held=action.optJSONObject("data")?.opt("hickory_action") is String
         if(!held&&(!action.isNull("edit")||action.isNull("data")))return action
-        check(opened&&!buffer.readOnly){"Choose writable source with a connected language provider."}
+        check(opened&&!buffer.isAgentDraft&&!buffer.readOnly){"Choose writable source with a connected language provider."}
         sync();val source=buffer.text;val selection=buffer.state.selection;val identity=epoch
         val params=JSONObject(action.toString()).put("textDocument",doc());val result=request("codeAction/resolve",params)
         check(epoch==identity&&buffer.text==source&&buffer.state.selection==selection){"Source, selection or provider changed. Prepare actions again."}
@@ -2644,7 +2658,7 @@ status. An unsupported ordinary selection count still needs its own message.
         val ranges=completionRanges(source)
         val group=ranges.takeIf { it.isNotEmpty() }?.let { NativeCompletionGroupCapture(it,buffer.multiSelectionRevision,owner,identity,buffer.snippets.intent) }
         fun current() = epoch==identity&&completion==id&&buffer.sourceRevision==revision&&buffer.file===owner&&
-            !buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted&&languageURI(buffer.file.path)==uri&&
+            !buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted&&languageURI(buffer.file.path)==sourceURI&&
             buffer.text==source&&buffer.state.selection==selection&&completionRanges(source)==ranges&&
             (group==null||buffer.multiSelectionRevision==group.revision&&buffer.snippets.intent==group.snippetIntent)&&buffer.state.composition==null&&!buffer.snippets.inMarkedInput
         try {
@@ -2739,12 +2753,12 @@ the completion format on its first reply.
         if(item.isNull("data"))return item
         check(opened&&!buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted){"Choose writable source with a connected language provider."}
         sync();val source=buffer.text;val selection=buffer.state.selection;val identity=epoch;val revision=buffer.sourceRevision;val acceptance=acceptingCompletion;val owner=buffer.file
-        fun current()=opened&&epoch==identity&&acceptingCompletion==acceptance&&buffer.file===owner&&buffer.sourceRevision==revision&&!buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted&&languageURI(buffer.file.path)==uri&&buffer.text==source&&buffer.state.selection==selection
+        fun current()=opened&&epoch==identity&&acceptingCompletion==acceptance&&buffer.file===owner&&buffer.sourceRevision==revision&&!buffer.readOnly&&!buffer.saving&&!buffer.resourceDeleted&&languageURI(buffer.file.path)==sourceURI&&buffer.text==source&&buffer.state.selection==selection
         return resolveSnippetCompletion(item,source,selection.min,selection.max,::current,request=::requestResolvedCompletion,clipboard=engine.snippetClipboardReader)
     }
     internal fun canAcceptCompletion(item:NativeLanguageCompletion):Boolean {
         val group=item.group
-        if(buffer.language!==this||buffer.readOnly||buffer.saving||buffer.resourceDeleted||buffer.state.composition!=null||buffer.snippets.inMarkedInput||
+        if(!ownerCurrent()||buffer.language!==this||buffer.readOnly||buffer.saving||buffer.resourceDeleted||buffer.state.composition!=null||buffer.snippets.inMarkedInput||
             item.sourceRevision?.let{it!=buffer.sourceRevision}==true||buffer.text!=item.source||buffer.state.selection!=item.selection)return false
         val ranges=completionRanges(item.source)
         if(group==null)return ranges.isEmpty()
@@ -2823,7 +2837,7 @@ the completion format on its first reply.
             capture(index,result)
         }
         val notice=resolved.map {snippetContextNotice(it.item)}.filter {it.isNotEmpty()}.distinct().joinToString(" ")
-        return planCompletionGroup(uri,source,resolved,preserving) to notice
+        return planCompletionGroup(sourceURI,source,resolved,preserving) to notice
     }
 
     suspend fun accept(item:NativeLanguageCompletion,resolution:(suspend (JSONObject)->JSONObject)?=null):Boolean =
@@ -2847,7 +2861,7 @@ the completion format on its first reply.
         val requestID=++acceptingCompletion;val identity=epoch;val revision=buffer.sourceRevision
         val snippetIntent=buffer.snippets.intent;val owner=buffer.file
         fun current()=acceptingCompletion==requestID&&epoch==identity&&buffer.sourceRevision==revision&&buffer.file===owner&&
-            languageURI(buffer.file.path)==uri&&buffer.snippets.intent==snippetIntent&&canAcceptCompletion(item)
+            languageURI(buffer.file.path)==sourceURI&&buffer.snippets.intent==snippetIntent&&canAcceptCompletion(item)
         completionPending=true;completionNotice="Resolving completion…"
         try {
             if(item.group!=null){
@@ -2868,7 +2882,7 @@ the completion format on its first reply.
             if(acceptingCompletion!=requestID)return false
             check(current()){"Source, cursor or provider changed. Request completions again."}
             val contextNotice=snippetContextNotice(resolved)
-            val initialDraft=planCompletion(uri,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved),insertAtCaret,punctuation)
+            val initialDraft=planCompletion(sourceURI,resolved,SourceSnapshot(item.source,!buffer.readOnly&&!buffer.saving),item.edit.from,item.edit.to,completionExpansion(resolved),insertAtCaret,punctuation)
             val draft=buffer.snippets.prepareCompletion(initialDraft)
             val edits=draft.plan.patches.firstOrNull()?.edits.orEmpty().map{NativeSourceEdit(it.from,it.to,it.text)}
             val snippetBefore=buffer.snippets.captureBefore(draft.before,buffer.state.selection,true)!!;val snippetRecord=buffer.snippets.recordSerial

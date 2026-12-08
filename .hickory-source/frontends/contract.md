@@ -6210,6 +6210,19 @@ appeared in the workspace. Replay with
 \`scripts/test-source-completion-browser.py --mac-agent-draft-snippet\`.
 UIKit source type-checks for the iOS simulator.
 
+The stock and Rust-backed Android builds passed the controlled provider
+replay against the composer's Compose source state. Accepting the snippet
+selected UTF-16 offsets 22 through 29. Editing the first field to
+`book` updated its mirror. Undo and Redo reproduced the source and the
+directed selections, and leaving the snippet placed the caret at 46.
+The test refused the held offer when the conversation lost ownership.
+It classified Return in the fence as editing and Return in prose as
+submission. The child provider used a private root, and the saved draft
+sentinel stayed byte-identical. Replay with
+`scripts/test-source-completion-browser.py --android-agent-draft-snippet`.
+Set `HICKORY_ANDROID_DRAFT_JNI_DIR` to select the Rust-backed build.
+Mounted Android keyboard and touch evidence is still pending.
+
 ### Generated Python occurrence reading in the browser
 
 At both `/` and `/simple.html`, basedpyright marked the generated

@@ -134,6 +134,7 @@ private class EditingRegion(path: String, private val readProfile: (String) -> E
     var scanner = EnterScanner()
         private set
     private var fence = ""
+    val inFence: Boolean get() = fence.isNotEmpty()
     private data class Payload(val name: String, val profile: EnterProfile?, val scanner: EnterScanner)
     private val payloads = mutableListOf<Payload>()
     val markdown = path.substringAfterLast('.', "").lowercase() in listOf("md", "markdown")
@@ -340,6 +341,18 @@ internal fun lineCommentMarker(source: String, first: Int, through: Int, path: S
         marker = candidate
     }
     return marker
+}
+
+// Keep Return in the editor when a long draft exceeds the classifier's
+// context. The Send button remains available.
+internal fun composerReturnEditsDraft(source: String, caret: Int, rules: SimpleEnterRules?): Boolean {
+    if (caret !in 0..source.length || rules == null || caret > rules.maxContext) return true
+    val lineStart = source.lastIndexOf('\n', caret - 1) + 1
+    val lineEnd = source.indexOf('\n', caret).takeIf { it >= 0 } ?: source.length
+    if (lineEnd > rules.maxContext) return true
+    val region = EditingRegion("draft.md") { null }
+    source.substring(0, lineStart).lineSequence().forEach { region.enter(it) }
+    return !region.enter(source.substring(lineStart, lineEnd)) && region.inFence
 }
 
 fun smartEnter(source: String, from: Int, to: Int, path: String, unit: String, mode: String, rules: SimpleEnterRules?): SimpleEnterPlan {
