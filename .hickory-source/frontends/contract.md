@@ -6100,6 +6100,26 @@ workspace. Replay with `--rust-runnable-fence-occurrences-only`.
 See `runnable-occurrences-simple-browser.log` and
 `runnable-occurrences-main-browser.log` in the same receipt directory.
 
+### Provider completions in literal Markdown fences
+
+The shared language server can offer a completion from a complete ordinary
+or runnable fence. The offer is tied to the current Markdown source.
+Provider edits translate back through exact bytes in the fence, including
+indented bodies and insertions on earlier code lines. Workspace edits still
+exclude these private provider documents from their writable targets.
+
+The standalone LSP replay used genuine basedpyright and two indented Python
+fences in CRLF Markdown, one with `exec="true"`. Typing the member trigger
+`.` returned `priceCents`. After typing `pC`, resolution proposed
+`priceCents` for line 9, columns 8–10 in the authored file (zero-based
+LSP characters 7 through 9). At the closing delimiter it offered no
+Python member. `book.checkout(1, ` reported active argument index 1.
+Resolution of an offer captured before this edit was refused. Saved
+Markdown stayed exact, and no Python file appeared beside it. See
+`fence-completion-live.log` under `target/issue137-compose-contributor/`.
+This replay establishes provider behavior. Mounted completion, acceptance,
+and history in the frontend variants still need their own replays.
+
 ### Generated Python occurrence reading in the browser
 
 At both `/` and `/simple.html`, basedpyright marked the generated

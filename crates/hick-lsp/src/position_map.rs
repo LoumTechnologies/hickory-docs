@@ -377,6 +377,54 @@ mod tests {
     }
 }
 impl PositionMap {
+    // Completion is a proposal for the open authored draft. Resolve its
+    // literal fence range separately from workspace edits and output routing.
+    pub(crate) fn literal_completion_prefix(
+        &self,
+        caret: tower_lsp::lsp_types::Position,
+    ) -> Option<tower_lsp::lsp_types::Range> {
+        use tower_lsp::lsp_types::{Position, Range};
+        let project = self.project.as_ref().filter(|_| self.inspection)?;
+        let end = crate::project_positions::byte_position(&project.output, caret.line, caret.character)?;
+        let mut column = caret.character;
+        for character in project.output.get(..end)?.chars().rev() {
+            if !(character.is_alphanumeric() || matches!(character, '_' | '$')) {
+                break;
+            }
+            column -= character.len_utf16() as u32;
+        }
+        let range = Range::new(Position::new(caret.line, column), caret);
+        self.literal_completion_range(range)?;
+        Some(range)
+    }
+
+    pub(crate) fn literal_completion_range(
+        &self,
+        range: tower_lsp::lsp_types::Range,
+    ) -> Option<tower_lsp::lsp_types::Range> {
+        if !self.inspection || range.start.line != range.end.line {
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let splits_ending = |position: tower_lsp::lsp_types::Position| {
+            let bytes = project.output.as_bytes();
+            crate::project_positions::byte_position(&project.output, position.line, position.character)
+                .is_some_and(|at| at > 0 && bytes.get(at - 1..at + 1) == Some(b"\r\n"))
+        };
+        if splits_ending(range.start) || splits_ending(range.end) {
+            return None;
+        }
+        let (owner, mapped) = project.source_edit_range(range)?;
+        // A trailing virtual empty line can map to the closing Markdown
+        // delimiter. Require both boundaries to begin inside literal bytes.
+        let inside = |authored: tower_lsp::lsp_types::Position, provider: tower_lsp::lsp_types::Position| {
+            project.generated(&owner, authored.line, authored.character)
+                == Some((provider.line, provider.character))
+        };
+        (owner == project.primary && inside(mapped.start, range.start) && inside(mapped.end, range.end))
+            .then_some(mapped)
+    }
+
     pub fn source_edit_range(
         &self,
         range: tower_lsp::lsp_types::Range,

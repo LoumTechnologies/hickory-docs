@@ -316,6 +316,10 @@ fn map_completion_item(
     fn project(raw: &Value, primary: &Url, map: &PositionMap, origin: &Url) -> Result<Range> {
         let range: Range = serde_json::from_value(raw.clone())
             .map_err(|_| completion_error("Malformed completion range"))?;
+        if map.is_inspection() {
+            return map.literal_completion_range(range).filter(|_| primary == origin)
+                .ok_or_else(|| completion_error("Completion edit leaves its literal fence."));
+        }
         let (owner,range)=map.source_edit_range(range).ok_or_else(||completion_error("Completion edit crosses source fragments. Request a reviewed source change instead."))?;
         let uri = match owner {
             Some(path) => crate::project::source_document_uri(primary, &path)
@@ -349,6 +353,7 @@ fn map_completion_item(
         if !simple && (!object.contains_key("insert") || !object.contains_key("replace")) {
             return Err(completion_error("Malformed insert/replace completion"));
         }
+        let mut literal_indent = 0;
         for key in if simple {
             vec!["range"]
         } else {
@@ -362,9 +367,21 @@ fn map_completion_item(
                 map,
                 origin,
             )?;
+            if map.is_inspection() {
+                literal_indent = range.start.character.checked_sub(raw.start.character)
+                    .ok_or_else(|| completion_error("Invalid fence indentation"))? as usize;
+            }
             object.insert(key.into(), json!(range));
         }
-        let indent = if map.is_identity() || map.is_project() {
+        let indent = if map.is_inspection() {
+            if text.split(['\r', '\n']).any(|line| {
+                let start = line.trim_start_matches([' ', '\t']);
+                start.starts_with("```") || start.starts_with("~~~")
+            }) {
+                return Err(completion_error("Completion text contains a fence delimiter."));
+            }
+            literal_indent
+        } else if map.is_identity() || map.is_project() {
             0
         } else {
             map.mappings
@@ -375,7 +392,7 @@ fn map_completion_item(
         };
         object.insert(
             "newText".into(),
-            json!(reindent(&text, indent, raw.end.character == 0)),
+            json!(reindent(&text, indent, !map.is_inspection() && raw.end.character == 0)),
         );
         Ok(())
     }
@@ -423,6 +440,13 @@ fn map_completion_item(
         }
     }
     let mut mapped = original.clone();
+    if map.is_inspection() && mapped.get("textEdit").is_none() {
+        let range = map.literal_completion_prefix(position)
+            .ok_or_else(|| completion_error("No current completion prefix in this literal fence."))?;
+        let text = original.get("insertText").or_else(|| original.get("label")).and_then(Value::as_str)
+            .ok_or_else(|| completion_error("Missing completion insertion text"))?;
+        mapped["textEdit"] = json!({"range": range, "newText": text});
+    }
     if let Some(value) = mapped.get_mut("textEdit") {
         edit(value, primary, map, origin)?;
     }
@@ -558,9 +582,15 @@ impl HickBackend {
         let revision = self.provider_source_revision().await;
         let (revision, (virtual_uri, language, position)) =
             if let Some(target) = self.virtual_target(&origin, source.position).await {
-                (revision, target)
+                if target.0 == origin && is_markdown_path(&origin) {
+                    (revision, self.virtual_read_target(&origin, source.position).await.unwrap_or(target))
+                } else {
+                    (revision, target)
+                }
             } else if let Some(target) = self.contributor_caret_target(&origin, source.position).await {
                 target
+            } else if let Some(target) = self.virtual_read_target(&origin, source.position).await {
+                (revision, target)
             } else {
                 return Ok(None);
             };
@@ -630,16 +660,18 @@ impl HickBackend {
         // Only legacy inline snippets are admitted before their edits reach an older host.
         if !programs.contains(&3){let mut admission_budget=crate::snippet::SnippetExpansionBudget::default();let mut syntax_bytes=0usize;let mut allowed=Vec::with_capacity(items.len());for item in items.iter(){let keep=if let Some(syntax)=completion_snippet_syntax(item)?{syntax_bytes=syntax_bytes.checked_add(syntax.len()).filter(|n|*n<=1_048_576).ok_or_else(||completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))?;{let result=crate::snippet::requested_variables_with_programs_and_budget(syntax,&programs,&mut admission_budget);if admission_budget.exhausted(){return Err(completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))};result.is_ok()}}else{true};if keep{allowed.push(item.clone())}};*items=allowed;}
         rank_completion_items(items);
-        let originals = items.clone();
-        let mapped = originals
-            .iter()
-            .map(|item| map_completion_item(item, primary, map, &origin, position))
-            .collect::<Result<Vec<_>>>()?;
+        let offered = std::mem::take(items).into_iter().filter_map(|item| {
+            match map_completion_item(&item, primary, map, &origin, position) {
+                Ok(mapped) => Some(Ok((item, mapped))),
+                Err(_) if map.is_inspection() => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).collect::<Result<Vec<_>>>()?;
         self.require_provider_revision(&revision).await?;
         self.require_completion_source(&origin, &source_capture)
             .await?;
         let mut held = self.prepared_completions.lock().await;
-        for ((item, original), mapped) in items.iter_mut().zip(originals).zip(mapped) {
+        for (original, mut mapped) in offered {
             let token = held.items.insert(
                 Instant::now(),
                 revision.clone(),
@@ -656,13 +688,13 @@ impl HickBackend {
                     grouped_clipboard_retry: None,
                 },
             );
-            *item = mapped;
-            item["data"] = json!({
+            mapped["data"] = json!({
                 "hickory_completion": token,
                 "hickory_context": source_capture.proof(&origin),
                 "hickory_transform_program_versions": programs,
                 "hickory_can_resolve": resolve,
             });
+            items.push(mapped);
         }
         drop(held);
         self.require_provider_revision(&revision).await?;
@@ -913,6 +945,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn literal_fence_completions_map_only_the_open_authored_body() {
+        let source = "Title 😀\r\n  ```python exec=\"true\"\r\n  book.pC\r\n  end = 0\r\n  ```\r\n";
+        let prepared = crate::fenced_source::FencedReadings::prepare(source).unwrap();
+        let map = PositionMap::inspection(&prepared.readings[0], prepared.sources).unwrap();
+        let origin = Url::parse("file:///book.md").unwrap();
+        let caret = Position::new(0, 7);
+        let range = Range::new(Position::new(0, 5), caret);
+        let mut item = json!({"label":"priceCents","textEdit":{"range":range,"newText":"priceCents"},
+            "additionalTextEdits":[{"range":Range::new(Position::new(0, 0),Position::new(0, 0)), "newText":"import price\r\n"}]});
+        let mapped = map_completion_item(&item, &origin, &map, &origin, caret).unwrap();
+        assert_eq!(mapped["textEdit"]["range"], json!(Range::new(Position::new(2, 7), Position::new(2, 9))));
+        assert_eq!(mapped["additionalTextEdits"][0]["range"]["start"], json!(Position::new(2, 2)));
+        assert_eq!(mapped["additionalTextEdits"][0]["newText"], "import price\r\n  ");
+        let fallback = map_completion_item(&json!({"label":"priceCents"}), &origin, &map, &origin, caret).unwrap();
+        assert_eq!(fallback["textEdit"], mapped["textEdit"]);
+        assert!(map.source_edit_range(range).is_none());
+        assert!(map_completion_item(&item, &origin, &map, &Url::parse("file:///other.md").unwrap(), caret).is_err());
+        item["additionalTextEdits"][0]["range"] = json!(Range::new(Position::new(2, 0), Position::new(2, 0)));
+        assert!(map_completion_item(&item, &origin, &map, &origin, caret).is_err());
+        item.as_object_mut().unwrap().remove("additionalTextEdits");
+        item["textEdit"]["newText"] = json!("priceCents\r\n  ```");
+        assert!(map_completion_item(&item, &origin, &map, &origin, caret).is_err());
     }
     #[test]
     fn completion_ranges_cannot_escape_the_cursor_or_swallow_source_fragments() {
