@@ -6100,6 +6100,21 @@ workspace. Replay with `--rust-runnable-fence-occurrences-only`.
 See `runnable-occurrences-simple-browser.log` and
 `runnable-occurrences-main-browser.log` in the same receipt directory.
 
+### Generated Python occurrence reading in the browser
+
+At both `/` and `/simple.html`, basedpyright marked the generated
+`shadowed.py` writes at `[17,22)` and `[31,36)` and the read at
+`[137,142)`. The shadowing binding marked `[95,100)` and
+`[120,125)`. The Rust textarea and CodeMirror each discarded a held
+reply for the old binding and reached the inner read at offset 120
+with Next Occurrence, retaining the mounted editor, focus and viewport.
+Typing `x` at the read left the selection, source and marks intact.
+Both the generated Python and `producer.md` kept their exact saved bytes.
+Replay with `--rust-generated-occurrences-only`, `--browser-root` for
+the main entry, and `--stock-source-editor` for CodeMirror. The four
+`generated-occurrences-*.log` receipts are in
+`target/issue137-compose-contributor/`.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

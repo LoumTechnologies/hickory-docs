@@ -1698,7 +1698,9 @@ if __name__ == "__main__":
         rust_room = "--rust-room-only" in sys.argv
         runnable_occurrences = "--rust-runnable-fence-occurrences-only" in sys.argv
         fence_occurrences = runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
-        rust_occurrences = fence_occurrences or "--rust-occurrences-only" in sys.argv
+        generated_occurrences = "--rust-generated-occurrences-only" in sys.argv
+        stock_occurrences = generated_occurrences and "--stock-source-editor" in sys.argv
+        rust_occurrences = fence_occurrences or generated_occurrences or "--rust-occurrences-only" in sys.argv
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
@@ -1805,6 +1807,13 @@ cost: int = "wrong"
             if fence_occurrences:
                 occurrence_source = occurrence_prefix + occurrence_source + "```\n\n```python\ntotal = 909\n```\n"
             (folder / occurrence_path).write_bytes(occurrence_source.encode())
+            if generated_occurrences:
+                occurrence_producer = (
+                    '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">\n'
+                    f'<hick:file path="{occurrence_path}">\n{occurrence_source}</hick:file>\n'
+                    '</hick:doc>\n'
+                ).encode()
+                (folder / "producer.md").write_bytes(occurrence_producer)
         if rust_code_model:
             (folder / "model-target.ts").write_text("export const model = 42;\n")
             (folder / "rust-model.md").write_text('''Code model workspace source
@@ -2099,12 +2108,19 @@ raise RuntimeError('wrong assistant fence')
                 outer = authored_marks([[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]])
                 inner = authored_marks([[95, 100, "write"], [120, 125, "read"]])
                 driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
-                           outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner)
+                           outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner,
+                           readOnly=generated_occurrences, stock=stock_occurrences)
                 assert (folder / occurrence_path).read_bytes() == occurrence_source.encode()
                 if fence_occurrences:
                     assert not (folder / "shadowed.py").exists()
+                if generated_occurrences:
+                    assert (folder / "producer.md").read_bytes() == occurrence_producer
+                source_kind = "generated" if generated_occurrences else "plain"
+                if fence_occurrences:
+                    source_kind = "runnable fence" if runnable_occurrences else "fence"
                 print(json.dumps({"entry": driver.url, "path": occurrence_path, "provider": "basedpyright",
-                                  "sourceKind": "runnable fence" if runnable_occurrences else "fence" if fence_occurrences else "plain",
+                                  "sourceKind": source_kind,
+                                  "editor": "CodeMirror" if stock_occurrences else "Rust",
                                   "outer": outer, "inner": inner,
                                   "staleReplyRefused": True, "savedBytesPreserved": True}))
             elif rust_opening:

@@ -1343,33 +1343,61 @@ try {
             });
           });
           const url = new URL(request.url);
-          url.searchParams.set("source-editor", "rust");
-          await observeRustEditor();
+          if (!request.stock) {
+            url.searchParams.set("source-editor", "rust");
+            await observeRustEditor();
+          }
           await page.goto(url.href);
-          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          if (!request.stock) await page.waitForFunction(() => window.rustEditorInstantiated === true);
           await page.getByRole("button", { name: request.path, exact: true }).click();
-          const field = page.locator("textarea.rust-editor-field").and(page.getByRole("textbox", { name: request.path, exact: true }));
+          const field = request.stock ? editor(request.path) : page.locator("textarea.rust-editor-field")
+            .and(page.getByRole("textbox", { name: request.path, exact: true }));
           // The textarea exposes LF while range marks and the saved draft
           // retain authored UTF-16 coordinates, including CRLF.
           const display = source => source.replace(/\r\n?/g, "\n");
           const displayOffset = offset => display(request.source.slice(0, offset)).length;
-          await expect(field).toHaveValue(display(request.source));
+          if (request.stock) await expect(field).toBeVisible();
+          else await expect(field).toHaveValue(display(request.source));
           const original = await field.elementHandle();
-          const state = () => field.evaluate(input => {
+          const state = () => request.stock ? field.evaluate(async input => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { authoredSelection, authoredSource } = await import("/src/simple/SourceText.ts");
+            const view = EditorView.findFromDOM(input);
+            const [{ anchor, head }] = authoredSelection(view.state);
+            return { source: authoredSource(view.state), selection: [anchor, head], focused: view.hasFocus,
+              width: view.scrollDOM.clientWidth, height: view.scrollDOM.clientHeight, scroll: view.scrollDOM.scrollTop };
+          }) : field.evaluate(input => {
             const viewport = input.closest(".rust-editor");
             return { source: input.value, selection: [input.selectionStart, input.selectionEnd], focused: document.activeElement === input,
               width: viewport.clientWidth, height: viewport.clientHeight, scroll: viewport.scrollTop };
           });
-          const select = (start, end = start) => field.evaluate((input, [from, to]) => {
+          const select = (start, end = start) => request.stock ? field.evaluate(async (input, [from, to]) => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { editorOffset } = await import("/src/simple/SourceText.ts");
+            const view = EditorView.findFromDOM(input);
+            view.focus();
+            view.dispatch({ selection: { anchor: editorOffset(view.state, from), head: editorOffset(view.state, to) } });
+          }, [start, end]) : field.evaluate((input, [from, to]) => {
             input.focus();
             input.setSelectionRange(from, to);
             input.dispatchEvent(new Event("select"));
           }, [displayOffset(start), displayOffset(end)]);
-          const marks = () => page.locator(".simple-rust-occurrences > span").evaluateAll(elements => elements.map(({ dataset }) =>
+          const marks = () => request.stock ? field.evaluate(async input => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { authoredOffset } = await import("/src/simple/SourceText.ts");
+            const view = EditorView.findFromDOM(input);
+            return [...input.querySelectorAll(".cm-lsp-highlight")].map(mark => {
+              const from = view.posAtDOM(mark, 0);
+              const kind = mark.classList.contains("cm-lsp-highlight-write") ? "write"
+                : mark.classList.contains("cm-lsp-highlight-read") ? "read" : "text";
+              return [authoredOffset(view.state, from), authoredOffset(view.state, from + mark.textContent.length), kind];
+            });
+          }) : page.locator(".simple-rust-occurrences > span").evaluateAll(elements => elements.map(({ dataset }) =>
             [Number(dataset.from), Number(dataset.to), dataset.kind]));
           const { outer, inner } = request;
           const outerStart = outer[0][0], innerStart = inner[0][0], innerRead = inner[1][0];
           const before = await state();
+          expect(before.source).toBe(request.stock ? request.source : display(request.source));
           await select(outerStart);
           try {
             await expect.poll(marks, { timeout: 5000 }).toEqual(outer);
@@ -1400,6 +1428,14 @@ try {
             selection: [displayOffset(innerRead), displayOffset(innerRead)], focused: true });
           await expect.poll(marks).toEqual(inner);
           expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          if (request.readOnly) {
+            if (request.stock) await expect(field).toHaveAttribute("contenteditable", "false");
+            else await expect(field).toHaveJSProperty("readOnly", true);
+            const beforeTyping = await state();
+            await field.press("x");
+            expect(await state()).toEqual(beforeTyping);
+            expect(await marks()).toEqual(inner);
+          }
           break;
         }
         case "rust-opening-markdown": {
