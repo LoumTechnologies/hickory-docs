@@ -165,6 +165,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.core.view.ViewCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -401,6 +402,7 @@ internal fun WorkspaceFileEditor(
 
 // The mounted edit and provider share authored UTF-16 coordinates. Keep
 // occurrence replies independent of the completion and signature popups.
+// Accessibility actions use the same guarded navigation as hardware keys.
 private class RustCaretLanguage(
     private val buffer: DocumentBuffer,
     private val binding: RustFileBinding,
@@ -414,7 +416,7 @@ private class RustCaretLanguage(
         val caret: TextRange,
         val marks: List<NativeOccurrence>,
     )
-    private var occurrences: OccurrenceReading? = null
+    private var occurrences by mutableStateOf<OccurrenceReading?>(null)
     private var occurrenceEpoch = 0
     private var request by mutableStateOf<Request?>(null)
     private var selected by mutableStateOf(0)
@@ -527,6 +529,19 @@ private class RustCaretLanguage(
         val query = request
         val observedSignatureRequest = signatureRequest
         val primary = MaterialTheme.colorScheme.primary
+        val reading = occurrences
+        val occurrenceActions = focused && reading != null && reading.marks.size > 1 &&
+            reading.service === service && reading.provider == provider &&
+            reading.revision == revision && reading.caret == caret
+        DisposableEffect(view, occurrenceActions) {
+            if (!occurrenceActions) return@DisposableEffect onDispose {}
+            val next = ViewCompat.addAccessibilityAction(view, "Next occurrence") { _, _ -> moveOccurrence(view, true) }
+            val previous = ViewCompat.addAccessibilityAction(view, "Previous occurrence") { _, _ -> moveOccurrence(view, false) }
+            onDispose {
+                ViewCompat.removeAccessibilityAction(view, next)
+                ViewCompat.removeAccessibilityAction(view, previous)
+            }
+        }
         LaunchedEffect(view, service, provider, revision, caret, focused, primary) {
             occurrences = null
             if (service == null || !focused || !readable(view)) return@LaunchedEffect

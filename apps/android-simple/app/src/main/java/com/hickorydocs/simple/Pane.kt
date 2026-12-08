@@ -1061,7 +1061,8 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     var hasEditorFocus by remember(buffer) { mutableStateOf(false) }
     val composing = buffer.state.composition != null
     val caretReadable = hasEditorFocus && selection.collapsed && !composing && buffer.multiRanges.size < 2
-    fun caretCurrent() = buffer.language === service && buffer.sourceRevision == revision &&
+    fun caretCurrent() = hasEditorFocus && buffer.multiRanges.size < 2 &&
+        buffer.language === service && buffer.sourceRevision == revision &&
         buffer.state.selection == selection && buffer.state.composition == null && service?.caretProviderVersion == providerVersion
     var occurrences by remember(buffer, service, providerVersion, revision, selection, caretReadable) { mutableStateOf(emptyList<NativeOccurrence>()) }
     var signatureRequest by remember(buffer) { mutableIntStateOf(0) }
@@ -1071,7 +1072,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
         if (!caretReadable || service == null) return@LaunchedEffect
         kotlinx.coroutines.delay(125)
         val reply = service.readOccurrences(source, selection.start)
-        if (hasEditorFocus && caretCurrent()) occurrences = reply
+        if (caretCurrent()) occurrences = reply
     }
     // Explicit refresh owns only the signature request. Completion rows and occurrence marks keep their context.
     LaunchedEffect(buffer, service, providerVersion, revision, selection, caretReadable, observedSignatureRequest) {
