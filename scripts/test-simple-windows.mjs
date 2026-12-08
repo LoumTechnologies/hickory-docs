@@ -789,8 +789,8 @@ async function verifyNativeRename(page, tree, files) {
   }
   const view = async file => (await trace()).views.findLast(row => row.id === views[file.path].id);
   const nativeOrder = [...files].sort((left, right) => bounds[left.path].x - bounds[right.path].x);
-  // Capture the controls while both panes are visible. The review dialog
-  // can occlude them without replacing either native document.
+  // Capture native window handles before opening the review. Reading a
+  // RichEdit window leaves the current selection and focus alone.
   const nativeHandles = await eventually(() => {
     const handles = readNativeSplitDrafts().map(row => row.handle);
     return handles.length === files.length && handles.every(handle => handle !== 0) && handles;
@@ -890,39 +890,75 @@ async function verifyNativeRename(page, tree, files) {
 function readNativeSplitDrafts(handles = []) {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
     $ErrorActionPreference = 'Stop'
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SourceFields {
+    public sealed class Field {
+        public long handle { get; set; }
+        public int left { get; set; }
+        public string text { get; set; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Bounds { public int Left, Top, Right, Bottom; }
+    private delegate bool Visit(IntPtr window, IntPtr context);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, Visit visit, IntPtr context);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Bounds bounds);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr capacity,
+        StringBuilder text, uint flags, uint timeout, out IntPtr copied);
+
+    private static Field Read(IntPtr window, uint process) {
+        uint owner;
+        Bounds bounds;
+        var name = new StringBuilder(256);
+        if (!IsWindowVisible(window) || GetWindowThreadProcessId(window, out owner) == 0 ||
+            owner != process || !GetWindowRect(window, out bounds) ||
+            bounds.Right - bounds.Left < 160 || bounds.Bottom - bounds.Top < 120 ||
+            GetClassName(window, name, name.Capacity) == 0 ||
+            name.ToString().IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) < 0) return null;
+        var text = new StringBuilder(8192);
+        IntPtr copied;
+        const uint getText = 0x000D;
+        const uint abortIfHung = 0x0002;
+        if (SendMessageTimeout(window, getText, new IntPtr(text.Capacity), text, abortIfHung, 1000, out copied)
+            == IntPtr.Zero) return null;
+        return new Field { handle = window.ToInt64(), left = bounds.Left, text = text.ToString() };
+    }
+
+    public static Field[] Read(IntPtr parent, uint process, long[] handles) {
+        var fields = new List<Field>();
+        if (handles.Length == 0) {
+            EnumChildWindows(parent, (window, context) => {
+                var field = Read(window, process);
+                if (field != null) fields.Add(field);
+                return true;
+            }, IntPtr.Zero);
+            fields.Sort((left, right) => left.left.CompareTo(right.left));
+        } else {
+            foreach (long handle in handles) {
+                var field = Read(new IntPtr(handle), process);
+                if (field != null) fields.Add(field);
+            }
+        }
+        return fields.ToArray();
+    }
+}
+'@
     $window = Get-Process -Id ${app.pid}
-    $handles = @(${handles.join(",")})
-    if ($handles.Count) {
-      $editors = foreach ($handle in $handles) {
-        [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle)
-      }
-    } else {
-      $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
-      $name = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
-      $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $name)
-      $editors = for ($i = 0; $i -lt $found.Count; $i++) { $found[$i] }
-      $editors = $editors | Where-Object { $_.Current.ProcessId -eq $window.Id } |
-        Sort-Object { $_.Current.BoundingRectangle.Left }
-    }
-    $rows = foreach ($editor in $editors) {
-      if ($editor.Current.ProcessId -ne $window.Id -or $editor.Current.Name -ne 'Source editor') {
-        throw 'A retained source field no longer belongs to the fixture workspace.'
-      }
-      $value = $null
-      $text = if ($editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
-        $value.Current.Value
-      } else {
-        $pattern = $editor.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-        $pattern.DocumentRange.GetText(-1)
-      }
-      @{ handle = $editor.Current.NativeWindowHandle; text = $text }
-    }
-    ConvertTo-Json -Compress -InputObject @($rows)
+    $fields = [SourceFields]::Read($window.MainWindowHandle, [uint32]$window.Id, [long[]]@(${handles.join(",")}))
+    ConvertTo-Json -Compress -InputObject @($fields)
   `], { encoding: "utf8", timeout: 12000, windowsHide: true });
-  // RichEdit can include a terminal paragraph marker in its UIA range.
-  // Saved bytes and exact edit offsets have independent assertions.
+  // RichEdit normalizes line breaks in its display control. Saved bytes
+  // and exact authored edit offsets have independent assertions.
   return JSON.parse(json).map(({ handle, text }) => ({
     handle, text: text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""),
   }));

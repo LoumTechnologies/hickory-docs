@@ -614,8 +614,9 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
         elif workflow in CONTROLLED_COMPLETION_WORKFLOWS:
             cases, servers, _ = routed.routed_fixtures(workspace, folder)
         else:
+            fence = {"ordinary-fence": "ordinary", "runnable-fence": "runnable"}.get(completion_layout)
             cases, servers, providers = routed.installed_completion_fixtures(
-                workspace, folder, completion_languages,
+                workspace, folder, ("python",) if fence else completion_languages, fence=fence,
             )
             (folder/'installed-providers.json').write_text(json.dumps(providers))
         files = {case['path']: case['source'] for case in cases.values()}
@@ -1004,11 +1005,15 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                     rows = [json.loads(line.split('HickoryUIKitParity routed-completion ', 1)[1])
                             for line in observed.splitlines() if 'HickoryUIKitParity routed-completion ' in line]
                     assert len(rows) == len(cases) and {row['language'] for row in rows} == set(cases), rows
-                    if completion_layout == 'contributor-signature':
+                    held_signature = workflow == 'completion-selection' and completion_layout == 'contributor-signature'
+                    fence_completion = workflow == 'installed-completions' and any(case.get('fence') for case in cases.values())
+                    if held_signature or fence_completion:
                         # XCTest truncates long NSLog messages. Keep each exact draft on its own line.
                         signatures = [json.loads(line.split('HickoryUIKitParity routed-signature ', 1)[1])
                                       for line in observed.splitlines() if 'HickoryUIKitParity routed-signature ' in line]
-                        assert len(rows) == 1 and rows[0]['staleSignatureRetired'] and len(signatures) == 3, signatures
+                        assert len(rows) == 1 and len(signatures) == (3 if held_signature else 2), signatures
+                        if held_signature:
+                            assert rows[0]['staleSignatureRetired']
                         rows[0]['signatures'] = signatures
                     if workflow in CONTROLLED_COMPLETION_WORKFLOWS:
                         wire = [json.loads(row) for row in (folder/'routes.jsonl').read_text().splitlines()]
@@ -1023,6 +1028,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
                             row['provider'] = routed.check_installed_completion(workspace, language, cases[language], providers[language])
                     payload['mounted_key_commands_verified'] = True
                     payload['routed_completion_cases'] = rows
+                    if workflow == 'installed-completions':
+                        payload['completion_layout'] = completion_layout if fence_completion else 'plain'
                     if workflow == 'completion-selection':
                         payload['completion_layout'] = completion_layout or 'plain'
                         payload['documentation_reply_order'] = routed.verify_documentation_reply_order(wire)
@@ -1326,7 +1333,9 @@ def main():
  parser.add_argument('--workflow', choices=WORKFLOWS, action='append', help='Repeat to use one simulator for several focused cases')
  parser.add_argument('--completion-language', choices=INSTALLED_COMPLETION_LANGUAGES, action='append',
                      help='Run selected installed completion fixtures')
- parser.add_argument('--completion-layout', choices=('nested', 'assembled', 'contributor', 'contributor-signature'),
+ selection_layouts = ('nested', 'assembled', 'contributor', 'contributor-signature')
+ fence_layouts = ('ordinary-fence', 'runnable-fence')
+ parser.add_argument('--completion-layout', choices=selection_layouts + fence_layouts,
                      help='Run the selected completion gestures in authored Markdown')
  parser.add_argument('--python-env', type=Path, default=ROOT/'target/thread-debug-env')
  parser.add_argument('--recorded-fixtures', type=Path, help='Explicit shared fixture directory for recorded Agent journeys')
@@ -1336,8 +1345,13 @@ def main():
  args=parser.parse_args()
  if args.completion_language and 'installed-completions' not in (args.workflow or []):
   parser.error('--completion-language requires --workflow installed-completions')
- if args.completion_layout and 'completion-selection' not in (args.workflow or []):
-  parser.error('--completion-layout requires --workflow completion-selection')
+ if args.completion_layout in selection_layouts and 'completion-selection' not in (args.workflow or []):
+  parser.error('The selected completion layout requires --workflow completion-selection')
+ if args.completion_layout in fence_layouts:
+  if 'installed-completions' not in (args.workflow or []) or 'completion-selection' in (args.workflow or []):
+   parser.error('Fence layouts require --workflow installed-completions without completion-selection')
+  if args.completion_language and set(args.completion_language) != {'python'}:
+   parser.error('Fence layouts use the installed Python provider')
  if args.appkit_startup or args.appkit_startup_authority:
   if args.device or args.build or args.boot or args.temporary_device or args.workflow or args.slow_debug or args.rust_editor or not args.receipt_dir:
    parser.error('AppKit startup cases require --receipt-dir and no simulator options')

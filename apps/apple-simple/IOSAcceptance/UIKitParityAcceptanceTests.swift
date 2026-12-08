@@ -407,6 +407,7 @@ extension UIKitParityAcceptanceTests {
         let alternateLabels: [String]?
         let projectPath: String?
         let callParameters: RoutedCall?
+        let fence: String?
     }
 
     func testMountedRoutedCompletionKeys() async throws {
@@ -576,22 +577,10 @@ extension UIKitParityAcceptanceTests {
             var evidence: [String: Any] = ["language": language, "key": input == "\t" ? "Tab" : "Return",
                 "rust": rust, "typed": typed, "accepted": buffer.text, "selection": [end, end],
                 "screen": [frame.width, frame.height], "scroll": [scroll.x, scroll.y]]
-            if let call = fixture.callParameters {
-                let gate = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
-                func post(_ phase: String) async throws {
-                    var request = URLRequest(url: gate.appendingPathComponent(phase))
-                    request.httpMethod = "POST"
-                    let (_, response) = try await URLSession.shared.data(for: request)
-                    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
-                }
-                func waitForProvider(_ phase: String) async throws {
-                    for _ in 0..<120 {
-                        let (_, response) = try await URLSession.shared.data(from: gate.appendingPathComponent(phase))
-                        if (response as? HTTPURLResponse)?.statusCode == 204 { return }
-                        try await Task.sleep(for: .milliseconds(50))
-                    }
-                    throw EngineError(message: "The provider did not reach \(phase).")
-                }
+            let installedCall = fixture.fence.map { _ in
+                RoutedCall(first: "amount: int", second: "currency: str", typed: "1, ")
+            }
+            if let call = fixture.callParameters ?? installedCall {
                 let member = NSRange(location: fixture.anchor, length: fixture.label.utf16.count)
                 func select(_ range: NSRange) async throws {
                     XCTAssertTrue(buffer.selectSourceRange?(range, buffer.text) == true)
@@ -629,25 +618,42 @@ extension UIKitParityAcceptanceTests {
                 editor.insertText(call.typed)
                 let second = opening + call.typed
                 signatures.append(try await readCall(second, parameter: call.second))
-                try await post("signature-armed")
-                try await select(NSRange(location: fixture.anchor + opening.utf16.count, length: 0))
-                try mounted.command("editor.signature")
-                try await waitForProvider("signature-held")
-                try await select(NSRange(location: fixture.anchor + second.utf16.count, length: 0))
-                editor.insertText("2")
-                let changed = second + "2"
-                _ = try await readCall(changed, parameter: call.second)
-                try await post("signature")
-                try await waitForProvider("signature-returned")
-                try await Task.sleep(for: .milliseconds(180))
-                let current = mounted.view(UILabel.self) { $0.accessibilityIdentifier == "caret-parameter-hint" }
-                XCTAssertEqual(current?.accessibilityValue, call.second, "The late reply changed the highlighted argument.")
-                signatures.append(try await readCall(changed, parameter: call.second))
+                if fixture.callParameters != nil {
+                    let gate = try XCTUnwrap(environment["HICKORY_IOS_COMPLETION_GATE"].flatMap(URL.init(string:)))
+                    func post(_ phase: String) async throws {
+                        var request = URLRequest(url: gate.appendingPathComponent(phase))
+                        request.httpMethod = "POST"
+                        let (_, response) = try await URLSession.shared.data(for: request)
+                        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+                    }
+                    func waitForProvider(_ phase: String) async throws {
+                        for _ in 0..<120 {
+                            let (_, response) = try await URLSession.shared.data(from: gate.appendingPathComponent(phase))
+                            if (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        throw EngineError(message: "The provider did not reach \(phase).")
+                    }
+                    try await post("signature-armed")
+                    try await select(NSRange(location: fixture.anchor + opening.utf16.count, length: 0))
+                    try mounted.command("editor.signature")
+                    try await waitForProvider("signature-held")
+                    try await select(NSRange(location: fixture.anchor + second.utf16.count, length: 0))
+                    editor.insertText("2")
+                    let changed = second + "2"
+                    _ = try await readCall(changed, parameter: call.second)
+                    try await post("signature")
+                    try await waitForProvider("signature-returned")
+                    try await Task.sleep(for: .milliseconds(180))
+                    let current = mounted.view(UILabel.self) { $0.accessibilityIdentifier == "caret-parameter-hint" }
+                    XCTAssertEqual(current?.accessibilityValue, call.second, "The late reply changed the highlighted argument.")
+                    signatures.append(try await readCall(changed, parameter: call.second))
+                    evidence["staleSignatureRetired"] = true
+                }
                 for signature in signatures {
                     let bytes = try JSONSerialization.data(withJSONObject: signature, options: [.sortedKeys])
                     NSLog("HickoryUIKitParity routed-signature %@", String(decoding: bytes, as: UTF8.self))
                 }
-                evidence["staleSignatureRetired"] = true
             }
             let bytes = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
             NSLog("HickoryUIKitParity routed-completion %@", String(decoding: bytes, as: UTF8.self))
