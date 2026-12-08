@@ -32,9 +32,10 @@ const nativeNavigation = process.argv.includes("--native-navigation-only");
 const nativeQuickFix = process.argv.includes("--native-quick-fix-only");
 const nativeRename = process.argv.includes("--native-rename-only");
 const nativeLines = process.argv.includes("--native-lines-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename || nativeLines;
+const nativeInline = process.argv.includes("--native-inline-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation || nativeQuickFix || nativeRename || nativeLines || nativeInline;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename, nativeLines].filter(Boolean).length <= 1,
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation, nativeQuickFix, nativeRename, nativeLines, nativeInline].filter(Boolean).length <= 1,
   "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
@@ -46,6 +47,7 @@ const navigation = nativeNavigation ? await navigationFixture() : null;
 const quickFix = nativeQuickFix ? await quickFixFixture() : null;
 const rename = nativeRename ? await renameFixture() : null;
 const lines = nativeLines ? { path: "lines.py", source: "top = 1\r\nfirst = '🙂'\r\nsecond = 3\r\nbottom = 4" } : null;
+const inline = nativeInline ? await inlineReadingFixture() : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -518,6 +520,148 @@ async function renameFixture() {
   ];
   for (const file of files) await writeFile(join(workspace, file.path), file.source);
   return files;
+}
+
+async function inlineReadingFixture() {
+  await configurePythonProvider();
+  const source = [
+    "class Book:",
+    "    def checkout(self, amount: int) -> int:",
+    '        """Return the selected quantity."""',
+    "        return amount",
+    "",
+    "book = Book()",
+    "value: str = book.checkout(2)",
+    'print(book.checkout(1), ")")',
+    ...Array.from({ length: 85 }, (_, index) => "# Retained row " + index),
+    "def footer():",
+    "    return book",
+    "",
+  ].join("\n");
+  const path = "reading.py";
+  await writeFile(join(workspace, path), source);
+  return { path, source };
+}
+
+function nativeInlayPixels() {
+  // Read only the disposable editor's source rows. Excluding the name,
+  // toolbar and first text rows avoids caret blink during comparison.
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+    $window = Get-Process -Id ${app.pid}
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
+    $editor = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
+    if (!$editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
+    $bounds = $editor.Current.BoundingRectangle
+    $size = [System.Drawing.Size]::new([int]($bounds.Width - 36), 170)
+    if ($bounds.Height -lt 230 -or $size.Width -lt 180) { throw 'The editor cannot fit the inlay witness.' }
+    $bitmap = [System.Drawing.Bitmap]::new($size.Width, $size.Height)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $bytes = [IO.MemoryStream]::new()
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+      $graphics.CopyFromScreen([int]$bounds.X + 16, [int]$bounds.Y + 58, 0, 0, $size)
+      $bitmap.Save($bytes, [System.Drawing.Imaging.ImageFormat]::Png)
+      [BitConverter]::ToString($sha256.ComputeHash($bytes.ToArray()))
+    } finally {
+      $sha256.Dispose()
+      $bytes.Dispose()
+      $graphics.Dispose()
+      $bitmap.Dispose()
+    }
+  `], { encoding: "utf8", timeout: 12000, windowsHide: true }).trim();
+}
+
+async function verifyNativeInlineReading(page, tree, { path, source }) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  const minimap = page.getByRole("navigation", { name: "Document minimap" });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const trace = window.winInline = { colors: [], hints: [], diagnostics: [], hover: [] };
+    for (const [name, kind] of [
+      ["presentSemanticColors", "colors"], ["presentInlayHints", "hints"],
+      ["presentDiagnostics", "diagnostics"], ["presentSourceHover", "hover"],
+    ]) {
+      const paint = bridge[name].bind(bridge);
+      bridge[name] = (id, revision, ...payload) => {
+        trace[kind].push({ id, revision, payload });
+        return paint(id, revision, ...payload);
+      };
+    }
+  });
+  await tree.getByTitle(path, { exact: true }).click();
+  await expect(page.getByRole("tab").filter({ hasText: path })).toHaveAttribute("aria-selected", "true");
+  await expect(pane).toBeVisible();
+  const mounted = await eventually(async () => {
+    const reading = await trace();
+    const opened = reading.opens.findLast(row => row.text === source);
+    return opened && reading.views.findLast(row => row.id === opened.id);
+  }, "native inline source viewport");
+  const { id, revision } = mounted;
+  const bounds = await pane.boundingBox();
+  const view = async () => (await trace()).views.findLast(row => row.id === id && row.revision === revision);
+  const observe = (kind, accepts) => eventually(async () => {
+    const rows = await page.evaluate(kind => window.winInline[kind], kind);
+    return rows.findLast(row => row.id === id && row.revision === revision && accepts(row.payload));
+  }, kind + " for the exact native source");
+  const colors = await observe("colors", ([ranges]) => ranges.some(([from, to]) => from === 6 && to === 10));
+  const diagnostics = await observe("diagnostics", ([rows]) => rows.some(row =>
+    row.message.includes("int") && row.message.includes("str") && row.from >= source.indexOf("value:")));
+  const hasHints = ([hints]) => hints.some(row => row.label.includes(": Book")) &&
+    hints.some(row => row.label.includes("amount="));
+  const hints = await observe("hints", hasHints);
+  assert.equal(await revealNativeCaret(page, id, revision, 0), true);
+  const shown = nativeInlayPixels();
+  async function toggleHints(enabled) {
+    await page.locator("nav").getByText("Edit", { exact: true }).click();
+    const toggle = page.getByRole("checkbox", { name: "Show inlay hints" });
+    await toggle.setChecked(enabled);
+    await page.keyboard.press("Escape");
+    await expect(toggle).toBeHidden();
+    await expect.poll(async () => {
+      const rows = await page.evaluate(() => window.winInline.hints);
+      return rows.findLast(row => row.id === id && row.revision === revision)?.payload[0].length > 0;
+    }).toBe(enabled);
+  }
+  await toggleHints(false);
+  await expect.poll(nativeInlayPixels, { timeout: 10000 }).not.toBe(shown);
+  await toggleHints(true);
+  await expect.poll(nativeInlayPixels, { timeout: 10000 }).toBe(shown);
+
+  const opener = source.indexOf("print(") + "print".length;
+  assert.equal(await revealNativeCaret(page, id, revision, opener), true);
+  const delimiter = await eventually(async () => (await trace()).packets.findLast(row => row.id === id &&
+    row.revision === revision && row.data.delimiters?.some(([from]) => from === opener)), "native delimiter pair");
+  assert.deepEqual(delimiter.data.delimiters, [[opener, opener + 1, 1],
+    [source.indexOf("\n", opener) - 1, source.indexOf("\n", opener), 1]]);
+  const caret = source.indexOf("book.checkout") + "book.".length + 2;
+  assert.equal(await revealNativeCaret(page, id, revision, caret), true);
+  sendNativeKeys("+{F1}", { focusEditor: false });
+  const hover = await observe("hover", ([, text]) => text.includes("checkout") && text.includes("Return the selected quantity."));
+  await expect.poll(async () => (await view()).caret).toBe(caret);
+  const lastDeclaration = source.slice(0, source.indexOf("def footer")).split("\n").length - 1;
+  await expect.poll(async () => (await minimap.getAttribute("data-landmarks")).split(",").map(Number))
+    .toContain(lastDeclaration);
+  await minimap.press("End");
+  await expect.poll(async () => (await view()).lastVisible).toBeGreaterThanOrEqual(lastDeclaration);
+  assert.ok((await view()).firstVisible > 0);
+  assert.equal((await view()).caret, caret);
+  await minimap.press("Home");
+  await expect.poll(async () => (await view()).firstVisible).toBe(0);
+  assert.equal((await view()).caret, caret);
+  assert.deepEqual(await pane.boundingBox(), bounds);
+  assert.deepEqual((await trace()).edits, []);
+  assert.ok((await readFile(join(workspace, path))).equals(Buffer.from(source)));
+  console.log("WinForms native inline reading receipt", JSON.stringify({
+    book: colors.payload[0].find(([from, to]) => from === 6 && to === 10),
+    hints: hints.payload[0], diagnostics: diagnostics.payload[0], delimiters: delimiter.data.delimiters,
+    hover: hover.payload[1], caret, lastDeclaration, bounds, inlayPixelsRestored: true,
+  }));
 }
 
 async function verifyNativeLines(page, tree, { path, source }) {
@@ -1224,6 +1368,8 @@ try {
     await verifyNativeRename(page, tree, rename);
   } else if (lines) {
     await verifyNativeLines(page, tree, lines);
+  } else if (inline) {
+    await verifyNativeInlineReading(page, tree, inline);
   } else if (contributor) {
     const requests = [];
     try {
@@ -1266,7 +1412,7 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed || navigation || quickFix || rename || lines) {
+  if (contributor || routed || navigation || quickFix || rename || lines || inline) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
     { message: "The editor replay should leave a clean workspace." }).toBe(true);
