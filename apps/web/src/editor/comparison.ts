@@ -5,11 +5,15 @@ import { accessibleGutterActions } from "./gutterActions";
 // Historical bytes are decorations, never part of saved text or LSP positions.
 import { RangeSet, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, GutterMarker, gutter, keymap, showTooltip, type Tooltip, type DecorationSet } from "@codemirror/view";
-import { matchedLines, splitLines } from "../lib/merge";
+import { matchedLines } from "../lib/merge";
+import { authoredChanges, authoredOffset, authoredSource, editorOffset } from "../simple/SourceText";
 
 export interface Change { from: number; to: number; removed: string }
+function comparisonLines(source: string): string[] {
+  return source.match(/[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$/g) ?? [];
+}
 export function comparisonChanges(base: string, current: string): Change[] {
-  const a = splitLines(base), b = splitLines(current);
+  const a = comparisonLines(base), b = comparisonLines(current);
   const matches = [...matchedLines(a, b), [a.length, b.length]];
   const offsets = [0];
   b.forEach(line => offsets.push(offsets[offsets.length - 1] + line.length));
@@ -33,7 +37,7 @@ class Removed extends GutterMarker {
     button.type = "button";
     button.className = "comparison-deletion";
     button.textContent = "−";
-    const count = splitLines(this.text).length;
+    const count = comparisonLines(this.text).length;
     button.setAttribute("aria-label", `Show ${count} removed ${count === 1 ? "line" : "lines"}`);
     button.dataset.tip = button.getAttribute("aria-label")!;
     button.onclick = () => showRemoved(view, this.at, this.text);
@@ -43,7 +47,9 @@ class Removed extends GutterMarker {
 const removedPreview = StateField.define<{ removed: RemovedCapture; tooltip: Tooltip } | null>({
   create: () => null,
   update(value, tr) {
-    if (tr.docChanged || tr.selection || tr.startState.readOnly !== tr.state.readOnly || tr.effects.some(effect => effect.is(setComparison))) value = null;
+    if (tr.docChanged || tr.selection || tr.startState.readOnly !== tr.state.readOnly ||
+        (tr.effects.length > 0 && (tr.effects.some(effect => effect.is(setComparison)) ||
+          authoredSource(tr.startState) !== authoredSource(tr.state)))) value = null;
     for (const effect of tr.effects) if (effect.is(openRemoved)) {
       const removed = effect.value;
       const current = tr.state.field(comparisonField, false)?.comparison;
@@ -69,13 +75,14 @@ const removedPreview = StateField.define<{ removed: RemovedCapture; tooltip: Too
   },
   provide: field => showTooltip.from(field, value => value?.tooltip ?? null),
 });
-function decorate(view: { doc: { toString(): string; lineAt(n: number): { from: number; to: number } } }, comparison: ComparisonState): DecorationSet {
+function decorate(state: EditorView["state"], comparison: ComparisonState): DecorationSet {
   if (comparison.base === null) return Decoration.none;
   const ranges = [];
-  for (const change of comparisonChanges(comparison.base, view.doc.toString())) {
-    let at = change.from;
-    while (at < change.to) {
-      const line = view.doc.lineAt(at);
+  for (const change of comparisonChanges(comparison.base, authoredSource(state))) {
+    let at = editorOffset(state, change.from);
+    const end = editorOffset(state, change.to);
+    while (at < end) {
+      const line = state.doc.lineAt(at);
       ranges.push(Decoration.line({ class: comparison.presentation === "old" ? "comparison-deleted" : "comparison-added" }).range(line.from));
       at = line.to + 1;
     }
@@ -87,7 +94,8 @@ export const comparisonField: StateField<{ comparison: ComparisonState; decorati
   update(value, tr) {
     let comparison = value.comparison;
     for (const effect of tr.effects) if (effect.is(setComparison)) comparison = effect.value;
-    if (!tr.docChanged && comparison === value.comparison) return value;
+    if (comparison === value.comparison && !tr.docChanged &&
+        (!tr.effects.length || authoredSource(tr.startState) === authoredSource(tr.state))) return value;
     return { comparison, decorations: decorate(tr.state, comparison) };
   },
   provide: field => [EditorView.decorations.from(field, value => value.decorations), removedPreview, accessibleGutterActions, comparisonActions(),
@@ -108,10 +116,11 @@ function removedMarks(view: EditorView): { text: string; at: number; line: numbe
   const comparison = view.state.field(comparisonField).comparison;
   if (comparison.base === null || (comparison.presentation && comparison.presentation !== "inline")) return [];
   const marks = new Map<number, { text: string; at: number }>();
-  for (const change of comparisonChanges(comparison.base, view.state.doc.toString())) {
+  for (const change of comparisonChanges(comparison.base, authoredSource(view.state))) {
     if (!change.removed) continue;
-    const line = view.state.doc.lineAt(change.from).from, previous = marks.get(line);
-    marks.set(line, { text: (previous?.text ?? "") + change.removed, at: previous?.at ?? change.from });
+    const at = editorOffset(view.state, change.from);
+    const line = view.state.doc.lineAt(at).from, previous = marks.get(line);
+    marks.set(line, { text: (previous?.text ?? "") + change.removed, at: previous?.at ?? at });
   }
   const folded = foldedRanges(view.state);
   return [...marks].flatMap(([line, mark]) => {
@@ -133,9 +142,16 @@ function closeRemoved(view: EditorView): UiOutcome {
 function restoreRemoved(view: EditorView, captured: RemovedCapture, actor?: UiActor): UiOutcome {
   const current = view.state.field(removedPreview)?.removed, comparison = view.state.field(comparisonField).comparison;
   if (!view.dom.isConnected || view.state.readOnly || !captured.canRestore || !comparison.editable || current !== captured || view.state.doc !== captured.source || comparison.base !== captured.base) return { status: "unavailable", reason: "Removed source changed, closed or is read-only; reopen the current preview before restoring" };
-  const before = view.state.doc.toString(), expected = before.slice(0, captured.at) + captured.text + before.slice(captured.at);
-  view.dispatch({ changes: { from: captured.at, insert: captured.text }, userEvent: actor?.kind === "agent" ? "input.uiAgentRestore" : "input.restore" });
-  if (view.state.doc.toString() !== expected) return { status: "unavailable", reason: "The source owner refused or transformed the restore; inspect current source before retrying" };
+  const before = authoredSource(view.state), at = authoredOffset(view.state, captured.at);
+  const expected = before.slice(0, at) + captured.text + before.slice(at);
+  let restore;
+  try {
+    restore = authoredChanges(view.state, [{ from: at, to: at, insert: captured.text }]);
+  } catch (error) {
+    return { status: "unavailable", reason: error instanceof Error ? error.message : "Historical source could not be restored" };
+  }
+  view.dispatch({ ...restore, userEvent: actor?.kind === "agent" ? "input.uiAgentRestore" : "input.restore" });
+  if (authoredSource(view.state) !== expected) return { status: "unavailable", reason: "The source owner refused or transformed the restore; inspect current source before retrying" };
   return { status: "completed", value: { source_changed: true, saved: false, verified: false, historical_bytes_restored: true } };
 }
 function comparisonActions(): Extension {
@@ -148,7 +164,7 @@ function comparisonActions(): Extension {
       execute: async (view, args) => {
         const marks = removedMarks(view), first = Number(args.first), count = Number(args.count);
         if (first > marks.length) return { status: "unavailable", reason: "Marker page is outside the current comparison" };
-        return { status: "completed", value: { markers: marks.slice(first, first + count).map(mark => ({ position: mark.at, line: view.state.doc.lineAt(mark.line).number, removed_lines: splitLines(mark.text).length, can_restore: mark.canRestore })), total: marks.length, next: first + count < marks.length ? first + count : null, coordinate_unit: "UTF-16 code units", historical_text_disclosed: false } };
+        return { status: "completed", value: { markers: marks.slice(first, first + count).map(mark => ({ position: mark.at, line: view.state.doc.lineAt(mark.line).number, removed_lines: comparisonLines(mark.text).length, can_restore: mark.canRestore })), total: marks.length, next: first + count < marks.length ? first + count : null, coordinate_unit: "UTF-16 code units", historical_text_disclosed: false } };
       } }),
     editorLanguageActions.of({ id: "comparison:open", label: "Open comparison removed-line preview", visible: inline,
       parameters: { position: number }, enabled: () => true, execute: async (view, args) => showRemoved(view, Number(args.position)) }),

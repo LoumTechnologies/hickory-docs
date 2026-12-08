@@ -5,9 +5,12 @@ import { isDebuggable } from "../debug/languages";
 import { DebugLaunchRail, DebugLaunchAction } from "../debug/DebugRail";
 import { RightRail } from "../editor/RightRail";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { EditorState, Compartment } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorState, Compartment, Transaction } from "@codemirror/state";
+import { EditorView, drawSelection, keymap, rectangularSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { codeFolding, foldKeymap, indentOnInput } from "@codemirror/language";
+import { sourceDelimiterPairs } from "../simple/SmartEnter";
+import { authoredInsert, authoredReplacement, authoredSource, sourceText } from "../simple/SourceText";
 import { languageExtensions, languageFromPath } from "../editor/languages";
 import { completions } from "../lsp/completion";
 import { comparisonField, setComparison, type ComparisonState } from "../editor/comparison";
@@ -20,7 +23,7 @@ import { MarginActions } from "./MarginActions";
 export function CodeEditor({ path, item, base, presentation, editable, onChange, compact }: {
   path: string; item: ComparisonSource; base?: string; presentation?: ComparisonState["presentation"]; editable: boolean; onChange: (source: string, assisted?: boolean) => void; compact?: boolean;
 }) {
-  const {label,text:source} = item;
+  const { id, label, text: source } = item;
   const [mounted,setMounted] = useState<EditorView|null>(null);
   const host = useRef<HTMLDivElement>(null), view = useRef<EditorView | null>(null);
   useEditorActions(mounted, `comparison:${item.id}:${path}`);
@@ -31,24 +34,47 @@ export function CodeEditor({ path, item, base, presentation, editable, onChange,
   useEffect(() => {
     const language = languageFromPath(path);
     const editor = new EditorView({ parent: host.current!, state: EditorState.create({ doc: source, extensions: [
-      editorChrome("code"), history(), keymap.of([...defaultKeymap, ...historyKeymap]),
+      editorChrome("code"), sourceText(source), history(), drawSelection(),
+      EditorState.allowMultipleSelections.of(true), rectangularSelection(),
+      codeFolding(), indentOnInput(), sourceDelimiterPairs(() => path),
+      keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap]),
       ...(language ? languageExtensions(language) : []), comparisonField, completions({}),
       access.current.of([EditorState.readOnly.of(!editable), EditorView.editable.of(editable)]),
       EditorView.contentAttributes.of({ "aria-label": label }),
-      EditorView.updateListener.of(update => { if (update.docChanged && !synchronizing.current) changed.current(update.state.doc.toString(), update.transactions.some(transaction => transaction.isUserEvent("input.uiAgentSource"))); }),
+      EditorView.domEventHandlers({
+        paste(event, editor) {
+          const text = event.clipboardData?.getData("text/plain");
+          if (!text || editor.state.readOnly || editor.composing || editor.compositionStarted) return false;
+          event.preventDefault();
+          editor.dispatch(authoredInsert(editor.state, text));
+          return true;
+        },
+      }),
+      EditorView.updateListener.of(update => {
+        if (synchronizing.current) return;
+        const text = authoredSource(update.state);
+        if (text === authoredSource(update.startState)) return;
+        changed.current(text, update.transactions.some(transaction =>
+          transaction.isUserEvent("input.uiAgentSource") || transaction.isUserEvent("input.uiAgentRestore")));
+      }),
     ] }) });
     view.current = editor; setMounted(editor);
     return () => { editor.destroy(); view.current = null; };
-  }, [path, label]);
+  }, [id, path, label]);
   useEffect(() => {
     const editor = view.current; if (!editor) return;
     synchronizing.current = true;
     try {
-      editor.dispatch({ ...(editor.state.doc.toString() !== source ? { changes: { from: 0, to: editor.state.doc.length, insert: source } } : {}),
+      const replacement = authoredSource(editor.state) === source ? {} : {
+        ...authoredReplacement(editor.state, source),
+        annotations: Transaction.addToHistory.of(false),
+      };
+      editor.dispatch(replacement, {
         effects: [access.current.reconfigure([EditorState.readOnly.of(!editable), EditorView.editable.of(editable)]),
-          setComparison.of({ base: base ?? null, editable, presentation })] });
+          setComparison.of({ base: base ?? null, editable, presentation })],
+      });
     } finally { synchronizing.current = false; }
-  }, [source, base, editable, presentation]);
+  }, [id, path, label, source, base, editable, presentation]);
   useEffect(() => {
     if (!mounted || !item.location) return;
     const line = mounted.state.doc.line(Math.min(item.location.line + 1, mounted.state.doc.lines));
