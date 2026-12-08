@@ -1208,10 +1208,17 @@ function openRustRoom(buffer: Buffer, modules: RustRoomModules, current: () => b
 
 const activeRooms = new WeakMap<Buffer, ReturnType<typeof openRustRoom>>();
 
-import type { RustDiagram, RustEquation, RustTable, RustMark, RustRichItem, RustRichEntries, RustRichIndex, RustRichReply } from "./RustRichWorker";
+import type { PatchSourceHost } from "../elements/patch/Editor";
+import type { RustDiagram, RustEquation, RustPatch, RustTable, RustMark, RustRichItem, RustRichEntries, RustRichIndex, RustRichReply } from "./RustRichWorker";
 
 const RustMermaidPanel = lazy(() => import("../components/DiagramPanel").then(module => ({ default: module.DiagramPanel })));
 const RustGraphPanel = lazy(() => import("../components/graph/GraphEditorPanel"));
+const RustPatchPanel = lazy(async () => {
+  const { loadHickLang } = await import("../editor/hickLang");
+  await loadHickLang();
+  await import("../editor/rendered");
+  return { default: (await import("../elements/patch/Editor")).PatchEditor };
+});
 const RustCodeModelPanel = lazy(() => import("../elements/diagram/view").then(module => ({ default: module.CodeModelDiagram })));
 
 function RenderedRustDiagram({ span, buffer, surface, path, revision, source, opening }: {
@@ -1417,6 +1424,51 @@ function hasExactRustTable(entries: RustRichEntries, expected: RustTable) {
   return false;
 }
 
+function RenderedRustPatch({ patch, buffer, surface, close }: {
+  patch: RustPatch; buffer: Buffer; surface: RustSurface; close: () => void;
+}) {
+  const sourcePath = buffer.file.path;
+  const initialText = useRef(buffer.text.slice(patch.contentFrom, patch.contentTo));
+  const focusSource = useRef(close);
+  focusSource.current = close;
+  const host = useMemo<PatchSourceHost>(() => {
+    const owns = () => surface.input.isConnected && buffer.file.path === sourcePath && !buffer.resourceDeleted;
+    const writable = () => owns() && !buffer.readonly && !buffer.saving && !surface.input.readOnly && !surface.isComposing();
+    return {
+      patchId: patch.id,
+      read: () => ({ text: buffer.text, revision: buffer.sourceRevision }),
+      writable,
+      prepare(before, next) {
+        if (next === before.text) return () => writable() && buffer.sourceRevision === before.revision && buffer.text === before.text;
+        const envelope = richSourceChange(before.text, next);
+        const tearsCRLF = (text: string, at: number) => text[at - 1] === "\r" && text[at] === "\n";
+        let start = Math.min(beforeSplitScalar(before.text, envelope.prefix), beforeSplitScalar(next, envelope.prefix));
+        if (tearsCRLF(before.text, start) || tearsCRLF(next, start)) start--;
+        let end = envelope.oldEnd;
+        const nextEnd = end + envelope.delta;
+        if (beforeSplitScalar(before.text, end) !== end || beforeSplitScalar(next, nextEnd) !== nextEnd ||
+            tearsCRLF(before.text, end) || tearsCRLF(next, nextEnd)) end++;
+        const change = { at: start, removed: before.text.slice(start, end), inserted: next.slice(start, end + envelope.delta) };
+        return () => writable() && buffer.sourceRevision === before.revision && buffer.text === before.text &&
+          surface.replaceMatches([change]);
+      },
+      reveal() {
+        const revision = buffer.sourceRevision;
+        void import("../editor/hickDoc").then(({ parseHickDoc }) => {
+          if (!owns() || buffer.sourceRevision !== revision) return;
+          const matching = parseHickDoc(buffer.text).blocks.find(block => block.name === "patch" && block.attrs.id === patch.id);
+          if (matching) surface.selectRange({ start: matching.from, end: matching.to });
+          focusSource.current();
+        });
+      },
+    };
+  }, [buffer, patch.id, sourcePath, surface]);
+  return <Suspense fallback={<p role="status">Loading patch…</p>}>
+    <RustPatchPanel slot={{ at: patch.from, text: initialText.current }}
+      cx={{ view: null, docId: buffer.file.doc_id, path: sourcePath }} host={host} />
+  </Suspense>;
+}
+
 type RustDiagnosticAction = {
   kind: "diagnostics";
   from: number;
@@ -1445,6 +1497,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
     marks: { span: RustMark; rect: NonNullable<EquationRect> }[] }>();
   const [panel, setPanel] = useState<{ anchor: number; selected?: number; revision: number }>();
   const [table, setTable] = useState<OpenRustTable>();
+  const [patch, setPatch] = useState<{ item: RustPatch; line: number; y: number; path: string }>();
   useEffect(() => {
     if (!/\.(md|markdown)$/i.test(path)) return;
     let retired = false;
@@ -1481,7 +1534,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
     const current = reading?.path === path ? reading : undefined;
     const stale = current != null && current.revision !== sourceRevision;
     const change = stale ? richSourceChange(current.source, text) : undefined;
-    if (!table && !diagnostics.size && !comparisons.size && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) {
+    if (!table && !patch && !diagnostics.size && !comparisons.size && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) {
       setViewportRows(undefined);
       return;
     }
@@ -1563,22 +1616,27 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
       for (const event of events) surface.input.removeEventListener(event, onViewport);
       forgetPresence?.();
     };
-  }, [reading, path, sourceRevision, surface, table?.item.from, diagnostics, comparisons, text]);
+  }, [reading, path, sourceRevision, surface, table?.item.from, patch?.item.from, diagnostics, comparisons, text]);
   const layout = viewportRows?.revision === sourceRevision && viewportRows.path === path ? viewportRows : undefined;
   const rows = layout?.rows ?? [];
   const exactIndex = reading?.revision === table?.revision && reading?.path === table?.path && !reading?.opening
     ? reading : undefined;
   const tableMode: RustTableMode = !table?.opening ? "exact" : !exactIndex ? "opening"
     : hasExactRustTable(exactIndex.items, table.item) ? "exact" : "changed";
-  if (!layout?.visible.length && !layout?.marks.length && !table) return null;
-  const close = () => { setPanel(undefined); setTable(undefined); surface.input.focus({ preventScroll: true }); };
+  if (!layout?.visible.length && !layout?.marks.length && !table && !patch) return null;
+  const close = () => { setPanel(undefined); setTable(undefined); setPatch(undefined); surface.input.focus({ preventScroll: true }); };
   const openTable = (item: RustTable, row: { line: number; y: number }) => {
     setPanel(undefined);
     setTable({ item, line: row.line, y: row.y, text: text.slice(item.from, item.to), revision: sourceRevision,
       source: text, path, opening: layout?.opening === true });
   };
+  const openPatch = (item: RustPatch, row: { line: number; y: number }) => {
+    if (layout?.opening || buffer.sourceRevision !== sourceRevision || buffer.file.path !== path) return;
+    setPanel(undefined);
+    setPatch({ item, line: row.line, y: row.y, path });
+  };
   return <div className="simple-rust-equation-rail" onKeyDown={event => {
-    if (event.key === "Escape" && (panel || table)) { event.stopPropagation(); close(); }
+    if (event.key === "Escape" && !event.defaultPrevented && (panel || table || patch)) { event.stopPropagation(); close(); }
   }}>
     {layout?.marks.map(({ span, rect }) =>
       <span key={span.from} aria-hidden="true" className="simple-rust-mark" data-style={span.style}
@@ -1591,6 +1649,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
       const span = row.items.find(item => item.kind !== "diagnostics" && item.kind !== "comparison" && item.from === open?.selected);
       const multiple = row.items.length > 1;
       const diagnostic = row.items.find(item => item.kind === "diagnostics");
+      const patchOpen = row.items.some(item => item.kind === "patch" && item.id === patch?.item.id);
       const diagnosticOpen = diagnostic !== undefined && diagnostic.from === openDiagnosticOffset;
       const comparison = row.items.some(item => item.kind === "comparison");
       const label = multiple
@@ -1599,22 +1658,25 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
       const activateDiagnostics = (trigger: HTMLButtonElement, action: RustDiagnosticAction, focus: boolean) => {
         setPanel(undefined);
         setTable(undefined);
+        setPatch(undefined);
         openDiagnostics(trigger, action, focus);
       };
       return <div className="simple-rust-equation-row" key={first.from} style={{ top: row.y }}>
-        <button type="button" aria-expanded={!!open || table?.line === row.line || diagnosticOpen || (comparison && activeComparisonLine === row.line)}
+        <button type="button" aria-expanded={!!open || table?.line === row.line || patchOpen || diagnosticOpen || (comparison && activeComparisonLine === row.line)}
           style={{color: !multiple && first.kind === "comparison" ? first.action.tone : undefined}}
           aria-label={!multiple && first.kind === "comparison" ? first.action.label : `${label} on line ${row.line + 1}`}
-          onPointerDown={event => { if (diagnostic || comparison) event.preventDefault(); }}
+          onPointerDown={event => { if (diagnostic || comparison || first.kind === "patch") event.preventDefault(); }}
           onClick={event => {
-            if (open || table?.line === row.line) { close(); return; }
+            if (open || table?.line === row.line || patchOpen) { close(); return; }
             setTable(undefined);
+            setPatch(undefined);
             if (diagnostic && (!multiple || diagnosticOpen)) activateDiagnostics(event.currentTarget, diagnostic, event.detail === 0);
             else if (!multiple && first.kind === "comparison") first.action.run(event.currentTarget, event.detail === 0);
             else if (!multiple && first.kind === "table") openTable(first, row);
+            else if (!multiple && first.kind === "patch") openPatch(first, row);
             else setPanel({ anchor: first.from, selected: multiple ? undefined : first.from, revision: sourceRevision });
           }}>
-          {multiple ? "⋯" : first.kind === "comparison" ? first.action.glyph : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : first.kind === "diagnostics" ? "!" : "∑"}
+          {multiple ? "⋯" : first.kind === "comparison" ? first.action.glyph : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : first.kind === "patch" ? "±" : first.kind === "diagnostics" ? "!" : "∑"}
         </button>
         {open && <div className={span?.kind === "diagram" ? "simple-rust-equation-popover simple-rust-table-popover" : "simple-rust-equation-popover"}
           role="dialog" aria-label={multiple ? label : first.kind === "diagram" ? "Diagram preview" : "Equations"}
@@ -1633,9 +1695,10 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
                   if (trigger) item.action.run(trigger, event.detail === 0);
                   setPanel(undefined);
                 } else if (item.kind === "table") openTable(item, row);
+                else if (item.kind === "patch") openPatch(item, row);
                 else setPanel({ ...open, selected: item.from });
               }}>
-              {item.kind === "comparison" ? item.action.glyph : item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : item.kind === "diagnostics" ? "!" : "∑"}</button>)}</div>}
+              {item.kind === "comparison" ? item.action.glyph : item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : item.kind === "patch" ? "±" : item.kind === "diagnostics" ? "!" : "∑"}</button>)}</div>}
           {span?.kind === "diagram" && <>
             <RenderedRustDiagram key={`${sourceRevision}:${span.from}`} span={span} buffer={buffer} surface={surface}
               path={path} revision={sourceRevision} source={text} opening={layout?.opening === true} />
@@ -1655,6 +1718,14 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
         </div>}
       </div>;
     })}
+    {patch?.path === path && <div className="simple-rust-equation-row"
+      style={{ top: rows.find(row => row.line === patch.line)?.y ?? patch.y }}>
+      <div className="simple-rust-equation-popover simple-rust-table-popover" role="dialog" aria-label="Patch preview"
+        data-above={patch.y > surface.viewport.clientHeight / 2}>
+        <button type="button" aria-label="Close patch preview" onClick={close}>×</button>
+        <RenderedRustPatch key={patch.item.id} patch={patch.item} buffer={buffer} surface={surface} close={close} />
+      </div>
+    </div>}
     {table && <div className="simple-rust-equation-row" style={{ top: rows.find(row => row.line === table.line)?.y ?? table.y }}>
       <RustTablePopover buffer={buffer} surface={surface} table={table} mode={tableMode} update={setTable} close={close} />
     </div>}

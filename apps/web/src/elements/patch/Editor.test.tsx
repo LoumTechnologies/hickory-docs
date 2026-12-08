@@ -134,3 +134,25 @@ it("reconstructs mixed draft line endings from the regenerated patch", async () 
   expect(output).toBe("new\r\nsecond\nthird\n");
   expect(authoredSource(inner().state)).toBe(output);
 });
+
+it("keeps a native patch draft when the source revision changes with identical bytes", async () => {
+  let revision = 0;
+  const prepare = vi.fn(() => () => true);
+  const host = {
+    patchId: "change",
+    read: () => ({ text: source, revision }),
+    writable: () => true,
+    prepare,
+    reveal: vi.fn(),
+  };
+  const ui = render(<PatchEditor slot={{ at: 0, text: "" }} cx={{ path: "project.md", view: null }} host={host} />);
+  const pane = await screen.findByLabelText("After this patch");
+  act(() => {
+    EditorView.findFromDOM(pane)!.dispatch({ changes: { from: 0, to: 3, insert: "draft" } });
+  });
+  revision++;
+  expect((await screen.findByRole("alert")).textContent).toContain("changed elsewhere");
+  expect(EditorView.findFromDOM(pane)!.state.doc.toString()).toBe("draft\n");
+  expect(ui.getByText("app.py · Unsaved draft")).toBeTruthy();
+  expect(prepare).not.toHaveBeenCalled();
+});

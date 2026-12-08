@@ -2757,7 +2757,19 @@ try {
           value = { height, opened: await editor("sample.txt").innerText() }; break;
         }
         case "patch-editing": {
-          await page.getByRole("button", { name: "Render embedded content", exact: true }).click();
+          const native = page.locator("textarea.rust-editor-field").and(page.getByRole("textbox", { name: request.path, exact: true }));
+          const nativeReading = () => native.evaluate(node => {
+            const viewport = node.closest(".rust-editor");
+            const rect = viewport.getBoundingClientRect();
+            return { start: node.selectionStart, end: node.selectionEnd, width: rect.width, height: rect.height, scroll: viewport.scrollTop };
+          });
+          let beforePreview;
+          if (request.rust) {
+            await page.locator("[aria-label=Files]").getByTitle(request.path, { exact: true }).click();
+            await native.waitFor();
+            beforePreview = await nativeReading();
+            await page.getByRole("button", { name: /^Preview patch on line / }).click();
+          } else await page.getByRole("button", { name: "Render embedded content", exact: true }).click();
           const expected = "# 🐝 stable\nrender\n";
           const paired = "# 🐝 stable\nrender()\n";
           const pasted = "# 🐝 stable\nrender(1,\r\n   2,\n   3)\n";
@@ -2770,6 +2782,7 @@ try {
           await expect(original).toHaveAttribute("contenteditable", "false");
           const instance = await draft.elementHandle();
           const options = patch.locator('summary[aria-label="Patch options"]');
+          if (request.rust) expect(await nativeReading()).toEqual(beforePreview);
           const state = () => draft.evaluate(async node => {
             const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
             const { authoredSource, authoredSelection } = await import("/src/simple/SourceText.ts");
@@ -2797,7 +2810,16 @@ try {
           await options.click();
           await expect(patch.getByText("x.py · Up to date", { exact: true })).toBeVisible();
           const outer = editor(request.path);
-          const built = await outer.evaluate(async (node, path) => {
+          const construct = async () => request.rust ? page.evaluate(async path => {
+            const { api } = await import("/src/api/client.ts");
+            const { materializeProject } = await import("/src/editor/hickLang.ts");
+            const { tree } = await api.files();
+            const document = tree.find(entry => entry.path === path);
+            if (!document?.doc_id) throw Error("The saved patch document could not be found in Files.");
+            const { source } = await api.doc(document.doc_id);
+            const file = materializeProject(path, { [path]: source }).new.find(entry => entry.path === "x.py");
+            return new TextDecoder().decode(new Uint8Array(file.bytes));
+          }, request.path) : outer.evaluate(async (node, path) => {
             const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
             const { authoredSource } = await import("/src/simple/SourceText.ts");
             const { materializeProject } = await import("/src/editor/hickLang.ts");
@@ -2805,7 +2827,7 @@ try {
             const file = materializeProject(path, { [path]: source }).new.find(entry => entry.path === "x.py");
             return new TextDecoder().decode(new Uint8Array(file.bytes));
           }, request.path);
-          expect(built).toBe(pasted);
+          if (!request.rust) expect(await construct()).toBe(pasted);
           await options.click();
           await draft.focus();
           await expect.poll(state).toEqual({ source: pasted, selection: [{ anchor: pastedCaret, head: pastedCaret }], focus: true });
@@ -2816,7 +2838,17 @@ try {
           expect(await draft.evaluate((node, mounted) => node === mounted, instance)).toBe(true);
           await expect(original.getByText("renderOld", { exact: true })).toBeVisible();
           await expect(patch.getByRole("alert")).toHaveCount(0);
-          value = { input: expected, paired, caret, pasted, pastedCaret, constructed: built };
+          if (request.rust) {
+            await options.click();
+            await expect(patch.getByText("x.py · Up to date", { exact: true })).toBeVisible();
+            await page.getByRole("button", { name: "Close patch preview", exact: true }).click();
+            await expect(native).toBeFocused();
+            expect(await nativeReading()).toEqual(beforePreview);
+            await menu("File", "Save");
+            await expect.poll(construct).toBe(pasted);
+          }
+          await expect.poll(construct).toBe(pasted);
+          value = { input: expected, paired, caret, pasted, pastedCaret, constructed: await construct() };
           break;
         }
         case "inline-feature-state": {

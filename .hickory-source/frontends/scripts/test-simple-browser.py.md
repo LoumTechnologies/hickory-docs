@@ -1785,13 +1785,21 @@ def element_authoring_acceptance(driver, folder):
     assert (folder / path).read_bytes() == source.encode()
 
 
-def patch_editing_acceptance(driver, folder):
+def patch_editing_acceptance(driver, folder, rust=False):
     path = "patch.md"
     original = (folder / path).read_bytes()
-    driver.act("open", path=path)
-    receipt = driver.act("patch-editing", path=path)
+    if rust:
+        driver.act("browser-surface", url=driver.url + "?source-editor=rust")
+    else:
+        driver.act("open", path=path)
+    receipt = driver.act("patch-editing", path=path, rust=rust)
     assert receipt["constructed"] == "# 🐝 stable\nrender(1,\r\n   2,\n   3)\n", receipt
-    assert (folder / path).read_bytes() == original, "The unsaved source document must stay off disk"
+    saved = (folder / path).read_bytes()
+    if rust:
+        assert b"+render(1,\r\n+   2,\n+   3)\n" in saved, saved
+        assert saved.endswith(b"\n# Neighbor stays\n"), saved
+    else:
+        assert saved == original, "The unsaved source document must stay off disk"
     print(json.dumps(receipt, ensure_ascii=False))
 
 
@@ -2288,7 +2296,7 @@ raise RuntimeError('wrong assistant fence')
             # The Simple Vite config also serves the main entry at / and
             # supplies the Rust editor archive used by the occurrence replay.
             vite_config = (["--config", "vite.config.ts", "--mode", "test"]
-                           if root_entry and not rust_occurrences else ["--config", "vite.simple.config.ts"])
+                           if root_entry and not rust_occurrences and "--rust-patch-editor" not in sys.argv else ["--config", "vite.simple.config.ts"])
             vite_env = {**environment, "HICKORY_API_ORIGIN": backend}
             serve = []
             if rust_room:
@@ -2452,7 +2460,7 @@ raise RuntimeError('wrong assistant fence')
                 element_authoring_acceptance(driver, folder)
                 print("Browser: source previews, gutter edits, two Undo steps, editor geometry and unchanged disk bytes passed")
             elif "--patch-editing-only" in sys.argv:
-                patch_editing_acceptance(driver, folder)
+                patch_editing_acceptance(driver, folder, rust="--rust-patch-editor" in sys.argv)
             elif "--inline-features-only" in sys.argv:
                 inline_features_acceptance(driver, folder)
                 print("Browser: real inline diagram, fenced syntax colors, heading fold and editable project patch passed")

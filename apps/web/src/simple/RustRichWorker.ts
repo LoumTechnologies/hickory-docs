@@ -7,7 +7,8 @@ import { mathSpans, type MathSpan } from "../lib/math";
 export type RustEquation = MathSpan & { kind: "equation" };
 export type RustTable = { kind: "table"; from: number; to: number; contentFrom: number; markdown: boolean; attrs: Record<string, string> };
 export type RustDiagram = { kind: "diagram"; from: number; to: number; contentFrom: number; contentTo: number; renderer: string };
-export type RustRichItem = RustEquation | RustTable | RustDiagram;
+export type RustPatch = { kind: "patch"; id: string; from: number; to: number; contentFrom: number; contentTo: number };
+export type RustRichItem = RustEquation | RustTable | RustDiagram | RustPatch;
 export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] };
 type RustRichItems = { items: RustRichItem[]; marks: RustMark[] };
 export type RustRichEntries = {
@@ -84,7 +85,7 @@ async function proseParagraphs(source: string, excluded: [number, number][]): Pr
 }
 
 async function read(source: string, prose: boolean): Promise<{ index: RustRichItems; excluded: [number, number][] }> {
-  if (!/[|$`*_]|:(?:math|table|diagram)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
+  if (!/[|$`*_]|:(?:math|table|diagram|patch)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
     return { index: { items: [], marks: [] }, excluded: [] };
   }
   await loadHickLang();
@@ -115,6 +116,9 @@ async function read(source: string, prose: boolean): Promise<{ index: RustRichIt
     } else if (block.name === "diagram" && block.close) {
       spans.push({ kind: "diagram", from: block.from, to: block.to, contentFrom: block.contentFrom, contentTo: block.contentTo,
         renderer: block.attrs.renderer ?? "mermaid" });
+    } else if (block.name === "patch" && block.close && block.attrs.id) {
+      spans.push({ kind: "patch", id: block.attrs.id, from: block.from, to: block.to,
+        contentFrom: block.contentFrom, contentTo: block.contentTo });
     }
   }
   const markdownTables = source.includes("|") ? markdownTableBlocks(structure, source) : [];

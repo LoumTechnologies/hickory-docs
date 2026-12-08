@@ -6210,9 +6210,17 @@ and offset 19. Redo restores the pasted bytes and offset 33 in the same
 inner DOM editor. The scratch workspace file stays byte-identical on disk.
 
 Replay with `python3 scripts/test-simple-browser.py --patch-editing-only`.
-Add `--browser-root` for the main entry. The clipboard payload is a browser
-paste event. The Rust-backed outer editor's rich-content action is still
-needed for this scenario.
+Add `--browser-root` for the main entry. The clipboard payload is delivered
+by a browser paste event.
+
+The Rust-backed source editor opens the same comparison from the **Preview
+patch** gutter action. The outer editor retains its selection, viewport size
+and scroll position when the preview opens and focus returns on close. After
+Redo and an explicit **File → Save**, the saved document materializes the same
+mixed-ending `x.py`, and the neighboring Markdown heading stays intact. Add
+`--rust-patch-editor` to replay this path. The focused component test also
+changes the host's revision while keeping the source bytes identical. It
+checks that the stale draft remains visible without preparing a source write.
 
 
 ### Rust-backed Simple Browser completion

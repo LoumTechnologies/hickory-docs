@@ -20,19 +20,37 @@ function patchPaths(state: EvaluatedProject["local_states"][string]) {
   return changed.length ? changed : all;
 }
 
-type Props = { slot: RenderedSlot; cx: SlotContext };
+type PatchSnapshot = { text: string; revision: number };
+export type PatchSourceHost = {
+  patchId: string;
+  read: () => PatchSnapshot;
+  writable: () => boolean;
+  prepare: (before: PatchSnapshot, next: string) => () => boolean;
+  reveal: () => void;
+};
+type Props = {
+  slot: Pick<RenderedSlot, "at" | "text">;
+  cx: Pick<SlotContext, "view" | "docId" | "path" | "capturedProject">;
+  host?: PatchSourceHost;
+};
 export function PatchEditor(props: Props) {
-  const { cx } = props;
-  const owner = useMemo(() => crypto.randomUUID(), [cx.view, cx.docId, cx.path, cx.capturedProject?.entry, cx.capturedProject?.document]);
+  const { cx, host } = props;
+  const owner = useMemo(() => crypto.randomUUID(), [cx.view, cx.docId, cx.path, cx.capturedProject?.entry, cx.capturedProject?.document, host]);
   return <OwnedPatchEditor key={owner} {...props} />;
 }
-function OwnedPatchEditor({ slot, cx }: Props) {
+function OwnedPatchEditor({ slot, cx, host }: Props) {
   const callbacks = useMemo(() => crypto.randomUUID(), [cx.capturedProject?.editPatch, cx.capturedProject?.draftPending]);
   const currentCallbacks = useRef(callbacks); currentCallbacks.current = callbacks;
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const contextRevision = JSON.stringify([cx.capturedProject?.entry, cx.capturedProject?.sources, cx.capturedProject?.input]);
-  const [capture, setCapture] = useState<{ contextRevision: string; entry: string; sources: Record<string, string>; source: string; project: EvaluatedProject; id: string } | null>(null);
+  const read = () => host?.read() ?? (cx.view ? { text: authoredSource(cx.view.state), revision: 0 } : undefined);
+  const writable = () => host?.writable() ?? (!!cx.view && (!cx.view.state.readOnly || !!cx.capturedProject?.editPatch));
+  const current = (snapshot: PatchSnapshot) => {
+    const latest = read();
+    return latest?.text === snapshot.text && latest.revision === snapshot.revision;
+  };
+  const [capture, setCapture] = useState<{ contextRevision: string; entry: string; sources: Record<string, string>; source: string; snapshot: PatchSnapshot; project: EvaluatedProject; id: string } | null>(null);
   const [path, setPath] = useState("");
   const [side, setSide] = useState<"old" | "new">("new");
   const [draft, setDraft] = useState<ComparisonModel | null>(null);
@@ -46,34 +64,37 @@ function OwnedPatchEditor({ slot, cx }: Props) {
     const generation = ++loadGeneration.current;
     setError(""); setLoading(true);
     try {
-      if (!cx.view) throw new Error("Open the source editor to inspect this patch.");
-      const source = authoredSource(cx.view.state);
-      const at = authoredOffset(cx.view.state, slot.at);
+      const snapshot = read();
+      if (!snapshot) throw new Error("Open the source editor to inspect this patch.");
+      const source = snapshot.text;
+      const at = cx.view ? authoredOffset(cx.view.state, slot.at) : undefined;
       const context = cx.capturedProject ? { entry: cx.capturedProject.entry, sources: { ...cx.capturedProject.sources, [cx.capturedProject.document ?? cx.capturedProject.entry]: source } } : cx.docId && cx.docId !== "untitled"
         ? await request<{ entry: string; sources: Record<string, string> }>("POST", `/api/docs/${encodeURIComponent(cx.docId)}/project`, { source })
         : { entry: "project.md", sources: { "project.md": source } };
       const project = materializeProject(context.entry, context.sources, cx.capturedProject?.input);
-      const id = parseHickDoc(source).blocks.find(b => b.name === "patch" && b.from === at)?.attrs.id;
+      const id = parseHickDoc(source).blocks.find(block =>
+        block.name === "patch" && (host ? block.attrs.id === host.patchId : block.from === at))?.attrs.id;
       if (!id || !project.local_states[id]) throw new Error("Give this patch an explicit id before editing its constructed code.");
       const state = project.local_states[id];
       const paths = patchPaths(state);
       if (generation !== loadGeneration.current) return;
-      setCapture({ ...context, source, project, id, contextRevision }); setPath(previous => paths.includes(previous) ? previous : paths[0] ?? ""); setDraft(null); draftAssisted.current = false;
+      if (!current(snapshot)) throw new Error("The source changed while reading this patch. Reload the patch to try again.");
+      setCapture({ ...context, source, snapshot, project, id, contextRevision }); setPath(previous => paths.includes(previous) ? previous : paths[0] ?? ""); setDraft(null); draftAssisted.current = false;
     } catch (e) { if (generation === loadGeneration.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (generation === loadGeneration.current) setLoading(false); }
   };
-  useEffect(() => { void inspect(); return () => { loadGeneration.current++; }; }, [cx.view, cx.docId, cx.capturedProject?.sources, cx.capturedProject?.input]);
+  useEffect(() => { void inspect(); return () => { loadGeneration.current++; }; }, [cx.view, cx.docId, cx.capturedProject?.sources, cx.capturedProject?.input, host]);
   useEffect(() => {
-    if (capture && !draft && cx.view && authoredSource(cx.view.state) !== capture.source) void inspect();
+    if (capture && !draft && !current(capture.snapshot)) void inspect();
   }, [slot.text]);
   const save = async () => {
     setError("");
     setSaving(true);
     try {
-      if (!capture || !draft || !cx.view) return;
+      if (!capture || !draft) return;
       if (contextRevision !== capture.contextRevision) throw Error("The captured project changed. Reload this patch before saving its draft.");
-      if (cx.view.state.readOnly && !cx.capturedProject?.editPatch) throw new Error("This source is read-only. Fork it before editing.");
-      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
+      if (!writable()) throw new Error("This source is read-only. Fork it before editing.");
+      if (!current(capture.snapshot)) throw new Error("The document changed elsewhere. This draft is unsaved; reload the patch before editing further.");
       const state = capture.project.local_states[capture.id];
       const text = draft.sources.find(s => s.id === draft[side])!.text;
       const newEntries = state.new.map(e => e.path === path ? { ...e, bytes: [...new TextEncoder().encode(text)], origins: [] } : e);
@@ -94,7 +115,15 @@ function OwnedPatchEditor({ slot, cx }: Props) {
       } else sources = regenerateProjectPatch(capture.entry, capture.sources, input, capture.id, newEntries);
       const replacement = sources[cx.capturedProject?.document ?? capture.entry];
       const project = materializeProject(capture.entry, sources, input);
-      const transaction = authoredReplacement(cx.view.state, replacement);
+      const view = cx.view;
+      const transaction = view && authoredReplacement(view.state, replacement);
+      const write = host ? host.prepare(capture.snapshot, replacement) : () => {
+        if (!view || !transaction) return false;
+        view.dispatch({ ...transaction, ...(!cx.capturedProject?.editPatch ? {
+          userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch",
+        } : {}) });
+        return true;
+      };
       if (cx.capturedProject?.editPatch) {
         cx.capturedProject.editPatch(sources);
         cx.capturedProject.draftPending?.(capture.id, false);
@@ -106,18 +135,17 @@ function OwnedPatchEditor({ slot, cx }: Props) {
         await request("POST",`/api/docs/${encodeURIComponent(cx.docId)}/project/apply`,{baseline:capture.sources,documents:sources,expected:{entries}});
       }
       if (!mounted.current || currentCallbacks.current !== callbacks) return;
-      if (authoredSource(cx.view.state) !== capture.source) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
-      cx.view.dispatch({ ...transaction, ...(!cx.capturedProject?.editPatch ? {
-        userEvent: draftAssisted.current ? "input.uiAgentProjectPatch" : "input.project-patch",
-      } : {}) });
-      if (authoredSource(cx.view.state) !== replacement) throw new Error("The document did not accept the regenerated patch. The draft is unsaved.");
-      setCapture({ ...capture, sources, source: replacement, project });
+      if (!current(capture.snapshot)) throw new Error("The document changed during saving. This draft is unsaved; reload the patch.");
+      if (!write()) throw new Error("The document did not accept the regenerated patch. The draft is unsaved.");
+      const snapshot = read();
+      if (snapshot?.text !== replacement) throw new Error("The regenerated patch differs from the editor text. The draft is unsaved.");
+      setCapture({ ...capture, sources, source: replacement, snapshot, project });
       if (latestDraft.current === draft) { setDraft(null); draftAssisted.current = false; }
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (mounted.current) setSaving(false); }
   };
   useEffect(() => {
-    if (!draft || saving || error || !cx.view || (cx.view.state.readOnly && !cx.capturedProject?.editPatch)) return;
+    if (!draft || saving || error || !writable()) return;
     const timer = window.setTimeout(() => void save(), 400);
     return () => window.clearTimeout(timer);
   }, [draft, saving, capture, error]);
@@ -144,16 +172,19 @@ function OwnedPatchEditor({ slot, cx }: Props) {
     } catch { /* The explicit diagnostic below leaves binary source intact. */ }
   }
   const parent = `patch-editor:${useId()}`;
-  const revision = useUiRevision(() => [callbacks, contextRevision, cx.docId, cx.path, slot.at, slot.text, capture?.source, path, side, draft, saving, loading, error, cx.view?.state.doc.toString(), cx.view?.state.readOnly, cx.capturedProject?.activePatch]);
+  const revision = useUiRevision(() => [callbacks, contextRevision, cx.docId, cx.path, slot.at, slot.text, capture?.source, path, side, draft, saving, loading, error, read(), writable(), cx.capturedProject?.activePatch]);
   const selectSide = (next: "old" | "new") => { setSide(next); setDraft(null); };
   const selectPath = (next: string) => { setPath(next); setDraft(null); };
-  const editSource = () => { if (cx.view && !cx.view.state.readOnly) cx.view.dispatch({ effects: showBlockSource.of(slot.at) }); };
+  const editSource = () => {
+    if (host) host.reveal();
+    else if (cx.view && !cx.view.state.readOnly) cx.view.dispatch({ effects: showBlockSource.of(slot.at) });
+  };
   const reload = async () => { cx.capturedProject?.draftPending?.(capture?.id ?? "", false); await inspect(); };
   useUiReading("project patch editor status", { document: cx.path ?? null, patch: capture?.id ?? null, path, side, loading, saving, error: error || null,
-    unsaved_draft: !!draft, readonly: !!cx.view?.state.readOnly && !cx.capturedProject?.editPatch,
+    unsaved_draft: !!draft, readonly: !writable(),
     scope: "Current patch editor controls. Comparison panes own source reading/editing. Edits automatically check downstream patches; up-to-date does not attest execution." });
   useUiCommands([
-    ...(!loading && !capture && cx.view && !cx.view.state.readOnly ? [{ key: `${parent}:source`, command: { label: "Edit patch source", parent, subject: parent, parameters: {}, prerequisites: [],
+    ...(!loading && !capture && (host || (cx.view && !cx.view.state.readOnly)) ? [{ key: `${parent}:source`, command: { label: "Edit patch source", parent, subject: parent, parameters: {}, prerequisites: [],
       read: () => ({ revision: revision(), enabled: true }), execute: async () => { editSource(); return { status: "completed" as const, value: { source_view_requested: true, source_changed: false } }; } } }] : []),
     ...(error ? [{ key: `${parent}:reload`, command: { label: `Reload patch${draft ? " and discard draft" : ""}`, parent, subject: parent, parameters: {}, prerequisites: ["Discards this patch editor's unsaved comparison draft"],
       read: () => ({ revision: revision(), enabled: !saving && !loading }), execute: async () => { await reload(); return { status: "completed" as const, value: { inspection_requested: true, source_written: false, scope: "Inspect current patch status for the actual read outcome" } }; } } }] : []),
@@ -162,12 +193,12 @@ function OwnedPatchEditor({ slot, cx }: Props) {
     {loading && <p className="muted">Loading patch code…</p>}
     {!loading && !capture && <>
       <DiffView path="Project patch" diff={slot.text.replace(/^\r?\n/, "")} binary={false} staged={false} label="New · completed project; Old · scope input" />
-      {cx.view && !cx.view.state.readOnly && <button className="btn" onClick={editSource}>Edit patch source</button>}
+      {(host || (cx.view && !cx.view.state.readOnly)) && <button className="btn" onClick={editSource}>Edit patch source</button>}
     </>}
     {error && <p role="alert">{error}</p>}
     {capture && <>
-      {model ? <ComparisonEditor path={path} model={model} compact onChange={loading || contextRevision !== capture.contextRevision || (cx.view?.state.readOnly && !cx.capturedProject?.editPatch) ? undefined : (value, assisted) => { draftAssisted.current ||= !!assisted; setError(""); cx.capturedProject?.draftPending?.(capture.id, true); setDraft(value); }} options={<PatchOptions paths={patchPaths(capture.project.local_states[capture.id])} path={path} side={side} disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} allowSide={!cx.capturedProject?.editPatch} onPath={selectPath} onSide={selectSide} revision={revision}>
-      <p>{path} · {cx.view?.state.readOnly && !cx.capturedProject?.editPatch ? "read-only" : saving ? "Checking…" : draft ? "Unsaved draft" : "Up to date"}</p>
+      {model ? <ComparisonEditor path={path} model={model} compact onChange={loading || contextRevision !== capture.contextRevision || !writable() ? undefined : (value, assisted) => { draftAssisted.current ||= !!assisted; setError(""); cx.capturedProject?.draftPending?.(capture.id, true); setDraft(value); }} options={<PatchOptions paths={patchPaths(capture.project.local_states[capture.id])} path={path} side={side} disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} allowSide={!cx.capturedProject?.editPatch} onPath={selectPath} onSide={selectSide} revision={revision}>
+      <p>{path} · {!writable() ? "read-only" : saving ? "Checking…" : draft ? "Unsaved draft" : "Up to date"}</p>
       {!cx.capturedProject?.editPatch && <label>Editable side <select disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} title={!!draft ? "Save or discard the current patch draft before switching its target." : saving ? "A save is in progress." : loading ? "Wait for the current reading to load." : contextRevision !== capture.contextRevision ? "The patch context changed. Reload it first." : undefined} value={side} onChange={e => selectSide(e.target.value as "old" | "new")}><option value="new">New</option><option value="old">Old · authored predecessor</option></select></label>}
       <label>File <select disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} title={!!draft ? "Save or discard the current patch draft before switching its target." : saving ? "A save is in progress." : loading ? "Wait for the current reading to load." : contextRevision !== capture.contextRevision ? "The patch context changed. Reload it first." : undefined} value={path} onChange={e => selectPath(e.target.value)}>
         {patchPaths(capture.project.local_states[capture.id]).map(p => <option key={p}>{p}</option>)}
