@@ -44,7 +44,16 @@ function OwnedPatchEditor({ slot, cx, host }: Props) {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const contextRevision = JSON.stringify([cx.capturedProject?.entry, cx.capturedProject?.sources, cx.capturedProject?.input]);
-  const read = () => host?.read() ?? (cx.view ? { text: authoredSource(cx.view.state), revision: 0 } : undefined);
+  const authorRevision = useRef({ doc: cx.view?.state.doc, number: 0 });
+  const read = () => {
+    if (host) return host.read();
+    const state = cx.view?.state;
+    if (!state) return;
+    if (state.doc !== authorRevision.current.doc) {
+      authorRevision.current = { doc: state.doc, number: authorRevision.current.number + 1 };
+    }
+    return { text: authoredSource(state), revision: authorRevision.current.number };
+  };
   const writable = () => host?.writable() ?? (!!cx.view && (!cx.view.state.readOnly || !!cx.capturedProject?.editPatch));
   const current = (snapshot: PatchSnapshot) => {
     const latest = read();
@@ -57,6 +66,7 @@ function OwnedPatchEditor({ slot, cx, host }: Props) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [languageNotice, setLanguageNotice] = useState("");
   const draftAssisted = useRef(false);
   const latestDraft = useRef(draft); latestDraft.current = draft;
   const loadGeneration = useRef(0);
@@ -80,6 +90,7 @@ function OwnedPatchEditor({ slot, cx, host }: Props) {
       if (generation !== loadGeneration.current) return;
       if (!current(snapshot)) throw new Error("The source changed while reading this patch. Reload the patch to try again.");
       setCapture({ ...context, source, snapshot, project, id, contextRevision }); setPath(previous => paths.includes(previous) ? previous : paths[0] ?? ""); setDraft(null); draftAssisted.current = false;
+      setLanguageNotice("");
     } catch (e) { if (generation === loadGeneration.current) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (generation === loadGeneration.current) setLoading(false); }
   };
@@ -173,8 +184,8 @@ function OwnedPatchEditor({ slot, cx, host }: Props) {
   }
   const parent = `patch-editor:${useId()}`;
   const revision = useUiRevision(() => [callbacks, contextRevision, cx.docId, cx.path, slot.at, slot.text, capture?.source, path, side, draft, saving, loading, error, read(), writable(), cx.capturedProject?.activePatch]);
-  const selectSide = (next: "old" | "new") => { setSide(next); setDraft(null); };
-  const selectPath = (next: string) => { setPath(next); setDraft(null); };
+  const selectSide = (next: "old" | "new") => { setSide(next); setDraft(null); setLanguageNotice(""); };
+  const selectPath = (next: string) => { setPath(next); setDraft(null); setLanguageNotice(""); };
   const editSource = () => {
     if (host) host.reveal();
     else if (cx.view && !cx.view.state.readOnly) cx.view.dispatch({ effects: showBlockSource.of(slot.at) });
@@ -197,8 +208,13 @@ function OwnedPatchEditor({ slot, cx, host }: Props) {
     </>}
     {error && <p role="alert">{error}</p>}
     {capture && <>
-      {model ? <ComparisonEditor path={path} model={model} compact onChange={loading || contextRevision !== capture.contextRevision || !writable() ? undefined : (value, assisted) => { draftAssisted.current ||= !!assisted; setError(""); cx.capturedProject?.draftPending?.(capture.id, true); setDraft(value); }} options={<PatchOptions paths={patchPaths(capture.project.local_states[capture.id])} path={path} side={side} disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} allowSide={!cx.capturedProject?.editPatch} onPath={selectPath} onSide={selectSide} revision={revision}>
+      {model ? <ComparisonEditor path={path} model={model} compact patchLanguage={cx.capturedProject?.tools === false ? undefined : {
+        current: () => mounted.current && currentCallbacks.current === callbacks && !saving && !loading &&
+          contextRevision === capture.contextRevision && current(capture.snapshot) && writable(),
+        notice: setLanguageNotice,
+      }} onChange={loading || contextRevision !== capture.contextRevision || !writable() ? undefined : (value, assisted) => { draftAssisted.current ||= !!assisted; setError(""); cx.capturedProject?.draftPending?.(capture.id, true); setDraft(value); }} options={<PatchOptions paths={patchPaths(capture.project.local_states[capture.id])} path={path} side={side} disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} allowSide={!cx.capturedProject?.editPatch} onPath={selectPath} onSide={selectSide} revision={revision}>
       <p>{path} · {!writable() ? "read-only" : saving ? "Checking…" : draft ? "Unsaved draft" : "Up to date"}</p>
+      {languageNotice && <p role="status">{languageNotice}</p>}
       {!cx.capturedProject?.editPatch && <label>Editable side <select disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} title={!!draft ? "Save or discard the current patch draft before switching its target." : saving ? "A save is in progress." : loading ? "Wait for the current reading to load." : contextRevision !== capture.contextRevision ? "The patch context changed. Reload it first." : undefined} value={side} onChange={e => selectSide(e.target.value as "old" | "new")}><option value="new">New</option><option value="old">Old · authored predecessor</option></select></label>}
       <label>File <select disabled={!!draft || saving || loading || contextRevision !== capture.contextRevision} title={!!draft ? "Save or discard the current patch draft before switching its target." : saving ? "A save is in progress." : loading ? "Wait for the current reading to load." : contextRevision !== capture.contextRevision ? "The patch context changed. Reload it first." : undefined} value={path} onChange={e => selectPath(e.target.value)}>
         {patchPaths(capture.project.local_states[capture.id]).map(p => <option key={p}>{p}</option>)}

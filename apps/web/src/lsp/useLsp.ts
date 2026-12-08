@@ -72,8 +72,8 @@ export function resetWorkspaceLsp(): void {
  * virtual file.
  */
 export function useWorkspaceLsp(path: string, text: string, draftUri?: string): LspSession {
-  // Only the composer passes an explicit private URI. Other transient
-  // editors and views borrowing a workspace-owned session pass no path.
+  // The composer and editable patch sides may pass a private URI.
+  // Views borrowing a workspace-owned session pass no path.
   const enabled = path !== "" || draftUri !== undefined;
   const client = useMemo(() => enabled ? workspaceLspClient() : null, [enabled]);
   return useLspOver(client, path, text, "new", draftUri);

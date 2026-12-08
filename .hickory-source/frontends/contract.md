@@ -6328,6 +6328,29 @@ changes the host's revision while keeping the source bytes identical. It
 checks that the stale draft remains visible without preparing a source write.
 
 
+### Python completion in an editable browser patch side
+
+The editable patch side uses a private language session for the currently
+selected code. A completion returns to that comparison editor's draft
+transaction, where the patch's existing regeneration checks still apply.
+When regeneration supersedes an outstanding completion query, the editor
+can retry while the same draft, selection and owner are current.
+
+At `/` and `/simple.html`, genuine basedpyright offered `priceCents` after
+typing a period and narrowing with `pC`. Tab accepted
+`price = book.priceCents` at UTF-16 offset 171. Undo restored `pC` and
+offset 163, and Redo returned the completion and caret. A held successful
+resolution released after moving to offset 162 left the prefix and the
+moved caret intact. The read-only side still showed `price = 0`. Calling
+`checkout(` showed `amount: int`, and typing `1, ` highlighted
+`currency: str`. The mounted comparison editor retained its identity.
+The draft reconstructed the accepted Python text, while the saved
+`patch.md` stayed byte-identical and no `x.py` appeared on disk.
+
+Replay with `scripts/test-simple-browser.py --patch-provider-only`.
+Add `--browser-root` for the main browser entry point and
+`--rust-patch-editor` for the Rust-backed outer editor.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

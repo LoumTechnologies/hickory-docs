@@ -2863,6 +2863,59 @@ try {
           value = { height, opened: await editor("sample.txt").innerText() }; break;
         }
         case "patch-editing": {
+          const patchOpens = new Map(), completionTrace = [], patchErrors = [];
+          let holdCompletion = false, releasedCompletion;
+          if (request.providerSource) {
+            page.on("pageerror", error => patchErrors.push(error.stack));
+            page.on("console", message => {
+              if (message.type() !== "error" || !message.text().includes("EditorView.update")) return;
+              for (const value of message.args()) {
+                void value.evaluate(error => error?.stack).then(stack => { if (stack) patchErrors.push(stack); });
+              }
+            });
+            const decode = message => typeof message !== "string" && message[0] === 2
+              ? JSON.parse(message.subarray(1).toString()) : undefined;
+            await page.routeWebSocket(/.*/, route => {
+              const server = route.connectToServer();
+              const held = new Set(), requested = new Set();
+              route.onMessage(message => {
+                const frame = decode(message);
+                const document = frame?.params?.textDocument;
+                if (document?.uri.startsWith("hick-draft:///")) {
+                  if (frame.method === "textDocument/didOpen") patchOpens.set(document.uri, document.text);
+                  if (frame.method === "completionItem/resolve") {
+                    completionTrace.push({ resolve: frame.params.label, acceptance: !!frame.params.data?.hickory_context?.expected });
+                    if (holdCompletion && frame.params.data?.hickory_context?.expected) held.add(frame.id);
+                  }
+                  if (frame.method === "hick/completion" || frame.method === "textDocument/completion") {
+                    requested.add(frame.id);
+                    completionTrace.push({ position: frame.params.position, context: frame.params.context });
+                  }
+                }
+                server.send(message);
+              });
+              server.onMessage(message => {
+                const frame = decode(message);
+                if (frame && requested.delete(frame.id)) {
+                  completionTrace.push({ labels: (Array.isArray(frame.result) ? frame.result : frame.result?.items ?? [])
+                    .slice(0, 10).map(item => item.label), error: frame.error });
+                }
+                if (frame && held.delete(frame.id) && frame.result?.label === "priceCents") releasedCompletion = () => {
+                  route.send(message);
+                  return frame.result;
+                };
+                else route.send(message);
+              });
+            });
+            const url = new URL(request.url);
+            if (request.rust) {
+              url.searchParams.set("source-editor", "rust");
+              await observeRustEditor();
+            }
+            await page.goto(url.href);
+            if (request.rust) await page.waitForFunction(() => window.rustEditorInstantiated === true);
+            else await page.getByRole("button", { name: request.path, exact: true }).click();
+          }
           const native = page.locator("textarea.rust-editor-field").and(page.getByRole("textbox", { name: request.path, exact: true }));
           const nativeReading = () => native.evaluate(node => {
             const viewport = node.closest(".rust-editor");
@@ -2895,6 +2948,85 @@ try {
             const { state } = EditorView.findFromDOM(node);
             return { source: authoredSource(state), selection: authoredSelection(state), focus: node === node.getRootNode().activeElement };
           });
+          if (request.providerSource) {
+            const source = request.providerSource;
+            const before = (await state()).source;
+            expect(before).toBe(source);
+            await expect.poll(() => patchOpens.size).toBe(1);
+            const [uri, virtual] = [...patchOpens.entries()][0];
+            expect(uri).toMatch(/^hick-draft:\/\/\/[0-9a-f]{32}\.md$/);
+            expect(virtual).toContain(source);
+            expect(virtual).not.toContain("price = 0");
+            await draft.evaluate(async (node, caret) => {
+              const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+              const editor = EditorView.findFromDOM(node);
+              editor.focus();
+              editor.dispatch({ selection: { anchor: caret }, scrollIntoView: true });
+            }, source.lastIndexOf("price = book") + "price = book".length);
+            await page.keyboard.insertText(".");
+            const choice = page.getByRole("option", { name: /priceCents/ });
+            const selectedChoice = page.locator('.cm-tooltip-autocomplete:not(.cm-tooltip-autocomplete-disabled) [aria-selected="true"]').and(choice);
+
+            try { await expect(choice).toBeVisible(); }
+            catch (error) { throw new Error(error.message + "\nProvider trace: " + JSON.stringify(completionTrace) + "\nEditor: " + JSON.stringify(await state()), { cause: error }); }
+            await page.keyboard.insertText("pC");
+            const prefix = source.replace("price = book", "price = book.pC");
+            const prefixCaret = prefix.lastIndexOf("book.pC") + "book.pC".length;
+            await expect.poll(state).toEqual({ source: prefix, selection: [{ anchor: prefixCaret, head: prefixCaret }], focus: true });
+            await expect(selectedChoice).toBeVisible();
+            await page.keyboard.press("Tab");
+            const completed = source.replace("price = book", "price = book.priceCents");
+            const completedCaret = completed.lastIndexOf("book.priceCents") + "book.priceCents".length;
+            const accepted = { source: completed, selection: [{ anchor: completedCaret, head: completedCaret }], focus: true };
+            try { await expect.poll(state).toEqual(accepted); }
+            catch (error) { throw new Error(error.message + "\nProvider: " + JSON.stringify(completionTrace) + "\n" + patchErrors.join("\n"), { cause: error }); }
+            await draft.press(undo);
+            await expect.poll(state).toEqual({ source: prefix, selection: [{ anchor: prefixCaret, head: prefixCaret }], focus: true });
+            await draft.press(redo);
+            await expect.poll(state).toEqual(accepted);
+            const host = request.rust ? native : editor(request.path);
+            const readConstruction = () => host.evaluate(async (node, path) => {
+              const { materializeProject } = await import("/src/editor/hickLang.ts");
+              const { authoredSource } = await import("/src/simple/SourceText.ts");
+              const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+              const text = node instanceof HTMLTextAreaElement ? node.value : authoredSource(EditorView.findFromDOM(node).state);
+              const output = materializeProject(path, { [path]: text }).new.find(entry => entry.path === "x.py");
+              return new TextDecoder().decode(new Uint8Array(output.bytes));
+            }, request.path);
+            await expect.poll(readConstruction).toBe(completed);
+            await draft.press(undo);
+            await expect.poll(readConstruction).toBe(prefix);
+            holdCompletion = true;
+            await expect.poll(async () => {
+              if (releasedCompletion) return true;
+              await draft.press("Control+Space");
+              if (!await selectedChoice.waitFor({ timeout: 750 }).then(() => true, () => false)) return false;
+              await page.keyboard.press("Tab");
+              return expect.poll(() => !!releasedCompletion, { timeout: 800 }).toBe(true).then(() => true, () => false);
+            }).toBe(true);
+            await draft.press("ArrowLeft");
+            const moved = await state();
+            expect(moved.source).toBe(prefix);
+            expect(moved.selection).toEqual([{ anchor: prefixCaret - 1, head: prefixCaret - 1 }]);
+            expect(releasedCompletion()?.label).toBe("priceCents");
+            await draft.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            expect(await state()).toEqual(moved);
+            await expect(original).toContainText("price = 0");
+            expect(await draft.evaluate((node, mounted) => node === mounted, instance)).toBe(true);
+            await draft.evaluate((node, caret) => {
+              const editor = node.cmTile.root.view;
+              editor.dispatch({ selection: { anchor: caret - 2, head: caret } });
+            }, prefixCaret);
+            await page.keyboard.insertText("checkout");
+            await page.keyboard.insertText("(");
+            const active = patch.locator(".cm-lsp-signature strong");
+            await expect(active).toHaveText("amount: int");
+            await page.keyboard.insertText("1, ");
+            await expect(active).toHaveText("currency: str");
+            value = { constructed: completed, caret: completedCaret, undoCaret: prefixCaret, staleCaret: prefixCaret - 1,
+              activeParameter: await active.textContent(), uri };
+            break;
+          }
           expect((await state()).source).toBe(expected);
           await draft.getByText("render", { exact: true }).click();
           await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowRight" : "End");

@@ -1683,6 +1683,25 @@ if __name__ == "__main__":
         (folder / "diagram.md").write_text('<hick:diagram renderer="graph">{"topology":{"nodes":[{"id":"a","href":"sample.txt"},{"id":"b"},{"id":"c"}],"edges":[{"from":"a","to":"b"}]},"layout":{"a":{"x":0,"y":0},"b":{"x":180,"y":0},"c":{"x":360,"y":0}}}</hick:diagram>')
         (folder / "fenced.md").write_text('# Fenced section\n\n```python\ndef coupon():\n    return "café 😀"\n```\n')
         (folder / "patch.md").write_text('<hick:project/>\n<hick:file id="base" path="x.py">\nprint(1)\n</hick:file>\n```patch id="change" after="base"\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-print(1)\n+print(2)\n```\n')
+        patch_provider_source = None
+        if "--patch-provider-only" in sys.argv:
+            patch_provider_source = (
+                "# 🐝 stable\n"
+                "class Book:\n"
+                "    priceCents: int = 799\n"
+                "    def checkout(self, amount: int, currency: str) -> str:\n"
+                "        return currency\n"
+                "\n"
+                "book = Book()\n"
+                "price = book\n"
+            )
+            old = patch_provider_source.replace("price = book", "price = 0")
+            context = "".join(" " + row for row in old.splitlines(keepends=True)[:-1])
+            (folder / "patch.md").write_text(
+                '<hick:project/>\n<hick:file id="base" path="x.py">\n' + old + '</hick:file>\n'
+                + '```patch id="change" after="base"\n--- a/x.py\n+++ b/x.py\n@@ -1,8 +1,8 @@\n'
+                + context + '-price = 0\n+price = book\n```\n\n# Neighbor stays\n'
+            )
         if "--patch-editing-only" in sys.argv:
             (folder / "patch.md").write_bytes(('<hick:project/>\n<hick:file id="base" path="x.py">\n# 🐝 stable\nrenderOld\n</hick:file>\n'
                 '```patch id="change" after="base"\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n # 🐝 stable\n-renderOld\n+render\n```\n\n# Neighbor stays\n').encode())
@@ -1921,7 +1940,7 @@ function buildDiagram({sourceIndex}) {
         if "--managed-formatting-only" in sys.argv:
             managed_formatting_fixture(folder)
         installed_provider = os.environ.get("HICKORY_SIMPLE_TEST_PYTHON_PROVIDER")
-        if (rust_occurrences or rust_inline_reading or rust_navigation or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
+        if (patch_provider_source or rust_occurrences or rust_inline_reading or rust_navigation or any(flag in sys.argv for flag in ("--semantic-origin-only", "--call-hierarchy-only"))
                 or "--workspace-changes-only" in sys.argv and installed_provider):
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             if not provider.is_file():
@@ -2258,6 +2277,15 @@ raise RuntimeError('wrong assistant fence')
             elif "--element-authoring-only" in sys.argv:
                 element_authoring_acceptance(driver, folder)
                 print("Browser: source previews, gutter edits, two Undo steps, editor geometry and unchanged disk bytes passed")
+            elif patch_provider_source:
+                path = "patch.md"
+                original = (folder / path).read_bytes()
+                receipt = driver.act("patch-editing", path=path, rust="--rust-patch-editor" in sys.argv,
+                                     url=driver.url, providerSource=patch_provider_source)
+                assert receipt["constructed"] == patch_provider_source.replace("price = book", "price = book.priceCents")
+                assert (folder / path).read_bytes() == original
+                assert not (folder / "x.py").exists()
+                print(json.dumps({"entry": driver.url, **receipt}, ensure_ascii=False))
             elif "--patch-editing-only" in sys.argv:
                 patch_editing_acceptance(driver, folder, rust="--rust-patch-editor" in sys.argv)
             elif "--inline-features-only" in sys.argv:

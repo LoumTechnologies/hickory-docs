@@ -22,10 +22,12 @@ inserted by paste. When the owner echoes an edit back, the pane can keep the
 same selection and undo history because the authored text already matches.
 Switching to a different source creates a fresh editor for that source.
 
-The comparison can offer local language gestures without giving a synthetic
-side permission to address a workspace file. Both panes support keyboard
-folding. Draft edits still go through the comparison's existing permissions
-and invalidate its evidence.
+Both comparison panes retain local folding and language-aware input. An
+editable patch side may attach a private language session for its exact
+draft. The bridge supplies literal code to the provider through a fenced
+projection. Map the returned positions to that side before constructing an
+edit and keep the source owner current through acceptance. The completion
+transaction enters the same history and guarded regeneration path as typing.
 
 <storycode:copy id="f-2884182333a4-CodeEditor">
 import { ComparisonControls } from "./ComparisonControls";
@@ -34,15 +36,25 @@ import { useEditorActions } from "../editor/uiEditorActions";
 import { isDebuggable } from "../debug/languages";
 import { DebugLaunchRail, DebugLaunchAction } from "../debug/DebugRail";
 import { RightRail } from "../editor/RightRail";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { EditorState, Compartment, Transaction } from "@codemirror/state";
 import { EditorView, drawSelection, keymap, rectangularSelection } from "@codemirror/view";
+import { closeCompletion } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { codeFolding, foldKeymap, indentOnInput } from "@codemirror/language";
 import { sourceDelimiterPairs } from "../simple/SmartEnter";
-import { authoredInsert, authoredReplacement, authoredSource, sourceText } from "../simple/SourceText";
+import { authoredInsert, authoredOffset, authoredReplacement, authoredSource, editorOffset, sourceText } from "../simple/SourceText";
 import { languageExtensions, languageFromPath } from "../editor/languages";
-import { completions } from "../lsp/completion";
+import { completionSource, completionSources, completions } from "../lsp/completion";
+import { caretLanguageAnnotations } from "../lsp/cmLspFeatures";
+import { useWorkspaceLsp } from "../lsp/useLsp";
+import { utf16ToPosition, type LspPosition, type LspRange } from "../lsp/positions";
+import { LspRequestError, type CompletionItem } from "../lsp/client";
+import { sourceChangeOffset } from "../simple/ChangePlan";
+import { sourceCompletion } from "../simple/SourceCompletion";
+import { resolveSnippetCompletion } from "../simple/SnippetContext";
+import { supportedSnippetTransformPrograms } from "../simple/SnippetTransform";
+import { readSourceEditorIntent, sourceSnippets } from "../simple/SourceSnippets";
 import { comparisonField, setComparison, type ComparisonState } from "../editor/comparison";
 import { editorChrome } from "../editor/chrome";
 import { canEdit, comparisonDiff, editComparison, type ComparisonModel, type ComparisonSource } from "../lib/projectComparison";
@@ -50,12 +62,128 @@ import { ComparisonTools } from "./ComparisonTools";
 import { DiffView } from "./DiffView";
 import { MarginActions } from "./MarginActions";
 
-export function CodeEditor({ path, item, base, presentation, editable, onChange, compact }: {
-  path: string; item: ComparisonSource; base?: string; presentation?: ComparisonState["presentation"]; editable: boolean; onChange: (source: string, assisted?: boolean) => void; compact?: boolean;
+type PatchLanguageOwner = { current: () => boolean; notice: (message: string) => void };
+
+function patchFence(source: string, language: string) {
+  const delimiters = ["`", "~"].map(marker => {
+    const runs = source.match(new RegExp(marker + "{3,}", "g")) ?? [];
+    return marker.repeat(runs.reduce((length, run) => Math.max(length, run.length + 1), 3));
+  });
+  const delimiter = delimiters[0].length <= delimiters[1].length ? delimiters[0] : delimiters[1];
+  const prefix = delimiter + language + "\n";
+  return { prefix, text: prefix + source + (source.endsWith("\n") ? "" : "\n") + delimiter + "\n" };
+}
+
+function patchCompletionItem(item: CompletionItem): CompletionItem {
+  const map = (range: LspRange) => {
+    const start = patchPosition(range.start), end = patchPosition(range.end);
+    return { start, end };
+  };
+  const edit = item.textEdit as { range?: LspRange; insert?: LspRange; replace?: LspRange } | undefined;
+  const additional = item.additionalTextEdits as { range: LspRange; newText: string }[] | undefined;
+  return {
+    ...item,
+    ...(edit && { textEdit: { ...edit, ...(edit.range && { range: map(edit.range) }),
+      ...(edit.insert && { insert: map(edit.insert) }), ...(edit.replace && { replace: map(edit.replace) }) } }),
+    ...(additional && { additionalTextEdits: additional.map(row => ({ ...row, range: map(row.range) })) }),
+  };
+}
+
+function patchPosition(position: LspPosition): LspPosition {
+  if (!Number.isSafeInteger(position?.line) || position.line < 1) {
+    throw new Error("The provider edit crosses the patch source boundary.");
+  }
+  return { line: position.line - 1, character: position.character };
+}
+
+function usePatchLanguage(view: EditorView | null, path: string, id: string, source: string, compartment: Compartment, owner?: PatchLanguageOwner) {
+  const language = owner ? languageFromPath(path) : null;
+  const uri = useMemo(() => "hick-draft:///" + crypto.randomUUID().replaceAll("-", "") + ".md", [path, id]);
+  const projection = useMemo(() => language ? patchFence(source, language) : null, [source, language]);
+  const session = useWorkspaceLsp("", projection?.text ?? "", language ? uri : undefined);
+  const admission = useRef({ owner, source });
+  admission.current = { owner, source };
+  useEffect(() => {
+    const client = session.client;
+    if (!view || !client || !session.ready || !language) return;
+    let mounted = true;
+    const writable = () => mounted && admission.current.owner?.current() === true &&
+      !view.state.readOnly && view.state.facet(EditorView.editable);
+    const notice = (message: string) => admission.current.owner?.notice(message);
+    const positionAt = (at: number, state: EditorState) => {
+      const text = authoredSource(state);
+      if (!writable()) return null;
+      const position = utf16ToPosition(text, authoredOffset(state, at));
+      return { line: position.line + 1, character: position.character };
+    };
+    view.dispatch({ effects: compartment.reconfigure([
+      ...caretLanguageAnnotations({ client, uri,
+        positionAt: (at, editor) => positionAt(at, editor.state),
+        offsetAt(position, editor) {
+          if (!writable()) return null;
+          try { return editorOffset(editor.state, sourceChangeOffset(authoredSource(editor.state), patchPosition(position))); }
+          catch { return null; }
+        },
+      }),
+      completionSources.of(completionSource({
+        lsp: { client, uri, transformPrograms: supportedSnippetTransformPrograms,
+          positionAt: (at, state) => authoredSource(state) === admission.current.source ? positionAt(at, state) : null,
+          async read(context, request) {
+            try { return await request(); }
+            catch (error) {
+              if (!(error instanceof LspRequestError) || error.code !== -32602 ||
+                  error.message !== "Source or ownership changed. Request provider information again.") throw error;
+              // Automatic regeneration can retire a provider read while this
+              // comparison side keeps the exact draft. Query that draft again.
+              for (const delay of [100, 250]) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+                if (context.aborted || view.state.doc !== context.state.doc ||
+                    !view.state.selection.eq(context.state.selection)) return [];
+                if (writable()) return await request();
+              }
+              return [];
+            }
+          },
+        },
+        lspItem(item, context) {
+          const state = context.state;
+          const text = authoredSource(state);
+          const captured = patchFence(text, language);
+          const intent = readSourceEditorIntent(state);
+          const current = () => writable() && view.dom.isConnected && !view.composing &&
+            view.state.doc === state.doc && view.state.selection.eq(state.selection) &&
+            readSourceEditorIntent(view.state) === intent && admission.current.source === text;
+          return sourceCompletion(item, context, { uri, current, writable, notice,
+            resolve: async original => patchCompletionItem(await resolveSnippetCompletion(original, {
+              source: captured.text,
+              from: captured.prefix.length + authoredOffset(state, state.selection.main.from),
+              to: captured.prefix.length + authoredOffset(state, state.selection.main.to),
+              current,
+              request: async value => await client.request("completionItem/resolve", {
+                ...value, textDocument: { uri },
+              }) as CompletionItem,
+            })),
+          });
+        },
+      })),
+    ]) });
+    return () => {
+      mounted = false;
+      view.dispatch({ effects: compartment.reconfigure([]) });
+    };
+  }, [view, language, session.client, session.ready, uri, compartment]);
+}
+
+export function CodeEditor({ path, item, base, presentation, editable, onChange, compact, patchLanguage }: {
+  path: string; item: ComparisonSource; base?: string; presentation?: ComparisonState["presentation"]; editable: boolean; onChange: (source: string, assisted?: boolean) => void; compact?: boolean; patchLanguage?: PatchLanguageOwner;
 }) {
   const { id, label, text: source } = item;
   const [mounted,setMounted] = useState<EditorView|null>(null);
   const host = useRef<HTMLDivElement>(null), view = useRef<EditorView | null>(null);
+  const languageOwner = useRef(patchLanguage);
+  languageOwner.current = patchLanguage;
+  const languageSession = useMemo(() => new Compartment(), []);
+  usePatchLanguage(mounted, path, id, source, languageSession, editable ? patchLanguage : undefined);
   useEditorActions(mounted, `comparison:${item.id}:${path}`);
   useComparisonDraftActions(mounted, editable, JSON.stringify({ id: item.id, path, kind: item.kind, target: item.target, code_uri: item.codeUri }));
   const changed = useRef(onChange); changed.current = onChange;
@@ -67,11 +195,25 @@ export function CodeEditor({ path, item, base, presentation, editable, onChange,
       editorChrome("code"), sourceText(source), history(), drawSelection(),
       EditorState.allowMultipleSelections.of(true), rectangularSelection(),
       codeFolding(), indentOnInput(), sourceDelimiterPairs(() => path),
+      sourceSnippets({
+        writable: () => languageOwner.current?.current() === true,
+        notice: message => languageOwner.current?.notice(message),
+      }),
       keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap]),
-      ...(language ? languageExtensions(language) : []), comparisonField, completions({}),
+      ...(language ? languageExtensions(language) : []), comparisonField, completions({ closeOnBlur: !patchLanguage }), languageSession.of([]),
       access.current.of([EditorState.readOnly.of(!editable), EditorView.editable.of(editable)]),
       EditorView.contentAttributes.of({ "aria-label": label }),
       EditorView.domEventHandlers({
+        blur(_event, editor) {
+          if (!languageOwner.current) return false;
+          queueMicrotask(() => {
+            const popup = editor.dom.querySelector(".cm-tooltip-autocomplete");
+            if (editor.dom.isConnected && !editor.hasFocus && !popup?.contains(editor.root.activeElement)) {
+              closeCompletion(editor);
+            }
+          });
+          return false;
+        },
         paste(event, editor) {
           const text = event.clipboardData?.getData("text/plain");
           if (!text || editor.state.readOnly || editor.composing || editor.compositionStarted) return false;
@@ -90,7 +232,7 @@ export function CodeEditor({ path, item, base, presentation, editable, onChange,
     ] }) });
     view.current = editor; setMounted(editor);
     return () => { editor.destroy(); view.current = null; };
-  }, [id, path, label]);
+  }, [id, path, label, languageSession]);
   useEffect(() => {
     const editor = view.current; if (!editor) return;
     synchronizing.current = true;
@@ -122,8 +264,8 @@ One N-source model; two chosen endpoints, with independent storage and evidence.
 
 <storycode:copy id="f-2884182333a4-ComparisonEditor">
 /** One N-source model; two chosen endpoints, with independent storage and evidence. */
-export function ComparisonEditor({ path, model, onChange, allowFork = false, compact = false, options }: {
-  path: string; model: ComparisonModel; onChange?: (model: ComparisonModel, assisted?: boolean) => void; allowFork?: boolean; compact?: boolean; options?: ReactNode;
+export function ComparisonEditor({ path, model, onChange, allowFork = false, compact = false, options, patchLanguage }: {
+  path: string; model: ComparisonModel; onChange?: (model: ComparisonModel, assisted?: boolean) => void; allowFork?: boolean; compact?: boolean; options?: ReactNode; patchLanguage?: PatchLanguageOwner;
 }) {
   const [layout, setLayout] = useState("side-by-side");
   const old = model.sources.find(s => s.id === model.old)!, next = model.sources.find(s => s.id === model.new)!;
@@ -145,9 +287,9 @@ export function ComparisonEditor({ path, model, onChange, allowFork = false, com
       }</ComparisonTools>
     }</ComparisonTools>
       : <div className={`comparison-panes comparison-panes--${layout}`}>
-        {(layout === "side-by-side" || canEdit(model, "old")) && <CodeEditor path={old.path ?? path} item={old} compact={compact} base={layout === "side-by-side" ? next.text : undefined} presentation="old"
+        {(layout === "side-by-side" || canEdit(model, "old")) && <CodeEditor path={old.path ?? path} item={old} compact={compact} patchLanguage={patchLanguage} base={layout === "side-by-side" ? next.text : undefined} presentation="old"
           editable={!!onChange && canEdit(model, "old")} onChange={(text, assisted) => change("old", text, assisted)} />}
-        <CodeEditor path={next.path ?? path} item={next} compact={compact} base={old.text} presentation={layout === "side-by-side" ? "new" : "inline"}
+        <CodeEditor path={next.path ?? path} item={next} compact={compact} patchLanguage={patchLanguage} base={old.text} presentation={layout === "side-by-side" ? "new" : "inline"}
           editable={!!onChange && canEdit(model, "new")} onChange={(text, assisted) => change("new", text, assisted)} />
       </div>}
   </section>;

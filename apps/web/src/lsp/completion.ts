@@ -266,11 +266,13 @@ export function completionPresentation(item: CompletionItem, documentation = com
 }
 
 type CompletionOptions = {
+  closeOnBlur?: boolean;
   lsp?: {
     client: LspClient;
     uri: string;
     transformPrograms?:readonly number[];
     positionAt: (offset: number, view: CompletionContext["state"]) => LspPosition | null;
+    read?: (context: CompletionContext, request: () => Promise<CompletionItem[]>) => Promise<CompletionItem[]>;
   };
   project?: (prefix: string, context: string) => Promise<ProjectSuggestion[]>;
   lspItem?: (item:CompletionItem,context:CompletionContext,from:number)=>Completion;
@@ -289,14 +291,15 @@ export function completionSource(options: CompletionOptions): CompletionSource {
       Math.min(context.state.doc.length, word.from + 200),
     );
 
-    const position = options.lsp?.positionAt(context.pos, context.state);
+    const provider = options.lsp;
+    const position = provider?.positionAt(context.pos, context.state);
+    const read = () => {
+      if (!provider || !position) return Promise.resolve([]);
+      const request = () => provider.client.completion(provider.uri, position, triggerContext, provider.transformPrograms);
+      return (provider.read ? provider.read(context, request) : request()).catch(() => []);
+    };
     const [lspItems, projectItems] = await Promise.all([
-      options.lsp && position
-        ? options.lsp.client
-            .completion(options.lsp.uri, position, triggerContext,
-              ...(options.lsp.transformPrograms ? [options.lsp.transformPrograms] as const : []))
-            .catch(() => [])
-        : Promise.resolve([]),
+      read(),
       options.project
         ? options.project(word.text, around).catch(() => [])
         : Promise.resolve([]),
@@ -312,7 +315,6 @@ export function completionSource(options: CompletionOptions): CompletionSource {
         : completionMatches(word.text, typeof item.filterText === "string" ? item.filterText : item.label);
       if (!matches) continue;
       const choice = options.lspItem?.(item, context, word.from) ?? lspCompletion(item);
-      const provider = options.lsp;
       if (provider && hasDeferredCompletionDocumentation(item)) {
         choice.info = async () => {
           const documentation = await resolveCompletionDocumentation(provider.client, provider.uri, item);
@@ -389,7 +391,7 @@ export function completions(options: CompletionOptions): Extension {
     activateOnTyping: true,
     activateOnCompletion: completion => punctuationContinuations.has(completion),
     interactionDelay: 0,
-    closeOnBlur: true,
+    closeOnBlur: options.closeOnBlur ?? true,
     icons: true,
     addToOptions: [
       {
