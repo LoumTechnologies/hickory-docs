@@ -6238,16 +6238,24 @@ the main entry, and `--stock-source-editor` for CodeMirror. The four
 `generated-occurrences-*.log` receipts are in
 `target/issue137-compose-contributor/`.
 
-The mounted stock AppKit editor opened the same generated `shadowed.py`
-through the engine. Basedpyright marked the same outer and inner ranges.
-The AppKit view painted the outer write and read, left the same-spelled
-string clear, and removed the marks when the selection expanded. Next
-Occurrence reached the inner read at UTF-16 offset 120. The mounted view
-retained focus and scroll when marks arrived, rejected typing `x` at that
-offset, and preserved the exact bytes of `shadowed.py` and `producer.md`.
+The mounted stock and Rust-backed macOS editors opened the same generated
+`shadowed.py` through the engine. Basedpyright returned the same outer and
+inner ranges in each editor. The stock view also verified the paint on an
+outer write and read and the absence of paint on the same-spelled string.
+Expanding the selection cleared the marks. Next Occurrence reached the inner
+read at UTF-16 offset 120. Each view retained focus and scroll when marks
+arrived, rejected typing `x` at that offset, and preserved the exact bytes
+of `shadowed.py` and `producer.md`.
 Replay with `python3 scripts/test-simple-browser.py --mac-generated-occurrences-only`.
-Set `HICKORY_RUST_EDITOR=1` to exercise the Rust-backed variant. Its local
-test build reached linking, then failed during code signing before execution.
+Set `HICKORY_RUST_EDITOR=1` to exercise the Rust-backed variant.
+
+In a separate mounted macOS replay, a controlled wire peer held the reply
+for caret offset 0 while the caret moved to offset 24. Both editors kept
+the inner read at `[24,29)` and write at `[34,39)` after the older reply
+arrived. Focus, viewport, selection and draft stayed in place. Next
+Occurrence then moved the caret to 34. Replay the focused Swift test
+`MacCaretCompletionTests/testMountedOccurrencesRejectAnOlderBindingReply`
+with `HICKORY_RUST_EDITOR=0` and `HICKORY_RUST_EDITOR=1`.
 
 ### Working Python source with a Git comparison
 

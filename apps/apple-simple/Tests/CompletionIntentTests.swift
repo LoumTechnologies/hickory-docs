@@ -205,13 +205,35 @@ import AppKit
         let service = NativeLanguage(engine: engine, buffer: buffer)
         buffer.language = service
         _ = NSApplication.shared
-        let editor = MacEditor(buffer)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = editor.scroll
+        window.contentView = host
         window.orderFront(nil)
         defer { service.close(); window.orderOut(nil); window.contentView = nil }
-        XCTAssertTrue(window.makeFirstResponder(editor.text))
+        func stockEditor(in view: NSView) -> SimpleMacTextView? {
+            if let text = view as? SimpleMacTextView, text.accessibilityLabel() == file.path { return text }
+            return view.subviews.lazy.compactMap(stockEditor(in:)).first
+        }
+        let useRust = ProcessInfo.processInfo.environment["HICKORY_RUST_EDITOR"] == "1"
+        func mountedInput() -> (NSView & NSTextInputClient)? {
+            if useRust {
+                #if canImport(HickoryRustEditor)
+                return buffer.rustEditor?.surface.editor
+                #else
+                return nil
+                #endif
+            }
+            return stockEditor(in: host)
+        }
+        let mountDeadline = Date().addingTimeInterval(3)
+        while mountedInput()?.window !== window, Date() < mountDeadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let input = try XCTUnwrap(mountedInput())
+        let scroll = try XCTUnwrap(input.enclosingScrollView)
+        XCTAssertTrue(window.makeFirstResponder(input))
         service.start()
         struct Metrics: Decodable { let highlights: [Int] }
         let deadline = Date().addingTimeInterval(3)
@@ -222,19 +244,19 @@ import AppKit
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(observed)
-        editor.text.setSelectedRange(NSRange(location: 24, length: 0))
-        let viewport = editor.scroll.contentView.bounds
+        XCTAssertTrue(buffer.selectSourceRange?(NSRange(location: 24, length: 0), source) == true)
+        let viewport = scroll.contentView.bounds
         try await Task.sleep(for: .milliseconds(900))
         XCTAssertEqual(service.occurrences, [
             NativeOccurrence(range: NSRange(location: 24, length: 5), write: false),
             NativeOccurrence(range: NSRange(location: 34, length: 5), write: true),
         ])
-        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: 24, length: 0))
-        XCTAssertEqual(editor.text.string, source)
-        XCTAssertEqual(editor.scroll.contentView.bounds, viewport)
-        XCTAssertTrue(window.firstResponder === editor.text)
+        XCTAssertEqual(input.selectedRange(), NSRange(location: 24, length: 0))
+        XCTAssertEqual(buffer.text, source)
+        XCTAssertEqual(scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.firstResponder === input)
         XCTAssertTrue(service.moveOccurrence(forward: true))
-        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: 34, length: 0))
+        XCTAssertEqual(input.selectedRange(), NSRange(location: 34, length: 0))
     }
 
     func testCaretPopupFitsEitherSideAndKeepsVisibleRowsInAShortViewport() throws {
