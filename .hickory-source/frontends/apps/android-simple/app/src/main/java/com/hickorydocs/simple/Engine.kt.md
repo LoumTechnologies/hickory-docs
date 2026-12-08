@@ -2142,16 +2142,18 @@ before it can change the draft.
 Inlay requests synchronize the live draft through the ordinary read path.
 Their range and returned labels use the authored buffer's UTF-16 line index.
 The receiver checks provider and source identity before returning any marks.
+The minimap uses the same admission check for document symbols and keeps
+that read separate from commands that explicitly prepare source.
 
 <ui:copy id="simple-android-language-service">
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
 data class NativeOccurrence(val from: Int, val to: Int, val write: Boolean)
-internal fun nativeInlayLineStarts(source: String): List<Int> = buildList {
+internal fun nativeLanguageLineStarts(source: String): List<Int> = buildList {
     add(0)
     source.forEachIndexed { index, char -> if (char == '\n') add(index + 1) }
 }
 
-internal fun nativeInlayLineEnd(source: String, starts: List<Int>, line: Int): Int {
+internal fun nativeLanguageLineEnd(source: String, starts: List<Int>, line: Int): Int {
     val end = starts.getOrNull(line + 1)?.minus(1) ?: source.length
     return if (end > starts[line] && source[end - 1] == '\r') end - 1 else end
 }
@@ -2168,7 +2170,7 @@ internal fun nativeInlayLabels(reply: Any, source: String, starts: List<Int>, ro
         val line = integer(position.opt("line")) ?: continue
         if (line !in rows || line !in starts.indices) continue
         val column = integer(position.opt("character")) ?: continue
-        if (column > nativeInlayLineEnd(source, starts, line) - starts[line]) continue
+        if (column > nativeLanguageLineEnd(source, starts, line) - starts[line]) continue
         val offset = starts[line] + column
         if (offset < source.length && Character.isLowSurrogate(source[offset])) continue
         val label = when (val value = hint.opt("label")) {
@@ -2366,6 +2368,8 @@ class NativeLanguage(
         private set
     internal var supportsInlineHints by mutableStateOf(false)
         private set
+    internal var supportsMinimapLandmarks by mutableStateOf(false)
+        private set
     private val opened get() = ownerCurrent() && subscription != null && connection.active
     private var diagnosticTicket = 0
     private var refresh: kotlinx.coroutines.Job? = null
@@ -2376,6 +2380,7 @@ class NativeLanguage(
             epoch++;inspection++;completion++;navigation++;diagnosticTicket++
             completionTriggers = emptySet()
             supportsInlineHints = false
+            supportsMinimapLandmarks = false
             caretProviderVersion++
             versionedEmptyDiagnostics = null
             status="Language services unavailable: ${failure.message}. Retry language services."
@@ -2392,6 +2397,7 @@ class NativeLanguage(
         epoch++;inspection++;completion++;refresh?.cancel();watcher?.cancel()
         completionTriggers = emptySet()
         supportsInlineHints = false
+        supportsMinimapLandmarks = false
         caretProviderVersion++
         val token=subscription;subscription=null;if(token!=null) connection.detach(token)
         if(ownsConnection) connection.close()
@@ -2419,6 +2425,8 @@ class NativeLanguage(
             completionTriggers = (0 until triggers.length()).mapNotNull { triggers.opt(it) as? String }.toSet()
             val inlayCapability = caps?.opt("inlayHintProvider")
             supportsInlineHints = inlayCapability == true || inlayCapability is JSONObject
+            val outlineCapability = caps?.opt("documentSymbolProvider")
+            supportsMinimapLandmarks = outlineCapability == true || outlineCapability is JSONObject
             caretProviderVersion++
             legend = if (raw == null) emptyList() else (0 until raw.length()).map { raw.getString(it) }
             status = "LSP connected"; changed()
@@ -2477,14 +2485,38 @@ class NativeLanguage(
             catch (error: Exception) { if (epoch == current) status = "Language colors unavailable: ${error.message}. Retry language services." }
         }
     }
+    private fun currentBackgroundReading(source: String, revision: Long, provider: Int) =
+        opened && !buffer.isAgentDraft && !buffer.resourceDeleted && buffer.language === this &&
+            buffer.text == source && buffer.sourceRevision == revision &&
+            caretProviderVersion == provider && languageURI(buffer.file.path) == sourceURI
+
+    internal suspend fun readMinimapLandmarks(source: String, revision: Long, provider: Int): List<SemanticLocation> {
+        fun current() = supportsMinimapLandmarks && currentBackgroundReading(source, revision, provider)
+        if (!current()) return emptyList()
+        return try {
+            sync()
+            val result = request("textDocument/documentSymbol", JSONObject().put("textDocument", doc()))
+            if (!current()) return emptyList()
+            val landmarks = withContext(Dispatchers.Default) {
+                val starts = nativeLanguageLineStarts(source)
+                val kinds = setOf(2, 3, 4, 5, 6, 9, 10, 11, 12, 23)
+                semanticLocations(result, uri).asSequence().filter { symbol ->
+                    symbol.uri == uri && !symbol.name.isNullOrEmpty() && symbol.kind in kinds &&
+                        symbol.line in starts.indices && symbol.character <=
+                        nativeLanguageLineEnd(source, starts, symbol.line) - starts[symbol.line]
+                }.take(200).toList()
+            }
+            if (current()) landmarks else emptyList()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { emptyList() }
+    }
+
     internal suspend fun readVisibleInlays(
         source: String, revision: Long, provider: Int, starts: List<Int>, rows: IntRange,
     ): Map<Int, String> {
-        fun current() = opened && supportsInlineHints && !buffer.isAgentDraft && !buffer.resourceDeleted &&
-            buffer.language === this && buffer.text == source && buffer.sourceRevision == revision &&
-            caretProviderVersion == provider && languageURI(buffer.file.path) == sourceURI
+        fun current() = supportsInlineHints && currentBackgroundReading(source, revision, provider)
         if (rows.isEmpty() || rows.first !in starts.indices || rows.last !in starts.indices || !current()) return emptyMap()
-        val lastColumn = nativeInlayLineEnd(source, starts, rows.last) - starts[rows.last]
+        val lastColumn = nativeLanguageLineEnd(source, starts, rows.last) - starts[rows.last]
         val range = JSONObject().put("start", JSONObject().put("line", rows.first).put("character", 0))
             .put("end", JSONObject().put("line", rows.last).put("character", lastColumn))
         return try {

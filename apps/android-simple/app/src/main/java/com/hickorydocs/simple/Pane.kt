@@ -1061,6 +1061,15 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     val selection = buffer.state.selection
     val providerVersion = service?.caretProviderVersion
     val revision = buffer.sourceRevision
+    val showLandmarks = service?.supportsMinimapLandmarks == true && !buffer.isAgentDraft
+    var landmarks by remember(buffer, service, providerVersion, revision, source, showLandmarks) {
+        mutableStateOf(emptyList<SemanticLocation>())
+    }
+    LaunchedEffect(service, providerVersion, revision, source, showLandmarks) {
+        if (!showLandmarks || service == null || providerVersion == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(250)
+        landmarks = service.readMinimapLandmarks(source, revision, providerVersion)
+    }
     var hasEditorFocus by remember(buffer) { mutableStateOf(false) }
     val composing = buffer.state.composition != null
     val caretReadable = hasEditorFocus && selection.collapsed && !composing && buffer.multiRanges.size < 2
@@ -1203,7 +1212,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     val inlaysEnabled = showInlayHints && service?.supportsInlineHints == true && !buffer.isAgentDraft && !composing
     val inlayIndex by produceState<Pair<String, List<Int>>?>(null, source, inlaysEnabled) {
         value = if (inlaysEnabled) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            source to nativeInlayLineStarts(source)
+            source to nativeLanguageLineStarts(source)
         } else null
     }
     val inlayStarts = inlayIndex?.takeIf { it.first == source }?.second
@@ -1769,7 +1778,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         for ((line, label) in inlineHints) {
                             if (line == paused) continue
                             val start = inlayStarts[line]
-                            val end = nativeInlayLineEnd(source, inlayStarts, line)
+                            val end = nativeLanguageLineEnd(source, inlayStarts, line)
                             if (start == end || hiddenRanges.any { it.from < end && start < it.to }) continue
                             val visual = layout.getLineForOffset(editorDisplayOffset(start, replacements))
                             val last = editorDisplayOffset(end, replacements) - 1
@@ -1964,6 +1973,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
             }
             Canvas(Modifier.width(40.dp).fillMaxHeight().semantics {
                 contentDescription = "Document minimap"
+                if (landmarks.isNotEmpty()) stateDescription = "${landmarks.size} symbol landmarks"
                 progressBarRangeInfo = ProgressBarRangeInfo(if (scroll.maxValue > 0) scroll.value.toFloat() / scroll.maxValue else 0f, 0f..1f)
                 setProgress { fraction -> buffer.clearFolds(); scope.launch { scroll.scrollTo((fraction.coerceIn(0f, 1f) * scroll.maxValue).toInt()) }; true }
             }.pointerInput(scroll) { detectTapGestures { point ->
@@ -1982,6 +1992,11 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     val top = passage.first * size.height / lines.size
                     val height = ((passage.last - passage.first + 1) * size.height / lines.size).coerceIn(2.dp.toPx(), 8.dp.toPx())
                     drawRect(specificationMark, Offset(size.width - width, top), Size(width, height))
+                }
+                val landmarkHeight = 3.dp.toPx().coerceAtMost(size.height)
+                for (symbol in landmarks) {
+                    val y = (symbol.line * size.height / lines.size).coerceAtMost(size.height - landmarkHeight)
+                    drawRect(color, Offset(size.width - 11.dp.toPx(), y), Size(4.dp.toPx(), landmarkHeight))
                 }
             }
             if (debug != null) NativeDebugRail(buffer, debug, textLayout, scroll, replacements, recorded, reviewPatch, recordedRun, recordedConstruction, patchCommentEngine, showRunTerminal, buildWorkspace)

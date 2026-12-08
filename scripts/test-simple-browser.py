@@ -2107,8 +2107,9 @@ raise RuntimeError('wrong assistant fence')
                                     "-o", str(launcher)], cwd=ROOT, check=True)
                 suite = "com.hickorydocs.simple.LanguageConnectionConcurrencyTest"
                 command = [str(launcher), ":app:testDebugUnitTest",
-                           "--tests", f"{suite}.installedPythonProviderReturnsInlaysForTheLiveAndroidDraft",
-                           "--tests", f"{suite}.inlayRepliesAreBoundToTheCurrentSourceAndVisibleRows"]
+                           "--tests", f"{suite}.installedPythonProviderReturnsHintsAndLandmarksForTheLiveAndroidDraft",
+                           "--tests", f"{suite}.inlayRepliesAreBoundToTheCurrentSourceAndVisibleRows",
+                           "--tests", f"{suite}.minimapLandmarksRejectAnOlderSourceReply"]
                 for name, property_name in [("HICKORY_ANDROID_INLAY_BUILD_DIR", "editorBuildDir"),
                                             ("HICKORY_ANDROID_INLAY_JNI_DIR", "editorJniDir")]:
                     if value := environment.get(name):

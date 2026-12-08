@@ -7130,6 +7130,23 @@ The generated Python file and its producer kept their exact bytes. Replay
 with `python3 scripts/test-simple-browser.py --mac-generated-occurrences-only`.
 Set `HICKORY_RUST_EDITOR=1` for the Rust-backed surface.
 
+### Symbol landmarks in the Android minimap
+
+The Android minimap uses document symbols to mark structural declarations
+beside its source preview and coverage marks. The read starts independently
+of diagnostic, completion, and caret tools. The current draft revision and
+provider connection bind the result. The existing minimap width and scroll
+gestures stay in place.
+
+Focused JVM tests passed in the stock and Rust-target builds. Basedpyright
+returned `Book`, `checkout` and `tail` on zero-based lines 0, 2 and 72, then
+on lines 1, 3 and 73 after an unsaved insertion. The saved Python file
+stayed byte-identical. The controlled peer's older outline was discarded
+after the new result arrived. That case also excludes symbols pointing at
+another file or at a column outside the current source. Replay using
+`python3 scripts/test-simple-browser.py --android-inline-reading-only`.
+Mounted Android minimap painting and gestures still need verification.
+
 ### Inlay hints in native desktop panes
 
 Qt and WinForms take visible source rows from the native editor. The workspace
