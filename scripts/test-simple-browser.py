@@ -1696,7 +1696,8 @@ if __name__ == "__main__":
                 + b"Spacer row.\r\n" * 120 + b"\r\nTail equation $t^2$.\r\n")
         rust_code_model = "--rust-code-model-only" in sys.argv
         rust_room = "--rust-room-only" in sys.argv
-        fence_occurrences = "--rust-fence-occurrences-only" in sys.argv
+        runnable_occurrences = "--rust-runnable-fence-occurrences-only" in sys.argv
+        fence_occurrences = runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
         rust_occurrences = fence_occurrences or "--rust-occurrences-only" in sys.argv
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
@@ -1799,7 +1800,8 @@ cost: int = "wrong"
         return total
     return total
 '''
-            occurrence_prefix = "# Notes 🐝\r\n\r\n```python\r\n" if fence_occurrences else ""
+            fence_header = 'python exec="true" id="binding"' if runnable_occurrences else "python"
+            occurrence_prefix = f"# Notes 🐝\r\n\r\n```{fence_header}\r\n" if fence_occurrences else ""
             if fence_occurrences:
                 occurrence_source = occurrence_prefix + occurrence_source + "```\n\n```python\ntotal = 909\n```\n"
             (folder / occurrence_path).write_bytes(occurrence_source.encode())
@@ -2102,6 +2104,7 @@ raise RuntimeError('wrong assistant fence')
                 if fence_occurrences:
                     assert not (folder / "shadowed.py").exists()
                 print(json.dumps({"entry": driver.url, "path": occurrence_path, "provider": "basedpyright",
+                                  "sourceKind": "runnable fence" if runnable_occurrences else "fence" if fence_occurrences else "plain",
                                   "outer": outer, "inner": inner,
                                   "staleReplyRefused": True, "savedBytesPreserved": True}))
             elif rust_opening:

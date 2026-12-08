@@ -6060,6 +6060,17 @@ entry. See `fence-occurrences-simple-browser.log` and
 `fence-occurrences-main-browser.log` under
 `target/issue137-compose-contributor/`.
 
+Both browser entry points also passed with `exec="true"` and
+`id="binding"` in the fence header using the rebuilt engine. The outer
+writes moved to `[67,72)` and `[81,86)`, and the read moved to
+`[187,192)`. The shadowing declaration and read marked `[145,150)`
+and `[170,175)`. An older outer reply could not replace those
+inner marks. Next Occurrence retained the textarea and viewport.
+The saved Markdown stayed exact and no Python file appeared in the
+workspace. Replay with `--rust-runnable-fence-occurrences-only`.
+See `runnable-occurrences-simple-browser.log` and
+`runnable-occurrences-main-browser.log` in the same receipt directory.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with
