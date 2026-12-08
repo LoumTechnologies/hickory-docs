@@ -6,6 +6,55 @@
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "command-scope",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Resolve the scope before asking for permission",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-run",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Launch and retain bounded evidence",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-seatbelt",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Confine the command on macOS",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-bubblewrap",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Confine the command on Linux",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-environment",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Start without the host environment",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-witnesses",
+      "output": "crates/hickory-cli/src/python_agent/command.rs",
+      "page": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "symbol": "Check refusals and descendant effects",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "command-agent-pane-witness",
+      "output": "crates/hickory-cli/tests/serve_python_agent.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/tests/serve_python_agent.rs.md",
+      "symbol": "Approve one command in the Agent pane",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "mac-caret-routed-completion-tests",
       "output": "apps/apple-simple/Tests/CompletionIntentTests.swift",
       "page": ".hickory-source/mechanisms/completion-intent-acceptance.md",

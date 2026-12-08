@@ -86,7 +86,10 @@ internal fun formattedToolJSON(source: String): String {
     return output.toString()
 }
 
+internal data class PendingAgentCommand(val turn: String, val id: String, val preview: String)
+
 class AgentSession {
+    internal var pendingCommand by mutableStateOf<PendingAgentCommand?>(null)
     data class BranchEdit(val turn: String, val user: Boolean, val source: String, val request: String = java.util.UUID.randomUUID().toString().replace("-", ""))
     var branchEdit by mutableStateOf<BranchEdit?>(null)
     var openedTip: String? = null
@@ -670,6 +673,11 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                         val state = engine.request("GET", "/api/docs/workspace/agent/python")
                         val capture = state.optJSONObject("edits")?.opt("captureRequest") as? String
                         val changes = state.optJSONObject("edits")?.optJSONArray("changes")
+                        session.pendingCommand = if (state.opt("turn") == active.id && own == active.id && changes != null) {
+                            (0 until changes.length()).asSequence().mapNotNull { changes.optJSONObject(it) }
+                                .firstOrNull { it.optString("status") == "pending" && it.optString("name") == "Run sandboxed command" }
+                                ?.let { PendingAgentCommand(active.id, it.getString("id"), it.getString("newText")) }
+                        } else null
                         session.waitingTurn = active.id.takeIf { state.opt("turn") == active.id && changes != null && (0 until changes.length()).any { changes.optJSONObject(it)?.optString("status") == "pending" } }
                         if (capture != null && state.opt("turn") == own && isActive && workspace.engine === engine &&
                             mutation == session.mutation && own == session.liveTurn) {
@@ -677,7 +685,7 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                                 JSONObject().put("capture_request", capture)
                                     .put("context", liveAgentContext(simpleAgentContext(workspace))))
                         }
-                    } else { session.waitingTurn = null; if (own != null) session.liveTurn = null }
+                    } else { session.waitingTurn = null; session.pendingCommand = null; if (own != null) session.liveTurn = null }
                     if (isActive && workspace.engine === engine && mutation == session.mutation) session.reviewReadError = ""
                 }
             }
@@ -695,6 +703,37 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
 
 @Composable fun AgentPane(engine: Engine?, session: AgentSession, workspace: Workspace) {
     val scope = workspace.viewModelScope
+    var commandReview by remember(engine, session) { mutableStateOf<PendingAgentCommand?>(null) }
+    var commandDecisionBusy by remember(engine, session) { mutableStateOf(false) }
+    commandReview?.let { review ->
+        fun current() = engine != null && workspace.engine === engine && !session.stopPending &&
+            session.tip == review.turn && session.pendingCommand == review
+        fun decide(accepted: Boolean) {
+            if (!current() || commandDecisionBusy || engine == null) return
+            commandDecisionBusy = true
+            scope.launch {
+                try {
+                    engine.request("POST", "/api/docs/workspace/agent/python/review-exact",
+                        JSONObject().put("turn", review.turn).put("id", review.id).put("accepted", accepted)
+                            .put("before", debugHash("")).put("after", debugHash(review.preview)))
+                    if (current()) session.pendingCommand = null
+                    if (commandReview == review) commandReview = null
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { if (current()) session.error = "Could not submit command decision: ${failure.message}" }
+                finally { commandDecisionBusy = false }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { commandReview = null },
+            title = { Text("Run sandboxed command") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                SelectionContainer { Text(review.preview) }
+                if (!current()) Text("This command request has ended.")
+            } },
+            confirmButton = { TextButton(onClick = { decide(true) }, enabled = current() && !commandDecisionBusy) { Text("Run once") } },
+            dismissButton = { TextButton(onClick = { if (current()) decide(false) else commandReview = null }, enabled = !commandDecisionBusy) { Text(if (current()) "Decline command" else "Close") } },
+        )
+    }
     val running = if (session.branchEdit?.user == false) session.sending else session.running
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -735,6 +774,9 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                 if (turn.status == "running") Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                     Text(if (session.stopPending) "Stopping…" else activity?.phase ?: "Starting…", fontSize = 12.sp)
+                }
+                session.pendingCommand?.takeIf { it.turn == turn.id && session.tip == turn.id }?.let { pending ->
+                    TextButton(onClick = { commandReview = pending }, enabled = !session.stopPending) { Text("Review command") }
                 }
                 val answer = turn.answer ?: turn.error ?: activity?.answer
                 if (answer != null) {

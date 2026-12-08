@@ -698,6 +698,12 @@ struct Review {
 }
 #[async_trait::async_trait]
 impl crate::python_agent::Review for Review {
+    fn command_access(&self) -> bool {
+        self.state.folder_open && self.history.is_some()
+    }
+    async fn approve_command(&mut self, cwd: &std::path::Path, preview: &str) -> anyhow::Result<bool> {
+        Ok(self.queue.edits.submit_command(cwd, preview).await.is_ok())
+    }
     fn ui_tools(&self) -> Vec<Value> {
         let mut tools=super::agent_proposals::catalogue();
         tools.push(json!({"name":"git_status","description":"Read the saved workspace's Git branch, upstream, ahead/behind and staged, unstaged, untracked or conflicted paths. This is a disk observation, not Hickory source/output verification or unsaved editor content. Use changeset_status for reconstruction. No mutation.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));

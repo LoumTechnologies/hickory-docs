@@ -9,6 +9,7 @@ struct NativePendingAgentReview: Decodable, Identifiable {
     let newText: String
     let editor: Bool
     let status: String
+    var isCommand: Bool { name == "Run sandboxed command" }
 
     func matches(_ other: Self) -> Bool {
         id == other.id && !editor && !other.editor && status == "pending" && other.status == "pending"
@@ -962,7 +963,7 @@ struct AgentPane: View {
                     Button {
                         openReview = OpenReview(turn: turn, change: change)
                     } label: {
-                        Label("Review \(change.path ?? change.name)", systemImage: "doc.badge.ellipsis").lineLimit(1)
+                        Label(change.isCommand ? "Review command" : "Review \(change.path ?? change.name)", systemImage: change.isCommand ? "terminal" : "doc.badge.ellipsis").lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 4)
                 }
             }
@@ -1002,13 +1003,19 @@ struct AgentPane: View {
         }
         .sheet(item: $openReview) { proposal in
             VStack(alignment: .leading, spacing: 12) {
-                Text(proposal.change.path ?? proposal.change.name).font(.headline)
-                Text("Compare the saved source with the proposed replacement. Approval lets the host recheck and attempt the edit; it does not save an editor draft or verify the result.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(proposal.change.isCommand ? proposal.change.name : proposal.change.path ?? proposal.change.name).font(.headline)
+                if !proposal.change.isCommand {
+                    Text("Compare the saved source with the proposed replacement. Approval lets the host recheck and attempt the edit; it does not save an editor draft or verify the result.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        reviewText("Before", proposal.change.oldText)
-                        reviewText("Proposed", proposal.change.newText)
+                        if proposal.change.isCommand {
+                            reviewText("Permission requested", proposal.change.newText)
+                        } else {
+                            reviewText("Before", proposal.change.oldText)
+                            reviewText("Proposed", proposal.change.newText)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !session.reviewError.isEmpty {
@@ -1019,7 +1026,7 @@ struct AgentPane: View {
                     Spacer()
                     Group {
                         Button("Reject") { decide(proposal, accepted: false) }
-                        Button("Approve") { decide(proposal, accepted: true) }.buttonStyle(.borderedProminent)
+                        Button(proposal.change.isCommand ? "Run once" : "Approve") { decide(proposal, accepted: true) }.buttonStyle(.borderedProminent)
                     }.disabled(reason: !session.canDecide(proposal.change, turn: proposal.turn) ? "This preview is no longer actionable. Close and read the current review." : nil)
                 }
             }.padding().frame(idealWidth: 680, minHeight: 360, idealHeight: 500)

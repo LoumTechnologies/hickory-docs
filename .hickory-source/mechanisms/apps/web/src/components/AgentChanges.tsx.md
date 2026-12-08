@@ -63,7 +63,7 @@ export function AgentChanges({ doc, state, running, apply, update, submitDecisio
   const latest = useRef(decide); latest.current = decide;
   const opened = useRef(new Set<string>());
   useEffect(() => {
-    state?.edits?.changes.forEach(change => {
+    state?.edits?.changes.filter(change => change.name !== "Run sandboxed command").forEach(change => {
       const id = `proposal:${doc}:${change.id}`;
       publishReading(id, { title: "Proposed change", path: change.path ?? change.name,
         before: change.oldText, after: change.newText, status: change.status,
@@ -91,7 +91,7 @@ export function AgentChanges({ doc, state, running, apply, update, submitDecisio
     });
     add("open", "Open conversation change review", { id: { type: "string", maxLength: 4096 } }, true, async args => {
       const change = state.edits?.changes.find(c => c.id === args.id);
-      if (!change) return { status: "unavailable", reason: "Observe a current proposal identity" };
+      if (!change || change.name === "Run sandboxed command") return { status: "unavailable", reason: "Observe a current document proposal identity" };
       openReading(`proposal:${doc}:${change.id}`, `${change.path ?? change.name} · review`);
       return { status: "completed", value: { review_open_requested: change.id } };
     });
@@ -124,14 +124,21 @@ the conversation. The recorded comparison remains available through View change.
 <storycode:copy id="f-d82ea3dcdcf9-proposal-controls">
   const invoke = useUiCommands(commands);
   if (!state?.edits || (!state.edits.changes.length && !error)) return null;
-  return <section className="agent-changes" aria-label="Conversation document edits">
-    {!submitDecision && state.edits.changes.some(c => c.status === "pending") && <label>
+  return <section className="agent-changes" aria-label="Conversation reviews">
+    {!submitDecision && state.edits.changes.some(c => c.status === "pending" && c.name !== "Run sandboxed command") && <label>
       <input type="checkbox" aria-label="Always approve document edits in this conversation" checked={state.edits.mode === "auto-accept"}
         onChange={e => void invoke(`${parent}:mode`, { mode: e.target.checked ? "auto-accept" : "review" })} />
       Always approve document edits in this conversation
     </label>}
     {error && <p role="alert">{error}</p>}
-    {state.edits.changes.map(change => <div key={change.id} className="agent-change-link">
+    {state.edits.changes.map(change => change.name === "Run sandboxed command" ? <details key={change.id} open={change.status === "pending"}>
+      <summary>{change.name} · {change.status}</summary>
+      <pre>{change.newText}</pre>
+      {change.status === "pending" && <>
+        <button className="btn" onClick={() => void invoke(`${parent}:decision`, { id: change.id, accepted: false })}>Decline command</button>
+        <button className="btn" onClick={() => void invoke(`${parent}:decision`, { id: change.id, accepted: true })}>Run once</button>
+      </>}
+    </details> : <div key={change.id} className="agent-change-link">
       <span>{change.status === "pending" ? "Proposed change" : change.status === "applying" ? "Applying change" : `${change.status.charAt(0).toUpperCase()}${change.status.slice(1)} change`} · {change.path ?? change.name}</span>
       {change.status === "pending" && <DocumentReading id={`proposal:${doc}:${change.id}`} />}
       <button className="btn" onClick={() => void invoke(`${parent}:open`, { id: change.id })}>{change.status === "pending" ? "Review in document" : "View change"}</button>

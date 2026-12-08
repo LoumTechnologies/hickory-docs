@@ -1,4 +1,4 @@
-//! Conversation-owned edit policy. The agent calls the same tools in both modes.
+//! Conversation-owned review policy for edit previews and one-time command grants.
 use super::super::agent_context::EditorBuffer;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
+
+const COMMAND_REVIEW: &str = "Run sandboxed command";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -72,6 +74,7 @@ impl Edits {
             .iter_mut()
             .find(|c| c.id == id && c.status == "pending")
             .context("This proposal is no longer editable.")?;
+        anyhow::ensure!(change.name != COMMAND_REVIEW, "A command approval preview cannot be edited.");
         if change.new_text != replacement {
             change.new_text = replacement.clone();
             self.revised.lock().unwrap().insert(id.into(), replacement);
@@ -117,6 +120,9 @@ impl Edits {
     ) -> Result<String> {
         self.submit_with_policy(name, path, old_text, new_text, editor, false)
             .await
+    }
+    pub async fn submit_command(&self, cwd: &std::path::Path, preview: &str) -> Result<String> {
+        self.submit_review(COMMAND_REVIEW.into(), Some(cwd.display().to_string()), String::new(), preview.into()).await
     }
     /// Mandatory approval remains independent of a conversation's auto-accept policy.
     pub async fn submit_review(

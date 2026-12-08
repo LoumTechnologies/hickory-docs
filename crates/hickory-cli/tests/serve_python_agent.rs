@@ -1304,3 +1304,73 @@ async fn bounded_workspace_capture_reaches_inference_and_stops_with_large_exclud
     );
     assert_eq!(model.requests.lock().unwrap().len(), 1);
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn sandboxed_command_git_init_requires_its_own_agent_pane_grant() {
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    app.state.agent.set_llm_override(Model::new([
+        json!({"python":"print(tool('run_command', {'argv':['git','init']}))"}),
+        json!({"python":"print(tool('run_command', {'argv':['git','init']}))"}),
+        json!({"done":"The second command completed."}),
+    ]));
+    let id = app.send("Initialize Git in this folder", None).await;
+    let first = app.pending().await;
+    let cwd = app.root.to_str().unwrap();
+    assert_eq!(first["name"], "Run sandboxed command");
+    assert_eq!(first["path"], cwd);
+    let preview = first["newText"].as_str().unwrap();
+    assert!(preview.contains(cwd) && preview.contains("\"git\"") && preview.contains("\"init\""));
+    assert!(!app.root.join(".git").exists());
+    let route = app.route("/python/review");
+    let (status, _) = app
+        .request("POST", &route, json!({"mode":"auto-accept"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        app.request(
+            "POST",
+            &route,
+            json!({"id":first["id"],"accepted":true,"new_text":"forged preview"})
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        app.request("POST", &route, json!({"id":first["id"],"accepted":false}))
+            .await
+            .0,
+        200
+    );
+
+    let second = app.pending().await;
+    assert_ne!(second["id"], first["id"]);
+    assert!(!app.root.join(".git").exists());
+    use sha2::{Digest, Sha256};
+    let digest = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let (status, body) = app
+        .request(
+            "POST",
+            &app.route("/python/review-exact"),
+            json!({
+                "turn":id, "id":second["id"],"accepted":true,
+                "before":digest(""),"after":digest(second["newText"].as_str().unwrap()),
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let turn = app.wait(&id).await;
+    assert_eq!(turn["status"], "ok", "{turn}");
+    assert!(app.root.join(".git/HEAD").is_file());
+    let source = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
+    assert!(
+        source.contains("python-command-result") && source.contains(cwd),
+        "{source}"
+    );
+    assert!(
+        source.contains("The user declined command access"),
+        "{source}"
+    );
+    assert!(source.contains("\"exit_status\":0"), "{source}");
+}

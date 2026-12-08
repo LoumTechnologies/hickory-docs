@@ -76,6 +76,35 @@ impl Host<'_> {
         Ok(result)
     }
 
+    // The same scope is shown to the reviewer, passed to the launcher and
+    // retained with the result. An approved edit cannot authorize this call.
+    async fn run_command(&mut self, args: &Value) -> Result<Value> {
+        ensure!(self.review.command_access(), "Open a workspace folder in the Agent pane to request command access");
+        let request: command::Request = serde_json::from_value(args.clone())?;
+        let grant = request.scope(&self.config.root)?;
+        let details = request.details(&grant);
+        metadata(&self.session, "python-command-request", &details)?;
+        let receipt = command::Receipt::new(&self.session, details);
+        let backend = match command::Backend::select(hickory_executor_sandbox::policy::Sandbox::detect()) {
+            Ok(backend) => backend,
+            Err(error) => return receipt.refused(&error),
+        };
+        let approved = self.review.approve_command(&grant.cwd, &request.preview(&grant)).await;
+        match approved {
+            Ok(true) => {}
+            Ok(false) => return receipt.refused(&anyhow::anyhow!("The user declined command access")),
+            Err(error) => return receipt.refused(&error),
+        }
+        let mut approved = request.details(&grant);
+        approved["approved"] = json!(true);
+        metadata(&self.session, "python-command-approval", &approved)?;
+        crate::engine::require_ordinary_agent_context_at(&self.config.root).await?;
+        match backend.run(&request, &grant, self.cancel).await {
+            Ok(outcome) => receipt.finish(outcome),
+            Err(error) => receipt.refused(&error),
+        }
+    }
+
     async fn tool(&mut self, params: &Value) -> Result<Value> {
         if self.private.is_some()
             && !matches!(
@@ -93,6 +122,9 @@ impl Host<'_> {
         let name = params["name"]
             .as_str()
             .context("Tool name must be a string")?;
+        if name == command::NAME {
+            return self.run_command(&params["arguments"]).await;
+        }
         if matches!(name, "history_search" | "history_read") {
             return self.history_tool(name, &params["arguments"]).await;
         }

@@ -50,6 +50,23 @@ confined process, and call Hickory tools. They cannot execute a shell, write
 workspace files directly or invoke unrestricted verification commands. `HICKORY_EXECUTOR=local`
 does not disable this confinement. Hosted Windows support remains unavailable.
 
+### Run a command in an open folder
+
+Open the real folder in Hickory, choose **Hickory Python** in the Agent pane, and
+ask it to initialize Git. Open **Run sandboxed command** in the review. It shows
+the exact arguments, the resolved working directory, and the folder the command
+can modify. Approve once to run it. Declining leaves the folder untouched.
+Automatic document-edit approval is independent of command permission.
+
+An approved `git init` creates `.git/` in that directory. Commands can use other
+executables available inside the sandbox, with the same folder scope. The host
+clears inherited environment variables, supplies an empty temporary home, and
+blocks network access and writes through symlinks to locations outside the grant.
+A supported macOS Seatbelt or Linux Bubblewrap sandbox is required on the
+workspace host. The session records the command, directory, exit status, and
+bounded output. **Stop** interrupts a running command. Check the folder for
+changes made before it stopped.
+
 In an attached application window, Python and ACP agents can also discover
 registered controls with `ui_observe` and invoke their current `ui_act` handles.
 Current coverage includes cell Run/source/transcript controls, menu disclosure,

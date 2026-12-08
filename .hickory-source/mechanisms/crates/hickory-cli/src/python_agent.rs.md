@@ -167,6 +167,12 @@ pub struct HistoryCapture {
 
 #[async_trait::async_trait]
 pub trait Review: Send {
+    fn command_access(&self) -> bool {
+        false
+    }
+    async fn approve_command(&mut self, _cwd: &Path, _preview: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Explicit host promise: approval does not import ordinary editor/runtime context.
     fn private_prediction_safe(&self) -> bool {
         false
@@ -463,6 +469,7 @@ request message. A changed payload with the same identity still conflicts.
 <storycode:copy id="f-609d98dd1fad-Host">
 struct Host<'a> {
     config: &'a Config,
+    cancel: Option<&'a AtomicBool>,
     limits: RuntimeLimits,
     client: &'a dyn LlmClient,
     review: &'a mut dyn Review,
@@ -491,6 +498,7 @@ struct Host<'a> {
 ### `host`
 
 <storycode:copy id="f-609d98dd1fad-host">
+mod command;
 mod host;
 </storycode:copy>
 <a id="f-609d98dd1fad-private"></a>
@@ -756,6 +764,9 @@ pub async fn run_conversation(
         .as_array_mut()
         .unwrap()
         .extend(review.ui_tools());
+    if private.is_none() && review.command_access() {
+        catalogue["tools"].as_array_mut().unwrap().push(command::schema());
+    }
     let mut bootstrap = json!({
         "prompt":config.prompt,"max_turns":config.max_turns,"context":conversation.context,
         "document":config.doc.as_ref().map(|doc| doc.strip_prefix(&config.root).unwrap_or(doc).display().to_string()),
@@ -901,6 +912,7 @@ pub async fn run_conversation(
     let mut host = Host {
         limits,
         config: &config,
+        cancel: conversation.cancel.as_deref(),
         client,
         review,
         server,

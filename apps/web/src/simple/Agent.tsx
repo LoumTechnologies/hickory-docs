@@ -581,7 +581,7 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
             {streaming && <div className="agent-progress" role="status"><span aria-hidden="true" />{session.stopPending ? "Stopping…" : pending.length ? "Waiting for your review" : activity?.phase ?? "Starting…"}
               {pending.map(preview => <button key={preview.id} disabled={session.stopPending} title={preview.path ?? preview.name}
                 style={{ maxWidth: "60%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                onClick={event => setReview({ turn: turn.id, preview: { ...preview }, anchor: event.currentTarget })}>Review {preview.path ?? preview.name}</button>)}
+                onClick={event => setReview({ turn: turn.id, preview: { ...preview }, anchor: event.currentTarget })}>{preview.name === "Run sandboxed command" ? "Review command" : `Review ${preview.path ?? preview.name}`}</button>)}
             </div>}
             {answer && <RecordedMessage turn={turn.id} side="assistant" reviewRecordedPatch={reviewRecordedPatch} recorded={!streaming && turn.answer != null} buffer={session.document(`${turn.id}-agent`, answer)} />}
             {session.messageForks && turn.answer != null && (!turn.backend || turn.backend === "python") && <button onClick={() => newConversation ? newConversation(turn.id, "assistant") : session.select(turn.id, "assistant")}>Branch from assistant message</button>}
@@ -636,16 +636,19 @@ function AgentExactReview({ session, review, close }: {
   const decide = async (accepted: boolean) => {
     if (await session.decideReview(review.turn, review.preview, accepted)) close();
   };
-  return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label="Agent edit review" onKeyDown={event => {
+  const command = review.preview.name === "Run sandboxed command";
+  return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label={command ? "Agent command approval" : "Agent edit review"} onKeyDown={event => {
     if (event.key === "Escape") { event.preventDefault(); close(); }
   }}>
-    <header><strong>{review.preview.path ?? review.preview.name}</strong><button onClick={close}>Close</button></header>
+    <header><strong>{command ? review.preview.name : review.preview.path ?? review.preview.name}</strong><button onClick={close}>Close</button></header>
     {!current && <p role="status">This proposal changed or ended. Open the current proposal to make a decision.</p>}
     {session.reviewError && <p role="alert">{session.reviewError}</p>}
-    <h3>Before</h3><pre>{review.preview.oldText}</pre>
-    <h3>After</h3><pre>{review.preview.newText}</pre>
-    <button disabled={!current || session.reviewBusy} onClick={() => void decide(false)}>Decline edit</button>
-    <button disabled={!current || session.reviewBusy} onClick={() => void decide(true)}>Approve edit</button>
+    {command ? <pre>{review.preview.newText}</pre> : <>
+      <h3>Before</h3><pre>{review.preview.oldText}</pre>
+      <h3>After</h3><pre>{review.preview.newText}</pre>
+    </>}
+    <button disabled={!current || session.reviewBusy} onClick={() => void decide(false)}>{command ? "Decline command" : "Decline edit"}</button>
+    <button disabled={!current || session.reviewBusy} onClick={() => void decide(true)}>{command ? "Run once" : "Approve edit"}</button>
   </section>, document.body);
 }
 const subscriptionChoices = {

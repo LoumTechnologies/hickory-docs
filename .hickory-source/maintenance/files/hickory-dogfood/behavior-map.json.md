@@ -47307,6 +47307,26 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "anchor": "output-609d98dd1fad",
       "narrative_owner": "mechanism:crates/hickory-cli"
     },
+    "crates/hickory-cli/src/python_agent/command.rs": {
+      "source": ".hickory-source/guarantees/agent/python-execution-has-two-boundaries/contract.md",
+      "owner": "agent/python-execution-has-two-boundaries.md",
+      "used_by": [
+        "agent/python-execution-has-two-boundaries.md"
+      ],
+      "role": "implementation",
+      "sha256": "ba66678ed6b07cff5c1af99ea63dedc4caf9f1515d9735ad75317b2d298b64ad",
+      "construction": "fragments",
+      "fragments": [
+        "command-scope",
+        "command-run",
+        "command-seatbelt",
+        "command-bubblewrap",
+        "command-environment",
+        "command-witnesses"
+      ],
+      "anchor": "sandboxed-command-host",
+      "narrative_owner": "agent/python-execution-has-two-boundaries.md"
+    },
     "crates/hickory-cli/src/python_agent/host.rs": {
       "source": ".hickory-source/guarantees/verification/predictions-precede-managed-observation/implementation/crates/hickory-cli/src/python_agent/host.rs.md",
       "owner": "verification/predictions-precede-managed-observation.md",
