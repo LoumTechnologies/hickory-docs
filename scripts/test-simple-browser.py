@@ -1717,11 +1717,15 @@ if __name__ == "__main__":
                 + b"Spacer row.\r\n" * 120 + b"\r\nTail equation $t^2$.\r\n")
         rust_code_model = "--rust-code-model-only" in sys.argv
         rust_room = "--rust-room-only" in sys.argv
-        runnable_occurrences = "--rust-runnable-fence-occurrences-only" in sys.argv
-        fence_occurrences = runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
+        draft_runnable_occurrences = "--agent-draft-runnable-occurrences-only" in sys.argv
+        draft_occurrences = draft_runnable_occurrences or "--agent-draft-occurrences-only" in sys.argv
+        runnable_occurrences = draft_runnable_occurrences or "--rust-runnable-fence-occurrences-only" in sys.argv
+        fence_occurrences = draft_occurrences or runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
         generated_occurrences = "--rust-generated-occurrences-only" in sys.argv
         comparison_occurrences = "--rust-comparison-occurrences-only" in sys.argv
-        stock_occurrences = (generated_occurrences or comparison_occurrences) and "--stock-source-editor" in sys.argv
+        stock_occurrences = draft_occurrences or (
+            (generated_occurrences or comparison_occurrences) and "--stock-source-editor" in sys.argv
+        )
         rust_occurrences = (fence_occurrences or generated_occurrences or comparison_occurrences
                             or "--rust-occurrences-only" in sys.argv)
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
@@ -1829,7 +1833,12 @@ cost: int = "wrong"
             occurrence_prefix = f"# Notes 🐝\r\n\r\n```{fence_header}\r\n" if fence_occurrences else ""
             if fence_occurrences:
                 occurrence_source = occurrence_prefix + occurrence_source + "```\n\n```python\ntotal = 909\n```\n"
-            (folder / occurrence_path).write_bytes(occurrence_source.encode())
+            occurrence_saved = occurrence_source.encode()
+            if draft_occurrences:
+                occurrence_path = "conversation/draft.md"
+                (folder / occurrence_path).parent.mkdir(exist_ok=True)
+                occurrence_saved = b"Saved document stays separate.\r\n"
+            (folder / occurrence_path).write_bytes(occurrence_saved)
             if generated_occurrences:
                 occurrence_producer = (
                     '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">\n'
@@ -2077,7 +2086,7 @@ raise RuntimeError('wrong assistant fence')
             # The Simple Vite config also serves the main entry at / and
             # supplies the Rust editor archive used by the occurrence replay.
             vite_config = (["--config", "vite.config.ts", "--mode", "test"]
-                           if root_entry and not rust_occurrences and "--rust-patch-editor" not in sys.argv else ["--config", "vite.simple.config.ts"])
+                           if root_entry and (not rust_occurrences or draft_occurrences) and "--rust-patch-editor" not in sys.argv else ["--config", "vite.simple.config.ts"])
             vite_env = {**environment, "HICKORY_API_ORIGIN": backend}
             serve = []
             if rust_room:
@@ -2148,11 +2157,12 @@ raise RuntimeError('wrong assistant fence')
                     return [[start + utf16, end + utf16, kind] for start, end, kind in rows]
                 outer = authored_marks([[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]])
                 inner = authored_marks([[95, 100, "write"], [120, 125, "read"]])
-                driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
-                           outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner,
-                           readOnly=generated_occurrences, stock=stock_occurrences,
-                           comparison=comparison if comparison_occurrences else None)
-                assert (folder / occurrence_path).read_bytes() == occurrence_source.encode()
+                receipt = driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
+                                     outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner,
+                                     readOnly=generated_occurrences, stock=stock_occurrences, draft=draft_occurrences,
+                                     revealDraftCode=draft_runnable_occurrences,
+                                     comparison=comparison if comparison_occurrences else None)
+                assert (folder / occurrence_path).read_bytes() == occurrence_saved
                 if fence_occurrences:
                     assert not (folder / "shadowed.py").exists()
                 if generated_occurrences:
@@ -2160,6 +2170,8 @@ raise RuntimeError('wrong assistant fence')
                 source_kind = "generated" if generated_occurrences else "plain"
                 if fence_occurrences:
                     source_kind = "runnable fence" if runnable_occurrences else "fence"
+                    if draft_occurrences:
+                        source_kind = "Agent draft " + source_kind
                 elif comparison_occurrences:
                     assert git("rev-parse", "HEAD").strip() == comparison["target"]
                     assert git("diff", "--cached", "--name-only") == ""
@@ -2168,7 +2180,8 @@ raise RuntimeError('wrong assistant fence')
                                   "sourceKind": source_kind,
                                   "editor": "CodeMirror" if stock_occurrences else "Rust",
                                   "outer": outer, "inner": inner,
-                                  "staleReplyRefused": True, "savedBytesPreserved": True}))
+                                  "staleReplyRefused": True, "savedBytesPreserved": True,
+                                  **(receipt or {})}))
             elif rust_opening:
                 driver.act("rust-opening-markdown", url=driver.url, path=opening_path)
                 print("Browser: opening table and equation appeared early, stale results were refused, and the current table upgraded in place")

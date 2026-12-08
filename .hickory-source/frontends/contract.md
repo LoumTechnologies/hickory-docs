@@ -6262,6 +6262,28 @@ the main entry, and `--stock-source-editor` for CodeMirror. See
 The existing clangd hover replay also passed for keyboard and touch
 diagnostics, gutter overflow and stale Quick Fix refusal.
 
+### Occurrences in an unsent browser Agent draft
+
+Mounted Chromium at `/` and `/simple.html` pasted the draft with mixed
+line endings, an emoji heading, a shadowed Python binding, and a second
+fence. Genuine basedpyright marked the outer writes at `[42,47)` and
+`[56,61)` and the read at `[162,167)`. The inner write and read marked
+`[120,125)` and `[145,150)`. The comment, string and neighboring fence
+stayed clear. After the outer reply was held, moving the caret to the
+inner binding made its exact ranges visible. Releasing the old reply
+preserved the inner marks, selection and viewport.
+
+The runnable fence replay opened **Edit source text**. The outer writes
+moved to `[67,72)` and `[81,86)` and the read to `[187,192)`. The inner
+write and read marked `[145,150)` and `[170,175)`. Next Occurrence moved
+to the inner read in the same focused editor. Moving the caret to prose
+cleared the marks. Both layouts used a private draft address, and the
+saved `conversation/draft.md` sentinel stayed byte-identical.
+
+Replay with `scripts/test-simple-browser.py --agent-draft-occurrences-only`
+or `--agent-draft-runnable-occurrences-only`. Add `--browser-root` for the
+main entry point.
+
 ### Python completion in an unsent browser Agent draft
 
 Main and Simple Browser opened the Agent draft on a private language-service

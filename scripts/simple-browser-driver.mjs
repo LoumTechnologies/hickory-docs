@@ -1317,6 +1317,7 @@ try {
         case "rust-occurrences": {
           let held, holding = false;
           const exchanges = [];
+          const draftDocuments = new Map();
           const decode = message => typeof message !== "string" && message[0] === 2
             ? JSON.parse(message.subarray(1).toString()) : undefined;
           await page.routeWebSocket(/.*/, route => {
@@ -1325,9 +1326,13 @@ try {
             const requests = new Set();
             route.onMessage(message => {
               const frame = decode(message);
+              if (request.draft && frame?.method === "textDocument/didOpen") {
+                const document = frame.params.textDocument;
+                if (document.uri.startsWith("hick-draft:///")) draftDocuments.set(document.uri, document.text);
+              }
               if (frame?.method === "textDocument/documentHighlight") {
                 requests.add(frame.id);
-                exchanges.push({ id: frame.id, position: frame.params.position });
+                exchanges.push({ id: frame.id, uri: frame.params.textDocument.uri, position: frame.params.position });
                 if (holding && frame.params.position.line === request.outerLine) pendingOuter.add(frame.id);
               }
               server.send(message);
@@ -1349,7 +1354,8 @@ try {
           }
           await page.goto(url.href);
           if (!request.stock) await page.waitForFunction(() => window.rustEditorInstantiated === true);
-          await page.getByRole("button", { name: request.path, exact: true }).click();
+          if (request.draft) await menu("View", "Agent");
+          else await page.getByRole("button", { name: request.path, exact: true }).click();
           if (request.comparison) {
             await menu("View", "Repository history");
             const history = page.getByRole("dialog", { name: "Repository history", exact: true });
@@ -1407,6 +1413,20 @@ try {
             [Number(dataset.from), Number(dataset.to), dataset.kind]));
           const { outer, inner } = request;
           const outerStart = outer[0][0], innerStart = inner[0][0], innerRead = inner[1][0];
+          if (request.draft) {
+            await field.focus();
+            await field.evaluate((input, source) => {
+              const clipboardData = new DataTransfer();
+              clipboardData.setData("text/plain", source);
+              input.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+            }, request.source);
+            await expect.poll(async () => (await state()).source).toBe(request.source);
+            await expect.poll(() => [...draftDocuments.values()]).toEqual([request.source]);
+            if (request.revealDraftCode) {
+              await page.getByRole("button", { name: "Edit source text", exact: true }).click();
+              await expect(field).toContainText("return total");
+            }
+          }
           const before = await state();
           expect(before.source).toBe(request.stock ? request.source : display(request.source));
           await select(outerStart);
@@ -1430,13 +1450,20 @@ try {
           await expect.poll(() => !!held).toBe(true);
           await select(innerStart);
           await expect.poll(marks).toEqual(inner);
+          const beforeLateReply = await state();
           holding = false;
           expect(held()).toHaveLength(outer.length);
           await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           expect(await marks()).toEqual(inner);
+          expect(await state()).toEqual(beforeLateReply);
           await field.press(`${process.platform === "darwin" ? "Meta" : "Control"}+Alt+ArrowDown`);
-          await expect.poll(state).toEqual({ ...before,
-            selection: [displayOffset(innerRead), displayOffset(innerRead)], focused: true });
+          const readOffset = request.stock ? innerRead : displayOffset(innerRead);
+          // Navigating an occurrence below the short composer can scroll it.
+          // The delayed provider reply must leave the viewport intact.
+          const withoutScroll = ({scroll: _scroll, ...reading}) => reading;
+          const navigationState = request.draft ? async () => withoutScroll(await state()) : state;
+          await expect.poll(navigationState).toEqual({ ...(request.draft ? withoutScroll(before) : before),
+            selection: [readOffset, readOffset], focused: true });
           await expect.poll(marks).toEqual(inner);
           expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
           if (request.comparison) {
@@ -1479,6 +1506,18 @@ try {
             await popup.getByRole("button", { name: "Close comparison", exact: true }).click();
             await expect(line).toHaveCount(0);
             expect(await state()).toEqual(beforeComparison);
+          }
+          if (request.draft) {
+            const [draftUri] = draftDocuments.keys();
+            expect(draftUri).toMatch(/^hick-draft:\/\/\/[0-9a-f]{32}\.md$/);
+            expect(exchanges.filter(exchange => exchange.position).map(exchange => exchange.uri))
+              .toContain(draftUri);
+            const navigated = await state();
+            await select(0);
+            await expect.poll(marks).toEqual([]);
+            expect(await state()).toEqual({ ...navigated, selection: [0, 0] });
+            value = { caret: readOffset, viewport: [navigated.width, navigated.height],
+              scroll: navigated.scroll, draftUri, proseMarksCleared: true };
           }
           if (request.readOnly) {
             if (request.stock) await expect(field).toHaveAttribute("contenteditable", "false");
