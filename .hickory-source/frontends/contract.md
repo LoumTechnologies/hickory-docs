@@ -6171,6 +6171,10 @@ A completion-only run on Windows 2022 confirmed the exact saved Markdown
 bytes, a virtual Python output, and unchanged editor bounds of approximately
 757 by 665 pixels. The completion receipt preceded a timeout closing the
 workspace window. [Windows completion receipt](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47965875603)
+WinForms disposes its application context when the message loop exits.
+After making workspace-host disposal idempotent, the focused replay
+finished both the native editor assertions and clean workspace shutdown.
+[Passing Windows completion replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47970629383)
 
 Signature help follows that same exact contributor projection. In both
 Chromium editor variants at both entry points, the replay continued from
