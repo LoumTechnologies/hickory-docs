@@ -349,6 +349,9 @@ def mac_routed_acceptance(root, folder, cases, events, origin, *, rust, installe
         "swift", "test", "--package-path", "apps/apple-simple",
         "--scratch-path", "target/apple-simple-appkit-spm",
     ]
+    if bundle := environment.get("HICKORY_MAC_ROUTED_TEST_BUNDLE"):
+        command = ["xcrun", "xctest", "-XCTest", "HickorySimpleTests.MacCaretCompletionTests/testLiveRoutedCompletions"]
+        options = [str(Path(bundle).resolve(strict=True))]
     completed = subprocess.run(command + options, cwd=ROOT, env=environment, timeout=420)
     if not receipt_path.exists() or (installed is None and not events.exists()):
         raise RuntimeError(f"AppKit replay exited {completed.returncode} without a mounted provider receipt.")
@@ -522,7 +525,16 @@ def grouped_snippet_acceptance(driver, root, path, source, size, events):
     print("PASS: grouped snippets retained both ordinal fields and mirrors through one Undo/Redo with one shared import")
 
 
-def installed_member_fixture(root, folder, language):
+def fenced_python_source(body, kind):
+    attributes = ' exec="true" id="book"' if kind == "runnable" else ""
+    return (
+        "# Notebook 🐝\n\n  ```python" + attributes + "\n"
+        + "".join("  " + line for line in body.splitlines(keepends=True))
+        + "  ```\n\n```python\nneighbor = 1\n```\n"
+    )
+
+
+def installed_member_fixture(root, folder, language, *, fence=None):
     if language == "python":
         name = "basedpyright"
         server = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
@@ -536,6 +548,9 @@ def installed_member_fixture(root, folder, language):
             "book = Book()\n"
             "price = book.priceCents\n"
         )
+        if fence:
+            path = "reader.md"
+            source = fenced_python_source(source, fence)
         (root / path).write_bytes(source.encode())
     elif language == "typescriptreact":
         name = "typescript-language-server"
@@ -563,7 +578,10 @@ def installed_member_fixture(root, folder, language):
         version = subprocess.check_output([*version_command, "--version"], text=True, timeout=10).splitlines()[0]
 
     if language in {"python", "typescriptreact"}:
-        package = json.loads((server.parent.parent / "package.json").read_text())
+        manifest = server.parent / "package.json"
+        if not manifest.is_file():
+            manifest = server.parent.parent / "package.json"
+        package = json.loads(manifest.read_text())
         assert package["name"] == name, package["name"]
         version = package["version"]
         provider = ["node", str(server), "--stdio"]
@@ -572,8 +590,11 @@ def installed_member_fixture(root, folder, language):
     preceding = source[:anchor]
     case = {
         "path": path, "source": source, "label": label, "trigger": trigger, "prefix": prefix,
-        "anchor": anchor, "line": preceding.count("\n"), "character": len(preceding.rsplit("\n", 1)[-1]),
+        "anchor": len(preceding.encode("utf-16-le")) // 2,
+        "line": preceding.count("\n"), "character": len(preceding.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2,
     }
+    if fence:
+        case.update(fence=fence, projectedLine=case["line"] - 3, projectedCharacter=case["character"] - 2)
     launch = folder / f"{language}-provider-launch"
     command = [
         sys.executable, "-c",
@@ -607,30 +628,39 @@ def check_installed_completion(workspace, language, case, installed):
         message = row['message']
         if row['event'] == 'request':
             params = message['params']
-            if provider_uri_path(params['textDocument']['uri']) == source_path:
+            child = provider_uri_path(params['textDocument']['uri'])
+            if case.get("fence"):
+                if child.suffix == ".py" and child.parent.parent.name.startswith("hick-inspection-"):
+                    assert not child.exists(), child
+                    requests[message['id']] = params
+            elif child == source_path:
                 requests[message['id']] = params
         else:
             result = message.get('result')
             replies[message['id']] = result.get('items', []) if isinstance(result, dict) else result or []
     trigger, offer = None, None
+    line = case.get("projectedLine", case["line"])
+    character = case.get("projectedCharacter", case["character"])
     for identifier, params in requests.items():
         position = params['position']
-        if position['line'] != case['line']:
+        if position['line'] != line:
             continue
         context = params.get('context') or {}
-        if position['character'] == case['character'] and context.get('triggerCharacter') == case['trigger']:
+        if position['character'] == character and context.get('triggerCharacter') == case['trigger']:
             trigger = position
-        if position['character'] == case['character'] + len(case['prefix']):
+        if position['character'] == character + len(case['prefix']):
             if any(item['label'].strip() == case['label'] for item in replies.get(identifier, [])):
                 offer = position
     assert trigger is not None and offer is not None, (language, case, requests, trace)
     assert source_path.read_bytes() == case['source'].encode()
+    if case.get("fence"):
+        assert not list(workspace.glob("*.py"))
     return {**provider, 'trigger_position': trigger, 'offer_position': offer}
 
-def installed_completion_fixtures(root, folder, languages):
+def installed_completion_fixtures(root, folder, languages, *, fence=None):
     cases, servers, providers = {}, {}, {}
     for language in languages:
-        profile, server, launch, provider = installed_member_fixture(root, folder, language)
+        profile, server, launch, provider = installed_member_fixture(root, folder, language, fence=fence)
         cases.update(profile)
         entry = server[language]
         entry["command"] = traced_provider_command(folder, language, entry["command"], "textDocument/completion")
@@ -1145,9 +1175,12 @@ def main():
         )
         browser_selection = bool(authored_layout) or "--browser-completion-selection" in sys.argv
         rust_routed = "--rust-routed" in sys.argv or (browser_selection and "--rust-editor" in sys.argv)
-        mac_installed = any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
+        mac_fence = next((kind for kind, flag in (
+            ("ordinary", "--mac-fence-python"), ("runnable", "--mac-runnable-fence-python")
+        ) if flag in sys.argv), None)
+        mac_installed = bool(mac_fence) or any(option in sys.argv for option in ("--mac-installed", "--mac-rust-installed"))
         mac_selection = any(option in sys.argv for option in ("--mac-completion-selection", "--mac-rust-completion-selection"))
-        mac_rust_routed = any(option in sys.argv for option in
+        mac_rust_routed = (bool(mac_fence) and "--rust-editor" in sys.argv) or any(option in sys.argv for option in
                              ("--mac-rust-routed", "--mac-rust-installed", "--mac-rust-completion-selection"))
         mac_routed = mac_installed or mac_selection or mac_rust_routed or "--mac-routed" in sys.argv
         root_routed = "--root-routed" in sys.argv
@@ -1192,7 +1225,9 @@ def main():
         elif mac_selection or android_selection or browser_selection:
             cases, servers, events = completion_selection_fixtures(root, folder)
         elif mac_installed:
-            cases, servers, mac_providers = installed_completion_fixtures(root, folder, INSTALLED_COMPLETION_LANGUAGES)
+            cases, servers, mac_providers = installed_completion_fixtures(
+                root, folder, ("python",) if mac_fence else INSTALLED_COMPLETION_LANGUAGES, fence=mac_fence,
+            )
         elif android_language:
             cases, servers, events, installed_provider = installed_member_fixture(root, folder, android_language)
         elif routed:
@@ -1214,13 +1249,8 @@ book = Book()
 book
 '''
             if fence_python:
-                attributes = ' exec="true" id="book"' if fence_python == "runnable" else ""
                 body = source.removesuffix("book\n") + "book.priceCents\n"
-                source = (
-                    "# Notebook 🐝\n\n  ```python" + attributes + "\n"
-                    + "".join("  " + line for line in body.splitlines(keepends=True))
-                    + "  ```\n\n```python\nneighbor = 1\n```\n"
-                )
+                source = fenced_python_source(body, fence_python)
             (root / path).write_bytes(source.encode())
             provider = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
             servers = {"python": {"command": ["node", str(provider), "--stdio"]}}

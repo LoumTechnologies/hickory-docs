@@ -6132,7 +6132,16 @@ Run `scripts/test-source-completion-browser.py` with `--fence-python` or
 to select those variants. The eight `fence-browser-*.log` receipts in
 the same directory identify the passing combinations. The older-engine
 control reached the typed period without a Python member popup.
-Native completion and history in fences still need mounted replays.
+Mounted AppKit and Rust-backed AppKit also passed both kinds of fence
+with basedpyright 1.40.2. The provider received the period and prefix
+queries at zero-based Python line 6, characters 13 and 15. Tab accepted
+the member at authored UTF-16 offset 200 in the ordinary fence or 222 in
+the runnable fence. Undo restored `pC` at 192 or 214, and Redo restored
+the member and caret. Both editors emphasized `amount: int` then
+`currency: str`, keeping focus, viewport and scroll. Markdown on disk
+kept its original bytes and no Python file was generated. See the four
+`fence-appkit-*.log` receipts in the same directory. Native UIKit,
+Android, KDE and WinForms fence completion still need mounted replays.
 
 ### Generated Python occurrence reading in the browser
 
