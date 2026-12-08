@@ -6629,8 +6629,20 @@ emoji, distinct read and write styles, and refusal after a caret or
 source revision change. Both browser entry points and the Rust-backed
 Simple Browser replayed the genuine Python fixture with the same ranges.
 See the captures and receipts under `target/issue137-kde-occurrences`
-and `target/issue137-kde-occurrences-genuine`. The WinForms build passed.
-Live WinForms painting still needs verification.
+and `target/issue137-kde-occurrences-genuine`.
+
+Mounted WinForms opened the Markdown contributor `chapter%#.md` from its
+project entry. With basedpyright, the outer binding marked UTF-16 writes
+at `[78,83)` and `[88,93)` and a read at `[173,178)`. The shadowing
+binding marked a write at `[140,145)` and a read at `[161,166)`. The
+neighboring contributor, string and comment produced no marks in the
+open editor. Native Next and Previous moved between the outer writes.
+After the held outer reply arrived, the inner marks remained and Next
+moved to 161. The editor kept focus, its approximate 757-by-665-pixel
+viewport and first visible row 0. The saved Markdown files stayed exact
+and the Python output stayed virtual.
+[Windows 2022 replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47971079618) and
+[Windows 2025 replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/47973100046).
 
 ### Project-wide navigation in the native desktop panes
 
