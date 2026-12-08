@@ -2530,6 +2530,24 @@ class NativeLanguage(
     suspend fun readCallHint(source: String, at: Int): NativeCallHint? =
         nativeCallHint(readCaret("textDocument/signatureHelp", source, at) as? JSONObject)
 
+    internal suspend fun readSymbolDocumentation(source: String, at: Int): String? {
+        val provider = epoch
+        val revision = buffer.sourceRevision
+        val selection = buffer.state.selection
+        fun current() = opened && buffer.language === this && !buffer.resourceDeleted &&
+            epoch == provider && buffer.sourceRevision == revision &&
+            buffer.text == source && buffer.state.selection == selection && buffer.state.composition == null
+        if (!current() || at !in 0..source.length || source.getOrNull(at)?.isLowSurrogate() == true) return null
+        sync()
+        return try {
+            val params = JSONObject().put("textDocument", doc()).put("position", languagePosition(source, at))
+            val reply = request("textDocument/hover", params) as? JSONObject
+            if (current()) nativeMarkupText(reply?.opt("contents")).trim().take(6000).takeIf { it.isNotEmpty() }
+            else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+    }
+
     suspend fun inspect() {
         if (!opened) return
         sync(); val source = buffer.text; val selection = buffer.state.selection; val current = epoch; val id = ++inspection

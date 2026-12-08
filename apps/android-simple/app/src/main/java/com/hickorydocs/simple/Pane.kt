@@ -1039,6 +1039,10 @@ private fun DrawScope.drawNativeDiagnosticMarks(
     }
 }
 
+private data class AndroidSymbolDocumentationRequest(
+    val offset: Int, val pointer: Boolean, val id: java.util.UUID = java.util.UUID.randomUUID(),
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun LanguageEditor(
     buffer: DocumentBuffer, debug: NativeDebugger?, modifier: Modifier = Modifier,
@@ -1256,6 +1260,52 @@ private fun DrawScope.drawNativeDiagnosticMarks(
     val diagnosticError = MaterialTheme.colorScheme.error
     val diagnosticInfo = MaterialTheme.colorScheme.onSurfaceVariant
     var textLayout by remember(buffer) { mutableStateOf<TextLayoutResult?>(null) }
+    var symbolRequest by remember(buffer, service, providerVersion, revision, source, selection, composing) {
+        mutableStateOf<AndroidSymbolDocumentationRequest?>(null)
+    }
+    var symbolText by remember(symbolRequest) { mutableStateOf<String?>(null) }
+    fun documentationCurrent(request: AndroidSymbolDocumentationRequest) =
+        symbolRequest == request && buffer.language === service && service?.caretProviderVersion == providerVersion &&
+            buffer.text == source && buffer.sourceRevision == revision && buffer.state.selection == selection &&
+            buffer.state.composition == null && !buffer.resourceDeleted
+    fun showSymbolDocumentation(offset: Int = selection.min, pointer: Boolean = false): Boolean {
+        if (service == null || buffer.language !== service || composing || buffer.resourceDeleted ||
+            heldPunctuation != null || offset !in 0..source.length) return false
+        if (pointer && (menu || completionInput != null || callHint != null || symbolRequest?.pointer == false)) return false
+        if (!pointer) {
+            completionInput = null
+            service.cancelCompletion()
+        }
+        if (!pointer || symbolRequest?.offset != offset) symbolRequest = AndroidSymbolDocumentationRequest(offset, pointer)
+        return true
+    }
+    LaunchedEffect(symbolRequest) {
+        val request = symbolRequest ?: return@LaunchedEffect
+        if (request.pointer) kotlinx.coroutines.delay(350)
+        if (!documentationCurrent(request)) return@LaunchedEffect
+        val answer = service?.readSymbolDocumentation(source, request.offset)
+        if (documentationCurrent(request)) {
+            if (request.pointer && answer == null) symbolRequest = null
+            else symbolText = answer ?: "No documentation at this position"
+        }
+    }
+    val pointerDocumentation by rememberUpdatedState<(Offset?) -> Unit> { point ->
+        val layout = textLayout
+        val glyph = if (point == null || layout?.layoutInput?.text?.text != display) null else {
+            val hit = point.copy(y = point.y + scroll.value)
+            val near = layout.getOffsetForPosition(hit)
+            listOf(near, near - 1).firstOrNull { index ->
+                display.getOrNull(index)?.let { it.isLetterOrDigit() || it == '_' || it == '$' } == true &&
+                    layout.getBoundingBox(index).contains(hit)
+            }?.let { editorSourceOffset(it, replacements) }
+                ?.takeUnless { offset -> hiddenRanges.any { offset in it.from until it.to } }
+        }
+        if (glyph != null) showSymbolDocumentation(glyph, pointer = true)
+        else if (symbolRequest?.pointer == true) symbolRequest = null
+    }
+    LaunchedEffect(scroll.value) {
+        if (symbolRequest?.pointer == true) symbolRequest = null
+    }
     val inlaysEnabled = showInlayHints && service?.supportsInlineHints == true && !buffer.isAgentDraft && !composing
     val inlayIndex by produceState<Pair<String, List<Int>>?>(null, source, inlaysEnabled) {
         value = if (inlaysEnabled) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -1723,12 +1773,32 @@ private fun DrawScope.drawNativeDiagnosticMarks(
                             } else firstTap = end.uptimeMillis to end.position
                         }
                     }
+                }.pointerInput(buffer) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            val pointer = event.changes.firstOrNull { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse }
+                            when (event.type) {
+                                androidx.compose.ui.input.pointer.PointerEventType.Move,
+                                androidx.compose.ui.input.pointer.PointerEventType.Enter ->
+                                    if (pointer != null) pointerDocumentation(pointer.position.takeUnless { pointer.pressed })
+                                androidx.compose.ui.input.pointer.PointerEventType.Exit,
+                                androidx.compose.ui.input.pointer.PointerEventType.Press -> pointerDocumentation(null)
+                            }
+                        }
+                    }
                 }.onPreviewKeyEvent { event ->
                     val key = event.nativeKeyEvent
                     val selected = buffer.state.selection
                     val hiddenTyping = hiddenRanges.any { selected.min < it.to && selected.max > it.from || selected.collapsed && selected.min in it.from until it.to }
                     val navigationMode = if (event.isCtrlPressed && !event.isAltPressed) controlArrow else if (event.isAltPressed && !event.isCtrlPressed) altArrow else "native"
-                    if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && event.isCtrlPressed &&
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && symbolRequest != null) {
+                        symbolRequest = null
+                        true
+                    } else if (event.type == KeyEventType.KeyDown && event.key == Key.I && event.isCtrlPressed &&
+                        event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed && showSymbolDocumentation()) {
+                        true
+                    } else if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && event.isCtrlPressed &&
                         event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed &&
                         currentCaretLink()?.let(::followCaretLink) == true) {
                         true
@@ -1869,6 +1939,7 @@ private fun DrawScope.drawNativeDiagnosticMarks(
                     contentDescription = buffer.file.path
                     customActions = buildList {
                         if (caretLink != null) add(CustomAccessibilityAction("Open Link") { followCaretLink(caretLink) })
+                        if (service != null) add(CustomAccessibilityAction("Show Symbol Documentation") { showSymbolDocumentation() })
                         if (!buffer.readOnly && service != null) add(CustomAccessibilityAction("Show completions") {
                             completionInput = Triple(source, selection, null)
                             true
@@ -1885,7 +1956,33 @@ private fun DrawScope.drawNativeDiagnosticMarks(
             }
             val density = LocalDensity.current
             val layout = textLayout
-            if ((activeOffers.isNotEmpty() || callHint != null) && layout?.layoutInput?.text?.text == display) {
+            val request = symbolRequest
+            val documentation = symbolText ?: if (request?.pointer == false) "Finding symbol documentation…" else null
+            if (request != null && documentation != null && documentationCurrent(request) && layout?.layoutInput?.text?.text == display) {
+                val caret = layout.getCursorRect(editorDisplayOffset(request.offset, replacements))
+                BoxWithConstraints(Modifier.matchParentSize()) {
+                    val inset = with(density) { 8.dp.toPx() }
+                    val top = caret.top - scroll.value + inset
+                    val bottom = caret.bottom - scroll.value + inset
+                    val roomBelow = constraints.maxHeight - bottom
+                    val height = minOf(with(density) { 148.dp.toPx() }, maxOf(top, roomBelow))
+                    val width = minOf(maxWidth, 320.dp)
+                    if (bottom > 0 && top < constraints.maxHeight && height >= with(density) { 48.dp.toPx() }) {
+                        val x = (caret.left + inset).coerceIn(0f, (constraints.maxWidth - with(density) { width.toPx() }).coerceAtLeast(0f))
+                        Surface(
+                            modifier = Modifier.offset { IntOffset(x.toInt(), (if (roomBelow >= height) bottom else top - height).toInt()) }
+                                .width(width).height(with(density) { height.toDp() }).semantics { contentDescription = "Symbol documentation" },
+                            shape = MaterialTheme.shapes.small, tonalElevation = 4.dp,
+                        ) {
+                            Column {
+                                if (!request.pointer) TextButton(onClick = { symbolRequest = null }) { Text("Close") }
+                                Text(documentation, modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(8.dp),
+                                    fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            } else if ((activeOffers.isNotEmpty() || callHint != null) && layout?.layoutInput?.text?.text == display) {
                 val caret = layout.getCursorRect(editorDisplayOffset(selection.start, replacements))
                 val offset = IntOffset(caret.left.toInt() + with(density) { 8.dp.roundToPx() },
                     caret.bottom.toInt() - scroll.value + with(density) { 8.dp.roundToPx() })
@@ -2057,6 +2154,10 @@ private fun DrawScope.drawNativeDiagnosticMarks(
                 menu = true; scope.launch { service?.inspect() }; scope.launch { service?.complete() }
             }.padding(4.dp).semantics { contentDescription = "Language tools" })
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false;service?.cancelCompletion() }) {
+                if (service != null) DropdownMenuItem(text = { Text("Show Symbol Documentation") }, onClick = {
+                    menu = false
+                    showSymbolDocumentation()
+                })
                 if (service != null) OutlinedTextField(service.symbolQuery, { service.symbolQuery = it }, label = { Text("Symbol search") }, singleLine = true)
                 for (query in SemanticQuery.entries) DropdownMenuItem(text = { Text(query.label) }, onClick = { scope.launch { service?.navigate(query) } })
                 Text("Editor settings", modifier = Modifier.padding(8.dp))

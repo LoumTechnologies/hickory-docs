@@ -167,6 +167,53 @@ class LanguageConnectionConcurrencyTest {
    connection.close()
   }
  }
+ @Test(timeout=15000) fun symbolDocumentationUsesItsRequestedPositionAndRejectsAnOlderCaretReply()=runBlocking {
+  val engine=Engine("http://127.0.0.1:1")
+  lateinit var wire:Wire
+  val connection=NativeLanguageConnection(engine,this){_,listener->Wire(listener).also{wire=it}}
+  val source="outer = inner()\n"
+  val buffer=DocumentBuffer(FileNode("a.py","a.py",false,emptyList(),null,null),FileText(source,"base"))
+  val language=NativeLanguage(engine,buffer,this,connection)
+  buffer.language=language
+  suspend fun next():JSONObject {
+   val method="textDocument/hover"
+   until("Hover request was not sent"){wire.messages.any{it.optString("method")==method}}
+   return wire.messages.first{it.optString("method")==method}.also{wire.messages.remove(it)}
+  }
+  fun column(request:JSONObject)=request.getJSONObject("params").getJSONObject("position").getInt("character")
+  fun reply(request:JSONObject,text:String)=wire.reply(request.getInt("id"),
+   JSONObject().put("contents",JSONObject().put("kind","plaintext").put("value",text)))
+  try {
+   language.start()
+   val inner=source.indexOf("inner")
+   val before=buffer.state.selection
+   val pointer=async{language.readSymbolDocumentation(source,inner)}
+   val pointerRequest=next()
+   assertEquals(inner,column(pointerRequest))
+   reply(pointerRequest,"Inner documentation")
+   assertEquals("Inner documentation",pointer.await())
+   assertEquals(before,buffer.state.selection)
+
+   val outer=async{language.readSymbolDocumentation(source,0)}
+   val older=next()
+   assertEquals(0,column(older))
+   val selection=androidx.compose.ui.text.TextRange(inner)
+   buffer.state.edit{this.selection=selection}
+   buffer.advanceSourceRevision()
+   val caret=async{language.readSymbolDocumentation(source,inner)}
+   val current=next()
+   assertEquals(inner,column(current))
+   reply(current,"Inner documentation")
+   assertEquals("Inner documentation",caret.await())
+   reply(older,"Outer documentation")
+   assertNull(outer.await())
+   assertEquals(selection,buffer.state.selection)
+   assertEquals(source,buffer.text)
+  } finally {
+   language.close()
+   connection.close()
+  }
+ }
  @Test(timeout=15000) fun installedPythonProviderReturnsHintsAndLandmarksForTheLiveAndroidDraft()=runBlocking {
   val origin=System.getenv("HICKORY_ANDROID_INLAY_ORIGIN")
   org.junit.Assume.assumeTrue("Run --android-inline-reading-only",origin!=null)
@@ -198,6 +245,10 @@ class LanguageConnectionConcurrencyTest {
    val errorOffset=loaded.content.indexOf("\"wrong\"")
    val error=NativeDiagnosticMark(errorOffset,errorOffset+7,1)
    until("Basedpyright did not mark the error"){error in language.diagnosticMarks}
+   val book=buffer.text.indexOf("book =")
+   val originalCaret=buffer.state.selection
+   assertTrue(language.readSymbolDocumentation(buffer.text,book)?.contains("book: Book")==true)
+   assertEquals(originalCaret,buffer.state.selection)
    buffer.state.edit { replace(0,0,"# draft\n");selection=androidx.compose.ui.text.TextRange(8) }
    buffer.advanceSourceRevision()
    assertTrue(language.diagnosticMarks.isEmpty())
@@ -209,6 +260,7 @@ class LanguageConnectionConcurrencyTest {
    val shiftedError=NativeDiagnosticMark(error.from+8,error.to+8,1)
    until("Basedpyright did not move the error"){shiftedError in language.diagnosticMarks}
    assertFalse(error in language.diagnosticMarks)
+   assertTrue(language.readSymbolDocumentation(buffer.text,book+8)?.contains("book: Book")==true)
    assertEquals(androidx.compose.ui.text.TextRange(8),buffer.state.selection)
    assertEquals(loaded.content,engine.file(file).content)
   } finally {

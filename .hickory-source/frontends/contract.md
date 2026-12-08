@@ -7318,6 +7318,23 @@ The controlled check shares
 Both iOS variants passed Swift type checking. Mounted iOS popup and touch
 verification remain open.
 
+### Symbol documentation at the Android editor
+
+**Show Symbol Documentation** in Language Tools opens provider documentation
+beside the caret. A hardware keyboard can use Ctrl+Alt+I, and the editor
+offers the same accessibility action. Pausing a pointer over source text
+anchors documentation to that glyph. The floating panel leaves focus and
+selection with the editor. Moving the caret or changing the draft retires
+the lookup. Pointer movement and scrolling also retire pointer lookups.
+
+The focused JVM replay sends `textDocument/hover` at the requested pointer
+position while the caret stays elsewhere. It rejects an older reply after
+the new caret's result arrives. The genuine basedpyright replay returns
+`book: Book` on both sides of an unsaved insertion and preserves the caret
+and bytes on disk. Replay with
+`python3 scripts/test-simple-browser.py --android-inline-reading-only`.
+Mounted Android popup placement and input gestures still need verification.
+
 ### Native desktop Quick Fix review
 
 On a current diagnostic, **Ctrl+.** opens the workspace action review in KDE

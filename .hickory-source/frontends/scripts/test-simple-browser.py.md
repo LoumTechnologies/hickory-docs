@@ -2329,7 +2329,8 @@ raise RuntimeError('wrong assistant fence')
                            "--tests", f"{suite}.installedPythonProviderReturnsHintsAndLandmarksForTheLiveAndroidDraft",
                            "--tests", f"{suite}.inlayRepliesAreBoundToTheCurrentSourceAndVisibleRows",
                            "--tests", f"{suite}.minimapLandmarksRejectAnOlderSourceReply",
-                           "--tests", f"{suite}.diagnosticMarksKeepOnlyPositionsProvenForTheCurrentDraft"]
+                           "--tests", f"{suite}.diagnosticMarksKeepOnlyPositionsProvenForTheCurrentDraft",
+                           "--tests", f"{suite}.symbolDocumentationUsesItsRequestedPositionAndRejectsAnOlderCaretReply"]
                 for name, property_name in [("HICKORY_ANDROID_INLAY_BUILD_DIR", "editorBuildDir"),
                                             ("HICKORY_ANDROID_INLAY_JNI_DIR", "editorJniDir")]:
                     if value := environment.get(name):

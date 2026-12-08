@@ -2148,6 +2148,9 @@ Positioned diagnostics keep their own display state. Reports without source
 authority can update the readable messages while the editor retains the
 last proven marks for that draft. Draft changes and transport failures
 retire their marks.
+Symbol documentation reads only the provider's hover response. It can
+read a pointer position independently of the caret, while the draft,
+selection and provider must still match when the reply arrives.
 
 <ui:copy id="simple-android-language-service">
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
@@ -2690,6 +2693,24 @@ class NativeLanguage(
 
     suspend fun readCallHint(source: String, at: Int): NativeCallHint? =
         nativeCallHint(readCaret("textDocument/signatureHelp", source, at) as? JSONObject)
+
+    internal suspend fun readSymbolDocumentation(source: String, at: Int): String? {
+        val provider = epoch
+        val revision = buffer.sourceRevision
+        val selection = buffer.state.selection
+        fun current() = opened && buffer.language === this && !buffer.resourceDeleted &&
+            epoch == provider && buffer.sourceRevision == revision &&
+            buffer.text == source && buffer.state.selection == selection && buffer.state.composition == null
+        if (!current() || at !in 0..source.length || source.getOrNull(at)?.isLowSurrogate() == true) return null
+        sync()
+        return try {
+            val params = JSONObject().put("textDocument", doc()).put("position", languagePosition(source, at))
+            val reply = request("textDocument/hover", params) as? JSONObject
+            if (current()) nativeMarkupText(reply?.opt("contents")).trim().take(6000).takeIf { it.isNotEmpty() }
+            else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+    }
 
     suspend fun inspect() {
         if (!opened) return
