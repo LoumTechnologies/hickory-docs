@@ -194,6 +194,47 @@ import AppKit
             XCTAssertTrue(red, "The Rust editor should draw the error underline inside the reported source range.")
         }
 
+        let popup: MacCaretLanguage
+        if let stock = input as? SimpleMacTextView {
+            popup = try XCTUnwrap((stock.delegate as? MacEditor)?.caretLanguage)
+        } else {
+            #if canImport(HickoryRustEditor)
+            popup = try XCTUnwrap(buffer.rustEditor?.caretLanguage)
+            #else
+            throw EngineError(message: "The Rust-backed source editor was not built.")
+            #endif
+        }
+        let book = (source as NSString).range(of: "book =").location
+        XCTAssertNotEqual(book, NSNotFound)
+        let bookGlyph = input.firstRect(forCharacterRange: NSRange(location: book, length: 1), actualRange: nil)
+        let pointer = window.convertPoint(fromScreen: CGPoint(x: bookGlyph.midX, y: bookGlyph.midY))
+        let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: pointer, modifierFlags: [],
+                                                   timestamp: 0, windowNumber: window.windowNumber,
+                                                   context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+        popup.mouseMoved(with: move)
+        try await settle { popup.symbolText?.contains("book: Book") == true }
+        XCTAssertTrue(popup.symbolText?.contains("book: Book") == true, popup.symbolText ?? "No pointer documentation")
+        XCTAssertTrue(scroll.subviews.contains { $0 is NSHostingView<AnyView> && !$0.isHidden })
+        XCTAssertEqual(input.selectedRange(), caret)
+        XCTAssertTrue(window.firstResponder === input)
+        XCTAssertEqual(scroll.contentView.bounds, viewport)
+        popup.mouseExited(with: move)
+        XCTAssertNil(popup.symbolText)
+
+        let bookCaret = NSRange(location: book, length: 0)
+        XCTAssertTrue(buffer.selectSourceRange?(bookCaret, source) == true)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        let previousResponder = window.firstResponder
+        XCTAssertTrue(buffer.showCaretDocumentation?() == true)
+        try await settle { popup.symbolText?.contains("book: Book") == true }
+        XCTAssertTrue(popup.symbolText?.contains("book: Book") == true, popup.symbolText ?? "No caret documentation")
+        XCTAssertEqual(input.selectedRange(), bookCaret)
+        XCTAssertTrue(window.firstResponder === previousResponder)
+        XCTAssertEqual(scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.makeFirstResponder(input))
+        XCTAssertTrue(buffer.selectSourceRange?(caret, source) == true)
+        XCTAssertNil(popup.symbolText)
+
         input.insertText("# draft\n", replacementRange: caret)
         XCTAssertTrue(language.visibleInlineHints.isEmpty)
         XCTAssertTrue(language.diagnosticMarks.isEmpty)
@@ -357,18 +398,23 @@ import AppKit
         let scroll = try XCTUnwrap(input.enclosingScrollView)
         XCTAssertTrue(window.makeFirstResponder(input))
         service.start()
-        struct Metrics: Decodable { let highlights: [Int] }
+        struct Metrics: Decodable { let highlights: [Int]; let hovers: [Int] }
+        let olderDocumentation = Task { await service.symbolDocumentation(at: 0) }
         let deadline = Date().addingTimeInterval(3)
         var observed = false
         while Date() < deadline {
             let state: Metrics = try await engine.request("GET", "/state")
-            if state.highlights.contains(0) { observed = true; break }
+            if state.highlights.contains(0), state.hovers.contains(0) { observed = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(observed)
         XCTAssertTrue(buffer.selectSourceRange?(NSRange(location: 24, length: 0), source) == true)
         let viewport = scroll.contentView.bounds
+        let currentDocumentation = await service.symbolDocumentation(at: 24)
+        XCTAssertEqual(currentDocumentation, "Inner binding documentation")
         try await Task.sleep(for: .milliseconds(900))
+        let retiredDocumentation = await olderDocumentation.value
+        XCTAssertNil(retiredDocumentation)
         XCTAssertEqual(service.occurrences, [
             NativeOccurrence(range: NSRange(location: 24, length: 5), write: false),
             NativeOccurrence(range: NSRange(location: 34, length: 5), write: true),

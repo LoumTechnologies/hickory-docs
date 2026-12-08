@@ -200,6 +200,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var renderDiagnosticMarks: (([NativeDiagnosticMark]) -> Void)?
     #if os(iOS)
     @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
+    @ObservationIgnored var mobileDocumentationFrame: (() -> CGRect?)?
     @ObservationIgnored var mobileCompletionKeyAvailable: (() -> Bool)?
     @ObservationIgnored var mobileCompletionInput: ((String, NSRange) -> String?)?
     @ObservationIgnored var mobileCompletionControl: ((String) -> Void)?
@@ -464,6 +465,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var inspectTests:((Int)->Void)?
     @ObservationIgnored var showCaretCompletions: (() -> Bool)?
     @ObservationIgnored var showCaretSignature: (() -> Bool)?
+    @ObservationIgnored var showCaretDocumentation: (() -> Bool)?
     #if os(macOS)
     @ObservationIgnored var caretLanguageChanged: (() -> Void)?
     @ObservationIgnored var hasSourceKeyboardFocus: (() -> Bool)?

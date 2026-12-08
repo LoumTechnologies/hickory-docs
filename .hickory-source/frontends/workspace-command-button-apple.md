@@ -236,6 +236,7 @@ enum MacKeymap: String, CaseIterable, Identifiable {
             "editor.complete": key(" ", .control),
             "editor.toggleLineComment": key("/", .command),
             "editor.signature": key(" ", [.command, .shift]),
+            "editor.documentation": key("i", [.command, .option]),
             "editor.cursorBelow": key("\u{F701}", [.command, .option]),
             "editor.cursorAbove": key("\u{F700}", [.command, .option]),
             "symbol.actions": key(".", .command), "symbol.rename": function(2, []),

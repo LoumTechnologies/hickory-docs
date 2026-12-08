@@ -7295,6 +7295,29 @@ bounds stayed intact during hover. See
 The focused Qt diagnostic widget check and the WinForms cross-build passed.
 Live WinForms hover remains unverified.
 
+### Symbol documentation at the Apple editor
+
+The Apple editors open symbol documentation beside the source. On macOS,
+pausing the pointer over a symbol uses that glyph as the anchor. The Edit
+menu's **Show Symbol Documentation** command uses the caret and has the
+default macOS shortcut Command–Option–I. iOS also offers the command in
+Language Tools. The popup has its own source and selection identity and
+leaves the editor's focus, selection and viewport in place.
+
+Both mounted macOS variants showed basedpyright's `book: Book` from the
+pointer anchor and from the caret. The pointer lookup left the caret at
+offset 0, and the explicit command preserved the previous first responder.
+The same viewport and saved Python bytes remained intact. In the controlled
+wire replay, the inner binding's documentation arrived at offset 24 while
+the older reply for offset 0 was still pending. The older text was rejected.
+Replay the genuine provider with
+`python3 scripts/test-simple-browser.py --mac-inline-reading-only`.
+Set `HICKORY_RUST_EDITOR=1` for the Rust-backed editor.
+The controlled check shares
+`MacCaretCompletionTests/testMountedOccurrencesRejectAnOlderBindingReply`.
+Both iOS variants passed Swift type checking. Mounted iOS popup and touch
+verification remain open.
+
 ### Native desktop Quick Fix review
 
 On a current diagnostic, **Ctrl+.** opens the workspace action review in KDE

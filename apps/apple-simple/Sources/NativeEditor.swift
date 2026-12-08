@@ -1,15 +1,19 @@
 #if os(macOS)
 /// The provider and guarded edits are shared by both Mac editor surfaces.
-@MainActor final class MacCaretLanguage {
+@MainActor final class MacCaretLanguage: NSObject {
     private weak var buffer: DocumentBuffer?
     private weak var input: (NSView & NSTextInputClient)?
     private weak var scroll: NSScrollView?
     private var monitor: Any?
+    private let pointerTrackingID = UUID()
     private var observers: [NSObjectProtocol] = []
     private var work: Task<Void, Never>?
     private var callWork: Task<Void, Never>?
     private var documentationWork: Task<Void, Never>?
     private var resolvedDocumentation: String?
+    private var symbolAnchor: NSRange?
+    private var pointerDocumentation = false
+    private(set) var symbolText: String?
     private var request = UUID()
     private var accepting = false
     private var heldPunctuation: (String, NativeCompletion)?
@@ -36,13 +40,18 @@
         self.buffer = buffer
         self.input = input
         self.scroll = scroll
+        super.init()
         buffer.showCaretCompletions = { [weak self] in self?.invoke(signature: false) ?? false }
         buffer.showCaretSignature = { [weak self] in self?.invoke(signature: true) ?? false }
+        buffer.showCaretDocumentation = { [weak self] in self?.invokeDocumentation() ?? false }
         buffer.caretLanguageChanged = { [weak self] in self?.sourceOrSelectionChanged() }
         buffer.hasSourceKeyboardFocus = { [weak self] in self?.focused == true }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             self?.route(event) == true ? nil : event
         }
+        let tracking = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+                                      owner: self, userInfo: ["hickorySymbolTracking": pointerTrackingID])
+        input.addTrackingArea(tracking)
         scroll.contentView.postsFrameChangedNotifications = true
         for notification in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: notification, object: scroll.contentView, queue: .main) { [weak self] _ in
@@ -63,6 +72,15 @@
         work?.cancel()
         callWork?.cancel()
         documentationWork?.cancel()
+        if let input {
+            let trackingID = pointerTrackingID
+            DispatchQueue.main.async { [weak input] in
+                guard let input, let area = input.trackingAreas.first(where: {
+                    $0.userInfo?["hickorySymbolTracking"] as? UUID == trackingID
+                }) else { return }
+                input.removeTrackingArea(area)
+            }
+        }
         if let monitor { NSEvent.removeMonitor(monitor) }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
@@ -77,6 +95,59 @@
         if window.firstResponder !== input { window.makeFirstResponder(input) }
         if signature { signatureHelp(explicit: true) } else { complete(explicit: true) }
         return true
+    }
+
+    private func invokeDocumentation() -> Bool {
+        guard let buffer, let input, input.window != nil, buffer.language != nil, !input.hasMarkedText() else { return false }
+        restoreHeldPunctuation()
+        showSymbolDocumentation(at: NSRange(location: buffer.selection.location, length: 0), pointer: false)
+        return true
+    }
+
+    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+
+    @objc(mouseMoved:) func mouseMoved(with event: NSEvent) {
+        guard !offering, !showingSignature, !accepting, pointerDocumentation || symbolAnchor == nil,
+              let input, let window = input.window, event.window === window, !input.hasMarkedText() else { return }
+        let screen = window.convertPoint(toScreen: event.locationInWindow)
+        guard input.visibleRect.contains(input.convert(event.locationInWindow, from: nil)) else { return }
+        let point = input.characterIndex(for: screen)
+        guard point != NSNotFound, point >= 0 else { if pointerDocumentation { dismiss() }; return }
+        let candidates = point == 0 ? [0] : [point, point - 1]
+        let target = candidates.lazy.map { NSRange(location: $0, length: 1) }.first { range in
+            guard let glyph = input.attributedSubstring(forProposedRange: range, actualRange: nil)?.string,
+                  glyph.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "$" }) else { return false }
+            return input.firstRect(forCharacterRange: range, actualRange: nil).contains(screen)
+        }
+        guard let target else { if pointerDocumentation { dismiss() }; return }
+        if target != symbolAnchor { showSymbolDocumentation(at: target, pointer: true) }
+    }
+
+    @objc(mouseExited:) func mouseExited(with event: NSEvent) {
+        if pointerDocumentation { dismiss() }
+    }
+
+    private func showSymbolDocumentation(at anchor: NSRange, pointer: Bool) {
+        guard let buffer, let language = buffer.language else { return }
+        dismiss()
+        symbolAnchor = anchor
+        pointerDocumentation = pointer
+        let ticket = request
+        let revision = buffer.sourceEditIdentity, selection = buffer.selectionIdentity
+        if !pointer { symbolText = "Finding symbol documentation…"; render() }
+        work = Task { [weak self, weak buffer, weak language] in
+            if pointer {
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            }
+            guard let buffer, let language, self?.request == ticket else { return }
+            let result = await language.symbolDocumentation(at: anchor.location)
+            guard !Task.isCancelled, let self, self.request == ticket, buffer.language === language,
+                  buffer.sourceEditIdentity == revision, buffer.selectionIdentity == selection,
+                  self.input?.window != nil, self.input?.hasMarkedText() == false else { return }
+            if pointer && result == nil { self.dismiss(); return }
+            self.symbolText = result ?? "No documentation at this position"
+            self.render()
+        }
     }
 
     func sourceOrSelectionChanged() {
@@ -94,6 +165,9 @@
         documentationWork?.cancel()
         documentationWork = nil
         resolvedDocumentation = nil
+        symbolAnchor = nil
+        pointerDocumentation = false
+        symbolText = nil
         pending = nil
         heldPunctuation = nil
         offering = false
@@ -128,7 +202,7 @@
         let key = event.keyCode
         if modifiers == [.command, .option], key == 125 || key == 126,
            buffer.language?.moveOccurrence(forward: key == 125) == true { return true }
-        if modifiers.isEmpty && key == 53 && (offering || showingSignature || accepting) {
+        if modifiers.isEmpty && key == 53 && (offering || showingSignature || accepting || symbolAnchor != nil) {
             restoreHeldPunctuation()
             dismiss()
             return true
@@ -339,6 +413,21 @@
         host.sizingOptions = []
         if host.superview == nil { scroll.addSubview(host, positioned: .above, relativeTo: scroll.contentView) }
         guard let frame = popupFrame() else { host.isHidden = true; return }
+        if let symbolText {
+            host.rootView = AnyView(
+                ScrollView {
+                    Text(symbolText).font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
+                .accessibilityElement(children: .contain).accessibilityLabel("Symbol documentation")
+            )
+            host.frame = frame
+            host.isHidden = false
+            return
+        }
         let highlighted = selected
         let documentation = selectedDocumentation
         let reserved = (documentation?.isEmpty == false ? 42 : 0) + (signature == nil ? 0 : 48)
@@ -398,11 +487,16 @@
     }
 
     private func popupFrame() -> CGRect? {
-        guard let input, let scroll, let window = input.window, focused, let buffer else { return nil }
-        let rect = input.firstRect(forCharacterRange: buffer.selection, actualRange: nil)
+        guard let input, let scroll, let window = input.window, focused || symbolAnchor != nil, let buffer else { return nil }
+        let rect = input.firstRect(forCharacterRange: symbolAnchor ?? buffer.selection, actualRange: nil)
         guard rect.height > 0 else { return nil }
         let caret = scroll.convert(window.convertFromScreen(rect), from: nil)
         let viewport = scroll.convert(scroll.contentView.bounds, from: scroll.contentView)
+        if let symbolText {
+            let height: CGFloat = symbolText.count < 60 ? 60 : 148
+            return macCaretPopupFrame(caret: caret, viewport: viewport, size: CGSize(width: 354, height: height),
+                                      flipped: scroll.isFlipped, minimum: 46)
+        }
         let notes = selectedDocumentation == nil ? 0 : 42
         let rows = offers.isEmpty && hint != nil ? 44 : min(8, offers.count) * 24 + 6 + notes
         let height = CGFloat(rows + (signature == nil ? 0 : 48))
@@ -2085,7 +2179,7 @@ private struct EquationLayout: Equatable {
     private let sourceEditorIdentity=UUID()
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
     let text = SimpleMacTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
-    private var caretLanguage: MacCaretLanguage?
+    private(set) var caretLanguage: MacCaretLanguage?
     let buffer: DocumentBuffer
     private let folding = FoldLayout()
     private let sourceDraftHistory=SourceDraftHistory()
@@ -3177,7 +3271,11 @@ import UIKit
         text.layoutManager.delegate = folding
         buffer.toggleFold = { [weak self] line in self?.toggleFold(line) }
         buffer.mobileCaretFrame = { [weak self] in
-            guard let view = self?.text, view.isFirstResponder, view.markedTextRange == nil,
+            guard let self, self.text.isFirstResponder else { return nil }
+            return self.buffer.mobileDocumentationFrame?()
+        }
+        buffer.mobileDocumentationFrame = { [weak self] in
+            guard let view = self?.text, view.window != nil, view.markedTextRange == nil,
                   let position = view.selectedTextRange?.end else { return nil }
             let rect = view.caretRect(for: position)
             return rect.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
@@ -4432,7 +4530,7 @@ private struct RustMarkupProjection: Sendable {
     private let sourcePairs = AppleSourcePairs()
     private var revision: UUID
     private var multiSelectionRevision: UUID?
-    private var caretLanguage: MacCaretLanguage?
+    private(set) var caretLanguage: MacCaretLanguage?
     private var reflectingWorkspaceDraft = false
     private var source: ExactSourceText
     private var observer: NSObjectProtocol?
@@ -5663,7 +5761,11 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) == true }
         buffer.navigate = { [weak self] in _ = self?.surface.scroll(toDocumentFraction: $0) }
         buffer.mobileCaretFrame = { [weak self] in
-            guard let surface = self?.surface, surface.editor.isFirstResponder, !surface.isComposingText,
+            guard let self, self.surface.editor.isFirstResponder else { return nil }
+            return self.buffer?.mobileDocumentationFrame?()
+        }
+        buffer.mobileDocumentationFrame = { [weak self] in
+            guard let surface = self?.surface, surface.editor.window != nil, !surface.isComposingText,
                   let position = surface.editor.selectedTextRange?.end else { return nil }
             return surface.editor.convert(surface.editor.caretRect(for: position), to: surface.view)
         }
@@ -6513,6 +6615,8 @@ private struct MobileCaretLanguage: View {
     @State private var shown: Context?
     @State private var inputOwner = UUID()
     @State private var heldInput: (id: UUID, item: NativeCompletion, text: String)?
+    @State private var symbolRequest: SymbolRequest?
+    @State private var symbolDocumentation: String?
 
     private struct Context: Equatable {
         let revision: UUID
@@ -6533,9 +6637,36 @@ private struct MobileCaretLanguage: View {
         let context: Context
         let explicit: UUID
     }
+    private struct SymbolRequest: Equatable {
+        let ticket = UUID()
+        let revision: UUID
+        let selection: UUID
+        let provider: ObjectIdentifier
+        let offset: Int
+    }
     private var context: Context {
         Context(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
                 request: buffer.mobileCompletionRequest, provider: buffer.language.map(ObjectIdentifier.init))
+    }
+
+    private func currentSymbol(_ request: SymbolRequest) -> Bool {
+        symbolRequest == request && buffer.sourceEditIdentity == request.revision &&
+            buffer.selectionIdentity == request.selection && buffer.language.map(ObjectIdentifier.init) == request.provider &&
+            buffer.sourceEditorState?()?.composing == false && buffer.mobileDocumentationFrame?() != nil
+    }
+
+    private var showingDocumentation: Bool { symbolRequest.map(currentSymbol) == true }
+
+    private func showDocumentation() -> Bool {
+        guard let language = buffer.language, !buffer.resourceDeleted,
+              heldInput == nil, buffer.sourceEditorState?()?.composing == false else { return false }
+        guard buffer.mobileDocumentationFrame?() != nil else { return false }
+        offers = []
+        hint = nil
+        symbolDocumentation = "Finding symbol documentation…"
+        symbolRequest = SymbolRequest(revision: buffer.sourceEditIdentity, selection: buffer.selectionIdentity,
+                                      provider: ObjectIdentifier(language), offset: buffer.selection.location)
+        return true
     }
 
     private func canRestore(_ item: NativeCompletion) -> Bool {
@@ -6545,7 +6676,7 @@ private struct MobileCaretLanguage: View {
     }
 
     private var activeOffer: NativeCompletion? {
-        guard shown == context, offers.indices.contains(selected),
+        guard !showingDocumentation, shown == context, offers.indices.contains(selected),
               buffer.selection.length == 0, buffer.multiRanges.count < 2,
               buffer.mobileCaretFrame?() != nil else { return nil }
         let item = offers[selected]
@@ -6616,7 +6747,24 @@ private struct MobileCaretLanguage: View {
         let documentation = offer?.documentation ?? (resolvedDocumentation?.request == documentationRequest
             ? resolvedDocumentation?.text : nil)
         GeometryReader { geometry in
-            if shown == key, (!offers.isEmpty || hint != nil), let caret = buffer.mobileCaretFrame?(),
+            if let request = symbolRequest, currentSymbol(request), let text = symbolDocumentation,
+               let caret = buffer.mobileDocumentationFrame?(), caret.maxY > 0, caret.minY < geometry.size.height {
+                let width = min(320, geometry.size.width)
+                let height = min(150, max(caret.minY, geometry.size.height - caret.maxY))
+                if width > 0, height >= 52 {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button("Close Symbol Documentation", systemImage: "xmark") {
+                            symbolRequest = nil
+                        }.labelStyle(.iconOnly).padding(6)
+                        ScrollView { Text(text).font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(6) }
+                    }
+                    .frame(width: width, height: height)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                    .offset(x: max(0, min(caret.minX, geometry.size.width - width)),
+                            y: caret.maxY + height <= geometry.size.height ? caret.maxY : caret.minY - height)
+                    .accessibilityElement(children: .contain).accessibilityLabel("Symbol documentation")
+                }
+            } else if shown == key, (!offers.isEmpty || hint != nil), let caret = buffer.mobileCaretFrame?(),
                caret.maxY > 0, caret.minY < geometry.size.height {
                 let width = min(280, geometry.size.width)
                 let fixedHeight = CGFloat((hint == nil ? 0 : 40) + (showsDetail ? 32 : 0) +
@@ -6686,6 +6834,7 @@ private struct MobileCaretLanguage: View {
                 guard buffer.language != nil, !buffer.readOnly, !buffer.saving,
                       !buffer.resourceDeleted, buffer.sourceEditorState?()?.composing == false else { return false }
                 buffer.focusSource?()
+                symbolRequest = nil
                 buffer.mobileCompletionRequest = UUID()
                 return true
             }
@@ -6693,9 +6842,11 @@ private struct MobileCaretLanguage: View {
                 guard buffer.language != nil, buffer.selection.length == 0,
                       buffer.sourceEditorState?()?.composing == false else { return false }
                 buffer.focusSource?()
+                symbolRequest = nil
                 buffer.mobileSignatureRequest = UUID()
                 return true
             }
+            buffer.showCaretDocumentation = showDocumentation
         }
         .onDisappear {
             if heldInput != nil {
@@ -6709,7 +6860,14 @@ private struct MobileCaretLanguage: View {
                 buffer.mobileCompletionControl = nil
                 buffer.showCaretCompletions = nil
                 buffer.showCaretSignature = nil
+                buffer.showCaretDocumentation = nil
             }
+        }
+        .task(id: symbolRequest) {
+            guard let request = symbolRequest, let language = buffer.language, currentSymbol(request) else { return }
+            let text = await language.symbolDocumentation(at: request.offset)
+            guard !Task.isCancelled, currentSymbol(request) else { return }
+            symbolDocumentation = text ?? "No documentation at this position"
         }
         .task(id: documentationRequest) {
             guard let request = documentationRequest, resolvedDocumentation?.request != request,
@@ -6752,7 +6910,8 @@ private struct MobileCaretLanguage: View {
             let identifier = typed?.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" } == true
             guard explicit || trigger != nil || identifier, !buffer.snippets.isActive else { return }
             let result = await language.complete(atCaret: true, trigger: trigger)
-            guard !Task.isCancelled, shown == key, context == key, buffer.mobileCaretFrame?() != nil else { return }
+            guard !Task.isCancelled, !showingDocumentation, shown == key, context == key,
+                  buffer.mobileCaretFrame?() != nil else { return }
             offers = result ?? []
         }
         .task(id: signatureRequest) {
@@ -6761,7 +6920,7 @@ private struct MobileCaretLanguage: View {
                   buffer.sourceEditorState?()?.composing == false,
                   buffer.mobileCaretFrame?() != nil else { return }
             let result = await language.caretSignature()
-            guard !Task.isCancelled, context == key, buffer.mobileSignatureRequest == signatureRequest.explicit,
+            guard !Task.isCancelled, !showingDocumentation, context == key, buffer.mobileSignatureRequest == signatureRequest.explicit,
                   buffer.sourceEditorState?()?.composing == false, buffer.mobileCaretFrame?() != nil else { return }
             hint = result
         }
@@ -7114,6 +7273,12 @@ struct LanguageEditor: View {
                 .popover(isPresented: Binding(get: { buffer.showSnippetTools || (buffer.language?.showingSuggestions ?? false) }, set: { buffer.showSnippetTools=$0;buffer.language?.showingSuggestions = $0;if !$0{buffer.language?.cancelCompletion()} })) {
                     ScrollView { VStack(alignment: .leading, spacing: 8) {
                         Text("Language tools").font(.headline)
+                        #if os(iOS)
+                        Button("Show Symbol Documentation") {
+                            buffer.language?.showingSuggestions = false
+                            _ = buffer.showCaretDocumentation?()
+                        }
+                        #endif
                         if buffer.snippets.isActive {
                             Button("Next template field"){_ = buffer.snippets.move(1)}
                             Button("Previous template field"){_ = buffer.snippets.move(-1)}

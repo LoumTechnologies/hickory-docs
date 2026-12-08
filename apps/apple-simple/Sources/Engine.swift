@@ -1461,6 +1461,22 @@ struct NativeDependencyReading: Equatable {
         return await Task.detached(priority: .userInitiated) { snapshot.text }.value
     }
 
+    func symbolDocumentation(at offset: Int) async -> String? {
+        guard let buffer, !buffer.resourceDeleted else { return nil }
+        let provider = epoch, revision = buffer.sourceEditIdentity, selection = buffer.selectionIdentity
+        let source = await completionSource(buffer.sourceRevision)
+        func current() -> Bool {
+            !Task.isCancelled && epoch == provider && buffer.language === self && !buffer.resourceDeleted &&
+                buffer.sourceEditIdentity == revision && buffer.selectionIdentity == selection
+        }
+        guard offset >= 0, offset <= source.utf16.count, current() else { return nil }
+        sync()
+        let params: [String: Any] = ["textDocument": ["uri": uri], "position": languagePosition(source, offset)]
+        guard let hover = try? await request("textDocument/hover", params) as? [String: Any], current() else { return nil }
+        let text = nativeMarkupText(hover["contents"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : String(text.prefix(6000))
+    }
+
     func caretSignature() async -> NativeParameterHint? {
         guard let buffer else { return nil }
         let epoch = self.epoch, position = buffer.selection.location
