@@ -1749,7 +1749,8 @@ if __name__ == "__main__":
         rust_occurrences = (fence_occurrences or generated_occurrences or comparison_occurrences
                             or "--rust-occurrences-only" in sys.argv)
         mac_inline_reading = "--mac-inline-reading-only" in sys.argv
-        rust_inline_reading = "--rust-inline-reading-only" in sys.argv or mac_inline_reading
+        android_inline_reading = "--android-inline-reading-only" in sys.argv
+        rust_inline_reading = "--rust-inline-reading-only" in sys.argv or mac_inline_reading or android_inline_reading
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
         rust_grouped = "--rust-grouped-editing-only" in sys.argv
@@ -2098,6 +2099,26 @@ raise RuntimeError('wrong assistant fence')
             ui_origin = f"http://127.0.0.1:{ui_port}"
             engine = start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE", str(ROOT / "target/debug/examples/engine_client")), str(folder), "window", ui_origin], env=environment); processes.append(engine)
             backend = origin(engine)
+            if android_inline_reading:
+                launcher = ROOT / "target/simple-android-gradle"
+                launcher.parent.mkdir(exist_ok=True)
+                if not launcher.is_file():
+                    subprocess.run(["rustc", "--edition=2021", "scripts/simple-android-gradle.rs",
+                                    "-o", str(launcher)], cwd=ROOT, check=True)
+                suite = "com.hickorydocs.simple.LanguageConnectionConcurrencyTest"
+                command = [str(launcher), ":app:testDebugUnitTest",
+                           "--tests", f"{suite}.installedPythonProviderReturnsInlaysForTheLiveAndroidDraft",
+                           "--tests", f"{suite}.inlayRepliesAreBoundToTheCurrentSourceAndVisibleRows"]
+                for name, property_name in [("HICKORY_ANDROID_INLAY_BUILD_DIR", "editorBuildDir"),
+                                            ("HICKORY_ANDROID_INLAY_JNI_DIR", "editorJniDir")]:
+                    if value := environment.get(name):
+                        command.append(f"-P{property_name}={value}")
+                if "--offline" in sys.argv:
+                    command.append("--offline")
+                subprocess.run(command, cwd=ROOT, env={**environment, "HICKORY_ANDROID_INLAY_ORIGIN": backend},
+                               check=True, timeout=420)
+                assert (folder / reading_path).read_bytes() == reading_source.encode()
+                sys.exit(0)
             if mac_generated_occurrences or mac_inline_reading:
                 env = {**environment, "HICKORY_MAC_GENERATED_ENGINE": backend}
                 if mac_inline_reading:

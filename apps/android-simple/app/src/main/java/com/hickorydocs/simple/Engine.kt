@@ -1991,6 +1991,42 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
 }
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
 data class NativeOccurrence(val from: Int, val to: Int, val write: Boolean)
+internal fun nativeInlayLineStarts(source: String): List<Int> = buildList {
+    add(0)
+    source.forEachIndexed { index, char -> if (char == '\n') add(index + 1) }
+}
+
+internal fun nativeInlayLineEnd(source: String, starts: List<Int>, line: Int): Int {
+    val end = starts.getOrNull(line + 1)?.minus(1) ?: source.length
+    return if (end > starts[line] && source[end - 1] == '\r') end - 1 else end
+}
+
+internal fun nativeInlayLabels(reply: Any, source: String, starts: List<Int>, rows: IntRange): Map<Int, String> {
+    val hints = reply as? JSONArray ?: return emptyMap()
+    val byLine = mutableMapOf<Int, MutableList<Pair<Int, String>>>()
+    fun integer(value: Any?): Int? = (value as? Number)?.let { number ->
+        number.toInt().takeIf { it >= 0 && it.toDouble() == number.toDouble() }
+    }
+    for (index in 0 until minOf(hints.length(), 400)) {
+        val hint = hints.optJSONObject(index) ?: continue
+        val position = hint.optJSONObject("position") ?: continue
+        val line = integer(position.opt("line")) ?: continue
+        if (line !in rows || line !in starts.indices) continue
+        val column = integer(position.opt("character")) ?: continue
+        if (column > nativeInlayLineEnd(source, starts, line) - starts[line]) continue
+        val offset = starts[line] + column
+        if (offset < source.length && Character.isLowSurrogate(source[offset])) continue
+        val label = when (val value = hint.opt("label")) {
+            is String -> value
+            is JSONArray -> value.objects().mapNotNull { it.opt("value") as? String }.joinToString("")
+            else -> continue
+        }.take(120)
+        if (label.isNotEmpty() && label.none { Character.isISOControl(it) }) {
+            byLine.getOrPut(line) { mutableListOf() }.add(column to label)
+        }
+    }
+    return byLine.mapValues { (_, labels) -> labels.sortedBy { it.first }.joinToString("  ") { it.second }.take(240) }
+}
 
 internal fun nativeOccurrenceTarget(marks: List<NativeOccurrence>, caret: Int, forward: Boolean): NativeOccurrence? {
     val others = marks.filter { caret !in it.from until it.to }
@@ -2173,6 +2209,8 @@ class NativeLanguage(
         private set
     var caretProviderVersion by mutableIntStateOf(0)
         private set
+    internal var supportsInlineHints by mutableStateOf(false)
+        private set
     private val opened get() = ownerCurrent() && subscription != null && connection.active
     private var diagnosticTicket = 0
     private var refresh: kotlinx.coroutines.Job? = null
@@ -2182,6 +2220,7 @@ class NativeLanguage(
         subscription=connection.attach(uri,sent,version,{receive(it)},{failure ->
             epoch++;inspection++;completion++;navigation++;diagnosticTicket++
             completionTriggers = emptySet()
+            supportsInlineHints = false
             caretProviderVersion++
             versionedEmptyDiagnostics = null
             status="Language services unavailable: ${failure.message}. Retry language services."
@@ -2197,6 +2236,7 @@ class NativeLanguage(
         navigation++;locations=emptyList();locationStatus=""
         epoch++;inspection++;completion++;refresh?.cancel();watcher?.cancel()
         completionTriggers = emptySet()
+        supportsInlineHints = false
         caretProviderVersion++
         val token=subscription;subscription=null;if(token!=null) connection.detach(token)
         if(ownsConnection) connection.close()
@@ -2222,6 +2262,8 @@ class NativeLanguage(
             val raw = caps?.optJSONObject("semanticTokensProvider")?.optJSONObject("legend")?.optJSONArray("tokenTypes")
             val triggers = caps?.optJSONObject("completionProvider")?.optJSONArray("triggerCharacters") ?: JSONArray()
             completionTriggers = (0 until triggers.length()).mapNotNull { triggers.opt(it) as? String }.toSet()
+            val inlayCapability = caps?.opt("inlayHintProvider")
+            supportsInlineHints = inlayCapability == true || inlayCapability is JSONObject
             caretProviderVersion++
             legend = if (raw == null) emptyList() else (0 until raw.length()).map { raw.getString(it) }
             status = "LSP connected"; changed()
@@ -2279,6 +2321,23 @@ class NativeLanguage(
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) { if (epoch == current) status = "Language colors unavailable: ${error.message}. Retry language services." }
         }
+    }
+    internal suspend fun readVisibleInlays(
+        source: String, revision: Long, provider: Int, starts: List<Int>, rows: IntRange,
+    ): Map<Int, String> {
+        fun current() = opened && supportsInlineHints && !buffer.isAgentDraft && !buffer.resourceDeleted &&
+            buffer.language === this && buffer.text == source && buffer.sourceRevision == revision &&
+            caretProviderVersion == provider && languageURI(buffer.file.path) == sourceURI
+        if (rows.isEmpty() || rows.first !in starts.indices || rows.last !in starts.indices || !current()) return emptyMap()
+        val lastColumn = nativeInlayLineEnd(source, starts, rows.last) - starts[rows.last]
+        val range = JSONObject().put("start", JSONObject().put("line", rows.first).put("character", 0))
+            .put("end", JSONObject().put("line", rows.last).put("character", lastColumn))
+        return try {
+            sync()
+            val result = request("textDocument/inlayHint", JSONObject().put("textDocument", doc()).put("range", range))
+            if (current()) nativeInlayLabels(result, source, starts, rows) else emptyMap()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { emptyMap() }
     }
     // A read-only background query must not open UI or depend on the caret.
     suspend fun readOutline(source:String):List<SemanticLocation> {

@@ -23,9 +23,92 @@ class LanguageConnectionConcurrencyTest {
   override fun cancel(){cancelled.incrementAndGet()}
   fun reply(id:Int,result:Any=JSONObject().put("ok",true)){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("id",id).put("result",result).toString().toByteArray()).toByteString())}
   fun diagnostics(uri:String){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("method","textDocument/publishDiagnostics").put("params",JSONObject().put("uri",uri)).toString().toByteArray()).toByteString())}
+  fun inlayCapabilities(){
+   val params=JSONObject().put("capabilities",JSONObject().put("inlayHintProvider",true))
+   val message=JSONObject().put("jsonrpc","2.0").put("method","hick/serverCapabilities").put("params",params)
+   listener.onMessage(this,(byteArrayOf(2)+message.toString().toByteArray()).toByteString())
+  }
  }
  private fun params(uri:String)=JSONObject().put("textDocument",JSONObject().put("uri",uri))
  private suspend fun until(message:String,test:()->Boolean){withTimeout(5000){while(!test())delay(2)};assertTrue(message,test())}
+ @Test(timeout=15000) fun inlayRepliesAreBoundToTheCurrentSourceAndVisibleRows()=runBlocking {
+  val engine=Engine("http://127.0.0.1:1")
+  lateinit var wire:Wire
+  val connection=NativeLanguageConnection(engine,this){_,listener->Wire(listener).also{wire=it}}
+  val source="🙂x\r\nother\n"
+  val buffer=DocumentBuffer(FileNode("a.py","a.py",false,emptyList(),null,null),FileText(source,"base"))
+  val language=NativeLanguage(engine,buffer,this,connection)
+  buffer.language=language
+  fun hint(row:Int,column:Int,label:Any)=JSONObject().put("position",JSONObject().put("line",row).put("character",column)).put("label",label)
+  suspend fun next():JSONObject {
+   until("Inlay request was not sent"){wire.messages.any{it.optString("method")=="textDocument/inlayHint"}}
+   return wire.messages.first{it.optString("method")=="textDocument/inlayHint"}.also{wire.messages.remove(it)}
+  }
+  try {
+   language.start()
+   wire.inlayCapabilities()
+   until("Inlay capability was not delivered"){language.supportsInlineHints}
+   val first=async{language.readVisibleInlays(source,buffer.sourceRevision,language.caretProviderVersion,nativeInlayLineStarts(source),0..0)}
+   val held=next()
+   val range=held.getJSONObject("params").getJSONObject("range")
+   assertEquals(0,range.getJSONObject("start").getInt("line"))
+   assertEquals(3,range.getJSONObject("end").getInt("character"))
+   buffer.state.edit { replace(0,0,"# draft\n") }
+   buffer.advanceSourceRevision()
+   val draft=buffer.text
+   val second=async{language.readVisibleInlays(draft,buffer.sourceRevision,language.caretProviderVersion,nativeInlayLineStarts(draft),1..1)}
+   val current=next()
+   val parts=org.json.JSONArray().put(JSONObject().put("value",": ")).put(JSONObject().put("value","Book"))
+   wire.reply(current.getInt("id"),org.json.JSONArray().put(hint(1,3,"amount=")).put(hint(1,1,"invalid"))
+    .put(hint(1,2,parts)).put(hint(2,0,"off-screen")))
+   assertEquals(mapOf(1 to ": Book  amount="),second.await())
+   wire.reply(held.getInt("id"),org.json.JSONArray().put(hint(0,3,"old")))
+   assertTrue(first.await().isEmpty())
+   assertEquals("# draft\n"+source,buffer.text)
+   assertEquals(source,buffer.base)
+  } finally {
+   language.close()
+   connection.close()
+  }
+ }
+ @Test(timeout=15000) fun installedPythonProviderReturnsInlaysForTheLiveAndroidDraft()=runBlocking {
+  val origin=System.getenv("HICKORY_ANDROID_INLAY_ORIGIN")
+  org.junit.Assume.assumeTrue("Run --android-inline-reading-only",origin!=null)
+  val engine=Engine(checkNotNull(origin))
+  val file=engine.files().second.single{it.path=="inline_reading.py"}
+  val loaded=engine.file(file)
+  val buffer=DocumentBuffer(file,loaded)
+  val language=NativeLanguage(engine,buffer,this)
+  buffer.language=language
+  suspend fun read(rows:IntRange,argumentLine:Int):Map<Int,String> {
+   until("The Python provider has no inline hints"){language.supportsInlineHints}
+   return withTimeout(5000){
+    var result:Map<Int,String>
+    do {
+     val source=buffer.text
+     result=language.readVisibleInlays(source,buffer.sourceRevision,language.caretProviderVersion,nativeInlayLineStarts(source),rows)
+     if(result[argumentLine]?.contains("amount=")!=true)delay(90)
+    } while(result[argumentLine]?.contains("amount=")!=true)
+    result
+   }
+  }
+  try {
+   language.start()
+   val initial=read(5..6,6)
+   assertEquals(": Book",initial[5])
+   assertEquals(setOf(5,6),initial.keys)
+   buffer.state.edit { replace(0,0,"# draft\n");selection=androidx.compose.ui.text.TextRange(8) }
+   buffer.advanceSourceRevision()
+   val shifted=read(6..7,7)
+   assertEquals(": Book",shifted[6])
+   assertEquals(setOf(6,7),shifted.keys)
+   assertEquals(androidx.compose.ui.text.TextRange(8),buffer.state.selection)
+   assertEquals(loaded.content,engine.file(file).content)
+  } finally {
+   language.close()
+   buffer.language=null
+  }
+ }
  @Test(timeout=15000) fun dependencyDefinitionReadingKeepsTheOriginAndRejectsALateReply()=runBlocking {
   val engine = Engine("http://127.0.0.1:1")
   lateinit var wire: Wire

@@ -7178,6 +7178,24 @@ the saved Python bytes matched the fixture. Replay with
 Set `HICKORY_RUST_EDITOR=1` for the Rust-backed surface. Both iOS variants
 passed Swift type checking. Mounted iOS and delayed-reply replay remain open.
 
+### Inlay hints in the Android editor
+
+The Compose editor requests labels for the visible source rows, using the
+current UTF-16 draft and provider. It uses text-layout coordinates to draw
+labels after the source where room allows. Folded, wrapped, and stopped
+debug rows keep their existing presentation. The **Show inlay hints**
+setting controls the overlay without changing the text field or its history.
+
+Focused JVM tests passed in the stock and Rust-target Android builds.
+Basedpyright supplied `: Book` and `amount=` on zero-based lines 5 and 6,
+then on lines 6 and 7 after inserting `# draft\n`. The draft caret was at
+UTF-16 offset 8 and the saved file bytes stayed exact. A controlled peer
+released the previous reply after the new reply. The earlier positions
+were discarded, including across the draft's CRLF and emoji. Replay with
+`python3 scripts/test-simple-browser.py --android-inline-reading-only`.
+Set `HICKORY_ANDROID_INLAY_JNI_DIR` to select the Rust-target build.
+Mounted Android drawing and input evidence remain open.
+
 ### Positioned provider diagnostics in native desktop panes
 
 Qt and WinForms underline diagnostics only when the provider publication names

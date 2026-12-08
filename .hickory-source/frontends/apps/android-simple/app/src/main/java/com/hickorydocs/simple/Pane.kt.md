@@ -416,6 +416,12 @@ fun validSourceEdits(edits: List<NativeSourceEdit>, length: Int): Boolean {
 
 The floating panel below computes on a background dispatcher and checks its exact source/options snapshot before enabling navigation or replacement. The editable text field remains mounted throughout.
 
+The editor reads inlay hints for the visible source rows after its layout
+matches the current draft. The request is scoped to the current revision,
+provider and viewport. The native text layout supplies the row end and
+baseline for painting. Labels use trailing space, leaving the text model,
+caret and input gestures alone.
+
 <ui:copy id="simple-android-language-preview">
 internal interface MountedFindSnapshot : AutoCloseable {
     suspend fun search(request: NativeSearchRequest): NativeSearchResult
@@ -1180,11 +1186,13 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     var enterIndent by remember { mutableStateOf(editorPreferences.getString("enterIndent", "smart") ?: "smart") }
     var controlArrow by remember { mutableStateOf(editorPreferences.getString("controlArrow", "native") ?: "native") }
     var altArrow by remember { mutableStateOf(editorPreferences.getString("altArrow", "native") ?: "native") }
+    var showInlayHints by remember(editorPreferences) { mutableStateOf(editorPreferences.getBoolean("inlayHints", true)) }
     DisposableEffect(editorPreferences) {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, _ ->
             enterIndent = prefs.getString("enterIndent", "smart") ?: "smart"
             controlArrow = prefs.getString("controlArrow", "native") ?: "native"
             altArrow = prefs.getString("altArrow", "native") ?: "native"
+            showInlayHints = prefs.getBoolean("inlayHints", true)
         }
         editorPreferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { editorPreferences.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -1357,6 +1365,28 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
         markdown = blockLines.flatMap { it.markers }, proseBreaks = presentation.proseBreaks)
     val display = editorDisplay(source, replacements)
     var textLayout by remember(buffer) { mutableStateOf<TextLayoutResult?>(null) }
+    val inlaysEnabled = showInlayHints && service?.supportsInlineHints == true && !buffer.isAgentDraft && !composing
+    val inlayIndex by produceState<Pair<String, List<Int>>?>(null, source, inlaysEnabled) {
+        value = if (inlaysEnabled) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            source to nativeInlayLineStarts(source)
+        } else null
+    }
+    val inlayStarts = inlayIndex?.takeIf { it.first == source }?.second
+    val inlayRows = textLayout?.takeIf { inlaysEnabled && it.layoutInput.text.text == display && scroll.viewportSize > 0 }
+        ?.let { layout -> inlayStarts?.let { starts ->
+            val first = layout.getLineForVerticalPosition(scroll.value.toFloat())
+            val last = layout.getLineForVerticalPosition(scroll.value + scroll.viewportSize.toFloat())
+            inlineLineAt(editorSourceOffset(layout.getLineStart(first), replacements), starts)..
+                inlineLineAt(editorSourceOffset(layout.getLineEnd(last), replacements), starts)
+        } }
+    var inlineHints by remember(buffer, service, providerVersion, revision, source, inlayRows) { mutableStateOf(emptyMap<Int, String>()) }
+    LaunchedEffect(service, providerVersion, revision, source, inlayRows, inlayStarts) {
+        if (service == null || providerVersion == null || inlayRows == null || inlayStarts == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(220)
+        inlineHints = service.readVisibleInlays(source, revision, providerVersion, inlayStarts, inlayRows)
+    }
+    val inlayPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE } }
+    val inlayColor = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
     // Observe the native text field's gestures without taking over its caret or IME.
     val restoreEquationAt by rememberUpdatedState<(Offset) -> Boolean> { point ->
         val layout = textLayout
@@ -1898,6 +1928,24 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         }
                     }
                     drawContent()
+                    if (layout?.layoutInput?.text?.text == display && inlayStarts != null && !composing) {
+                        inlayPaint.textSize = 11.sp.toPx()
+                        inlayPaint.color = inlayColor
+                        for ((line, label) in inlineHints) {
+                            if (line == paused) continue
+                            val start = inlayStarts[line]
+                            val end = nativeInlayLineEnd(source, inlayStarts, line)
+                            if (start == end || hiddenRanges.any { it.from < end && start < it.to }) continue
+                            val visual = layout.getLineForOffset(editorDisplayOffset(start, replacements))
+                            val last = editorDisplayOffset(end, replacements) - 1
+                            if (last < 0 || layout.getLineForOffset(last) != visual) continue
+                            val y = layout.getLineBaseline(visual) - scroll.value
+                            val x = layout.getLineRight(visual) + 8.dp.toPx()
+                            if (y >= 0 && y < size.height && x + inlayPaint.measureText(label) <= size.width) {
+                                drawContext.canvas.nativeCanvas.drawText(label, x, y, inlayPaint)
+                            }
+                        }
+                    }
                     if (layout?.layoutInput?.text?.text == display && blockLines.isNotEmpty()) {
                         val firstVisible = layout.getLineForVerticalPosition(scroll.value.toFloat())
                         val lastVisible = layout.getLineForVerticalPosition(scroll.value + size.height)
@@ -2112,6 +2160,9 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                 if (service != null) OutlinedTextField(service.symbolQuery, { service.symbolQuery = it }, label = { Text("Symbol search") }, singleLine = true)
                 for (query in SemanticQuery.entries) DropdownMenuItem(text = { Text(query.label) }, onClick = { scope.launch { service?.navigate(query) } })
                 Text("Editor settings", modifier = Modifier.padding(8.dp))
+                DropdownMenuItem(text = { Text((if (showInlayHints) "✓ " else "") + "Show inlay hints") }, onClick = {
+                    editorPreferences.edit().putBoolean("inlayHints", !showInlayHints).apply()
+                })
                 Text("Enter indentation", modifier = Modifier.padding(horizontal = 8.dp), fontSize = 12.sp)
                 for ((value, title) in listOf("smart" to "Smart (language rules)", "copy" to "Match current line", "none" to "None")) {
                     DropdownMenuItem(text = { Text((if (enterIndent == value) "✓ " else "") + title) }, onClick = { editorPreferences.edit().putString("enterIndent", value).apply() })
