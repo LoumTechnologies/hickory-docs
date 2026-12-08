@@ -975,6 +975,82 @@ struct StartupSourceObservation {
         return nil
     }
     func workspaceFile(_ path: String) -> FileNode? { treeEntry(path, in: rootFiles)?.file }
+
+    struct FileMenuTarget: Identifiable {
+        let id = UUID()
+        let epoch: UUID
+        let file: FileNode
+    }
+
+    var fileRename: FileMenuTarget?
+    var fileRenameName = ""
+    private var fileGitPaths: Set<NativeSourceKey> = []
+    private var fileGitEpoch: UUID?
+
+    func readFileGitChanges(epoch: UUID) async {
+        guard let engine, sourceWorkspaceID != nil, !windowConnectionLost else { return }
+        let result: ReviewChanges? = try? await engine.request("GET", "/api/git/changes")
+        guard !Task.isCancelled, generation == epoch, self.engine?.origin == engine.origin, !windowConnectionLost else { return }
+        fileGitPaths = Set((result?.files ?? []).map { $0.path.nativeSourceKey })
+        fileGitEpoch = epoch
+    }
+
+    func fileTabTarget(_ tab: String) -> FileNode? {
+        guard let buffer = bufferForTab(tab), !buffer.isUntitledDraft, !buffer.resourceDeleted else { return nil }
+        return workspaceFile(buffer.file.path)
+    }
+
+    func fileHasUncommittedChanges(_ path: String) -> Bool {
+        fileGitEpoch == generation && fileGitPaths.contains(path.nativeSourceKey)
+    }
+
+    func fileHasProblems(_ path: String) -> Bool {
+        let buffer = buffers[path]
+        if let buffer, let language = buffer.language, exactUTF8(language.diagnosticSource, buffer.text),
+           language.diagnostics.contains(where: { $0.location != nil }) { return true }
+        if buffer?.dirty == true { return false }
+        return buildProblems.contains { report in
+            [report, report.compilerDiagnostic].compactMap { $0 }.contains { location in
+                guard exactUTF8(location.path, path), let hash = location.source_hash else { return false }
+                return buffer.map { $0.hash.isEmpty || $0.hash.replacingOccurrences(of: "sha256:", with: "") == hash } ?? true
+            }
+        }
+    }
+
+    func fileMenuWritable(_ file: FileNode) -> Bool {
+        !windowConnectionLost && sourceWorkspaceID != nil && !file.dir && file.generated_by == nil &&
+            workspaceFile(file.path)?.dir == false && buffers[file.path]?.readOnly != true && buffers[file.path]?.saving != true
+    }
+
+    func reviewFileAction(_ target: FileMenuTarget, name: String? = nil) async {
+        let file = target.file
+        guard target.epoch == generation, let engine, fileMenuWritable(file) else {
+            status = "The selected file changed. Open its menu again."; return
+        }
+        if let name, Self.fileRenameInvalid(name, file: file) { return }
+        let current = { [weak self] in
+            guard let self else { return false }
+            return self.engine?.origin == engine.origin && self.generation == target.epoch && !self.windowConnectionLost
+        }
+        let uri = languageURI(file.path)
+        let title: String
+        let change: [String: String]
+        if let name {
+            let prefix = file.path.lastIndex(of: "/").map { String(file.path[...$0]) } ?? ""
+            change = ["kind": "rename", "oldUri": uri, "newUri": languageURI(prefix + name)]
+            title = "Rename \(file.path) to \(name)"
+        } else {
+            change = ["kind": "delete", "uri": uri]
+            title = "Delete \(file.path)"
+        }
+        await resourceRestoration.prepareEdit(self, title: title, edit: ["documentChanges": [change]], current: current)
+        if current() { showRecovery = true }
+    }
+
+    static func fileRenameInvalid(_ name: String, file: FileNode) -> Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || exactUTF8(name, file.name) ||
+            name == "." || name == ".." || name.contains("/") || name.contains("\\")
+    }
     var openFolderPath: String {
         guard let displayedFolder, workspaceFile(displayedFolder.string)?.dir == true else { return "" }
         return displayedFolder.string

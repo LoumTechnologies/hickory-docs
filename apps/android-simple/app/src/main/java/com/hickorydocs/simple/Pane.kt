@@ -48,12 +48,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -162,6 +164,15 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
 }
 
 @Composable fun Pane(workspace: Workspace, id: String) {
+    if (id == workspace.layout.rootID) {
+        LaunchedEffect(workspace.sourceNavigationEpoch, workspace.engine) {
+            val epoch = workspace.sourceNavigationEpoch
+            while (true) {
+                workspace.readFileGitChanges(epoch)
+                kotlinx.coroutines.delay(5000)
+            }
+        }
+    }
     val clipboardContext=androidx.compose.ui.platform.LocalContext.current.applicationContext
     androidx.compose.runtime.SideEffect{workspace.engine?.let{engine->if(engine.snippetClipboardReader==null)engine.snippetClipboardReader={val manager=clipboardContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager;manager?.primaryClip?.let{clip->if(clip.itemCount>0)clip.getItemAt(0).text?.toString() else null}}}}
     val node = workspace.layout.nodes[id] ?: return
@@ -227,7 +238,17 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
                         }
                         .dragAndDropTarget(shouldStartDragAndDrop = { TAB_MIME in it.mimeTypes() }, target = tabTarget)
                         .dragAndDropSource { _ -> DragAndDropTransferData(ClipData(ClipDescription("hickory-tab", arrayOf(TAB_MIME)), ClipData.Item(tab))) }) {
-                        Text(workspace.label(tab), fontSize = 13.sp, color = tabTextColor, modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
+                        val file = workspace.fileTabTarget(tab)
+                        if (file == null) {
+                            Text(workspace.label(tab), fontSize = 13.sp, color = tabTextColor,
+                                modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
+                        } else {
+                            FileContextLabel(file, workspace, tab, open = { workspace.show(tab, id) }) { click, decoration ->
+                                Text("▤ " + file.name + decoration.marks, color = tabTextColor, fontSize = 13.sp,
+                                    textDecoration = if (decoration.problem) TextDecoration.Underline else null,
+                                    modifier = click.padding(horizontal = 7.dp, vertical = 5.dp))
+                            }
+                        }
                         Text("×", color = tabTextColor, modifier = Modifier.clickable { workspace.close(tab) }.semantics { contentDescription = "Close ${workspace.label(tab)}" }.padding(horizontal = 6.dp, vertical = 5.dp))
                     }
                 }
@@ -3145,6 +3166,92 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
     }
 }
+private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val problem: Boolean) {
+    val marks get() = (if (dirty) " ●" else "") + (if (git) " ◆" else "") + (if (problem) " ⚠" else "")
+    val description get() = listOfNotNull(
+        "Unsaved changes".takeIf { dirty },
+        "Uncommitted changes".takeIf { git },
+        "Problems reported".takeIf { problem },
+    ).joinToString(", ")
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun FileContextLabel(
+    file: FileNode, workspace: Workspace, tab: String? = null,
+    modifier: Modifier = Modifier, open: () -> Unit,
+    label: @Composable (Modifier, FileNameDecoration) -> Unit,
+) {
+    val epoch = workspace.sourceNavigationEpoch
+    val clipboard = androidx.compose.ui.platform.LocalContext.current
+        .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    var showing by remember(epoch, file.path) { mutableStateOf(false) }
+    var renaming by remember(epoch, file.path) { mutableStateOf(false) }
+    var name by remember(epoch, file.path) { mutableStateOf(file.name) }
+    val decoration = FileNameDecoration(workspace.buffers[file.path]?.dirty == true,
+        workspace.fileHasUncommittedChanges(file.path), workspace.fileHasProblems(file.path))
+    val interaction = Modifier.pointerInput(epoch, file.path) {
+        awaitPointerEventScope {
+            var secondary = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val down = event.buttons.isSecondaryPressed
+                if (down && !secondary) {
+                    event.changes.forEach { it.consume() }
+                    showing = true
+                }
+                secondary = down
+            }
+        }
+    }.combinedClickable(onClick = open, onLongClickLabel = "File actions", onLongClick = { showing = true })
+        .semantics { if (decoration.description.isNotEmpty()) stateDescription = decoration.description }
+    Box(modifier) {
+        label(interaction, decoration)
+        DropdownMenu(expanded = showing, onDismissRequest = { showing = false }) {
+            DropdownMenuItem(text = { Text(if (tab == null) "Open file" else "Close tab") }, onClick = {
+                showing = false
+                if (tab == null) open() else workspace.close(tab)
+            })
+            DropdownMenuItem(text = { Text("Copy relative path") }, onClick = {
+                showing = false
+                clipboard.setPrimaryClip(ClipData.newPlainText("File path", file.path))
+            })
+            DropdownMenuItem(text = { Text("File history") }, onClick = {
+                showing = false
+                workspace.showReview = false
+                workspace.showAttribution = false
+                workspace.gitHistory.close()
+                workspace.gitHistory = GitHistoryModel(GitHistoryRequest.Log(file.path))
+                workspace.showHistory = true
+            })
+            HorizontalDivider()
+            val writable = workspace.fileMenuWritable(file)
+            DropdownMenuItem(text = { Text("Rename…") }, enabled = writable, onClick = {
+                showing = false
+                name = file.name
+                renaming = true
+            })
+            DropdownMenuItem(text = { Text("Delete…", color = if (writable) MaterialTheme.colorScheme.error else Color.Unspecified) },
+                enabled = writable, onClick = {
+                    showing = false
+                    workspace.runCommand { workspace.reviewFileAction(file, epoch) }
+                })
+        }
+    }
+    if (renaming) AlertDialog(
+        onDismissRequest = { renaming = false },
+        title = { Text("Rename ${file.path}") },
+        text = { OutlinedTextField(name, { name = it }, label = { Text("New name") }, singleLine = true) },
+        confirmButton = {
+            TextButton(enabled = !fileRenameInvalid(file, name), onClick = {
+                val destination = name
+                renaming = false
+                workspace.runCommand { workspace.reviewFileAction(file, epoch, destination) }
+            }) { Text("Review rename") }
+        },
+        dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+    )
+}
+
 // Branches draw in child indentation, using the measured subtree height and Material outline color.
 // The final sibling ends at its first text line; decoration never adds an input target.
 @Composable private fun FileRows(nodes: List<FileNode>, workspace: Workspace, nested: Boolean = false) {
@@ -3163,14 +3270,21 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }
             }.padding(start = if (nested) 12.dp else 0.dp)) {
                 val count = workspace.specificationCount(node.path)
-                Row(Modifier.fillMaxWidth().clickable {
-                    if (node.dir) expanded = !expanded else scope.launch { workspace.open(node) }
-                }.padding(vertical = 4.dp).semantics {
-                    if (count != null) stateDescription = "$count matching coverage " + if (count == 1) "entry" else "entries"
-                }) {
-                    val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
-                    Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    if (!node.dir) FileProjectRail(node, workspace)
+                Row(Modifier.fillMaxWidth().then(if (node.dir) Modifier.clickable { expanded = !expanded } else Modifier)
+                    .semantics { if (count != null) stateDescription = "$count matching coverage " + if (count == 1) "entry" else "entries" },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (node.dir) {
+                        Text((if (expanded) "▾ " else "▸ ") + node.name, fontSize = 13.sp,
+                            modifier = Modifier.weight(1f).padding(vertical = 4.dp))
+                    } else {
+                        FileContextLabel(node, workspace, modifier = Modifier.weight(1f),
+                            open = { scope.launch { workspace.open(node) } }) { click, decoration ->
+                            Text(node.name + decoration.marks, fontSize = 13.sp,
+                                textDecoration = if (decoration.problem) TextDecoration.Underline else null,
+                                modifier = click.fillMaxWidth().padding(vertical = 4.dp))
+                        }
+                        FileProjectRail(node, workspace)
+                    }
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
                 }

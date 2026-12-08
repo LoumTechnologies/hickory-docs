@@ -37,6 +37,37 @@ const BuildProblems = createContext<{
   setVisible: (visible: boolean) => void;
 }>({rows: [], setVisible: () => {}});
 const noBuildRows: readonly BuildDiagnostic[] = [];
+const ProblemFilePaths = createContext<ReadonlySet<string>>(new Set());
+
+export function FileProblemNames({buffers, children}: {buffers: Buffers; children: ReactNode}) {
+  const reports = useWorkspaceProblems(buffers);
+  const {rows} = useContext(BuildProblems);
+  const paths = new Set(reports.filter(report => report.current).map(report => report.path));
+  for (const report of rows) {
+    for (const location of [report, report.generated_location]) {
+      if (!location?.source_hash) continue;
+      const buffer = buffers.values.get(location.path);
+      if (!buffer || (!buffer.dirty && (!buffer.hash || buffer.hash.replace(/^sha256:/, "") === location.source_hash))) {
+        paths.add(location.path);
+      }
+    }
+  }
+  return <ProblemFilePaths.Provider value={paths}>{children}</ProblemFilePaths.Provider>;
+}
+
+export function FileName({name, path, dirty, gitPaths}: {
+  name: string; path?: string; dirty?: boolean; gitPaths?: ReadonlySet<string>;
+}) {
+  const problems = useContext(ProblemFilePaths);
+  const problem = path !== undefined && problems.has(path);
+  const changed = path !== undefined && gitPaths?.has(path);
+  return <span className="simple-file-name">
+    <span className={problem ? "simple-file-problem" : undefined}>{name}</span>
+    {problem && <span className="simple-status-description"> · Problems reported</span>}
+    {dirty && <span className="simple-file-unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"> ●</span>}
+    {changed && <span className="simple-file-git" role="img" aria-label="Uncommitted changes" title="Uncommitted changes"> ◆</span>}
+  </span>;
+}
 
 export function BuildProblemsProvider({buffers, build, setVisible, children}: {
   buffers: Buffers;

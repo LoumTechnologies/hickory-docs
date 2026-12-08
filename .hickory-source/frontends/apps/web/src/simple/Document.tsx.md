@@ -824,7 +824,6 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       buffer.caretOffset = authoredOffset(view.state, view.state.selection.main.head); buffer.publish();
       cached = { view, language, prose, completion, address,permission,interaction:0 }; editors.set(buffer, cached);view.scrollDOM.addEventListener("scroll",()=>{const held=editors.get(buffer);if(held)held.interaction++;}); window.dispatchEvent(new Event(SIMPLE_EDITOR_ATTACHED));
     }
-    cached.view.dispatch({effects:cached.address.reconfigure(EditorView.contentAttributes.of({ "aria-label": buffer.file.path, tabindex: "0" }))});
     cached.toggleBreakpoint = line => { if (!buffer.transient) debugRef.current.toggleBreakpoint(line); };
     if(!host.current)return;
     const held=cached,release=mountRetainedEditor(buffer,held,host.current,()=>editors.get(buffer)===held);
@@ -840,10 +839,14 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     if (!view.composing && !buffer.dirty && authoredSource(view.state) !== buffer.text) {
       view.dispatch({...authoredReplacement(view.state, buffer.text), annotations:Transaction.addToHistory.of(false)});
     }
+    // A resource rename keeps this editor mounted and updates its accessible address.
+    if (view.contentDOM.getAttribute("aria-label") !== buffer.file.path) {
+      view.dispatch({effects:cached.address.reconfigure(EditorView.contentAttributes.of({ "aria-label": buffer.file.path, tabindex: "0" }))});
+    }
     if (view.state.readOnly !== buffer.readonly) {
       view.dispatch({effects:cached.permission.reconfigure([EditorState.readOnly.of(buffer.readonly), EditorView.editable.of(!buffer.readonly)])});
     }
-  }, [buffer, buffer.readonly, buffer.text]);
+  }, [buffer, buffer.file.path, buffer.readonly, buffer.text]);
   useEffect(() => {
     if (!parserReady || !/\.(md|markdown)$/i.test(buffer.file.path) || buffer.text.length > 200_000) return;
     let cancelled = false;

@@ -6,6 +6,9 @@ import { SourceTestGutterProvider, SOURCE_TEST_INSPECTION, type SourceTestInspec
 import {SourceCoverageProvider,SOURCE_COVERAGE_INSPECTION} from "./SourceCoverage";
 import {SimpleCoverageView} from "./SimpleCoverageView";
 import { createPortal } from "react-dom";
+import { ContextMenu } from "../components/ContextMenu";
+import { copyText } from "../shell/treeMenu";
+import { fileRenameError } from "../shell/TreeRenameEditor";
 import { PerformancePanel, PerformanceTools, usePerformanceToggle } from "../performance/PerformanceTools";
 import type {CoverageSourceNavigation} from "../coverage/CoverageSurface";
 import { TestSourcesView } from "./TestSourcesView";
@@ -29,14 +32,14 @@ import {GitAttributionView} from "./GitAttribution";
 import {GitHistoryView,type GitHistoryRequest} from "./GitHistory";
 import {GitReviewView} from "./GitReview";
 import { SimpleLanguages } from "./WorkspaceLanguages";
-import { WorkspaceProblems, BuildProblemsProvider, requestProblemNavigation, type BuildProblemsInput } from "./Problems";
+import { WorkspaceProblems, BuildProblemsProvider, FileProblemNames, FileName, requestProblemNavigation, type BuildProblemsInput } from "./Problems";
 import { NavigationTrail, semanticColorSlots, semanticPath, type SemanticLocation } from "./Intelligence";
 import { matchesWorkspaceSymbol } from "../lib/workspaceSearch";
 import { documentUri } from "../lsp/documentUri";
 import { utf16ToPosition } from "../lsp/positions";
 import { editorForBuffer } from "./Document";
 import { TooltipLayer } from "../components/TooltipLayer";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import buildStamp from "virtual:hickory-dev-build";
 import {EditorRecoveryModel} from "./EditorRecovery";
 import {captureEditorRecovery,editorRecoveryLease,restoreEditorRecovery} from "./EditorRecoveryAdapter";
@@ -307,6 +310,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [filesFolder, setFilesFolder] = useState("");
   const [directoryPicker, setDirectoryPicker] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<FileNode[]>([]);
+  const liveFiles = useRef(workspaceFiles);
+  liveFiles.current = workspaceFiles;
   const [coverageMeasure, setCoverageMeasure] = useState<CoverageMeasure>("requirements");
   const [coverageVisit, setCoverageVisit] = useState("");
   const [workspaceCoverage, setWorkspaceCoverage] = useState<{ mount: string; graph?: CoverageGraph }>();
@@ -336,6 +341,9 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [showEverywhere, setShowEverywhere] = useState(false);
   const [profileMemberSearch, setProfileMemberSearch] = useState<{ name: string; scope: string } | null>(null);
   const [showProblems, setShowProblems] = useState(false);
+  const [fileMenu, setFileMenu] = useState<{scope: string; file: FileNode; tab?: string; x: number; y: number; opener: HTMLElement}>();
+  const [fileRename, setFileRename] = useState<{scope: string; file: FileNode}>();
+  const [gitFiles, setGitFiles] = useState<{scope: string; paths: ReadonlySet<string>}>();
   const [buildProblems, setBuildProblems] = useState<BuildProblemsInput>();
   const [showWorkspaceSearch, setShowWorkspaceSearch] = useState(false);
   const [, refreshTrail] = useState(0);
@@ -365,6 +373,39 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const owner = agentOwner.current, agent = owner.session;
   const agentCurrent = () => connectedNow.current && agentOwner.current === owner;
   const overlayCurrent = () => connectedNow.current && overlayWorkspace() === overlayScope;
+  useEffect(() => {
+    if (!connected || !buffers.workspaceId) return;
+    let stopped = false, reading = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      if (stopped || reading || document.hidden) return;
+      reading = true;
+      clearTimeout(timer);
+      try {
+        const result = await api.gitChanges();
+        if (!stopped && overlayCurrent()) {
+          const paths = new Set(result.files.map(file => file.path));
+          setGitFiles(previous => previous?.scope === overlayScope && previous.paths.size === paths.size &&
+            [...paths].every(path => previous.paths.has(path)) ? previous : {scope: overlayScope, paths});
+        }
+      } catch {
+        if (!stopped && overlayCurrent()) setGitFiles(undefined);
+      } finally {
+        reading = false;
+        if (!stopped) timer = setTimeout(read, 5000);
+      }
+    }
+    void read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [connected, overlayScope, workspaceFiles]);
+
   const searchProfileMember = (name: string) => {
     if (!overlayCurrent()) return;
     setProfileMemberSearch({ name, scope: overlayScope });
@@ -465,7 +506,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   useEffect(()=>{let living=true;const workspace=buffers.workspaceId,namespace=buffers.workspace;const current=()=>living&&buffers.workspaceId===workspace&&buffers.workspace===namespace;const timer=window.setInterval(()=>{if(!current()||!workspace||!namespace)return;try{const snapshot=captureEditorRecovery(buffers,liveLayout.current,recoveryFocus.current,retainedTabs.buffers.values(),tab=>{const id=tabIdentity(tab);return id.kind==='source'?(retainedTabs.buffers.get(id.key)??buffers.values.get(id.key)):undefined;});void editorRecovery.checkpoint(workspace,namespace,snapshot,current);}catch(e){editorRecovery.notice=String(e);}},1500);return()=>{living=false;window.clearInterval(timer);};},[buffers,editorRecovery,retainedTabs]);
 
   const bufferForTab=(tab:string)=>{const identity=tabIdentity(tab);return identity.kind==='source'?(retainedTabs.buffers.get(identity.key)??buffers.values.get(identity.key)):undefined;};
-  const tabRoutes=(routes:ResourceEditorRoute<Buffer>[])=>retainedTabs.routes(routes,hasActivePlainDebugSession).map(route=>({...route,from:route.from===null?null:sourceTab(route.from),to:route.to===null?null:sourceTab(route.to)}));
+  const tabRoutes=(routes:ResourceEditorRoute<Buffer>[])=>retainedTabs.routes(routes, source => source.dirty || hasActivePlainDebugSession(source)).map(route=>({...route,from:route.from===null?null:sourceTab(route.from),to:route.to===null?null:sourceTab(route.to)}));
   const resourcePlacements=useRef(new Map<Buffer,{group:string;index:number;active:boolean}>());
   function newTab() {
     const path = `Untitled-${crypto.randomUUID()}`;
@@ -927,6 +968,42 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     };
     window.addEventListener("keydown", command); return () => window.removeEventListener("keydown", command);
   }, [buffer, layout, focused, requestedPath, workspaceLookup]);
+  function showFileMenu(event: ReactMouseEvent<HTMLElement>, file: FileNode, tab?: string) {
+    event.preventDefault();
+    const opener = event.currentTarget;
+    const rect = opener.getBoundingClientRect();
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    setFileMenu({scope: overlayScope, file, tab, opener, x: keyboard ? rect.left : event.clientX, y: keyboard ? rect.bottom : event.clientY});
+  }
+  function menuTabFile(tab: string) {
+    const owner = bufferForTab(tab);
+    return owner && !owner.isUntitledDraft && !owner.resourceDeleted && !owner.transient ? findPath(owner.file.path) : undefined;
+  }
+  const fileActionAllowed = (file: FileNode) => {
+    const owner = buffers.values.get(file.path);
+    return overlayCurrent() && !!buffers.workspaceId && findPath(file.path, liveFiles.current) === file &&
+      !file.dir && !file.generated_by && !owner?.readonly && !owner?.saving;
+  };
+  async function reviewFileAction(file: FileNode, name?: string) {
+    try {
+      if (!fileActionAllowed(file)) throw Error("The selected file changed. Open its menu again.");
+      const roster = captureResourceRoster(buffers);
+      const held = buffers.values.get(file.path);
+      const source = held ?? await buffers.open(file);
+      if (!fileActionAllowed(file) || !source.saveGuard || source.readonly ||
+          buffers.values.get(file.path) !== source || (!held && (source.sourceRevision !== 0 || source.dirty))) {
+        throw Error("The selected file has no current writable source. Refresh Files and try again.");
+      }
+      roster.retain(file.path, source);
+      const uri = documentUri(file.path);
+      const destination = file.path.slice(0, file.path.lastIndexOf("/") + 1) + name;
+      const change = name === undefined ? {kind: "delete", uri} :
+        {kind: "rename", oldUri: uri, newUri: documentUri(destination)};
+      requestWorkspaceProposal(name === undefined ? `Delete ${file.path}` : `Rename ${file.path} to ${name}`,
+        {documentChanges: [change]}, new Map([[file.path, source.text]]));
+    } catch (error) { setNotice(String(error)); }
+  }
+  const gitPaths = gitFiles?.scope === overlayScope ? gitFiles.paths : undefined;
   const label = (tab: string) => tab === "files" ? "Files" : isAgentTab(tab) ? "Conversation" : tab === "agent-history" ? "Agent History" : tab === "terminal" ? "Terminal" : tab === "debug-terminal" ? "Debug Terminal" : `${bufferForTab(tab)?.file.name ?? tab.split("/").at(-1)}${bufferForTab(tab)?.resourceDeleted?" (deleted source)":""}${bufferForTab(tab)?.dirty ? " •" : ""}`;
   function content(tab: string) {
     if (tab === "files") {
@@ -934,7 +1011,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       const reading = filesReading === "failed" ? "Couldn’t refresh" : filesReading === "refreshing" ? "Refreshing…" : "";
       return <div className="pane-with-status">
         <div className="file-tree" aria-label="Files"><Tree key={overlayScope} nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles}
-          open={openFileVisit} coverage={coverageTree} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
+          open={openFileVisit} coverage={coverageTree} menu={showFileMenu} buffers={buffers} gitPaths={gitPaths} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
             acquire: file => buffers.open(file),
             built: setBuildProblems,
             openCoverage: (target, opener) => setCoverageRequest({scope:overlayScope,target,opener}),
@@ -1092,7 +1169,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     }} />;
   }
   return <SimpleLanguages buffers={buffers}><SourceTestGutterProvider workspace={workspaceRoot}><SourceCoverageProvider workspace={overlayScope}><BuildProblemsProvider buffers={buffers}
-    build={buildProblems?.workspace_id === buffers.workspaceId ? buildProblems : undefined} setVisible={setShowProblems}><main>
+    build={buildProblems?.workspace_id === buffers.workspaceId ? buildProblems : undefined} setVisible={setShowProblems}><FileProblemNames buffers={buffers}><main>
     {/* Shared gutter controls declare data-tip; mount their delegated reader here. */}
     <TooltipLayer />
     {[...conversations].map(([address, session]) => <AgentHistory key={address} session={session} visible={connected && (address === 'agent' || groups(layout).some(group => group.active === address))} />)}
@@ -1112,7 +1189,14 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       </div>
       {buildStamp && <DevBuildStatus ui={buildStamp} />}
     </div></details><span className="app-name">Hickory Simple</span><AppearanceMenu /></nav>
-    <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : <><span aria-hidden="true">{tabIdentity(tab).kind === "source" ? "▤ " : ""}</span>{label(tab)}</>} content={content} close={close}
+    <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : <><span aria-hidden="true">{tabIdentity(tab).kind === "source" ? "▤ " : ""}</span>{(() => {
+        const source = bufferForTab(tab);
+        return source ? <FileName name={source.file.name + (source.resourceDeleted ? " (deleted source)" : "")}
+          path={source.resourceDeleted || source.isUntitledDraft ? undefined : source.file.path} dirty={source.dirty} gitPaths={gitPaths} /> : label(tab);
+      })()}</>} content={content} close={close} fileMenu={(event, tab) => {
+        const file = menuTabFile(tab);
+        if (file) showFileMenu(event, file, tab);
+      }}
       drop={(tab, target, before) => { retireTabMove(tab, target); setLayout(current => move(current, tab, target, before)); setFocused(target); }}
       activate={activateTab}
       dock={(tab, target, edge) => {
@@ -1120,6 +1204,33 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         if (next !== layout) { retireTabMove(tab, target); setLayout(next); setFocused(id); }
       }}
       resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} /></div>
+    {fileMenu && fileMenu.scope === overlayScope && <ContextMenu className="simple-file-menu"
+      x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path}
+      items={[
+        {id: "open", label: fileMenu.tab ? "Close tab" : "Open file"},
+        {id: "copy", label: "Copy relative path"},
+        {id: "history", label: "File history"},
+        {id: "rename", label: "Rename…", group: true, disabled: !fileActionAllowed(fileMenu.file), tip: "Requires a current writable file."},
+        {id: "delete", label: "Delete…", danger: true, disabled: !fileActionAllowed(fileMenu.file), tip: "Review deletion before saving it."},
+      ]}
+      onClose={() => { setFileMenu(undefined); fileMenu.opener.focus({preventScroll: true}); }}
+      onPick={async id => {
+        if (id === "copy") await copyText(fileMenu.file.path);
+        setFileMenu(undefined);
+        if (id === "open") {
+          if (fileMenu.tab) close(fileMenu.tab);
+          else if (findPath(fileMenu.file.path) === fileMenu.file) void openFileVisit(fileMenu.file);
+        }
+        if (id === "history") {
+          setShowReview(false); setAttributionPath(null);
+          setHistoryRequest({kind: "log", path: fileMenu.file.path}); setShowHistory(true);
+        }
+        if (id === "rename") setFileRename(fileMenu);
+        if (id === "delete") await reviewFileAction(fileMenu.file);
+        if (id === "copy") fileMenu.opener.focus({preventScroll: true});
+      }} />}
+    {fileRename?.scope === overlayScope && <FileRenameDialog file={fileRename.file}
+      close={() => setFileRename(undefined)} review={name => { setFileRename(undefined); void reviewFileAction(fileRename.file, name); }} />}
     {performanceOpen && createPortal(
       <PerformancePanel key={overlayScope} searchMember={searchProfileMember} close={() => setPerformanceScope(null)} />, document.body)}
     <SimpleCoverageView key={`coverage:${overlayScope}`} visible={coverageRequest?.scope===overlayScope} workspace={overlayScope}
@@ -1210,7 +1321,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       opened.buffer.setGitComparison(comparison);return true;
     }} close={()=>{setShowHistory(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <GitReviewView key={`git-review:${overlayScope}`} workspace={overlayScope} buffers={buffers} history={changeHistory} alive={overlayCurrent} adopt={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} acquire={async path=>{if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");const file=buffers.values.get(path)?.file??findPath(path);if(!file||file.dir)throw new Error("Conflict source is no longer listed. Refresh files and try again.");const target=await buffers.open(file);if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");return target;}} visible={showReview} close={()=>{setShowReview(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
-  </main></BuildProblemsProvider></SourceCoverageProvider></SourceTestGutterProvider></SimpleLanguages>;
+  </main></FileProblemNames></BuildProblemsProvider></SourceCoverageProvider></SourceTestGutterProvider></SimpleLanguages>;
 }
 function openDesktopDirectory() {
   if (!("hickoryDesktopFolderPicker" in window)) return false;
@@ -1827,20 +1938,41 @@ function ProjectFileReading({ file, kind, actions, open }: {
   </>;
 }
 
-function Tree({ nodes, open, projectActions, coverage }: {
+function FileRenameDialog({file, close, review}: {file: FileNode; close: () => void; review: (name: string) => void}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [name, setName] = useState(file.name);
+  const error = fileRenameError(name);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog ref={dialog} className="workspace-folder-picker" aria-label={`Rename ${file.path}`}
+    onCancel={close}>
+    <form onSubmit={event => { event.preventDefault(); if (name.trim() && name !== file.name && !error) review(name); }}>
+      <label>New name <input autoFocus value={name} onChange={event => setName(event.target.value)} /></label>
+      {error && <p role="alert">{error}</p>}
+      <button type="button" onClick={close}>Cancel</button>
+      <button disabled={!name.trim() || name === file.name || !!error}>Review rename</button>
+    </form>
+  </dialog>;
+}
+
+function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }: {
   nodes: FileNode[];
   open: (file: FileNode) => void;
   projectActions: ProjectTreeActions;
   coverage: Map<string, number>;
+  menu: (event: ReactMouseEvent<HTMLElement>, file: FileNode) => void;
+  buffers: Buffers;
+  gitPaths?: ReadonlySet<string>;
 }) {
   return <ul>{nodes.map(node => {
     const count = coverage.get(node.path);
     const badge = count ? <span className="spec-tree-count" aria-hidden="true">{count}</span> : null;
     const description = count ? `${count} matching coverage ${count === 1 ? "entry" : "entries"}` : undefined;
     return <li key={node.path}>{node.dir
-    ? <details><summary aria-description={description}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} /></details>
+    ? <details><summary aria-description={description}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} menu={menu} buffers={buffers} gitPaths={gitPaths} /></details>
     : <span className={node.project_members || node.project_packages || node.project_profile ? "file-project-row" : undefined}>
-      <button title={node.path} aria-description={description} onClick={() => open(node)}>{node.name}{badge}</button>
+      <button title={node.path} aria-description={description} onClick={() => open(node)} onContextMenu={event => menu(event, node)}>
+        <FileName name={node.name} path={node.path} dirty={buffers.values.get(node.path)?.dirty} gitPaths={gitPaths} />{badge}
+      </button>
       {node.project_members && <ProjectFileReading file={node} kind="projects" actions={projectActions} open={open} />}
       {node.project_packages && <ProjectFileReading file={node} kind="packages" actions={projectActions} open={open} />}
       {node.project_profile && <PerformanceTools key={projectActions.workspace}
@@ -1851,6 +1983,7 @@ function Tree({ nodes, open, projectActions, coverage }: {
 interface LayoutProps {
   node: Layout; collapsedFilesPane: string | null; focused: string; focus: (id: string) => void; label: (tab: string) => string; title: (tab: string) => import("react").ReactNode;
   content: (tab: string) => React.ReactNode; close: (tab: string) => void;
+  fileMenu: (event: ReactMouseEvent<HTMLElement>, tab: string) => void;
   drop: (tab: string, target: string, before?: string) => void; activate: (group: string, tab: string) => void;
   dock: (tab: string, target: string, edge: Edge) => void;
   resize: (id: string, ratio: number) => void;
@@ -1891,6 +2024,7 @@ function LayoutView(props: LayoutProps) {
       onDrop={event => { event.preventDefault(); setDropBefore(null); props.drop(event.dataTransfer.getData("application/x-hickory-tab"), node.id); }}>
 
       {node.tabs.map(tab => <div className="tab" data-active={tab === node.active} data-drop-before={dropBefore === tab} key={tab} draggable
+        onContextMenu={event => props.fileMenu(event, tab)}
         onDragStart={event => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-hickory-tab", tab); }}
         onDragEnd={() => setDropBefore(null)}
         onDragLeave={() => setDropBefore(current => current === tab ? null : current)}

@@ -2488,6 +2488,68 @@ describe("simple closed saved source", () => {
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-<ui:file path="apps/web/src/simple/parity.test.ts"><ui:paste select="#simple-c6aff51ad5-0"/><ui:paste select="#simple-language-attachment-witness"/><ui:paste select="#simple-c6aff51ad5-1"/><ui:paste select="#simple-closed-saved-source-witness"/></ui:file>
+Both file labels read the same current diagnostic and independent saved Git
+status. Change the editor text to retire the diagnostic while keeping the
+Git mark, then invoke Delete from the file tab. The resource proposal derives
+its target from that tab and the menu itself never publishes.
+
+<ui:copy id="simple-file-menu-status-witness">
+it("shares file menu and separate status across the tree and file tab", async () => {
+  const path = "notes.ts", source = "const note = true;\n";
+  const diagnostic = {message: "Fixture diagnostic", range: {start: {line: 0, character: 0}, end: {line: 0, character: 5}}};
+  const session = {client: null, uri: "hick:///notes.ts", ready: false, diagnostics: [diagnostic], diagnosticSource: source};
+  const inactive = {...session, diagnostics: [], diagnosticSource: undefined};
+  const useLsp = vi.mocked(useWorkspaceLsp), previous = useLsp.getMockImplementation();
+  useLsp.mockImplementation(file => file === path ? session : inactive);
+  vi.mocked(api.files).mockResolvedValue({root: "Files fixture", root_path: "/owned", workspace_id: "e".repeat(32),
+    tree: [{path, name: path, dir: false}]});
+  vi.mocked(api.gitChanges).mockResolvedValue({repository: true, files: [{path, index: " ", tree: "M"}]});
+  vi.mocked(api.file).mockResolvedValue({path, content: source, language: "typescript", hash: "base", save_guard: "confirmed"});
+  const requests = vi.mocked(request);
+  const screen = render(createElement(App));
+  try {
+    const row = await screen.findByTitle(path);
+    fireEvent.contextMenu(row);
+    const menu = screen.getByRole("menu", {name: `Actions for ${path}`});
+    expect(within(menu).getByRole("menuitem", {name: "Rename…"})).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", {name: "Delete…"})).toBeTruthy();
+    fireEvent.keyDown(menu, {key: "Escape"});
+    fireEvent.click(row);
+    const content = await screen.findByLabelText(path);
+    const view = EditorView.findFromDOM(content)!;
+    const tab = screen.getByRole("tab", {name: /notes.ts/});
+    await waitFor(() => {
+      expect(row.querySelector(".simple-file-problem")).toBeTruthy();
+      expect(tab.querySelector(".simple-file-problem")).toBeTruthy();
+      expect(within(row).getByLabelText("Uncommitted changes")).toBeTruthy();
+      expect(within(tab).getByLabelText("Uncommitted changes")).toBeTruthy();
+    });
+    act(() => view.dispatch({changes: {from: 0, insert: "// draft\n"}}));
+    await waitFor(() => {
+      expect(row.querySelector(".simple-file-problem")).toBeNull();
+      expect(tab.querySelector(".simple-file-problem")).toBeNull();
+      expect(within(row).getByLabelText("Unsaved changes")).toBeTruthy();
+      expect(within(tab).getByLabelText("Unsaved changes")).toBeTruthy();
+      expect(within(tab).getByLabelText("Uncommitted changes")).toBeTruthy();
+    });
+    fireEvent.contextMenu(tab);
+    const tabMenu = screen.getByRole("menu", {name: `Actions for ${path}`});
+    expect(within(tabMenu).getByRole("menuitem", {name: "Close tab"})).toBeTruthy();
+    fireEvent.click(within(tabMenu).getByRole("menuitem", {name: "Delete…"}));
+    await waitFor(() => expect(requests.mock.calls.some(([, route, body]) =>
+      route === "/api/changes/resource-targets" &&
+      JSON.stringify(body).includes('"kind":"delete","uri":"hick:///notes.ts"'))).toBe(true));
+    expect(requests.mock.calls.some(([, route]) => route === "/api/changes/resource-save")).toBe(false);
+    expect(EditorView.findFromDOM(content)).toBe(view);
+  } finally {
+    screen.unmount();
+    if (previous) useLsp.mockImplementation(previous);
+    vi.mocked(api.gitChanges).mockReset();
+    vi.mocked(api.file).mockReset();
+  }
+});
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/parity.test.ts"><ui:paste select="#simple-c6aff51ad5-0"/><ui:paste select="#simple-language-attachment-witness"/><ui:paste select="#simple-c6aff51ad5-1"/><ui:paste select="#simple-closed-saved-source-witness"/><ui:paste select="#simple-file-menu-status-witness"/></ui:file>
 
 </ui:doc>

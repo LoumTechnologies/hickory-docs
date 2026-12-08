@@ -223,6 +223,28 @@ struct WorkspaceView: View {
                 Text("Save the changes to “\(prompt.name)” before closing its tab?")
             }
         }
+        .sheet(item: $workspace.fileRename) { target in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Rename \(target.file.path)").font(.headline)
+                TextField("New name", text: $workspace.fileRenameName)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { workspace.fileRename = nil }.keyboardShortcut(.cancelAction)
+                    Button("Review rename") {
+                        let name = workspace.fileRenameName
+                        workspace.fileRename = nil
+                        Task { await workspace.reviewFileAction(target, name: name) }
+                    }.keyboardShortcut(.defaultAction)
+                        .disabled(Workspace.fileRenameInvalid(workspace.fileRenameName, file: target.file))
+                }
+            }.padding(16).frame(minWidth: 320)
+        }
+        .task(id: epoch) {
+            while !Task.isCancelled {
+                await workspace.readFileGitChanges(epoch: epoch)
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
         .sheet(isPresented: Binding(get: { workspace.fileCommand != nil }, set: { if !$0 { workspace.cancelFileCommand() } })) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(workspace.fileCommand ?? "File").font(.headline)
@@ -652,14 +674,23 @@ struct PaneView: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: 0) {
                             ForEach(node.tabs, id: \.nativeSourceKey) { tab in
+                                let file = workspace.fileTabTarget(tab)
+                                let decoration = FileNameDecoration(workspace: workspace, path: file?.path)
+                                let label = workspace.label(tab)
+                                let actions = file.map { fileMenuActions(workspace: workspace, file: $0, tab: tab) } ?? []
                                 HStack(spacing: 0) {
                                     Image(systemName: workspace.tabIcon(tab)).imageScale(.small).accessibilityHidden(true)
                                     #if os(macOS)
-                                    MacTabLabel(tab: tab, label: workspace.label(tab), activate: {
+                                    MacTabLabel(tab: tab, label: label + decoration.gitMark, description: decoration.description,
+                                                problem: decoration.problem, actions: actions, activate: {
                                         workspace.show(tab, in: id)
                                     }, dragging: { workspace.draggingTab = $0 }).fixedSize(horizontal: true, vertical: false).frame(height: 28)
                                     #else
-                                    Button(workspace.label(tab)) { workspace.show(tab, in: id) }
+                                    Button { workspace.show(tab, in: id) } label: {
+                                        Text(label + decoration.gitMark).underline(decoration.problem, color: .red)
+                                    }
+                                        .accessibilityValue(decoration.description)
+                                        .contextMenu { FileMenuButtons(actions: actions) }
                                         .accessibilityAddTraits(exactUTF8(node.active,tab) ? .isSelected : [])
                                     #endif
                                     Button("×") { workspace.close(tab) }.accessibilityLabel("Close \(workspace.label(tab))")
@@ -1974,20 +2005,87 @@ private struct DevBuildStatus: View {
         return true
     }
 }
+private struct FileNameDecoration {
+    let dirty: Bool
+    let git: Bool
+    let problem: Bool
+    @MainActor init(workspace: Workspace, path: String?) {
+        dirty = path.flatMap { workspace.buffers[$0]?.dirty } ?? false
+        git = path.map(workspace.fileHasUncommittedChanges) ?? false
+        problem = path.map(workspace.fileHasProblems) ?? false
+    }
+    var gitMark: String { git ? " ◆" : "" }
+    var description: String {
+        [dirty ? "Unsaved changes" : nil, git ? "Uncommitted changes" : nil, problem ? "Problems reported" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+private struct FileMenuAction {
+    let label: String
+    var enabled = true
+    var destructive = false
+    let perform: () -> Void
+}
+
+@MainActor private func fileMenuActions(workspace: Workspace, file: FileNode, tab: String? = nil) -> [FileMenuAction] {
+    let target = Workspace.FileMenuTarget(epoch: workspace.sourceNavigationEpoch, file: file)
+    let writable = workspace.fileMenuWritable(file)
+    return [
+        FileMenuAction(label: tab == nil ? "Open file" : "Close tab") {
+            if let tab { workspace.close(tab) } else { Task { await workspace.open(file) } }
+        },
+        FileMenuAction(label: "Copy relative path") {
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(file.path, forType: .string)
+            #else
+            UIPasteboard.general.string = file.path
+            #endif
+        },
+        FileMenuAction(label: "File history") {
+            workspace.showReview = false; workspace.showAttribution = false
+            workspace.gitHistory.close()
+            workspace.gitHistory = GitHistoryModel(request: .log(file.path))
+            workspace.showHistory = true
+        },
+        FileMenuAction(label: "Rename…", enabled: writable) {
+            workspace.fileRenameName = file.name
+            workspace.fileRename = target
+        },
+        FileMenuAction(label: "Delete…", enabled: writable, destructive: true) {
+            Task { await workspace.reviewFileAction(target) }
+        },
+    ]
+}
+
+private struct FileMenuButtons: View {
+    let actions: [FileMenuAction]
+    var body: some View {
+        ForEach(actions, id: \.label) { action in
+            Button(action.label, role: action.destructive ? .destructive : nil, action: action.perform)
+                .disabled(!action.enabled)
+        }
+    }
+}
+
 struct FileRows: View {
     let nodes: [FileNode]
     var workspace: Workspace
     var nested = false
     private func label(_ node: FileNode) -> some View {
         let count = workspace.specificationCount(node.path)
+        let decoration = FileNameDecoration(workspace: workspace, path: node.dir ? nil : node.path)
         return HStack(spacing: 4) {
-            Text(node.name).fixedSize(horizontal: false, vertical: true)
+            (Text(node.name).underline(decoration.problem, color: .red) +
+                Text((decoration.dirty ? " ●" : "") + decoration.gitMark).foregroundColor(.secondary)).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(count.map(String.init) ?? "").monospacedDigit().foregroundStyle(.secondary)
                 .frame(width: 30, alignment: .trailing).accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityValue(count.map { "\($0) matching coverage \($0 == 1 ? "entry" : "entries")" } ?? "")
+        .accessibilityValue([decoration.description, count.map { "\($0) matching coverage \($0 == 1 ? "entry" : "entries")" } ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: ", "))
     }
     var body: some View {
         ForEach(nodes) { node in
@@ -2007,6 +2105,7 @@ struct FileRows: View {
                             label(node).frame(minHeight: 23)
                         }
                         .help(node.path)
+                        .contextMenu { FileMenuButtons(actions: fileMenuActions(workspace: workspace, file: node)) }
                         .accessibilityIdentifier(node.path)
                         FileProjectRail(node: node, workspace: workspace)
                             .id(workspace.sourceNavigationEpoch)
@@ -2738,25 +2837,52 @@ private struct TabFramePreference: PreferenceKey {
         for view in surfaces.allObjects { view.dragPoint = nil; view.hover(nil); view.needsDisplay = true }
     }
 }
-struct MacTabLabel: NSViewRepresentable {
+private struct MacTabLabel: NSViewRepresentable {
     var tab: String
     var label: String
+    var description: String
+    var problem: Bool
+    var actions: [FileMenuAction]
     var activate: () -> Void
     var dragging: (String?) -> Void
     func makeNSView(context: Context) -> NativeTabLabel { NativeTabLabel() }
     func updateNSView(_ view: NativeTabLabel, context: Context) {
         view.tab = tab; view.label = label; view.activate = activate; view.dragging = dragging
+        view.problem = problem; view.actions = actions
         view.setAccessibilityElement(true); view.setAccessibilityRole(.button); view.setAccessibilityLabel(label)
+        view.setAccessibilityValue(description)
         view.invalidateIntrinsicContentSize(); view.needsDisplay = true
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NativeTabLabel, context: Context) -> CGSize? { nsView.intrinsicContentSize }
 }
-final class NativeTabLabel: NSView {
+private final class NativeTabLabel: NSView {
     var tab = "", label = ""
+    var problem = false
+    var actions: [FileMenuAction] = []
+    private var shownActions: [FileMenuAction] = []
     var activate: () -> Void = {}
     var dragging: (String?) -> Void = { _ in }
     override var isFlipped: Bool { true }
-    private var attributes: [NSAttributedString.Key: Any] { [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor] }
+    private var attributes: [NSAttributedString.Key: Any] {
+        var style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]
+        if problem { style[.underlineStyle] = NSUnderlineStyle.single.rawValue; style[.underlineColor] = NSColor.systemRed }
+        return style
+    }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !actions.isEmpty else { return nil }
+        shownActions = actions
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for (index, action) in shownActions.enumerated() {
+            let item = NSMenuItem(title: action.label, action: #selector(performFileAction(_:)), keyEquivalent: "")
+            item.tag = index; item.target = self; item.isEnabled = action.enabled
+            menu.addItem(item)
+        }
+        return menu
+    }
+    @objc private func performFileAction(_ item: NSMenuItem) {
+        if shownActions.indices.contains(item.tag), shownActions[item.tag].enabled { shownActions[item.tag].perform() }
+    }
     override var intrinsicContentSize: NSSize { NSSize(width: ceil((label as NSString).size(withAttributes: attributes).width) + 4, height: 28) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) { (label as NSString).draw(at: NSPoint(x: 2, y: 6), withAttributes: attributes) }

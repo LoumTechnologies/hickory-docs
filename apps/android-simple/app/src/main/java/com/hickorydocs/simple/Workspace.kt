@@ -14,6 +14,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import java.util.UUID
 
+internal fun fileRenameInvalid(file: FileNode, name: String): Boolean =
+    name.isBlank() || name == file.name || name == "." || name == ".." || '/' in name || '\\' in name
+
 internal data class MultipleReplacement(
     val source: String,
     val edits: List<NativeSourceEdit>,
@@ -741,6 +744,71 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     }
     fun bufferForTab(tab:String?):DocumentBuffer? {if(tab==null)return null;val identity=tabIdentity(tab);return if(identity is SourceTabIdentity.Source)buffers[identity.path] ?: retainedResourceTabs[tab] else null}
     internal fun workspaceFile(path: String): FileNode? = findFileNode(path, rootFiles)
+
+    private var fileGitPaths by mutableStateOf(emptySet<String>())
+    private var fileGitEpoch by mutableStateOf<UUID?>(null)
+
+    suspend fun readFileGitChanges(epoch: UUID) {
+        val server = engine ?: return
+        if (server.sourceWorkspaceID == null || windowConnectionLost) return
+        val paths = try {
+            reviewChanges(server.request("GET", "/api/git/changes")).files.map { it.path }.toSet()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptySet()
+        }
+        if (epoch == generation && server === engine && !windowConnectionLost) {
+            fileGitPaths = paths
+            fileGitEpoch = epoch
+        }
+    }
+
+    fun fileTabTarget(tab: String): FileNode? = bufferForTab(tab)
+        ?.takeUnless { it.isUntitledDraft || it.resourceDeleted }?.let { workspaceFile(it.file.path) }
+
+    fun fileHasUncommittedChanges(path: String): Boolean = fileGitEpoch == generation && path in fileGitPaths
+
+    fun fileHasProblems(path: String): Boolean {
+        val buffer = buffers[path]
+        val language = buffer?.language
+        if (buffer != null && language != null && language.diagnosticSource == buffer.text &&
+            language.diagnostics.any { it.location != null }) return true
+        if (buffer?.dirty == true) return false
+        return buildProblems.any { report ->
+            listOfNotNull(report, report.compilerDiagnostic()).any { location ->
+                location.path == path && location.sourceHash != null &&
+                    (buffer == null || buffer.hash.isEmpty() || buffer.hash.removePrefix("sha256:") == location.sourceHash)
+            }
+        }
+    }
+
+    fun fileMenuWritable(file: FileNode): Boolean = engine?.sourceWorkspaceID != null && !windowConnectionLost &&
+        !file.dir && file.generatedBy == null && workspaceFile(file.path)?.dir == false &&
+        buffers[file.path]?.readOnly != true && buffers[file.path]?.saving != true
+
+    suspend fun reviewFileAction(file: FileNode, epoch: UUID, name: String? = null) {
+        val server = engine
+        val current = { engine === server && generation == epoch && !windowConnectionLost }
+        if (!current() || !fileMenuWritable(file)) {
+            status = "The selected file changed. Open its menu again."
+            return
+        }
+        if (name != null && fileRenameInvalid(file, name)) return
+        val uri = languageURI(file.path)
+        val change = org.json.JSONObject()
+        val title = if (name == null) {
+            change.put("kind", "delete").put("uri", uri)
+            "Delete ${file.path}"
+        } else {
+            val prefix = file.path.substringBeforeLast('/', "").let { if (it.isEmpty()) it else "$it/" }
+            change.put("kind", "rename").put("oldUri", uri).put("newUri", languageURI(prefix + name))
+            "Rename ${file.path} to $name"
+        }
+        val edit = org.json.JSONObject().put("documentChanges", org.json.JSONArray().put(change))
+        resourceChanges.prepare(this, title, edit, current)
+        if (current()) showRecovery = true
+    }
 
     private fun findFileNode(path: String, tree: List<FileNode>): FileNode? =
         tree.firstNotNullOfOrNull { if (it.path == path) it else findFileNode(path, it.children) }

@@ -286,6 +286,20 @@ available in the original run.
 
 Simple workspace windows and browser tabs use the title **Hickory Docs**.
 
+Secondary-click a file in Files or its tab to open actions for that file.
+On iOS and Android, long-press the file label. From the menu, open the file or close
+its tab, copy the relative path, read file history, or review Rename and
+Delete. Publishing a reviewed rename saves the displayed source at the
+destination. Deleting removes the saved file, while an unsaved open draft
+remains available in a retained tab. The resource review checks current
+saved and editor state before publication. The reviewed mutation flow
+accepts regular UTF-8 source files. Generated files keep their source-managed
+permissions.
+
+File labels show separate indicators for unsaved text, saved Git changes
+and current reported problems. An underline or warning mark identifies
+problems without waiting for diagnostics or Git to open the file.
+
 The Files pane draws quiet parent-to-child connector lines inside the existing
 indentation. Branches continue through expanded descendants and stop at the last
 sibling. Use SwiftUI decoration on Apple platforms, Compose drawing on Android,

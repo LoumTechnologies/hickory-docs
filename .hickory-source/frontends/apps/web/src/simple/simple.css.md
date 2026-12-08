@@ -164,6 +164,19 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .vertical > .resize::after { rotate: 90deg; }
 .workspace-resize-grip:hover { background: color-mix(in srgb, #1687ff 27%, Canvas); }
 .workspace-resize-grip[data-resizing="true"] { background: #1687ff; color: white; }
+.simple-file-problem { text-decoration: underline wavy #dc4545; text-underline-offset: .2em; }
+.simple-file-unsaved { color: CanvasText; white-space: pre; }
+.simple-file-git { color: light-dark(#825000, #efbd6e); white-space: pre; }
+.simple-status-description { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+.simple-file-menu {
+  position: fixed; z-index: 60; max-height: calc(100dvh - 8px); overflow: auto;
+  background: Canvas; color: CanvasText; padding: 5px; border: 1px solid GrayText;
+  border-radius: 8px; box-shadow: 0 8px 22px #0004; font: 13px system-ui;
+}
+.simple-file-menu .tree-menu__title { margin: 0; padding: 4px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.simple-file-menu .tree-menu__item { display: block; width: 100%; height: 28px; text-align: start; }
+.simple-file-menu .tree-menu__item--group { margin-block-start: 8px; }
+.simple-file-menu .tree-menu__item--danger { color: light-dark(#a32121, #ff9c9c); }
 .file-tree { height: 100%; overflow: auto; padding: 5px; }
 .file-tree ul { list-style: none; padding-left: 12px; margin: 0; }
 .file-tree > ul { padding-left: 0; }
