@@ -6883,8 +6883,16 @@ The native bridge refused the released batch and kept the newer draft. The
 editor kept the same bounds, and the saved file stayed unchanged. See
 `target/issue137-native-quickfix/receipt.json`. The focused Qt control test
 checks an unfocused Apply, reversed selection, read-only and obsolete source
-refusals, and native Undo. The WinForms build passed. Live Windows Quick Fix
-and additional provider refactoring replays remain unverified.
+refusals, and native Undo.
+
+Mounted WinForms used clangd 20.1.8. It reported the missing semicolon
+at UTF-16 range `[27,28)`. Ctrl+Period opened the review, where
+`insert ';'` added one character at offset 26. Workspace Undo removed
+it, and Redo restored it. A second Apply was held at native admission
+while the user inserted a space. WinForms rejected the older batch and
+kept the space. Native Undo removed the space. The editor kept its
+approximate 757-by-665-pixel bounds, and the saved file stayed exact.
+[Hosted WinForms Quick Fix replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48114310682).
 
 In mounted KDE, basedpyright renamed `value` to `quantity` in the displayed
 `renamea.py` draft and the retained importer `renameb.py`. Opening either
