@@ -2865,6 +2865,11 @@ fn child_request_error(error: crate::child_lsp::ChildLspError) -> tower_lsp::jso
 
 Reject explicit obsolete child versions before replacing a contribution. A matching bridge-owned child counter allows source evidence: hash directly authored text or borrow the exact compiler contributor bytes. The outer publication deliberately has no fabricated editor version, because different windows have different counters. Unversioned messages stay readable with null source evidence and do not become code-action diagnostic authority. Each diagnostic retains its own hash when contributions merge, so a newer report cannot relabel older reports as current. Preserve the provider rule ID and HTTP or HTTPS documentation link as display metadata, independently of version evidence. Related locations use the same source ranges as primary diagnostics. A location in the private analysis tree needs an installed mapping for the same provider root before it can be shown.
 
+Use the installed virtual file as the contribution key. A uniquely
+matching normalized spelling from the provider can reach that key, so
+a drive-letter or encoding change does not strand diagnostics. An
+ambiguous alias cannot replace either contribution.
+
 Process a publishDiagnostics notification from a child LSP.
 Instead of publishing each child's diagnostics independently (which would
 cause later children to overwrite earlier ones), we accumulate diagnostics
@@ -2887,9 +2892,21 @@ async fn handle_child_diagnostics(
         .get("uri")
         .and_then(|u| u.as_str())
         .ok_or("missing uri in publishDiagnostics")?;
-    let vf_uri = Url::parse(uri_str)?;
+    let reported_uri = Url::parse(uri_str)?;
 
     let mut index = vfile_index.write().await;
+    // A child can spell the same file URI differently. Keep the installed
+    // URI as the report owner so replacement and close retire the same slot.
+    let vf_uri = if index.contains_key(&reported_uri) {
+        reported_uri.clone()
+    } else {
+        let key = uri_key(reported_uri.as_str());
+        let mut aliases = index.keys().filter(|uri| uri_key(uri.as_str()) == key);
+        match (aliases.next(), aliases.next()) {
+            (Some(uri), None) => uri.clone(),
+            _ => reported_uri,
+        }
+    };
     let mapping = match index.get_mut(&vf_uri) {
         Some(m) => m,
         None => {
@@ -3480,6 +3497,55 @@ mod static_diagnostics {
             entry.preparation = target.gate.clone();
             mapping.root_uri = "file:///foreign/".into();
             assert!(current_revision(&target, Some(&entry), Some(&mapping)).is_none());
+        }
+
+        #[tokio::test]
+        async fn child_diagnostics_keep_one_owner_across_windows_uri_spellings() {
+            let (service, _) = tower_lsp::LspService::new(HickBackend::new);
+            let backend = service.inner();
+            let native = Url::parse("file:///C:/workspace/reading.py").unwrap();
+            let reported = Url::parse("file:///c%3A/workspace/reading.py").unwrap();
+            let markdown = Url::parse("file:///C:/workspace/project.md").unwrap();
+            assert_ne!(native, reported);
+            assert_eq!(uri_key(native.as_str()), uri_key(reported.as_str()));
+            let source = "cost = 1";
+            let hash = diagnostic_source_digest(source);
+            backend.vfile_index.write().await.insert(native.clone(), VFileMapping {
+                source_revision: SourceRevision::fresh(),
+                hick_uri: markdown.clone(),
+                language_id: "python".into(),
+                root_uri: "file:///C:/workspace/".into(),
+                position_map: PositionMap::identity(1),
+                provider_diagnostics: Vec::new(),
+                provider_diagnostics_from_pull: false,
+                provider_source: source.into(),
+                provider_version: Some(4),
+                primary_source_hash: hash.clone(),
+            });
+            let mut notice = ChildNotification {
+                language_id: "python".into(),
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({"uri":reported,"version":4,"diagnostics":[{
+                    "message":"current report",
+                    "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}
+                }]}),
+            };
+            handle_child_diagnostics(&backend.client, &backend.vfile_index, &backend.child_diagnostics, &notice).await.unwrap();
+            {
+                let reports = backend.child_diagnostics.read().await;
+                assert!(!reports[&markdown].contains_key(&reported));
+                let diagnostic = &reports[&markdown][&native][0];
+                assert_eq!(diagnostic.message, "current report");
+                assert_eq!(diagnostic.data.as_ref().unwrap()["hickory"]["source_hash"], hash);
+            }
+            notice.params["version"] = json!(3);
+            notice.params["diagnostics"] = json!([]);
+            handle_child_diagnostics(&backend.client, &backend.vfile_index, &backend.child_diagnostics, &notice).await.unwrap();
+            assert_eq!(backend.child_diagnostics.read().await[&markdown][&native].len(), 1);
+            notice.params["uri"] = json!(native);
+            notice.params["version"] = json!(4);
+            handle_child_diagnostics(&backend.client, &backend.vfile_index, &backend.child_diagnostics, &notice).await.unwrap();
+            assert!(backend.child_diagnostics.read().await[&markdown].is_empty());
         }
 
         #[tokio::test]

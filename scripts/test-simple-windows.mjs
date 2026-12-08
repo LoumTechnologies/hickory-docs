@@ -577,7 +577,17 @@ function nativeInlayPixels() {
   `], { encoding: "utf8", timeout: 12000, windowsHide: true }).trim();
 }
 
-async function verifyNativeInlineReading(page, tree, { path, source }) {
+async function verifyNativeInlineReading(page, tree, { path, source }, reports) {
+  page.on("websocket", socket => socket.on("framereceived", ({payload}) => {
+    if (!Buffer.isBuffer(payload) || payload[0] !== 2) return;
+    const frame = JSON.parse(payload.subarray(1).toString());
+    if (frame.method !== "textDocument/publishDiagnostics" ||
+        !frame.params.uri.endsWith("/" + encodeURIComponent(path))) return;
+    reports.push(frame.params.diagnostics.map(row => ({
+      range: row.range, sourceHash: row.data?.hickory?.source_hash,
+    })));
+  }));
+  await page.reload();
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   const minimap = page.getByRole("navigation", { name: "Document minimap" });
   await expect(pane).toBeVisible({ timeout: 25000 });
@@ -1552,12 +1562,13 @@ try {
   } else if (lines) {
     await verifyNativeLines(page, tree, lines);
   } else if (inline) {
+    const reports = [];
     try {
-      await verifyNativeInlineReading(page, tree, inline);
+      await verifyNativeInlineReading(page, tree, inline, reports);
     } catch (error) {
       const packets = await page.evaluate(() => Object.fromEntries(
         Object.entries(window.winInline ?? {}).map(([kind, rows]) => [kind, rows.slice(-3)]))).catch(() => undefined);
-      console.error("WinForms inline reading trace", JSON.stringify(packets).slice(0, 8000));
+      console.error("WinForms inline reading trace", JSON.stringify({ packets, reports: reports.slice(-4) }).slice(0, 8000));
       throw error;
     }
   } else if (contributor) {
