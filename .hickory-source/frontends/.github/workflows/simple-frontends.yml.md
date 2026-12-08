@@ -305,6 +305,11 @@ jobs:
           export ANDROID_AVD_HOME="$RUNNER_TEMP/hickory-fence-avd"
           mkdir -p "$ANDROID_AVD_HOME" target/android-fence-receipts
           avdmanager create avd -n HickoryFence -k 'system-images;android-36;google_apis;x86_64' <<<no
+          if [[ "$HICKORY_ANDROID_REPLAY" == organize-imports ]]; then
+            config="$ANDROID_AVD_HOME/HickoryFence.avd/config.ini"
+            sed -i '/^hw\.keyboard[[:space:]]*=/d' "$config"
+            printf '%s\n' 'hw.keyboard=yes' >> "$config"
+          fi
           export HICKORY_ANDROID_TEST_SERIAL=emulator-5580
           emulator="$ANDROID_HOME/emulator/emulator"
           "$emulator" -avd HickoryFence -port 5580 -no-window -no-audio -no-snapshot -no-boot-anim \

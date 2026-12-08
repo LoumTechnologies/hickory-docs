@@ -101,7 +101,8 @@ def main():
   env={**os.environ,'HICKORY_STATE_DIR':str(folder/'state')}
   with socket.socket() as reservation:reservation.bind(('127.0.0.1',0));port=reservation.getsockname()[1]
   engine_path=os.environ.get('HICKORY_SIMPLE_TEST_ENGINE', str(ROOT/'target/source-edit-focus/debug/examples/engine_client'))
-  engine=fixture.start([engine_path,str(root),'window',f'http://127.0.0.1:{port}'],env=env);processes.append(engine)
+  browser_origin=[] if args.host=='android-mounted' else [f'http://127.0.0.1:{port}']
+  engine=fixture.start([engine_path,str(root),'window',*browser_origin],env=env);processes.append(engine)
   try:
    origin=fixture.origin(engine)
    if args.host=='browser':

@@ -2629,13 +2629,13 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             retained(expected)
 
         command(case["menu"])
-        for _ in range(4):
+        for attempt in range(4):
             tap(control(case["prepare"]))
             try:
                 tap(control(case["title"]))
                 break
             except AssertionError:
-                if _ == 3:
+                if attempt == 3:
                     raise
         control("import { zebra, unused, useful }", contains=True)
         control(case["expected"], contains=True, scroll=True)
@@ -2824,6 +2824,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
 
     fixture_ime = "org.hickorydocs.editor/.fixture.FixtureKeyboard"
     previous_ime = None
+    previous_soft_keyboard = None
     disable_fixture = False
     try:
         if os.environ.get("HICKORY_ANDROID_TEST_KEYBOARD_FIXTURE") == "1":
@@ -2837,6 +2838,10 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                 shell("ime", "set", fixture_ime)
                 assert shell("settings", "get", "secure", "default_input_method").decode().strip() == fixture_ime
         if organize_case is not None:
+            # This replay sends hardware keys. Keep the software keyboard
+            # from reopening between injected keys on the owned emulator.
+            previous_soft_keyboard = shell("settings", "get", "secure", "show_ime_with_hard_keyboard").decode().strip()
+            shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
             with engine_origin() as origin:
                 return replay_imports(organize_case, origin)
         failed = []
@@ -2857,6 +2862,10 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             shell("am", "force-stop", app)
             shell("rm", "-f", dump)
         finally:
+            if previous_soft_keyboard == "null":
+                shell("settings", "delete", "secure", "show_ime_with_hard_keyboard")
+            elif previous_soft_keyboard is not None:
+                shell("settings", "put", "secure", "show_ime_with_hard_keyboard", previous_soft_keyboard)
             if previous_ime is not None:
                 shell("ime", "set", previous_ime)
                 if disable_fixture:
