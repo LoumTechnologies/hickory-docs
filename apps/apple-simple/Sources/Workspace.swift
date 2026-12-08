@@ -138,6 +138,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var navigate: ((Double) -> Void)?
     @ObservationIgnored var renderLanguage: (([NativeSemanticToken], String) -> Void)?
     @ObservationIgnored var renderOccurrences: (([NativeOccurrence]) -> Void)?
+    @ObservationIgnored var renderDiagnosticMarks: (([NativeDiagnosticMark]) -> Void)?
     #if os(iOS)
     @ObservationIgnored var mobileCaretFrame: (() -> CGRect?)?
     @ObservationIgnored var mobileCompletionKeyAvailable: (() -> Bool)?
@@ -410,7 +411,7 @@ struct StartupSourceObservation {
     #endif
     var language: NativeLanguage? {
         didSet {
-            if language !== oldValue { renderOccurrences?([]); language?.caretChanged() }
+            if language !== oldValue { renderOccurrences?([]); renderDiagnosticMarks?([]); language?.caretChanged() }
             #if os(macOS)
             if language !== oldValue { caretLanguageChanged?() }
             #endif

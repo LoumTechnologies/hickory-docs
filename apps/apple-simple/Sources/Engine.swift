@@ -687,6 +687,10 @@ struct NativeDiagnostic: Identifiable {
     var id: Int; var message: String; var severity: Int; var range: NSRange?
     var location: SemanticLocation? = nil
 }
+struct NativeDiagnosticMark: Equatable {
+    let range: NSRange
+    let severity: Int
+}
 func nativeMarkupText(_ value: Any?) -> String {
     if let text = value as? String { return text }
     if let rows = value as? [Any] { return rows.map { nativeMarkupText($0) }.filter { !$0.isEmpty }.joined(separator: "\n\n") }
@@ -856,6 +860,8 @@ struct NativeDependencyReading: Equatable {
     var suggestions: [NativeCompletion] = []
     var showingSuggestions = false
     var diagnostics: [NativeDiagnostic] = []
+    private(set) var diagnosticMarks: [NativeDiagnosticMark] = []
+    private var diagnosticPaintRevision: UUID?
     private var diagnosticSourceRevision=ExactSourceText("")
     var diagnosticSource:String {get {diagnosticSourceRevision.text} set {diagnosticSourceRevision=ExactSourceText(newValue)}}
     private(set) var versionedEmptyDiagnostics: ExactSourceText?
@@ -917,6 +923,7 @@ struct NativeDependencyReading: Equatable {
         minimapProvider = nil; minimapReading = nil
         inlineHintProvider = nil; inlineHintReading = nil
         clearOccurrences()
+        clearDiagnosticMarks()
         completionTriggers = []
         if let token=subscription { subscription=nil;connection.detach(token) }
         if ownsConnection { connection.close() }
@@ -926,6 +933,7 @@ struct NativeDependencyReading: Equatable {
         minimapProvider = nil; minimapReading = nil
         inlineHintProvider = nil; inlineHintReading = nil
         clearOccurrences()
+        clearDiagnosticMarks()
         completionTriggers = []
         versionedEmptyDiagnostics = nil
         status = "Language services unavailable: \(error.localizedDescription). Reconnect or retry."
@@ -942,14 +950,30 @@ struct NativeDependencyReading: Equatable {
                 if let incoming = params["version"] as? Int, incoming != version { return }
             }
             let source = buffer.text, expectedVersion = version, identity = epoch, request = UUID()
+            let revision = buffer.sourceEditIdentity
             diagnosticID = request; diagnosticSource = ""; versionedEmptyDiagnostics = nil
-            let versionedEmpty = (params["diagnostics"] as? [Any])?.isEmpty == true && params["version"] as? Int == expectedVersion
+            let versioned = params["version"] as? Int == expectedVersion && exactUTF8(sent, source)
+            let versionedEmpty = (params["diagnostics"] as? [Any])?.isEmpty == true && versioned
+            let publication = versioned ? params : params.filter { $0.key != "version" }
             diagnostics = items.enumerated().map { index,item in NativeDiagnostic(id:index,message:item["message"] as? String ?? "Language diagnostic",severity:item["severity"] as? Int ?? 1,range:nil) }
             Task { [weak self, weak buffer] in
-                let decoded = await Task.detached { decodeNativeDiagnostics(params,source:source,expectedVersion:expectedVersion) }.value
-                guard let self, let buffer, self.epoch == identity, self.diagnosticID == request, exactUTF8(buffer.text,source), evidence || exactUTF8(self.sent,source) else { return }
+                let decoded = await Task.detached { decodeNativeDiagnostics(publication,source:source,expectedVersion:expectedVersion) }.value
+                guard let self, let buffer, self.epoch == identity, self.diagnosticID == request,
+                      buffer.sourceEditIdentity == revision, exactUTF8(buffer.text, source),
+                      evidence || exactUTF8(self.sent, source) else { return }
                 self.diagnostics = decoded; self.diagnosticSource = source
                 if versionedEmpty { self.versionedEmptyDiagnostics = ExactSourceText(source) }
+                if (versioned && !evidence) || decoded.contains(where: { $0.range != nil }) {
+                    let marks = decoded.lazy.compactMap { item in
+                        item.range.flatMap { $0.length > 0 ? NativeDiagnosticMark(range: $0, severity: item.severity) : nil }
+                    }
+                    self.diagnosticPaintRevision = revision
+                    let positioned = Array(marks.prefix(200)).sorted { $0.severity > $1.severity }
+                    if positioned != self.diagnosticMarks {
+                        self.diagnosticMarks = positioned
+                        buffer.renderDiagnosticMarks?(positioned)
+                    }
+                }
             }
             return
         }
@@ -985,6 +1009,13 @@ struct NativeDependencyReading: Equatable {
         guard !occurrences.isEmpty else { return }
         occurrences = []
         buffer?.renderOccurrences?([])
+    }
+
+    private func clearDiagnosticMarks() {
+        diagnosticPaintRevision = nil
+        guard !diagnosticMarks.isEmpty else { return }
+        diagnosticMarks = []
+        buffer?.renderDiagnosticMarks?([])
     }
 
     func caretChanged() {
@@ -1024,6 +1055,7 @@ struct NativeDependencyReading: Equatable {
     }
 
     func changed() {
+        if diagnosticPaintRevision != buffer?.sourceEditIdentity { clearDiagnosticMarks() }
         caretChanged()
         refreshTask?.cancel(); inspectionID = UUID(); completionID = UUID(); navigationID = UUID()
         dependencyReading = nil

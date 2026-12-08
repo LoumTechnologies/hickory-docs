@@ -7236,6 +7236,27 @@ current per-diagnostic source identity, a conflicting identity and boundaries
 within a surrogate pair or CRLF. The WinForms build checks the bridge and
 RichEdit code paths. Live WinForms painting and hover remain unverified.
 
+### Positioned provider diagnostics in the Apple editors
+
+The macOS and iOS editors underline positioned provider diagnostics for the
+current source revision. Errors, warnings and informational ranges use their
+own underline colors. The marks are independent of semantic colors and
+occurrence backgrounds. Typing retires the old marks, and an unbound text
+report remains available in Language Tools without replacing a proven range.
+
+The mounted macOS replay opened the basedpyright fixture and underlined the
+type error on `"wrong"` at UTF-16 range `[184,191)`. The stock editor
+exposed the underline attribute and the Rust-backed editor drew red
+pixels in the reported range. When the draft gained `# draft\n`, the old
+mark cleared and the error moved to `[192,199)`. Focus, viewport and saved
+bytes stayed in place. Replay using
+`python3 scripts/test-simple-browser.py --mac-inline-reading-only`.
+Set `HICKORY_RUST_EDITOR=1` to use the Rust-backed editor.
+The controlled AppKit startup replay also kept the fresh diagnostic and
+discarded the older publication while preserving selection, scroll and undo.
+The stock and Rust-backed iOS sources type-checked. Mounted iOS diagnostic
+painting remains unverified.
+
 ### Provider hover in native desktop panes
 
 KDE and WinForms request symbol documentation when the pointer rests over

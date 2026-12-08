@@ -1258,6 +1258,21 @@ func simpleWordOffset(_ source: String, at offset: Int, forward: Bool, pieces: B
 // the cached text view, source buffer, or platform input session.
 // Apply the recorded-origin treatment after syntax colors. Collect the
 // replacements first so enumeration never observes its own mutations.
+private func paintNativeDiagnosticMarks(_ storage: NSMutableAttributedString, marks: [NativeDiagnosticMark]) {
+    let whole = NSRange(location: 0, length: storage.length)
+    storage.removeAttribute(.underlineStyle, range: whole)
+    storage.removeAttribute(.underlineColor, range: whole)
+    let style = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+    for mark in marks where mark.range.location < storage.length && NSMaxRange(mark.range) <= storage.length {
+        #if os(macOS)
+        let color: NSColor = mark.severity == 1 ? .systemRed : mark.severity == 2 ? .systemOrange : .secondaryLabelColor
+        #else
+        let color: UIColor = mark.severity == 1 ? .systemRed : mark.severity == 2 ? .systemOrange : .secondaryLabel
+        #endif
+        storage.addAttributes([.underlineStyle: style, .underlineColor: color], range: mark.range)
+    }
+}
+
 private func fadeNativeAuthorship(_ storage: NSMutableAttributedString, ranges: [Range<Int>]) {
     var colors: [(NSRange, IDEEditorTheme.NativeColor)] = []
     for range in ranges where range.upperBound <= storage.length {
@@ -2214,6 +2229,12 @@ private struct EquationLayout: Equatable {
             guard let self else { return }
             self.paint(self.buffer.language?.tokens ?? [], source: self.buffer.text)
         }
+        buffer.renderDiagnosticMarks = { [weak self] _ in
+            guard let self else { return }
+            let source = self.buffer.text
+            let tokens = self.buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: source) } ?? []
+            self.paint(tokens, source: source)
+        }
         text.copiedQuote = { [weak self] selection in
             guard let self, exactUTF8(self.buffer.inlineMarkup.source, self.text.string) else { return nil }
             return self.buffer.inlineMarkup.quoteContents(selection)
@@ -2870,6 +2891,7 @@ private struct EquationLayout: Equatable {
     }
 
     private var hadOccurrences = false
+    private var hadDiagnosticMarks = false
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.string,source), !text.hasMarkedText(), let storage = text.textStorage else { return }
@@ -2909,6 +2931,11 @@ private struct EquationLayout: Equatable {
             storage.addAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(item.write ? 0.28 : 0.15), range: item.range)
         }
         paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
+        let diagnosticMarks = buffer.language?.diagnosticMarks ?? []
+        if hadDiagnosticMarks || !diagnosticMarks.isEmpty {
+            paintNativeDiagnosticMarks(storage, marks: diagnosticMarks)
+            hadDiagnosticMarks = !diagnosticMarks.isEmpty
+        }
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
         storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
@@ -3127,6 +3154,12 @@ import UIKit
         buffer.renderOccurrences = { [weak self] _ in
             guard let self else { return }
             self.paint(self.buffer.language?.tokens ?? [], source: self.buffer.text)
+        }
+        buffer.renderDiagnosticMarks = { [weak self] _ in
+            guard let self else { return }
+            let source = self.buffer.text
+            let tokens = self.buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: source) } ?? []
+            self.paint(tokens, source: source)
         }
         text.copiedQuote = { [weak self] selection in
             guard let self, exactUTF8(self.buffer.inlineMarkup.source, self.text.text ?? "") else { return nil }
@@ -3873,6 +3906,7 @@ import UIKit
     }
 
     private var hadOccurrences = false
+    private var hadDiagnosticMarks = false
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.text,source), text.markedTextRange == nil else { return }
@@ -3913,6 +3947,11 @@ import UIKit
             storage.addAttribute(.backgroundColor, value: UIColor.systemBlue.withAlphaComponent(item.write ? 0.28 : 0.15), range: item.range)
         }
         paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
+        let diagnosticMarks = buffer.language?.diagnosticMarks ?? []
+        if hadDiagnosticMarks || !diagnosticMarks.isEmpty {
+            paintNativeDiagnosticMarks(storage, marks: diagnosticMarks)
+            hadDiagnosticMarks = !diagnosticMarks.isEmpty
+        }
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
         storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
@@ -4557,6 +4596,11 @@ private struct RustMarkupProjection: Sendable {
             let snapshot = self.surface.editor.document.snapshot()
             self.surface.editor.presentOccurrences(marks.map { ($0.range, $0.write) }, in: snapshot)
         }
+        buffer.renderDiagnosticMarks = { [weak self] marks in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
+            self.surface.editor.presentDiagnosticMarks(marks.map { ($0.range, $0.severity) }, in: self.surface.editor.document.snapshot())
+        }
+        buffer.renderDiagnosticMarks?(buffer.language?.diagnosticMarks ?? [])
         refreshCachedLanguage()
         buffer.canUndoSource = { [weak self] in self?.history(redo: false, perform: false) == true }
         buffer.canRedoSource = { [weak self] in self?.history(redo: true, perform: false) == true }
@@ -5610,6 +5654,11 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
             self.surface.presentOccurrences(marks.map { ($0.range, $0.write) }, in: self.surface.snapshot)
         }
+        buffer.renderDiagnosticMarks = { [weak self] marks in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity || marks.isEmpty else { return }
+            self.surface.presentDiagnosticMarks(marks.map { ($0.range, $0.severity) }, in: self.surface.snapshot)
+        }
+        buffer.renderDiagnosticMarks?(buffer.language?.diagnosticMarks ?? [])
         buffer.renderMarkup = { [weak self] in self?.refreshInlineStyles(); self?.measure() }
         buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) == true }
         buffer.navigate = { [weak self] in _ = self?.surface.scroll(toDocumentFraction: $0) }

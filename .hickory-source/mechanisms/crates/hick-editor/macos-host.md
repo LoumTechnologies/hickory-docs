@@ -4324,10 +4324,21 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
 
     private var foreground: (styles: EditorStyleIndex, palette: [NSColor])?
     private var occurrences: (source: RustEditorSnapshot, marks: [(NSRange, Bool)])?
+    private var diagnosticMarks: (source: RustEditorSnapshot, marks: [(NSRange, Int)])?
 
     public func presentOccurrences(_ marks: [(NSRange, Bool)], in source: RustEditorSnapshot) {
         guard source.matches(document.snapshot()) else { return }
         occurrences = marks.isEmpty ? nil : (source, marks)
+        needsDisplay = true
+    }
+
+    public func presentDiagnosticMarks(_ marks: [(NSRange, Int)], in source: RustEditorSnapshot) {
+        guard source.matches(document.snapshot()) else { return }
+        let mapped = marks.filter { range, _ in
+            range.location >= 0 && range.location < source.length &&
+                range.length > 0 && range.length <= source.length - range.location
+        }
+        diagnosticMarks = mapped.isEmpty ? nil : (source, mapped)
         needsDisplay = true
     }
     private var blockViews: [String: NSView] = [:]
@@ -5226,6 +5237,11 @@ fill outward to device pixels to match the reference's selection edge. Reset
 the text matrix before Core Text draws so an AppKit block renderer cannot
 flip the next source row.
 
+Provider diagnostic marks bind to the installed source snapshot. AppKit
+uses the same shaped ranges as its text paint when placing the underlines,
+including on wrapped fragments. UIKit uses attributes in the bounded
+mounted text window. Mark changes keep editing and selection in place.
+
 <host:copy id="editor-swiftui-draw">
     public override func draw(_ dirtyRect: NSRect) {
         let paint = dirtyRect.intersection(visibleRect)
@@ -5349,6 +5365,27 @@ flip the next source row.
         CTLineDraw(line, context)
         context.textMatrix = previousTextMatrix
         context.restoreGState()
+        // Draw below the glyphs, independently of foreground and selection colors.
+        if composition == nil, let diagnosticMarks, diagnosticMarks.source.matches(source) {
+            context.saveGState()
+            context.setLineWidth(1)
+            context.setLineDash(phase: 0, lengths: [2, 2])
+            let underline = y + min(baseline + 2, rowHeight - 1)
+            for (range, severity) in diagnosticMarks.marks where range.location < shaped.sourceStart + shaped.sourceLength &&
+                NSMaxRange(range) > shaped.sourceStart {
+                let first = shaped.displayOffset(max(range.location - shaped.sourceStart, 0))
+                let last = shaped.displayOffset(min(NSMaxRange(range) - shaped.sourceStart, shaped.sourceLength))
+                guard first < last else { continue }
+                let left = CTLineGetOffsetForStringIndex(line, first, nil)
+                let right = CTLineGetOffsetForStringIndex(line, last, nil)
+                let color: NSColor = severity == 1 ? .systemRed : severity == 2 ? .systemOrange : .secondaryLabelColor
+                context.setStrokeColor(color.cgColor)
+                context.move(to: CGPoint(x: xOrigin + min(left, right), y: underline))
+                context.addLine(to: CGPoint(x: xOrigin + max(left, right), y: underline))
+                context.strokePath()
+            }
+            context.restoreGState()
+        }
     }
 
     private func shapeText(_ index: Int, source: RustEditorSnapshot,
@@ -8634,10 +8671,21 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private var redoEdits: [HistoryEdit] = []
     private var styles: (index: EditorStyleIndex, palette: [[NSAttributedString.Key: Any]])?
     private var occurrences: (source: RustEditorSnapshot, marks: [(NSRange, Bool)])?
+    private var diagnosticMarks: (source: RustEditorSnapshot, marks: [(NSRange, Int)])?
 
     public func presentOccurrences(_ marks: [(NSRange, Bool)], in source: RustEditorSnapshot) {
         guard source.matches(base) else { return }
         occurrences = marks.isEmpty ? nil : (source, marks)
+        refreshStyles()
+    }
+
+    public func presentDiagnosticMarks(_ marks: [(NSRange, Int)], in source: RustEditorSnapshot) {
+        guard source.matches(base) else { return }
+        let mapped = marks.filter { range, _ in
+            range.location >= 0 && range.location < source.length &&
+                range.length > 0 && range.length <= source.length - range.location
+        }
+        diagnosticMarks = mapped.isEmpty ? nil : (source, mapped)
         refreshStyles()
     }
     private var paintedStyles = false
@@ -9110,7 +9158,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private func refreshStyles() {
         stylePaintPending = input.hasMarkedInput
         guard !stylePaintPending, !installing,
-              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil else { return }
+              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
         previousScrollWindows.removeAll()
         let anchor = viewportSeek ?? viewportAnchor()
         // Late block measurements can increase the height after a seek has
@@ -9138,7 +9186,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         if !slots.isEmpty || !inlineLayout.slots.isEmpty {
             inlineLayout.update(slots, in: input.layoutManager)
         }
-        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil else { return }
+        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
         let storage = input.textStorage
         var plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sourceForegroundColor ?? UIColor.label]
         if let sourceParagraphStyle { plain[.paragraphStyle] = sourceParagraphStyle }
@@ -9176,10 +9224,20 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
                                      range: NSRange(location: from - origin, length: to - from))
             }
         }
+        if let diagnosticMarks, diagnosticMarks.source.matches(base), input.markedTextRange == nil {
+            let style = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+            for (range, severity) in diagnosticMarks.marks {
+                let from = max(origin, range.location), to = min(origin + storage.length, NSMaxRange(range))
+                guard from < to else { continue }
+                let color: UIColor = severity == 1 ? .systemRed : severity == 2 ? .systemOrange : .secondaryLabel
+                storage.addAttributes([.underlineStyle: style, .underlineColor: color],
+                                      range: NSRange(location: from - origin, length: to - from))
+            }
+        }
         for range in slots.keys { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: range) }
         storage.endEditing()
         input.typingAttributes = plain
-        paintedStyles = sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || blockGaps != nil || inlinePreviews != nil
+        paintedStyles = sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil
         stylePaintPending = false
     }
 

@@ -172,8 +172,31 @@ import AppKit
         XCTAssertEqual(scroll.contentView.bounds, viewport)
         XCTAssertTrue(window.firstResponder === input)
 
+        let erroneous = (source as NSString).range(of: "\"wrong\"")
+        XCTAssertNotEqual(erroneous.location, NSNotFound)
+        let errorMark = NativeDiagnosticMark(range: erroneous, severity: 1)
+        try await settle { language.diagnosticMarks.contains(errorMark) }
+        XCTAssertTrue(language.diagnosticMarks.contains(errorMark), "\(language.diagnosticMarks)")
+        if let storage = (input as? SimpleMacTextView)?.textStorage {
+            XCTAssertNotNil(storage.attribute(.underlineStyle, at: erroneous.location, effectiveRange: nil))
+            XCTAssertNil(storage.attribute(.underlineStyle, at: erroneous.location - 2, effectiveRange: nil))
+        } else {
+            let screen = input.firstRect(forCharacterRange: erroneous, actualRange: nil)
+            let region = input.convert(window.convertFromScreen(screen), from: nil).integral
+            let bitmap = try XCTUnwrap(input.bitmapImageRepForCachingDisplay(in: region))
+            input.cacheDisplay(in: region, to: bitmap)
+            let red = (0..<bitmap.pixelsHigh).contains { y in
+                (0..<bitmap.pixelsWide).contains { x in
+                    guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                    return pixel.redComponent > pixel.greenComponent + 0.18 && pixel.redComponent > pixel.blueComponent + 0.18
+                }
+            }
+            XCTAssertTrue(red, "The Rust editor should draw the error underline inside the reported source range.")
+        }
+
         input.insertText("# draft\n", replacementRange: caret)
         XCTAssertTrue(language.visibleInlineHints.isEmpty)
+        XCTAssertTrue(language.diagnosticMarks.isEmpty)
         try await settle { language.visibleInlineHints[7]?.contains("amount=") == true }
         XCTAssertEqual(language.visibleInlineHints[6], ": Book")
         XCTAssertTrue(language.visibleInlineHints[7]?.contains("amount=") == true)
@@ -181,6 +204,10 @@ import AppKit
         XCTAssertEqual(buffer.text, "# draft\n" + source)
         XCTAssertEqual(scroll.contentView.bounds, viewport)
         XCTAssertTrue(window.firstResponder === input)
+        let shifted = NSRange(location: erroneous.location + 8, length: erroneous.length)
+        try await settle { language.diagnosticMarks.contains(NativeDiagnosticMark(range: shifted, severity: 1)) }
+        XCTAssertTrue(language.diagnosticMarks.contains(NativeDiagnosticMark(range: shifted, severity: 1)))
+        XCTAssertFalse(language.diagnosticMarks.contains(errorMark))
         let saved = try await engine.file(file)
         XCTAssertEqual(saved.content, source)
     }
