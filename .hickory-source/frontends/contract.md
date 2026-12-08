@@ -6115,6 +6115,30 @@ the main entry, and `--stock-source-editor` for CodeMirror. The four
 `generated-occurrences-*.log` receipts are in
 `target/issue137-compose-contributor/`.
 
+### Working Python source with a Git comparison
+
+Chromium opened two pinned commits through Repository history at both
+`/` and `/simple.html`. In the Rust editor and CodeMirror, the live
+`shadowed.py` retained the basedpyright writes `[17,22)` and `[31,36)`
+and the read `[137,142)` while a comparison was attached. The inner
+binding marked `[95,100)` and `[120,125)`. A held reply for the outer
+binding could not replace the marks after the caret moved.
+
+The gutter showed the line-two hunk from `total = 81` to the working
+`total = 0`. Pointer inspection preserved the editor, caret at 120,
+focus, gutter bounds and viewport. Enter focused the reading and Escape
+returned focus to the same caret. Typing disabled the target-draft action.
+After Undo, Use target changed `total = 0` to `total = 83` in one edit.
+Undo, Redo and Undo again restored the expected source and the original
+caret. Closing the comparison removed the gutter action. The original
+working file, index and HEAD stayed intact.
+
+Replay with `--rust-comparison-occurrences-only`, `--browser-root` for
+the main entry, and `--stock-source-editor` for CodeMirror. See
+`comparison-occurrences-*.log` under `target/issue137-compose-contributor/`.
+The existing clangd hover replay also passed for keyboard and touch
+diagnostics, gutter overflow and stale Quick Fix refusal.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

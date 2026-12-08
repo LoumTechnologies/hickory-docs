@@ -1423,11 +1423,18 @@ type RustDiagnosticAction = {
   diagnostics: LspDiagnostic[];
 };
 type OpenRustDiagnostics = (trigger: HTMLButtonElement, action: RustDiagnosticAction, focus: boolean) => void;
-type RustRailRow = RustVisibleRow & { items: (RustRichItem | RustDiagnosticAction)[] };
+type RustComparisonAction = {
+  kind: "comparison";
+  from: number;
+  action: ReturnType<typeof useGitComparison>["actions"][number];
+};
+type RustRailRow = RustVisibleRow & { items: (RustRichItem | RustDiagnosticAction | RustComparisonAction)[] };
 
-function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagnosticOffset }: {
+function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagnosticOffset, comparisons, activeComparisonLine }: {
   buffer: Buffer; surface: RustSurface; diagnostics: ReadonlyMap<number, LspDiagnostic[]>;
   openDiagnostics: OpenRustDiagnostics; openDiagnosticOffset?: number;
+  comparisons: ReadonlyMap<number, RustComparisonAction["action"]>;
+  activeComparisonLine?: number;
 }) {
   const { text, sourceRevision } = buffer;
   const { path } = buffer.file;
@@ -1474,7 +1481,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
     const current = reading?.path === path ? reading : undefined;
     const stale = current != null && current.revision !== sourceRevision;
     const change = stale ? richSourceChange(current.source, text) : undefined;
-    if (!table && !diagnostics.size && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) {
+    if (!table && !diagnostics.size && !comparisons.size && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) {
       setViewportRows(undefined);
       return;
     }
@@ -1516,6 +1523,18 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
           else projected.items.push({ kind: "diagnostics", from, diagnostics: [diagnostic] });
         }
       }
+      for (const row of rows) {
+        const action = comparisons.get(row.line);
+        if (!action) continue;
+        const from = surface.offsetAt({line: row.line, character: 0});
+        if (from === undefined) continue;
+        const y = surface.sourceY(from);
+        if (y === undefined || y < 0 || y + 18 > viewport.clientHeight) continue;
+        const item: RustComparisonAction = {kind: "comparison", from, action};
+        const existing = byVisualRow.get(y);
+        if (existing) existing.items.push(item);
+        else byVisualRow.set(y, {...row, y, items: [item]});
+      }
       const visible = [...byVisualRow.values()].sort((a, b) => a.y - b.y);
       const equations = authored.flatMap(({ items }) => items.flatMap(span => {
         if (span.kind !== "equation") return [];
@@ -1544,7 +1563,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
       for (const event of events) surface.input.removeEventListener(event, onViewport);
       forgetPresence?.();
     };
-  }, [reading, path, sourceRevision, surface, table?.item.from, diagnostics, text]);
+  }, [reading, path, sourceRevision, surface, table?.item.from, diagnostics, comparisons, text]);
   const layout = viewportRows?.revision === sourceRevision && viewportRows.path === path ? viewportRows : undefined;
   const rows = layout?.rows ?? [];
   const exactIndex = reading?.revision === table?.revision && reading?.path === table?.path && !reading?.opening
@@ -1569,12 +1588,13 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
     {layout?.visible.map(row => {
       const first = row.items[0];
       const open = panel?.anchor === first.from && panel.revision === sourceRevision ? panel : undefined;
-      const span = row.items.find(item => item.kind !== "diagnostics" && item.from === open?.selected);
+      const span = row.items.find(item => item.kind !== "diagnostics" && item.kind !== "comparison" && item.from === open?.selected);
       const multiple = row.items.length > 1;
       const diagnostic = row.items.find(item => item.kind === "diagnostics");
       const diagnosticOpen = diagnostic !== undefined && diagnostic.from === openDiagnosticOffset;
+      const comparison = row.items.some(item => item.kind === "comparison");
       const label = multiple
-        ? diagnostic ? "More gutter actions" : row.items.every(item => item.kind === "equation") ? "Equations" : "Document previews"
+        ? diagnostic || comparison ? "More gutter actions" : row.items.every(item => item.kind === "equation") ? "Equations" : "Document previews"
         : first.kind === "diagnostics" ? "Diagnostics" : `Preview ${first.kind}`;
       const activateDiagnostics = (trigger: HTMLButtonElement, action: RustDiagnosticAction, focus: boolean) => {
         setPanel(undefined);
@@ -1582,34 +1602,40 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
         openDiagnostics(trigger, action, focus);
       };
       return <div className="simple-rust-equation-row" key={first.from} style={{ top: row.y }}>
-        <button type="button" aria-expanded={!!open || table?.line === row.line || diagnosticOpen}
-          aria-label={`${label} on line ${row.line + 1}`}
-          onPointerDown={event => { if (diagnostic) event.preventDefault(); }}
+        <button type="button" aria-expanded={!!open || table?.line === row.line || diagnosticOpen || (comparison && activeComparisonLine === row.line)}
+          style={{color: !multiple && first.kind === "comparison" ? first.action.tone : undefined}}
+          aria-label={!multiple && first.kind === "comparison" ? first.action.label : `${label} on line ${row.line + 1}`}
+          onPointerDown={event => { if (diagnostic || comparison) event.preventDefault(); }}
           onClick={event => {
             if (open || table?.line === row.line) { close(); return; }
             setTable(undefined);
             if (diagnostic && (!multiple || diagnosticOpen)) activateDiagnostics(event.currentTarget, diagnostic, event.detail === 0);
+            else if (!multiple && first.kind === "comparison") first.action.run(event.currentTarget, event.detail === 0);
             else if (!multiple && first.kind === "table") openTable(first, row);
             else setPanel({ anchor: first.from, selected: multiple ? undefined : first.from, revision: sourceRevision });
           }}>
-          {multiple ? "⋯" : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : first.kind === "diagnostics" ? "!" : "∑"}
+          {multiple ? "⋯" : first.kind === "comparison" ? first.action.glyph : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : first.kind === "diagnostics" ? "!" : "∑"}
         </button>
         {open && <div className={span?.kind === "diagram" ? "simple-rust-equation-popover simple-rust-table-popover" : "simple-rust-equation-popover"}
           role="dialog" aria-label={multiple ? label : first.kind === "diagram" ? "Diagram preview" : "Equations"}
           data-above={row.y > surface.viewport.clientHeight / 2}>
           {multiple && <div className="simple-rust-equation-choices">{row.items.map((item, index) =>
             <button type="button" key={`${item.kind}:${item.from}`}
-              aria-label={item.kind === "diagnostics" ? "Diagnostics" : `Preview ${item.kind} ${index + 1}`}
-              aria-pressed={item.kind !== "diagnostics" && item.from === open.selected}
-              onPointerDown={event => { if (item.kind === "diagnostics") event.preventDefault(); }}
+              aria-label={item.kind === "comparison" ? item.action.label : item.kind === "diagnostics" ? "Diagnostics" : `Preview ${item.kind} ${index + 1}`}
+              aria-pressed={item.kind !== "diagnostics" && item.kind !== "comparison" && item.from === open.selected}
+              onPointerDown={event => { if (item.kind === "diagnostics" || item.kind === "comparison") event.preventDefault(); }}
               onClick={event => {
                 if (item.kind === "diagnostics") {
                   const trigger = event.currentTarget.closest(".simple-rust-equation-row")?.querySelector("button");
                   if (trigger) activateDiagnostics(trigger, item, event.detail === 0);
+                } else if (item.kind === "comparison") {
+                  const trigger = event.currentTarget.closest(".simple-rust-equation-row")?.querySelector("button");
+                  if (trigger) item.action.run(trigger, event.detail === 0);
+                  setPanel(undefined);
                 } else if (item.kind === "table") openTable(item, row);
                 else setPanel({ ...open, selected: item.from });
               }}>
-              {item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : item.kind === "diagnostics" ? "!" : "∑"}</button>)}</div>}
+              {item.kind === "comparison" ? item.action.glyph : item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : item.kind === "diagnostics" ? "!" : "∑"}</button>)}</div>}
           {span?.kind === "diagram" && <>
             <RenderedRustDiagram key={`${sourceRevision}:${span.from}`} span={span} buffer={buffer} surface={surface}
               path={path} revision={sourceRevision} source={text} opening={layout?.opening === true} />
@@ -2594,10 +2620,16 @@ function RustHover({ buffer, pane }: { buffer: Buffer; pane: RustPane }) {
     };
   }, [buffer, pane, client, ready, uri, text, sourceRevision, namespace, path]);
 
-  const rail = <RustRichRail buffer={buffer} surface={pane.surface} diagnostics={byLine}
-    openDiagnostics={(trigger, action, focus) => openGutter.current(trigger, action, focus)}
+  const comparison = useGitComparison(buffer, {
+    focus: () => pane.surface.input.focus({preventScroll: true}),
+    replace: (before, {from, to, insert}) => currentRustSource(buffer) === pane && !pane.surface.isComposing() &&
+      pane.surface.replaceMatches([{at: from, removed: before.slice(from, to), inserted: insert}]),
+  });
+  const comparisons = useMemo(() => new Map(comparison.actions.map(action => [action.line, action])), [comparison.actions]);
+  const rail = <RustRichRail buffer={buffer} surface={pane.surface} diagnostics={byLine} comparisons={comparisons}
+    activeComparisonLine={comparison.activeLine} openDiagnostics={(trigger, action, focus) => openGutter.current(trigger, action, focus)}
     openDiagnosticOffset={reading?.gutter?.action.from} />;
-  return <>{rail}{reading && <RustHoverPanel reading={reading} panel={panel} dismiss={dismiss.current} buffer={buffer} pane={pane} />}</>;
+  return <>{rail}{comparison.panel}{reading && <RustHoverPanel reading={reading} panel={panel} dismiss={dismiss.current} buffer={buffer} pane={pane} />}</>;
 }
 
 function RustHoverPanel({ reading, panel, dismiss, buffer, pane }: {
@@ -3806,7 +3838,7 @@ import { isDebuggable, isRunOnlyScript, supportsBreakpoints } from "../debug/lan
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 import { IDLE_SESSION } from "../debug/useDebugger";
 import { debugEditor, debugStateEffects, revealLine, breakpointLine, setRunOutput } from "../debug/cmDebug";
-import { useGitEditorComparison } from "./GitHistory";
+import { useGitComparison, useGitEditorComparison } from "./GitHistory";
 import { simplePatchHunks } from "../lib/diff";
 import { DebugLaunchRail } from "../debug/DebugRail";
 import { DebugStrip } from "../debug/DebugStrip";

@@ -1407,6 +1407,17 @@ try {
           await page.goto(url.href);
           if (!request.stock) await page.waitForFunction(() => window.rustEditorInstantiated === true);
           await page.getByRole("button", { name: request.path, exact: true }).click();
+          if (request.comparison) {
+            await menu("View", "Repository history");
+            const history = page.getByRole("dialog", { name: "Repository history", exact: true });
+            await history.getByRole("button", { name: "Compare two commits" }).click();
+            await history.getByLabel("Base commit", { exact: true }).fill(request.comparison.base);
+            await history.getByLabel("Target commit", { exact: true }).fill(request.comparison.target);
+            await history.getByRole("button", { name: "Read comparison", exact: true }).click();
+            await history.getByLabel("Changed file").selectOption(request.path);
+            await history.getByRole("button", { name: "Open working file with comparison" }).click();
+            await expect(history).toHaveCount(0);
+          }
           const field = request.stock ? editor(request.path) : page.locator("textarea.rust-editor-field")
             .and(page.getByRole("textbox", { name: request.path, exact: true }));
           // The textarea exposes LF while range marks and the saved draft
@@ -1485,6 +1496,47 @@ try {
             selection: [displayOffset(innerRead), displayOffset(innerRead)], focused: true });
           await expect.poll(marks).toEqual(inner);
           expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
+          if (request.comparison) {
+            const line = page.getByRole("button", { name: "Inspect Git comparison on line 2", exact: true });
+            const popup = page.getByRole("dialog", { name: "Git comparison on source line", exact: true });
+            const beforeComparison = await state();
+            const beforeLine = await line.boundingBox();
+            await line.click();
+            await expect(popup).toContainText("−     total = 81");
+            await expect(popup).toContainText("+     total = 0");
+            expect(await line.boundingBox()).toEqual(beforeLine);
+            expect(await state()).toEqual(beforeComparison);
+            await popup.getByRole("button", { name: "Dismiss", exact: true }).click();
+            await expect(popup).toHaveCount(0);
+            expect(await state()).toEqual(beforeComparison);
+            await line.focus();
+            await line.press("Enter");
+            await expect(popup).toBeFocused();
+            await popup.press("Escape");
+            await expect(popup).toHaveCount(0);
+            expect(await state()).toEqual(beforeComparison);
+
+            const modifier = process.platform === "darwin" ? "Meta" : "Control";
+            const apply = popup.getByRole("button", { name: /Use target .* as draft/ });
+            await line.click();
+            await expect(apply).toBeVisible();
+            await field.press("x");
+            await expect(apply).toHaveCount(0);
+            await field.press(`${modifier}+z`);
+            await expect.poll(state, {message: "Undo typed input"}).toEqual(beforeComparison);
+            await apply.click();
+            await expect.poll(async () => (await state()).source).toBe(request.comparison.source);
+            await expect(field).toBeFocused();
+            await field.press(`${modifier}+z`);
+            await expect.poll(state, {message: "Undo target draft"}).toEqual(beforeComparison);
+            await field.press(`${modifier}+Shift+z`);
+            await expect.poll(async () => (await state()).source).toBe(request.comparison.source);
+            await field.press(`${modifier}+z`);
+            await expect.poll(state, {message: "Undo after redoing target draft"}).toEqual(beforeComparison);
+            await popup.getByRole("button", { name: "Close comparison", exact: true }).click();
+            await expect(line).toHaveCount(0);
+            expect(await state()).toEqual(beforeComparison);
+          }
           if (request.readOnly) {
             if (request.stock) await expect(field).toHaveAttribute("contenteditable", "false");
             else await expect(field).toHaveJSProperty("readOnly", true);

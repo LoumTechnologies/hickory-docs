@@ -1699,8 +1699,10 @@ if __name__ == "__main__":
         runnable_occurrences = "--rust-runnable-fence-occurrences-only" in sys.argv
         fence_occurrences = runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
         generated_occurrences = "--rust-generated-occurrences-only" in sys.argv
-        stock_occurrences = generated_occurrences and "--stock-source-editor" in sys.argv
-        rust_occurrences = fence_occurrences or generated_occurrences or "--rust-occurrences-only" in sys.argv
+        comparison_occurrences = "--rust-comparison-occurrences-only" in sys.argv
+        stock_occurrences = (generated_occurrences or comparison_occurrences) and "--stock-source-editor" in sys.argv
+        rust_occurrences = (fence_occurrences or generated_occurrences or comparison_occurrences
+                            or "--rust-occurrences-only" in sys.argv)
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
@@ -1814,6 +1816,24 @@ cost: int = "wrong"
                     '</hick:doc>\n'
                 ).encode()
                 (folder / "producer.md").write_bytes(occurrence_producer)
+            if comparison_occurrences:
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(folder),
+                        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "-c", "commit.gpgsign=false", *args], text=True, timeout=10)
+                git("init", "-q")
+                target_path = folder / occurrence_path
+                target_path.write_bytes(occurrence_source.replace("total = 0", "total = 81").encode())
+                git("add", "--", occurrence_path)
+                git("commit", "-qm", "Base source")
+                base = git("rev-parse", "HEAD").strip()
+                comparison_target = occurrence_source.replace("total = 0", "total = 83")
+                target_path.write_bytes(comparison_target.encode())
+                git("add", "--", occurrence_path)
+                git("commit", "-qm", "Target source")
+                comparison = {"base": base, "target": git("rev-parse", "HEAD").strip(),
+                              "source": comparison_target}
+                target_path.write_bytes(occurrence_source.encode())
         if rust_code_model:
             (folder / "model-target.ts").write_text("export const model = 42;\n")
             (folder / "rust-model.md").write_text('''Code model workspace source
@@ -2109,7 +2129,8 @@ raise RuntimeError('wrong assistant fence')
                 inner = authored_marks([[95, 100, "write"], [120, 125, "read"]])
                 driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
                            outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner,
-                           readOnly=generated_occurrences, stock=stock_occurrences)
+                           readOnly=generated_occurrences, stock=stock_occurrences,
+                           comparison=comparison if comparison_occurrences else None)
                 assert (folder / occurrence_path).read_bytes() == occurrence_source.encode()
                 if fence_occurrences:
                     assert not (folder / "shadowed.py").exists()
@@ -2118,6 +2139,10 @@ raise RuntimeError('wrong assistant fence')
                 source_kind = "generated" if generated_occurrences else "plain"
                 if fence_occurrences:
                     source_kind = "runnable fence" if runnable_occurrences else "fence"
+                elif comparison_occurrences:
+                    assert git("rev-parse", "HEAD").strip() == comparison["target"]
+                    assert git("diff", "--cached", "--name-only") == ""
+                    source_kind = "working source with Git comparison"
                 print(json.dumps({"entry": driver.url, "path": occurrence_path, "provider": "basedpyright",
                                   "sourceKind": source_kind,
                                   "editor": "CodeMirror" if stock_occurrences else "Rust",

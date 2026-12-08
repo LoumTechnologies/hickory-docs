@@ -3,8 +3,9 @@ import {createPortal} from 'react-dom';
 import {api,request as apiRequest} from '../api/client';
 import {diffLines} from '../lib/diff';
 import type {EditorView} from '@codemirror/view';
+import {isolateHistory} from '@codemirror/commands';
 import type {Buffer} from './buffers';
-import {authoredChanges,authoredSource} from './SourceText';
+import {authoredChanges,authoredSource,type AuthoredEdit} from './SourceText';
 import type {GitCommit} from '../api/gitHistoryTypes';
 import type {CommitReadingData} from '../api/git';
 export type GitHistoryRequest={kind:'log';path:string|null}|{kind:'commit';sha:string;title:string};
@@ -126,43 +127,93 @@ function GitComparisonPicker({open,close}:{open:(file:GitComparison,current:()=>
   </section>;
 }
 
-export function useGitEditorComparison(buffer:Buffer,view:EditorView|null) {
+// Preserve the unchanged source around a target edit for selection and history.
+function comparisonEdit(before: string, after: string): AuthoredEdit {
+  let from = 0;
+  let to = before.length;
+  let end = after.length;
+  while (from < to && from < end && before[from] === after[from]) from++;
+  const splitUnit = (text: string, at: number) => at > 0 &&
+    /^(?:\r\n|[\uD800-\uDBFF][\uDC00-\uDFFF])$/.test(text.slice(at - 1, at + 1));
+  if (splitUnit(before, from) || splitUnit(after, from)) from--;
+  while (to > from && end > from && before[to - 1] === after[end - 1]) {
+    to--;
+    end--;
+  }
+  if (splitUnit(before, to) || splitUnit(after, end)) {
+    to++;
+    end++;
+  }
+  return {from, to, insert: after.slice(from, end)};
+}
+
+type GitComparisonEditor = {
+  focus: () => void;
+  replace: (before: string, edit: AuthoredEdit, after: string) => boolean;
+};
+
+export function useGitComparison(buffer: Buffer, editor: GitComparisonEditor | null) {
   const comparison=buffer.gitComparison?.path===buffer.file.path ? buffer.gitComparison : undefined;
-  const source=buffer.text,revision=buffer.sourceRevision;
+  const {text: source, sourceRevision: revision, file, namespace} = buffer;
   const [reading,setReading]=useState<{comparison:GitComparison;revision:number;rows:ReturnType<typeof gitComparisonRows>}>();
-  const [selected,setSelected]=useState<{comparison:GitComparison;line:number;anchor:DOMRect}>();
+  const [selected,setSelected]=useState<{comparison:GitComparison;line:number;anchor:DOMRect;keyboard:boolean}>();
   const [notice,setNotice]=useState("");
+  const dialog = useRef<HTMLElement>(null);
   useEffect(()=>{
     if(!comparison)return;
     const timer=window.setTimeout(()=>setReading({comparison,revision,rows:gitComparisonRows(comparison.before,source)}),100);
     return ()=>window.clearTimeout(timer);
   },[comparison,revision,source]);
   const rows=reading && reading.comparison===comparison && reading.revision===revision ? reading.rows : undefined;
-  const active=selected && selected.comparison===comparison && view ? selected : undefined;
+  const active=selected && selected.comparison===comparison && editor ? selected : undefined;
   const line=active ? rows?.get(active.line) : undefined;
-  const actions=(!comparison||!view)?[]:[...new Set([0,...(rows?.keys()??[])])].filter(line=>line<view.state.doc.lines).map(line=>({
-    at:view.state.doc.line(line+1).from,
+  useEffect(() => { if (active?.keyboard) dialog.current?.focus({preventScroll: true}); }, [active]);
+  const available = editor !== null;
+  const actions = useMemo(() => (!comparison || !available) ? [] : [...new Set([0, ...(rows?.keys() ?? [])])].map(line => ({
+    line,
     label:`Inspect Git comparison on line ${line+1}`,glyph:"±",
     tone: rows?.has(line) ? "var(--accent)" : undefined,
-    run:(anchor?:HTMLElement)=>{if(anchor){setNotice("");setSelected({comparison,line,anchor:anchor.getBoundingClientRect()});}},
-  }));
-  const panel=active && comparison && view ? createPortal(<section className="simple-semantic-results" role="dialog" aria-label="Git comparison on source line"
+    retainEditorFocus: true,
+    run: (anchor?: HTMLElement, keyboard = false) => {
+      if (anchor) {
+        setNotice("");
+        setSelected({comparison, line, anchor: anchor.getBoundingClientRect(), keyboard});
+      }
+    },
+  })), [comparison, available, rows]);
+  const panel=active && comparison && editor ? createPortal(<section ref={dialog} tabIndex={-1} className="simple-semantic-results" role="dialog" aria-label="Git comparison on source line"
     style={{position:"fixed",top:Math.max(8,Math.min(active.anchor.top,innerHeight-255)),right:Math.max(8,innerWidth-active.anchor.left+4),left:"auto",width:"min(24rem, 85vw)",zIndex:100}}
-    onKeyDown={event=>{if(event.key==="Escape"){setSelected(undefined);view.focus();}}}>
+    onKeyDown={event=>{if(event.key==="Escape"){setSelected(undefined);editor.focus();}}}>
     <strong>Base {comparison.base.slice(0,12)} → working draft</strong>
     {source===comparison.after ? <p>Draft matches target {comparison.target.slice(0,12)}.</p> :
       !buffer.dirty&&!buffer.readonly&&!buffer.saving&&!buffer.resourceDeleted&&!comparison.status.startsWith("D") &&
       <button type="button" onClick={()=>{
-        if(buffer.gitComparison!==comparison||buffer.file.path!==comparison.path||buffer.dirty||buffer.readonly||buffer.saving||view.composing||authoredSource(view.state)!==source)return;
-        view.dispatch({...authoredChanges(view.state,[{from:0,to:source.length,insert:comparison.after}]),userEvent:"input.git-comparison"});
-        if(authoredSource(view.state)!==comparison.after)setNotice("The editor could not start the target draft.");
+        if (buffer.gitComparison !== comparison || buffer.file !== file || buffer.namespace !== namespace ||
+          buffer.sourceRevision !== revision || buffer.text !== source || buffer.dirty || buffer.readonly ||
+          buffer.saving || buffer.resourceDeleted) return;
+        if (editor.replace(source, comparisonEdit(source, comparison.after), comparison.after)) editor.focus();
+        else setNotice("The editor could not start the target draft.");
       }}>Use target {comparison.target.slice(0,12)} as draft</button>}
     {line && <pre>{line.removed.map(text=>`− ${text}\n`)}{line.added!==undefined&&`+ ${line.added}`}</pre>}
     {rows===null&&<p>Line comparison exceeds the editor limit.</p>}
     <details><summary>Commit patch</summary><pre style={{maxHeight:"30vh",overflow:"auto"}}>{comparison.patch}</pre></details>
     {notice && <p role="status">{notice}</p>}
-    <button type="button" onClick={()=>{setSelected(undefined);view.focus();}}>Dismiss</button>
-    <button type="button" onClick={()=>{buffer.setGitComparison(undefined);view.focus();}}>Close comparison</button>
+    <button type="button" onClick={()=>{setSelected(undefined);editor.focus();}}>Dismiss</button>
+    <button type="button" onClick={()=>{buffer.setGitComparison(undefined);editor.focus();}}>Close comparison</button>
   </section>,document.body):null;
-  return {actions,panel};
+  return {actions, panel, activeLine: active?.line};
+}
+
+export function useGitEditorComparison(buffer: Buffer, view: EditorView | null) {
+  const {actions, panel} = useGitComparison(buffer, view && {
+    focus: () => view.focus(),
+    replace: (before, edit, after) => {
+      if (!view.dom.isConnected || view.composing || view.state.readOnly || authoredSource(view.state) !== before) return false;
+      view.dispatch({...authoredChanges(view.state, [edit]),
+        annotations: isolateHistory.of("full"), userEvent: "input.git-comparison"});
+      return authoredSource(view.state) === after;
+    },
+  });
+  return {panel, actions: view ? actions.filter(({line}) => line < view.state.doc.lines)
+    .map(action => ({...action, at: view.state.doc.line(action.line + 1).from})) : []};
 }
