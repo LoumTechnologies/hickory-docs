@@ -6698,8 +6698,17 @@ vertical scroll and refused to restore a view tied to a changed source
 revision. The Rust-backed browser passed its focused navigation replay
 with basedpyright and clangd, including exact history and obsolete-source
 refusal. See `target/issue137-native-navigation-browser.log`. The
-WinForms build passed. Live Windows navigation still needs verification,
-and the optional collaborative native panes still need this integration.
+optional collaborative native panes still need this integration.
+
+In mounted WinForms, basedpyright resolved the same import. F12 from
+UTF-16 offset 1648 in `navigation.py` opened `semantic_target.py:1:13`.
+Ctrl+Alt+Left restored offset 1648, first visible row 47 and horizontal
+scroll 0. Forward returned to the declaration. Shift+F12 showed the
+import at `navigation.py:1:29`, the read at `navigation.py:87:7`, and the
+declaration at `semantic_target.py:1:13`. Selecting the read through
+the native popup placed the caret at 1646. The editor kept its bounds
+and both saved files stayed exact.
+[Hosted WinForms navigation replay](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48113269304).
 
 ### Inline reading in the Rust-backed browser
 
