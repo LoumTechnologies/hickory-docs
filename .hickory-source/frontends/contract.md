@@ -6140,8 +6140,20 @@ the runnable fence. Undo restored `pC` at 192 or 214, and Redo restored
 the member and caret. Both editors emphasized `amount: int` then
 `currency: str`, keeping focus, viewport and scroll. Markdown on disk
 kept its original bytes and no Python file was generated. See the four
-`fence-appkit-*.log` receipts in the same directory. Native UIKit,
-Android, KDE and WinForms fence completion still need mounted replays.
+`fence-appkit-*.log` receipts in the same directory.
+
+Mounted WinForms on Windows Server 2022 passed both CRLF Python fences
+with basedpyright. Tab accepted the member at UTF-16 offset 197 or 219.
+Undo restored `pC` at 189 or 211, and Redo restored the accepted text and
+caret. The native accessibility label reported `amount: int` then
+`currency: str`. Both drafts and saved files returned to their original
+bytes, including the neighboring fence. The viewport stayed in place.
+See the [focused WinForms run](https://github.com/LoumTechnologies/hickory-docs/actions/runs/48133299775).
+The ordinary and runnable Android fixtures also passed a standalone
+basedpyright protocol check. Both recorded the period and prefix at
+zero-based Python line 6, columns 13 and 15. The call responses reported
+active parameters 0 and 1, and the saved Markdown stayed exact.
+Native UIKit, Android and KDE fence completion still need mounted replays.
 
 ### Generated Python occurrence reading in the browser
 

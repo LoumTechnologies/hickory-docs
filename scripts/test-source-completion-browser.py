@@ -101,7 +101,7 @@ from pathlib import Path
 from threading import Lock, Thread
 
 event_file = Path(sys.argv[1])
-method = sys.argv[2]
+methods = set(sys.argv[2].split(","))
 with event_file.with_suffix('.stderr.log').open('wb') as stderr:
     provider = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
 requests = set()
@@ -132,7 +132,7 @@ def forward(source, target, outgoing):
             message = json.loads(body)
             with guard:
                 identifier = message.get('id')
-                if outgoing and message.get('method') == method:
+                if outgoing and message.get('method') in methods:
                     requests.add(identifier)
                     event = 'request'
                 elif not outgoing and identifier in requests and 'method' not in message:
@@ -525,16 +525,16 @@ def grouped_snippet_acceptance(driver, root, path, source, size, events):
     print("PASS: grouped snippets retained both ordinal fields and mirrors through one Undo/Redo with one shared import")
 
 
-def fenced_python_source(body, kind):
+def fenced_python_source(body, kind, *, heading="# Notebook 🐝"):
     attributes = ' exec="true" id="book"' if kind == "runnable" else ""
     return (
-        "# Notebook 🐝\n\n  ```python" + attributes + "\n"
+        heading + "\n\n  ```python" + attributes + "\n"
         + "".join("  " + line for line in body.splitlines(keepends=True))
         + "  ```\n\n```python\nneighbor = 1\n```\n"
     )
 
 
-def installed_member_fixture(root, folder, language, *, fence=None):
+def installed_member_fixture(root, folder, language, *, fence=None, ascii_only=False):
     if language == "python":
         name = "basedpyright"
         server = Path(os.environ["HICKORY_SIMPLE_TEST_PYTHON_PROVIDER"]).resolve(strict=True)
@@ -550,7 +550,8 @@ def installed_member_fixture(root, folder, language, *, fence=None):
         )
         if fence:
             path = "reader.md"
-            source = fenced_python_source(source, fence)
+            heading = "# Notebook" if ascii_only else "# Notebook 🐝"
+            source = fenced_python_source(source, fence, heading=heading)
         (root / path).write_bytes(source.encode())
     elif language == "typescriptreact":
         name = "typescript-language-server"
@@ -627,6 +628,8 @@ def check_installed_completion(workspace, language, case, installed):
         row = json.loads(line)
         message = row['message']
         if row['event'] == 'request':
+            if message['method'] != 'textDocument/completion':
+                continue
             params = message['params']
             child = provider_uri_path(params['textDocument']['uri'])
             if case.get("fence"):
@@ -657,13 +660,16 @@ def check_installed_completion(workspace, language, case, installed):
         assert not list(workspace.glob("*.py"))
     return {**provider, 'trigger_position': trigger, 'offer_position': offer}
 
-def installed_completion_fixtures(root, folder, languages, *, fence=None):
+def installed_completion_fixtures(root, folder, languages, *, fence=None, ascii_only=False):
     cases, servers, providers = {}, {}, {}
     for language in languages:
-        profile, server, launch, provider = installed_member_fixture(root, folder, language, fence=fence)
+        profile, server, launch, provider = installed_member_fixture(
+            root, folder, language, fence=fence, ascii_only=ascii_only,
+        )
         cases.update(profile)
         entry = server[language]
-        entry["command"] = traced_provider_command(folder, language, entry["command"], "textDocument/completion")
+        methods = "textDocument/completion,textDocument/signatureHelp" if fence else "textDocument/completion"
+        entry["command"] = traced_provider_command(folder, language, entry["command"], methods)
         servers[language] = entry
         providers[language] = {**provider, "launch": str(launch)}
     if "csharp" in languages:
@@ -671,6 +677,31 @@ def installed_completion_fixtures(root, folder, languages, *, fence=None):
                        check=True, cwd=root, timeout=90)
     (folder / "routes.json").write_text(json.dumps(cases))
     return cases, servers, providers
+
+
+def check_installed_fence_signature(workspace, language, case, entered, active_index):
+    trace = workspace.parent / f'{language}-provider.jsonl'
+    position = {
+        'line': case['projectedLine'],
+        'character': case['projectedCharacter'] + len(entered),
+    }
+    matching = set()
+    for line in trace.read_text().splitlines():
+        row = json.loads(line)
+        message = row['message']
+        if row['event'] == 'request' and message['method'] == 'textDocument/signatureHelp':
+            params = message['params']
+            child = provider_uri_path(params['textDocument']['uri'])
+            if params['position'] == position and child.parent.parent.name.startswith("hick-inspection-"):
+                matching.add(message['id'])
+        elif row['event'] == 'response' and message['id'] in matching:
+            result = message.get('result') or {}
+            signatures = result.get('signatures') or []
+            if signatures:
+                signature = signatures[result.get('activeSignature', 0)]
+                if signature.get('activeParameter', result.get('activeParameter')) == active_index:
+                    return True
+    return False
 
 
 def android_routed_acceptance(root, cases, events, engine_origin, *, rust, installed_provider=None, occurrence_only=False):
@@ -1057,15 +1088,17 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
         signature = replay_signature(language, case, source, after) if "callParameters" in case else {}
         if installed_provider is None:
             provider = {"opened": verify_routed_receipt(root, language, case, observed())}
+        elif case.get("fence"):
+            provider = {"provider": check_installed_completion(root, language, case, installed_provider)}
         else:
             assert events.read_text() == installed_provider["server"]
             assert (root / case["path"]).read_bytes() == source.encode()
             provider = {"provider": installed_provider}
         print(json.dumps({"language": language, "rust": rust, "key": key,
-                          "layout": case.get("layout", "plain"), **provider, **documentation, **signature,
+                          "layout": case.get("fence") or case.get("layout", "plain"), **provider, **documentation, **signature,
                           "typed": typed, "accepted": source, "selection": [end, end],
                           "bounds": after.get("bounds"), "popup_bounds": popup}), flush=True)
-        if installed_provider is not None and language == "python":
+        if installed_provider is not None and language == "python" and not case.get("fence"):
             call = "book.checkout(1, "
             keys("KEYCODE_DPAD_RIGHT", len(source) - end)
             shell("input", "text", call.replace(" ", "%s"))
@@ -1085,7 +1118,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                 screenshot.write_bytes(device("exec-out", "screencap", "-p"))
                 receipt["screenshot"] = str(screenshot)
             print(json.dumps(receipt), flush=True)
-        if installed_provider is not None and language in {"swift", "cpp"}:
+        if installed_provider is not None and (language in {"swift", "cpp"} or case.get("fence")):
             keys("KEYCODE_DEL", len(label))
             shell("input", "text", "checkout")
             keys("KEYCODE_ESCAPE")
@@ -1094,7 +1127,7 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
             first_argument = "amount: 1, " if language == "swift" else "1, "
             artifacts = os.environ.get("HICKORY_ANDROID_TEST_ARTIFACTS")
             signatures = []
-            for position, arguments in (("first", ""), ("second", first_argument)):
+            for active_index, (position, arguments) in enumerate((("first", ""), ("second", first_argument))):
                 if arguments:
                     shell("input", "text", arguments.replace(" ", "%s"))
                 entered = "checkout(" + arguments
@@ -1103,6 +1136,12 @@ def android_routed_acceptance(root, cases, events, engine_origin, *, rust, insta
                 assert field.get("focused") == "true" and field.get("bounds") == after.get("bounds")
                 caret = at + len(entered)
                 signature = {"source": draft, "selection": [caret, caret], "popup_bounds": popup_frame()}
+                if case.get("fence"):
+                    deadline = time.monotonic() + 6
+                    while not check_installed_fence_signature(root, language, case, entered, active_index):
+                        assert time.monotonic() < deadline, f"No provider signature at {entered!r} for {case['path']}"
+                        time.sleep(.05)
+                    signature["active_parameter_index"] = active_index
                 if artifacts:
                     folder = Path(artifacts)
                     folder.mkdir(parents=True, exist_ok=True)
@@ -1192,6 +1231,15 @@ def main():
         android_language, android_rust_provider = next(
             (provider for option, provider in android_providers.items() if option in sys.argv), (None, False)
         )
+        android_fences = {
+            f"--android-{'rust-' if rust else ''}{kind}-fence-python": (kind, rust)
+            for kind in ("ordinary", "runnable") for rust in (False, True)
+        }
+        android_fence, android_rust_fence = next(
+            (fixture for option, fixture in android_fences.items() if option in sys.argv), (None, False)
+        )
+        if android_fence:
+            android_language, android_rust_provider = "python", android_rust_fence
         android_rust_selection = "--android-rust-completion-selection" in sys.argv
         android_selection = android_rust_selection or "--android-completion-selection" in sys.argv
         android_rust_occurrences = "--android-rust-occurrences" in sys.argv
@@ -1228,6 +1276,12 @@ def main():
             cases, servers, mac_providers = installed_completion_fixtures(
                 root, folder, ("python",) if mac_fence else INSTALLED_COMPLETION_LANGUAGES, fence=mac_fence,
             )
+        elif android_fence:
+            cases, servers, providers = installed_completion_fixtures(
+                root, folder, ("python",), fence=android_fence, ascii_only=True,
+            )
+            installed_provider = providers["python"]
+            events = Path(installed_provider["launch"])
         elif android_language:
             cases, servers, events, installed_provider = installed_member_fixture(root, folder, android_language)
         elif routed:
