@@ -65,6 +65,8 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -426,6 +428,10 @@ The minimap requests named structural symbols from the current source
 independently of text layout, scrolling and caret tools. Its existing
 scroll control keeps the same bounds and adds marks beside the density
 preview and coverage annotations.
+
+Diagnostic underlines use the visible portions of the native text layout's
+range path. They keep selection, accessibility and editing on the existing
+text field. Hidden source projections stay clear of marks.
 
 <ui:copy id="simple-android-language-preview">
 internal interface MountedFindSnapshot : AutoCloseable {
@@ -1173,6 +1179,40 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
     }
 }
 
+private fun DrawScope.drawNativeDiagnosticMarks(
+    layout: TextLayoutResult, marks: List<NativeDiagnosticMark>, scrollY: Float, error: Color, information: Color,
+) {
+    if (marks.isEmpty()) return
+    val firstVisible = layout.getLineForVerticalPosition(scrollY)
+    val lastVisible = layout.getLineForVerticalPosition(scrollY + size.height)
+    val clip = android.graphics.Region(0, scrollY.toInt(), kotlin.math.ceil(size.width).toInt(),
+        kotlin.math.ceil(scrollY + size.height).toInt())
+    val region = android.graphics.Region()
+    val rect = android.graphics.Rect()
+    val dash = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 2.dp.toPx()))
+    for (mark in marks) {
+        val first = maxOf(firstVisible, layout.getLineForOffset(mark.from))
+        val last = minOf(lastVisible, layout.getLineForOffset(mark.to - 1))
+        val color = when (mark.severity) {
+            1 -> error
+            2 -> Color(0xFFE18424)
+            else -> information
+        }
+        for (line in first..last) {
+            val from = maxOf(mark.from, layout.getLineStart(line))
+            val to = minOf(mark.to, layout.getLineEnd(line, visibleEnd = true))
+            if (from >= to || !region.setPath(layout.getPathForRange(from, to).asAndroidPath(), clip)) continue
+            val y = minOf(layout.getLineBaseline(line) + 2.dp.toPx(), layout.getLineBottom(line) - 1.dp.toPx()) - scrollY
+            if (y !in 0f..size.height) continue
+            val spans = android.graphics.RegionIterator(region)
+            while (spans.next(rect)) {
+                drawLine(color, Offset(rect.left.toFloat(), y), Offset(rect.right.toFloat(), y),
+                    strokeWidth = 1.dp.toPx(), pathEffect = dash)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun LanguageEditor(
     buffer: DocumentBuffer, debug: NativeDebugger?, modifier: Modifier = Modifier,
@@ -1378,6 +1418,17 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
         fontScale = LocalDensity.current.fontScale, renderedEquations = renderedEquations,
         markdown = blockLines.flatMap { it.markers }, proseBreaks = presentation.proseBreaks)
     val display = editorDisplay(source, replacements)
+    val diagnostics = service?.diagnosticMarks.orEmpty()
+    val displayDiagnostics = remember(diagnostics, hiddenRanges, replacements) {
+        diagnostics.mapNotNull { mark ->
+            if (hiddenRanges.any { it.from < mark.to && mark.from < it.to }) return@mapNotNull null
+            val from = editorDisplayOffset(mark.from, replacements)
+            val to = editorDisplayOffset(mark.to, replacements)
+            if (from < to) mark.copy(from = from, to = to) else null
+        }
+    }
+    val diagnosticError = MaterialTheme.colorScheme.error
+    val diagnosticInfo = MaterialTheme.colorScheme.onSurfaceVariant
     var textLayout by remember(buffer) { mutableStateOf<TextLayoutResult?>(null) }
     val inlaysEnabled = showInlayHints && service?.supportsInlineHints == true && !buffer.isAgentDraft && !composing
     val inlayIndex by produceState<Pair<String, List<Int>>?>(null, source, inlaysEnabled) {
@@ -1942,6 +1993,9 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         }
                     }
                     drawContent()
+                    if (layout?.layoutInput?.text?.text == display && buffer.text == source && buffer.state.composition == null) {
+                        drawNativeDiagnosticMarks(layout, displayDiagnostics, scroll.value.toFloat(), diagnosticError, diagnosticInfo)
+                    }
                     if (layout?.layoutInput?.text?.text == display && inlayStarts != null && !composing) {
                         inlayPaint.textSize = 11.sp.toPx()
                         inlayPaint.color = inlayColor

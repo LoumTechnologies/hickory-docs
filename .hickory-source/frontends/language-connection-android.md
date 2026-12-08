@@ -113,6 +113,9 @@ UTF-16 positions.
 The outline witness repeats the out-of-order delivery and keeps only the
 current document's structural symbols. The installed Python fixture checks
 both features on the same draft before and after an unsaved insertion.
+The diagnostic witness keeps a proven mark through an unbound report and
+retires it after a source edit. It checks version ordering, stale hash
+evidence and ranges at Unicode boundaries on the shared language wire.
 
 <ui:copy id="android-language-connection-concurrency-tests">
 package com.hickorydocs.simple
@@ -140,6 +143,10 @@ class LanguageConnectionConcurrencyTest {
   override fun cancel(){cancelled.incrementAndGet()}
   fun reply(id:Int,result:Any=JSONObject().put("ok",true)){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("id",id).put("result",result).toString().toByteArray()).toByteString())}
   fun diagnostics(uri:String){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("method","textDocument/publishDiagnostics").put("params",JSONObject().put("uri",uri)).toString().toByteArray()).toByteString())}
+  fun publishDiagnostics(params:JSONObject) {
+   val message=JSONObject().put("jsonrpc","2.0").put("method","textDocument/publishDiagnostics").put("params",params)
+   listener.onMessage(this,(byteArrayOf(2)+message.toString().toByteArray()).toByteString())
+  }
   fun readingCapabilities(){
    val params=JSONObject().put("capabilities",JSONObject().put("inlayHintProvider",true).put("documentSymbolProvider",true))
    val message=JSONObject().put("jsonrpc","2.0").put("method","hick/serverCapabilities").put("params",params)
@@ -231,6 +238,55 @@ class LanguageConnectionConcurrencyTest {
    connection.close()
   }
  }
+ @Test(timeout=15000) fun diagnosticMarksKeepOnlyPositionsProvenForTheCurrentDraft()=runBlocking {
+  val engine=Engine("http://127.0.0.1:1")
+  lateinit var wire:Wire
+  val connection=NativeLanguageConnection(engine,this){_,listener->Wire(listener).also{wire=it}}
+  val source="cost = \"wrong\"\r\n"
+  val buffer=DocumentBuffer(FileNode("a.py","a.py",false,emptyList(),null,null),FileText(source,"base"))
+  val language=NativeLanguage(engine,buffer,this,connection)
+  buffer.language=language
+  fun diagnostic(message:String,line:Int,from:Int,to:Int):JSONObject =
+   JSONObject().put("message",message).put("severity",1).put("range",JSONObject()
+    .put("start",JSONObject().put("line",line).put("character",from))
+    .put("end",JSONObject().put("line",line).put("character",to)))
+  fun report(version:Int?,vararg items:JSONObject) {
+   val params=JSONObject().put("uri","hick:///a.py").put("diagnostics",org.json.JSONArray(items.toList()))
+   if(version!=null) params.put("version",version)
+   wire.publishDiagnostics(params)
+  }
+  try {
+   language.start()
+   report(1,diagnostic("current",0,7,14))
+   until("The current range was not admitted"){language.diagnosticMarks==listOf(NativeDiagnosticMark(7,14,1))}
+   report(null,diagnostic("unbound text",0,0,4))
+   until("Unbound text was not available"){language.diagnostics.singleOrNull()?.message=="unbound text"}
+   assertEquals(listOf(NativeDiagnosticMark(7,14,1)),language.diagnosticMarks)
+   assertNull(language.diagnostics.single().from)
+
+   val prefix="# 🐝\n"
+   buffer.state.edit { replace(0,0,prefix);selection=androidx.compose.ui.text.TextRange(prefix.length) }
+   buffer.advanceSourceRevision()
+   assertTrue(language.diagnosticMarks.isEmpty())
+   report(1,diagnostic("old while draft is unsent",0,0,1))
+   val staleProof=JSONObject().put("hickory",JSONObject().put("source_hash","sha256:"+("0".repeat(64))))
+   report(1,diagnostic("stale proof",0,0,1).put("data",staleProof),diagnostic("unbound version",0,0,1))
+   until("The mixed report did not decode"){language.diagnostics.size==2&&language.diagnosticSource==buffer.text}
+   assertTrue(language.diagnosticMarks.isEmpty())
+   until("The draft was not synchronized"){wire.messages.any{it.optString("method")=="textDocument/didChange"}}
+   report(2,diagnostic("inside emoji",0,3,4),diagnostic("inside CRLF",1,15,15),diagnostic("current draft",1,7,14))
+   val shifted=NativeDiagnosticMark(prefix.length+7,prefix.length+14,1)
+   until("The shifted error was not admitted"){language.diagnosticMarks==listOf(shifted)}
+   assertTrue(language.diagnostics.filter{it.message!="current draft"}.all{it.from==null})
+   report(2)
+   until("The versioned empty report did not clear the underline"){language.diagnosticMarks.isEmpty()}
+   assertEquals(androidx.compose.ui.text.TextRange(prefix.length),buffer.state.selection)
+   assertEquals(source,buffer.base)
+  } finally {
+   language.close()
+   connection.close()
+  }
+ }
  @Test(timeout=15000) fun installedPythonProviderReturnsHintsAndLandmarksForTheLiveAndroidDraft()=runBlocking {
   val origin=System.getenv("HICKORY_ANDROID_INLAY_ORIGIN")
   org.junit.Assume.assumeTrue("Run --android-inline-reading-only",origin!=null)
@@ -259,13 +315,20 @@ class LanguageConnectionConcurrencyTest {
    assertEquals(setOf(5,6),initial.keys)
    assertEquals(listOf(0 to "Book",2 to "checkout",72 to "tail"),
     language.readMinimapLandmarks(buffer.text,buffer.sourceRevision,language.caretProviderVersion).map{it.line to it.name})
+   val errorOffset=loaded.content.indexOf("\"wrong\"")
+   val error=NativeDiagnosticMark(errorOffset,errorOffset+7,1)
+   until("Basedpyright did not mark the error"){error in language.diagnosticMarks}
    buffer.state.edit { replace(0,0,"# draft\n");selection=androidx.compose.ui.text.TextRange(8) }
    buffer.advanceSourceRevision()
+   assertTrue(language.diagnosticMarks.isEmpty())
    val shifted=read(6..7,7)
    assertEquals(": Book",shifted[6])
    assertEquals(setOf(6,7),shifted.keys)
    assertEquals(listOf(1 to "Book",3 to "checkout",73 to "tail"),
     language.readMinimapLandmarks(buffer.text,buffer.sourceRevision,language.caretProviderVersion).map{it.line to it.name})
+   val shiftedError=NativeDiagnosticMark(error.from+8,error.to+8,1)
+   until("Basedpyright did not move the error"){shiftedError in language.diagnosticMarks}
+   assertFalse(error in language.diagnosticMarks)
    assertEquals(androidx.compose.ui.text.TextRange(8),buffer.state.selection)
    assertEquals(loaded.content,engine.file(file).content)
   } finally {

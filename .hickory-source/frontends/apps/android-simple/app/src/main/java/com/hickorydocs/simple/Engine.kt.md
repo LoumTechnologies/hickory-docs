@@ -2144,6 +2144,10 @@ Their range and returned labels use the authored buffer's UTF-16 line index.
 The receiver checks provider and source identity before returning any marks.
 The minimap uses the same admission check for document symbols and keeps
 that read separate from commands that explicitly prepare source.
+Positioned diagnostics keep their own display state. Reports without source
+authority can update the readable messages while the editor retains the
+last proven marks for that draft. Draft changes and transport failures
+retire their marks.
 
 <ui:copy id="simple-android-language-service">
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
@@ -2219,6 +2223,7 @@ private fun matchesNativeCompletion(prefix: String, label: String): Boolean {
     return index == prefix.length
 }
 data class NativeLanguageDiagnostic(val message: String, val from: Int?, val to: Int?, val severity: Int = 1, val location: SemanticLocation? = null)
+internal data class NativeDiagnosticMark(val from: Int, val to: Int, val severity: Int)
 internal fun nativeCompletionDocumentation(item: JSONObject): String? {
     val raw = item.opt("documentation")
     return (raw as? String ?: (raw as? JSONObject)?.opt("value") as? String)
@@ -2276,16 +2281,24 @@ fun nativeMarkupText(value: Any?): String = when (value) {
     is JSONObject -> value.optString("value", value.optString("label", ""))
     else -> ""
 }
-fun decodeNativeDiagnostics(params: JSONObject, source: String, expectedVersion: Int): List<NativeLanguageDiagnostic> {
+fun decodeNativeDiagnostics(
+    params: JSONObject, source: String, expectedVersion: Int, allowVersion: Boolean = true,
+): List<NativeLanguageDiagnostic> {
     val items = (params.optJSONArray("diagnostics") ?: JSONArray()).objects()
     val hasEvidence = items.any { it.optJSONObject("data")?.has("hickory") == true }
     val digest = if (hasEvidence) "sha256:" + java.security.MessageDigest.getInstance("SHA-256").digest(source.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } else ""
+    val versionBound = allowVersion && params.opt("version") == expectedVersion
+    fun offset(position: JSONObject?): Int? = position?.let {
+        runCatching { sourceChangeOffset(source, it) }.getOrNull()?.takeUnless { point ->
+            point in 1 until source.length && source[point - 1] == '\r' && source[point] == '\n'
+        }
+    }
     return items.map { item ->
         val data = item.optJSONObject("data")
-        val located = if (data?.has("hickory") == true) data.optJSONObject("hickory")?.optString("source_hash")?.lowercase() == digest else params.has("version") && params.optInt("version", -1) == expectedVersion
+        val located = if (data?.has("hickory") == true) data.optJSONObject("hickory")?.optString("source_hash")?.lowercase() == digest else versionBound
         val range = item.optJSONObject("range")
-        val from = if (located) range?.optJSONObject("start")?.let { languageOffset(source, it) } else null
-        val to = if (located) range?.optJSONObject("end")?.let { languageOffset(source, it) } else null
+        val from = if (located) offset(range?.optJSONObject("start")) else null
+        val to = if (located) offset(range?.optJSONObject("end")) else null
         val position = range?.optJSONObject("start")
         val uri = params.optString("uri")
         val location = if (located && from != null && to != null && from <= to && position != null && uri.isNotEmpty()) SemanticLocation(uri, position.getInt("line"), position.getInt("character")) else null
@@ -2344,6 +2357,11 @@ class NativeLanguage(
     var tokenSource by mutableStateOf("")
     var diagnostics by mutableStateOf<List<NativeLanguageDiagnostic>>(emptyList())
     var diagnosticSource by mutableStateOf("")
+    private var positionedDiagnostics by mutableStateOf<Pair<String, List<NativeDiagnosticMark>>?>(null)
+    internal val diagnosticMarks: List<NativeDiagnosticMark>
+        get() = positionedDiagnostics?.takeIf {
+            it.first == buffer.text && buffer.file.path == sourcePath && !buffer.resourceDeleted
+        }?.second.orEmpty()
     var versionedEmptyDiagnostics by mutableStateOf<String?>(null)
         private set
     var suggestions by mutableStateOf<List<NativeLanguageCompletion>>(emptyList())
@@ -2354,7 +2372,8 @@ class NativeLanguage(
     var inspectionSelection by mutableStateOf(androidx.compose.ui.text.TextRange.Zero)
     // The local edit plan retains the editor path. The provider sees the
     // separate, connection-owned address of the unsent message.
-    private val sourceURI = languageURI(buffer.file.path)
+    private val sourcePath = buffer.file.path
+    private val sourceURI = languageURI(sourcePath)
     private val uri = if (buffer.isAgentDraft) "hick-draft:///${UUID.randomUUID().toString().replace("-", "")}.md" else sourceURI
     private var epoch = 0
     private var inspection = 0
@@ -2382,6 +2401,7 @@ class NativeLanguage(
             supportsInlineHints = false
             supportsMinimapLandmarks = false
             caretProviderVersion++
+            positionedDiagnostics = null
             versionedEmptyDiagnostics = null
             status="Language services unavailable: ${failure.message}. Retry language services."
             dependencyReading = null
@@ -2402,6 +2422,7 @@ class NativeLanguage(
         val token=subscription;subscription=null;if(token!=null) connection.detach(token)
         if(ownsConnection) connection.close()
         tokens=emptyList();diagnostics=emptyList();suggestions=emptyList();hover="";signature="";inlays=emptyList()
+        positionedDiagnostics = null
         versionedEmptyDiagnostics = null
     }
     private suspend fun request(method:String,params:JSONObject):Any {
@@ -2435,21 +2456,33 @@ class NativeLanguage(
             val evidence = (params.optJSONArray("diagnostics") ?: JSONArray()).objects().any { it.optJSONObject("data")?.has("hickory") == true }
             if (params.optString("uri") != uri || !evidence && (sent != buffer.text || params.has("version") && params.optInt("version", -1) != version)) return
             val source = buffer.text; val expectedVersion = version; val identity = epoch; val request = ++diagnosticTicket
+            val revision = buffer.sourceRevision
             diagnosticSource = ""
             versionedEmptyDiagnostics = null
-            val versionedEmpty = params.optJSONArray("diagnostics")?.length() == 0 && params.opt("version") == expectedVersion
+            val versioned = sent == source && params.opt("version") == expectedVersion
+            val versionedEmpty = params.optJSONArray("diagnostics")?.length() == 0 && versioned
             diagnostics = (params.optJSONArray("diagnostics") ?: JSONArray()).objects().map { NativeLanguageDiagnostic(it.optString("message","Language diagnostic"),null,null,it.optInt("severity",1)) }
             scope.launch {
-                val decoded = withContext(Dispatchers.Default) { decodeNativeDiagnostics(params,source,expectedVersion) }
-                if (epoch == identity && diagnosticTicket == request && buffer.text == source && (evidence || sent == source)) {
+                val decoded = withContext(Dispatchers.Default) { decodeNativeDiagnostics(params, source, expectedVersion, allowVersion = versioned) }
+                if (epoch == identity && diagnosticTicket == request && buffer.sourceRevision == revision &&
+                    buffer.text == source && (evidence || sent == source)) {
                     diagnostics = decoded
                     diagnosticSource = source
                     if (versionedEmpty) versionedEmptyDiagnostics = source
+                    if ((versioned && !evidence) || decoded.any { it.from != null }) {
+                        val marks = decoded.asSequence().mapNotNull { diagnostic ->
+                            val from = diagnostic.from ?: return@mapNotNull null
+                            val to = diagnostic.to ?: return@mapNotNull null
+                            if (from < to) NativeDiagnosticMark(from, to, diagnostic.severity) else null
+                        }.take(200).sortedByDescending { it.severity }.toList()
+                        positionedDiagnostics = if (marks.isEmpty()) null else source to marks
+                    }
                 }
             }
         }
     }
     fun changed() {
+        if (positionedDiagnostics?.first != buffer.text) positionedDiagnostics = null
         refresh?.cancel(); inspection++; completion++; navigation++
         dependencyReading = null
         if (locationStatus == "Searching…") locationStatus = "Source or provider changed. Run the query again."

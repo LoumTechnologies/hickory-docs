@@ -7257,6 +7257,24 @@ discarded the older publication while preserving selection, scroll and undo.
 The stock and Rust-backed iOS sources type-checked. Mounted iOS diagnostic
 painting remains unverified.
 
+### Positioned provider diagnostics in the Android editor
+
+Android underlines proven provider ranges in the existing text field.
+The painter uses the current native layout for visible parts of each
+range, with a color for each severity group. Source edits retire the old
+marks. Unbound diagnostic text remains readable in Language Tools without
+changing the proven underlines for that draft. The paint leaves source,
+selection and scroll geometry in place.
+
+The focused JVM tests passed in both stock and Rust-target builds. The
+controlled peer sent a proven range, an unbound report, stale
+version and hash evidence, and malformed positions inside an emoji and a
+CRLF. The underline data retained only the current proven error. The
+live basedpyright fixture reported `[184,191)` and then `[192,199)` after
+inserting `# draft\n`. The source bytes on disk stayed unchanged. Replay
+using `python3 scripts/test-simple-browser.py --android-inline-reading-only`.
+Mounted Android diagnostic painting and gestures still need verification.
+
 ### Provider hover in native desktop panes
 
 KDE and WinForms request symbol documentation when the pointer rests over
