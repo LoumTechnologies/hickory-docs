@@ -1316,21 +1316,29 @@ try {
         }
         case "rust-occurrences": {
           let held, holding = false;
+          const exchanges = [];
           const decode = message => typeof message !== "string" && message[0] === 2
             ? JSON.parse(message.subarray(1).toString()) : undefined;
           await page.routeWebSocket(/.*/, route => {
             const server = route.connectToServer();
             const pendingOuter = new Set();
+            const requests = new Set();
             route.onMessage(message => {
               const frame = decode(message);
-              if (holding && frame?.method === "textDocument/documentHighlight" && frame.params.position.line === 1) {
-                pendingOuter.add(frame.id);
+              if (frame?.method === "textDocument/documentHighlight") {
+                requests.add(frame.id);
+                exchanges.push({ id: frame.id, position: frame.params.position });
+                if (holding && frame.params.position.line === request.outerLine) pendingOuter.add(frame.id);
               }
               server.send(message);
             });
             server.onMessage(message => {
               const frame = decode(message);
-              if (frame && pendingOuter.delete(frame.id)) held = () => route.send(message);
+              if (frame && requests.delete(frame.id)) exchanges.push({ id: frame.id, result: frame.result });
+              if (frame && pendingOuter.delete(frame.id)) held = () => {
+                route.send(message);
+                return frame.result;
+              };
               else route.send(message);
             });
           });
@@ -1341,7 +1349,11 @@ try {
           await page.waitForFunction(() => window.rustEditorInstantiated === true);
           await page.getByRole("button", { name: request.path, exact: true }).click();
           const field = page.locator("textarea.rust-editor-field").and(page.getByRole("textbox", { name: request.path, exact: true }));
-          await expect(field).toHaveValue(request.source);
+          // The textarea exposes LF while range marks and the saved draft
+          // retain authored UTF-16 coordinates, including CRLF.
+          const display = source => source.replace(/\r\n?/g, "\n");
+          const displayOffset = offset => display(request.source.slice(0, offset)).length;
+          await expect(field).toHaveValue(display(request.source));
           const original = await field.elementHandle();
           const state = () => field.evaluate(input => {
             const viewport = input.closest(".rust-editor");
@@ -1352,14 +1364,26 @@ try {
             input.focus();
             input.setSelectionRange(from, to);
             input.dispatchEvent(new Event("select"));
-          }, [start, end]);
+          }, [displayOffset(start), displayOffset(end)]);
           const marks = () => page.locator(".simple-rust-occurrences > span").evaluateAll(elements => elements.map(({ dataset }) =>
             [Number(dataset.from), Number(dataset.to), dataset.kind]));
           const { outer, inner } = request;
           const outerStart = outer[0][0], innerStart = inner[0][0], innerRead = inner[1][0];
           const before = await state();
           await select(outerStart);
-          await expect.poll(marks, { timeout: 15_000 }).toEqual(outer);
+          try {
+            await expect.poll(marks, { timeout: 5000 }).toEqual(outer);
+          } catch (error) {
+            // A typed selection can arrive before the child opens the
+            // fence. Ask again through a new native caret position.
+            await select(outerStart + 1);
+            await select(outerStart);
+            try {
+              await expect.poll(marks, { timeout: 15_000 }).toEqual(outer);
+            } catch (retry) {
+              throw new Error(retry.message + "\nOccurrence requests: " + JSON.stringify(exchanges), { cause: error });
+            }
+          }
           await select(outerStart, outer[0][1]);
           await expect.poll(marks).toEqual([]);
           holding = true;
@@ -1368,11 +1392,12 @@ try {
           await select(innerStart);
           await expect.poll(marks).toEqual(inner);
           holding = false;
-          held();
+          expect(held()).toHaveLength(outer.length);
           await field.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           expect(await marks()).toEqual(inner);
           await field.press(`${process.platform === "darwin" ? "Meta" : "Control"}+Alt+ArrowDown`);
-          await expect.poll(state).toEqual({ ...before, selection: [innerRead, innerRead], focused: true });
+          await expect.poll(state).toEqual({ ...before,
+            selection: [displayOffset(innerRead), displayOffset(innerRead)], focused: true });
           await expect.poll(marks).toEqual(inner);
           expect(await field.evaluate((input, previous) => input === previous, original)).toBe(true);
           break;

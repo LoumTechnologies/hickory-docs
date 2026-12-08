@@ -9,6 +9,12 @@ changing the file. The driver checks the resulting visible selections,
 source text and history before saving. Compare saved bytes on disk to
 verify both CRLF and LF survive grouped edits.
 
+Use `--rust-fence-occurrences-only` with basedpyright to read bindings in
+an ordinary Python fence. Include a Unicode heading and an adjacent fence
+with the same name. Check authored UTF-16 ranges, move the caret while a
+reply is held, and confirm that navigation retains the mounted field and
+the file's exact bytes.
+
 The focused `--standalone-build-only` witness uses the .NET 10 SDK on
 `PATH`. It selects a custom configuration in Files, checks the referenced
 assembly on disk, and follows a real compiler diagnostic to its exact
@@ -1899,7 +1905,8 @@ if __name__ == "__main__":
                 + b"Spacer row.\r\n" * 120 + b"\r\nTail equation $t^2$.\r\n")
         rust_code_model = "--rust-code-model-only" in sys.argv
         rust_room = "--rust-room-only" in sys.argv
-        rust_occurrences = "--rust-occurrences-only" in sys.argv
+        fence_occurrences = "--rust-fence-occurrences-only" in sys.argv
+        rust_occurrences = fence_occurrences or "--rust-occurrences-only" in sys.argv
         rust_inline_reading = "--rust-inline-reading-only" in sys.argv
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
@@ -1991,7 +1998,7 @@ cost: int = "wrong"
 ''' + "# Keep the final landmark below the first viewport.\n" * 64 + "def tail() -> int:\n    return 7\n"
             (folder / reading_path).write_bytes(reading_source.encode())
         if rust_occurrences:
-            occurrence_path = "shadowed.py"
+            occurrence_path = "shadowed.md" if fence_occurrences else "shadowed.py"
             occurrence_source = '''def outer():
     total = 0
     total += 1
@@ -2001,6 +2008,9 @@ cost: int = "wrong"
         return total
     return total
 '''
+            occurrence_prefix = "# Notes 🐝\r\n\r\n```python\r\n" if fence_occurrences else ""
+            if fence_occurrences:
+                occurrence_source = occurrence_prefix + occurrence_source + "```\n\n```python\ntotal = 909\n```\n"
             (folder / occurrence_path).write_bytes(occurrence_source.encode())
         if rust_code_model:
             (folder / "model-target.ts").write_text("export const model = 42;\n")
@@ -2221,7 +2231,10 @@ raise RuntimeError('wrong assistant fence')
                     cwd=ROOT, env={**environment, "HICKORY_WORKBOOK_TEST_ORIGIN": backend, "HICKORY_WORKBOOK_TEST_ROOT": str(folder)}, check=True)
                 sys.exit(0)
             vite_cli = ["node", "node_modules/vite/bin/vite.js"]
-            vite_config = ["--config", "vite.config.ts", "--mode", "test"] if root_entry else ["--config", "vite.simple.config.ts"]
+            # The Simple Vite config also serves the main entry at / and
+            # supplies the Rust editor archive used by the occurrence replay.
+            vite_config = (["--config", "vite.config.ts", "--mode", "test"]
+                           if root_entry and not rust_occurrences else ["--config", "vite.simple.config.ts"])
             vite_env = {**environment, "HICKORY_API_ORIGIN": backend}
             serve = []
             if rust_room:
@@ -2287,11 +2300,19 @@ raise RuntimeError('wrong assistant fence')
                 assert (folder / reading_path).read_bytes() == reading_source.encode()
                 print(json.dumps({key: value for key, value in receipt.items() if key != "source"}))
             elif rust_occurrences:
+                utf16 = len(occurrence_prefix.encode("utf-16-le")) // 2
+                def authored_marks(rows):
+                    return [[start + utf16, end + utf16, kind] for start, end, kind in rows]
+                outer = authored_marks([[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]])
+                inner = authored_marks([[95, 100, "write"], [120, 125, "read"]])
                 driver.act("rust-occurrences", url=driver.url, path=occurrence_path, source=occurrence_source,
-                           outer=[[17, 22, "write"], [31, 36, "write"], [137, 142, "read"]],
-                           inner=[[95, 100, "write"], [120, 125, "read"]])
+                           outerLine=1 + occurrence_prefix.count("\n"), outer=outer, inner=inner)
                 assert (folder / occurrence_path).read_bytes() == occurrence_source.encode()
-                print("Browser: Rust occurrence marks, stale provider reply refusal, caret navigation and unchanged file passed")
+                if fence_occurrences:
+                    assert not (folder / "shadowed.py").exists()
+                print(json.dumps({"entry": driver.url, "path": occurrence_path, "provider": "basedpyright",
+                                  "outer": outer, "inner": inner,
+                                  "staleReplyRefused": True, "savedBytesPreserved": True}))
             elif rust_opening:
                 driver.act("rust-opening-markdown", url=driver.url, path=opening_path)
                 print("Browser: opening table and equation appeared early, stale results were refused, and the current table upgraded in place")

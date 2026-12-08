@@ -6046,6 +6046,20 @@ and kept the Python output outside the workspace. See `ordinary-occurrences-lsp.
 `ordinary-occurrences-lsp-recheck.log` under
 `target/issue137-compose-contributor/`.
 
+Mounted Chromium at both `/` and `/simple.html` showed the exact
+basedpyright ranges for an ordinary fence in `shadowed.md`. After a
+CRLF heading with an emoji, the outer binding marked writes at
+`[42,47)` and `[56,61)` and a read at `[162,167)`. The shadowing binding
+marked `[120,125)` and `[145,150)`. The adjacent fence stayed clear.
+The older outer reply carried three real ranges and could not restore
+them after the caret moved. Next Occurrence moved to the inner read
+while preserving focus, viewport and the same mounted textarea.
+The original mixed line endings stayed intact on disk. Replay with
+`--rust-fence-occurrences-only` and add `--browser-root` for the main
+entry. See `fence-occurrences-simple-browser.log` and
+`fence-occurrences-main-browser.log` under
+`target/issue137-compose-contributor/`.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with
