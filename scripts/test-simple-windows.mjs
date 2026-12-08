@@ -785,11 +785,9 @@ async function verifyNativeRename(page, tree, files) {
     }, file.path + " mounted native viewport");
   }
   const view = async file => (await trace()).views.findLast(row => row.id === views[file.path].id);
-  const exact = (reading, file) => nativeSourceState(reading, views[file.path].id, file.source).source;
-  const expectDrafts = drafts => expect.poll(async () => {
-    const reading = await trace();
-    return files.map(file => exact(reading, file));
-  }).toEqual(drafts);
+  const nativeOrder = [...files].sort((left, right) => bounds[left.path].x - bounds[right.path].x);
+  const expectDrafts = drafts => expect.poll(() => readNativeSplitDrafts(), { timeout: 15000 }).toEqual(
+    nativeOrder.map(file => drafts[files.indexOf(file)].replace(/\n+$/, "")));
   const editCommand = async name => {
     await page.locator("nav").getByText("Edit", { exact: true }).click();
     await page.getByRole("button", { name, exact: true }).click();
@@ -833,6 +831,10 @@ async function verifyNativeRename(page, tree, files) {
   const applied = (await batches()).at(-1);
   assert.equal(applied.accepted, true);
   assert.equal(applied.drafts.length, 2);
+  for (const draft of applied.drafts) {
+    await expect.poll(async () => (await trace()).views.findLast(row => row.id === draft.id)?.revision)
+      .toBe(draft.revision + 1);
+  }
   await close();
   await history("Undo", originals);
   await history("Redo", renamed);
@@ -844,6 +846,7 @@ async function verifyNativeRename(page, tree, files) {
     await applyButton.click();
     await eventually(() => page.evaluate(() => typeof window.winRename.release === "function"),
       "held two-pane rename");
+    const baseline = await Promise.all(files.map(view));
     const offset = file.source.length;
     await focusAt(file, offset);
     sendNativeKeys(" ", { focusEditor: false });
@@ -855,6 +858,9 @@ async function verifyNativeRename(page, tree, files) {
     const rejected = (await batches()).at(-1);
     assert.equal(rejected.drafts.length, 2);
     assert.equal(rejected.accepted, false);
+    for (const [index, entry] of files.entries()) {
+      assert.equal((await view(entry)).revision, baseline[index].revision + (entry === file ? 1 : 0));
+    }
     refused.push(file.path);
     await close();
     await focusAt(file, offset + 1);
@@ -868,6 +874,33 @@ async function verifyNativeRename(page, tree, files) {
   console.log("WinForms native rename receipt", JSON.stringify({
     files: files.map(file => file.path), renamed, refused, bounds, savedBytesPreserved: true,
   }));
+}
+
+function readNativeSplitDrafts() {
+  const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $window = Get-Process -Id ${app.pid}
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
+    $editors = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $name) |
+      Where-Object { !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $window.Id } |
+      Sort-Object { $_.Current.BoundingRectangle.Left }
+    $texts = foreach ($editor in $editors) {
+      $value = $null
+      if ($editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+        $value.Current.Value
+      } else {
+        $pattern = $editor.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+        $pattern.DocumentRange.GetText(-1)
+      }
+    }
+    ConvertTo-Json -Compress -InputObject @($texts)
+  `], { encoding: "utf8", timeout: 12000, windowsHide: true });
+  // RichEdit's accessibility range can include a terminal paragraph
+  // marker. Saved bytes and the exact edit offsets are checked separately.
+  return JSON.parse(json).map(text => text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""));
 }
 
 async function quickFixFixture() {
