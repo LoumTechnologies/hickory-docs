@@ -242,7 +242,7 @@ fn template_row_variables(
         source: &context.source,
         from,
         to,
-        path: &path,
+        path: Some(&path),
         workspace: Some(root),
         language: Some(language),
     };
@@ -984,7 +984,7 @@ fn template_variables(
         source: &context.source,
         from,
         to,
-        path: &path,
+        path: Some(&path),
         workspace: Some(root),
         language: Some(language),
     };

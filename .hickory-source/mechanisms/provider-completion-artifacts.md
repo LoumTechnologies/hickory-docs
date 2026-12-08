@@ -157,13 +157,18 @@ impl HickBackend {
             .get(origin)
             .filter(|entry| capture.matches(entry))
             .ok_or_else(|| completion_error("Completion source changed. Request again."))?;
-        let path = origin
-            .to_file_path()
-            .map_err(|_| completion_error("Authored completion path is unavailable"))?;
-        let workspace = capture
-            .workspace
-            .as_ref()
-            .and_then(|uri| uri.to_file_path().ok());
+        let (path, workspace) = if origin.scheme() == "hick-draft" {
+            (None, None)
+        } else {
+            let path = origin
+                .to_file_path()
+                .map_err(|_| completion_error("Authored completion path is unavailable"))?;
+            let workspace = capture
+                .workspace
+                .as_ref()
+                .and_then(|uri| uri.to_file_path().ok());
+            (Some(path), workspace)
+        };
         let read = if presence_only {
             crate::snippet_context::variable_presence_with_budget
         } else {
@@ -174,7 +179,7 @@ impl HickBackend {
                 source: &entry.source_text,
                 from: context.from,
                 to: context.to,
-                path: &path,
+                path: path.as_deref(),
                 workspace: workspace.as_deref(),
                 language: Some(&capture.language),
             },

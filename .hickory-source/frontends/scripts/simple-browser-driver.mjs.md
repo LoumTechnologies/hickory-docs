@@ -4954,6 +4954,47 @@ try {
             titles: await page.getByRole('tab').allTextContents(), redundantHeading: await page.getByText('Workspace agent', {exact:true}).count()};
           break;
         }
+        case "agent-draft-snippet": {
+          await menu("View", "Agent");
+          const content = editor("conversation/draft.md");
+          await content.fill(request.source);
+          const start = request.source.indexOf("inv");
+          const end = start + "inv".length;
+          const state = () => content.evaluate(async node => {
+            const { authoredSelection, authoredSource } = await import("/src/simple/SourceText.ts");
+            const view = node.cmTile.root.view;
+            return { source: authoredSource(view.state), selection: authoredSelection(view.state) };
+          });
+          const expectState = (source, anchor, head = anchor) =>
+            expect.poll(state).toEqual({ source, selection: [{ anchor, head }] });
+          await content.focus();
+          await content.evaluate((node, anchor) => node.cmTile.root.view.dispatch({ selection: { anchor }, scrollIntoView: true }), end);
+          await expectState(request.source, end);
+          const option = page.getByRole("option", { name: /invoke/ });
+          await expect.poll(async () => {
+            await content.press("Control+Space");
+            return option.waitFor({ timeout: 900 }).then(() => true, () => false);
+          }, { timeout: 15000 }).toBe(true);
+          await content.press("Tab");
+          const edit = "message = print(message)";
+          const inserted = request.source.slice(0, start) + edit + request.source.slice(end);
+          const directed = start + "message".length;
+          await expectState(inserted, start, directed);
+          await page.keyboard.insertText("book");
+          const linked = inserted.replace(edit, "book = print(book)");
+          await expectState(linked, start + 4);
+          const mod = process.platform === "darwin" ? "Meta" : "Control";
+          await content.press(mod + "+z");
+          await expectState(inserted, start, directed);
+          await content.press(mod + "+z");
+          await expectState(request.source, end);
+          await content.press(mod + "+Shift+z");
+          await expectState(inserted, start, directed);
+          await content.press("Tab");
+          await expectState(inserted, start + edit.length);
+          value = { inserted, linked, field: [start, directed], exit: start + edit.length };
+          break;
+        }
         case "agent-draft-enter": {
           let sends = 0;
           await page.route("**/api/docs/*/agent", route => {

@@ -6184,6 +6184,20 @@ Native UIKit and Android fence completion use the manual Simple frontends
 workflow. Choose `ios` or `android` with the `fences` replay to run the two
 layouts on both editor variants.
 
+### Linked completion fields in the browser Agent composer
+
+Mounted Chromium at `/` and `/simple.html` requested completion in the
+Python fence of an unsent Agent message. A controlled Python provider
+offered a snippet whose first field falls back to `message` when there
+is no file name. Tab replaced `inv` with `message = print(message)`
+and selected UTF-16 offsets 22 through 29. Typing `book` updated both
+fields and left the caret at 26. Two Undo commands restored the original
+prefix and caret at 25. Redo restored the expanded snippet and first
+field selection, then Tab placed the caret at offset 46. The surrounding
+prose and fence delimiters stayed exact. No Python file appeared in the
+workspace. Replay with `scripts/test-source-completion-browser.py
+--agent-draft-snippet`. Add `--browser-root` for the main entry.
+
 ### Generated Python occurrence reading in the browser
 
 At both `/` and `/simple.html`, basedpyright marked the generated

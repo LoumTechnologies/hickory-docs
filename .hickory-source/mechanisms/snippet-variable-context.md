@@ -9,6 +9,10 @@ Only requested source/clipboard variables are materialized. An excessive request
 
 The known-name catalogue and one-mebibyte value limit are common policy. Keep source/path inputs separate from host clock, seed and clipboard: recognizing a variable does not authorize a device read.
 
+A composer draft has selection and language context without a filesystem
+path or workspace path. The variable reader retains missing values so a
+snippet can use its own fallback without receiving a fictitious filename.
+
 <ui:copy id="snippet-variable-context-engine">
 //! Explicit source-bound inputs for completion and reusable template variables.
 use chrono::{DateTime, Datelike, FixedOffset};
@@ -58,7 +62,7 @@ pub struct SnippetVariableContext<'a> {
     pub source: &'a str,
     pub from: usize,
     pub to: usize,
-    pub path: &'a Path,
+    pub path: Option<&'a Path>,
     pub workspace: Option<&'a Path>,
     pub language: Option<&'a str>,
 }
@@ -309,7 +313,7 @@ mod cursor_variable_witnesses {
             source: "old",
             from: 0,
             to: 3,
-            path: Path::new("/work/main.py"),
+            path: Some(Path::new("/work/main.py")),
             workspace: Some(Path::new("/work")),
             language: Some("python"),
         };
@@ -519,22 +523,22 @@ fn read_variables(
     for (name, path) in [
         (
             "TM_FILENAME",
-            context.path.file_name().and_then(|s| s.to_str()),
+            context.path.and_then(Path::file_name).and_then(|s| s.to_str()),
         ),
         (
             "TM_FILENAME_BASE",
-            context.path.file_stem().and_then(|s| s.to_str()),
+            context.path.and_then(Path::file_stem).and_then(|s| s.to_str()),
         ),
         (
             "TM_DIRECTORY",
-            context.path.parent().and_then(|p| p.to_str()),
+            context.path.and_then(Path::parent).and_then(Path::to_str),
         ),
-        ("TM_FILEPATH", context.path.to_str()),
+        ("TM_FILEPATH", context.path.and_then(Path::to_str)),
         (
             "RELATIVE_FILEPATH",
             context
-                .workspace
-                .and_then(|root| context.path.strip_prefix(root).ok())
+                .path.zip(context.workspace)
+                .and_then(|(path, root)| path.strip_prefix(root).ok())
                 .and_then(|p| p.to_str()),
         ),
         (
@@ -639,7 +643,7 @@ mod context_budget_witnesses {
             source: &source,
             from: 8 * MAX_VALUE + 2,
             to: 8 * MAX_VALUE + 2,
-            path: Path::new("/work/main.py"),
+            path: Some(Path::new("/work/main.py")),
             workspace: Some(Path::new("/work")),
             language: Some("python"),
         };
@@ -684,7 +688,7 @@ mod context_budget_witnesses {
             source,
             from: 7,
             to: 8,
-            path: Path::new("/work/main.py"),
+            path: Some(Path::new("/work/main.py")),
             workspace: None,
             language: Some("python"),
         };
@@ -822,7 +826,7 @@ mod tests {
             source,
             from,
             to: from,
-            path: Path::new("a.py"),
+            path: Some(Path::new("a.py")),
             workspace: None,
             language: Some("python"),
         };
@@ -841,6 +845,26 @@ mod tests {
         assert_eq!(values["CLIPBOARD"].as_deref(), Some("$1 literal"));
     }
     #[test]
+    fn private_draft_has_text_context_without_a_file_or_workspace() {
+        let context = SnippetVariableContext {
+            source: "Message\nλcode\n",
+            from: "Message\n".len(),
+            to: "Message\nλcode".len(),
+            path: None,
+            workspace: None,
+            language: Some("python"),
+        };
+        let requested = ["TM_SELECTED_TEXT", "TM_FILENAME", "TM_FILEPATH", "WORKSPACE_FOLDER", "LINE_COMMENT"]
+            .into_iter().map(str::to_string).collect();
+        let values = variables(&context, &snapshot(), &requested).unwrap();
+        assert_eq!(values["TM_SELECTED_TEXT"].as_deref(), Some("λcode"));
+        assert_eq!(values["LINE_COMMENT"].as_deref(), Some("#"));
+        for name in ["TM_FILENAME", "TM_FILEPATH", "WORKSPACE_FOLDER"] {
+            assert_eq!(values[name], None);
+        }
+    }
+
+    #[test]
     fn authored_unicode_selection_identity_clock_random_and_comments_are_one_snapshot() {
         let source = "first\r\nλvalue = '😀'\r\n";
         let from = source.find("value").unwrap();
@@ -850,7 +874,7 @@ mod tests {
             source,
             from,
             to,
-            path: Path::new("/owned/src/main.py"),
+            path: Some(Path::new("/owned/src/main.py")),
             workspace: Some(Path::new("/owned")),
             language: Some("python"),
         };
@@ -886,7 +910,7 @@ mod tests {
             source: "😀\r\n",
             from: 1,
             to: 1,
-            path: Path::new("a.json"),
+            path: Some(Path::new("a.json")),
             workspace: None,
             language: Some("json"),
         };
@@ -919,7 +943,7 @@ mod tests {
             source: "word",
             from: 0,
             to: 0,
-            path: Path::new("view.xml"),
+            path: Some(Path::new("view.xml")),
             workspace: None,
             language: Some("xml"),
         };

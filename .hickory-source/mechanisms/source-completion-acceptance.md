@@ -2721,6 +2721,7 @@ def main():
         rust_snippet = "--rust-snippet" in sys.argv
         rust_python = "--rust-python" in sys.argv
         draft_python = "--agent-draft-python" in sys.argv
+        draft_snippet = "--agent-draft-snippet" in sys.argv
         fence_python = "ordinary" if draft_python else next((kind for kind, flag in (
             ("ordinary", "--fence-python"), ("runnable", "--runnable-fence-python")
         ) if flag in sys.argv), None)
@@ -2771,7 +2772,18 @@ def main():
         installed_provider = None
         mac_providers = None
         events = None
-        if android_occurrences:
+        if draft_snippet:
+            source = "Example 🐝\n\n```python\ninv\n```\n\nAfter code"
+            routes = folder / "draft-snippet-routes.json"
+            routes.write_text(json.dumps({"python": {
+                "path": "0.py", "label": "invoke", "trigger": "", "line": 0, "character": 0,
+                "snippet": "${1:${TM_FILENAME:message}} = print($1)$0",
+            }}))
+            events = folder / "draft-snippet-provider.jsonl"
+            command = [sys.executable, str(ROOT / "scripts/controlled-action-provider.py"),
+                       "python", str(events), str(folder / "unused-gate"), str(routes)]
+            servers = {"python": {"command": command}}
+        elif android_occurrences:
             path = "shadowed.py"
             source = '''def outer():
     total = 0
@@ -2879,6 +2891,13 @@ book
             processes.append(vite)
             page = "/" if root_routed or root_entry else "/simple.html"
             driver=fixture.BrowserDriver(fixture.origin(vite)+page, navigate=not (members or rust_snippet or rust_python or fence_python or routed))
+            if draft_snippet:
+                receipt = driver.act("agent-draft-snippet", source=source)
+                assert not list(root.glob("*.py"))
+                observed = [json.loads(line) for line in events.read_text().splitlines()]
+                assert any(row.get("route_completion") == "python" and row["prefix"] == "inv" for row in observed), observed
+                print(json.dumps({"entry": driver.url, **receipt}, ensure_ascii=False))
+                return
             if routed:
                 routed_acceptance(driver, root, cases, events, rust=rust_routed)
                 return

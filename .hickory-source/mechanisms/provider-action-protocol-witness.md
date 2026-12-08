@@ -67,6 +67,9 @@ def routed_completion(params):
             "textEdit": {"range": {"start": {"line": line, "character": start}, "end": position},
                          "newText": label},
         }
+        if label == route["label"] and "snippet" in route:
+            item["insertTextFormat"] = 2
+            item["textEdit"]["newText"] = route["snippet"]
         if label in deferred:
             item["data"] = {"uri": uri, "label": label}
             issued_completions[(uri, label)] = item
