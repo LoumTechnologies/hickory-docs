@@ -5,7 +5,9 @@ For: Authors using an agent to change documents while retaining review control.
 
 A model snippet runs in Monty and can request `run_command` through the ordinary
 host tool protocol. In an open workspace folder, the Agent pane asks the user
-to authorize the exact arguments and resolved directory for each invocation.
+to authorize the exact arguments and resolved directory in the conversation.
+The user can decline, allow the invocation once, or allow repeats of the same
+arguments and directory for this conversation while the server is running.
 Document auto-accept does not authorize commands. The approved directory is
 both the working directory and the persistent write scope, including for child
 processes. A command can initialize Git in the actual folder.
@@ -20,7 +22,9 @@ confinement is unavailable. The command policy removes inherited environment
 variables, disables network access, and denies writes outside the approved
 folder except to private scratch space and the null device. In particular,
 a symlink to a file outside the grant does not make it writable. The session
-retains the command, canonical directory, exit status and bounded output, or
+shows the command and its progress while it runs. Each output stream is
+expandable and capped at 8 KiB. The conversation retains the canonical
+directory, exit status and bounded output, or
 the reason it was refused. Stop cancels a pending review or interrupts the
 command and cleans up its descendants. Writes already made may persist.
 
@@ -919,7 +923,7 @@ pub(super) const NAME: &str = "run_command";
 pub(super) fn schema() -> Value {
     json!({
         "name": NAME,
-        "description": "Request one sandboxed command in the open workspace folder. The user must approve the exact argv and writable directory every time. Writes persist in that directory. No network, user environment, or interactive input. Read the actual exit status and output.",
+        "description": "Request one sandboxed command in the open workspace folder. Permission is scoped to the exact argv and writable directory. Writes persist in that directory. No network, user environment, or interactive input. Read the actual exit status and output.",
         "inputSchema": {"type":"object","required":["argv"],"additionalProperties":false,"properties":{
             "argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128,"description":"Executable and arguments. For Git initialization use [\"git\",\"init\"]."},
             "cwd":{"type":"string","description":"Existing folder within the open workspace. Defaults to the workspace folder."}
@@ -934,7 +938,8 @@ pub(super) struct Request {
     cwd: Option<PathBuf>,
 }
 
-pub(super) struct Grant {
+#[derive(Clone)]
+pub(crate) struct Grant {
     pub cwd: PathBuf,
     identity: std::fs::Metadata,
 }
@@ -997,6 +1002,18 @@ impl Request {
 }
 
 impl Grant {
+    pub(crate) fn same_directory(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.cwd == other.cwd
+                && self.identity.ino() == other.identity.ino()
+                && self.identity.dev() == other.identity.dev()
+        }
+        #[cfg(not(unix))]
+        { let _ = other; false }
+    }
+
     #[cfg(unix)]
     fn validate(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -1083,6 +1100,11 @@ pub(super) fn result(details: Value, outcome: Value, ok: bool) -> Value {
 
 ### Launch and retain bounded evidence
 
+Drain both pipes independently while the process runs. Publish bounded snapshots
+at most four times a second and keep the last bytes on timeout. The trampoline
+marker stays internal, and each stream preserves byte boundaries until it is
+decoded for display.
+
 Use a fixed launcher handshake to distinguish sandbox startup failure from the command’s own exit. Drain both output pipes after reaching the capture limit so noisy commands can still finish. The drop guard runs when Stop drops the in-flight tool call.
 
 <storycode:copy id="command-run">
@@ -1096,12 +1118,15 @@ impl Backend {
         request: &Request,
         grant: &Grant,
         cancel: Option<&AtomicBool>,
+        mut report: impl FnMut(Value) + Send,
     ) -> Result<Value> {
         use std::os::unix::process::ExitStatusExt;
         let cwd = grant.cwd.clone();
         tokio::task::spawn_blocking(move || Grant::validate_contents(&cwd)).await??;
         grant.validate()?;
+        #[cfg(target_os = "macos")]
         let scratch = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
         let scratch = scratch.path().canonicalize()?;
         let tag = format!("com.hickorydocs.command.{}", hick_context_store::fresh_id());
         let mut command = match self {
@@ -1155,39 +1180,70 @@ impl Backend {
             .stderr
             .take()
             .context("Command stderr unavailable")?;
+        let stdout_buffer = std::sync::Mutex::new(Output::default());
+        let stderr_buffer = std::sync::Mutex::new(Output::default());
+        let marker = format!("{tag}\n");
+        let output = || {
+            let out = stdout_buffer.lock().unwrap();
+            let err = stderr_buffer.lock().unwrap();
+            let stdout = out.bytes.strip_prefix(marker.as_bytes()).unwrap_or_default();
+            json!({
+                "stdout": String::from_utf8_lossy(stdout),
+                "stderr": String::from_utf8_lossy(&err.bytes),
+                "stdout_truncated": out.truncated,
+                "stderr_truncated": err.truncated,
+            })
+        };
         let capture = tokio::time::timeout(Duration::from_secs(120), async {
-            tokio::try_join!(
-                async {
-                    let status = job.child.wait().await?;
-                    job.stop();
-                    Ok(status)
-                },
-                bounded(stdout),
-                bounded(stderr)
-            )
-        })
-        .await;
-        let (status, (stdout, stdout_truncated), (stderr, stderr_truncated)) = match capture {
+            let drain = async {
+                let (status, (), ()) = tokio::try_join!(
+                    async {
+                        let status = job.child.wait().await?;
+                        job.stop();
+                        Ok(status)
+                    },
+                    bounded(stdout, &stdout_buffer, OUTPUT_LIMIT + marker.len()),
+                    bounded(stderr, &stderr_buffer, OUTPUT_LIMIT),
+                )?;
+                Ok::<_, std::io::Error>(status)
+            };
+            tokio::pin!(drain);
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last = Value::Null;
+            loop {
+                tokio::select! {
+                    result = &mut drain => break result,
+                    _ = interval.tick() => {
+                        let next = output();
+                        if next != last {
+                            report(next.clone());
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }).await;
+        let mut outcome = output();
+        let status = match capture {
             Ok(value) => value?,
             Err(_) => {
                 job.stop();
-                return Ok(
-                    json!({"state":"timed_out","exit_status":null,"reason":"Command exceeded 120 seconds; inspect the folder for partial effects."}),
-                );
+                outcome["state"] = json!("timed_out");
+                outcome["reason"] = json!("Command exceeded 120 seconds. Inspect the folder for partial effects.");
+                return Ok(outcome);
             }
         };
-        let Some(stdout) = stdout.strip_prefix(&format!("{tag}\n")) else {
-            return Ok(json!({
-                "state":"refused","exit_status":null,
-                "reason":"The command sandbox failed before the command started",
-                "stderr":stderr,"stderr_truncated":stderr_truncated
-            }));
-        };
-        Ok(json!({
-            "state":"exited","exit_status":status.code(),"signal":status.signal(),
-            "success":status.success(),"stdout":stdout,"stderr":stderr,
-            "stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,
-        }))
+        if !stdout_buffer.lock().unwrap().bytes.starts_with(marker.as_bytes()) {
+            outcome["state"] = json!("refused");
+            outcome["reason"] = json!("The command sandbox failed before the command started");
+            return Ok(outcome);
+        }
+        outcome["state"] = json!("exited");
+        outcome["exit_status"] = json!(status.code());
+        outcome["signal"] = json!(status.signal());
+        outcome["success"] = json!(status.success());
+        Ok(outcome)
     }
 }
 
@@ -1198,23 +1254,33 @@ impl Backend {
         _request: &Request,
         _grant: &Grant,
         _cancel: Option<&AtomicBool>,
+        _report: impl FnMut(Value) + Send,
     ) -> Result<Value> {
         bail!("No supported command sandbox is available on this host")
     }
 }
 
-async fn bounded(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<(String, bool)> {
-    let mut output = Vec::new();
+#[derive(Default)]
+struct Output {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+async fn bounded(
+    mut pipe: impl AsyncRead + Unpin,
+    output: &std::sync::Mutex<Output>,
+    limit: usize,
+) -> std::io::Result<()> {
     let mut buffer = [0; 4096];
-    let mut truncated = false;
     loop {
         let count = pipe.read(&mut buffer).await?;
         if count == 0 {
-            return Ok((String::from_utf8_lossy(&output).into_owned(), truncated));
+            return Ok(());
         }
-        let keep = count.min(OUTPUT_LIMIT - output.len());
-        output.extend_from_slice(&buffer[..keep]);
-        truncated |= keep < count;
+        let mut output = output.lock().unwrap();
+        let keep = count.min(limit - output.bytes.len());
+        output.bytes.extend_from_slice(&buffer[..keep]);
+        output.truncated |= keep < count;
     }
 }
 
@@ -1260,6 +1326,12 @@ impl<'a> Receipt<'a> {
             session,
             details: Some(details),
         }
+    }
+
+    pub fn update(&mut self, output: Value) -> &Value {
+        let details = self.details.as_mut().expect("pending command");
+        details.as_object_mut().unwrap().extend(output.as_object().unwrap().clone());
+        details
     }
 
     pub fn finish(mut self, outcome: Value) -> Result<Value> {
@@ -1641,7 +1713,7 @@ mod tests {
             denied.to_str().unwrap(),
         ]);
         let grant = request.scope(&cwd).unwrap();
-        let receipt = backend.run(&request, &grant, None).await.unwrap();
+        let receipt = backend.run(&request, &grant, None, |_| {}).await.unwrap();
         assert_eq!(receipt["exit_status"], 37, "{receipt}");
         assert_eq!(std::fs::read_to_string(&denied).unwrap(), "protected");
         assert_eq!(
@@ -1682,7 +1754,7 @@ mod tests {
             "#,
         ]);
         let grant = request.scope(&cwd).unwrap();
-        let mut future = Box::pin(backend.run(&request, &grant, None));
+        let mut future = Box::pin(backend.run(&request, &grant, None, |_| {}));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
@@ -1704,6 +1776,14 @@ mod tests {
 
 <storycode:file path="crates/hickory-cli/src/python_agent/command.rs"><storycode:paste select="#command-scope"/><storycode:paste select="#command-run"/><storycode:paste select="#command-seatbelt"/><storycode:paste select="#command-bubblewrap"/><storycode:paste select="#command-environment"/><storycode:paste select="#command-witnesses"/></storycode:file>
 
-The [Agent pane route witness](../../../mechanisms/crates/hickory-cli/tests/serve_python_agent.rs.md#command-agent-pane-witness) covers approval and the retained Git result through the real worker.
+The [Agent pane route witness](../../../mechanisms/crates/hickory-cli/tests/serve_python_agent.rs.md#command-agent-pane-witness)
+ran through the real Linux worker. It covered decline, exact repeat approval,
+a different command requiring its own decision, stale preview rejection,
+live stdout, a nonzero exit with stderr, and reopening the result after engine
+restart. The [browser witness](../../../frontends/scripts/test-simple-browser.py.md)
+drove the conversation through permission, running and completion against
+scripted command states and kept the terminal disclosure open through exit.
+The Android client compiled. This run did not exercise the native Android or
+Apple command cards on a device.
 
 </storycode:doc>

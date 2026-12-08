@@ -445,6 +445,7 @@ pub async fn start_turn(
             last_message_at_ms: None,
             provider: format!("acp:{backend}"),
             model: client.model(),
+            commands: Vec::new(),
             usage: None,
             session,
         });

@@ -104,6 +104,8 @@ pub struct TurnRecord {
     /// folder. A continuation appends; an explicit fork starts a new
     /// file whose first turn retains its parent across files.
     pub session: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<Value>,
 }
 </storycode:copy>
 <a id="f-2ce16640df92-DocSelection"></a>
@@ -158,6 +160,10 @@ pub struct AgentHub {
 </storycode:copy>
 <a id="f-2ce16640df92-impl-AgentHub"></a>
 ### `impl-AgentHub`
+
+Rebuild command cards from the result events in each turn. Older result events
+use their recorded line as a display ID. Only a live queue can authorize a
+command, so reopening a conversation restores evidence without old buttons.
 
 <storycode:copy id="f-2ce16640df92-impl-AgentHub">
 impl AgentHub {
@@ -249,6 +255,15 @@ impl AgentHub {
                         output_tokens: u.output,
                     }),
                     session: rel.clone(),
+                    commands: t.steps.iter().filter_map(|step| {
+                        use hickory_agent::session_view::Step;
+                        let Step::Context { kind, text, session_line } = step else { return None };
+                        if kind != "python-command-result" { return None; }
+                        let mut record: Value = serde_json::from_str(text).ok()?;
+                        if !record.is_object() || !record["argv"].is_array() { return None; }
+                        if record["id"].is_null() { record["id"] = json!(format!("recorded-{session_line}")); }
+                        Some(record)
+                    }).collect(),
                 });
             }
         }
@@ -575,7 +590,7 @@ pub async fn save_assistant_branch(
     drop(record);
     pending.persist_noclobber(&path).map_err(|error| ApiError::conflict(format!("The branch record was not published: {error}. Keep your draft and refresh history.")))?;
     let last_message_at_ms = recorded_message_time(&path, &turn_id);
-    let turn = TurnRecord {backend: "python".into(), id: turn_id, parent_id: source.parent_id, parent_is_user: source.parent_is_user, prompt: source.prompt, title: None, answer: Some(body.answer), status: "ok".into(), error: None, created_at: now_rfc3339(), last_message_at_ms, provider: "human-edited".into(), model: "Edited answer".into(), usage: Some(Usage::default()),
+    let turn = TurnRecord {backend: "python".into(), id: turn_id, parent_id: source.parent_id, parent_is_user: source.parent_is_user, prompt: source.prompt, title: None, answer: Some(body.answer), status: "ok".into(), error: None, created_at: now_rfc3339(), last_message_at_ms, provider: "human-edited".into(), model: "Edited answer".into(), usage: Some(Usage::default()), commands: Vec::new(),
         session: path.strip_prefix(state.index.root()).unwrap_or(&path).display().to_string() };
     turns.push(turn.clone());
     Ok(Json(turn))
@@ -792,6 +807,7 @@ pub async fn start_turn(
             last_message_at_ms: None,
             provider: provider_name,
             model: model_name,
+            commands: Vec::new(),
             usage: None,
             session: session_rel.clone(),
         });
@@ -1579,7 +1595,7 @@ mod recorded_fence_debug_tests {
             prompt: "Prose 😀\r\n  ```python\r\n  value = 41\r\n  print(value + 1)\r\n  ```\r\n\r\n```python\r\nraise RuntimeError('wrong fence')\r\n```\r\n".into(),
             answer: Some("Answer\n\n~~~py\nvalue = 41\nprint(value + 1)\n~~~\n".into()),
             status: "ok".into(), error: None, created_at: String::new(), last_message_at_ms: None,
-            provider: String::new(), model: String::new(), usage: None, session: String::new(),
+            provider: String::new(), model: String::new(), usage: None, session: String::new(), commands: Vec::new(),
         }
     }
 
@@ -1866,6 +1882,13 @@ pub async fn list_turns(State(state): State<LocalState>, Path(id): Path<String>)
     }
     let mut turns = state.agent.snapshot(&id);
     for turn in &mut turns {
+        if turn.status != "running" {
+            for command in &mut turn.commands {
+                if matches!(command["state"].as_str(), Some("awaiting_approval" | "running")) {
+                    command["state"] = json!("interrupted");
+                }
+            }
+        }
         if turn.last_message_at_ms.is_none() {
             turn.last_message_at_ms = hickory_agent::session_view::message_timestamp_ms(&turn.created_at);
         }
@@ -1936,6 +1959,7 @@ mod tests {
             last_message_at_ms: None,
             provider: "anthropic".into(),
             model: "claude-sonnet-5".into(),
+            commands: Vec::new(),
             usage: None,
             session: String::new(),
         }

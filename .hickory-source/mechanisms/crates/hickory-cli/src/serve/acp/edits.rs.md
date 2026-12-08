@@ -62,7 +62,7 @@ pub struct Edits {
     pub mode: Mutex<Mode>,
     pub buffers: Mutex<Vec<EditorBuffer>>,
     changes: Mutex<Vec<Change>>,
-    replies: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    replies: Mutex<HashMap<String, oneshot::Sender<Result<bool, String>>>>,
     revised: Mutex<HashMap<String, String>>,
     refresh: Mutex<Option<(String, oneshot::Sender<Vec<EditorBuffer>>)>>,
 }
@@ -151,11 +151,14 @@ impl Edits {
         new_text: String,
         editor: bool,
     ) -> Result<String> {
-        self.submit_with_policy(name, path, old_text, new_text, editor, false)
-            .await
+        self.submit_with_policy(name, path, old_text, new_text, editor, false, None)
+            .await.map(|(id, _)| id)
     }
-    pub async fn submit_command(&self, cwd: &std::path::Path, preview: &str) -> Result<String> {
-        self.submit_review(COMMAND_REVIEW.into(), Some(cwd.display().to_string()), String::new(), preview.into()).await
+    pub async fn submit_command(&self, id: &str, cwd: &std::path::Path, preview: &str) -> Result<bool> {
+        self.submit_with_policy(
+            COMMAND_REVIEW.into(), Some(cwd.display().to_string()), String::new(),
+            preview.into(), false, true, Some(id),
+        ).await.map(|(_, always)| always)
     }
     /// Mandatory approval remains independent of a conversation's auto-accept policy.
     pub async fn submit_review(
@@ -165,8 +168,8 @@ impl Edits {
         old_text: String,
         new_text: String,
     ) -> Result<String> {
-        self.submit_with_policy(name, path, old_text, new_text, false, true)
-            .await
+        self.submit_with_policy(name, path, old_text, new_text, false, true, None)
+            .await.map(|(id, _)| id)
     }
     async fn submit_with_policy(
         &self,
@@ -176,9 +179,10 @@ impl Edits {
         new_text: String,
         editor: bool,
         force_review: bool,
-    ) -> Result<String> {
+        id: Option<&str>,
+    ) -> Result<(String, bool)> {
         let auto = !force_review && *self.mode.lock().unwrap() == Mode::AutoAccept;
-        let id = format!("{:016x}", super::super::rand_id());
+        let id = id.map(str::to_owned).unwrap_or_else(|| format!("{:016x}", super::super::rand_id()));
         let (tx, rx) = oneshot::channel();
         self.replies.lock().unwrap().insert(id.clone(), tx);
         let buffer_id = if editor { Some(name.clone()) } else { None };
@@ -211,30 +215,31 @@ impl Edits {
         if auto && !editor {
             self.resolve(&id, Ok(()))?;
         }
-        rx.await
-            .context("The edit was cancelled.")?
+        let always = rx.await
+            .context("The review was cancelled.")?
             .map_err(anyhow::Error::msg)?;
-        Ok(id)
+        Ok((id, always))
     }
     pub fn resolve(&self, id: &str, result: Result<(), String>) -> Result<()> {
-        self.resolve_matching(id, result, |_| true)
+        self.resolve_matching(id, result.map(|()| false), |_| true)
     }
     pub fn resolve_disk_review(
-        &self, id: &str, before: &str, after: &str, accepted: bool,
+        &self, id: &str, before: &str, after: &str, accepted: bool, always: bool,
     ) -> Result<()> {
         use sha2::{Digest, Sha256};
         self.resolve_matching(
             id,
-            if accepted { Ok(()) } else { Err("The user rejected the edit.".into()) },
+            if accepted { Ok(always) } else { Err("The user rejected the edit.".into()) },
             |change| {
-                !change.editor && change.status == "pending"
+                (!always || accepted && change.name == COMMAND_REVIEW)
+                    && !change.editor && change.status == "pending"
                     && format!("{:x}", Sha256::digest(change.old_text.as_bytes())) == before
                     && format!("{:x}", Sha256::digest(change.new_text.as_bytes())) == after
             },
         )
     }
     fn resolve_matching(
-        &self, id: &str, result: Result<(), String>, matches: impl FnOnce(&Change) -> bool,
+        &self, id: &str, result: Result<bool, String>, matches: impl FnOnce(&Change) -> bool,
     ) -> Result<()> {
         // Hold the same lock as revise until the reply is claimed, so a revision
         // made in another client cannot inherit an earlier preview's decision.
@@ -362,9 +367,9 @@ mod tests {
         let pending = edits.pending_disk_reviews();
         let id = pending["changes"][0]["id"].as_str().unwrap();
         edits.revise(id, "revised\n".into()).unwrap();
-        assert!(edits.resolve_disk_review(id, &digest("old\n"), &digest("new\n"), true).is_err());
+        assert!(edits.resolve_disk_review(id, &digest("old\n"), &digest("new\n"), true, false).is_err());
         assert!(futures::poll!(&mut result).is_pending());
-        edits.resolve_disk_review(id, &digest("old\n"), &digest("revised\n"), true).unwrap();
+        edits.resolve_disk_review(id, &digest("old\n"), &digest("revised\n"), true, false).unwrap();
         assert_eq!(result.await.unwrap(), id);
         assert!(edits.pending_disk_reviews()["changes"].as_array().unwrap().is_empty());
     }

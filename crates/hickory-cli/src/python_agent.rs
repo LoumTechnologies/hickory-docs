@@ -120,9 +120,10 @@ pub trait Review: Send {
     fn command_access(&self) -> bool {
         false
     }
-    async fn approve_command(&mut self, _cwd: &Path, _preview: &str) -> Result<bool> {
-        Ok(false)
+    async fn approve_command(&mut self, _details: &Value, _grant: &command::Grant, _preview: &str) -> Result<Option<&'static str>> {
+        Ok(None)
     }
+    fn publish_command(&self, _record: &Value) {}
     /// Explicit host promise: approval does not import ordinary editor/runtime context.
     fn private_prediction_safe(&self) -> bool {
         false
@@ -370,7 +371,7 @@ struct Host<'a> {
     usage: Usage,
     on_event: &'a mut (dyn FnMut(AgentEvent) + Send),
 }
-mod command;
+pub(crate) mod command;
 mod host;
 mod private;
 pub use private::Failure as PrivateFailure;

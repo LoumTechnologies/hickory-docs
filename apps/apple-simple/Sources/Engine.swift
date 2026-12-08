@@ -346,6 +346,44 @@ struct NativeStartupSource: Decodable {
 struct FileText: Decodable { var path: String; var content: String; var hash: String; var save_guard: String? = nil; var save_guard_reason: String? = nil }
 struct FileSaved: Decodable { var path: String; var hash: String; var save_guard: String? = nil }
 struct SavedDocument: Decodable { var path: String? = nil; var source: String; var updated_at: String?; var save_guard: String? = nil; var save_guard_reason: String? = nil }
+struct NativeAgentCommand: Decodable, Identifiable {
+    let id: String
+    let argv: [String]
+    let cwd: String
+    let state: String
+    let approval: String?
+    let exit_status: Int?
+    let signal: Int?
+    let reason: String?
+    let stdout: String?
+    let stderr: String?
+    let stdout_truncated: Bool?
+    let stderr_truncated: Bool?
+
+    var command: String {
+        argv.map { argument in
+            if !argument.isEmpty, argument.utf8.allSatisfy({
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || "_./:@%+=,-".utf8.contains($0)
+            }) { return argument }
+            return (try? JSONSerialization.data(withJSONObject: argument, options: [.fragmentsAllowed, .withoutEscapingSlashes]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? argument
+        }.joined(separator: " ")
+    }
+    var status: String {
+        if let exit_status { return "Exit code \(exit_status)" }
+        if let signal { return "Stopped by signal \(signal)" }
+        switch state {
+        case "running": return "Running…"
+        case "declined": return "Declined"
+        case "refused": return "Command refused"
+        case "timed_out": return "Timed out"
+        case "interrupted": return "Interrupted"
+        case "exited": return "Finished"
+        default: return "Outcome unavailable"
+        }
+    }
+}
+
 struct AgentTurn: Decodable, Identifiable {
     var id: String
     var prompt: String
@@ -361,6 +399,7 @@ struct AgentTurn: Decodable, Identifiable {
     var session: String? = nil
     var backend: String? = nil
     var usage: NativeAgentEvent.Usage? = nil
+    var commands: [NativeAgentCommand]? = nil
 
     var historyLabel: String {
         if let title, !title.isEmpty { return title }

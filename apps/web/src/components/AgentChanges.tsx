@@ -86,22 +86,16 @@ export function AgentChanges({ doc, state, running, apply, update, submitDecisio
     });
   }
   const invoke = useUiCommands(commands);
-  if (!state?.edits || (!state.edits.changes.length && !error)) return null;
+  const changes = state?.edits?.changes.filter(change => change.name !== "Run sandboxed command") ?? [];
+  if (!state?.edits || (!changes.length && !error)) return null;
   return <section className="agent-changes" aria-label="Conversation reviews">
-    {!submitDecision && state.edits.changes.some(c => c.status === "pending" && c.name !== "Run sandboxed command") && <label>
+    {!submitDecision && changes.some(c => c.status === "pending") && <label>
       <input type="checkbox" aria-label="Always approve document edits in this conversation" checked={state.edits.mode === "auto-accept"}
         onChange={e => void invoke(`${parent}:mode`, { mode: e.target.checked ? "auto-accept" : "review" })} />
       Always approve document edits in this conversation
     </label>}
     {error && <p role="alert">{error}</p>}
-    {state.edits.changes.map(change => change.name === "Run sandboxed command" ? <details key={change.id} open={change.status === "pending"}>
-      <summary>{change.name} · {change.status}</summary>
-      <pre>{change.newText}</pre>
-      {change.status === "pending" && <>
-        <button className="btn" onClick={() => void invoke(`${parent}:decision`, { id: change.id, accepted: false })}>Decline command</button>
-        <button className="btn" onClick={() => void invoke(`${parent}:decision`, { id: change.id, accepted: true })}>Run once</button>
-      </>}
-    </details> : <div key={change.id} className="agent-change-link">
+    {changes.map(change => <div key={change.id} className="agent-change-link">
       <span>{change.status === "pending" ? "Proposed change" : change.status === "applying" ? "Applying change" : `${change.status.charAt(0).toUpperCase()}${change.status.slice(1)} change`} · {change.path ?? change.name}</span>
       {change.status === "pending" && <DocumentReading id={`proposal:${doc}:${change.id}`} />}
       <button className="btn" onClick={() => void invoke(`${parent}:open`, { id: change.id })}>{change.status === "pending" ? "Review in document" : "View change"}</button>

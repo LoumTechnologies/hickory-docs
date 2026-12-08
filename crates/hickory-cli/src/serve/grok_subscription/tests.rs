@@ -89,6 +89,7 @@ fn selection_restores_only_latest_subscription_and_never_prices_it() {
         last_message_at_ms: None,
         provider: SELECTOR.into(),
         model: "claude-sonnet-5".into(),
+        commands: Vec::new(),
         usage: Some(Usage {
             input_tokens: 1000000,
             ..Default::default()

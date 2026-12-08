@@ -6,7 +6,23 @@ export interface AgentUsage {
   output_tokens: number;
 }
 
+export interface AgentCommand {
+  id: string;
+  argv: string[];
+  cwd: string;
+  state: string;
+  approval?: string;
+  exit_status?: number | null;
+  signal?: number;
+  reason?: string;
+  stdout?: string;
+  stderr?: string;
+  stdout_truncated?: boolean;
+  stderr_truncated?: boolean;
+}
+
 export interface AgentTurn {
+  commands?: AgentCommand[];
   backend?: string;
   id: string;
   parent_id: string | null;

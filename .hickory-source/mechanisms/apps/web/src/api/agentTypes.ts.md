@@ -29,7 +29,23 @@ export interface AgentUsage {
 ### `AgentTurn`
 
 <storycode:copy id="f-1689be10ab92-AgentTurn">
+export interface AgentCommand {
+  id: string;
+  argv: string[];
+  cwd: string;
+  state: string;
+  approval?: string;
+  exit_status?: number | null;
+  signal?: number;
+  reason?: string;
+  stdout?: string;
+  stderr?: string;
+  stdout_truncated?: boolean;
+  stderr_truncated?: boolean;
+}
+
 export interface AgentTurn {
+  commands?: AgentCommand[];
   backend?: string;
   id: string;
   parent_id: string | null;

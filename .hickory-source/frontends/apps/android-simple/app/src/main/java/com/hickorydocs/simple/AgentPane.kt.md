@@ -28,12 +28,17 @@ package com.hickorydocs.simple
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -742,6 +747,10 @@ after the message and settings beneath the composer, so split panes stay clear.
 
 Branch copies are composer drafts, never editable recorded cards. An assistant-answer save creates an immutable human-edited branch with a request ID and original-source hash; it performs no inference. Tool inputs/results retain raw payloads and display formatted JSON on expansion. Conversation reuse and activity indicators are independent of file identity.
 
+Compose keeps each command card keyed to the host invocation. Its decision
+buttons require the current turn and the matching live preview. The disclosure
+can show output as it arrives and stays usable after the turn completes.
+
 <ui:copy id="simple-android-agent-pane">
 @Composable internal fun ObserveSimpleAgent(workspace: Workspace) {
     val engine = workspace.engine
@@ -779,7 +788,7 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                         val state = engine.request("GET", "/api/docs/workspace/agent/python")
                         val capture = state.optJSONObject("edits")?.opt("captureRequest") as? String
                         val changes = state.optJSONObject("edits")?.optJSONArray("changes")
-                        session.pendingCommand = if (state.opt("turn") == active.id && own == active.id && changes != null) {
+                        session.pendingCommand = if (isActive && workspace.engine === engine && mutation == session.mutation && state.opt("turn") == active.id && changes != null) {
                             (0 until changes.length()).asSequence().mapNotNull { changes.optJSONObject(it) }
                                 .firstOrNull { it.optString("status") == "pending" && it.optString("name") == "Run sandboxed command" }
                                 ?.let { PendingAgentCommand(active.id, it.getString("id"), it.getString("newText")) }
@@ -807,47 +816,114 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
     }
 }
 
-@Composable fun AgentPane(engine: Engine?, session: AgentSession, workspace: Workspace) {
-    val scope = workspace.viewModelScope
-    var commandReview by remember(engine, session) { mutableStateOf<PendingAgentCommand?>(null) }
-    var commandDecisionBusy by remember(engine, session) { mutableStateOf(false) }
-    commandReview?.let { review ->
-        fun current() = engine != null && workspace.engine === engine && !session.stopPending &&
-            session.tip == review.turn && session.pendingCommand == review
-        fun decide(accepted: Boolean) {
-            if (!current() || commandDecisionBusy || engine == null) return
-            commandDecisionBusy = true
-            scope.launch {
-                try {
-                    engine.request("POST", "/api/docs/workspace/agent/python/review-exact",
-                        JSONObject().put("turn", review.turn).put("id", review.id).put("accepted", accepted)
-                            .put("before", debugHash("")).put("after", debugHash(review.preview)))
-                    if (current()) session.pendingCommand = null
-                    if (commandReview == review) commandReview = null
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { if (current()) session.error = "Could not submit command decision: ${failure.message}" }
-                finally { commandDecisionBusy = false }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable private fun AgentCommandCard(
+    record: AgentCommand,
+    canDecide: Boolean,
+    modifier: Modifier = Modifier,
+    decide: suspend (Boolean, Boolean) -> Boolean,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var arguments by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
+    var submitted by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val waiting = record.state == "awaiting_approval"
+    fun submit(accepted: Boolean, always: Boolean) {
+        if (!canDecide || submitting || submitted) return
+        submitting = true
+        scope.launch {
+            try { submitted = decide(accepted, always) }
+            finally { submitting = false }
+        }
+    }
+    OutlinedCard(modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(
+        1.dp, if (waiting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+    )) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (waiting) Text(if (submitted) "Decision submitted" else "Your approval is needed",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            SelectionContainer { Text(record.command, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace) }
+            if (waiting) {
+                Text("Working directory and write access", style = MaterialTheme.typography.labelMedium)
+                SelectionContainer { Text(record.cwd) }
+                Text("Network access is disabled. Always approve applies to these exact arguments and folder in this conversation while the server is running.",
+                    style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { arguments = !arguments }) { Text(if (arguments) "Hide exact arguments" else "Exact arguments") }
+                if (arguments) SelectionContainer { Text(JSONArray(record.argv).toString(2)) }
+                val enabled = canDecide && !submitting && !submitted
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(onClick = { submit(true, false) }, enabled = enabled) { Text("Run once") }
+                    OutlinedButton(onClick = { submit(false, false) }, enabled = enabled) { Text("Decline") }
+                    OutlinedButton(onClick = { submit(true, true) }, enabled = enabled) { Text("Always approve") }
+                }
+            } else {
+                Text(record.label, style = MaterialTheme.typography.labelMedium)
+                if (record.state == "running") LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = "Command running" })
+                record.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide terminal output" else "Terminal output") }
+                if (expanded) {
+                    Text("Working directory", style = MaterialTheme.typography.labelMedium)
+                    SelectionContainer { Text(record.cwd) }
+                    if (record.approval == "remembered") Text("Used your approval for this command in this conversation.")
+                    listOf("Standard output" to record.stdout, "Standard error" to record.stderr).forEach { (label, output) ->
+                        if (!output.isNullOrEmpty()) {
+                            Text(label, style = MaterialTheme.typography.labelMedium)
+                            SelectionContainer {
+                                Text(output, Modifier.heightIn(max = 192.dp).verticalScroll(rememberScrollState()),
+                                    fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                            }
+                        }
+                    }
+                    if (record.truncated) Text("Output was limited to 8 KiB per stream.")
+                    if (record.stdout.isNullOrEmpty() && record.stderr.isNullOrEmpty())
+                        Text(if (record.state == "running") "Waiting for output…" else "No output recorded.")
+                }
             }
         }
-        AlertDialog(
-            onDismissRequest = { commandReview = null },
-            title = { Text("Run sandboxed command") },
-            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-                SelectionContainer { Text(review.preview) }
-                if (!current()) Text("This command request has ended.")
-            } },
-            confirmButton = { TextButton(onClick = { decide(true) }, enabled = current() && !commandDecisionBusy) { Text("Run once") } },
-            dismissButton = { TextButton(onClick = { if (current()) decide(false) else commandReview = null }, enabled = !commandDecisionBusy) { Text(if (current()) "Decline command" else "Close") } },
-        )
+    }
+}
+
+@Composable fun AgentPane(engine: Engine?, session: AgentSession, workspace: Workspace) {
+    val scope = workspace.viewModelScope
+    var commandDecisionBusy by remember(engine, session) { mutableStateOf(false) }
+    fun current(review: PendingAgentCommand) = engine != null && workspace.engine === engine &&
+        !session.stopPending && session.tip == review.turn && session.pendingCommand == review &&
+        session.turns.any { it.id == review.turn && it.status == "running" }
+    suspend fun decide(review: PendingAgentCommand, accepted: Boolean, always: Boolean): Boolean {
+        if (!current(review) || commandDecisionBusy || engine == null) return false
+        commandDecisionBusy = true
+        session.mutation++
+        try {
+            val response = engine.request("POST", "/api/docs/workspace/agent/python/review-exact",
+                JSONObject().put("turn", review.turn).put("id", review.id).put("accepted", accepted).put("always", always)
+                    .put("before", debugHash("")).put("after", debugHash(review.preview)))
+            if (!response.optBoolean("received")) return false
+            if (current(review)) session.pendingCommand = null
+            return true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (current(review)) session.error = "Could not submit command decision: ${failure.message}"
+            return false
+        } finally {
+            commandDecisionBusy = false
+            session.mutation++
+        }
     }
     val running = if (session.branchEdit?.user == false) session.sending else session.running
+    val transcript = session.transcript
+    val list = rememberLazyListState()
+    val approvalPosition = remember(session) { BringIntoViewRequester() }
+    val pending = session.pendingCommand?.takeIf { current(it) }
     Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (session.transcript.isEmpty()) item {
                 Text("What shall we work on?", style = MaterialTheme.typography.titleLarge)
                 Text("Write a literate document below. Code and explanations belong together.")
             }
-            items(session.transcript, key = { it.first.id }) { (turn, userOnly) -> Column {
+            items(transcript, key = { it.first.id }) { (turn, userOnly) -> Column {
                 Text("You", style = MaterialTheme.typography.labelMedium)
                 Box(Modifier.fillMaxWidth().padding(start = 24.dp)) {
                     Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
@@ -859,10 +935,18 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                 if (!userOnly) {
                 val activity = session.activity[turn.id]
                 Text(turn.model?.let { "Agent · $it" } ?: "Agent", style = MaterialTheme.typography.labelMedium)
-                if (activity != null && activity.tools.isNotEmpty()) {
+                turn.commands.forEach { record -> key(record.id) {
+                    val preview = session.pendingCommand?.takeIf { it.id == record.id && it.turn == turn.id && current(it) }
+                    AgentCommandCard(record, preview != null && !commandDecisionBusy,
+                        if (preview != null) Modifier.bringIntoViewRequester(approvalPosition) else Modifier) { accepted, always ->
+                        preview != null && decide(preview, accepted, always)
+                    }
+                } }
+                val tools = activity?.tools.orEmpty().filter { it.name != "run_command" || turn.commands.isEmpty() }
+                if (tools.isNotEmpty()) {
                     var expanded by remember { mutableStateOf(false) }
-                    TextButton(onClick = { expanded = !expanded }) { Text("Tool calls (${activity.tools.size})") }
-                    if (expanded) activity.tools.forEach { tool ->
+                    TextButton(onClick = { expanded = !expanded }) { Text("Tool calls (${tools.size})") }
+                    if (expanded) tools.forEach { tool ->
                         var detail by remember { mutableStateOf(false) }
                         TextButton(onClick = { detail = !detail }) {
                             Text(tool.name + " · " + when (tool.ok) {
@@ -877,12 +961,9 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                         }
                     }
                 }
-                if (turn.status == "running") Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (turn.status == "running" && (session.stopPending || turn.commands.none { it.state == "awaiting_approval" || it.state == "running" })) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                     Text(if (session.stopPending) "Stopping…" else activity?.phase ?: "Starting…", fontSize = 12.sp)
-                }
-                session.pendingCommand?.takeIf { it.turn == turn.id && session.tip == turn.id }?.let { pending ->
-                    TextButton(onClick = { commandReview = pending }, enabled = !session.stopPending) { Text("Review command") }
                 }
                 val answer = turn.answer ?: turn.error ?: activity?.answer
                 if (answer != null) {
@@ -959,6 +1040,13 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
         }
         PaneStatusBar {
             AgentStatus(session, engine, Modifier.weight(1f))
+            if (pending != null) PaneStatusAction("Approval needed", "Jump to command approval") {
+                val index = transcript.indexOfFirst { it.first.id == pending.turn && !it.second }
+                if (index >= 0) scope.launch {
+                    if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+                    approvalPosition.bringIntoView()
+                }
+            }
             PaneStatusAction("✎", "New conversation") { workspace.openConversation() }
         }
     }

@@ -35,6 +35,14 @@ reported usage for that ancestry. Enter sends and Shift+Enter adds a newline.
 While composing text with an input method, Enter stays with the input method.
 Ordinary response Markdown needs no document wrapper or empty project element.
 
+When a sandboxed command needs approval, the turn shows a permission card with
+the command, the directory it can modify, and the available decisions. Once it
+starts, the command card shows indeterminate progress. Its terminal disclosure
+shows bounded standard output and standard error as they arrive. Completed
+commands retain their output and exit status with the turn. The host supplies
+this record independently of the agent's summary, which can explain what
+changed in the workspace.
+
 Hickory Python uses the selected model to summarize the first user message
 of a new conversation in a short title. Tabs and history show that title
 when available. Title generation runs independently of the conversation and

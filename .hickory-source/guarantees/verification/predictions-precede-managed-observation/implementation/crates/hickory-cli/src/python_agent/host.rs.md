@@ -116,27 +116,33 @@ impl Host<'_> {
         ensure!(self.review.command_access(), "Open a workspace folder in the Agent pane to request command access");
         let request: command::Request = serde_json::from_value(args.clone())?;
         let grant = request.scope(&self.config.root)?;
-        let details = request.details(&grant);
+        let mut details = request.details(&grant);
+        details["id"] = json!(hick_context_store::fresh_id());
+        details["state"] = json!("awaiting_approval");
         metadata(&self.session, "python-command-request", &details)?;
-        let receipt = command::Receipt::new(&self.session, details);
-        let backend = match command::Backend::select(hickory_executor_sandbox::policy::Sandbox::detect()) {
-            Ok(backend) => backend,
-            Err(error) => return receipt.refused(&error),
-        };
-        let approved = self.review.approve_command(&grant.cwd, &request.preview(&grant)).await;
-        match approved {
-            Ok(true) => {}
-            Ok(false) => return receipt.refused(&anyhow::anyhow!("The user declined command access")),
-            Err(error) => return receipt.refused(&error),
-        }
-        let mut approved = request.details(&grant);
-        approved["approved"] = json!(true);
-        metadata(&self.session, "python-command-approval", &approved)?;
-        crate::engine::require_ordinary_agent_context_at(&self.config.root).await?;
-        match backend.run(&request, &grant, self.cancel).await {
+        let mut receipt = command::Receipt::new(&self.session, details.clone());
+        let result = async {
+            let backend = command::Backend::select(hickory_executor_sandbox::policy::Sandbox::detect())?;
+            self.review.publish_command(&details);
+            let Some(approval) = self.review.approve_command(&details, &grant, &request.preview(&grant)).await? else {
+                return Ok(json!({"state":"declined","reason":"The user declined command access"}));
+            };
+            let running = receipt.update(json!({"state":"running","approval":approval}));
+            metadata(&self.session, "python-command-approval", running)?;
+            crate::engine::require_ordinary_agent_context_at(&self.config.root).await?;
+            self.review.publish_command(running);
+            let review = &mut *self.review;
+            let receipt = &mut receipt;
+            backend.run(&request, &grant, self.cancel, move |output| {
+                review.publish_command(receipt.update(output));
+            }).await
+        }.await;
+        let result = match result {
             Ok(outcome) => receipt.finish(outcome),
             Err(error) => receipt.refused(&error),
-        }
+        }?;
+        self.review.publish_command(&result["structuredContent"]);
+        Ok(result)
     }
 
     async fn tool(&mut self, params: &Value) -> Result<Value> {

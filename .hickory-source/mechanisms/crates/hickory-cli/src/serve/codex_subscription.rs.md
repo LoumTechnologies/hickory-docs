@@ -673,6 +673,7 @@ mod tests {
             last_message_at_ms: None,
             provider: SELECTOR.into(),
             model: "claude-sonnet-5".into(),
+            commands: Vec::new(),
             usage: Some(Usage {
                 input_tokens: 1_000_000,
                 ..Default::default()

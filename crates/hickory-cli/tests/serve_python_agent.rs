@@ -1312,7 +1312,9 @@ async fn sandboxed_command_git_init_requires_its_own_agent_pane_grant() {
     app.state.agent.set_llm_override(Model::new([
         json!({"python":"print(tool('run_command', {'argv':['git','init']}))"}),
         json!({"python":"print(tool('run_command', {'argv':['git','init']}))"}),
-        json!({"done":"The second command completed."}),
+        json!({"python":"print(tool('run_command', {'argv':['git','init']}))"}),
+        json!({"python":"print(tool('run_command', {'argv':['sh','-c','echo live; sleep 2; echo diagnostic >&2; exit 7']}))"}),
+        json!({"done":"Git was initialized. The diagnostic command exited with code 7."}),
     ]));
     let id = app.send("Initialize Git in this folder", None).await;
     let first = app.pending().await;
@@ -1354,15 +1356,57 @@ async fn sandboxed_command_git_init_requires_its_own_agent_pane_grant() {
             "POST",
             &app.route("/python/review-exact"),
             json!({
-                "turn":id, "id":second["id"],"accepted":true,
+                "turn":id, "id":second["id"],"accepted":true,"always":true,
                 "before":digest(""),"after":digest(second["newText"].as_str().unwrap()),
             }),
         )
         .await;
     assert_eq!(status, 200, "{body}");
+    let different = app.pending().await;
+    assert_ne!(different["id"], second["id"]);
+    let (_, listing) = app.request("GET", &app.route("/turns"), Value::Null).await;
+    let records = listing["turns"][0]["commands"].as_array().unwrap();
+    assert_eq!(records[0]["state"], "declined");
+    assert_eq!(records[1]["approval"], "always");
+    assert_eq!(records[2]["approval"], "remembered");
+    assert_eq!(records[3]["id"], different["id"]);
+    assert_eq!(records[3]["state"], "awaiting_approval");
+    let review = app.route("/python/review-exact");
+    let different_decision = json!({
+        "turn":id, "id":different["id"], "accepted":true,
+        "before":digest(""), "after":digest(different["newText"].as_str().unwrap()),
+    });
+    let mut stale = different_decision.clone();
+    stale["after"] = json!(digest("different preview"));
+    assert_eq!(app.request("POST", &review, stale).await.0, 409);
+    assert_eq!(app.request("POST", &review, different_decision.clone()).await.0, 200);
+    assert_eq!(app.request("POST", &review, different_decision).await.0, 409);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, listing) = app.request("GET", &app.route("/turns"), Value::Null).await;
+            let record = &listing["turns"][0]["commands"][3];
+            if record["state"] == "running" && record["stdout"] == "live\n" { break; }
+            assert_ne!(record["state"], "exited", "Expected output before exit");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("live output must become visible");
     let turn = app.wait(&id).await;
     assert_eq!(turn["status"], "ok", "{turn}");
+    assert_eq!(turn["commands"][3]["exit_status"], 7);
+    assert_eq!(turn["commands"][3]["stdout"], "live\n");
+    assert_eq!(turn["commands"][3]["stderr"], "diagnostic\n");
     assert!(app.root.join(".git/HEAD").is_file());
+    let rebuilt = prepare(ServeOptions {
+        target: app.root.clone(), port: 0, params: vec![], executor: ExecutorChoice::Local,
+        key_store_path: Some(app.root.join("keys.json")), ui_settings_path: Some(app.root.join("ui.json")),
+    }).await.unwrap();
+    let listing = hickory_cli::serve::agent::list_turns(
+        axum::extract::State(rebuilt.state), axum::extract::Path(app.doc.clone()),
+    ).await.0;
+    let retained = &listing["turns"][0]["commands"][3];
+    assert_eq!(retained["exit_status"], 7);
+    assert_eq!(retained["stdout"], "live\n");
+    assert_eq!(retained["stderr"], "diagnostic\n");
     let source = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
     assert!(
         source.contains("python-command-result") && source.contains(cwd),

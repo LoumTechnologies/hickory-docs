@@ -936,6 +936,7 @@ mod recorded_declared_patch_tests {
             provider: String::new(),
             model: String::new(),
             usage: None,
+            commands: Vec::new(),
             session: session_address.into(),
         };
         state

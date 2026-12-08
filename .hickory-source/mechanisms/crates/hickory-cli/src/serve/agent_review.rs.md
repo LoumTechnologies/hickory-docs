@@ -25,6 +25,8 @@ pub struct ReviewQueue {
     pub edits: Arc<Edits>,
     pub context: Arc<Mutex<crate::context_updates::Inbox>>,
     pub session: Mutex<Option<std::path::PathBuf>>,
+    // Cleared when this queue changes conversations. Never reconstructed from a transcript.
+    pub command_grants: Mutex<Vec<(serde_json::Value, crate::python_agent::command::Grant)>>,
 }
 
 </storycode:copy>

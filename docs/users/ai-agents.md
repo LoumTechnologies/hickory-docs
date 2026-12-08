@@ -42,18 +42,21 @@ does not disable this confinement. Hosted Windows support remains unavailable.
 ### Run a command in an open folder
 
 Open the real folder in Hickory, choose **Hickory Python** in the Agent pane, and
-ask it to initialize Git. Open **Run sandboxed command** in the review. It shows
-the exact arguments, the resolved working directory, and the folder the command
-can modify. Approve once to run it. Declining leaves the folder untouched.
-Automatic document-edit approval is independent of command permission.
+ask it to initialize Git. When the agent needs permission, a card in the
+conversation shows the command and the folder it can modify. Choose **Run once**,
+**Decline**, or **Always approve**. Always approve covers repeats with the same
+arguments and folder in the active conversation while the server is running.
+Document-edit approval is independent of command permission.
 
 An approved `git init` creates `.git/` in that directory. Commands can use other
 executables available inside the sandbox, with the same folder scope. The host
 clears inherited environment variables, supplies an empty temporary home, and
 blocks network access and writes through symlinks to locations outside the grant.
 A supported macOS Seatbelt or Linux Bubblewrap sandbox is required on the
-workspace host. The session records the command, directory, exit status, and
-bounded output. **Stop** interrupts a running command. Check the folder for
+workspace host. Watch the progress bar or expand **Terminal output** to follow
+standard output and standard error while the command runs. The command and its
+exit code stay in the conversation after it finishes, with up to 8 KiB per
+output stream. **Stop** interrupts a running command. Check the folder for
 changes made before it stopped.
 
 In an attached application window, Python and ACP agents can also discover

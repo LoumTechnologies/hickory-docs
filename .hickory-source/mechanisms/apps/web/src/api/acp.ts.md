@@ -71,6 +71,7 @@ export interface AgentChange {
 <storycode:copy id="f-ee3a13259742-AcpState">
 export interface AcpState {
   edits?: { captureRequest?: string | null; mode: "review" | "auto-accept"; changes: AgentChange[] };
+  turn?: string | null;
   backend: string; ready: boolean; canRewind?: boolean; session?: string; error?: string | null;
   authMethods?: { id: string; name: string; description?: string; type?: string }[];
   configOptions?: ConfigOption[];

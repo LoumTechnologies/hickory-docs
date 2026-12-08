@@ -121,11 +121,12 @@ function DictationButton({ disabled, onText, onActive, cancelRef }: { cancelRef?
     <span role="status" aria-label="Dictation status" title={status} style={{ position: "absolute", bottom: "calc(100% + 4px)", left: 0, width: "min(360px, 70vw)", maxHeight: 96, overflow: "auto", zIndex: 10, padding: status ? "4px 6px" : 0, background: "var(--bg-raised)", color: "var(--fg)", boxShadow: status ? "var(--shadow)" : undefined }}>{status}</span></span>;
 }
 
-export function ConversationEditor({ conversationId, dictationScope = "response", onDictatingChange, cancelDictation, hasAttachments = false, onFiles, composerTools, branch, path, running, stream, reasoning, draft, onDraft, onSend, canSend, sendDisabledReason, sending = false, stamp, showCollapsedLineage = false, renderFinal, reviewRecordedPatch }: {
+export function ConversationEditor({ conversationId, dictationScope = "response", onDictatingChange, cancelDictation, hasAttachments = false, onFiles, composerTools, branch, path, running, stream, reasoning, draft, onDraft, onSend, canSend, sendDisabledReason, sending = false, stamp, showCollapsedLineage = false, renderFinal, renderCommands, reviewRecordedPatch }: {
   conversationId?: string;
   reviewRecordedPatch?: ReviewRecordedPatch;
   cancelDictation?: { current: (() => void) | null }; dictationScope?: string; onDictatingChange?: (active: boolean) => void;
   renderFinal?: (turn: AgentTurn) => ReactNode;
+  renderCommands?: (turn: AgentTurn) => ReactNode;
   hasAttachments?: boolean; onFiles?: (files: File[]) => void; composerTools?: ReactNode;
   branch: AgentTurn[]; path: string | null; running: string | null; stream: string; reasoning: string;
   draft: string; onDraft: (draft: string) => void; onSend: () => void; canSend: boolean; sendDisabledReason?: string; sending?: boolean; stamp: string; showCollapsedLineage?: boolean;
@@ -219,6 +220,7 @@ export function ConversationEditor({ conversationId, dictationScope = "response"
             <summary>{running === turn.id ? "Thinking…" : "Reasoning"}</summary>{message}
           </details> : message;
         })}
+        {renderCommands?.(turn)}
         {turn.status === "ok" && renderFinal && <section className="conversation-card conversation-card--final" aria-label="Final construction">
           <details className="conversation-review"><summary>Review project changes</summary>{renderFinal(turn)}</details>
         </section>}

@@ -39,9 +39,27 @@ import java.net.URLEncoder
 data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false, val projectMembers: Boolean = false, val projectProfile: Boolean = false)
 data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
+data class AgentCommand(
+    val id: String, val argv: List<String>, val cwd: String, val state: String, val approval: String?,
+    val exit: Int?, val signal: Int?, val reason: String?, val stdout: String?, val stderr: String?, val truncated: Boolean,
+) {
+    val command: String get() = argv.joinToString(" ") {
+        if (it.matches(Regex("[a-zA-Z0-9_./:@%+=,-]+"))) it else JSONObject.quote(it)
+    }
+    val label: String get() = exit?.let { "Exit code $it" } ?: signal?.let { "Stopped by signal $it" } ?: when (state) {
+        "running" -> "Running…"
+        "declined" -> "Declined"
+        "refused" -> "Command refused"
+        "timed_out" -> "Timed out"
+        "interrupted" -> "Interrupted"
+        "exited" -> "Finished"
+        else -> "Outcome unavailable"
+    }
+}
+
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
     val parentID: String? = null, val parentIsUser: Boolean = false, val session: String? = null, val backend: String? = null,
-    val tokens: Long? = null, val lastMessageAtMs: Long? = null, val title: String? = null) {
+    val tokens: Long? = null, val lastMessageAtMs: Long? = null, val title: String? = null, val commands: List<AgentCommand> = emptyList()) {
     val historyLabel: String get() {
         if (!title.isNullOrBlank()) return title
         val line = prompt.trim().lineSequence().first().trimEnd().ifEmpty { "Conversation" }
@@ -53,7 +71,18 @@ internal fun decodedAgentTurn(it: JSONObject): AgentTurn = AgentTurn(it.getStrin
                 it.optional("parent_id"), it.optBoolean("parent_is_user"), it.optional("session"), it.optional("backend"), it.optJSONObject("usage")?.let { usage -> listOf("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens").sumOf { key -> usage.optLong(key) } },
                 if (it.isNull("last_message_at_ms")) {
                     it.optional("created_at")?.let { value -> runCatching { java.time.OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrNull() }
-                } else it.getLong("last_message_at_ms"), it.optional("title"))
+                } else it.getLong("last_message_at_ms"), it.optional("title"),
+                it.optJSONArray("commands")?.let { rows ->
+                    (0 until rows.length()).map { index ->
+                        val row = rows.getJSONObject(index)
+                        val argv = row.getJSONArray("argv")
+                        AgentCommand(row.getString("id"), (0 until argv.length()).map(argv::getString),
+                            row.getString("cwd"), row.getString("state"), row.optional("approval"),
+                            row.optional("exit_status")?.toIntOrNull(), row.optional("signal")?.toIntOrNull(),
+                            row.optional("reason"), row.optional("stdout"), row.optional("stderr"),
+                            row.optBoolean("stdout_truncated") || row.optBoolean("stderr_truncated"))
+                    }
+                }.orEmpty())
 data class AgentTotals(val tokens: Long, val usd: Double?)
 private fun JSONObject.optional(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }

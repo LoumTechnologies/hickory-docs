@@ -5211,6 +5211,64 @@ try {
           value = { source: completed, caret: caret + 5, sends };
           break;
         }
+        case "agent-command-cards": {
+          const id = "command-turn";
+          const command = { id: "host-command", argv: ["git", "init"], cwd: "/fixture", state: "awaiting_approval" };
+          const preview = { id: command.id, name: "Run sandboxed command", path: command.cwd, editor: false,
+            status: "pending", oldText: "", newText: 'Command arguments\n["git","init"]' };
+          let turn;
+          const decisions = [];
+          await page.route("**/api/docs/workspace/agent", route => {
+            const { prompt } = route.request().postDataJSON();
+            turn = { id, prompt, answer: null, parent_id: null, status: "running", backend: "python",
+              created_at: "", error: null, provider: "codex-subscription", model: "fixture", usage: null, commands: [command] };
+            return route.fulfill({ status: 202, json: { session_id: id } });
+          });
+          await page.route("**/api/docs/workspace/agent/turns", route => route.fulfill({ json: {
+            turns: turn ? [turn] : [], backend: "python", model: "fixture", provider: "codex-subscription",
+            totals: { usd: null, input: 0, output: 0, cache_read: 0, cache_write: 0 },
+          } }));
+          await page.route("**/api/docs/workspace/agent/python?view=pending", route => route.fulfill({ json: {
+            turn: id, edits: { changes: command.state === "awaiting_approval" ? [preview] : [] },
+          } }));
+          await page.route("**/api/docs/workspace/agent/python/review-exact", route => {
+            decisions.push(route.request().postDataJSON());
+            command.state = "running";
+            command.stdout = "Initialized empty Git repository\n";
+            return route.fulfill({ json: { received: true } });
+          });
+          await menu("View", "Agent");
+          await editor("conversation/draft.md").fill("Initialize Git");
+          await page.getByRole("button", { name: "Send", exact: true }).click();
+
+          const conversation = page.getByRole("log", { name: "Conversation" });
+          const permission = conversation.getByRole("region", { name: "Command requires approval" });
+          await expect(permission).toContainText("Your approval is needed");
+          await expect(permission).toContainText("git init");
+          await expect(permission).toContainText("/fixture");
+          await expect(permission.getByRole("button", { name: "Run once" })).toBeEnabled();
+          await expect(permission.getByRole("button", { name: "Decline" })).toBeEnabled();
+          await expect(page.getByRole("dialog", { name: /approval/i })).toHaveCount(0);
+          await permission.getByRole("button", { name: "Always approve" }).click();
+
+          const activity = conversation.getByRole("region", { name: "Command activity" });
+          await expect(activity.getByRole("progressbar", { name: "Command running" })).toBeVisible();
+          await expect(activity.getByText("Initialized empty Git repository")).toBeHidden();
+          await activity.getByText("Terminal output", { exact: true }).click();
+          await expect(activity.getByText("Initialized empty Git repository")).toBeVisible();
+          expect(decisions).toHaveLength(1);
+          expect(decisions[0]).toMatchObject({ turn: id, id: command.id, accepted: true, always: true });
+          command.state = "exited";
+          command.exit_status = 0;
+          command.stderr = "Diagnostic line\n";
+          turn.status = "ok";
+          turn.answer = "# Git initialized";
+          await expect(activity).toContainText("Exit code 0");
+          await expect(activity.getByText("Diagnostic line")).toBeVisible();
+          await expect(activity.getByRole("progressbar")).toHaveCount(0);
+          await expect(editor("conversation/command-turn-agent.md")).toContainText("Git initialized");
+          break;
+        }
         case "agent-documents": {
           const source = editor("source.md");
           await source.press("Home");

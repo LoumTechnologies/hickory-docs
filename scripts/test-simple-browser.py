@@ -2297,6 +2297,9 @@ raise RuntimeError('wrong assistant fence')
                 receipt = driver.act("agent-draft-enter")
                 assert receipt["sends"] == 1 and "\nif True:\n    \n" in receipt["source"], receipt
                 print(json.dumps(receipt))
+            elif "--command-conversation-only" in sys.argv:
+                driver.act("agent-command-cards")
+                print("Browser: inline command approval, live output, exit status and retained disclosure passed")
             elif "--agent-only" in sys.argv:
                 agent_acceptance(driver, folder)
                 print("Browser: literate history, read-only messages, retained draft, subscription controls and Python-only HTTP request passed")

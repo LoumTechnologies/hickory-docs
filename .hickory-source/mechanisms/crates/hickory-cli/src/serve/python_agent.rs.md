@@ -376,6 +376,8 @@ fn running_review_turn(state: &LocalState, doc: &str) -> Option<String> {
 
 #[derive(Deserialize)]
 struct ExactReviewDecision {
+    #[serde(default)]
+    always: bool,
     turn: String,
     id: String,
     before: String,
@@ -392,7 +394,7 @@ async fn decide_exact(
     if running_review_turn(&state, &doc).as_deref() != Some(body.turn.as_str()) {
         return Err(ApiError::conflict("The originating agent turn is no longer running."));
     }
-    queue(&state, &doc).edits.resolve_disk_review(&body.id, &body.before, &body.after, body.accepted)
+    queue(&state, &doc).edits.resolve_disk_review(&body.id, &body.before, &body.after, body.accepted, body.always)
         .map_err(|e| ApiError::conflict(e.to_string()))?;
     Ok(Json(json!({"received":true})))
 }
@@ -822,9 +824,15 @@ fn history_matches(
 }
 
 </storycode:copy>
+The review queue binds repeat approval to argv and to the directory's device
+and inode. Changing the selected conversation clears these in-memory grants.
+The command's stable ID connects a live preview with the host's progress and
+final receipt. Only the exact-review route accepts a repeat approval choice.
+
 <storycode:copy id="f-89d47ddc390d-Review">
 struct Review {
     state: LocalState,
+    doc: String,
     history: Option<History>,
     ui_checks: std::collections::HashMap<String, super::ui_verification::Candidate>,
     turn: String,
@@ -860,8 +868,37 @@ impl crate::python_agent::Review for Review {
     fn command_access(&self) -> bool {
         self.state.folder_open && self.history.is_some()
     }
-    async fn approve_command(&mut self, cwd: &std::path::Path, preview: &str) -> anyhow::Result<bool> {
-        Ok(self.queue.edits.submit_command(cwd, preview).await.is_ok())
+    async fn approve_command(
+        &mut self, details: &Value, grant: &crate::python_agent::command::Grant, preview: &str,
+    ) -> anyhow::Result<Option<&'static str>> {
+        let argv = &details["argv"];
+        if self.queue.command_grants.lock().unwrap().iter()
+            .any(|(args, directory)| args == argv && directory.same_directory(grant))
+        {
+            return Ok(Some("remembered"));
+        }
+        let id = details["id"].as_str().expect("host command ID");
+        match self.queue.edits.submit_command(id, &grant.cwd, preview).await {
+            Ok(true) => {
+                let mut grants = self.queue.command_grants.lock().unwrap();
+                if grants.len() >= 128 { grants.remove(0); }
+                grants.push((argv.clone(), grant.clone()));
+                Ok(Some("always"))
+            }
+            Ok(false) => Ok(Some("once")),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn publish_command(&self, record: &Value) {
+        let mut turns = self.state.agent.turns.lock().unwrap();
+        if let Some(turn) = turns.get_mut(&self.doc).and_then(|rows| rows.iter_mut().find(|row| row.id == self.turn)) {
+            if let Some(existing) = turn.commands.iter_mut().find(|row| row["id"] == record["id"]) {
+                *existing = record.clone();
+            } else {
+                turn.commands.push(record.clone());
+            }
+        }
     }
     fn ui_tools(&self) -> Vec<Value> {
         let mut tools=super::agent_proposals::catalogue();
@@ -1062,6 +1099,7 @@ pub(super) async fn run_turn(
     {
         let mut session = queue.session.lock().unwrap();
         if session.as_ref() != Some(&identity.session) {
+            queue.command_grants.lock().unwrap().clear();
             *queue.edits.mode.lock().unwrap() =
                 super::acp::record::edit_mode(&identity.session).unwrap_or_default();
         }
@@ -1087,6 +1125,7 @@ pub(super) async fn run_turn(
     };
     let mut review = Review {
         state: state.clone(),
+        doc: doc.into(),
         history,
         ui_checks: Default::default(),
         turn: identity.turn.clone(),

@@ -67,7 +67,7 @@ import { DebugRailGroup, debugRailElement } from "../debug/DebugRail";
 import { DebugStrip } from "../debug/DebugStrip";
 import { useWorkspaceDebugger, type DebugSession } from "../debug/useDebugger";
 import { debugUTF8, type DebugSourceReading } from "../debug/SourceGuards";
-import { agentTurnLabel, type AgentTotals, type AgentTurn, type AgentUsage } from "../api/agentTypes";
+import { agentTurnLabel, type AgentCommand, type AgentTotals, type AgentTurn, type AgentUsage } from "../api/agentTypes";
 import type { TerminalSession } from "../api/types";
 import { computeEdits, simplePatchHunks } from "../lib/diff";
 import {sha256,type ReviewEvent,type ReviewTarget} from "../lib/reviews";
@@ -99,6 +99,12 @@ An exact disk edit waits for a human decision in the originating window. A
 review pins both source versions from that turn and sends their digests to the
 host. If a refreshed proposal differs, the previous review cannot authorize it.
 
+The command card shares a stable host ID with the exact review preview and the
+final receipt. A response from another turn cannot enable its buttons. When the
+same card changes from running to finished, its terminal disclosure keeps its
+open state. Terminal bytes render as selectable text, outside the authored
+answer's executable fence controls.
+
 <ui:copy id="simple-agent-document-session">
 const toolLabels = new Map<string, [operation: string, fields?: string[]]>([
   ["read_file", ["Read file", ["path"]]],
@@ -111,6 +117,72 @@ const toolLabels = new Map<string, [operation: string, fields?: string[]]>([
   ["changeset_status", ["Inspect changes"]],
   ["submit_changeset", ["Submit changeset"]],
 ]);
+
+function isCommandReview(change: AgentChange) { return change.name === "Run sandboxed command"; }
+
+type CommandDecision = "decline" | "once" | "always";
+
+export async function submitCommandReview(doc: string, turn: string, preview: AgentChange, decision: CommandDecision) {
+  const [before, after] = await Promise.all([sha256(preview.oldText), sha256(preview.newText)]);
+  const result = await request<{ received: boolean }>("POST", `/api/docs/${encodeURIComponent(doc)}/agent/python/review-exact`, {
+    turn, id: preview.id, accepted: decision !== "decline", always: decision === "always", before, after,
+  });
+  return result.received;
+}
+
+export function AgentCommandCard({ record, preview, decide }: {
+  record: AgentCommand;
+  preview?: AgentChange;
+  decide?: (preview: AgentChange, decision: CommandDecision) => Promise<boolean>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [error, setError] = useState("");
+  const waiting = record.state === "awaiting_approval";
+  const running = record.state === "running";
+  const command = record.argv.map(arg => /^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(" ");
+  const status = record.exit_status != null ? `Exit code ${record.exit_status}` : record.signal != null ? `Stopped by signal ${record.signal}` :
+    ({ running: "Running…", exited: "Finished", declined: "Declined", refused: "Command refused",
+      timed_out: "Timed out", interrupted: "Interrupted" } as Record<string, string>)[record.state] ?? "Outcome unavailable";
+  async function submit(decision: CommandDecision) {
+    if (!preview || preview.id !== record.id || !decide || busy || submitted) return;
+    setBusy(true); setError("");
+    try { setSubmitted(await decide(preview, decision)); }
+    catch (failure) { setError(`${String(failure)} Refresh the conversation before trying again.`); }
+    finally { setBusy(false); }
+  }
+  const block = (text: string) => <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 192, overflow: "auto" }}>{text}</pre>;
+  return <section aria-label={waiting ? "Command requires approval" : "Command activity"} style={{
+    border: `1px solid ${waiting ? "AccentColor" : "color-mix(in srgb, currentColor 20%, transparent)"}`,
+    background: "color-mix(in srgb, currentColor 4%, transparent)", borderRadius: 10, padding: 12, marginBlock: 8, overflowWrap: "anywhere",
+  }}>
+    {waiting ? <>
+      <strong role="status">{submitted ? "Decision submitted" : "Your approval is needed"}</strong>
+      {block(command)}
+      <p>Working directory and write access <code>{record.cwd}</code></p>
+      <p>Network access is disabled. Always approve applies to these exact arguments and folder in this conversation while the server is running.</p>
+      <details><summary>Exact arguments</summary>{block(JSON.stringify(record.argv, null, 2))}</details>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBlockStart: 8 }}>
+        <button type="button" disabled={!preview || busy || submitted} onClick={() => void submit("once")}>Run once</button>
+        <button type="button" disabled={!preview || busy || submitted} onClick={() => void submit("decline")}>Decline</button>
+        <button type="button" disabled={!preview || busy || submitted} onClick={() => void submit("always")}>Always approve</button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </> : <>
+      <div><code>{command}</code> <span role="status">· {status}</span></div>
+      {running && <progress aria-label="Command running" style={{ width: "100%" }} />}
+      {record.reason && <p>{record.reason}</p>}
+      <details><summary>Terminal output</summary>
+        <p>Working directory <code>{record.cwd}</code></p>
+        {record.approval === "remembered" && <p>Used your approval for this command in this conversation.</p>}
+        {!!record.stdout && <><strong>Standard output</strong>{block(record.stdout)}</>}
+        {!!record.stderr && <><strong>Standard error</strong>{block(record.stderr)}</>}
+        {(record.stdout_truncated || record.stderr_truncated) && <p>Output was limited to 8 KiB per stream.</p>}
+        {!record.stdout && !record.stderr && <p>{running ? "Waiting for output…" : "No output recorded."}</p>}
+      </details>
+    </>}
+  </section>;
+}
 
 function toolLabel(name: string, data: unknown): string {
   const [operation, fields] = toolLabels.get(name) ?? [name];
@@ -318,19 +390,19 @@ export class AgentSession {
   reviewError = "";
   reviewCurrent(turn: string, preview: AgentChange) {
     return this.workspaceCurrent() && !this.stopPending && this.tip === turn
-      && this.liveTurn === turn && this.pendingReviews?.turn === turn
+      && (this.liveTurn === turn || isCommandReview(preview)) && this.pendingReviews?.turn === turn
       && this.turns.some(row => row.id === turn && row.status === "running")
       && this.pendingReviews.changes.some(change => change.status === "pending" && change.id === preview.id
         && change.path === preview.path && change.oldText === preview.oldText && change.newText === preview.newText);
   }
-  async decideReview(turn: string, preview: AgentChange, accepted: boolean) {
+  async decideReview(turn: string, preview: AgentChange, accepted: boolean, always = false) {
     if (this.reviewBusy || !this.reviewCurrent(turn, preview)) return false;
     this.reviewBusy = true; this.reviewError = ""; this.mutation++; this.publish();
     try {
       const [before, after] = await Promise.all([sha256(preview.oldText), sha256(preview.newText)]);
       if (!this.reviewCurrent(turn, preview)) return false;
       const result = await request<{ received: boolean }>("POST", "/api/docs/workspace/agent/python/review-exact", {
-        turn, id: preview.id, accepted, before, after,
+        turn, id: preview.id, accepted, before, after, ...(always ? { always } : {}),
       });
       if (!this.workspaceCurrent() || !result.received) return false;
       if (this.pendingReviews?.turn === turn) {
@@ -669,10 +741,11 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
   const [review, setReview] = useState<{ turn: string; preview: AgentChange; anchor: HTMLButtonElement } | null>(null);
   const tail = transcript.at(-1)?.turn;
   const liveAnswer = tail && session.activity.get(tail.id)?.answer;
+  const pendingCommand = tail?.commands?.find(record => record.state === "awaiting_approval")?.id;
   useEffect(() => { if (conversation.current) conversation.current.scrollTop = session.conversationScroll; }, [session]);
   useEffect(() => {
     if (following.current && conversation.current) conversation.current.scrollTop = conversation.current.scrollHeight;
-  }, [tail?.id, tail?.answer, tail?.error, liveAnswer]);
+  }, [tail?.id, tail?.answer, tail?.error, liveAnswer, pendingCommand]);
   const running = session.branchEdit?.side === "assistant" ? session.busy : session.running;
   const inlineRenderNotice = [...session.documents.values.values()].find(buffer => buffer.inlineRenderNotice)?.inlineRenderNotice;
 </ui:copy>
@@ -693,18 +766,30 @@ actions.
         const streaming = turn.status === "running";
         const pending = session.pendingReviews?.turn === turn.id ? session.pendingReviews.changes : [];
         const answer = turn.answer ?? turn.error ?? activity?.answer;
+        const tools = activity?.tools.filter(tool => tool.name !== "run_command" || !turn.commands?.length) ?? [];
+        const commandActive = turn.commands?.some(record => record.state === "awaiting_approval" || record.state === "running");
         return <article key={turn.id}>
           <section className="agent-message user-message"><p className="message-label">You</p><RecordedMessage turn={turn.id} side="user" reviewRecordedPatch={reviewRecordedPatch} buffer={session.document(`${turn.id}-user`, turn.prompt)} />
             {session.messageForks && (!turn.backend || turn.backend === "python") && <button onClick={() => newConversation ? newConversation(turn.id, "user") : session.select(turn.id, "user")}>Branch from user message</button>}</section>
           {!userOnly && <section className="agent-message">
             <p className="message-label">Agent{turn.model && ` · ${turn.model}`}</p>
-            {!!activity?.tools.length && <details className="agent-tool-calls"><summary>Tool calls ({activity.tools.length})</summary>
-              {activity.tools.map((tool, index) => <details key={index}><summary>{tool.label} · {tool.ok === undefined ? streaming ? "Running" : "Outcome unavailable" : tool.ok ? "Completed" : "Failed"}</summary>{tool.input && <><strong>Input</strong><pre>{formattedToolJSON(tool.input)}</pre></>}{tool.result && <><strong>Result</strong><pre>{formattedToolJSON(tool.result)}</pre></>}</details>)}
+            {turn.commands?.map(record => {
+              const preview = pending.find(change => change.id === record.id && isCommandReview(change));
+              return <AgentCommandCard key={record.id} record={record}
+                preview={preview && !session.reviewBusy && session.reviewCurrent(turn.id, preview) ? preview : undefined}
+                decide={async (change, decision) => {
+                  const received = await session.decideReview(turn.id, change, decision !== "decline", decision === "always");
+                  if (!received) throw Error(session.reviewError || "This decision is no longer available.");
+                  return true;
+                }} />;
+            })}
+            {!!tools.length && <details className="agent-tool-calls"><summary>Tool calls ({tools.length})</summary>
+              {tools.map((tool, index) => <details key={index}><summary>{tool.label} · {tool.ok === undefined ? streaming ? "Running" : "Outcome unavailable" : tool.ok ? "Completed" : "Failed"}</summary>{tool.input && <><strong>Input</strong><pre>{formattedToolJSON(tool.input)}</pre></>}{tool.result && <><strong>Result</strong><pre>{formattedToolJSON(tool.result)}</pre></>}</details>)}
             </details>}
-            {streaming && <div className="agent-progress" role="status"><span aria-hidden="true" />{session.stopPending ? "Stopping…" : pending.length ? "Waiting for your review" : activity?.phase ?? "Starting…"}
-              {pending.map(preview => <button key={preview.id} disabled={session.stopPending} title={preview.path ?? preview.name}
+            {streaming && (!commandActive || session.stopPending) && <div className="agent-progress" role="status"><span aria-hidden="true" />{session.stopPending ? "Stopping…" : pending.length ? "Waiting for your review" : activity?.phase ?? "Starting…"}
+              {pending.filter(preview => !isCommandReview(preview)).map(preview => <button key={preview.id} disabled={session.stopPending} title={preview.path ?? preview.name}
                 style={{ maxWidth: "60%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                onClick={event => setReview({ turn: turn.id, preview: { ...preview }, anchor: event.currentTarget })}>{preview.name === "Run sandboxed command" ? "Review command" : `Review ${preview.path ?? preview.name}`}</button>)}
+                onClick={event => setReview({ turn: turn.id, preview: { ...preview }, anchor: event.currentTarget })}>{`Review ${preview.path ?? preview.name}`}</button>)}
             </div>}
             {answer && <RecordedMessage turn={turn.id} side="assistant" reviewRecordedPatch={reviewRecordedPatch} recorded={!streaming && turn.answer != null} buffer={session.document(`${turn.id}-agent`, answer)} />}
             {session.messageForks && turn.answer != null && (!turn.backend || turn.backend === "python") && <button onClick={() => newConversation ? newConversation(turn.id, "assistant") : session.select(turn.id, "assistant")}>Branch from assistant message</button>}
@@ -764,19 +849,16 @@ function AgentExactReview({ session, review, close }: {
   const decide = async (accepted: boolean) => {
     if (await session.decideReview(review.turn, review.preview, accepted)) close();
   };
-  const command = review.preview.name === "Run sandboxed command";
-  return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label={command ? "Agent command approval" : "Agent edit review"} onKeyDown={event => {
+  return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label="Agent edit review" onKeyDown={event => {
     if (event.key === "Escape") { event.preventDefault(); close(); }
   }}>
-    <header><strong>{command ? review.preview.name : review.preview.path ?? review.preview.name}</strong><button onClick={close}>Close</button></header>
+    <header><strong>{review.preview.path ?? review.preview.name}</strong><button onClick={close}>Close</button></header>
     {!current && <p role="status">This proposal changed or ended. Open the current proposal to make a decision.</p>}
     {session.reviewError && <p role="alert">{session.reviewError}</p>}
-    {command ? <pre>{review.preview.newText}</pre> : <>
-      <h3>Before</h3><pre>{review.preview.oldText}</pre>
+    <h3>Before</h3><pre>{review.preview.oldText}</pre>
       <h3>After</h3><pre>{review.preview.newText}</pre>
-    </>}
-    <button disabled={!current || session.reviewBusy} onClick={() => void decide(false)}>{command ? "Decline command" : "Decline edit"}</button>
-    <button disabled={!current || session.reviewBusy} onClick={() => void decide(true)}>{command ? "Run once" : "Approve edit"}</button>
+    <button disabled={!current || session.reviewBusy} onClick={() => void decide(false)}>Decline edit</button>
+    <button disabled={!current || session.reviewBusy} onClick={() => void decide(true)}>Approve edit</button>
   </section>, document.body);
 }
 </ui:copy>

@@ -1,6 +1,84 @@
 import SwiftUI
 import Observation
 
+private struct NativeAgentCommandCard: View {
+    let record: NativeAgentCommand
+    let canDecide: Bool
+    let decide: (Bool, Bool) async -> Bool
+    @State private var submitting = false
+    @State private var submitted = false
+
+    private var waiting: Bool { record.state == "awaiting_approval" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if waiting {
+                Label(submitted ? "Decision submitted" : "Your approval is needed", systemImage: "terminal")
+                    .font(.headline).accessibilityAddTraits(.isHeader)
+            }
+            Text(verbatim: record.command).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+            if waiting {
+                Text("Working directory and write access").font(.caption.bold())
+                Text(verbatim: record.cwd).textSelection(.enabled)
+                Text("Network access is disabled. Always approve applies to these exact arguments and folder in this conversation while the server is running.").font(.caption)
+                DisclosureGroup("Exact arguments") {
+                    ForEach(record.argv.indices, id: \.self) { index in
+                        Text(verbatim: String(reflecting: record.argv[index])).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack { actions }
+                    VStack(alignment: .leading) { actions }
+                }.disabled(!canDecide || submitting || submitted)
+            } else {
+                Text(record.status).font(.caption.bold())
+                if record.state == "running" { ProgressView().progressViewStyle(.linear).accessibilityLabel("Command running") }
+                if let reason = record.reason { Text(verbatim: reason).font(.caption) }
+                DisclosureGroup("Terminal output") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Working directory").font(.caption.bold())
+                        Text(verbatim: record.cwd).textSelection(.enabled)
+                        if record.approval == "remembered" { Text("Used your approval for this command in this conversation.") }
+                        stream("Standard output", record.stdout)
+                        stream("Standard error", record.stderr)
+                        if record.stdout_truncated == true || record.stderr_truncated == true { Text("Output was limited to 8 KiB per stream.") }
+                        if (record.stdout ?? "").isEmpty && (record.stderr ?? "").isEmpty {
+                            Text(record.state == "running" ? "Waiting for output…" : "No output recorded.")
+                        }
+                    }.font(.caption)
+                }
+            }
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(waiting ? Color.accentColor : Color.secondary.opacity(0.2)))
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Run once") { submit(true, false) }.buttonStyle(.borderedProminent)
+        Button("Decline") { submit(false, false) }.buttonStyle(.bordered)
+        Button("Always approve") { submit(true, true) }.buttonStyle(.bordered)
+    }
+
+    private func submit(_ accepted: Bool, _ always: Bool) {
+        guard canDecide, !submitting, !submitted else { return }
+        submitting = true
+        Task {
+            submitted = await decide(accepted, always)
+            submitting = false
+        }
+    }
+
+    @ViewBuilder private func stream(_ title: String, _ output: String?) -> some View {
+        if let output, !output.isEmpty {
+            Text(title).font(.caption.bold())
+            ScrollView {
+                Text(verbatim: output).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 192)
+        }
+    }
+}
+
 struct NativePendingAgentReview: Decodable, Identifiable {
     let id: String
     let name: String
@@ -248,14 +326,14 @@ struct NativePendingAgentReview: Decodable, Identifiable {
             && pendingReviews.contains { $0.matches(review) }
     }
 
-    func decide(_ review: NativePendingAgentReview, turn: String, accepted: Bool, engine: Engine?, current: () -> Bool) async -> Bool {
+    func decide(_ review: NativePendingAgentReview, turn: String, accepted: Bool, always: Bool = false, engine: Engine?, current: () -> Bool) async -> Bool {
         guard let engine, current(), canDecide(review, turn: turn) else { return false }
         reviewBusy = true; reviewError = ""; mutation += 1
         defer { if current() { reviewBusy = false; mutation += 1 } }
         do {
             struct Decision: Decodable { let received: Bool }
             let result: Decision = try await engine.request("POST", Self.pythonPath + "/review-exact", body: [
-                "turn": turn, "id": review.id, "accepted": accepted,
+                "turn": turn, "id": review.id, "accepted": accepted, "always": always,
                 "before": nativeSourceHash(review.oldText), "after": nativeSourceHash(review.newText),
             ])
             guard current(), result.received else { return false }
@@ -919,7 +997,15 @@ struct AgentPane: View {
                             if !row.userOnly {
                             let activity = session.activity[turn.id]
                             Text(turn.model.map { "Agent · \($0)" } ?? "Agent").font(.caption).foregroundStyle(.secondary)
-                            if let tools = activity?.tools, !tools.isEmpty {
+                            ForEach(turn.commands ?? []) { record in
+                                let preview = session.reviewTurn == turn.id
+                                    ? session.pendingReviews.first { $0.isCommand && $0.id == record.id } : nil
+                                NativeAgentCommandCard(record: record, canDecide: preview.map { session.canDecide($0, turn: turn.id) } == true) { accepted, always in
+                                    guard let preview else { return false }
+                                    return await session.decide(preview, turn: turn.id, accepted: accepted, always: always, engine: engine, current: workspaceCurrent)
+                                }.id(record.id)
+                            }
+                            if let tools = activity?.tools.filter({ $0.name != "run_command" || turn.commands?.isEmpty != false }), !tools.isEmpty {
                                 DisclosureGroup("Tool calls (\(tools.count))") {
                                     ForEach(tools.indices, id: \.self) { index in
                                         let tool = tools[index]
@@ -938,7 +1024,7 @@ struct AgentPane: View {
                                         .font(.callout)
                                 }
                             }
-                            if turn.status == "running" {
+                            if turn.status == "running", session.stopPending || !(turn.commands ?? []).contains(where: { $0.state == "awaiting_approval" || $0.state == "running" }) {
                                 HStack {
                                     ProgressView().controlSize(.small)
                                     Text(session.stopPending ? "Stopping…" : session.reviewTurn == turn.id && !session.pendingReviews.isEmpty ? "Waiting for your review" : activity?.phase ?? "Starting…")
@@ -957,9 +1043,17 @@ struct AgentPane: View {
             }.accessibilityLabel("Conversation")
              .overlay(alignment: .bottomTrailing) {
                  if !session.transcript.isEmpty {
-                     Button { scroll.scrollTo(ConversationAnchor.latest, anchor: .bottom) } label: {
-                         Label("Latest message", systemImage: "arrow.down.to.line")
-                     }.accessibilityLabel("Jump to latest message").help("Jump to latest message").padding(8)
+                     let pending = session.reviewTurn == session.tip && !session.stopPending
+                         ? session.pendingReviews.first(where: \.isCommand) : nil
+                     if let pending {
+                         Button { scroll.scrollTo(pending.id, anchor: .center) } label: {
+                             Label("Approval needed", systemImage: "exclamationmark.circle")
+                         }.buttonStyle(.borderedProminent).padding(8)
+                     } else {
+                         Button { scroll.scrollTo(ConversationAnchor.latest, anchor: .bottom) } label: {
+                             Label("Latest message", systemImage: "arrow.down.to.line")
+                         }.accessibilityLabel("Jump to latest message").help("Jump to latest message").padding(8)
+                     }
                  }
              }
              .onChange(of: session.tip, initial: true) { _, _ in
@@ -968,11 +1062,11 @@ struct AgentPane: View {
             }
             if let user = session.selection?.userFork { Text("New branch from \(user ? "user" : "assistant") message. \(session.branchEdit?.user == false ? "Save the edited answer to create it." : "Send to start it.")").font(.caption) }
             if let turn = session.reviewTurn, turn == session.tip {
-                ForEach(session.pendingReviews) { change in
+                ForEach(session.pendingReviews.filter { !$0.isCommand }) { change in
                     Button {
                         openReview = OpenReview(turn: turn, change: change)
                     } label: {
-                        Label(change.isCommand ? "Review command" : "Review \(change.path ?? change.name)", systemImage: change.isCommand ? "terminal" : "doc.badge.ellipsis").lineLimit(1)
+                        Label("Review \(change.path ?? change.name)", systemImage: "doc.badge.ellipsis").lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 4)
                 }
             }
@@ -1012,19 +1106,13 @@ struct AgentPane: View {
         }
         .sheet(item: $openReview) { proposal in
             VStack(alignment: .leading, spacing: 12) {
-                Text(proposal.change.isCommand ? proposal.change.name : proposal.change.path ?? proposal.change.name).font(.headline)
-                if !proposal.change.isCommand {
-                    Text("Compare the saved source with the proposed replacement. Approval lets the host recheck and attempt the edit; it does not save an editor draft or verify the result.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                Text(proposal.change.path ?? proposal.change.name).font(.headline)
+                Text("Compare the saved source with the proposed replacement. Approval lets the host recheck and attempt the edit.")
+                    .font(.caption).foregroundStyle(.secondary)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if proposal.change.isCommand {
-                            reviewText("Permission requested", proposal.change.newText)
-                        } else {
-                            reviewText("Before", proposal.change.oldText)
-                            reviewText("Proposed", proposal.change.newText)
-                        }
+                        reviewText("Before", proposal.change.oldText)
+                        reviewText("Proposed", proposal.change.newText)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !session.reviewError.isEmpty {
@@ -1035,7 +1123,7 @@ struct AgentPane: View {
                     Spacer()
                     Group {
                         Button("Reject") { decide(proposal, accepted: false) }
-                        Button(proposal.change.isCommand ? "Run once" : "Approve") { decide(proposal, accepted: true) }.buttonStyle(.borderedProminent)
+                        Button("Approve") { decide(proposal, accepted: true) }.buttonStyle(.borderedProminent)
                     }.disabled(reason: !session.canDecide(proposal.change, turn: proposal.turn) ? "This preview is no longer actionable. Close and read the current review." : nil)
                 }
             }.padding().frame(idealWidth: 680, minHeight: 360, idealHeight: 500)

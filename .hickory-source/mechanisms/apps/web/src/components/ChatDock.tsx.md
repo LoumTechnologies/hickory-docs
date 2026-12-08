@@ -34,6 +34,7 @@ import { registerInvestigationConversation } from "../lib/reviewInvestigations";
 import { AgentProject } from "./AgentProject";
 import { FeatureExperiments } from "./FeatureExperiments";
 import { AgentChanges } from "./AgentChanges";
+import { AgentCommandCard, submitCommandReview } from "../simple/Agent";
 import { acpApi } from "../api/acp";
 import type { AgentChange } from "../api/acp";
 import type { AgentEditorContext } from "../api/agentTypes";
@@ -690,6 +691,10 @@ export function ChatDock({
     const timer = setInterval(() => {
       void api.agentTurns(docId).then(r => {
         const turn = r.turns.find(t => t.id === runningRef.current);
+        if (runningRef.current !== running) return;
+        if (turn?.status === "running") {
+          setTurns(previous => previous.map(row => row.id === turn.id ? turn : row));
+        }
         if (turn && turn.status !== "running") {
           setRunning(null); setStopping(false); setStream(""); setReasoning("");
           void refresh(); onFinishedRef.current();
@@ -933,7 +938,11 @@ export function ChatDock({
                 <CameraCapture key={docId} disabled={preparingAttachments || sending || !!running} onFile={file => void addFiles([file])} onError={setError} />
                 {preparingAttachments && <span role="status">Preparing attachments…</span>}
                 {attachments.map((attachment, index) => <span key={index}>{attachment.media_type === "image/png" && <img alt={attachment.name} src={`data:image/png;base64,${attachment.data}`} width={48} height={48} style={{ objectFit: "contain" }} />} {attachment.name} <button type="button" aria-label={`Remove ${attachment.name}`} disabled={sending || preparingAttachments} title={sending ? "A message is being sent." : preparingAttachments ? "Wait for attachments to finish preparing." : undefined} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}>×</button> </span>)}
-              </>} renderFinal={turn => <AgentProject doc={docId} turn={turn.id} getContext={getContext} applyChange={applyAgentChange} />} branch={branch} path={sessionPath} stamp={lensStamp} running={running}
+              </>} renderCommands={turn => turn.commands?.map(record => <AgentCommandCard key={record.id} record={record}
+                preview={running === turn.id && !stopping && acp.state?.turn === turn.id
+                  ? acp.state.edits?.changes.find(change => change.id === record.id && change.status === "pending") : undefined}
+                decide={(preview, decision) => submitCommandReview(docId, turn.id, preview, decision)} />)}
+                renderFinal={turn => <AgentProject doc={docId} turn={turn.id} getContext={getContext} applyChange={applyAgentChange} />} branch={branch} path={sessionPath} stamp={lensStamp} running={running}
                 showCollapsedLineage={showCollapsedLineage} stream={stream} reasoning={reasoning} draft={prompt} onDraft={setPrompt}
                 onSend={() => void conversationActions.invoke("send")} sending={sending} canSend={!running && !sending && !preparingAttachments && !dictating && (!!acp.state?.ready && !acp.busy)}
                 sendDisabledReason={sending ? "A message is being sent." : preparingAttachments ? "Wait for attachments to finish preparing." : dictating ? "Finish dictation before sending." : !acp.state?.ready || acp.busy ? "Wait for a ready agent connection." : undefined} />
