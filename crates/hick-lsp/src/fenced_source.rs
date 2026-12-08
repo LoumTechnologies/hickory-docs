@@ -22,7 +22,7 @@ impl FencedReadings {
         let mut readings = Vec::new();
         let mut total_origins = 0usize;
         for (ordinal, region) in regions.into_iter().enumerate() {
-            if region.kind != "fence" || region.dynamic || region.path.is_some() { continue; }
+            if !region.is_literal_fence(source) { continue; }
             let Ok(language) = crate::source_context::region_language(&region) else { continue; };
             if readings.len() == MAX_READINGS { return Err("Too many fenced inspection documents".into()); }
             let (content, origins) = region.literal_fence(source, "source", MAX_ORIGINS - total_origins)?;
@@ -64,6 +64,22 @@ mod tests {
         assert!(FencedReadings::prepare(conditional).unwrap().readings.is_empty());
         let incomplete="```typescript\nconst incomplete=1;\n";
         assert!(FencedReadings::prepare(incomplete).unwrap().readings.is_empty());
+    }
+    #[test]
+    fn runnable_markdown_fence_gains_read_positions_without_output_ownership() {
+        let source = "Notebook\r\n\r\n  ```python exec=\"true\" id=\"example\"\r\n  value = 4\r\n  ```\r\n";
+        let prepared = FencedReadings::prepare(source).unwrap();
+        let [reading] = prepared.readings.as_slice() else {
+            panic!("expected one Python inspection document");
+        };
+        assert_eq!(reading.language, "python");
+        assert_eq!(reading.content, "value = 4\r\n");
+        let map = PositionMap::inspection(reading, prepared.sources).unwrap();
+        assert_eq!(map.to_virtual(3, 2), Some((0, 0)));
+        assert_eq!(map.to_source(0, 5), Some((3, 7)));
+        assert!(map.source_edit_range(Range::new(Position::new(0, 0), Position::new(0, 5))).is_none());
+        let xml = "\x3ch:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\x3ch:exec language=\"python\">\nvalue = 4\n\x3c/h:exec>\x3c/h:doc>";
+        assert!(FencedReadings::prepare(xml).unwrap().readings.is_empty());
     }
     #[test]
     fn output_and_reading_limits_refuse_before_provider_work() {

@@ -6026,6 +6026,15 @@ request with an empty result. See `contributor-occurrences-lsp.log` and
 `contributor-occurrences-lsp-held.log` under
 `target/issue137-compose-contributor/`.
 
+The same basedpyright protocol check passed for plain Python, ordinary and
+runnable Python fences, nested file elements, and a copy assembled by its
+own project entry. Each reply retained the authored line offsets and
+distinguished the inner binding from the outer writes and read. Runnable
+fences were analyzed as literal text. The check preserved the saved sources
+and kept the Python output outside the workspace. See `ordinary-occurrences-lsp.log` and
+`ordinary-occurrences-lsp-recheck.log` under
+`target/issue137-compose-contributor/`.
+
 ### Rust-backed Simple Browser completion
 
 Mounted Chromium opened basedpyright members at `book.`, narrowed them with

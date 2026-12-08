@@ -11,24 +11,32 @@ pub struct SourceCodeRegion {
     pub dynamic: bool,
 }
 impl SourceCodeRegion {
-    /// Return a complete static ordinary fence's literal body and byte provenance.
+    fn literal_fence_indent(&self, source: &str) -> Option<usize> {
+        if !matches!(self.kind, "fence" | "cell") || self.dynamic || self.path.is_some() {
+            return None;
+        }
+        let prefix = source.get(..self.from)?;
+        let opening = prefix.strip_suffix('\n').unwrap_or(prefix);
+        let opening = opening.strip_suffix('\r').unwrap_or(opening);
+        let opening = opening.rsplit('\n').next()?.trim_start_matches('\u{feff}');
+        (crate::fence::fence_at_or_after(opening) == Some(0))
+            .then(|| opening.bytes().take_while(|byte| *byte == b' ').count())
+    }
+
+    /// True for a complete static Markdown fence, including a runnable cell.
+    pub fn is_literal_fence(&self, source: &str) -> bool {
+        self.literal_fence_indent(source).is_some()
+    }
+
+    /// Return the literal body and byte provenance of a static Markdown fence.
     pub fn literal_fence(
         &self,
         source: &str,
         document: &str,
         max_origins: usize,
     ) -> Result<(String, Vec<ByteOrigin>), String> {
-        if self.kind != "fence" || self.dynamic || self.path.is_some() {
-            return Err("Choose a complete static code fence without an output path".into());
-        }
-        let prefix = source.get(..self.from).ok_or("Invalid canonical fence boundary")?;
-        let opening = prefix.strip_suffix('\n').unwrap_or(prefix);
-        let opening = opening.strip_suffix('\r').unwrap_or(opening);
-        let opening = opening.rsplit('\n').next().unwrap_or("").trim_start_matches('\u{feff}');
-        let indent = opening.bytes().take_while(|byte| *byte == b' ').count();
-        if indent > 3 {
-            return Err("Invalid canonical fence indentation".into());
-        }
+        let indent = self.literal_fence_indent(source)
+            .ok_or("Choose a complete static code fence without an output path")?;
         self.literal_body(source, document, max_origins, indent)
     }
 
