@@ -4862,6 +4862,59 @@ try {
             titles: await page.getByRole('tab').allTextContents(), redundantHeading: await page.getByText('Workspace agent', {exact:true}).count()};
           break;
         }
+        case "agent-draft-enter": {
+          let sends = 0;
+          await page.route("**/api/docs/*/agent", route => {
+            if (route.request().method() !== "POST") return route.continue();
+            sends++;
+            return route.abort();
+          });
+          const draft = editor("conversation/draft.md");
+          const fence = "```";
+          await draft.fill("Explain this\n\n" + fence + "python\nif True:\n" + fence + "\n\nAfter code");
+          const text = () => draft.evaluate(async node => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const { authoredSource, authoredSelection } = await import("/src/simple/SourceText.ts");
+            const view = EditorView.findFromDOM(node);
+            return { source: authoredSource(view.state), selection: authoredSelection(view.state) };
+          });
+          const original = await text();
+          await draft.getByText("if True:", { exact: true }).click();
+          await draft.press(process.platform === "darwin" ? "Meta+ArrowRight" : "End");
+          const before = await text();
+          const caret = original.source.indexOf("if True:") + "if True:".length;
+          expect(before.selection).toEqual([{ anchor: caret, head: caret }]);
+          await draft.press("Enter");
+          const expected = original.source.slice(0, caret) + "\n    " + original.source.slice(caret);
+          await expect.poll(text).toEqual({ source: expected, selection: [{ anchor: caret + 5, head: caret + 5 }] });
+          expect(sends).toBe(0);
+          expect(await draft.evaluate(node => node === node.ownerDocument.activeElement)).toBe(true);
+          await draft.getByText("After code", { exact: true }).click();
+          await draft.press(process.platform === "darwin" ? "Meta+ArrowRight" : "End");
+          await draft.evaluate(async node => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            const modules = performance.getEntriesByType("resource").map(entry => entry.name);
+            const stateModule = modules.find(url => new URL(url).pathname.endsWith("/@codemirror_state.js"));
+            const { StateEffect } = await import(stateModule ?? "/node_modules/@codemirror/state/dist/index.js");
+            const { completionSources } = await import("/src/lsp/completion.ts");
+            const view = EditorView.findFromDOM(node);
+            view.dispatch({ effects: StateEffect.appendConfig.of(completionSources.of(context => {
+              const word = context.matchBefore(/pr$/);
+              return word ? { from: word.from, options: [{ label: "priceCents" }] } : null;
+            })) });
+          });
+          await page.keyboard.insertText(" pr");
+          await draft.press("Control+Space");
+          await expect(page.locator(".agent-composer .cm-tooltip-autocomplete").getByRole("option", { name: /priceCents/ })).toBeVisible();
+          await draft.press("Enter");
+          const completed = expected + " priceCents";
+          await expect.poll(text).toEqual({ source: completed, selection: [{ anchor: completed.length, head: completed.length }] });
+          expect(sends).toBe(0);
+          await draft.press("Enter");
+          await expect.poll(() => sends).toBe(1);
+          value = { source: completed, caret: caret + 5, sends };
+          break;
+        }
         case "agent-documents": {
           const source = editor("source.md");
           await source.press("Home");

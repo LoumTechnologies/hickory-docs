@@ -779,6 +779,12 @@ indentation and unfinished logical statement, so an inner closing delimiter does
 not drift the following line right and `return ( … )` dedents only at completion.
 Literal YAML bodies and unfinished strings retain their exact prefix.
 
+The Agent composer uses the same lexical regions before it treats Enter as
+Send. Opening a fence and typing in its body keep Enter in the editor. A
+closed fence gives subsequent prose its normal Send behavior. If the code
+region cannot be determined within the scanner budget, Send remains an
+explicit button action.
+
 <ui:copy id="simple-enter-ts-scanner">
 // The scanner retains only lexical state and opening indentation, never an AST.
 class EnterScanner {
@@ -927,10 +933,25 @@ class EditingRegion {
     return true;
   }
 
+  get isCode() { return this.fence !== "" || this.payloads.length > 0; }
+
   private reset(hint?: string) {
     this.profile = hint ? this.readProfile(hint) : undefined;
     this.scanner = new EnterScanner();
   }
+}
+
+// A partial or complete code region uses the editor's normal Enter gesture.
+export function enterEditsSource(source: string, at: number, path: string): boolean {
+  const end = source.indexOf("\n", at);
+  const throughCurrentLine = end === -1 ? source.length : end;
+  if (throughCurrentLine > registry.maxContext) return true;
+  const region = new EditingRegion(path);
+  for (const line of source.slice(0, throughCurrentLine).split("\n")) {
+    if (line.length > registry.maxLine) return true;
+    region.enter(line);
+  }
+  return region.isCode;
 }
 
 // Read a bounded prefix for pairing. An incomplete literal or comment owns

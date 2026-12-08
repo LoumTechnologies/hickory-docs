@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactN
 import { createPortal } from "react-dom";
 import { Compartment, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { completionStatus } from "@codemirror/autocomplete";
+import { enterEditsSource } from "./SmartEnter";
 import { Buffer, Buffers } from "./buffers";
 import type {AgentEditorContext} from "../api/agentTypes";
 import { projectionEstimate } from "../lib/contextProjection";
@@ -596,6 +598,11 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
       if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
         && !event.nativeEvent.isComposing && event.target instanceof Element
         && event.target.closest('.cm-content[contenteditable="true"]')) {
+        const editor = editorForBuffer(session.draft)?.view;
+        if (!editor || !editor.contentDOM.contains(event.target) || editor.compositionStarted ||
+            completionStatus(editor.state) !== null) return;
+        const source = editor.state.doc.toString();
+        if (editor.state.selection.ranges.some(range => enterEditsSource(source, range.head, session.draft.file.path))) return;
         event.preventDefault(); event.stopPropagation(); void session.send();
       }
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>

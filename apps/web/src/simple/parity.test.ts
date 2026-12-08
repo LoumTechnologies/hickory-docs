@@ -2101,6 +2101,24 @@ describe("simple literate subscription agent", () => {
       expect(send).toHaveBeenCalledTimes(1);
     } finally { screen.unmount(); }
   });
+  it("keeps Enter in an Agent draft code fence and sends from the following prose", async () => {
+    const session = new AgentSession();
+    const send = vi.spyOn(session, "send").mockResolvedValue();
+    session.prompt = "Code\r\n\r\n```python\r\nif True:\r\n```\r\nThen explain";
+    const screen = render(createElement(Agent, { session }));
+    try {
+      const composer = screen.container.querySelector<HTMLElement>(".agent-composer .cm-content")!;
+      const view = EditorView.findFromDOM(composer)!;
+      view.dispatch({ selection: { anchor: view.state.doc.line(4).to } });
+      fireEvent.keyDown(composer, { key: "Enter" });
+      expect(session.prompt).toBe("Code\r\n\r\n```python\r\nif True:\r\n    \r\n```\r\nThen explain");
+      expect(view.state.selection.main.head).toBe(view.state.doc.line(5).to);
+      expect(send).not.toHaveBeenCalled();
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+      fireEvent.keyDown(composer, { key: "Enter" });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { screen.unmount(); }
+  });
   it("sends a message fork exactly once and retains the branch point after a refused send", async () => {
     const session = new AgentSession();
     const turn = { id: "origin", parent_id: null, prompt: "Earlier", answer: "Earlier reply", error: null, status: "ok",

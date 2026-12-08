@@ -2431,6 +2431,11 @@ raise RuntimeError('wrong assistant fence')
             elif "--conversation-tabs-only" in sys.argv:
                 conversation_tabs_acceptance(driver, folder)
                 print("Browser: independent conversation tabs, retained multiline drafts, message-bound branches, pane usage and immutable history passed")
+            elif "--agent-draft-enter-only" in sys.argv:
+                driver.act("agent")
+                receipt = driver.act("agent-draft-enter")
+                assert receipt["sends"] == 1 and "\nif True:\n    \n" in receipt["source"], receipt
+                print(json.dumps(receipt))
             elif "--agent-only" in sys.argv:
                 agent_acceptance(driver, folder)
                 print("Browser: literate history, read-only messages, retained draft, subscription controls and Python-only HTTP request passed")

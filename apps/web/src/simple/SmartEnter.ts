@@ -162,10 +162,25 @@ class EditingRegion {
     return true;
   }
 
+  get isCode() { return this.fence !== "" || this.payloads.length > 0; }
+
   private reset(hint?: string) {
     this.profile = hint ? this.readProfile(hint) : undefined;
     this.scanner = new EnterScanner();
   }
+}
+
+// A partial or complete code region uses the editor's normal Enter gesture.
+export function enterEditsSource(source: string, at: number, path: string): boolean {
+  const end = source.indexOf("\n", at);
+  const throughCurrentLine = end === -1 ? source.length : end;
+  if (throughCurrentLine > registry.maxContext) return true;
+  const region = new EditingRegion(path);
+  for (const line of source.slice(0, throughCurrentLine).split("\n")) {
+    if (line.length > registry.maxLine) return true;
+    region.enter(line);
+  }
+  return region.isCode;
 }
 
 // Read a bounded prefix for pairing. An incomplete literal or comment owns

@@ -1036,7 +1036,18 @@ History and tab headers show Working or Waiting for input activity icons.
 Every tab-opening/activation path reveals the selected tab horizontally within
 its own tab strip, including an already-active tab that was scrolled out of view.
 This reveal never scrolls editor content or changes file-deduplication policy.
-In the Agent composer, Enter sends and Shift+Enter inserts a newline.
+In the browser Agent composer, Enter in message prose sends and Shift+Enter
+inserts a newline. While writing a code region or selecting a completion,
+Enter belongs to the editor. The Send button works at any caret position.
+
+The Main and Simple Browser replay presses Enter after `if True:` in the
+composer's Python fence. The same draft gets a newline and four spaces,
+retains focus, and moves the caret to UTF-16 offset 37. Enter then accepts
+the controlled `priceCents` completion without a Send request. The next
+Enter in prose produces one Send request, intercepted before contacting a
+provider. Replay with `python3 scripts/test-simple-browser.py --agent-draft-enter-only`,
+adding `--browser-root` for Main Browser.
+
 An active input method keeps control of Enter.
 Keep recorded messages immutable, with source-bound code and patch tools.
 New response constructions use ordinary Markdown without redundant doc/project
