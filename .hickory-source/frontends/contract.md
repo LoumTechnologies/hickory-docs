@@ -7158,6 +7158,26 @@ or retiring the hint leaves the selection and history intact. The web projection
 test checks multipart labels and exact UTF-16 bounds. The Windows build covers the
 RichEdit path. Live WinForms inlay painting still needs verification.
 
+### Inlay hints in the Apple editors
+
+The macOS and iOS editors request inlay hints for the visible source span.
+Source edits, viewport changes, and provider changes retire the old reading.
+The stock and Rust-backed views use measured source-row geometry to paint
+parameter and type labels in trailing space. Wrapped rows and rows with
+insufficient space keep their source clear. Editor settings include a
+**Show inlay hints** toggle. The labels leave the editing and scrolling
+surface in place, and Language Tools still shows the provider's hint text.
+
+Both mounted macOS editors received `: Book` on zero-based line 5 and
+`amount=` on line 6 from basedpyright. The measured call row left space
+after the source. Inserting `# draft\n` immediately retired the old labels,
+then they returned on lines 6 and 7. The caret stayed at UTF-16 offset 8
+after the insertion, the viewport and focused editor stayed in place, and
+the saved Python bytes matched the fixture. Replay with
+`python3 scripts/test-simple-browser.py --mac-inline-reading-only`.
+Set `HICKORY_RUST_EDITOR=1` for the Rust-backed surface. Both iOS variants
+passed Swift type checking. Mounted iOS and delayed-reply replay remain open.
+
 ### Positioned provider diagnostics in native desktop panes
 
 Qt and WinForms underline diagnostics only when the provider publication names

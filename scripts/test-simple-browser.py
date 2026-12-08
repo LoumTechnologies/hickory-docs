@@ -1748,7 +1748,8 @@ if __name__ == "__main__":
         )
         rust_occurrences = (fence_occurrences or generated_occurrences or comparison_occurrences
                             or "--rust-occurrences-only" in sys.argv)
-        rust_inline_reading = "--rust-inline-reading-only" in sys.argv
+        mac_inline_reading = "--mac-inline-reading-only" in sys.argv
+        rust_inline_reading = "--rust-inline-reading-only" in sys.argv or mac_inline_reading
         rust_hover = "--rust-hover-only" in sys.argv
         rust_navigation = "--rust-navigation-only" in sys.argv
         rust_grouped = "--rust-grouped-editing-only" in sys.argv
@@ -2097,10 +2098,14 @@ raise RuntimeError('wrong assistant fence')
             ui_origin = f"http://127.0.0.1:{ui_port}"
             engine = start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE", str(ROOT / "target/debug/examples/engine_client")), str(folder), "window", ui_origin], env=environment); processes.append(engine)
             backend = origin(engine)
-            if mac_generated_occurrences:
-                env = {**environment, "HICKORY_MAC_GENERATED_ENGINE": backend,
-                       "HICKORY_MAC_GENERATED_SOURCE": occurrence_source}
-                test = "MacCaretCompletionTests/testMountedGeneratedOccurrences"
+            if mac_generated_occurrences or mac_inline_reading:
+                env = {**environment, "HICKORY_MAC_GENERATED_ENGINE": backend}
+                if mac_inline_reading:
+                    env["HICKORY_MAC_INLINE_SOURCE"] = reading_source
+                    test = "MacCaretCompletionTests/testMountedInlineHints"
+                else:
+                    env["HICKORY_MAC_GENERATED_SOURCE"] = occurrence_source
+                    test = "MacCaretCompletionTests/testMountedGeneratedOccurrences"
                 if bundle := env.get("HICKORY_MAC_GENERATED_TEST_BUNDLE"):
                     command = ["xcrun", "xctest", "-XCTest", "HickorySimpleTests." + test, bundle]
                 elif env.get("HICKORY_RUST_EDITOR") == "1":
@@ -2110,8 +2115,11 @@ raise RuntimeError('wrong assistant fence')
                     command = ["swift", "test", "--package-path", "apps/apple-simple",
                                "--scratch-path", "target/apple-simple-appkit-spm", "--filter", test]
                 subprocess.run(command, cwd=ROOT, env=env, check=True, timeout=420)
-                assert (folder / occurrence_path).read_bytes() == occurrence_saved
-                assert (folder / "producer.md").read_bytes() == occurrence_producer
+                if mac_inline_reading:
+                    assert (folder / reading_path).read_bytes() == reading_source.encode()
+                else:
+                    assert (folder / occurrence_path).read_bytes() == occurrence_saved
+                    assert (folder / "producer.md").read_bytes() == occurrence_producer
                 sys.exit(0)
             if "--workbook-apple-only" in sys.argv:
                 subprocess.run(["swift", "test", "--package-path", "apps/apple-simple", "--scratch-path",

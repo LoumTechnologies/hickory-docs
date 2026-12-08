@@ -1348,6 +1348,7 @@ struct IDEEditorTheme: Equatable {
 
 struct EditorNavigationSettings: View {
     @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
+    @AppStorage("editor.inlayHints") private var showInlayHints = true
     @AppStorage(reserveTableControlSpaceKey) private var reserveTableControlSpace = false
     @AppStorage("editor.controlArrow") private var control = "native"
     @AppStorage("editor.altArrow") private var alt = "native"
@@ -1360,6 +1361,7 @@ struct EditorNavigationSettings: View {
                 Text("Studio").tag(true)
             }
             Toggle("Reserve space for table controls", isOn: $reserveTableControlSpace)
+            Toggle("Show inlay hints", isOn: $showInlayHints)
             Picker("Enter indentation", selection: $enter) {
                 Text("Smart (language rules)").tag("smart")
                 Text("Match current line").tag("copy")
@@ -2503,12 +2505,15 @@ private struct EquationLayout: Equatable {
             return fallbackLine
         }
         var rows: [DebugLine] = []
-        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, used, _, range, _ in
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = lineNumber(at: offset)
             if starts != nil, self.tableSnapshot.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
-            rows.append(DebugLine(line: line, y: rect.minY + origin.y - self.scroll.contentView.bounds.minY, height: rect.height))
+            let end = manager.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            let trailingX = nativeInlayTrailingX(source: source, fragment: end, usedX: used.maxX + origin.x - self.scroll.contentView.bounds.minX)
+            rows.append(DebugLine(line: line, y: rect.minY + origin.y - self.scroll.contentView.bounds.minY,
+                                  height: rect.height, trailingX: trailingX))
         }
         // TextKit exposes a separate fragment for an empty document or trailing newline.
         if source.length == 0 || source.character(at: source.length - 1) == 10 {
@@ -3516,12 +3521,15 @@ import UIKit
         let visibleCharacters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         let starts = exactUTF8(tableSnapshot.source,source as String) ? tableSnapshot.lineStarts : nil
         var rows: [DebugLine] = []
-        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, used, _, range, _ in
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = starts.map { inlineLineAt(offset, starts: $0) } ?? source.substring(to: offset).filter { $0 == "\n" }.count
             if starts != nil, self.tableSnapshot.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
-            rows.append(DebugLine(line: line, y: rect.minY + inset.top - self.text.contentOffset.y, height: rect.height))
+            let end = manager.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            let trailingX = nativeInlayTrailingX(source: source, fragment: end, usedX: used.maxX + inset.left - self.text.contentOffset.x)
+            rows.append(DebugLine(line: line, y: rect.minY + inset.top - self.text.contentOffset.y,
+                                  height: rect.height, trailingX: trailingX))
         }
         if source.length == 0 || source.character(at: source.length - 1) == 10 {
             let rect = manager.extraLineFragmentRect
@@ -5250,7 +5258,19 @@ private struct RustMarkupProjection: Sendable {
 
     private func publishVisibleRows(in buffer: DocumentBuffer) {
         let editor = surface.editor
-        let rows = editor.visibleSourceRows().map { DebugLine(line: $0.line, y: $0.y, height: $0.height) }
+        let snapshot = editor.document.snapshot(), clip = surface.scroll.contentView
+        let rows = editor.visibleSourceRows().map { row in
+            var result = DebugLine(line: row.line, y: row.y, height: row.height)
+            if !editor.isComposingText, let window = editor.window,
+               let end = rustInlayLineEnd(row.line, in: snapshot) {
+                let screen = editor.firstRect(forCharacterRange: NSRange(location: end, length: 0), actualRange: nil)
+                if !screen.isEmpty {
+                    let rect = clip.convert(window.convertFromScreen(screen), from: nil)
+                    result.trailingX = inlayTrailingX(rect.offsetBy(dx: -clip.bounds.minX, dy: -clip.bounds.minY), row: result)
+                }
+            }
+            return result
+        }
         if rows != buffer.visibleDebugLines { buffer.visibleDebugLines = rows }
         var selections: [CGRect] = []
         if buffer.multiRanges.count > 1, !editor.isComposingText, multiSelectionRevision == revision, let window = editor.window {
@@ -6057,7 +6077,17 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             self.beginRoomWhenEligible()
             #endif
             self.layoutMountedPreviews()
-            let rows = self.surface.visibleSourceRows().map { DebugLine(line: $0.line, y: $0.y, height: $0.height) }
+            let editor = self.surface.editor, mounted = self.surface.mountedSourceRange
+            let rows = self.surface.visibleSourceRows().map { row in
+                var result = DebugLine(line: row.line, y: row.y, height: row.height)
+                if let end = rustInlayLineEnd(row.line, in: self.surface.snapshot),
+                   end >= mounted.lowerBound, end <= mounted.upperBound,
+                   let position = editor.position(from: editor.beginningOfDocument, offset: end - mounted.lowerBound) {
+                    let rect = editor.caretRect(for: position)
+                    result.trailingX = inlayTrailingX(rect.offsetBy(dx: -editor.contentOffset.x, dy: -editor.contentOffset.y), row: result)
+                }
+                return result
+            }
             if buffer.visibleDebugLines != rows { buffer.visibleDebugLines = rows }
             let selections = self.visibleMultiSelection(in: buffer)
             if buffer.multiRects != selections { buffer.multiRects = selections }
@@ -6690,9 +6720,31 @@ private struct MobileCaretLanguage: View {
 }
 #endif
 
+private func nativeInlayTrailingX(source: NSString, fragment: NSRange, usedX: CGFloat) -> CGFloat? {
+    var contentEnd = 0
+    source.getLineStart(nil, end: nil, contentsEnd: &contentEnd, for: NSRange(location: fragment.location, length: 0))
+    return NSMaxRange(fragment) >= contentEnd ? usedX : nil
+}
+
+#if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+private func rustInlayLineEnd(_ line: Int, in snapshot: RustEditorSnapshot) -> Int? {
+    guard let range = snapshot.line(line) else { return nil }
+    var end = range.upperBound
+    if end > range.lowerBound, snapshot.string(in: (end - 1)..<end) == "\n" { end -= 1 }
+    if end > range.lowerBound, snapshot.string(in: (end - 1)..<end) == "\r" { end -= 1 }
+    return end
+}
+
+private func inlayTrailingX(_ rect: CGRect, row: DebugLine) -> CGFloat? {
+    guard !rect.isEmpty, rect.midY >= row.y, rect.midY < row.y + min(row.height, rect.height) else { return nil }
+    return rect.maxX
+}
+#endif
+
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("editor.inlayHints") private var showInlayHints = true
     @State private var railWidth: CGFloat = 24
     @State private var railMaximum: CGFloat = 24
     var buffer: DocumentBuffer
@@ -6709,6 +6761,26 @@ struct LanguageEditor: View {
     }
     private var minimapRequest: MinimapRequest {
         MinimapRequest(revision: buffer.sourceEditIdentity, provider: buffer.language?.minimapProvider)
+    }
+    private var inlineHintRequest: NativeInlineHintRequest? {
+        guard showInlayHints else { return nil }
+        return buffer.language?.inlineHintRequest(in: buffer)
+    }
+
+    private var inlineHintOverlay: some View {
+        let labels = showInlayHints ? buffer.language?.visibleInlineHints ?? [:] : [:]
+        let frameLine = debugger.flatMap { debug in
+            debug.sourceMatches(buffer) && !debug.values.isEmpty ? debug.line(in: buffer.file.path) : nil
+        }
+        return Canvas { context, size in
+            for row in buffer.visibleDebugLines where row.line != frameLine && row.y + row.height > 0 && row.y < size.height {
+                guard let label = labels[row.line], let trailingX = row.trailingX, trailingX >= 0 else { continue }
+                let x = trailingX + 8
+                let rendered = context.resolve(Text(label).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary))
+                guard x + rendered.measure(in: CGSize(width: .greatestFiniteMagnitude, height: row.height)).width <= size.width else { continue }
+                context.draw(rendered, at: CGPoint(x: x, y: row.y + row.height / 2), anchor: .leading)
+            }
+        }.allowsHitTesting(false).accessibilityHidden(true).clipped()
     }
     #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
     @State private var displayedRustSource: (file: UUID, revision: UUID, snapshot: RustEditorSnapshot)?
@@ -6865,7 +6937,13 @@ struct LanguageEditor: View {
                 }.clipped()
             }.frame(width: 24)
             lineNumbers
-            sourceEditor.overlay {
+            sourceEditor.overlay { inlineHintOverlay }
+            .task(id: inlineHintRequest) { [request = inlineHintRequest] in
+                guard let request else { return }
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled else { return }
+                await buffer.language?.readInlineHints(request)
+            }.overlay {
                 let passages = buffer.currentSpecificationPassages
                 if !passages.isEmpty {
                     Canvas { context, size in

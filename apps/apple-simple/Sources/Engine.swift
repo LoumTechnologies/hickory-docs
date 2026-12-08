@@ -862,6 +862,13 @@ struct NativeDependencyReading: Equatable {
     var hover = ""
     var signature = ""
     var inlayHints: [String] = []
+    private(set) var inlineHintProvider: UUID?
+    private var inlineHintReading: (request: NativeInlineHintRequest, labels: [Int: String])?
+    var visibleInlineHints: [Int: String] {
+        guard let buffer, let inlineHintReading,
+              inlineHintReading.request == inlineHintRequest(in: buffer) else { return [:] }
+        return inlineHintReading.labels
+    }
     private var inspectionSourceRevision=ExactSourceText("")
     var inspectionSource:String {get {inspectionSourceRevision.text} set {inspectionSourceRevision=ExactSourceText(newValue)}}
     var inspectionSelection = NSRange(location: 0, length: 0)
@@ -908,6 +915,7 @@ struct NativeDependencyReading: Equatable {
         diagnostics = []; diagnosticSource = ""; versionedEmptyDiagnostics = nil; hover = ""; signature = ""; inlayHints = []; inspectionID = UUID()
         epoch = UUID(); refreshTask?.cancel()
         minimapProvider = nil; minimapReading = nil
+        inlineHintProvider = nil; inlineHintReading = nil
         clearOccurrences()
         completionTriggers = []
         if let token=subscription { subscription=nil;connection.detach(token) }
@@ -916,6 +924,7 @@ struct NativeDependencyReading: Equatable {
     private func failed(_ error: Error) {
         epoch=UUID();inspectionID=UUID();completionID=UUID();navigationID=UUID();diagnosticID=UUID()
         minimapProvider = nil; minimapReading = nil
+        inlineHintProvider = nil; inlineHintReading = nil
         clearOccurrences()
         completionTriggers = []
         versionedEmptyDiagnostics = nil
@@ -950,6 +959,9 @@ struct NativeDependencyReading: Equatable {
             legend = ((caps["semanticTokensProvider"] as? [String: Any])?["legend"] as? [String: Any])?["tokenTypes"] as? [String] ?? []
             if caps["documentSymbolProvider"] as? Bool == true || caps["documentSymbolProvider"] is [String: Any] {
                 minimapProvider = epoch
+            }
+            if caps["inlayHintProvider"] as? Bool == true || caps["inlayHintProvider"] is [String: Any] {
+                inlineHintProvider = epoch
             }
             status = "LSP connected; checking semantic colors…"; changed()
         }
@@ -1098,6 +1110,33 @@ struct NativeDependencyReading: Equatable {
             widths.indices.contains(symbol.line) && symbol.character <= widths[symbol.line]
         }
         minimapReading = (revision, Array(landmarks.prefix(200)))
+    }
+
+    func inlineHintRequest(in buffer: DocumentBuffer) -> NativeInlineHintRequest? {
+        guard !buffer.isAgentDraft, let provider = inlineHintProvider,
+              let first = buffer.visibleDebugLines.first?.line,
+              let last = buffer.visibleDebugLines.last?.line, first <= last else { return nil }
+        return NativeInlineHintRequest(revision: buffer.sourceEditIdentity, provider: provider, rows: first...last)
+    }
+
+    func readInlineHints(_ key: NativeInlineHintRequest) async {
+        guard let buffer, buffer.language === self, inlineHintRequest(in: buffer) == key else { return }
+        let source = await completionSource(buffer.sourceRevision)
+        let lines = await Task.detached(priority: .utility) {
+            source.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
+        }.value
+        guard !Task.isCancelled, inlineHintRequest(in: buffer) == key,
+              lines.indices.contains(key.rows.upperBound) else { return }
+        let end = lines[key.rows.upperBound].utf16.count
+        sync()
+        let params: [String: Any] = ["textDocument": ["uri": uri], "range": [
+            "start": ["line": key.rows.lowerBound, "character": 0],
+            "end": ["line": key.rows.upperBound, "character": end],
+        ]]
+        guard let result = try? await request("textDocument/inlayHint", params), !Task.isCancelled,
+              buffer.language === self, inlineHintRequest(in: buffer) == key else { return }
+        let labels = nativeInlineHintLabels(result, lines: lines, rows: key.rows)
+        inlineHintReading = (key, labels)
     }
 
     // Background reads depend on source and connection, never the current caret or popup.
@@ -1674,7 +1713,41 @@ struct NativeParameterHint {
 }
 
 func nativeDebugURI(_ path:String)->String {path.hasPrefix("hick://") ? path:languageURI(path)}
-struct DebugLine: Equatable { var line: Int; var y: Double; var height: Double }
+struct NativeInlineHintRequest: Equatable {
+    let revision: UUID
+    let provider: UUID
+    let rows: ClosedRange<Int>
+}
+
+func nativeInlineHintLabels(_ result: Any, lines: [String], rows: ClosedRange<Int>) -> [Int: String] {
+    var labels: [Int: [(column: Int, label: String)]] = [:]
+    for item in (result as? [[String: Any]] ?? []).prefix(400) {
+        guard let position = item["position"] as? [String: Any],
+              let line = sourceChangeInteger(position["line"]), rows.contains(line), lines.indices.contains(line),
+              let column = sourceChangeInteger(position["character"]), column >= 0 else { continue }
+        let text = lines[line] as NSString
+        guard column <= text.length,
+              column == text.length || !(0xDC00...0xDFFF).contains(text.character(at: column)) else { continue }
+        let value = item["label"] as? String ??
+            (item["label"] as? [[String: Any]] ?? []).compactMap { $0["value"] as? String }.joined()
+        let label = String(value.prefix(120))
+        guard !label.isEmpty, !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { continue }
+        labels[line, default: []].append((column, label))
+    }
+    return labels.mapValues { values in
+        let ordered = values.enumerated().sorted {
+            ($0.element.column, $0.offset) < ($1.element.column, $1.offset)
+        }.map(\.element.label).joined(separator: "  ")
+        return String(ordered.prefix(240))
+    }
+}
+
+struct DebugLine: Equatable {
+    var line: Int
+    var y: Double
+    var height: Double
+    var trailingX: CGFloat? = nil
+}
 enum NativeDebugAttach: Decodable {
     case endpoint(UInt16)
     case localProcess(UInt32, String)

@@ -97,6 +97,94 @@ import AppKit
         XCTAssertEqual(session.draft.base, "")
     }
 
+    func testInlineHintLabelsValidateSourcePositionsAndKeepProviderOrderAtTheSameColumn() {
+        func hint(_ line: Int, _ character: Int, _ label: Any) -> [String: Any] {
+            ["position": ["line": line, "character": character], "label": label]
+        }
+        let reply = [hint(0, 3, "second="), hint(0, 1, "invalid"), hint(0, 2, [["value": ": "], ["value": "Book"]]),
+                     hint(0, 3, "third="), hint(1, 0, "off-screen"), hint(0, 2, "one\ntwo")]
+        XCTAssertEqual(nativeInlineHintLabels(reply, lines: ["🙂x", "other"], rows: 0...0), [0: ": Book  second=  third="])
+    }
+
+    func testMountedInlineHints() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_MAC_GENERATED_ENGINE"],
+              let source = environment["HICKORY_MAC_INLINE_SOURCE"] else {
+            throw XCTSkip("Run the inline reading fixture with --mac-inline-reading-only.")
+        }
+        let engine = try Engine(address: origin)
+        let files = try await engine.files().tree
+        let file = try XCTUnwrap(files.first { $0.path == "inline_reading.py" })
+        let loaded = try await engine.file(file)
+        XCTAssertEqual(loaded.content, source)
+        let buffer = DocumentBuffer(file: file, text: loaded)
+        let language = NativeLanguage(engine: engine, buffer: buffer)
+        buffer.language = language
+        _ = NSApplication.shared
+        let suite = "HickoryInlineHintTest.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: "editor.inlayHints")
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil).defaultAppStorage(defaults))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 430),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer {
+            language.close(); window.orderOut(nil); window.contentView = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func settle(_ check: () -> Bool) async throws {
+            for _ in 0..<400 {
+                host.layoutSubtreeIfNeeded()
+                if check() { return }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        func stockInput(_ view: NSView) -> SimpleMacTextView? {
+            if let text = view as? SimpleMacTextView, text.accessibilityLabel() == file.path { return text }
+            return view.subviews.lazy.compactMap(stockInput).first
+        }
+        let input: NSView & NSTextInputClient
+        if environment["HICKORY_RUST_EDITOR"] == "1" {
+            #if canImport(HickoryRustEditor)
+            try await settle { buffer.rustEditor?.surface.editor.window === window }
+            input = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+            #else
+            throw EngineError(message: "The Rust-backed source editor was not built.")
+            #endif
+        } else {
+            try await settle { stockInput(host) != nil }
+            input = try XCTUnwrap(stockInput(host))
+        }
+        let scroll = try XCTUnwrap(input.enclosingScrollView)
+        XCTAssertTrue(window.makeFirstResponder(input))
+        let caret = NSRange(location: 0, length: 0)
+        XCTAssertTrue(buffer.selectSourceRange?(caret, source) == true)
+        let viewport = scroll.contentView.bounds
+        language.start()
+        try await settle { language.visibleInlineHints[6]?.contains("amount=") == true }
+        XCTAssertEqual(language.visibleInlineHints[5], ": Book")
+        XCTAssertTrue(language.visibleInlineHints[6]?.contains("amount=") == true, "\(language.visibleInlineHints)")
+        let sourceTail = try XCTUnwrap(buffer.visibleDebugLines.first(where: { $0.line == 6 })?.trailingX)
+        XCTAssertGreaterThan(sourceTail, 100)
+        XCTAssertLessThan(sourceTail, viewport.width - 160)
+        XCTAssertEqual(input.selectedRange(), caret)
+        XCTAssertEqual(scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.firstResponder === input)
+
+        input.insertText("# draft\n", replacementRange: caret)
+        XCTAssertTrue(language.visibleInlineHints.isEmpty)
+        try await settle { language.visibleInlineHints[7]?.contains("amount=") == true }
+        XCTAssertEqual(language.visibleInlineHints[6], ": Book")
+        XCTAssertTrue(language.visibleInlineHints[7]?.contains("amount=") == true)
+        XCTAssertEqual(input.selectedRange(), NSRange(location: 8, length: 0))
+        XCTAssertEqual(buffer.text, "# draft\n" + source)
+        XCTAssertEqual(scroll.contentView.bounds, viewport)
+        XCTAssertTrue(window.firstResponder === input)
+        let saved = try await engine.file(file)
+        XCTAssertEqual(saved.content, source)
+    }
+
     func testMountedGeneratedOccurrences() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let origin = environment["HICKORY_MAC_GENERATED_ENGINE"],
