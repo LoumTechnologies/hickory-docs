@@ -533,6 +533,7 @@ async function inlineReadingFixture() {
     "book = Book()",
     "value: str = book.checkout(2)",
     'print(book.checkout(1), ")")',
+    'cost: int = "wrong"',
     ...Array.from({ length: 85 }, (_, index) => "# Retained row " + index),
     "def footer():",
     "    return book",
@@ -610,8 +611,9 @@ async function verifyNativeInlineReading(page, tree, { path, source }) {
     return rows.findLast(row => row.id === id && row.revision === revision && accepts(row.payload));
   }, kind + " for the exact native source");
   const colors = await observe("colors", ([ranges]) => ranges.some(([from, to]) => from === 6 && to === 10));
+  const wrong = source.indexOf('"wrong"');
   const diagnostics = await observe("diagnostics", ([rows]) => rows.some(row =>
-    row.message.includes("int") && row.message.includes("str") && row.from >= source.indexOf("value:")));
+    row.from === wrong && row.to === wrong + '"wrong"'.length));
   const hasHints = ([hints]) => hints.some(row => row.label.includes(": Book")) &&
     hints.some(row => row.label.includes("amount="));
   const hints = await observe("hints", hasHints);
@@ -1402,7 +1404,14 @@ try {
   } else if (lines) {
     await verifyNativeLines(page, tree, lines);
   } else if (inline) {
-    await verifyNativeInlineReading(page, tree, inline);
+    try {
+      await verifyNativeInlineReading(page, tree, inline);
+    } catch (error) {
+      const packets = await page.evaluate(() => Object.fromEntries(
+        Object.entries(window.winInline ?? {}).map(([kind, rows]) => [kind, rows.slice(-3)]))).catch(() => undefined);
+      console.error("WinForms inline reading trace", JSON.stringify(packets).slice(0, 8000));
+      throw error;
+    }
   } else if (contributor) {
     const requests = [];
     try {
