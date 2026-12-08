@@ -135,8 +135,7 @@ def exclusive_new_window_acceptance(driver, folder):
     driver.act("append", path=path, text=" unsaved")
     driver.act("exclusive-new-window", path=path, draft="before unsaved")
     assert (folder / path).read_text() == "before"
-    driver.act("open", path=path)
-    assert driver.act("content", path=path) == "before"
+    assert driver.act("content", path=path) == "before reopened draft"
 
 
 def early_source_acceptance(driver, folder):
@@ -2277,7 +2276,7 @@ raise RuntimeError('wrong assistant fence')
                 print(f"Browser: {package_fixture[0]['manifest']} package review, guarded save, stale restore refusal, Terminal and saved inventory passed")
             elif "--new-window-only" in sys.argv:
                 exclusive_new_window_acceptance(driver, folder)
-                print("Browser: disconnected New Window, duplicate workspace refusal, preserved draft and release on close passed")
+                print("Browser: New Window and connection loss share folder choices, reopening preserves the draft, and duplicate windows are refused")
             elif "--early-source-only" in sys.argv:
                 early_source_acceptance(driver, folder)
                 print("Browser: readable first-open source survives delayed and failed ownership; guarded editing attaches to the same editor")

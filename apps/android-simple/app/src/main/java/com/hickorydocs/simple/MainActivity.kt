@@ -107,12 +107,13 @@ class MainActivity : ComponentActivity() {
     val projectEpoch = workspace.sourceNavigationEpoch
     var newProject by remember(projectEngine, projectWorkspace, projectEpoch, workspace.windowConnectionLost) { mutableStateOf(false) }
     var directoryPicker by remember(workspace.engine, workspace.windowConnectionLost) { mutableStateOf<String?>(null) }
+    val folderOrigin = workspace.engine?.origin?.toString() ?: suggestedServer
     val openDirectory: () -> Unit = {
         if (!workspace.connecting) {
             if (workspace.engine != null && !workspace.windowConnectionLost) {
                 directoryPicker = workspace.directoryScope.takeIf { workspace.workspaceFolder(it) != null }.orEmpty()
-            } else if (suggestedServer != null) {
-                workspace.address = suggestedServer
+            } else if (folderOrigin != null) {
+                workspace.address = folderOrigin
                 scope.launch { workspace.connect() }
             } else {
                 showServerConnection()
@@ -170,7 +171,7 @@ class MainActivity : ComponentActivity() {
     }) {
         Row(Modifier.fillMaxWidth().height(32.dp)) {
             CommandMenu("File", commands.filter {
-                it.group == "File" && (!workspace.windowConnectionLost || it.id == "file.connect" || it.id == "file.window")
+                it.group == "File" && (!workspace.windowConnectionLost || it.id in listOf("file.connect", "file.directory", "file.window"))
             })
             if (!workspace.windowConnectionLost) {
                 val editCommands = commands.filter { it.group == "Edit" }.map { command ->
@@ -218,24 +219,19 @@ class MainActivity : ComponentActivity() {
         }
         HorizontalDivider()
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            if (workspace.windowConnectionLost) {
-                Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text("Workspace connection ended. Reconnect to continue.")
-                    Button(onClick = showServerConnection) { Text("Connect to a Workspace Server…") }
-                }
-            } else if (workspace.engine != null || workspace.currentBuffer != null) {
+            if (!workspace.windowConnectionLost && (workspace.engine != null || workspace.currentBuffer != null)) {
                 CompositionLocalProvider(LocalIDEEditorPalette provides ideEditorPalette(studio)) {
                     Pane(workspace, workspace.layout.rootID)
                 }
             } else {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (workspace.connecting) {
-                        Text("Opening workspace…")
+                        Text("Opening folder…")
                     } else {
                         Text("Welcome to Hickory Docs", style = MaterialTheme.typography.headlineMedium,
                             modifier = Modifier.semantics { heading() })
-                        if (suggestedServer != null) Button(onClick = openDirectory) { Text("Open Workspace") }
-                        Button(onClick = showServerConnection) { Text("Connect to a Workspace Server…") }
+                        if (folderOrigin != null) Button(onClick = openDirectory) { Text("Open Folder") }
+                        Button(onClick = showServerConnection) { Text("Open Remote Folder…") }
                         if (workspace.status.isNotEmpty()) Text(workspace.status, fontSize = 12.sp)
                     }
                 }

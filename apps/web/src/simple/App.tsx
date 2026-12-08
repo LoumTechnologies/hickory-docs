@@ -253,7 +253,7 @@ export function App() {
           return;
         }
         const message = event.data === "already-open" ? "That workspace is already open in another window." :
-          "This server no longer hosts the original workspace session. Open it in a new window.";
+          "This folder is no longer available in this session. Open it in a new window.";
         claim.current = null;
         setFailure(message);
         setConnection("welcome");
@@ -264,8 +264,8 @@ export function App() {
         clearTimeout(timer);
         if (claim.current !== socket) { resolve(null); return; }
         claim.current = null;
-        const message = admitted ? "Workspace connection ended. Reconnect to continue." :
-          "Could not open the workspace on this server. Check its address and try again.";
+        const message = admitted ? "The folder closed. Open it again to continue." :
+          "Could not open the folder. Try again or choose a remote folder.";
         setFailure(message);
         setConnection("welcome");
         resolve(message);
@@ -287,7 +287,7 @@ export function App() {
       <WorkspaceApp connected={connection === "opened"}
         sendDecision={change => reviewOnWorkspaceWindow(claim.current, change)} />
     </div>}
-    {connection === "opening" && <main className="workspace-welcome"><p role="status">Opening workspace…</p></main>}
+    {connection === "opening" && <main className="workspace-welcome"><p role="status">Opening folder…</p></main>}
     {connection === "welcome" && <WorkspaceWelcome initialError={failure} retry={connect} />}
   </>;
 }
@@ -1084,11 +1084,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   });
   if (requestedPath === null && workspaceLookup !== "opened") {
     if (workspaceLookup === "opening") {
-      return <main className="workspace-welcome"><p role="status">Opening workspace…</p></main>;
+      return <main className="workspace-welcome"><p role="status">Opening folder…</p></main>;
     }
     return <WorkspaceWelcome retry={async () => {
       await loadFiles();
-      return listingFailure.current && "Could not open the workspace on this server. Check its address and try again.";
+      return listingFailure.current && "Could not open the folder. Try again or choose a remote folder.";
     }} />;
   }
   return <SimpleLanguages buffers={buffers}><SourceTestGutterProvider workspace={workspaceRoot}><SourceCoverageProvider workspace={overlayScope}><BuildProblemsProvider buffers={buffers}
@@ -1285,8 +1285,8 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
     </form> : <div className="workspace-welcome-actions">
       <button type="button" disabled={busy} data-tip={pendingReason} aria-description={pendingReason} onClick={() => {
         if (!openDesktopDirectory()) void retryCurrent();
-      }}>{"hickoryDesktopFolderPicker" in window ? "Open Directory…" : "Open Workspace"}</button>
-      <button type="button" disabled={busy} data-tip={pendingReason} aria-description={pendingReason} onClick={() => { setConnecting(true); setError(""); }}>Connect to a Workspace Server…</button>
+      }}>{"hickoryDesktopFolderPicker" in window ? "Open Folder…" : "Open Folder"}</button>
+      <button type="button" disabled={busy} data-tip={pendingReason} aria-description={pendingReason} onClick={() => { setConnecting(true); setError(""); }}>Open Remote Folder…</button>
     </div>}
     {(error || initialError) && <p role="alert">{error || initialError}</p>}
   </section></main>;

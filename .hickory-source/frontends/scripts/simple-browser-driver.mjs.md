@@ -18,6 +18,11 @@ Keep Playwright-specific selectors and gestures in this adapter. The Python acce
 
 The file-editing acceptance path opens real files through the File menu, presses Return and two Tabs, saves all three whitespace styles and checks Save As against disk. It runs alone with `--file-editing-only`; browser startup failures are not passing UI evidence.
 
+The New Window witness first checks that a folder can have only one window
+claim. It then drops the admitted window's socket without closing the page,
+compares the visible folder choices with the blank window, and reopens the
+same folder to verify the draft. The Python flow checks the saved file on disk.
+
 The editor-navigation witness chooses independent policies through the visible
 Edit menu, sends real modifier-arrow keys, observes the browser's selected text,
 and reloads to check persistence. It also checks editor geometry and unchanged
@@ -2696,16 +2701,16 @@ try {
           await welcome.waitFor();
           if (await address.count() || await page.getByRole("alert").count())
             throw new Error("A blank launch should show workspace choices without an address field or a failure.");
-          await page.getByRole("button", { name: "Connect to a Workspace Server…", exact: true }).click();
+          await page.getByRole("button", { name: "Open Remote Folder…", exact: true }).click();
           await address.fill("https://user@example.test");
           await page.getByRole("button", { name: "Connect", exact: true }).click();
           await page.getByRole("alert").getByText(/without a path or credentials/).waitFor();
           await page.getByRole("button", { name: "Back", exact: true }).click();
           if (await address.count() || await page.getByRole("alert").count())
             throw new Error("Back should return to the welcome choices.");
-          const open = page.getByRole("button", { name: "Open Workspace", exact: true });
+          const open = page.getByRole("button", { name: "Open Folder", exact: true });
           await open.click();
-          await page.getByRole("alert").getByText(/Could not open the workspace/).waitFor();
+          await page.getByRole("alert").getByText(/Could not open the folder/).waitFor();
           await expect(address).toHaveCount(0);
           await page.unroute(files, unavailable);
           await open.click();
@@ -2735,18 +2740,25 @@ try {
           break;
         }
         case "exclusive-new-window": {
-          const opening = page.context().waitForEvent("page", { timeout: 10000 });
+          const context = page.context();
+          let windowSocket;
+          await context.routeWebSocket("**/api/simple-window", route => {
+            windowSocket = route.connectToServer();
+          });
+          const opening = context.waitForEvent("page", { timeout: 10000 });
           await menu("File", "New Window");
           const child = await opening;
           const welcome = child.getByRole("heading", { name: "Welcome to Hickory Docs", exact: true });
           const files = child.locator('[aria-label="Files"]');
           const history = child.getByRole("tab", { name: "Agent History", exact: true });
-          const connect = child.getByRole("button", { name: "Open Workspace", exact: true });
+          const open = child.getByRole("button", { name: "Open Folder", exact: true });
+          const choices = child.getByRole("region", { name: "Welcome to Hickory Docs" }).getByRole("button");
           await expect(welcome).toBeVisible();
+          const blankChoices = await choices.allTextContents();
           await expect(files).toHaveCount(0);
           await expect(history).toHaveCount(0);
           await expect(child.getByRole("alert")).toHaveCount(0);
-          await connect.click();
+          await open.click();
           await expect(child.getByRole("alert")).toHaveText("That workspace is already open in another window.");
           await expect(files).toHaveCount(0);
           await expect(history).toHaveCount(0);
@@ -2754,11 +2766,25 @@ try {
           await page.close();
           page = child;
           await expect(async () => {
-            if (await connect.isVisible()) await connect.click({ timeout: 2000 });
+            if (await open.isVisible()) await open.click({ timeout: 2000 });
             await expect(files).toBeVisible({ timeout: 1000 });
           }).toPass({ timeout: 12000 });
           await expect(welcome).toBeHidden();
-          await expect(files.getByRole("button", { name: request.path, exact: true })).toBeVisible();
+          await files.getByRole("button", { name: request.path, exact: true }).click();
+          const draft = editor(request.path);
+          await draft.fill("before reopened draft");
+
+          // Drop the real claim socket while leaving the folder and editor running.
+          await windowSocket.close();
+          await expect(welcome).toBeVisible();
+          await expect(choices).toHaveText(blankChoices);
+          await expect(files).toBeHidden();
+          await expect(draft).toBeHidden();
+          await expect(async () => {
+            if (await open.isVisible()) await open.click({ timeout: 2000 });
+            await expect(draft).toBeVisible({ timeout: 1000 });
+          }).toPass({ timeout: 12000 });
+          await expect(draft).toHaveText("before reopened draft");
           break;
         }
         case "startup-held": {

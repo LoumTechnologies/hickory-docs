@@ -85,7 +85,7 @@ struct WorkspaceView: View {
             HStack {
                 Menu("File") {
                     ForEach(menuCommands.filter {
-                        $0.group == "File" && (!workspace.windowConnectionLost || ["file.connect", "file.window"].contains($0.id))
+                        $0.group == "File" && (!workspace.windowConnectionLost || ["file.connect", "file.directory", "file.window"].contains($0.id))
                     }) { WorkspaceCommandButton(command: $0) }
                     if let closeWindow {
                         Button("Close Window", action: closeWindow)
@@ -123,12 +123,7 @@ struct WorkspaceView: View {
             }.padding(.horizontal, 8).frame(height: 32)
             Divider()
             #endif
-            if workspace.windowConnectionLost {
-                VStack(spacing: 12) {
-                    Text("Workspace connection ended. Reconnect to continue.")
-                    Button("Connect to a Workspace Server…", action: showServerConnection)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if workspace.engine != nil || workspace.currentBuffer != nil {
+            if !workspace.windowConnectionLost && (workspace.engine != nil || workspace.currentBuffer != nil) {
                 PaneView(workspace: workspace, id: workspace.layout.rootID)
             } else {
                 welcome
@@ -327,22 +322,17 @@ struct WorkspaceView: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !startupResolved || connectingWorkspace {
-                ProgressView("Opening workspace…")
+                ProgressView("Opening folder…")
             } else {
                 Text("Welcome to Hickory Docs").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 #if os(macOS)
                 MacKeyboardPresetPicker()
-                if LocalWorkspaceHost.isAvailable {
-                    Button("Open or Create Directory…", action: openDirectory)
-                        .buttonStyle(.borderedProminent)
-                }
-                #else
-                if suggestedServer != nil {
-                    Button("Open Workspace", action: openDirectory)
-                        .buttonStyle(.borderedProminent)
-                }
                 #endif
-                Button("Connect to a Workspace Server…", action: showServerConnection)
+                if let openFolderTitle {
+                    Button(openFolderTitle, action: openDirectory)
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Open Remote Folder…", action: showServerConnection)
                 if !workspace.status.isEmpty {
                     Text(workspace.status).font(.caption).textSelection(.enabled)
                 }
@@ -350,6 +340,17 @@ struct WorkspaceView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var folderOrigin: String? {
+        workspace.engine?.origin.absoluteString ?? suggestedServer
+    }
+
+    private var openFolderTitle: String? {
+        #if os(macOS)
+        if LocalWorkspaceHost.isAvailable { return "Open or Create Folder…" }
+        #endif
+        return folderOrigin == nil ? nil : "Open Folder"
     }
 
     private func openDirectory() {
@@ -363,8 +364,8 @@ struct WorkspaceView: View {
         if workspace.engine != nil, !workspace.windowConnectionLost {
             directoryPickerEpoch = workspace.sourceNavigationEpoch
             directoryPicker = workspace.openFolderPath
-        } else if let suggestedServer {
-            workspace.address = suggestedServer
+        } else if let folderOrigin {
+            workspace.address = folderOrigin
             Task { await connectWorkspace() }
         } else {
             showServerConnection()

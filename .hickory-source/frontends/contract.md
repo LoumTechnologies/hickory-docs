@@ -301,15 +301,15 @@ Light and Dark persist as workspace application preferences. Appearance and
 theme changes keep the mounted editor, draft and undo history. Reusable editor controls retain their
 platform appearance when the host supplies no style.
 
-A launch without a selected workspace offers a welcome screen. On macOS with a
-bundled host, **Open or Create Directory…** opens the native picker. Its
+A launch without a selected folder offers Welcome. Apple, Android and the
+browser return to the same folder choices when the window loses its session.
+On macOS with a bundled host, **Open or Create Folder…** opens the native picker. Its
 **New Folder** button creates a directory, and **Open Directory** starts a local
 workspace for the selected directory. On KDE and Windows with a bundled host,
 **Open Directory…** opens the platform folder picker for a local workspace.
-In the browser and on mobile, **Open Workspace** opens the known host when one
-is available.
-**Connect to a Workspace Server…** reveals an address field for choosing a
-server. iOS, Android and the browser use an existing host. The browser,
+In the browser and on mobile, **Open Folder** opens the known folder when one
+is available. **Open Remote Folder…** reveals the address field. iOS, Android
+and the browser use an existing host. The browser,
 KDE and WinForms use the editor served at that host's origin. File and
 preconfigured workspace launches go directly to the requested workspace.
 A readable startup preview stays available while workspace authority loads.
