@@ -332,9 +332,12 @@ async function verifyContributorOccurrences(page, pane, traced, profile, id, rev
   const currentMarks = async () => (await traced()).packets
     .findLast(packet => packet.id === id && packet.data.occurrences)?.data.occurrences;
   const key = keys => sendNativeKeys(keys, { focusEditor: false });
-  // The first request can beat the child's first open, so reveal the same
-  // current caret again after a reply with no projected ranges.
+  // The first request can beat the child's first open. The native host
+  // suppresses duplicate caret reports, so a retry needs a real move.
   await eventually(async () => {
+    if ((await viewport())?.caret === outer[0].from) {
+      await select(outer[0].from + 1);
+    }
     await select(outer[0].from);
     for (let attempt = 0; attempt < 14; attempt++) {
       if (JSON.stringify(await currentMarks()) === JSON.stringify(outer)) return true;
