@@ -8179,6 +8179,30 @@ unverified; restoration and private Forget confer no source-save permission.
 
 ## Complete source actions and original editor intentions
 
+### Review TypeScript import organization
+
+**Organize imports** in Edit requests the provider's file-wide import
+action. TypeScript Language Server 6.1.0 with TypeScript 6.0.3 sorts and
+combines imports in this action. **Remove Unused Imports** remains a
+separate provider action under source cleanup.
+
+Chromium replayed the dedicated command at `/` and `/simple.html` in the
+CodeMirror editor. The preview kept the selection, viewport and existing
+dirty draft. Apply changed `{ zebra, unused, useful }` to
+`{ unused, useful, zebra }`. Workspace Undo restored the prior draft and
+Redo restored the organized draft. The emoji, unsaved comment, editor
+instance and saved bytes were retained. The exact resulting draft compiled
+under TypeScript's strict mode. Replay with
+`python3 scripts/test-provider-refactor-host.py browser --organize-imports-only`
+and add `--browser-root` for `/`.
+
+Mounted macOS AppKit replayed the same file and command. Review preserved
+the native selection. Apply, workspace Undo and Redo retained the editor,
+viewport and saved bytes, and the exact resulting draft passed strict
+TypeScript compilation. Replay with the `apple` host in the same command.
+
+### Review the complete provider action family
+
 The shared action menu now reaches source cleanup and generation through the
 provider's standard `source` action family on browser, Apple and Android. Requests
 cover the complete authored file. Family checks survive lazy resolution and fresh
