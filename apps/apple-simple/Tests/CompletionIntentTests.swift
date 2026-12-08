@@ -97,6 +97,97 @@ import AppKit
         XCTAssertEqual(session.draft.base, "")
     }
 
+    func testMountedGeneratedOccurrences() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_MAC_GENERATED_ENGINE"],
+              let expected = environment["HICKORY_MAC_GENERATED_SOURCE"] else {
+            throw XCTSkip("Run the generated occurrence fixture with --mac-generated-occurrences-only.")
+        }
+        let engine = try Engine(address: origin)
+        let files = try await engine.files().tree
+        let file = try XCTUnwrap(files.first { $0.path == "shadowed.py" })
+        XCTAssertNotNil(file.generated_by)
+        let loaded = try await engine.file(file)
+        XCTAssertEqual(loaded.content, expected)
+        let buffer = DocumentBuffer(file: file, text: loaded)
+        let language = NativeLanguage(engine: engine, buffer: buffer)
+        buffer.language = language
+        XCTAssertTrue(buffer.readOnly)
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 410),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { language.close(); window.orderOut(nil); window.contentView = nil }
+        func settle(_ check: () -> Bool) async throws {
+            for _ in 0..<400 {
+                host.layoutSubtreeIfNeeded()
+                if check() { return }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        func appKitInput(_ view: NSView) -> SimpleMacTextView? {
+            if let text = view as? SimpleMacTextView, text.accessibilityLabel() == file.path { return text }
+            return view.subviews.lazy.compactMap(appKitInput).first
+        }
+        let input: NSView & NSTextInputClient
+        let viewport: NSScrollView
+        if environment["HICKORY_RUST_EDITOR"] == "1" {
+            #if canImport(HickoryRustEditor)
+            try await settle { buffer.rustEditor?.surface.editor.window === window }
+            let surface = try XCTUnwrap(buffer.rustEditor?.surface)
+            input = surface.editor
+            viewport = surface.scroll
+            #else
+            throw EngineError(message: "The Rust-backed source editor was not built.")
+            #endif
+        } else {
+            try await settle { appKitInput(host) != nil }
+            let text = try XCTUnwrap(appKitInput(host))
+            input = text
+            viewport = try XCTUnwrap(text.enclosingScrollView)
+            XCTAssertFalse(text.isEditable)
+        }
+        XCTAssertTrue(window.makeFirstResponder(input))
+        language.start()
+        try await settle { language.status.hasPrefix("LSP") }
+        XCTAssertTrue(language.status.hasPrefix("LSP"), language.status)
+        func move(_ location: Int, length: Int = 0) throws {
+            let range = NSRange(location: location, length: length)
+            XCTAssertTrue(buffer.selectSourceRange?(range, expected) == true)
+            XCTAssertEqual(input.selectedRange(), range)
+        }
+        func mark(_ from: Int, write: Bool) -> NativeOccurrence {
+            NativeOccurrence(range: NSRange(location: from, length: 5), write: write)
+        }
+        let outer = [mark(17, write: true), mark(31, write: true), mark(137, write: false)]
+        let inner = [mark(95, write: true), mark(120, write: false)]
+        try move(17)
+        let bounds = viewport.contentView.bounds
+        try await settle { language.occurrences == outer }
+        XCTAssertEqual(language.occurrences, outer)
+        if let storage = (input as? SimpleMacTextView)?.textStorage {
+            XCTAssertNotNil(storage.attribute(.backgroundColor, at: 17, effectiveRange: nil))
+            XCTAssertNotNil(storage.attribute(.backgroundColor, at: 137, effectiveRange: nil))
+            XCTAssertNil(storage.attribute(.backgroundColor, at: (expected as NSString).range(of: "\"total\"").location + 1, effectiveRange: nil))
+        }
+        XCTAssertEqual(viewport.contentView.bounds, bounds)
+        try move(17, length: 5)
+        XCTAssertTrue(language.occurrences.isEmpty)
+        try move(95)
+        try await settle { language.occurrences == inner }
+        XCTAssertEqual(language.occurrences, inner)
+        XCTAssertTrue(language.moveOccurrence(forward: true))
+        XCTAssertEqual(input.selectedRange(), NSRange(location: 120, length: 0))
+        XCTAssertTrue(window.firstResponder === input)
+        input.insertText("x", replacementRange: input.selectedRange())
+        XCTAssertEqual(buffer.text, expected)
+        XCTAssertEqual(input.selectedRange(), NSRange(location: 120, length: 0))
+        let saved = try await engine.file(file)
+        XCTAssertEqual(saved.content, expected)
+    }
+
     func testMountedOccurrencesRejectAnOlderBindingReply() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

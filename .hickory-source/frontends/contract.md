@@ -6223,7 +6223,7 @@ sentinel stayed byte-identical. Replay with
 Set `HICKORY_ANDROID_DRAFT_JNI_DIR` to select the Rust-backed build.
 Mounted Android keyboard and touch evidence is still pending.
 
-### Generated Python occurrence reading in the browser
+### Generated Python occurrence reading
 
 At both `/` and `/simple.html`, basedpyright marked the generated
 `shadowed.py` writes at `[17,22)` and `[31,36)` and the read at
@@ -6237,6 +6237,17 @@ Replay with `--rust-generated-occurrences-only`, `--browser-root` for
 the main entry, and `--stock-source-editor` for CodeMirror. The four
 `generated-occurrences-*.log` receipts are in
 `target/issue137-compose-contributor/`.
+
+The mounted stock AppKit editor opened the same generated `shadowed.py`
+through the engine. Basedpyright marked the same outer and inner ranges.
+The AppKit view painted the outer write and read, left the same-spelled
+string clear, and removed the marks when the selection expanded. Next
+Occurrence reached the inner read at UTF-16 offset 120. The mounted view
+retained focus and scroll when marks arrived, rejected typing `x` at that
+offset, and preserved the exact bytes of `shadowed.py` and `producer.md`.
+Replay with `python3 scripts/test-simple-browser.py --mac-generated-occurrences-only`.
+Set `HICKORY_RUST_EDITOR=1` to exercise the Rust-backed variant. Its local
+test build reached linking, then failed during code signing before execution.
 
 ### Working Python source with a Git comparison
 

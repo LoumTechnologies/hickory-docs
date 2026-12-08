@@ -1740,7 +1740,8 @@ if __name__ == "__main__":
         draft_occurrences = draft_runnable_occurrences or "--agent-draft-occurrences-only" in sys.argv
         runnable_occurrences = draft_runnable_occurrences or "--rust-runnable-fence-occurrences-only" in sys.argv
         fence_occurrences = draft_occurrences or runnable_occurrences or "--rust-fence-occurrences-only" in sys.argv
-        generated_occurrences = "--rust-generated-occurrences-only" in sys.argv
+        mac_generated_occurrences = "--mac-generated-occurrences-only" in sys.argv
+        generated_occurrences = mac_generated_occurrences or "--rust-generated-occurrences-only" in sys.argv
         comparison_occurrences = "--rust-comparison-occurrences-only" in sys.argv
         stock_occurrences = draft_occurrences or (
             (generated_occurrences or comparison_occurrences) and "--stock-source-editor" in sys.argv
@@ -2096,6 +2097,22 @@ raise RuntimeError('wrong assistant fence')
             ui_origin = f"http://127.0.0.1:{ui_port}"
             engine = start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE", str(ROOT / "target/debug/examples/engine_client")), str(folder), "window", ui_origin], env=environment); processes.append(engine)
             backend = origin(engine)
+            if mac_generated_occurrences:
+                env = {**environment, "HICKORY_MAC_GENERATED_ENGINE": backend,
+                       "HICKORY_MAC_GENERATED_SOURCE": occurrence_source}
+                test = "MacCaretCompletionTests/testMountedGeneratedOccurrences"
+                if bundle := env.get("HICKORY_MAC_GENERATED_TEST_BUNDLE"):
+                    command = ["xcrun", "xctest", "-XCTest", "HickorySimpleTests." + test, bundle]
+                elif env.get("HICKORY_RUST_EDITOR") == "1":
+                    command = ["just", "_apple-simple-swift", "test", "--filter", test]
+                else:
+                    env["HICKORY_RUST_EDITOR"] = "0"
+                    command = ["swift", "test", "--package-path", "apps/apple-simple",
+                               "--scratch-path", "target/apple-simple-appkit-spm", "--filter", test]
+                subprocess.run(command, cwd=ROOT, env=env, check=True, timeout=420)
+                assert (folder / occurrence_path).read_bytes() == occurrence_saved
+                assert (folder / "producer.md").read_bytes() == occurrence_producer
+                sys.exit(0)
             if "--workbook-apple-only" in sys.argv:
                 subprocess.run(["swift", "test", "--package-path", "apps/apple-simple", "--scratch-path",
                     "target/apple-simple-spm", "--filter", "ParityTests/testLiveWorkbookContextAndFenceDebug"],
