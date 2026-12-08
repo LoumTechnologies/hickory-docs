@@ -512,11 +512,7 @@ private class RustCaretLanguage(
         if (!readable(view) || buffer.language !== reading.service ||
             reading.service.caretProviderVersion != reading.provider || buffer.sourceRevision != reading.revision ||
             buffer.sourceSelection != reading.caret) return false
-        val caret = reading.caret.start
-        val targets = reading.marks.filter { caret !in it.from until it.to }
-        val target = if (forward) targets.firstOrNull { it.from > caret } ?: targets.firstOrNull()
-            else targets.lastOrNull { it.from < caret } ?: targets.lastOrNull()
-        if (target == null) return false
+        val target = nativeOccurrenceTarget(reading.marks, reading.caret.start, forward) ?: return false
         val offset = target.from.toLong()
         return binding.confirmedSnapshot(view)?.use { view.selectSource(it, SourceSelection(offset, offset)) } ?: false
     }

@@ -21,6 +21,11 @@ A focused Agent tab supplies its own composer buffer for these two commands.
 Confirm the same buffer and engine before adopting a response. The composer
 keeps its draft on the conversation and has no workspace file save target.
 
+Next Occurrence and Previous Occurrence use the current Android workspace
+buffer even when the Edit menu has taken focus. The command checks the
+buffer, selection, draft revision, and provider before moving the caret,
+then returns focus to that same editor.
+
 <ui:copy id="simple-workspace-command-adapters-android">
 package com.hickorydocs.simple
 
@@ -266,6 +271,32 @@ private enum class LineCommand {
 
 private val androidCompletionCommand = CommandDescriptor("editor.complete", "Show Completions", "Edit", "writable")
 private val androidSignatureCommand = CommandDescriptor("editor.signature", "Show Parameter Hints", "Edit", "editor")
+private val androidNextOccurrence = CommandDescriptor("editor.nextOccurrence", "Next Occurrence", "Edit", "editor")
+private val androidPreviousOccurrence = CommandDescriptor("editor.previousOccurrence", "Previous Occurrence", "Edit", "editor")
+
+// Opening the touch menu can retire the editor's painted marks. Ask for the
+// current caret again and verify that the workspace still owns the reply.
+private suspend fun Workspace.moveOccurrence(forward: Boolean) {
+    val buffer = currentBuffer ?: return
+    val provider = buffer.language ?: run {
+        status = "Language services are unavailable for this source."
+        return
+    }
+    val source = buffer.text
+    val selection = buffer.sourceSelection
+    val revision = buffer.sourceRevision
+    val providerVersion = provider.caretProviderVersion
+    if (buffer.resourceDeleted || !selection.collapsed || buffer.multiRanges.size > 1 || buffer.state.composition != null) return
+    val occurrences = provider.readOccurrences(source, selection.start)
+    if (currentBuffer !== buffer || buffer.language !== provider || provider.caretProviderVersion != providerVersion ||
+        buffer.sourceRevision != revision || buffer.sourceSelection != selection || buffer.resourceDeleted ||
+        buffer.state.composition != null || buffer.multiRanges.size > 1) return
+    val target = nativeOccurrenceTarget(occurrences, selection.start, forward) ?: run {
+        status = "No other occurrence at the current caret."
+        return
+    }
+    if (buffer.selectSourceRange(target.from, target.from, source)) buffer.focusSource?.invoke()
+}
 
 private val Workspace.selectionCommandBuffer: DocumentBuffer?
     get() = currentBuffer ?: agentSession(active)?.draft
@@ -298,11 +329,13 @@ fun Workspace.commands(descriptors:List<CommandDescriptor>,ui:Map<String,()->Uni
     handlers["editor.shrinkSelection"] = { selectionCommandBuffer?.let { it.selectionExpansion.move(false, this, it) }; Unit }
     handlers["editor.complete"] = { currentBuffer?.showCaretCompletions?.invoke() }
     handlers["editor.signature"] = { currentBuffer?.showCaretSignature?.invoke() }
+    handlers["editor.nextOccurrence"] = { runCommand { moveOccurrence(true) } }
+    handlers["editor.previousOccurrence"] = { runCommand { moveOccurrence(false) } }
     for(query in SemanticQuery.entries)handlers["semantic."+query.name.replaceFirstChar {it.lowercase()}]={runCommand {currentBuffer?.language?.navigate(query)}}
     handlers.putAll(ui)
     val androidDescriptors = descriptors.toMutableList().apply {
         addAll(indexOfFirst { it.id == "editor.tools" }.takeIf { it >= 0 } ?: size,
-            listOf(androidCompletionCommand, androidSignatureCommand))
+            listOf(androidCompletionCommand, androidSignatureCommand, androidNextOccurrence, androidPreviousOccurrence))
     }
     return workspaceCommands({CommandContext(currentBuffer!=null,currentBuffer?.readOnly==false,currentBuffer?.dirty ?: false,currentBuffer?.saving ?: false,navigationTrail.canBack,navigationTrail.canForward,active!=null,layout.groups().size,currentBuffer?.snippets?.isActive==true,currentBuffer?.snippets?.choices?.isNotEmpty()==true,currentBuffer?.snippets?.canUndo==true,currentBuffer?.snippets?.canRedo==true,separateFiles=separateFilesPane != null,selectionEditor=selectionCommandBuffer != null,commentEditor=commentCommandBuffer != null && enterRules != null)},handlers,androidDescriptors)
 }

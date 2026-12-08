@@ -2134,6 +2134,12 @@ before it can change the draft.
 <ui:copy id="simple-android-language-service">
 data class NativeLanguageSpan(val from: Int, val to: Int, val kind: String)
 data class NativeOccurrence(val from: Int, val to: Int, val write: Boolean)
+
+internal fun nativeOccurrenceTarget(marks: List<NativeOccurrence>, caret: Int, forward: Boolean): NativeOccurrence? {
+    val others = marks.filter { caret !in it.from until it.to }
+    return if (forward) others.firstOrNull { it.from > caret } ?: others.firstOrNull()
+        else others.lastOrNull { it.from < caret } ?: others.lastOrNull()
+}
 data class NativeCallHint(val label: String, val active: IntRange?)
 
 private fun nativeCallHint(reply: JSONObject?): NativeCallHint? {

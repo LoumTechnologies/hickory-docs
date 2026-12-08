@@ -1308,11 +1308,8 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
         }
     }
     fun moveOccurrence(forward: Boolean): Boolean {
-        val caret = selection.start
-        val targets = occurrences.filter { caret !in it.from until it.to }
-        val target = if (forward) targets.firstOrNull { it.from > caret } ?: targets.firstOrNull()
-            else targets.lastOrNull { it.from < caret } ?: targets.lastOrNull()
-        if (target == null || !caretCurrent()) return false
+        if (!caretCurrent()) return false
+        val target = nativeOccurrenceTarget(occurrences, selection.start, forward) ?: return false
         buffer.state.edit { this.selection = TextRange(target.from) }
         buffer.advanceSourceRevision()
         return true
