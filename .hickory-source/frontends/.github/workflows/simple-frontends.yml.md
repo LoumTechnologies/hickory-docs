@@ -12,6 +12,8 @@ and signature use the controlled Python server. The occurrence replay
 uses a pinned basedpyright release and holds one reply at the WebSocket.
 The routes option drives the shared controlled completion inventory through
 native keystrokes. Leave the optional language list blank to run all 40.
+The navigation option uses basedpyright for native definition and references
+and checks Back and Forward through the Windows editor.
 
 The KDE build enables the Rust editor on both Linux architectures. Run the
 installed executable far enough to load its Qt and Rust libraries, then
@@ -31,7 +33,7 @@ on:
       contributor_replay:
         description: Focused WinForms replay
         type: choice
-        options: [completion, signature, occurrences, routes]
+        options: [completion, signature, occurrences, routes, navigation]
         default: completion
       routed_language_ids:
         description: Comma-separated language IDs for a focused routes retest
@@ -144,7 +146,7 @@ jobs:
         shell: bash
         run: |
           HICKORY_WINDOWS_TEST_CDP=1 just simple-build windows
-          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences ]]; then
+          if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == occurrences || "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ]]; then
             provider=target/simple-windows/occurrence-provider
             mkdir -p "$provider"
             npm install --prefix "$provider" --no-save --no-package-lock basedpyright@1.40.2
@@ -152,6 +154,8 @@ jobs:
           fi
           if [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == routes ]]; then
             node scripts/test-simple-windows.mjs --native-routed-completion-only
+          elif [[ "$HICKORY_WINDOWS_CONTRIBUTOR_REPLAY" == navigation ]]; then
+            node scripts/test-simple-windows.mjs --native-navigation-only
           else
             node scripts/test-simple-windows.mjs "--native-contributor-${HICKORY_WINDOWS_CONTRIBUTOR_REPLAY}-only"
           fi

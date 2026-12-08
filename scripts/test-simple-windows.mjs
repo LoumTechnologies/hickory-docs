@@ -28,15 +28,18 @@ const nativeContributorOccurrences = process.argv.includes("--native-contributor
 const nativeContributor = nativeContributorSignature || nativeContributorOccurrences ||
   process.argv.includes("--native-contributor-completion-only");
 const nativeRouted = process.argv.includes("--native-routed-completion-only");
-const focusedNative = nativeGrouped || nativeContributor || nativeRouted;
+const nativeNavigation = process.argv.includes("--native-navigation-only");
+const focusedNative = nativeGrouped || nativeContributor || nativeRouted || nativeNavigation;
 assert.ok(!focusedNative || nativeEditor, "This replay requires the standalone Rust editor.");
-assert.ok([nativeGrouped, nativeContributor, nativeRouted].filter(Boolean).length <= 1, "Select one focused native replay.");
+assert.ok([nativeGrouped, nativeContributor, nativeRouted, nativeNavigation].filter(Boolean).length <= 1,
+  "Select one focused native replay.");
 const temp = await mkdtemp(join(tmpdir(), "hickory-windows-"));
 const workspace = join(temp, "workspace");
 await mkdir(workspace);
 const contributor = nativeContributorOccurrences ? await contributorOccurrenceFixture()
   : nativeContributor ? contributorFixture("prepare") : null;
 const routed = nativeRouted ? routedCompletionFixtures() : null;
+const navigation = nativeNavigation ? await navigationFixture() : null;
 const name = contributor?.projectPath ?? (nativeGrouped ? groupedFile : "note + #é.txt");
 const source = join(workspace, name);
 const groupedPath = join(workspace, groupedFile);
@@ -479,6 +482,102 @@ async function revealNativeCaret(page, id, revision, caret) {
   }, { id, revision, caret });
 }
 
+async function navigationFixture() {
+  const provider = process.env.HICKORY_SIMPLE_TEST_PYTHON_PROVIDER;
+  assert.ok(provider && (await stat(provider)).isFile(),
+    "Set HICKORY_SIMPLE_TEST_PYTHON_PROVIDER to the basedpyright entry point.");
+  const origin = {
+    path: "navigation.py",
+    source: "from semantic_target import value\n" +
+      Array.from({ length: 85 }, (_, index) => `# retained line ${index + 1}\n`).join("") + "print(value)\n",
+  };
+  const target = { path: "semantic_target.py", source: "prefix = 0; value = 42\n" };
+  await writeFile(join(workspace, ".hick-lsp.json"), JSON.stringify({
+    servers: { python: { command: [process.execPath, resolve(provider), "--stdio"] } },
+  }));
+  for (const file of [origin, target]) await writeFile(join(workspace, file.path), file.source);
+  return { origin, target };
+}
+
+async function verifyNativeNavigation(page, tree, { origin, target }) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const trace = await watchNativeSources(page);
+  const key = keys => sendNativeKeys(keys, { focusEditor: false });
+  const activeTab = file => page.getByRole("tab").filter({ hasText: file.path });
+  const readView = async file => {
+    const reading = await trace();
+    const opened = reading.opens.findLast(entry => entry.text === file.source);
+    return opened && reading.views.findLast(view => view.id === opened.id && view.id === reading.focus);
+  };
+  const expectCaret = async (file, offset) => {
+    await expect(activeTab(file)).toHaveAttribute("aria-selected", "true");
+    return eventually(async () => {
+      const view = await readView(file);
+      if (view?.anchor === offset && view.caret === offset) return view;
+    }, file.path + " focused caret at " + offset, 15000);
+  };
+  const request = async (keys, query, accept) => eventually(async () => {
+    const before = (await trace()).carets.length;
+    key(keys);
+    const caret = await eventually(async () => (await trace()).carets.slice(before)
+      .find(row => row.reason === "navigation:" + query), query + " native request", 5000);
+    const packet = await eventually(async () => (await trace()).packets.findLast(row =>
+      row.id === caret.id && row.sequence === caret.sequence && row.data.navigation &&
+      row.data.hint?.label !== "Searching…"), query + " native reply", 15000);
+    if (accept(packet.data.rows)) return packet;
+    // A provider can finish indexing imports after the first native query.
+    key("{ESC}");
+    await delay(250);
+  }, query + " indexed locations", 35000);
+  const bound = await pane.boundingBox();
+  await tree.getByTitle(origin.path, { exact: true }).click();
+  await expect(activeTab(origin)).toHaveAttribute("aria-selected", "true");
+  const mounted = await eventually(async () => {
+    const reading = await trace();
+    const opened = reading.opens.findLast(entry => entry.text === origin.source);
+    return opened && reading.views.findLast(view => view.id === opened.id);
+  }, "native navigation origin");
+  const use = origin.source.lastIndexOf("value");
+  const declaration = target.source.indexOf("value");
+  assert.equal(await revealNativeCaret(page, mounted.id, mounted.revision, use + 2), true);
+  const before = await expectCaret(origin, use + 2);
+  assert.ok(before.firstVisible > 0, "The original viewport must start below the first row.");
+  const isTarget = row => row.label === target.path && row.detail === "1:13";
+  const definition = await request("{F12}", "definition", rows => rows.length === 1 && isTarget(rows[0]));
+  assert.deepEqual(await pane.boundingBox(), bound);
+  key("{ENTER}");
+  await expectCaret(target, declaration);
+  key("^%{LEFT}");
+  const back = await expectCaret(origin, use + 2);
+  assert.equal(back.firstVisible, before.firstVisible);
+  assert.equal(back.horizontal, before.horizontal);
+  key("^%{RIGHT}");
+  await expectCaret(target, declaration);
+  const address = `${origin.source.slice(0, use).split("\n").length}:7`;
+  const isUsage = row => row.label === origin.path && row.detail === address;
+  const references = await request("+{F12}", "references", rows =>
+    rows.some(isUsage) && rows.some(isTarget));
+  const index = references.data.rows.findIndex(isUsage);
+  if (index > 0) {
+    key(`{DOWN ${index}}`);
+    await expect.poll(async () => (await trace()).selections.findLast(row =>
+      row.id === references.id && row.sequence === references.sequence)?.index).toBe(index);
+  }
+  key("{ENTER}");
+  await expectCaret(origin, use);
+  assert.deepEqual(await pane.boundingBox(), bound);
+  assert.deepEqual((await trace()).edits, []);
+  for (const file of [origin, target]) {
+    assert.ok((await readFile(join(workspace, file.path))).equals(Buffer.from(file.source)));
+  }
+  console.log("WinForms native navigation receipt", JSON.stringify({
+    origin: { path: origin.path, caret: use + 2, firstVisible: before.firstVisible, horizontal: before.horizontal },
+    returned: { caret: back.caret, firstVisible: back.firstVisible, horizontal: back.horizontal },
+    definition: definition.data.rows, references: references.data.rows, finalCaret: use, bounds: bound,
+  }));
+}
+
 async function verifyNativeRoutedCompletion(page, tree, cases) {
   const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
   await expect(pane).toBeVisible({ timeout: 25000 });
@@ -771,6 +870,8 @@ try {
 
   if (routed) {
     await verifyNativeRoutedCompletion(page, tree, routed);
+  } else if (navigation) {
+    await verifyNativeNavigation(page, tree, navigation);
   } else if (contributor) {
     const requests = [];
     try {
@@ -813,10 +914,10 @@ try {
     assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
   }
 
-  if (contributor || routed) {
+  if (contributor || routed || navigation) {
     await expect.poll(() => page.evaluate(() =>
       window.dispatchEvent(new Event("beforeunload", { cancelable: true }))),
-    { message: "The completion replay should leave a clean workspace." }).toBe(true);
+    { message: "The editor replay should leave a clean workspace." }).toBe(true);
   }
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     `if (-not (Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`],
