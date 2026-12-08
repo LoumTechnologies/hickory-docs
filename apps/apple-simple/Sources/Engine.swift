@@ -1686,8 +1686,21 @@ struct NativeRecordedMessageSource {
     var side: RecordedMessageSide
     var workspace: String?
     var workspaceID: String? = nil
+    var draft = false
     var current: @MainActor () -> Bool
+
+    @MainActor func accepts(_ buffer: DocumentBuffer) -> Bool {
+        buffer.debuggerSourceReady && (draft ? buffer.isAgentDraft && !buffer.readOnly : buffer.readOnly)
+    }
+
+    func fenceBody(_ text: String, hash: String, opening: Int) -> [String: Any] {
+        var body: [String: Any] = ["side": side.rawValue, "source_hash": hash, "opening_line": opening]
+        if draft { body["source"] = text }
+        return body
+    }
+
     var actionRoot: String? {
+        if draft { return "/api/docs/workspace/agent/draft" }
         guard (1...128).contains(turn.utf8.count), turn != ".", turn != "..",
               !turn.contains("/"), !turn.contains("\\"),
               !turn.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
@@ -1711,6 +1724,7 @@ private struct NativeRecordedDebugLaunch {
     var fence: RecordedDebugFence
     var current: @MainActor () -> Bool
     var holdsCapture = true
+    var draft = false
 }
 private struct NativeDebugID:Decodable,Equatable {var value:Int32;init(from decoder:Decoder)throws{value=try decoder.singleValueContainer().decode(Int32.self)}}
 private func nativeDebugID(_ raw:Any?)->Int? {
@@ -2098,7 +2112,7 @@ private struct NativeDebugFrameVariables:Decodable {
         sourceIdentities[key]=NativeDebugSourceIdentity(buffer:NativeDebugBufferRef(buffer),id:buffer.id,path:path,confirmed:true);return true
     }
     func sourceMatches(_ buffer:DocumentBuffer)->Bool {
-        guard !buffer.dirty,!buffer.saving,identityMatches(buffer,path:buffer.file.path,confirmed:true),let proof=sourceProof(buffer.file.path) else{return false}
+        guard buffer.debuggerSourceReady,identityMatches(buffer,path:buffer.file.path,confirmed:true),let proof=sourceProof(buffer.file.path) else{return false}
         if let recordedLaunch, exactUTF8(owner, buffer.file.path), !recordedLaunch.current() { return false }
         return proof==nativeSourceHash(buffer.text)
     }
@@ -2109,7 +2123,7 @@ private struct NativeDebugFrameVariables:Decodable {
         breakpointNotice="Resource ownership changed. Captured runtime controls/history remain; source positions and breakpoint receipts need fresh original-identity proof."
     }
     private func confirmKnownSource(_ path:String,hash:String) {
-        let key=Data(path.utf8);guard var identity=sourceIdentities[key],let buffer=identity.buffer.buffer,identity.id==buffer.id,!buffer.resourceDeleted,!buffer.dirty,!buffer.saving,exactUTF8(buffer.file.path,identity.path),nativeSourceHash(buffer.text)==hash else{return}
+        let key=Data(path.utf8);guard var identity=sourceIdentities[key],let buffer=identity.buffer.buffer,identity.id==buffer.id,buffer.debuggerSourceReady,exactUTF8(buffer.file.path,identity.path),nativeSourceHash(buffer.text)==hash else{return}
         identity.confirmed=true;sourceIdentities[key]=identity
     }
     func locationCurrent(_ location:NativeDebugLocation)->Bool {status=="paused" && stackNotice.isEmpty && location.snapshot==frameSnapshot && location.session==sessionID && location.stop==latestThreadStop && location.thread==selectedThread && location.frame==selectedFrame}
@@ -2128,7 +2142,7 @@ private struct NativeDebugFrameVariables:Decodable {
         return NativeDebugLocation(path:path,line:line,session:sessionID,stop:latestThreadStop,thread:selectedThread,frame:selectedFrame,snapshot:frameSnapshot,sourceHash:proof,sourceReference:selectedSourceReference.map{Int64($0)})
     }
     private func recordedFrameLine(_ frame: [String: Any], launch: NativeRecordedDebugLaunch) -> Int? {
-        guard frame["in_document"] as? Bool == true,
+        guard launch.current(), frame["in_document"] as? Bool == true,
               exactUTF8(frame["source"] as? String, launch.receipt.uri),
               exactUTF8(frame["source_hash"] as? String, launch.receipt.source_hash),
               let reference = sourceReference(frame), reference <= 0,
@@ -2140,7 +2154,7 @@ private struct NativeDebugFrameVariables:Decodable {
         if let location=sourceLocation(path:path,line:line){onLocation?(location)}
     }
     private func revealRecordedFrame(_ frame: [String: Any], launch: NativeRecordedDebugLaunch) {
-        guard let buffer = launchBuffer, sourceMatches(buffer), let line = recordedFrameLine(frame, launch: launch) else { return }
+        guard !launch.draft, let buffer = launchBuffer, sourceMatches(buffer), let line = recordedFrameLine(frame, launch: launch) else { return }
         _ = buffer.revealDebugLine?(line)
     }
     private func releaseRecordedCapture(_ id: String) {
@@ -2160,13 +2174,23 @@ private struct NativeDebugFrameVariables:Decodable {
         releaseOwnedRecordedCapture()
         recordedLaunch = nil
     }
+    func retireAgentDraft(_ buffer: DocumentBuffer) {
+        let path = buffer.file.path
+        let key = Data(path.utf8)
+        if launchBuffer === buffer || (owner == path && active && breakpointBuffers[key]?.buffer === buffer) { close() }
+        guard intentOwners[key] == buffer.id else { return }
+        breakpoints.removeValue(forKey: path)
+        intentSources.removeValue(forKey: key)
+        intentOwners.removeValue(forKey: key)
+    }
+
     func closeRecordedFence() {
         if recordedLaunch != nil || (active && owner.hasPrefix("hick-agent-message:///")) { close() }
     }
     func prepareRecordedFence(_ buffer: DocumentBuffer, source: NativeRecordedMessageSource, fence: RecordedDebugFence) async {
         guard !active else { message = "Stop the current debugger before launching another program."; return }
         guard let workspace = source.workspace, let endpoint = source.actionRoot,
-              source.current(), buffer.readOnly, !buffer.dirty, !buffer.saving, !buffer.resourceDeleted,
+              source.current(), source.accepts(buffer),
               exactUTF8(buffer.inlineMarkup.source, buffer.text), buffer.inlineMarkup.debug.recorded[fence.opening] == fence else {
             message = "The recorded message is unavailable or changed. Open its current code fence and try Debug again."
             return
@@ -2176,12 +2200,11 @@ private struct NativeDebugFrameVariables:Decodable {
         let hash = nativeSourceHash(text)
         let namespace = sourceNamespace
         owner = path
+        launchBuffer = buffer
         status = "starting"
-        message = "Preparing recorded fence…"
+        message = source.draft ? "Preparing draft fence…" : "Preparing recorded fence…"
         do {
-            let receipt: NativeRecordedDebugReceipt = try await engine.request("POST", endpoint + "/fence-debug", body: [
-                "side": source.side.rawValue, "source_hash": hash, "opening_line": fence.opening,
-            ])
+            let receipt: NativeRecordedDebugReceipt = try await engine.request("POST", endpoint + "/fence-debug", body: source.fenceBody(text, hash: hash, opening: fence.opening))
             let valid = receipt.version == 1 && !receipt.started && receipt.opening_line == fence.opening
                 && receipt.id.range(of: "^[0-9a-f]{16}$", options: .regularExpression) != nil
                 && exactUTF8(receipt.uri, "hick-project:///\(receipt.id)/message.md")
@@ -2196,15 +2219,14 @@ private struct NativeDebugFrameVariables:Decodable {
                 return
             }
             guard status == "starting", source.current(), sourceNamespace == namespace, exactUTF8(buffer.file.path, path),
-                  exactUTF8(buffer.text, text), !buffer.dirty, !buffer.saving, !buffer.resourceDeleted else {
+                  exactUTF8(buffer.text, text), source.accepts(buffer) else {
                 releaseRecordedCapture(receipt.id)
                 fail("The recorded message or launch choice changed. No Start was sent. Open its current code fence to try Debug again.")
                 return
             }
-            launchBuffer = buffer
             launchSource = text
             launchProgram = receipt.program
-            recordedLaunch = NativeRecordedDebugLaunch(receipt: receipt, fence: fence, current: source.current)
+            recordedLaunch = NativeRecordedDebugLaunch(receipt: receipt, fence: fence, current: source.current, draft: source.draft)
             breakpointBuffers[Data(path.utf8)] = NativeDebugBufferRef(buffer)
             let launch = beginLaunchRequest(document: receipt.uri)
             values = [:]; variables = []; frames = []; pausedLine = nil; offer = nil; catalogNotices = []
@@ -2906,7 +2928,7 @@ private struct NativeDebugFrameVariables:Decodable {
         // A line-number click creates an editor-owned intention before launch.
         // Only a confirmed, saved runtime source can paint a relocated stop.
         guard breakpointBuffers[key]?.buffer === buffer, intentOwners[key] == buffer.id,
-              !buffer.dirty, !buffer.resourceDeleted,
+              buffer.debuggerSourceReady,
               let source = intentSources[key], exactUTF8(source, buffer.text) else { return [] }
         let bound = confirmed && sessionID != nil && active && boundSources[key].map { exactUTF8($0, buffer.text) } == true
         let fence = exactUTF8(path, owner) ? recordedLaunch?.fence : nil
@@ -2921,7 +2943,7 @@ private struct NativeDebugFrameVariables:Decodable {
             return item
         }
     }
-    private func receiveBreakpointReceipt(_ event:[String:Any],path:String) {let key=Data(path.utf8);guard let request=breakpointRequests[key],event["request_id"] as? String==request.id else{return};guard event["source_hash"] as? String==nativeSourceHash(request.source),intentSources[key].map({exactUTF8($0,request.source)})==true else{breakpointRequests.removeValue(forKey:key);boundSources.removeValue(forKey:key);breakpointNotice="Breakpoint receipt did not confirm the captured intention source. Positions remain unbound.";return};if let buffer=breakpointBuffers[key]?.buffer {guard identityMatches(buffer,path:path,confirmed:false),intentOwners[key]==buffer.id,!buffer.dirty,!buffer.saving,exactUTF8(buffer.file.path,path),exactUTF8(buffer.text,request.source) else{breakpointRequests.removeValue(forKey:key);boundSources.removeValue(forKey:key);breakpointNotice="Editor ownership/text changed before the breakpoint receipt. Positions remain unbound.";return}}
+    private func receiveBreakpointReceipt(_ event:[String:Any],path:String) {let key=Data(path.utf8);guard let request=breakpointRequests[key],event["request_id"] as? String==request.id else{return};guard event["source_hash"] as? String==nativeSourceHash(request.source),intentSources[key].map({exactUTF8($0,request.source)})==true else{breakpointRequests.removeValue(forKey:key);boundSources.removeValue(forKey:key);breakpointNotice="Breakpoint receipt did not confirm the captured intention source. Positions remain unbound.";return};if let buffer=breakpointBuffers[key]?.buffer {guard identityMatches(buffer,path:path,confirmed:false),intentOwners[key]==buffer.id,buffer.debuggerSourceReady,exactUTF8(buffer.file.path,path),exactUTF8(buffer.text,request.source) else{breakpointRequests.removeValue(forKey:key);boundSources.removeValue(forKey:key);breakpointNotice="Editor ownership/text changed before the breakpoint receipt. Positions remain unbound.";return}}
         let requestedMarks=launchBreakpointIntents(path),lines=request.source.components(separatedBy:"\n").count
         let fence = exactUTF8(path, owner) ? recordedLaunch?.fence : nil
         guard let statuses=event["breakpoints"] as? [[String:Any]],statuses.count==requestedMarks.count,statuses.count<=4096 else{breakpointNotice="Incomplete breakpoint receipt refused; intentions retained and positions unbound.";return}
@@ -2950,7 +2972,7 @@ private struct NativeDebugFrameVariables:Decodable {
         if intentOwners[key] != buffer.id,!breakpointIntents(buffer.file.path).isEmpty {retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+breakpointIntents(buffer.file.path).map{mark in var item=mark;item["source_hash"]=intentSources[key].map(nativeSourceHash) ?? "unknown";return item}).suffix(4096));breakpoints[buffer.file.path]=[];intentSources.removeValue(forKey:key)}
         intentOwners[key]=buffer.id;breakpointBuffers[key]=NativeDebugBufferRef(buffer)
         if sourceIdentities[key]==nil,sourceNamespace==launchNamespace,let proof=exactUTF8(buffer.file.path,owner) ? launchBoundHash:sourceHashes[key] {_ = admitSourceReading(buffer,path:buffer.file.path,proof:proof)}
-        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:!buffer.dirty && !buffer.saving && !buffer.resourceDeleted,hitCondition:hitCondition,logMessage:logMessage,enabled:enabled)
+        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:buffer.debuggerSourceReady,hitCondition:hitCondition,logMessage:logMessage,enabled:enabled)
     }
     func toggle(_ path:String,line:Int,condition:String?=nil,source:String?=nil,writable:Bool=true,hitCondition:String?=nil,logMessage:String?=nil,enabled:Bool?=nil) {
         guard acceptsBreakpointPath(path) else { return }

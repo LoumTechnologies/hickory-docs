@@ -153,7 +153,7 @@ import WebKit
   XCTAssertEqual(request["side"] as? String, "assistant")
   XCTAssertEqual(request["opening_line"] as? Int, 1)
  }
- func testRecordedMessageDebugBindsOnlySelectedFenceAndExactFrames() async throws {
+ func testAgentMessageDebugBindsOnlySelectedFenceAndExactFrames() async throws {
   let configuration = URLSessionConfiguration.ephemeral
   configuration.protocolClasses = [ResponseProtocol.self]
   let transport = URLSession(configuration: configuration)
@@ -169,20 +169,26 @@ import WebKit
   agent.turns[0].status = "ok"
   XCTAssertTrue(agent.owns(assistant, turn: turn, side: .assistant))
 
-  let path = "/api/docs/workspace/agent/turns/\(turn)/fence-debug"
+  agent.prompt = message
   let hash = nativeSourceHash(message)
   var sent: [[String: Any]] = []
   debug.emitForTest = { sent.append($0) }
   ResponseProtocol.status = 200
-  for (side, buffer) in [(RecordedMessageSide.user, user), (.assistant, assistant)] {
-   XCTAssertTrue(buffer.readOnly)
+  for (side, buffer) in [(RecordedMessageSide.user, user), (.assistant, assistant), (.user, agent.draft)] {
+   let draft = buffer === agent.draft
+   XCTAssertEqual(buffer.readOnly, !draft)
    buffer.inlineMarkup = InlineSnapshot(source: message, debug: inlineDebugContext(message, path: buffer.file.path))
    XCTAssertEqual(Set(buffer.inlineMarkup.debug.recorded.keys), Set([1, 6]))
    let fence = try XCTUnwrap(buffer.inlineMarkup.debug.recorded[1])
    XCTAssertEqual(fence.closing, 4)
-   let source = NativeRecordedMessageSource(turn: turn, side: side, workspace: root) { agent.owns(buffer, turn: turn, side: side) }
+   let revision = buffer.sourceEditIdentity
+   let source = NativeRecordedMessageSource(turn: draft ? "draft" : turn, side: side, workspace: root, draft: draft) {
+    draft ? buffer.sourceEditIdentity == revision : agent.owns(buffer, turn: turn, side: side)
+   }
+   let path = try XCTUnwrap(source.actionRoot) + "/fence-debug"
+   XCTAssertEqual(source.fenceBody(message, hash: hash, opening: 1)["source"] as? String, draft ? message : nil)
    let reply: [String: Any] = ["version": 1, "id": id, "uri": uri, "program": "fence.py", "source_hash": hash,
-     "opening_line": 1, "workspace": root, "started": false, "turn": turn, "side": side.rawValue]
+     "opening_line": 1, "workspace": root, "started": false, "turn": source.turn, "side": side.rawValue]
    ResponseProtocol.responsesByPath[path] = try JSONSerialization.data(withJSONObject: reply)
    debug.toggle(buffer, line: 3)
    debug.toggle(buffer, line: 7)
@@ -211,12 +217,19 @@ import WebKit
    XCTAssertEqual(revealed, [])
    stop(2, hash: hash)
    XCTAssertEqual(debug.line(in: buffer.file.path), 3)
-   XCTAssertEqual(revealed, [3])
+   XCTAssertEqual(revealed, draft ? [] : [3])
    debug.step("over")
    XCTAssertEqual(sent.last?["op"] as? String, "step")
    XCTAssertEqual(sent.last?["stop"] as? UInt64, 2)
    XCTAssertTrue(exactUTF8(buffer.text, message))
-   XCTAssertFalse(buffer.dirty)
+   XCTAssertEqual(buffer.dirty, draft)
+   if draft {
+    buffer.text = "Edit\n" + message
+    XCTAssertNil(debug.line(in: buffer.file.path))
+    debug.retireAgentDraft(buffer)
+    XCTAssertTrue(debug.breakpointMarkers(buffer).isEmpty)
+    XCTAssertFalse(buffer.readOnly)
+   }
    debug.close()
   }
  }

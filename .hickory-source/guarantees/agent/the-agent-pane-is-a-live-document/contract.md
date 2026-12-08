@@ -17,6 +17,12 @@ message coordinates. A patch exposes its authored changes and generated
 consequences for review before guarded application. Run, debug and review use
 the exact message revision and keep recorded messages immutable.
 
+An ordinary runnable code fence in the editable response offers explicit Run
+and Debug. The engine captures the exact unsent text, and breakpoints and stops
+use the draft's line coordinates. Editing retires the previous revision's
+controls and observations. Launching preserves the editor, selection, scroll
+position and undo history, and leaves the message unsent.
+
 The initial thread invites a request. Assistant messages use a quiet reading
 surface, user messages use a compact bubble, and the editable response stays
 anchored at the bottom while scrolling. Reasoning and the final project review

@@ -785,7 +785,7 @@ class ParityTest {
     }
 
     @Test(timeout = 12000)
-    fun recordedAgentFencesUseTheExactSideRevisionAndMappedFrames() = kotlinx.coroutines.runBlocking {
+    fun agentFencesUseTheExactSideRevisionAndMappedFrames() = kotlinx.coroutines.runBlocking {
         val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         val path = "/api/docs/workspace/agent/turns/owned/fence-debug"
         val id = "0123456789abcdef"
@@ -803,15 +803,18 @@ class ParityTest {
         listener.createContext("/api/files") { exchange ->
             respond(exchange, JSONObject().put("root", "Owned").put("root_path", workspace).put("tree", org.json.JSONArray()))
         }
-        listener.createContext(path) { exchange ->
+        fun admit(exchange: com.sun.net.httpserver.HttpExchange) {
             val request = JSONObject(exchange.requestBody.bufferedReader().use { it.readText() })
             val held = heldReceipt.get()
             posts.add(request)
             held?.await(3, java.util.concurrent.TimeUnit.SECONDS)
-            respond(exchange, JSONObject(request.toString()).put("id", id).put("uri", uri).put("turn", "owned")
+            val turn = if (exchange.requestURI.path == path) "owned" else "draft"
+            respond(exchange, JSONObject(request.toString()).put("id", id).put("uri", uri).put("turn", turn)
                 .put("version", 1).put("started", false).put("workspace", workspace)
                 .apply { if (corrupt.get()) put("source_hash", "0".repeat(64)) })
         }
+        listener.createContext(path, ::admit)
+        listener.createContext("/api/docs/workspace/agent/draft/fence-debug", ::admit)
         listener.createContext("/api/project-contexts/$id") { exchange ->
             assertEquals("DELETE", exchange.requestMethod)
             released.incrementAndGet()
@@ -832,11 +835,19 @@ class ParityTest {
             agent.prompt = "independent unsent draft"
             assertNull(agent.fenceReading(turn.copy(status = "running"), true))
             assertTrue(recordedFenceDebugContext("~~~py\nvalue = 1\n").launch.isEmpty())
-            for (assistant in listOf(false, true)) {
-                val reading = agent.fenceReading(turn, assistant)!!
-                val message = agent.document(if (assistant) "owned-agent" else "owned-user", reading.source)
+            for (assistant in listOf(false, true, null)) {
+                val draft = assistant == null
+                val reading = if (assistant == null) {
+                    agent.prompt = user
+                    val revision = agent.draft.agentDraftRevision
+                    AgentFenceReading("draft", "user", user, draft = true) {
+                        agent.draft.agentDraftRevision == revision
+                    }
+                } else agent.fenceReading(turn, assistant)!!
+                val message = if (draft) agent.draft
+                    else agent.document(if (assistant == true) "owned-agent" else "owned-user", reading.source)
                 message.inlineMarkup = computeInlineMarkup(message.text, message.file.path, true)
-                assertTrue(message.readOnly)
+                assertEquals(!draft, message.readOnly)
                 assertEquals(mapOf(2 to 5), message.inlineMarkup.debug.recordedClosing)
                 assertEquals(setOf(3, 4), message.inlineMarkup.debug.code.keys)
                 val originalState = message.state
@@ -846,6 +857,7 @@ class ParityTest {
                 val start = sent[before]
                 val hash = debugHash(reading.source)
                 assertEquals(reading.side, posts.last().getString("side"))
+                assertEquals(if (draft) user else null, posts.last().opt("source"))
                 assertEquals(hash, posts.last().getString("source_hash"))
                 assertEquals(2, posts.last().getInt("opening_line"))
                 assertEquals("start", start.getString("op"))
@@ -866,12 +878,19 @@ class ParityTest {
                 debug.step("over")
                 assertEquals("over", sent.last().getString("how"))
                 assertEquals(0, sent.last().getInt("frame"))
-                debug.receive(JSONObject().put("event", "finished").put("session", session).put("exit_code", 0))
                 assertSame(originalState, message.state)
                 assertEquals(reading.source, message.text)
-                assertEquals("independent unsent draft", agent.prompt)
+                if (draft) {
+                    agent.prompt = "Edit\n" + user
+                    assertNull(debug.line(message.file.path))
+                    debug.retireAgentDraft(message)
+                    assertFalse(message.readOnly)
+                } else {
+                    debug.receive(JSONObject().put("event", "finished").put("session", session).put("exit_code", 0))
+                    assertEquals("independent unsent draft", agent.prompt)
+                }
             }
-            withTimeout(3000) { while (released.get() != 2) delay(10) }
+            withTimeout(3000) { while (released.get() != 3) delay(10) }
             val oldReading = agent.fenceReading(turn, false)!!
             val message = agent.document("owned-user", oldReading.source)
             agent.turns = listOf(turn.copy(prompt = "replaced"))
@@ -889,7 +908,7 @@ class ParityTest {
             delayed.await()
             heldReceipt.set(null)
             assertEquals(beforeDelayed, sent.size)
-            withTimeout(3000) { while (released.get() != 3) delay(10) }
+            withTimeout(3000) { while (released.get() != 4) delay(10) }
             agent.turns = listOf(turn)
             corrupt.set(true)
             val before = sent.size

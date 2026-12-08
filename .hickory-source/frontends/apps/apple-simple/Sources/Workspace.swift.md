@@ -140,6 +140,8 @@ struct StartupSourceObservation {
     @ObservationIgnored var captureRecoveryViewport:(()->CGPoint)?
     // Source equality alone must not revive a preview after edit/undo.
     var sourceEditIdentity=UUID()
+    var isAgentDraft = false
+    var debuggerSourceReady: Bool { (isAgentDraft || !dirty) && !saving && !resourceDeleted }
     @ObservationIgnored var selectionExpansion = SelectionExpansion()
     private(set) var agentSourceRevision:UInt64?=0
     func retireAgentContext(){agentSourceRevision=agentSourceRevision.flatMap{$0 == UInt64.max ? nil:$0+1}}

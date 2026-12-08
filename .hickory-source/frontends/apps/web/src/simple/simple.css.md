@@ -525,7 +525,7 @@ button:active:not(:disabled), summary:active {
 .agent-message { margin-bottom: 24px; }
 .agent-message.user-message { margin-left: 32px; padding: 10px 14px; border-radius: 14px; background: color-mix(in srgb, CanvasText 4%, Canvas); }
 .agent-composer .cm-debug-rail { display: none; }
-.agent-message .editor-row > .cm-debug-rail { display: block; flex-basis: 24px; width: 24px; border: 0; background: transparent; }
+.agent-message .editor-row > .cm-debug-rail, .agent-composer .editor-row > .cm-debug-rail { display: block; flex-basis: 24px; width: 24px; border: 0; background: transparent; }
 .agent-message .cm-gutters { background: transparent; border: 0; }
 .agent-message .cm-lineNumbers { opacity: 0; }
 .agent-message:hover .cm-lineNumbers, .agent-message:focus-within .cm-lineNumbers { opacity: .55; }

@@ -59,8 +59,15 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class AgentFenceReading(val turn: String, val side: String, val source: String, val current: () -> Boolean) {
+data class AgentFenceReading(val turn: String, val side: String, val source: String, val draft: Boolean = false, val current: () -> Boolean) {
+
+    fun body(hash: String, line: Int): JSONObject =
+        JSONObject().put("side", side).put("source_hash", hash).put("opening_line", line).apply {
+            if (draft) put("source", source)
+        }
+
     fun endpoint(action: String): String {
+        if (draft) return "/api/docs/workspace/agent/draft/$action"
         val id = java.net.URLEncoder.encode(turn, "UTF-8").replace("+", "%20")
         return "/api/docs/workspace/agent/turns/$id/$action"
     }
@@ -206,12 +213,15 @@ class AgentSession {
     var provider by mutableStateOf("codex-subscription")
     var model by mutableStateOf("")
     var effort by mutableStateOf("")
-    val draft = DocumentBuffer(FileNode("Message", "conversation/draft.md", false, emptyList(), null, null), FileText("", ""))
+    val draft = DocumentBuffer(FileNode("Message", "conversation/draft.md", false, emptyList(), null, null), FileText("", "")).also {
+        it.isAgentDraft = true
+    }
     var prompt: String
         get() = draft.text
         set(value) {
             if (draft.text == value) return
             draft.state.edit { replace(0, length, value) }
+            draft.advanceAgentDraftRevision()
             draft.advanceSourceRevision()
         }
     private val documents = mutableMapOf<String, DocumentBuffer>()
@@ -256,9 +266,9 @@ flight. Terminal reads only follow the admitted id.
     internal suspend fun runRecordedFence(engine: Engine, buffer: DocumentBuffer, reading: AgentFenceReading, line: Int, ownerCurrent: () -> Boolean) {
         val root = engine.sourceRootAddress
         val workspace = engine.sourceWorkspaceID
-        fun current() = ownerCurrent() && reading.current() && documents[buffer.file.name] === buffer &&
+        fun current() = ownerCurrent() && reading.current() && (if (reading.draft) draft === buffer else documents[buffer.file.name] === buffer) &&
             buffer.text == reading.source && engine.sourceRootAddress == root && engine.sourceWorkspaceID == workspace
-        if (!current() || !buffer.readOnly || buffer.inlineMarkup.source != buffer.text ||
+        if (!current() || buffer.readOnly == reading.draft || buffer.inlineMarkup.source != buffer.text ||
             line !in buffer.inlineMarkup.debug.recordedClosing) return
         if (recordedRun(buffer)?.let { it.line == line && it.busy } == true) return
         recordedRuns.entries.filter { !it.value.current() }.forEach { recordedRuns.remove(it.key) }
@@ -268,8 +278,7 @@ flight. Terminal reads only follow the admitted id.
             check(root != null) { "Confirm the workspace in Files before running this fence." }
             val hash = withContext(Dispatchers.Default) { debugHash(reading.source) }
             if (!current() || recordedRuns[buffer] !== run) return
-            val reply = engine.request("POST", reading.endpoint("fence-run"),
-                JSONObject().put("side", reading.side).put("source_hash", hash).put("opening_line", line))
+            val reply = engine.request("POST", reading.endpoint("fence-run"), reading.body(hash, line))
             if (!current() || recordedRuns[buffer] !== run) return
             check(debugInteger(reply.opt("version")) == 1L && reply.opt("turn") == reading.turn &&
                 reply.opt("side") == reading.side && reply.opt("source_hash") == hash &&
@@ -527,7 +536,10 @@ LanguageEditor accepts the same Markdown buffer for previous messages and the
 composer. A read-only history buffer protects inline edits as well as typing.
 Both recorded sides can use their code fence's gutter. The session retains one
 Agent debugger even when a scrolling message card leaves composition. A
-streaming answer and the editable composer have no recorded launch identity.
+streaming answer has no recorded launch identity. The composer sends its
+current bytes to the draft fence route. The same gutter uses draft-relative
+breakpoints, and a revision change retires the runtime controls and marks
+without replacing the editor.
 Under the keyboard, the composer action measures before the scrollable editor.
 Send becomes Stop once the engine identifies the running turn. The same editor
 retains the draft through viewport changes. The workspace keeps answering
@@ -852,7 +864,14 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(session.branchEdit?.let { "Edit ${if (it.user) "user" else "assistant"} message · The original stays unchanged." } ?: "Your message · Paste any source excerpts you want the model to read.", style = MaterialTheme.typography.labelMedium)
-                LanguageEditor(session.draft, null, Modifier.fillMaxWidth().height(140.dp).onPreviewKeyEvent { event ->
+                val draft = session.draft
+                val revision = draft.agentDraftRevision
+                val source = draft.text
+                val reading = AgentFenceReading("draft", "user", source, draft = true) {
+                    draft.agentDraftRevision == revision && draft.text == source
+                }
+                LaunchedEffect(revision, source) { session.debugger?.retireAgentDraft(draft) }
+                AgentDocument(session, draft, reading, workspace, Modifier.fillMaxWidth().height(140.dp).onPreviewKeyEvent { event ->
                     if (event.key == Key.Enter && !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
                         if (event.type == KeyEventType.KeyDown && engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }
@@ -898,12 +917,14 @@ heights. Provider and effort choices use floating menus, so opening one does not
 move the conversation. Changing a selection retains the draft buffer.
 
 <ui:copy id="simple-android-agent-message-controls">
-@Composable private fun AgentDocument(session: AgentSession, buffer: DocumentBuffer, reading: AgentFenceReading?, workspace: Workspace) {
+@Composable private fun AgentDocument(session: AgentSession, buffer: DocumentBuffer, reading: AgentFenceReading?, workspace: Workspace,
+    modifier: Modifier = Modifier.fillMaxWidth().height((buffer.text.lines().size * 22 + 36).coerceIn(100, 420).dp),
+) {
     key(buffer) {
         val engine = workspace.engine
         val epoch = workspace.sourceNavigationEpoch
         val scope = workspace.viewModelScope
-        val construction = if (reading != null && engine != null) {
+        val construction = if (reading != null && !reading.draft && engine != null) {
             remember(buffer, engine, epoch, engine.sourceRootAddress, engine.sourceWorkspaceID, reading.turn, reading.side, reading.source) {
                 RecordedConstructionReader(engine, buffer, reading) {
                     workspace.engine === engine && workspace.sourceNavigationEpoch == epoch
@@ -921,12 +942,12 @@ move the conversation. Changing a selection retains the draft buffer.
         ) else null
         LanguageEditor(
             buffer, session.debugger.takeIf { reading != null },
-            Modifier.fillMaxWidth().height((buffer.text.lines().size * 22 + 36).coerceIn(100, 420).dp),
+            modifier,
             recorded = reading?.copy(current = { reading.current() && workspace.engine === engine && workspace.sourceNavigationEpoch == epoch }),
-            reviewPatch = if (reading == null) null else { line -> scope.launch { workspace.agentProposals.prepareRecordedPatch(workspace, reading, line) } },
+            reviewPatch = if (reading == null || reading.draft) null else { line -> scope.launch { workspace.agentProposals.prepareRecordedPatch(workspace, reading, line) } },
             recordedRun = actions,
             recordedConstruction = construction,
-            patchCommentEngine = engine.takeIf { reading != null },
+            patchCommentEngine = engine.takeIf { reading != null && !reading.draft },
         )
     }
 }

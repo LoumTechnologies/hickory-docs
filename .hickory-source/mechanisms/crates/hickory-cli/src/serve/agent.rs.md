@@ -1187,7 +1187,13 @@ to a temporary directory. The normal terminal runner owns the command and
 keeps that directory until the child exits. Compiled languages build there
 before the terminal can launch the resulting program.
 
-Patch review uses the same message admission. The proposal service discovers
+The draft route takes the composer's full UTF-8 snapshot and checks its hash
+before scanning the selected opening line. It then uses the same source map,
+scratch Run and debugger registration as a recorded fence. The host witness
+checks that an edited snapshot carrying the previous hash is refused before
+execution and that the second fence is excluded from the program.
+
+Patch review uses the same recorded message admission. The proposal service discovers
 the literal diff's exact targets, replays it against the guarded draft
 preimages, then seals the authored and generated consequences for review.
 
@@ -1250,6 +1256,13 @@ impl RecordedFenceAddress {
         turn: &'a TurnRecord,
     ) -> ApiResult<(&'a str, hick_lang::source_context::SourceCodeRegion)> {
         let source = self.source(turn)?;
+        self.select_source(source)
+    }
+
+    fn select_source<'a>(
+        &self,
+        source: &'a str,
+    ) -> ApiResult<(&'a str, hick_lang::source_context::SourceCodeRegion)> {
         let body_start = source
             .match_indices('\n')
             .nth(self.opening_line as usize)
@@ -1267,7 +1280,11 @@ impl RecordedFenceAddress {
     }
 
     fn prepare(&self, turn: &TurnRecord) -> ApiResult<(hick_lang::ProjectTree, String)> {
-        let (source, region) = self.select(turn)?;
+        self.prepare_source(self.source(turn)?)
+    }
+
+    fn prepare_source(&self, source: &str) -> ApiResult<(hick_lang::ProjectTree, String)> {
+        let (source, region) = self.select_source(source)?;
         let extension = match region
             .language
             .as_deref()
@@ -1315,7 +1332,62 @@ pub async fn prepare_fence_debug(
     Json(request): Json<RecordedFenceAddress>,
 ) -> ApiResult<Json<Value>> {
     let turn = recorded_turn(&state, &doc, &turn_id)?;
-    let (tree, program) = request.prepare(&turn)?;
+    register_fence(&state, &turn_id, &request, request.prepare(&turn)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftFenceRequest {
+    side: MessageSide,
+    source_hash: String,
+    opening_line: u32,
+    source: String,
+}
+
+impl DraftFenceRequest {
+    fn address(&self) -> RecordedFenceAddress {
+        RecordedFenceAddress {
+            side: self.side,
+            source_hash: self.source_hash.clone(),
+            opening_line: self.opening_line,
+        }
+    }
+
+    fn prepare(&self, address: &RecordedFenceAddress) -> ApiResult<(hick_lang::ProjectTree, String)> {
+        if !matches!(address.side, MessageSide::User) || self.source.len() > 1024 * 1024 {
+            return Err(ApiError::unprocessable("Choose a user draft of at most 1 MiB."));
+        }
+        if super::source_tests::digest(self.source.as_bytes()) != address.source_hash {
+            return Err(ApiError::conflict("The draft revision changed. Choose the fence again."));
+        }
+        address.prepare_source(&self.source)
+    }
+}
+
+pub async fn prepare_draft_fence_debug(
+    State(state): State<LocalState>,
+    Json(request): Json<DraftFenceRequest>,
+) -> ApiResult<Json<Value>> {
+    allow_message_fences(&state)?;
+    let address = request.address();
+    register_fence(&state, "draft", &address, request.prepare(&address)?)
+}
+
+pub async fn run_draft_fence(
+    State(state): State<LocalState>,
+    Json(request): Json<DraftFenceRequest>,
+) -> ApiResult<Json<Value>> {
+    allow_message_fences(&state)?;
+    let address = request.address();
+    execute_fence(&state, "draft", &address, request.prepare(&address)?)
+}
+
+fn register_fence(
+    state: &LocalState,
+    turn_id: &str,
+    request: &RecordedFenceAddress,
+    (tree, program): (hick_lang::ProjectTree, String),
+) -> ApiResult<Json<Value>> {
     let id = format!("{:016x}", rand_id());
     let uri = state
         .lsp
@@ -1334,9 +1406,17 @@ pub async fn run_fence(
     Path((doc, turn_id)): Path<(String, String)>,
     Json(request): Json<RecordedFenceAddress>,
 ) -> ApiResult<Json<Value>> {
-    let workspace = state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
     let turn = recorded_turn(&state, &doc, &turn_id)?;
-    let (tree, program) = request.prepare(&turn)?;
+    execute_fence(&state, &turn_id, &request, request.prepare(&turn)?)
+}
+
+fn execute_fence(
+    state: &LocalState,
+    turn_id: &str,
+    request: &RecordedFenceAddress,
+    (tree, program): (hick_lang::ProjectTree, String),
+) -> ApiResult<Json<Value>> {
+    let workspace = state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
     let source = tree.get(&program).ok_or_else(|| ApiError::internal("The captured fence is unavailable."))?;
     let scratch = tempfile::tempdir().map_err(|error| ApiError::internal(error.to_string()))?;
     let root = scratch.path().to_path_buf();
@@ -1347,7 +1427,7 @@ pub async fn run_fence(
         return Err(ApiError::conflict("The workspace changed before Run. Reopen the recorded fence."));
     }
     let terminal = super::launch_profiles::open_run(
-        &state, &profile, state.index.root(), &root, Some(scratch), None,
+        state, &profile, state.index.root(), &root, Some(scratch), None,
     ).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     Ok(Json(json!({"version": 1, "terminal": terminal, "source_hash": request.source_hash,
         "opening_line": request.opening_line, "workspace": state.index.root(),
@@ -1420,15 +1500,20 @@ pub async fn inspect_fence_construction(
     })))
 }
 
-fn recorded_turn(state: &LocalState, doc: &str, turn_id: &str) -> ApiResult<TurnRecord> {
+fn allow_message_fences(state: &LocalState) -> ApiResult<()> {
     if state.private_prediction.is_some()
         || crate::engine::private_policy::active()
             .map_err(|error| ApiError::conflict(error.to_string()))?
     {
         return Err(ApiError::conflict(
-            "Recorded fence tools are unavailable in private prediction. Use its isolated tools.",
+            "Agent fence tools are unavailable in private prediction. Use its isolated tools.",
         ));
     }
+    Ok(())
+}
+
+fn recorded_turn(state: &LocalState, doc: &str, turn_id: &str) -> ApiResult<TurnRecord> {
+    allow_message_fences(state)?;
     let subject = super::agent_context::subject(state, doc)?;
     let root = super::agent_context::session_root(state, doc)?;
     state.agent.hydrate(&root, doc, &subject);
@@ -1504,6 +1589,22 @@ mod recorded_fence_debug_tests {
             opening_line,
             source_hash: super::super::source_tests::digest(source.as_bytes()),
         }
+    }
+
+    #[test]
+    fn draft_fence_preparation_refuses_a_changed_revision_and_maps_the_selected_fence() {
+        let source = fixture().prompt;
+        let mut draft: DraftFenceRequest = serde_json::from_value(json!({
+            "source": source,
+            "side": "user",
+            "source_hash": super::super::source_tests::digest(source.as_bytes()),
+            "opening_line": 1,
+        })).unwrap();
+        let (tree, program) = draft.prepare(&draft.address()).unwrap();
+        assert_eq!(tree.get(&program).unwrap().bytes.as_ref(), b"value = 41\r\nprint(value + 1)\r\n");
+        assert_eq!(tree.get(hick_lsp::ProjectContext::RECORDED_MESSAGE).unwrap().bytes.as_ref(), source.as_bytes());
+        draft.source = draft.source.replace("41", "99");
+        assert!(draft.prepare(&draft.address()).is_err());
     }
 
     #[test]

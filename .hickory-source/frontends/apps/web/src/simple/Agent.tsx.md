@@ -714,7 +714,7 @@ actions.
       }
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>
       <label className="message-label">{session.branchEdit ? `Edit ${session.branchEdit.side} message · The original stays unchanged.` : 'Your message · Paste any source excerpts you want the model to read.'}</label>
-      <Document buffer={session.draft} />
+      <DraftMessage buffer={session.draft} />
       <div className="agent-send">
         {!session.canStop && session.branchEdit?.side !== "assistant" && <button type="button"
           disabled={running || !prompt.trim()} onClick={() => void session.send(true)}>Send as goal</button>}
@@ -854,6 +854,12 @@ revision after the click. Verified frames decorate the existing message editor
 in place. If the reading disappears during preparation, release the capture
 before launch. The editor continues to own an immutable recording.
 
+The composer keys only its execution controls by source revision. A draft change
+clears its breakpoint marks and dismounts the debugger while the editor keeps
+its selection, scroll and undo state. The draft route receives exact bytes
+and exposes Run and Debug for code fences. Stop markers stay beside their lines
+without scrolling the composer.
+
 <ui:copy id="recorded-message-fence-controls">
 type MessageSide = "user" | "assistant";
 type FenceCapture = {
@@ -861,6 +867,12 @@ type FenceCapture = {
   opening_line: number; source_hash: string; started: boolean; turn: string; side: MessageSide;
 };
 type MessageFence = { first: number; last: number; language: string; kind: "code" | "patch" | "construction" };
+// The host's standalone fence runner accepts this subset of editor languages.
+const draftFenceLanguages = new Set([
+  "py", "python", "python3", "js", "javascript", "node", "ts", "typescript", "rs", "rust",
+  "c", "cpp", "c++", "cxx", "go", "golang", "cs", "csharp", "c#", "rb", "ruby",
+]);
+const draftFenceAliases: Record<string, string> = { python3: "python", node: "javascript", golang: "go", "c#": "csharp" };
 type FenceRun = Pick<FenceCapture, "version" | "turn" | "side" | "source_hash" | "opening_line" | "workspace"> & {
   terminal: TerminalSession;
 };
@@ -933,13 +945,21 @@ function RecordedMessage({ turn, side, buffer, recorded = true, reviewRecordedPa
       current={() => buffer.text === source && authoredSource(view.state) === source} /> : undefined} />;
 }
 
+function DraftMessage({ buffer }: { buffer: Buffer }) {
+  const source = buffer.text;
+  const revision = buffer.sourceRevision;
+  return <Document buffer={buffer} renderTools={view =>
+    <RecordedFenceControls key={revision} source={source} turn="draft" side="user" view={view} draft
+      current={() => buffer.sourceRevision === revision && authoredSource(view.state) === source} />} />;
+}
+
 function releaseFence(id: string) {
   if (/^[a-f0-9]{16}$/.test(id)) void request("DELETE", `/api/project-contexts/${id}`).catch(() => {});
 }
 
-export function RecordedFenceControls({ source, turn, side, view, current: sourceCurrent, conversation = "workspace", lineOffset = 0, reviewRecordedPatch }: {
+export function RecordedFenceControls({ source, turn, side, view, current: sourceCurrent, conversation = "workspace", lineOffset = 0, reviewRecordedPatch, draft = false }: {
   source: string; turn: string; side: MessageSide; view: EditorView; current: () => boolean;
-  conversation?: string; lineOffset?: number; reviewRecordedPatch?: ReviewRecordedPatch;
+  conversation?: string; lineOffset?: number; reviewRecordedPatch?: ReviewRecordedPatch; draft?: boolean;
 }) {
   const parser = useHickLangStatus();
   const fences = useMemo<MessageFence[]>(() => {
@@ -957,21 +977,23 @@ export function RecordedFenceControls({ source, turn, side, view, current: sourc
     const ordinary = proseCodeFences(scan, display).flatMap<MessageFence>(({ closed, info, from, to, body }) => {
       const token = info.split(/\s/, 1)[0];
       const patch = token === "diff" || token === "patch";
-      const language = patch ? token : normalizeLanguage(token);
+      const key = token.toLowerCase();
+      if (draft && !draftFenceLanguages.has(key)) return [];
+      const language = patch ? token : normalizeLanguage(token) ?? (draft ? draftFenceAliases[key] : null);
       if (!closed || !language || (!patch && !isDebuggable(language)) || info !== token || !body.trim()) return [];
       const declaration = structure.blocks.find(block => block.from === from && ["file", "exec", "output", "patch"].includes(block.name));
       if (declaration && !(patch && ordinaryPatch(declaration))) return [];
       return [{ first: lines.lineAt(from).number - 1, last: lines.lineAt(to).number - 1, language, kind: patch ? "patch" : "code" }];
     });
     const declared = scan.blocks.flatMap<MessageFence>(block => {
-      if (block.name !== "patch" || !block.close || block.contentTo <= block.contentFrom) return [];
+      if (draft || block.name !== "patch" || !block.close || block.contentTo <= block.contentFrom) return [];
       return [{ first: lines.lineAt(block.from).number - 1, last: lines.lineAt(block.to).number - 1, language: "patch", kind: "construction" }];
     });
     // A line with multiple declaration openings cannot identify one operation.
     const count = new Map<number, number>();
     for (const fence of [...ordinary, ...declared]) count.set(fence.first, (count.get(fence.first) ?? 0) + 1);
     return [...ordinary, ...declared].filter(fence => count.get(fence.first) === 1);
-  }, [source, parser]);
+  }, [source, parser, draft]);
   const commentRows = useMemo(() => {
     if (side !== "assistant") return [];
     const rows = source.split("\n");
@@ -1016,7 +1038,7 @@ export function RecordedFenceControls({ source, turn, side, view, current: sourc
         onAddWatch: label => session.current?.addWatch(label),
       }),
     ])), view.scrollSnapshot()] });
-    return () => { view.dispatch({ effects: compartment.reconfigure([]) }); };
+    return () => { view.dispatch({ effects: [...debugStateEffects({ breakpoints: [], pausedLine: null, variables: [], frames: [], watches: [] }), compartment.reconfigure([])] }); };
   }, [fences, view, lineOffset]);
   useEffect(() => {
     if (!fences.length) return;
@@ -1042,12 +1064,13 @@ export function RecordedFenceControls({ source, turn, side, view, current: sourc
       const digest = await crypto.subtle.digest("SHA-256", debugUTF8(source));
       const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
       if (generation.current !== ticket || !current()) return;
-      const address = { side, source_hash: hash, opening_line: fence.first };
+      const address = { side, source_hash: hash, opening_line: fence.first, ...(draft ? { source } : {}) };
       if (action === "patch") {
         await reviewRecordedPatch?.(turn, address, () => generation.current === ticket && current(), anchor);
         return;
       }
-      const endpoint = `/api/docs/${encodeURIComponent(conversation)}/agent/turns/${encodeURIComponent(turn)}/fence-${action}`;
+      const messagePath = draft ? "draft" : `turns/${encodeURIComponent(turn)}`;
+      const endpoint = `/api/docs/${encodeURIComponent(conversation)}/agent/${messagePath}/fence-${action}`;
       const matches = (receipt: FenceRun | FenceCapture | FenceConstruction) => receipt.version === 1 && receipt.turn === turn && receipt.side === side
         && receipt.source_hash === hash && receipt.opening_line === fence.first && !!receipt.workspace;
       if (action === "construction") {
@@ -1101,7 +1124,7 @@ export function RecordedFenceControls({ source, turn, side, view, current: sourc
         <button type="button" className="debug-icon" aria-label={`Comment on patch line ${row.line+1}`} onClick={()=>setCommentLine(row.line)}>◫</button>
       </DebugRailGroup>),rail)}
     {activeComment&&current()&&<RecordedPatchComment key={activeComment.line} source={source} turn={turn} row={activeComment} current={current} close={()=>{setCommentLine(undefined);view.focus();}}/>}
-    {rail && createPortal(fences.filter(fence => fence.first + lineOffset < view.state.doc.lines && (fence.kind !== "patch" || reviewRecordedPatch))
+    {rail && current() && createPortal(fences.filter(fence => fence.first + lineOffset < view.state.doc.lines && (fence.kind !== "patch" || reviewRecordedPatch))
       .map(fence => <DebugRailGroup key={fence.first} view={view} at={view.state.doc.line(fence.first + lineOffset + 1).from}>
       {fence.kind === "patch" ? <button type="button" className="debug-icon" disabled={preparing || !!sessionState?.isActive?.()} title={preparing ? "An agent fence action is being prepared." : !!sessionState?.isActive?.() ? "Stop the current execution or wait for it to finish." : undefined}
         aria-label={`Review patch fence on line ${fence.first + 1}`}
@@ -1142,7 +1165,7 @@ export function RecordedFenceControls({ source, turn, side, view, current: sourc
     </DebugRailGroup>), rail)}
     {message && <p role="alert" className="notice">{message}</p>}
     {capture && <ActiveFenceDebugger key={capture.receipt.id} capture={capture.receipt} source={source}
-      view={view} current={current} lineOffset={lineOffset} marks={marks.filter(line => line > capture.fence.first && line < capture.fence.last)}
+      view={view} current={current} lineOffset={lineOffset} revealStop={!draft} marks={marks.filter(line => line > capture.fence.first && line < capture.fence.last)}
       publish={debug => { session.current = debug; setSessionState(debug); }} />}
   </>;
 }
@@ -1189,9 +1212,9 @@ function RecordedRunOutput({ terminal }: { terminal: TerminalSession }) {
   </section>;
 }
 
-function ActiveFenceDebugger({ capture, source, view, current, marks, publish, lineOffset }: {
+function ActiveFenceDebugger({ capture, source, view, current, marks, publish, lineOffset, revealStop }: {
   capture: FenceCapture; source: string; view: EditorView; current: () => boolean; marks: number[];
-  publish: (session: DebugSession) => void; lineOffset: number;
+  publish: (session: DebugSession) => void; lineOffset: number; revealStop: boolean;
 }) {
   const reading: DebugSourceReading = { uri: capture.uri, workspace: capture.workspace, namespace: capture.uri,
     provenance: capture.source_hash, identity: capture.id, text: source, saved: true, current };
@@ -1206,9 +1229,9 @@ function ActiveFenceDebugger({ capture, source, view, current, marks, publish, l
   useEffect(() => { publish(debug); }, [debug]);
   const pausedLine = debug.positionSourceBound === false || debug.pausedLine === null ? null : debug.pausedLine + lineOffset;
   useEffect(() => {
-    if (pausedLine === null || pausedLine < 0 || pausedLine >= view.state.doc.lines || !current()) return;
+    if (!revealStop || pausedLine === null || pausedLine < 0 || pausedLine >= view.state.doc.lines || !current()) return;
     view.dispatch({ effects: EditorView.scrollIntoView(view.state.doc.line(pausedLine + 1).from, { y: "nearest" }) });
-  }, [pausedLine, view]);
+  }, [pausedLine, view, revealStop]);
   return <DebugStrip editorView={view} pausedLine={pausedLine} status={debug.status} program={debug.program}
     message={debug.message} capabilities={debug.capabilities} frames={debug.frames} selectedFrame={debug.selectedFrame}
     variables={debug.variables} watches={debug.watches} exitCode={debug.exitCode} buildOutput={debug.buildOutput}

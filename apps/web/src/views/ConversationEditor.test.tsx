@@ -28,22 +28,22 @@ function Harness({ stream = "Writing", reasoning = "Thinking" }: { stream?: stri
   const [draft, setDraft] = useState("");
   return <ConversationEditor branch={[first, live]} path="sessions/s.md" stamp="a,b" running="b" stream={stream} reasoning={reasoning} draft={draft} onDraft={setDraft} onSend={() => {}} canSend={false} />;
 }
-it("anchors each recorded fence to its exact card line inside the session envelope", async () => {
+it("anchors recorded and draft fences to their exact card lines", async () => {
   const code = "```python\nprint(42)\n```";
   const item = { ...first, prompt: `Question\n\n${code}`, answer: `Answer\n\n${code}` };
   const rendered = render(<ConversationEditor conversationId="workspace" branch={[item]} path={null}
-    stamp="a" running={null} stream="" reasoning="" draft="Retained draft" onDraft={() => {}} onSend={() => {}} canSend={false} />);
-  const controls = await screen.findAllByRole("button", { name: "Debug python fence on line 3" });
-  expect(controls).toHaveLength(2);
+    stamp="a" running={null} stream="" reasoning="" draft={`Retained draft\n\n${code}`} onDraft={() => {}} onSend={() => {}} canSend={false} />);
+  await waitFor(() => expect(screen.getAllByRole("button", { name: "Debug python fence on line 3" })).toHaveLength(3));
+  const controls = screen.getAllByRole("button", { name: "Debug python fence on line 3" });
   for (const button of controls) {
     const card = button.closest(".conversation-card")!;
     const view = EditorView.findFromDOM(card.querySelector(".cm-editor")!)!;
     const offset = Number(button.closest<HTMLElement>("[data-source-offset]")!.dataset.sourceOffset);
     expect(view.state.doc.lineAt(offset).text).toBe("```python");
-    expect(view.state.readOnly).toBe(true);
+    expect(view.state.readOnly).toBe(!card.classList.contains("conversation-card--composer"));
   }
   const composer = EditorView.findFromDOM(rendered.container.querySelector(".conversation-card--composer .cm-editor")!)!;
-  expect(composer.state.doc.toString()).toBe("Retained draft");
+  expect(composer.state.doc.toString()).toBe(`Retained draft\n\n${code}`);
   expect(rendered.container.querySelector(".editor-ruler")).toBeNull();
 });
 it("opens at the editable response and can return there without rewriting the conversation", async () => {

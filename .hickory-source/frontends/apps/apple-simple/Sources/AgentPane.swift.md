@@ -214,7 +214,11 @@ struct NativePendingAgentReview: Decodable, Identifiable {
     var provider = "codex-subscription"
     var model = ""
     var effort = ""
-    let draft = DocumentBuffer(file: FileNode(name: "Message", path: "conversation/draft.md", dir: false), text: FileText(path: "conversation/draft.md", content: "", hash: ""))
+    let draft: DocumentBuffer = {
+        let buffer = DocumentBuffer(file: FileNode(name: "Message", path: "conversation/draft.md", dir: false), text: FileText(path: "conversation/draft.md", content: "", hash: ""))
+        buffer.isAgentDraft = true
+        return buffer
+    }()
     var prompt: String { get { draft.text } set { draft.text = newValue } }
     @ObservationIgnored private var documents: [String: DocumentBuffer] = [:]
     func document(_ id: String, _ text: String) -> DocumentBuffer {
@@ -329,6 +333,9 @@ Use the same gutter for ordinary recorded code fences, with their immutable
 Agent turn and message-side identity supplied separately from the buffer path.
 Running assistant text and error text have no recorded answer authority. The
 composer keeps its own buffer and editing history across capability changes.
+Draft Run and Debug capture the current edit identity and submit its exact
+bytes. A subsequent edit retires draft output, breakpoint marks and the
+debugger without replacing the native editor.
 The composer sends on Return and leaves marked text with the input method.
 Send also checks the native composition state because a button can invoke
 the same operation. A late acknowledgment leaves an active composition alone.
@@ -602,7 +609,7 @@ private struct NativeRecordedRunReceipt: Decodable {
 
     func start(_ buffer: DocumentBuffer, source: NativeRecordedMessageSource, fence: RecordedDebugFence, engine: Engine) async {
         guard line == nil, let root = source.workspace, !root.isEmpty, let endpoint = source.actionRoot,
-              source.current(), buffer.readOnly, !buffer.dirty, !buffer.saving, !buffer.resourceDeleted,
+              source.current(), source.accepts(buffer),
               exactUTF8(buffer.inlineMarkup.source, buffer.text), buffer.inlineMarkup.debug.recorded[fence.opening] == fence else { return }
         let text = buffer.text, path = buffer.file.path, hash = nativeSourceHash(text), request = UUID()
         ticket = request
@@ -610,14 +617,12 @@ private struct NativeRecordedRunReceipt: Decodable {
         notice = "Starting recorded fence…"
         ownsSource = { [weak buffer] in
             guard let buffer else { return false }
-            return source.current() && buffer.readOnly && !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+            return source.current() && source.accepts(buffer)
                 && exactUTF8(path, buffer.file.path) && exactUTF8(text, buffer.text)
                 && exactUTF8(buffer.inlineMarkup.source, text) && buffer.inlineMarkup.debug.recorded[fence.opening] == fence
         }
         do {
-            let value: NativeRecordedRunReceipt = try await engine.request("POST", endpoint + "/fence-run", body: [
-                "side": source.side.rawValue, "source_hash": hash, "opening_line": fence.opening,
-            ])
+            let value: NativeRecordedRunReceipt = try await engine.request("POST", endpoint + "/fence-run", body: source.fenceBody(text, hash: hash, opening: fence.opening))
             guard current(request) else { return }
             guard value.version == 1, value.opening_line == fence.opening, exactUTF8(value.source_hash, hash),
                   exactUTF8(value.workspace, root), exactUTF8(value.turn, source.turn), exactUTF8(value.side, source.side.rawValue),
@@ -1069,7 +1074,7 @@ struct AgentPane: View {
             Divider()
             VStack(alignment: .leading, spacing: 4) {
                 if let edit = session.branchEdit { Text("Edit \(edit.user ? "user" : "assistant") message · The original stays unchanged.").font(.caption) }
-                LanguageEditor(buffer: session.draft, debugger: nil, submitMessage: { Task { await send() } }).id(session.draft.id).frame(height: 92).accessibilityLabel("Message")
+                composer
                 HStack {
                     Spacer()
                     if session.canStop {
@@ -1191,6 +1196,21 @@ without changing the open conversation or its activity subscription.
         return nil
         #endif
     }
+    private var composer: some View {
+        let buffer = session.draft
+        let revision = buffer.sourceEditIdentity
+        let source = NativeRecordedMessageSource(turn: "draft", side: .user, workspace: workspaceAddress, workspaceID: workspaceID, draft: true) {
+            workspaceCurrent() && buffer.sourceEditIdentity == revision
+        }
+        return LanguageEditor(buffer: buffer, debugger: debugger, recordedDebug: source, recordedRunEngine: engine,
+                              presentRecordedInspection: presentRecordedInspection, submitMessage: { Task { await send() } })
+            .id(buffer.id).frame(height: 92).accessibilityLabel("Message")
+            .onChange(of: revision) { _, _ in
+                debugger?.retireAgentDraft(buffer)
+            }
+            .onDisappear { debugger?.retireAgentDraft(buffer) }
+    }
+
     private func message(_ buffer: DocumentBuffer, turn: String, side: RecordedMessageSide) -> some View {
         let source = NativeRecordedMessageSource(turn: turn, side: side, workspace: workspaceAddress, workspaceID: workspaceID) { [weak session, weak buffer] in
             guard let session, let buffer, workspaceCurrent() else { return false }

@@ -7402,7 +7402,7 @@ struct NativeDebugRail: View {
             && buffer.inlineMarkup.debug.recordedPatches.contains(line)
     }
     private func canInspectRecordedConstruction(_ line: Int) -> Bool {
-        recordedRunEngine != nil && recordedDebug?.workspaceID?.isEmpty == false && recordedDebug?.current() == true
+        recordedRunEngine != nil && recordedDebug?.draft == false && recordedDebug?.workspaceID?.isEmpty == false && recordedDebug?.current() == true
             && buffer.sourceRevision.matches(buffer.inlineMarkup.source) && buffer.inlineMarkup.debug.recordedConstructions.contains(line)
     }
     private func currentEmbeddedAnchors(_ line: Int) -> [Int] {
@@ -7731,6 +7731,9 @@ struct NativeDebugRail: View {
         }.onChange(of:buffer.debugInspection){_,_ in if showsSession{inspect(0)}}
         .onChange(of: recordedDebug?.current() == true) { _, current in
             if !current { recordedRun.close(); recordedConstruction.close(); opened = nil; commentLine = nil }
+        }
+        .onChange(of: buffer.sourceEditIdentity) { _, _ in
+            if recordedDebug?.draft == true { recordedRun.close(); opened = nil; details = nil }
         }
         .onChange(of: buffer.gitComparison?.id) { _, _ in gitLine = nil }
         .onDisappear { recordedRun.close(); recordedConstruction.close() }

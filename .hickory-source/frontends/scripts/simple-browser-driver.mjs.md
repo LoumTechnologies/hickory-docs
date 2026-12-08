@@ -105,8 +105,9 @@ async function selectGutterAction(action) {
   await action.and(page.locator("[data-gutter-icon]")).waitFor({ state: "attached" });
   const group = action.locator("xpath=ancestor::div[contains(@class,'cm-debug-rail__group')][1]");
   const offset = await group.getAttribute("data-source-offset");
+  const rail = group.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' cm-debug-rail ')][1]");
   const grid = page.getByRole("dialog", { name: "Gutter icons", exact: true });
-  const positions = () => debugRail().evaluate((rail, selectedOffset) => {
+  const positions = () => rail.evaluate((rail, selectedOffset) => {
     const box = element => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return { x, y, width, height };
@@ -123,7 +124,7 @@ async function selectGutterAction(action) {
     };
   }, offset);
 
-  const overflow = debugRail().locator(`.cm-gutter-more[data-source-offset=${JSON.stringify(offset)}]`);
+  const overflow = rail.locator(`.cm-gutter-more[data-source-offset=${JSON.stringify(offset)}]`);
   const before = await positions();
   // Layout can move an action into or out of overflow while waiting for a click.
   await action.or(overflow).filter({ visible: true }).first().click();
@@ -4532,7 +4533,8 @@ try {
         case "terminal-eof": await page.locator(".terminal-screen .xterm-helper-textarea").press("Control+d"); break;
         case "agent": await menu("View", "Agent"); break;
         case "recorded-fence-run": {
-          const card = editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
+          const card = request.path === "conversation/draft.md" ? page.locator("form.agent-composer")
+            : editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
           const menu = card.getByLabel(`Fence actions on line ${request.opening}`, { exact: true });
           await menu.click();
           const [response] = await Promise.all([
@@ -4547,14 +4549,16 @@ try {
           break;
         }
         case "recorded-fence-debug": {
-          const card = editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
+          const card = request.path === "conversation/draft.md" ? page.locator("form.agent-composer")
+            : editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
           await card.getByLabel(`Set breakpoint on line ${request.breakpoint}`, { exact: true }).click();
           await card.getByLabel(`Fence actions on line ${request.opening}`, { exact: true }).click();
           await card.getByRole("button", {name: `Debug python fence on line ${request.opening}`, exact: true}).click();
           break;
         }
         case "recorded-fence-position": {
-          const card = editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
+          const card = request.path === "conversation/draft.md" ? page.locator("form.agent-composer")
+            : editor(request.path).locator("xpath=ancestor::section[contains(@class, 'agent-message')][1]");
           const line = card.locator(".cm-paused-line");
           value = await line.count() ? await line.evaluate(node => {
             const code = node.cloneNode(true);

@@ -21,6 +21,10 @@ The acceptance flow launches an isolated real engine on an ephemeral port, then 
 The recorded-fence flow selects its saved conversation from Agent History before
 addressing message editors. Opening Agent creates a new conversation; it cannot
 stand in for selecting the record whose source hash the execution must bind.
+Run `python3 scripts/test-simple-browser.py --draft-fence-debug-only` with
+debugpy in `target/thread-debug-env` to check the unsent path. It runs a fence,
+stops and steps on draft lines, then edits while paused. The mounted editor
+and recorded turns are checked after the old stop is retired.
 
 The focused `--conversation-history-only` flow organizes recorded turns through
 the real engine and sidebar. Favoriting a follow-up stars its original
@@ -1518,6 +1522,42 @@ def recorded_fence_debug_acceptance(driver, folder, backend):
         assert not (folder / "fence.py").exists()
 
 
+def draft_fence_debug_acceptance(driver, folder, backend):
+    import hashlib
+    from urllib.request import urlopen
+
+    with urlopen(backend + "/api/docs/workspace/agent/turns", timeout=5) as response:
+        before = response.read()
+    path = "conversation/draft.md"
+    source = "Check before sending.\n\n```python\nvalue = 68\nprint(value + 1)\n```"
+    driver.act("draft", text=source)
+    driver.act("remember-editor", path=path)
+    position = driver.act("editor-position", path=path, anchor=2, head=7)
+    editor_state = driver.act("source-text-state", path=path)
+    run = driver.act("recorded-fence-run", path=path, opening=3)
+    assert run["address"] == {"side": "user", "source": source, "opening_line": 2,
+                              "source_hash": hashlib.sha256(source.encode()).hexdigest()}, run
+    assert "69" in run["output"].splitlines(), run
+    driver.act("recorded-fence-debug", path=path, opening=3, breakpoint=4)
+    eventually(lambda: driver.act("recorded-fence-position", path=path), "value = 68")
+    driver.act("debug-step")
+    eventually(lambda: driver.act("recorded-fence-position", path=path), "print(value + 1)")
+    assert driver.act("source-text-state", path=path) == editor_state
+    assert driver.act("editor-position", path=path) == position
+    assert driver.act("editor-write-state", path=path) == {"readOnly": False, "editable": True}
+    driver.act("editor-position", path=path, anchor=0)
+    driver.act("source-text-type", path=path, text="Edited: ")
+    eventually(lambda: driver.act("recorded-fence-position", path=path), None)
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("source-text-state", path=path)["source"] == "Edited: " + source
+    driver.act("source-text-type", path=path, key="Control+z")
+    assert driver.act("source-text-state", path=path)["source"] == source
+    assert driver.act("recorded-fence-position", path=path) is None
+    with urlopen(backend + "/api/docs/workspace/agent/turns", timeout=5) as response:
+        assert response.read() == before
+    assert not (folder / "fence.py").exists()
+
+
 def npm_package_fixture(folder):
     source = (
         '{\n  "name": "hickory-package-fixture",\n  "version": "1.0.0",\n'
@@ -2131,6 +2171,8 @@ function buildDiagram({sourceIndex}) {
             environment["PATH"] = str(ROOT / "code-models/typescript") + os.pathsep + environment["PATH"]
         if {"--workbook-only", "--workbook-apple-only"}.intersection(sys.argv):
             environment["PATH"] = str(venv / "bin") + os.pathsep + environment["PATH"]
+        if "--draft-fence-debug-only" in sys.argv:
+            environment["PATH"] = str(ROOT / "target/thread-debug-env/bin") + os.pathsep + environment["PATH"]
         if "--recorded-fence-debug-only" in sys.argv:
             (folder / "sessions").mkdir()
             (folder / "sessions/agent.md").write_text('''<hick:session xmlns:hick="http://www.hickorydocs.com/1.0" start="2026-11-18T10:00:00Z" doc=".hick-workspace-agent">
@@ -2296,6 +2338,10 @@ raise RuntimeError('wrong assistant fence')
             elif "--agent-only" in sys.argv:
                 agent_acceptance(driver, folder)
                 print("Browser: literate history, read-only messages, retained draft, subscription controls and Python-only HTTP request passed")
+            elif "--draft-fence-debug-only" in sys.argv:
+                driver.act("agent")
+                draft_fence_debug_acceptance(driver, folder, backend)
+                print("Browser: unsent draft Run, breakpoint, Step and edit retirement passed")
             elif "--recorded-fence-debug-only" in sys.argv:
                 recorded_fence_debug_acceptance(driver, folder, backend)
                 print("Browser: selected Run and real debugpy breakpoints, Step, Watch and Continue passed on both recorded message sides")

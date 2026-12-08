@@ -117,6 +117,15 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
         internal set
     var startupObservation by mutableStateOf(startupObservation)
         internal set
+    internal var isAgentDraft = false
+    // Selection changes also advance sourceRevision. Fence launches only own text.
+    private var agentDraftRevisionValue = 0L
+    private var agentDraftRevisionPublished by mutableStateOf(0L)
+    internal val agentDraftRevision: Long get() {
+        agentDraftRevisionPublished
+        return agentDraftRevisionValue
+    }
+    internal fun advanceAgentDraftRevision() { if (isAgentDraft) agentDraftRevisionValue++ }
     val debugIdentity=UUID.randomUUID().toString()
     // This intent token advances synchronously in owned edit/selection/undo
     // paths; source-equal undo cannot revive a reviewed template request.
@@ -125,7 +134,10 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     private var sourceRevisionPublished by mutableStateOf(0L)
     val sourceRevision:Long get(){sourceRevisionPublished;return sourceRevisionValue}
     fun advanceSourceRevision(publish:Boolean=true){sourceRevisionValue++;if(publish)publishSourceRevision()}
-    fun publishSourceRevision(){sourceRevisionPublished=sourceRevisionValue}
+    fun publishSourceRevision() {
+        sourceRevisionPublished = sourceRevisionValue
+        if (isAgentDraft) agentDraftRevisionPublished = agentDraftRevisionValue
+    }
     var file by mutableStateOf(file)
     var resourceDeleted by mutableStateOf(false)
     internal var recordedAuthorship by mutableStateOf<Triple<Long, String, RecordedAuthorship>?>(null)

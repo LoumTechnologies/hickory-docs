@@ -1277,6 +1277,8 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/docs/{id}/agent/turns", get(agent::list_turns))
         .route("/docs/{id}/agent/turns/{turn}/fence-debug", post(agent::prepare_fence_debug))
         .route("/docs/{id}/agent/turns/{turn}/fence-run", post(agent::run_fence))
+        .route("/docs/{id}/agent/draft/fence-debug", post(agent::prepare_draft_fence_debug))
+        .route("/docs/{id}/agent/draft/fence-run", post(agent::run_draft_fence))
         .route("/docs/{id}/agent/turns/{turn}/fence-construction", post(agent::inspect_fence_construction))
         .route("/docs/{id}/agent/turns/{turn}/fence-patch", post(agent::prepare_fence_patch))
         .route("/runs/{id}", get(api::get_run))

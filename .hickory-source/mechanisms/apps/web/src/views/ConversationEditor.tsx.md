@@ -311,7 +311,9 @@ A card keeps native Markdown rendering, folding and receipt anchors. Its owner
 may replace streamed text, but keyboard, undo and widget edits cannot change the
 record. The composer alone reports draft changes and owns focus, Send and scroll
 following. Resize observation follows the outer conversation so a growing message
-does not move a reader who deliberately scrolled upward.
+does not move a reader who deliberately scrolled upward. Track draft edits in
+the mounted editor so an edit and undo still retire the earlier fence launch.
+Only the controls are keyed by this revision.
 
 <storycode:copy id="conversation-message-buffer">
 /** Each card owns its editor and undo history; only the composer reports edits. */
@@ -323,6 +325,8 @@ function ConversationBuffer({ onView, hasAttachments = false, reading, path, sou
 }) {
   const [view, setView] = useState<EditorView | null>(null);
   const [mountedReading, setMountedReading] = useState<string | null>(null);
+  const [draftRevision, setDraftRevision] = useState(0);
+  const liveDraftRevision = useRef(0);
   const realtime = useMemo(() => new LocalRealtime(), []);
   const following = useRef(true);
   const initialFocus = useRef(false);
@@ -352,8 +356,11 @@ function ConversationBuffer({ onView, hasAttachments = false, reading, path, sou
     EditorView.contentAttributes.of({ "aria-label": readOnly ? "Recorded message" : "Agent conversation and response", "aria-readonly": String(readOnly), role: "textbox", "aria-multiline": "true" }),
     EditorView.updateListener.of(update => {
       if (update.docChanged || update.transactions.some(tr => tr.effects.some(effect => effect.is(foldEffect) || effect.is(unfoldEffect)))) queueMicrotask(() => syncLinks.current());
-      if (!readOnly && update.docChanged && !update.transactions.some(tr => tr.annotation(replaceReading)))
-        latest.current.onDraft(update.state.doc.sliceString(update.state.field(responseStart)));
+      if (!readOnly && update.docChanged) {
+        setDraftRevision(++liveDraftRevision.current);
+        if (!update.transactions.some(tr => tr.annotation(replaceReading)))
+          latest.current.onDraft(update.state.doc.sliceString(update.state.field(responseStart)));
+      }
     }),
     Prec.high(keymap.of(["Ctrl-Enter", "Meta-Enter"].map(key => ({ key, run: () => { if (latest.current.canSend) { following.current = true; latest.current.onSend(); } return true; } })))),
   ], []);
@@ -364,7 +371,7 @@ function ConversationBuffer({ onView, hasAttachments = false, reading, path, sou
     const before = view.state.doc.toString();
     view.dispatch({ changes: computeEdits(before, next).map(e => ({ from: e.start, to: e.end, insert: e.text })),
       effects: setResponseStart.of(reading.source.length), annotations: [replaceReading.of(true), Transaction.addToHistory.of(false)] });
-    if (readOnly) setMountedReading(reading.source);
+    setMountedReading(reading.source);
     if (!readOnly && !initialFocus.current && !view.dom.closest("[hidden]")) {
       initialFocus.current = true;
       view.dispatch({ selection: { anchor: view.state.doc.length }, scrollIntoView: true });
@@ -426,6 +433,9 @@ function ConversationBuffer({ onView, hasAttachments = false, reading, path, sou
   return <><DocumentEditor docId={`conversation:${id}`} initialSource="" realtime={realtime} readOnly={readOnly}
     execBlocks={[]} runningCells={noCells} onRunCell={() => {}} onViewReady={ready}
     preserveBytes editorExtensions={extensions} />
+    {view && !readOnly && mountedReading === reading.source && view.state.doc.toString() === normalizedSource(draft) &&
+      <RecordedFenceControls key={draftRevision} source={draft} turn="draft" side="user" view={view} draft
+        current={() => liveDraftRevision.current === draftRevision && view.state.doc.toString() === normalizedSource(draft)} />}
     {view && fence && mountedReading === reading.source && <RecordedFenceControls key={fence.source} {...fence} view={view} reviewRecordedPatch={reviewRecordedPatch}
       current={() => view.state.doc.toString() === normalizedSource(reading.source)} />}
   </>;
@@ -528,22 +538,22 @@ when the editor retains the session envelope. Both sides keep their separate
 read-only editors and the response keeps its draft.
 
 <storycode:copy id="f-edc92cd336d7-expression_statement-3">
-it("anchors each recorded fence to its exact card line inside the session envelope", async () => {
+it("anchors recorded and draft fences to their exact card lines", async () => {
   const code = "```python\nprint(42)\n```";
   const item = { ...first, prompt: `Question\n\n${code}`, answer: `Answer\n\n${code}` };
   const rendered = render(<ConversationEditor conversationId="workspace" branch={[item]} path={null}
-    stamp="a" running={null} stream="" reasoning="" draft="Retained draft" onDraft={() => {}} onSend={() => {}} canSend={false} />);
-  const controls = await screen.findAllByRole("button", { name: "Debug python fence on line 3" });
-  expect(controls).toHaveLength(2);
+    stamp="a" running={null} stream="" reasoning="" draft={`Retained draft\n\n${code}`} onDraft={() => {}} onSend={() => {}} canSend={false} />);
+  await waitFor(() => expect(screen.getAllByRole("button", { name: "Debug python fence on line 3" })).toHaveLength(3));
+  const controls = screen.getAllByRole("button", { name: "Debug python fence on line 3" });
   for (const button of controls) {
     const card = button.closest(".conversation-card")!;
     const view = EditorView.findFromDOM(card.querySelector(".cm-editor")!)!;
     const offset = Number(button.closest<HTMLElement>("[data-source-offset]")!.dataset.sourceOffset);
     expect(view.state.doc.lineAt(offset).text).toBe("```python");
-    expect(view.state.readOnly).toBe(true);
+    expect(view.state.readOnly).toBe(!card.classList.contains("conversation-card--composer"));
   }
   const composer = EditorView.findFromDOM(rendered.container.querySelector(".conversation-card--composer .cm-editor")!)!;
-  expect(composer.state.doc.toString()).toBe("Retained draft");
+  expect(composer.state.doc.toString()).toBe(`Retained draft\n\n${code}`);
   expect(rendered.container.querySelector(".editor-ruler")).toBeNull();
 });
 it("opens at the editable response and can return there without rewriting the conversation", async () => {

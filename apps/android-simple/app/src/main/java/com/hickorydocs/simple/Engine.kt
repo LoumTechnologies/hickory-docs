@@ -853,7 +853,9 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     val hasInspection get()=active||owner.isNotEmpty()&&(status!="idle"||(!preparingRun&&message.isNotBlank())||profiles.isNotEmpty()||offer!=null)
         ||breakpointModel.intents.isNotEmpty()||adapterSources.reading!=null
     private fun isRecordedSource(buffer: DocumentBuffer): Boolean = recordedMessages && buffer.file.generatedBy == "conversation"
-    private fun sourceSnapshot(buffer:DocumentBuffer)=NativeSourceSnapshot(buffer.debugIdentity,buffer.file.path,buffer.text,!buffer.dirty&&!buffer.saving,(!buffer.readOnly||isRecordedSource(buffer))&&!buffer.saving)
+    private fun isAgentDraft(buffer: DocumentBuffer): Boolean =
+        recordedMessages && buffer.isAgentDraft && !buffer.readOnly
+    private fun sourceSnapshot(buffer:DocumentBuffer)=NativeSourceSnapshot(buffer.debugIdentity,buffer.file.path,buffer.text,(!buffer.dirty||isAgentDraft(buffer))&&!buffer.saving,(!buffer.readOnly||isRecordedSource(buffer))&&!buffer.saving)
     private fun currentBreakpointSource(identity:String)=breakpointBuffers[identity]?.get()?.let{sourceSnapshot(it)}
     fun registerSource(buffer:DocumentBuffer,confirmedAddressChange:Boolean=false){
         breakpointBuffers[buffer.debugIdentity]=java.lang.ref.WeakReference(buffer);breakpointPaths[buffer.file.path]=buffer.debugIdentity
@@ -992,9 +994,14 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         launch(profile,pending)
     }
 
+    internal fun retireAgentDraft(buffer: DocumentBuffer) {
+        if (launchBuffer === buffer) close()
+        breakpointModel.discard(buffer.debugIdentity)
+    }
+
     suspend fun prepareRecordedFence(buffer: DocumentBuffer, reading: AgentFenceReading, line: Int) {
         if (active) { message = "Stop the current Agent debugger before launching another fence."; return }
-        if (!isRecordedSource(buffer) || !reading.current() || buffer.text != reading.source) return
+        if (!(if (reading.draft) isAgentDraft(buffer) else isRecordedSource(buffer)) || !reading.current() || buffer.text != reading.source) return
         val closing = buffer.inlineMarkup.takeIf { it.source == reading.source }?.debug?.recordedClosing?.get(line) ?: return
         close()
         val preparation = epoch
@@ -1009,7 +1016,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val hash = withContext(Dispatchers.Default) { debugHash(snapshot.text) }
             if (epoch != preparation || !reading.current() || snapshot != sourceSnapshot(buffer)) return
             val proof = engine.request("POST", reading.endpoint("fence-debug"),
-                JSONObject().put("side", reading.side).put("source_hash", hash).put("opening_line", line))
+                reading.body(hash, line))
             val id = proof.optional("id")?.takeIf { it.matches(Regex("[a-f0-9]{16}")) }
             val uri = proof.optional("uri")
             check(id != null && uri == "hick-project:///$id/message.md" && proof.opt("version") == 1 &&
@@ -1027,7 +1034,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             recordedLaunch = RecordedLaunch(checkNotNull(uri), hash, closing, reading.current)
             onLocation = { path, pausedLine ->
                 val current = locationGuard(path, pausedLine)
-                if (path == buffer.file.path && current() && sourceMatches(buffer)) {
+                if (!reading.draft && path == buffer.file.path && current() && sourceMatches(buffer)) {
                     buffer.debugRevealSource = reading.source
                     buffer.debugRevealCurrent = { current() && sourceMatches(buffer) }
                     buffer.debugReveal = pausedLine to ((buffer.debugReveal?.second ?: 0) + 1)

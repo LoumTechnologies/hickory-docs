@@ -1491,6 +1491,7 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                         }
                     }
                     }
+                    if (changes.changeCount > 0) buffer.advanceAgentDraftRevision()
                     if (changes.changeCount > 0 || this.selection != originalSelection) {
                         buffer.advanceSourceRevision(false)
                         scope.launch { buffer.publishSourceRevision() }
