@@ -198,7 +198,7 @@ struct WorkspaceView: View {
         .popover(isPresented:$workspace.showConstruction) {ConstructionReadingView(workspace:workspace).onKeyPress(.escape){workspace.showConstruction=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showAttribution) {GitAttributionView(workspace:workspace,model:workspace.gitAttribution).onKeyPress(.escape){workspace.showAttribution=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:$workspace.showHistory) {GitHistoryView(workspace:workspace,model:workspace.gitHistory).onKeyPress(.escape){workspace.showHistory=false;workspace.currentBuffer?.focusSource?();return .handled}}
-        .popover(isPresented:$workspace.showReview) {GitReviewView(workspace:workspace).onKeyPress(.escape){workspace.showReview=false;workspace.currentBuffer?.focusSource?();return .handled}}
+        .popover(isPresented:$workspace.showReview) {GitReviewView(workspace:workspace).onKeyPress(.escape){guard !workspace.gitReview.indexPending else{return .handled};workspace.showReview=false;workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:Binding(get:{workspace.agentProposals.showing},set:{if !$0{workspace.agentProposals.close()}})){AgentProposalView(workspace:workspace).onKeyPress(.escape){workspace.agentProposals.close();workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:Binding(get:{workspace.sourceTemplates.showing},set:{if !$0{workspace.sourceTemplates.close()}})) {SourceTemplatesView(workspace:workspace).onKeyPress(.escape){workspace.sourceTemplates.close();workspace.currentBuffer?.focusSource?();return .handled}}
         .popover(isPresented:Binding(get:{workspace.sourceHistory.showing},set:{if !$0{workspace.sourceHistory.close()}})) {SourceHistoryView(workspace:workspace).onKeyPress(.escape){workspace.sourceHistory.close();workspace.currentBuffer?.focusSource?();return .handled}}
@@ -681,13 +681,14 @@ struct PaneView: View {
                                 HStack(spacing: 0) {
                                     Image(systemName: workspace.tabIcon(tab)).imageScale(.small).accessibilityHidden(true)
                                     #if os(macOS)
-                                    MacTabLabel(tab: tab, label: label + decoration.gitMark, description: decoration.description,
+                                    MacTabLabel(tab: tab, label: label, description: decoration.description, git: decoration.git,
                                                 problem: decoration.problem, actions: actions, activate: {
                                         workspace.show(tab, in: id)
                                     }, dragging: { workspace.draggingTab = $0 }).fixedSize(horizontal: true, vertical: false).frame(height: 28)
                                     #else
                                     Button { workspace.show(tab, in: id) } label: {
-                                        Text(label + decoration.gitMark).underline(decoration.problem, color: .red)
+                                        Text(label).underline(decoration.problem, color: .red)
+                                            .foregroundStyle(decoration.git ? Color.orange : Color.primary)
                                     }
                                         .accessibilityValue(decoration.description)
                                         .contextMenu { FileMenuButtons(actions: actions) }
@@ -2018,7 +2019,6 @@ private struct FileNameDecoration {
         git = path.map(workspace.fileHasUncommittedChanges) ?? false
         problem = path.map(workspace.fileHasProblems) ?? false
     }
-    var gitMark: String { git ? " ◆" : "" }
     var description: String {
         [dirty ? "Unsaved changes" : nil, git ? "Uncommitted changes" : nil, problem ? "Problems reported" : nil]
             .compactMap { $0 }.joined(separator: ", ")
@@ -2084,8 +2084,10 @@ struct FileRows: View {
             if !node.dir {
                 Image(systemName: Workspace.fileIcon).imageScale(.small).accessibilityHidden(true)
             }
-            (Text(node.name).underline(decoration.problem, color: .red) +
-                Text((decoration.dirty ? " ●" : "") + decoration.gitMark).foregroundColor(.secondary)).fixedSize(horizontal: false, vertical: true)
+            Text(node.name + (decoration.dirty ? " *" : ""))
+                .underline(decoration.problem, color: .red)
+                .foregroundStyle(decoration.git ? Color.orange : Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(count.map(String.init) ?? "").monospacedDigit().foregroundStyle(.secondary)
                 .frame(width: 30, alignment: .trailing).accessibilityHidden(true)
@@ -2848,6 +2850,7 @@ private struct MacTabLabel: NSViewRepresentable {
     var tab: String
     var label: String
     var description: String
+    var git: Bool
     var problem: Bool
     var actions: [FileMenuAction]
     var activate: () -> Void
@@ -2855,7 +2858,7 @@ private struct MacTabLabel: NSViewRepresentable {
     func makeNSView(context: Context) -> NativeTabLabel { NativeTabLabel() }
     func updateNSView(_ view: NativeTabLabel, context: Context) {
         view.tab = tab; view.label = label; view.activate = activate; view.dragging = dragging
-        view.problem = problem; view.actions = actions
+        view.problem = problem; view.git = git; view.actions = actions
         view.setAccessibilityElement(true); view.setAccessibilityRole(.button); view.setAccessibilityLabel(label)
         view.setAccessibilityValue(description)
         view.invalidateIntrinsicContentSize(); view.needsDisplay = true
@@ -2864,6 +2867,7 @@ private struct MacTabLabel: NSViewRepresentable {
 }
 private final class NativeTabLabel: NSView {
     var tab = "", label = ""
+    var git = false
     var problem = false
     var actions: [FileMenuAction] = []
     private var shownActions: [FileMenuAction] = []
@@ -2871,7 +2875,7 @@ private final class NativeTabLabel: NSView {
     var dragging: (String?) -> Void = { _ in }
     override var isFlipped: Bool { true }
     private var attributes: [NSAttributedString.Key: Any] {
-        var style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]
+        var style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: git ? NSColor.systemOrange : NSColor.labelColor]
         if problem { style[.underlineStyle] = NSUnderlineStyle.single.rawValue; style[.underlineColor] = NSColor.systemRed }
         return style
     }

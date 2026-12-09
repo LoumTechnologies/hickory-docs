@@ -7743,6 +7743,25 @@ Browser, macOS, iOS and Android expose Repository changes through the existing c
 
 The shared backend now reads NUL-delimited porcelain records, preserves literal filenames and rename pairs, and translates repository-root paths into workspace paths. Git pathspec expansion, external diff and text-conversion drivers are disabled for these reads; untracked files have no staged diff. Six focused backend cases pass, including a real repository with newline, quoted, Unicode and magic-looking names. The host models pass held/reversed/closed/foreign reply checks. The controlled real-engine browser flow passes staged rename and working-tree/index reads while preserving an unsaved draft, editor identity/dimensions and disk bytes. The browser witness also reproduces the old false-empty diff for a file removed after listing, then passes against the corrected engine with an explicit read failure. TypeScript checking and the iOS simulator build pass. Native pointer/accessibility acceptance remains unverified. Staging, history/blame and conflict UI remain required follow-ups; a captured reading is not a freshness guarantee for a later mutation.
 
+## Commit saved changes and recognize file status
+
+Files and source tabs use the same name color for saved uncommitted changes,
+red underline for current problems, and an asterisk for an unsaved draft.
+Git status arrives independently of the editor and does not reset the buffer.
+
+**File → Commit…** opens the floating repository review. The checked files are
+staged, including any previously staged files. Clearing a checkbox removes
+that path from the index. When a file has staged and unstaged changes, the
+staged diff shows the version that will be committed. Rename paths move
+together. Conflict paths use the existing guarded conflict review.
+
+At the repository root, enter a message, draft one from the staged patch
+through the Agent provider, or start an amendment with the last message.
+Commit runs ordinary Git hooks. Commit and Push reports local commit and
+remote push outcomes separately. Push can be retried without another commit.
+The publication floor applies to amend and push uses a single branch without
+force. Unsaved editor drafts stay in the editor throughout these operations.
+
 ## Stage saved paths through the shared review model
 
 Every simple platform exposes Stage saved file and Unstage file inside the existing floating repository review. These actions operate on current saved Git paths and never save editor drafts. A rename action includes both workspace-local names; an old name outside the workspace refuses before dispatch. Native review models now belong to the workspace so closing/reopening the view retains the pending-operation guard. Changing workspace retires that model’s presentation context.

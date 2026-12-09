@@ -123,7 +123,10 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .workspace-resize-grip[data-resizing="true"] { background: #1687ff; color: white; }
 .simple-file-problem { text-decoration: underline wavy #dc4545; text-underline-offset: .2em; }
 .simple-file-unsaved { color: CanvasText; white-space: pre; }
-.simple-file-git { color: light-dark(#825000, #efbd6e); white-space: pre; }
+.simple-file-name[data-git="uncommitted"] { color: light-dark(#825000, #efbd6e); }
+.simple-commit { min-inline-size: 0; margin-block: .75em; }
+.simple-commit textarea { display: block; box-sizing: border-box; width: 100%; margin-block: .3em .5em; resize: vertical; }
+.simple-commit-actions { display: flex; flex-wrap: wrap; gap: .4em; margin-block-start: .5em; }
 .simple-status-description { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 .simple-file-menu {
   position: fixed; z-index: 60; max-height: calc(100dvh - 8px); overflow: auto;

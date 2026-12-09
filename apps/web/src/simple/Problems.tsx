@@ -61,12 +61,12 @@ export function FileName({name, path, dirty, gitPaths}: {
   const problems = useContext(ProblemFilePaths);
   const problem = path !== undefined && problems.has(path);
   const changed = path !== undefined && gitPaths?.has(path);
-  return <span className="simple-file-name">
+  return <span className="simple-file-name" data-git={changed ? "uncommitted" : undefined}>
     <span className="simple-file-icon" aria-hidden="true">▤ </span>
     <span className={problem ? "simple-file-problem" : undefined}>{name}</span>
     {problem && <span className="simple-status-description"> · Problems reported</span>}
-    {dirty && <span className="simple-file-unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"> ●</span>}
-    {changed && <span className="simple-file-git" role="img" aria-label="Uncommitted changes" title="Uncommitted changes"> ◆</span>}
+    {dirty && <span className="simple-file-unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"> *</span>}
+    {changed && <span className="simple-status-description" role="img" aria-label="Uncommitted changes"> · Uncommitted changes</span>}
   </span>;
 }
 

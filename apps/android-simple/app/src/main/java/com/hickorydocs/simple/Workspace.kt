@@ -1488,7 +1488,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         (if (session.working()) "✦ ● " else "✦ ○ ") + session.title
     } ?: when (tab) {
         "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "terminal" -> "Terminal"; "debug-terminal" -> "Debug Terminal"
-        else -> FILE_LABEL_PREFIX + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " •" else ""
+        else -> FILE_LABEL_PREFIX + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " *" else ""
     }
     var savingAll = false
     var fileCommand by mutableStateOf<String?>(null)

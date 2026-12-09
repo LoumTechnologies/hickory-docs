@@ -5,6 +5,8 @@ For: maintainers locating exact non-code inputs and historical evidence.
 
 Implementation and test narratives are in [the mechanism index](../mechanisms/index.md). Preserved document payloads are historical inputs, not renewed requirements.
 
+- [`docs/git-usage.md`](files/docs/git-usage.md.md)
+<storycode:include file="files/docs/git-usage.md.md" />
 - [`docs/developers/literate-workflow.md`](files/docs/developers/literate-workflow.md.md)
 <storycode:include file="files/docs/developers/literate-workflow.md.md" />
 - [`hickory-dogfood/.gitignore`](files/hickory-dogfood/.gitignore.md)

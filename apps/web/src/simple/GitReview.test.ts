@@ -42,3 +42,29 @@ it('keeps the index mutation guard across close and a read while the write is pe
  await model.refresh();const write=model.changeIndex('a.py',false);model.close();await model.refresh();expect(model.indexPending).toBe(true);expect(model.needsRefresh).toBe(true);
  await model.changeIndex('a.py',false);expect(calls).toBe(1);finish({ok:true});await write;expect(model.needsRefresh).toBe(true);expect(model.indexPending).toBe(false);await model.refresh();expect(model.needsRefresh).toBe(false);
 });
+
+it('drafts for the captured index and reports a local commit when pushing fails', async () => {
+  let release!: (value: {message: string}) => void;
+  const provider = {provider: 'claude-subscription', model: 'sonnet', effort: ''};
+  const candidate = {token: 'candidate', head_message: 'Previous message', can_push: true};
+  const draft = vi.fn(() => new Promise<{message: string}>(resolve => { release = resolve; }));
+  const commit = vi.fn(async () => ({sha: 'sha', short: 'abc123', push: {ok: false, error: 'Remote refused.'}}));
+  const model = new GitReviewModel({
+    changes: async () => ({repository: true, candidate, files: [{path: 'code.txt', index: 'M', tree: 'M'}]}),
+    diff: async path => ({path, diff: '', binary: false}), draft, commit,
+  });
+  await model.refresh();
+  const pending = model.draft(provider);
+  expect(draft).toHaveBeenCalledWith({expected: 'candidate', amend: false, ...provider});
+  await model.publish('commit-and-push');
+  expect(commit).not.toHaveBeenCalled();
+  release({message: 'Update code'});
+  await pending;
+  expect(model.message).toBe('Update code');
+  await model.publish('commit-and-push');
+  expect(commit).toHaveBeenCalledWith({expected: 'candidate', message: 'Update code', amend: false, push: true});
+  expect(model.notice).toBe('Committed abc123 locally. Push was not confirmed. Remote refused.');
+  expect(model.message).toBe('');
+  model.setAmend(true);
+  expect(model.message).toBe('Previous message');
+});

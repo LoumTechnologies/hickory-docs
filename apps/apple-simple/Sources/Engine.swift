@@ -462,7 +462,9 @@ struct Engine {
                           body: [String: Any]? = nil, accept: String? = nil, uploadFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
         components.path = path; components.queryItems = query.isEmpty ? nil : query
-        var request = URLRequest(url: components.url!); request.httpMethod = method; request.timeoutInterval = 30
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = method
+        request.timeoutInterval = method == "POST" && ["/api/git/commit-message", "/api/git/commit", "/api/git/push"].contains(path) ? 120 : 30
         if let accept {
             request.setValue(accept, forHTTPHeaderField: "Accept")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

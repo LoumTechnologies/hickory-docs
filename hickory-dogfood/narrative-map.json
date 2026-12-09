@@ -139995,6 +139995,13 @@
       "basis": "explained-behavior"
     },
     {
+      "id": "git-commit-candidate",
+      "output": "crates/hickory-cli/src/serve/git_ops.rs",
+      "page": ".hickory-source/guarantees/collaboration/the-git-pane-does-the-daily-loop/contract.md",
+      "symbol": "Bind the commit panel to the staged candidate",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "git-conflict-observation",
       "output": "crates/hickory-cli/src/serve/git_ops.rs",
       "page": ".hickory-source/guarantees/collaboration/the-git-pane-does-the-daily-loop/contract.md",

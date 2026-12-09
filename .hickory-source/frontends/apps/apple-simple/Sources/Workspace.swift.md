@@ -1939,7 +1939,7 @@ exercise these decisions.
     func label(_ tab: String) -> String {
         if let session = agentSession(tab) { return session.title }
         switch NativeTabIdentity(address:tab).utility{case .files:return "Files";case .agent:return "Agent";case .agentHistory:return "Agent History";case .terminal:return "Terminal";case .debugTerminal:return "Debug Terminal";case nil:break}
-        return (bufferForTab(tab)?.file.name ?? (tab as NSString).lastPathComponent) + (bufferForTab(tab)?.resourceDeleted == true ? " (retained)" : "") + (bufferForTab(tab)?.dirty == true ? " •" : "")
+        return (bufferForTab(tab)?.file.name ?? (tab as NSString).lastPathComponent) + (bufferForTab(tab)?.resourceDeleted == true ? " (retained)" : "") + (bufferForTab(tab)?.dirty == true ? " *" : "")
     }
     var savingAll = false
     var fileCommand: String?

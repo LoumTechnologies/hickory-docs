@@ -3525,7 +3525,7 @@ try {
           await menu("Edit", request.direction === "back" ? "Navigate back" : "Navigate forward");
           await editor(request.path).waitFor(); break;
         case "open":
-          await page.getByRole("button", { name: request.path, exact: true }).click();
+          await page.locator(".file-tree").getByTitle(request.path, { exact: true }).click();
           if (/\.csv$/i.test(request.path)) { await page.getByRole("button", { name: "Edit table as grid", exact: true }).click(); await page.getByTestId("table-panel").waitFor(); }
           else await editor(request.path).waitFor(); break;
         case "dock-tab": {
@@ -4411,6 +4411,28 @@ try {
         case "history-file": {const select=page.getByRole("combobox",{name:"Historical file",exact:true}),valueToSelect=await select.locator("option").evaluateAll((options,path)=>options.find(option=>option.textContent.endsWith(` · ${path}`))?.value,request.path);if(valueToSelect===undefined)throw new Error(`Historical file unavailable: ${request.path}`);await select.selectOption(valueToSelect);break;}
         case "history-side":await page.getByRole("combobox",{name:"Historical side",exact:true}).selectOption(request.side);value=await page.getByLabel("Historical content",{exact:true}).innerText();break;
         case "history-close":await page.getByRole("dialog",{name:"Repository history",exact:true}).getByRole("button",{name:"Close",exact:true}).click();await page.getByRole("dialog",{name:"Repository history",exact:true}).waitFor({state:"detached"});break;
+        case "commit-open": {
+          await menu("File", "Commit…");
+          await page.getByRole("textbox", {name:"Commit message", exact:true}).waitFor();
+          break;
+        }
+        case "commit-stage": {
+          const panel = page.getByRole("dialog", {name:"Repository changes", exact:true});
+          const checkbox = panel.getByRole("checkbox", {name:`Stage ${request.path}`, exact:true});
+          await checkbox.click();
+          await panel.getByRole("status", {name:"Repository change status", exact:true}).filter({hasText:"Saved paths staged"}).waitFor();
+          await expect(checkbox).toBeChecked();
+          break;
+        }
+        case "commit-publish": {
+          const panel = page.getByRole("dialog", {name:"Repository changes", exact:true});
+          if (request.amend) await panel.getByRole("checkbox", {name:"Amend last commit", exact:true}).check();
+          await panel.getByRole("textbox", {name:"Commit message", exact:true}).fill(request.message);
+          await panel.getByRole("button", {name:request.amend ? "Amend and Push" : "Commit", exact:true}).click();
+          const receipt = panel.getByRole("status", {name:"Repository change status", exact:true}).filter({hasText:/^Committed /});
+          value = await receipt.innerText();
+          break;
+        }
         case "review-open":await menu("View","Repository changes");await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent;return !!text&&!text.startsWith("Reading");});value=await page.getByRole("dialog",{name:"Repository changes",exact:true}).innerText();break;
         case "review-select": {const panel=page.getByRole("dialog",{name:"Repository changes",exact:true});await panel.getByRole("button",{name:`${request.staged?'Staged':'Working tree'} ${request.path}`,exact:true}).click();await panel.getByRole("heading",{name:`${request.path} · ${request.staged?'Staged':'Working tree'}`,exact:true}).waitFor();await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent;return !!text&&!text.startsWith("Reading");});value=await panel.getByLabel("Git diff",{exact:true}).innerText();break;}
         case "review-stage":case "review-unstage": {const panel=page.getByRole("dialog",{name:"Repository changes",exact:true});await panel.getByRole("button",{name:request.action==="review-stage"?"Stage saved file":"Unstage file",exact:true}).click();await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent??"";return text.startsWith("Saved paths ")||text.startsWith("Index result not confirmed");});value=await panel.getByRole("status",{name:"Repository change status",exact:true}).innerText();break;}

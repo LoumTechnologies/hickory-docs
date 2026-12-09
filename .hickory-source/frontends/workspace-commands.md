@@ -451,6 +451,12 @@ command still brings Files into view.
     "requires": "multi"
   },
   {
+    "id": "workspace.commit",
+    "label": "Commit…",
+    "group": "File",
+    "requires": "always"
+  },
+  {
     "id": "workspace.review",
     "label": "Repository changes",
     "group": "View",

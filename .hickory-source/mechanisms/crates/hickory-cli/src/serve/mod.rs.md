@@ -1378,7 +1378,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/outputs/resolve", post(api::resolve_output))
         .route("/v1/outputs/resolve", post(api::resolve_output))
         .route("/v1/outputs/regenerate", post(api::regenerate_output))
-        .route("/git/changes", get(git_ops::changes))
+        .route("/git/changes", get(git_ops::review_changes))
         .route("/git/diff", get(git_ops::diff))
         .route("/git/conflict", get(git_ops::conflict))
         .route("/git/stage", post(git_ops::stage))
@@ -1386,6 +1386,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/git/discard", post(git_ops::discard))
         // GET reads one commit as a card (the history lens); POST makes one.
         .route("/git/commit", get(git::commit).post(git_ops::commit))
+        .route("/git/commit-message", post(git_ops::draft_commit_message))
         .route("/git/push", post(git_ops::push))
         .route("/git/pull", post(git_ops::pull))
         .route("/git/branches", get(git_ops::branches))

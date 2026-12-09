@@ -2447,6 +2447,8 @@ it("shares file menu and separate status across the tree and file tab", async ()
     await waitFor(() => {
       expect(row.querySelector(".simple-file-problem")).toBeTruthy();
       expect(tab.querySelector(".simple-file-problem")).toBeTruthy();
+      expect(row.querySelector('.simple-file-name')?.getAttribute('data-git')).toBe('uncommitted');
+      expect(tab.querySelector('.simple-file-name')?.getAttribute('data-git')).toBe('uncommitted');
       expect(within(row).getByLabelText("Uncommitted changes")).toBeTruthy();
       expect(within(tab).getByLabelText("Uncommitted changes")).toBeTruthy();
     });
@@ -2454,8 +2456,8 @@ it("shares file menu and separate status across the tree and file tab", async ()
     await waitFor(() => {
       expect(row.querySelector(".simple-file-problem")).toBeNull();
       expect(tab.querySelector(".simple-file-problem")).toBeNull();
-      expect(within(row).getByLabelText("Unsaved changes")).toBeTruthy();
-      expect(within(tab).getByLabelText("Unsaved changes")).toBeTruthy();
+      expect(within(row).getByLabelText("Unsaved changes").textContent?.trim()).toBe('*');
+      expect(within(tab).getByLabelText("Unsaved changes").textContent?.trim()).toBe('*');
       expect(within(tab).getByLabelText("Uncommitted changes")).toBeTruthy();
     });
     fireEvent.contextMenu(tab);

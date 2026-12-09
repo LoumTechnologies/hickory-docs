@@ -44,7 +44,30 @@ def main():
    driver.act("redo",path="main.py");assert driver.act("search-source",path="main.py")==draft,{"redo":driver.act("search-source",path="main.py")}
    assert driver.act("editor-is-retained",path="main.py");assert driver.act("editor-size",path="main.py")==size;assert driver.act("search-source",path="main.py")==draft;assert (root/"main.py").read_bytes()==saved.encode("utf-8");assert git("rev-parse","HEAD").stdout.decode().strip()==sha;assert git("diff","--cached","--name-only").stdout==b""
 
-   print("PASS: existing View menu, literal renamed paths, working-tree/index diffs, saved-file stage/unstage and complete rename unstaging, immutable repository/file history, literal path filtering and full-identity saved attribution, unsaved draft retained, stable code dimensions and unchanged disk")
+   remote=folder/"remote.git"
+   subprocess.run(["git","init","-q","--bare",str(remote)],check=True)
+   git("remote","add","origin",str(remote))
+   git("config","user.name","Fixture")
+   git("config","user.email","fixture@example.invalid")
+   git("config","commit.gpgsign","false")
+   driver.act("commit-open")
+   driver.act("commit-stage",path="main.py")
+   driver.act("commit-publish",message="Change saved value")
+   before=git("rev-parse","HEAD").stdout
+   receipt=driver.act("commit-publish",amend=True,message="Update saved value")
+   after=git("rev-parse","HEAD").stdout
+   assert before!=after and "and pushed" in receipt,receipt
+   branch=git("symbolic-ref","HEAD").stdout.decode().strip()
+   published=subprocess.check_output(["git","--git-dir",str(remote),"rev-parse",branch])
+   assert published==after
+   assert git("show","HEAD:main.py").stdout==saved.encode()
+   assert git("status","--porcelain").stdout
+   driver.act("review-close")
+   assert driver.act("editor-is-retained",path="main.py")
+   assert driver.act("search-source",path="main.py")==draft
+   assert driver.act("editor-size",path="main.py")==size
+
+   print("PASS: File → Commit, checkbox staging, amend and push, existing View menu, literal renamed paths, working-tree/index diffs, saved-file stage/unstage and complete rename unstaging, immutable repository/file history, literal path filtering and full-identity saved attribution, unsaved draft retained, stable code dimensions and unchanged disk")
   finally:
    if driver:driver.close()
    for process in reversed(processes):fixture.stop(process)

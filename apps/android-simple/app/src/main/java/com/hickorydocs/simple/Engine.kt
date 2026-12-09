@@ -383,7 +383,10 @@ class Engine(address: String) {
     ): T = withContext(Dispatchers.IO) {
         val connection = origin.resolve(path).toURL().openConnection() as HttpURLConnection
         try {
-            connection.requestMethod = method; connection.connectTimeout = 30000; connection.readTimeout = 30000
+            connection.requestMethod = method
+            connection.connectTimeout = 30000
+            val gitPublication = method == "POST" && path in setOf("/api/git/commit-message", "/api/git/commit", "/api/git/push")
+            connection.readTimeout = if (gitPublication) 120000 else 30000
             if (accept != null) {
                 connection.setRequestProperty("Accept", accept)
                 connection.setRequestProperty("Accept-Encoding", "identity")
@@ -395,7 +398,9 @@ class Engine(address: String) {
                 OutputStreamWriter(connection.outputStream, Charsets.UTF_8.newEncoder()).buffered().use(writeBody)
             } else if (body != null) {
                 connection.doOutput = true; connection.setRequestProperty("Content-Type", "application/json")
-                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val bytes = body.toString().toByteArray(Charsets.UTF_8)
+                if (gitPublication) connection.setFixedLengthStreamingMode(bytes.size)
+                connection.outputStream.use { it.write(bytes) }
             }
             val status = connection.responseCode
             if (status !in 200..299) {

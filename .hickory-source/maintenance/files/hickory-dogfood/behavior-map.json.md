@@ -59158,6 +59158,12 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "anchor": "output-fcb89ff11c8b",
       "narrative_owner": "mechanism:hickory-dogfood"
     },
+    "docs/git-usage.md": {
+      "source": ".hickory-source/maintenance/files/docs/git-usage.md.md",
+      "owner": "maintenance",
+      "used_by": [],
+      "role": "migration-and-maintenance"
+    },
     "docs/developers/literate-workflow.md": {
       "source": ".hickory-source/maintenance/files/docs/developers/literate-workflow.md.md",
       "owner": "maintenance",

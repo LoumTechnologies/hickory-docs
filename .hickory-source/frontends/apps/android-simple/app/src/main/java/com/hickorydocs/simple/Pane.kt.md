@@ -106,7 +106,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -309,9 +308,8 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
                                 modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
                         } else {
                             FileContextLabel(file, workspace, tab, open = { workspace.show(tab, id) }) { click, decoration ->
-                                Text(FILE_LABEL_PREFIX + file.name + decoration.marks, color = tabTextColor, fontSize = 13.sp,
-                                    textDecoration = if (decoration.problem) TextDecoration.Underline else null,
-                                    modifier = click.padding(horizontal = 7.dp, vertical = 5.dp))
+                                DecoratedFileName(file.name, decoration, tabTextColor,
+                                    click.padding(horizontal = 7.dp, vertical = 5.dp))
                             }
                         }
                         Text("×", color = tabTextColor, modifier = Modifier.clickable { workspace.close(tab) }.semantics { contentDescription = "Close ${workspace.label(tab)}" }.padding(horizontal = 6.dp, vertical = 5.dp))
@@ -3411,12 +3409,32 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 }
 private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val problem: Boolean) {
-    val marks get() = (if (dirty) " ●" else "") + (if (git) " ◆" else "") + (if (problem) " ⚠" else "")
     val description get() = listOfNotNull(
         "Unsaved changes".takeIf { dirty },
         "Uncommitted changes".takeIf { git },
         "Problems reported".takeIf { problem },
     ).joinToString(", ")
+}
+
+@Composable private fun DecoratedFileName(
+    name: String, decoration: FileNameDecoration, defaultColor: androidx.compose.ui.graphics.Color, modifier: Modifier,
+) {
+    val problemColor = MaterialTheme.colorScheme.error
+    var layout by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
+    Text(FILE_LABEL_PREFIX + name + if (decoration.dirty) " *" else "",
+        fontSize = 13.sp,
+        color = if (decoration.git) MaterialTheme.colorScheme.tertiary else defaultColor,
+        onTextLayout = { layout = it },
+        modifier = modifier.drawWithContent {
+            drawContent()
+            if (decoration.problem) layout?.let { text ->
+                for (line in 0 until text.lineCount) {
+                    val y = (text.getLineBaseline(line) + 2.dp.toPx()).coerceAtMost(size.height - 1.dp.toPx())
+                    drawLine(problemColor, Offset(text.getLineLeft(line), y),
+                        Offset(text.getLineRight(line), y), strokeWidth = 1.dp.toPx())
+                }
+            }
+        })
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -3523,9 +3541,8 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                     } else {
                         FileContextLabel(node, workspace, modifier = Modifier.weight(1f),
                             open = { scope.launch { workspace.open(node) } }) { click, decoration ->
-                            Text(FILE_LABEL_PREFIX + node.name + decoration.marks, fontSize = 13.sp,
-                                textDecoration = if (decoration.problem) TextDecoration.Underline else null,
-                                modifier = click.fillMaxWidth().padding(vertical = 4.dp))
+                            DecoratedFileName(node.name, decoration, MaterialTheme.colorScheme.onSurface,
+                                click.fillMaxWidth().padding(vertical = 4.dp))
                         }
                         FileProjectRail(node, workspace)
                     }
