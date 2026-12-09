@@ -892,7 +892,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var epoch = UUID.randomUUID()
     private var socket: WebSocket? = null
     var onLocation: ((String, Int) -> Unit)? = null
-    var onTerminal: ((String) -> Unit)? = null
+    var onTerminal: ((String, DocumentBuffer?) -> Unit)? = null
     var emitForTest: ((JSONObject) -> Unit)? = null
     var observeRequestForTest: ((JSONObject) -> Unit)? = null
     val active get() = status in listOf("starting", "running", "paused", "stopping")
@@ -1317,7 +1317,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
                 if(test!=null){sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestPreparing=false;sourceTestLaunch=null;sourceTestOutcome=test.outcome;test.admitted(sessionID!!)}
                 terminalID = event.optional("terminal_id")?.takeIf { it.matches(Regex("term-[0-9a-f]{32}")) }
-                if (!stopPending) terminalID?.let { onTerminal?.invoke(it) }
+                if (!stopPending) terminalID?.let { onTerminal?.invoke(it, launchBuffer) }
                 if(stopPending){stopPending=false;stop()}
             }
             "stopped" -> {

@@ -813,7 +813,7 @@ describe("two panes on one socket", () => {
         client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",
           request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal, browser_on_listen: "docs" }));
       });
-      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug", browserOnListen: "docs" });
+      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug", sourcePath: "tools/a.py", browserOnListen: "docs" });
     } finally {
       unsubscribe();
     }

@@ -978,8 +978,12 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             if (fork) session.selection = AgentSession.Selection(turn.parentID, if (turn.parentID == null) null else if (turn.parentIsUser) true else if (origin.turns.firstOrNull { it.id == turn.parentID }?.answer != null) false else null)
         }
         session.provider = origin.provider; session.model = origin.model; session.effort = origin.effort
-        engine?.let { session.debugger = NativeDebugger(it, workspaceScope, recordedMessages = true).apply { onTerminal = { id -> showDebugTerminal(it, id) } } }
         val tab = "\u0000agent:" + UUID.randomUUID()
+        engine?.let { server ->
+            session.debugger = NativeDebugger(server, workspaceScope, recordedMessages = true).apply {
+                onTerminal = { id, _ -> showDebugTerminal(server, id, sourceAddress = tab) }
+            }
+        }
         conversations[tab] = session
         show(tab)
     }
@@ -1107,8 +1111,8 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             agent.debugger?.close()
             agent.debugger = NativeDebugger(next, workspaceScope, recordedMessages = true)
             debugger?.close(); debugger = NativeDebugger(next, workspaceScope)
-            agent.debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
-            debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
+            agent.debugger?.onTerminal = { id, _ -> showDebugTerminal(next, id, sourceAddress = "agent") }
+            debugger?.onTerminal = { id, source -> showDebugTerminal(next, id, source = source) }
             debugger?.onLocation = { path, line -> workspaceScope.launch { revealDebug(path, line) } }
             buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;profileMemberSearch=null;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();performanceRequest=null;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
             if (preview == null) { layout = PaneLayout.workspaceDefault(); focused = "document-group" }
@@ -1425,15 +1429,20 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     override fun onCleared() {
         (buffers.values + retainedResourceEditors.values + retainedResourceTabs.values).toSet().forEach { it.closeRetainedDraft() }
         windowClaim?.close(); sourceTestIndex?.stop(); buffers.values.forEach { it.language?.close() }; languageConnection?.close(); debugger?.close(); allAgentSessions.forEach { it.debugger?.close() }; super.onCleared() }
-    internal fun showDebugTerminal(server: Engine, id: String) {
+    internal fun showDebugTerminal(server: Engine, id: String, source: DocumentBuffer? = null, sourceAddress: String? = null) {
         if (engine !== server) return
         debugTerminal.id = id
         debugTerminal.error = ""
         val tab = "debug-terminal"
-        val panes = layout.groups()
-        val group = panes.firstOrNull { tab in it.tabs }
-            ?: panes.firstOrNull { it.id != focused && it.id != hiddenFilesPane }
-        show(tab, group?.id)
+        val anchor = layout.groups().firstOrNull { pane ->
+            pane.tabs.any { address -> address == sourceAddress || (source != null && bufferForTab(address) === source) }
+        }
+        val placement = anchor?.let { layout.openAdjacent(tab, it.id, "bottom", UUID.randomUUID().toString()) }
+        if (placement == null) show(tab)
+        else {
+            adoptTabLayout(placement.first, placement.second)
+            tabRevealRequest++
+        }
     }
     suspend fun openTerminal() {
         val server = engine ?: run { status = "Connect to a workspace server before opening Terminal."; return }

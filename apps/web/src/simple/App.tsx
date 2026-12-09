@@ -60,7 +60,7 @@ import { Terminal, TerminalSession } from "./Terminal";
 import { Agent, AgentHistory, AgentHistoryPane, AgentSession, AgentTabTitle } from "./Agent";
 import {AgentProposalReview} from "./AgentProposalView";
 import {prepareRecordedPatch,proposalEditorContext,type ProposalSelection,type ReviewRecordedPatch} from "./AgentProposalAdapter";
-import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move, remove, split, update, dock, dropEdge, type Edge, type Axis, type Layout } from "./layout";
+import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move, remove, split, update, dock, dropEdge, openAdjacent, type Edge, type Axis, type Layout } from "./layout";
 import { applyStoredProseFont, ProseFontSetting } from "../components/FeatureSettings";
 
 const editorPaletteKey = "editor.palette";
@@ -316,6 +316,23 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   connectedNow.current = connected;
   const [layout, setLayout] = useState<Layout>(() => initialLayout(true));
   const [hiddenFilesPane, setHiddenFilesPane] = useState<string | null>(null);
+  const paneHosts = useRef(new Map<string, HTMLDivElement>());
+  function paneHost(group: string): HTMLDivElement {
+    let host = paneHosts.current.get(group);
+    if (!host) {
+      host = document.createElement("div");
+      host.style.display = "contents";
+      paneHosts.current.set(group, host);
+    }
+    return host;
+  }
+  useLayoutEffect(() => {
+    const live = new Set(groups(layout).map(group => group.id));
+    for (const id of paneHosts.current.keys()) {
+      if (!live.has(id)) paneHosts.current.delete(id);
+    }
+  }, [layout]);
+
   const liveLayout=useRef(layout);liveLayout.current=layout;
   const [focused, updateFocused] = useState("document-group");
   const [terminal] = useState(() => new TerminalSession());
@@ -745,20 +762,41 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     setLayout(activate(split(current, anchor.id, "vertical", destination), destination, "commit"));
     setFocused(destination);
   }
-  useEffect(() => onShowTerminal(({ id, kind, browserOnListen }) => {
+  function placeDebugTerminal(sourcePath?: string, sourceGroup?: string) {
+    const tab = "debug-terminal";
+    const current = liveLayout.current;
+    const panes = groups(current);
+    const anchor = panes.find(pane => pane.id === sourceGroup)
+      ?? (sourcePath && panes.find(pane => pane.tabs.some(address =>
+        address === sourceTab(sourcePath) || bufferForTab(address)?.file.path === sourcePath)));
+    const placement = anchor && openAdjacent(current, tab, anchor.id, "bottom", crypto.randomUUID());
+    if (placement) {
+      const next = groups(placement.layout);
+      for (const id of requested.current.keys()) {
+        if (id === placement.group || !next.some(pane => pane.id === id && pane.active === panes.find(old => old.id === id)?.active)) {
+          requested.current.delete(id);
+        }
+      }
+      liveLayout.current = placement.layout;
+      setLayout(placement.layout);
+      setFocused(placement.group);
+      return;
+    }
+    const existing = panes.find(pane => pane.tabs.includes(tab));
+    const documents = panes.filter(pane => !pane.tabs.includes("files") && !pane.tabs.includes("agent-history"));
+    activateTab((existing ?? documents.find(pane => pane.id === recoveryFocus.current) ?? documents[0] ?? currentGroup).id, tab);
+  }
+
+  useEffect(() => onShowTerminal(({ id, kind, browserOnListen, sourcePath, sourceGroup }) => {
     if (!/^term-[0-9a-f]{32}$/.test(id)) return;
     const debug = kind === "debug";
     const session = debug ? debugTerminal : terminal;
-    const tab = debug ? "debug-terminal" : "terminal";
     session.id = id;
     session.browserOnListen = browserOnListen;
     session.error = "";
     session.publish();
-    const panes = groups(liveLayout.current);
-    const existing = panes.find(group => group.tabs.includes(tab));
-    const beside = debug && !existing && panes.find(group => group.id !== currentGroup.id && group.id !== hiddenFilesPane);
-    if (beside) activateTab(beside.id, tab);
-    else openTab(tab);
+    if (debug) placeDebugTerminal(sourcePath, sourceGroup);
+    else openTab("terminal");
   }), [terminal, debugTerminal, currentGroup.id, hiddenFilesPane]);
   async function open(file: FileNode, {current: isCurrent = () => true, originCurrent = () => true, foregroundOnly = false, observed, verify, startup}: OpenFileOptions = {}): Promise<OpenedFile | null> {
     if (!isCurrent() || !originCurrent()) return null;
@@ -1272,7 +1310,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         return <FileName name={source ? source.file.name + (source.resourceDeleted ? " (deleted source)" : "") : label(tab)}
           path={source && !source.resourceDeleted && !source.isUntitledDraft ? source.file.path : undefined}
           dirty={source?.dirty} gitPaths={gitPaths} />;
-      })()} content={content} close={close} fileMenu={(event, tab) => {
+      })()} paneHost={paneHost} close={close} fileMenu={(event, tab) => {
         const file = menuTabFile(tab);
         if (file) showFileMenu(event, file, tab);
       }}
@@ -1282,7 +1320,12 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         const id = crypto.randomUUID(), next = dock(layout, tab, target, edge, id);
         if (next !== layout) { retireTabMove(tab, target); setLayout(next); setFocused(id); }
       }}
-      resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} /></div>
+      resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} />
+      {groups(layout).map(pane => pane.active && createPortal(
+        <div style={{ display: "contents" }} onFocusCapture={() => setFocused(pane.id)} onPointerDown={() => setFocused(pane.id)}>
+          {content(pane.active)}
+        </div>, paneHost(pane.id), pane.id))}
+    </div>
     {fileMenu && fileMenu.scope === overlayScope && <ContextMenu className="simple-file-menu"
       x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path}
       items={[
@@ -2061,7 +2104,7 @@ function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }
 }
 interface LayoutProps {
   node: Layout; collapsedFilesPane: string | null; focused: string; focus: (id: string) => void; label: (tab: string) => string; title: (tab: string) => import("react").ReactNode;
-  content: (tab: string) => React.ReactNode; close: (tab: string) => void;
+  paneHost: (group: string) => HTMLDivElement; close: (tab: string) => void;
   fileMenu: (event: ReactMouseEvent<HTMLElement>, tab: string) => void;
   drop: (tab: string, target: string, before?: string) => void; activate: (group: string, tab: string) => void;
   dock: (tab: string, target: string, edge: Edge) => void;
@@ -2070,6 +2113,7 @@ interface LayoutProps {
 function LayoutView(props: LayoutProps) {
   const { node } = props;
   const host = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement | null>(null);
   const splitDrag = useRef<{ pointer: number; position: number; ratio: number; length: number } | null>(null);
   const [edge, setEdge] = useState<Edge | null>(null);
   const [overPane, setOverPane] = useState(false);
@@ -2096,7 +2140,49 @@ function LayoutView(props: LayoutProps) {
     const selected = strip.querySelector('[role="tab"][aria-selected="true"]')?.parentElement; if (selected) observer.observe(selected);
     return () => observer.disconnect();
   }, [node, activeAddress]);
+  useLayoutEffect(() => {
+    const element = panel.current;
+    if (!element || !isGroup(node)) return;
+    const dragOver = (event: DragEvent) => {
+      if (!event.dataTransfer?.types.includes("application/x-hickory-tab")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOverPane(true);
+      const rect = element.getBoundingClientRect();
+      setEdge(dropEdge((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height));
+      event.dataTransfer.dropEffect = "move";
+    };
+    const dragLeave = (event: DragEvent) => {
+      if (!(event.relatedTarget instanceof Node) || !element.contains(event.relatedTarget)) {
+        setEdge(null);
+        setOverPane(false);
+      }
+    };
+    const dropTab = (event: DragEvent) => {
+      if (!event.dataTransfer?.types.includes("application/x-hickory-tab")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setEdge(null);
+      setOverPane(false);
+      const rect = element.getBoundingClientRect();
+      const selected = dropEdge((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
+      const tab = event.dataTransfer.getData("application/x-hickory-tab");
+      if (selected) props.dock(tab, node.id, selected);
+      else props.drop(tab, node.id);
+    };
+    element.addEventListener("dragover", dragOver, true);
+    element.addEventListener("dragleave", dragLeave);
+    element.addEventListener("drop", dropTab, true);
+    return () => {
+      element.removeEventListener("dragover", dragOver, true);
+      element.removeEventListener("dragleave", dragLeave);
+      element.removeEventListener("drop", dropTab, true);
+    };
+  });
+
+
   if (isGroup(node)) return <section className={`group ${props.focused === node.id ? "focused" : ""}`}
+    data-pane-group={node.id}
     style={props.collapsedFilesPane === node.id ? {visibility: "hidden"} : undefined} onFocusCapture={() => props.focus(node.id)}>
     <div ref={tabStrip} className="tabs" role="tablist" aria-label="Pane tabs"
       onDragOver={event => { if (event.dataTransfer.types.includes("application/x-hickory-tab")) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
@@ -2113,24 +2199,14 @@ function LayoutView(props: LayoutProps) {
         <button aria-label={`Close ${props.label(tab)}`} onClick={() => props.close(tab)}>×</button>
       </div>)}
     </div>
-    <div className="pane" role="tabpanel" data-drop-edge={overPane ? edge ?? "center" : undefined} onPointerDown={() => props.focus(node.id)}
-      onDragOverCapture={event => {
-        if (!event.dataTransfer.types.includes("application/x-hickory-tab")) return;
-        event.preventDefault(); event.stopPropagation(); setOverPane(true);
-        const rect = event.currentTarget.getBoundingClientRect();
-        setEdge(dropEdge((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height));
-        event.dataTransfer.dropEffect = "move";
-      }}
-      onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) { setEdge(null); setOverPane(false); } }}
-      onDropCapture={event => {
-        if (!event.dataTransfer.types.includes("application/x-hickory-tab")) return;
-        event.preventDefault(); event.stopPropagation(); setEdge(null); setOverPane(false);
-        const rect = event.currentTarget.getBoundingClientRect();
-        const selected = dropEdge((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
-        const tab = event.dataTransfer.getData("application/x-hickory-tab");
-        if (selected) props.dock(tab, node.id, selected); else props.drop(tab, node.id);
-      }}>
-      {node.active ? props.content(node.active) : <div className="pane-with-status">
+    <div className="pane" role="tabpanel" ref={element => {
+      panel.current = element;
+      if (element) {
+        const content = props.paneHost(node.id);
+        if (content.parentElement !== element) element.prepend(content);
+      }
+    }} data-drop-edge={overPane ? edge ?? "center" : undefined} onPointerDown={() => props.focus(node.id)}>
+      {!node.active && <div className="pane-with-status">
         <p className="empty">Open a file or move a tab here</p><div className="pane-status" />
       </div>}
       {overPane && <div className={`pane-drop-preview ${edge ?? "center"}`} aria-hidden="true" />}

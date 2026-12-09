@@ -44,7 +44,7 @@ import { createLspChannel, decodeLspFrame, encodeLspFrame } from "../lsp/channel
 vi.mock("../lsp/useLsp", () => ({ useWorkspaceLsp: vi.fn(() => ({ client: null, uri: "hick:///sample.ts", ready: false, diagnostics: [] })) }));
 import { beforeAll,describe, expect, it, vi } from "vitest";
 import fixture from "../../../simple-contract/layout-cases.json";
-import { sourceTab,tabIdentity,activate, groups, initialLayout, move, remove, split, dock, dropEdge, isGroup, type Edge, type Layout } from "./layout";
+import { sourceTab,tabIdentity,activate, groups, initialLayout, move, remove, split, dock, dropEdge, openAdjacent, isGroup, type Edge, type Layout } from "./layout";
 import { TerminalSession } from "./Terminal";
 import { Buffer, Buffers,createSourceCopy } from "./buffers";
 import { api,request } from "../api/client";
@@ -443,6 +443,7 @@ describe("shared frontend layout contract", () => {
       if (step.op === "open") layout = activate(layout, group, step.tab!);
       if (step.op === "move") layout = move(layout, step.tab!, group, "before" in step ? step.before : undefined);
       if (step.op === "dock" && "edge" in step && "id" in step) layout = dock(layout, step.tab!, group, step.edge as Edge, step.id!);
+      if (step.op === "affinity" && "edge" in step && "id" in step) layout = openAdjacent(layout, step.tab!, group, step.edge as Edge, step.id!)?.layout ?? layout;
       if (step.op === "remove") layout = remove(layout, step.tab!);
       if (step.op === "split" && "axis" in step && "id" in step) layout = split(layout, group, step.axis as "vertical", step.id!);
     }

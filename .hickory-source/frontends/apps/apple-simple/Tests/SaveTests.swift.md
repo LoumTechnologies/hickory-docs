@@ -1205,7 +1205,7 @@ final class NativeDebugTests: XCTestCase {
         _ = debug.beginLaunchRequest()
         let terminal = "term-" + String(repeating: "a", count: 32)
         var revealed: [String] = []
-        debug.onTerminal = { revealed.append($0) }
+        debug.onTerminal = { id, _ in revealed.append(id) }
         var receipt: [String: Any] = ["event": "started", "source_hash": nativeSourceHash(source), "doc": "hick:///main.py",
                                      "session": "ours", "breakpoints": [], "terminal_id": terminal]
         receipt["request_id"] = "unrelated"

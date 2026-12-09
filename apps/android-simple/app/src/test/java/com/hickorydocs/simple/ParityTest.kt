@@ -2153,6 +2153,7 @@ class ParityTest {
                     "open" -> layout.activate(step.getString("tab"), group)
                     "move" -> layout.move(step.getString("tab"), group, step.optString("before").takeIf { it.isNotEmpty() })
                     "dock" -> layout.dock(step.getString("tab"), group, step.getString("edge"), step.getString("id"))
+                    "affinity" -> layout.openAdjacent(step.getString("tab"), group, step.getString("edge"), step.getString("id"))?.first ?: layout
                     "remove" -> layout.remove(step.getString("tab"))
                     "split" -> layout.split(group, step.getString("axis"), step.getString("id"))
                     else -> error("Unknown shared operation")

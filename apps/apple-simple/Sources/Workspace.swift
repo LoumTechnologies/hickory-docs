@@ -1286,15 +1286,9 @@ struct StartupSourceObservation {
             languageConnection?.close();languageConnection=nil
             sourceHistory.close();sourceRootAddress=nil;sourceWorkspaceID=nil;sourceTemplates.close();showProviderProject=false;analysis.stop(); analysis=WorkspaceAnalysis(); showAnalysis=false; profileMemberSearch=nil; showEverywhere=false;showTests=false;showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel(path:"");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();gitResolution.reset();performanceRequest=nil;showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=nil
             generation = UUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; debugger = NativeDebugger(engine: next)
-            debugger?.onTerminal = { [weak self] id in
+            debugger?.onTerminal = { [weak self] id, source in
                 guard let self, self.engine?.session === next.session else { return }
-                self.debugTerminal.id = id
-                self.debugTerminal.error = ""
-                let tab = NativeUtilityTab.debugTerminal.rawValue
-                let panes = self.layout.groups()
-                let target = panes.first { $0.tabs.containsTab(tab) }
-                    ?? panes.first { $0.id != self.focused && $0.id != self.hiddenFilesPane }
-                self.show(tab, in: target?.id)
+                self.showDebugTerminal(id, source: source)
             }
             if let debug=debugger {debug.sourceBuffers={ [weak self] in guard let self else{return []};return Array(self.buffers.values)+Array(self.retainedResourceEditors.values)};debug.onLocation={ [weak self,weak debug] location in guard let self,let debug else{return};let scope=self.generation;Task {[weak self,weak debug] in guard let self,let debug,self.generation==scope else{return};await self.revealDebug(location,debug:debug)}}}; sourceRootAddress=tree.root_path;sourceWorkspaceID=tree.workspace_id;rootFiles = tree.tree; navigationTrail = NavigationTrail(); retainedResourceEditors = [:]; loading.values.forEach { $0.cancel() }; loading = [:]
             if preview == nil { buffers = [:]; layout = PaneLayout.workspaceDefault(); focused = "document-group" }
@@ -1665,6 +1659,26 @@ struct StartupSourceObservation {
     }
     func showSource(_ path:String){show(nativeSourceTab(path))}
     func showUtility(_ utility:NativeUtilityTab){if utility == .agent {openConversation()} else {show(utility.rawValue)}}
+    private func showDebugTerminal(_ id: String, source: DocumentBuffer?) {
+        debugTerminal.id = id
+        debugTerminal.error = ""
+        let tab = NativeUtilityTab.debugTerminal.rawValue
+        let anchor = source.flatMap { buffer in
+            layout.groups().first { pane in
+                pane.tabs.contains { address in
+                    bufferForTab(address) === buffer || agentSession(address)?.containsEditor(buffer) == true
+                }
+            }
+        }
+        var next = layout
+        if let anchor, let destination = next.openAdjacent(tab, to: anchor.id, edge: "bottom", newID: UUID().uuidString) {
+            adoptTabLayout(next, focus: destination)
+            tabRevealRequest = UUID()
+        } else {
+            show(tab)
+        }
+    }
+
     func openCommitPane() {
         showReview = false
         showHistory = false
@@ -1753,6 +1767,7 @@ struct StartupSourceObservation {
 
     private func closeTarget(_ prompt: TabClosePrompt) -> DocumentBuffer? {
         guard layout.groups().contains(where: { $0.tabs.containsTab(prompt.tab) }),
+        if let session = agentSession(tab) { debugger?.retireAgentDraft(session.draft) }
               let buffer = bufferForTab(prompt.tab), buffer.id == prompt.bufferID,
               buffer.sourceEditIdentity == prompt.revision, !buffer.saving else {
             status = "The tab or its edits changed. Review the tab and try closing again."

@@ -29,6 +29,7 @@ adapter could actually bind. Everything arrives as an event, because a
 // adapter could actually bind. Everything arrives as an event, because a
 // `continue` takes as long as the program does.
 
+import { EditorView } from "@codemirror/view";
 import { showTerminalRequest } from "../lib/revealLine";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDebugActions } from "./uiDebugActions";
@@ -796,8 +797,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           const test=pendingTest.current;if(test&&test.request===event.request_id){const record:SourceTestDebugProcess={session:event.session,choice:retainedSourceTestDebugChoice(test.prepared.choice),binding:sourceTestDebugBinding(test.prepared),phase:'running',exitCode:null,message:null};testHistory.current.set(event.session,record);while(testHistory.current.size>32)testHistory.current.delete(testHistory.current.keys().next().value!);testContext.current=event.session;pendingTest.current=null;setMessage(null);test.resolve(record);paintTest(value=>value+1);}
           if (event.terminal_id && /^term-[0-9a-f]{32}$/.test(event.terminal_id)) {
             const browserOnListen = event.browser_on_listen;
+            const sourceGroup = uiSource instanceof EditorView
+              ? uiSource.dom.closest<HTMLElement>("[data-pane-group]")?.dataset.paneGroup : undefined;
             showTerminalRequest(event.terminal_id, "Debug Terminal", {
               kind: "debug",
+              sourcePath: docPath,
+              ...(sourceGroup ? { sourceGroup } : {}),
               ...(typeof browserOnListen === "string" ? {browserOnListen} : {}),
             });
           }
@@ -2585,7 +2590,7 @@ describe("two panes on one socket", () => {
         client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",
           request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal, browser_on_listen: "docs" }));
       });
-      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug", browserOnListen: "docs" });
+      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug", sourcePath: "tools/a.py", browserOnListen: "docs" });
     } finally {
       unsubscribe();
     }

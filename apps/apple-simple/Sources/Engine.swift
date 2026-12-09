@@ -2228,7 +2228,7 @@ private struct NativeDebugFrameVariables:Decodable {
     var selectedFrame: Int?
     var offer: [String: String]?
     @ObservationIgnored var onLocation: ((NativeDebugLocation) -> Void)?
-    @ObservationIgnored var onTerminal: ((String) -> Void)?
+    @ObservationIgnored var onTerminal: ((String, DocumentBuffer?) -> Void)?
     @ObservationIgnored var observeRequestForTest: (([String:Any])->Void)?
     @ObservationIgnored var observeEventForTest: (([String:Any])->Void)?
     @ObservationIgnored var emitForTest: (([String: Any]) -> Void)?
@@ -2775,7 +2775,7 @@ private struct NativeDebugFrameVariables:Decodable {
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             exceptionSelection = ExceptionSelection.decode(event, filters: "exception_filters", options: "exception_filter_options")
             retainedSessionID=sessionID
-            if let terminalID, !stopPending { onTerminal?(terminalID) }
+            if let terminalID, !stopPending { onTerminal?(terminalID, launchBuffer) }
             if let pending=pendingSourceTest,let session=sessionID {pendingSourceTest=nil;testOutcomes[session]=pending.outcome;pending.admitted(session)}
             receiveBreakpointReceipt(event,path:owner)
             if stopPending { stopPending = false; stop() }

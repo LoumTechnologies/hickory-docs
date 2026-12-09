@@ -267,6 +267,10 @@ struct NativePendingAgentReview: Decodable, Identifiable {
         documents[id] = buffer
         return buffer
     }
+    func containsEditor(_ buffer: DocumentBuffer) -> Bool {
+        draft === buffer || documents.values.contains { $0 === buffer }
+    }
+
     func owns(_ buffer: DocumentBuffer, turn id: String, side: RecordedMessageSide) -> Bool {
         guard let turn = turns.first(where: { exactUTF8($0.id, id) }) else { return false }
         let text = side == .user ? turn.prompt : (turn.status == "running" ? nil : turn.answer)
@@ -1288,7 +1292,6 @@ struct AgentPane: View {
             .onDisappear {
                 mediaLease = UUID()
                 cameraMode = nil
-                debugger?.retireAgentDraft(buffer)
                 updateDraftLanguage(nil)
             }
     }

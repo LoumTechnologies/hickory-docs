@@ -67,6 +67,11 @@ when more room is needed. Keep feature toolbars, extra sidebars, rulers and
 other space-taking UI out of the workspace. Revealing controls must leave the
 content the user is reading in place.
 
+- Place related panes relative to the pane that owns the action or source.
+  Reuse an existing pane on the requested edge when one is available.
+  Otherwise split the source pane on that edge and keep its current tab.
+  Open Debug Terminal below the pane that owns the debug launch.
+
 - Keep contextual actions beside the folder or line they belong to, with gutter
   icons arranged in a single vertical column on the right.
 - Anchor each line's gutter icons to that line. A stack may use the space below

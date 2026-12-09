@@ -44,12 +44,12 @@ data class PaneLayout(val rootID: String = "root", val nodes: Map<String, PaneNo
     }
     // Compact after insertion, never between detach and insert: the destination
     // may be the source itself. Keep the survivor's identity and ratio.
-    private fun collapse(): PaneLayout {
+    private fun collapse(vacated: String? = null): PaneLayout {
         val kept = mutableMapOf<String, PaneNode>()
         fun live(id: String): String? {
             val node = nodes.getValue(id)
             if (node.first == null || node.second == null) {
-                if (node.tabs.isEmpty()) return null
+                if (node.tabs.isEmpty() && (vacated == null || vacated == id)) return null
                 kept[id] = node; return id
             }
             val a = live(node.first); val b = live(node.second)
@@ -86,6 +86,62 @@ data class PaneLayout(val rootID: String = "root", val nodes: Map<String, PaneNo
                 first = if (leading) newID else retained, second = if (leading) retained else newID)
         )).collapse()
     }
+    private sealed interface EdgeSearch {
+        data class Point(val position: Double) : EdgeSearch
+        data class Neighbor(val id: String) : EdgeSearch
+    }
+
+    fun openAdjacent(tab: String, anchor: String, edge: String, newID: String): Pair<PaneLayout, String>? {
+        val origin = nodes[anchor] ?: return null
+        if (edge !in listOf("left", "right", "top", "bottom") || origin.axis != null || tab in origin.tabs) return null
+        val axis = if (edge == "left" || edge == "right") "horizontal" else "vertical"
+        val leading = edge == "left" || edge == "top"
+
+        fun atEdge(id: String, point: Double): String {
+            val node = nodes.getValue(id)
+            val first = node.first ?: return id
+            val second = node.second ?: return id
+            if (node.axis == axis) return atEdge(if (leading) second else first, point)
+            return if (point < node.ratio) atEdge(first, point / node.ratio)
+                else atEdge(second, (point - node.ratio) / (1 - node.ratio))
+        }
+        fun search(id: String): EdgeSearch? {
+            if (id == anchor) return EdgeSearch.Point(0.5)
+            val node = nodes.getValue(id)
+            val first = node.first ?: return null
+            val second = node.second ?: return null
+            val fromFirst = search(first)
+            val found = fromFirst ?: search(second)
+            if (found !is EdgeSearch.Point) return found
+            val point = found.position
+            if (node.axis != axis) return EdgeSearch.Point(
+                if (fromFirst != null) point * node.ratio else node.ratio + point * (1 - node.ratio)
+            )
+            return if ((fromFirst == null) == leading) EdgeSearch.Neighbor(atEdge(if (leading) first else second, point))
+                else found
+        }
+
+        val previous = groups().firstOrNull { tab in it.tabs }
+        val found = search(rootID) ?: return null
+        val destination = if (found is EdgeSearch.Neighbor) found.id else newID
+        if (found is EdgeSearch.Neighbor && previous?.id == destination) return activate(tab, destination) to destination
+        val prepared = if (found is EdgeSearch.Neighbor) this else {
+            val splitID = "split-$newID"
+            if (newID.isEmpty() || newID in nodes || splitID in nodes) return null
+            val parent = nodes.values.firstOrNull { it.first == anchor || it.second == anchor }
+            val split = PaneNode(splitID, axis = axis, first = if (leading) newID else anchor,
+                second = if (leading) anchor else newID)
+            val inserted = nodes + mapOf(splitID to split, newID to PaneNode(newID))
+            if (parent == null) copy(rootID = splitID, nodes = inserted)
+            else {
+                val updated = if (parent.first == anchor) parent.copy(first = splitID) else parent.copy(second = splitID)
+                copy(nodes = inserted + (parent.id to updated))
+            }
+        }
+        val placed = prepared.detach(tab).activate(tab, destination)
+        return (if (previous?.tabs?.size == 1) placed.collapse(previous.id) else placed) to destination
+    }
+
     fun split(group: String, axis: String, newID: String): PaneLayout {
         val node = nodes[group] ?: return this
         if (node.axis != null) return this

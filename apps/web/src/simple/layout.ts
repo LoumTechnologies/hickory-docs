@@ -33,9 +33,9 @@ export function activate(node: Layout, group: string, tab: string): Layout {
 }
 // Remove first, insert next, and collapse only after the complete operation.
 // Otherwise a same-pane reorder could delete its own destination.
-function collapse(node: Layout): Layout {
+function collapse(node: Layout, vacated?: string): Layout {
   function live(tree: Layout): Layout | null {
-    if (isGroup(tree)) return tree.tabs.length ? tree : null;
+    if (isGroup(tree)) return tree.tabs.length || (vacated !== undefined && tree.id !== vacated) ? tree : null;
     const first = live(tree.first), second = live(tree.second);
     return first && second ? { ...tree, first, second } : first ?? second;
   }
@@ -72,6 +72,49 @@ export function dock(node: Layout, tab: string, target: string, edge: Edge, newI
       first: leading ? added : retained, second: leading ? retained : added };
   }));
 }
+export function openAdjacent(node: Layout, tab: string, anchor: string, edge: Edge, newId: string): { layout: Layout; group: string } | undefined {
+  const axis = edge === "left" || edge === "right" ? "horizontal" : "vertical";
+  const leading = edge === "left" || edge === "top";
+  const leaves = groups(node);
+  const origin = leaves.find(group => group.id === anchor);
+  if (!origin || origin.tabs.includes(tab)) return;
+
+  function atEdge(tree: Layout, point: number): Group {
+    if (isGroup(tree)) return tree;
+    if (tree.axis === axis) return atEdge(leading ? tree.second : tree.first, point);
+    return point < tree.ratio
+      ? atEdge(tree.first, point / tree.ratio)
+      : atEdge(tree.second, (point - tree.ratio) / (1 - tree.ratio));
+  }
+  function neighbor(tree: Layout): number | Group | undefined {
+    if (isGroup(tree)) return tree.id === anchor ? .5 : undefined;
+    const first = neighbor(tree.first);
+    const found = first ?? neighbor(tree.second);
+    if (typeof found !== "number") return found;
+    if (tree.axis !== axis) return first !== undefined ? found * tree.ratio : tree.ratio + found * (1 - tree.ratio);
+    if ((first === undefined) === leading) return atEdge(leading ? tree.first : tree.second, found);
+    return found;
+  }
+
+  const adjacent = neighbor(node);
+  const reuse = typeof adjacent === "object";
+  const destination = reuse ? adjacent.id : newId;
+  const previous = leaves.find(group => group.tabs.includes(tab));
+  if (reuse && previous?.id === destination) return { layout: activate(node, destination, tab), group: destination };
+  const splitId = "split-" + newId;
+  function containsId(tree: Layout, id: string): boolean {
+    return tree.id === id || !isGroup(tree) && (containsId(tree.first, id) || containsId(tree.second, id));
+  }
+  if (!reuse && (!newId || containsId(node, newId) || containsId(node, splitId))) return;
+
+  const detached = previous ? detach(node, tab) : node;
+  const placed = reuse ? activate(detached, destination, tab) : update(detached, anchor, retained => {
+    const added: Group = { id: newId, tabs: [tab], active: tab };
+    return { id: splitId, axis, ratio: .5, first: leading ? added : retained, second: leading ? retained : added };
+  });
+  return { layout: previous?.tabs.length === 1 ? collapse(placed, previous.id) : placed, group: destination };
+}
+
 export function split(node: Layout, id: string, axis: Axis, newId: string): Layout {
   return update(node, id, leaf => isGroup(leaf) ? { id: `split-${newId}`, axis, ratio: .5,
     first: leaf, second: { id: newId, tabs: [], active: null } } : leaf);

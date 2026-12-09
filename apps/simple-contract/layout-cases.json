@@ -1,6 +1,355 @@
 {
   "cases": [
     {
+      "name": "pane affinity splits the source and keeps its group ID",
+      "steps": [
+        {
+          "op": "open",
+          "group": 0,
+          "tab": "agent-history"
+        },
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "main.py"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        },
+        {
+          "op": "open",
+          "target": "document-group",
+          "tab": "notes.md"
+        }
+      ],
+      "expected": [
+        [
+          "files",
+          "agent-history"
+        ],
+        [
+          "main.py",
+          "notes.md"
+        ],
+        [
+          "debug-terminal"
+        ]
+      ],
+      "axes": [
+        "horizontal",
+        "vertical"
+      ]
+    },
+    {
+      "name": "pane affinity reuses an empty group below the source",
+      "steps": [
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "main.py"
+        },
+        {
+          "op": "split",
+          "group": 1,
+          "axis": "vertical",
+          "id": "below"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        },
+        {
+          "op": "open",
+          "target": "below",
+          "tab": "notes.md"
+        }
+      ],
+      "expected": [
+        [
+          "files"
+        ],
+        [
+          "main.py"
+        ],
+        [
+          "debug-terminal",
+          "notes.md"
+        ]
+      ],
+      "axes": [
+        "horizontal",
+        "vertical"
+      ]
+    },
+    {
+      "name": "pane affinity finds the aligned leaf across both subdivisions",
+      "steps": [
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "left.py"
+        },
+        {
+          "op": "split",
+          "group": 1,
+          "axis": "vertical",
+          "id": "lower"
+        },
+        {
+          "op": "split",
+          "group": 1,
+          "axis": "horizontal",
+          "id": "top-right"
+        },
+        {
+          "op": "open",
+          "group": 2,
+          "tab": "right.py"
+        },
+        {
+          "op": "open",
+          "group": 3,
+          "tab": "results.md"
+        },
+        {
+          "op": "split",
+          "group": 3,
+          "axis": "horizontal",
+          "id": "bottom-right"
+        },
+        {
+          "op": "open",
+          "group": 4,
+          "tab": "notes.md"
+        },
+        {
+          "op": "affinity",
+          "group": 2,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        },
+        {
+          "op": "affinity",
+          "group": 2,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        }
+      ],
+      "expected": [
+        [
+          "files"
+        ],
+        [
+          "left.py"
+        ],
+        [
+          "right.py"
+        ],
+        [
+          "results.md"
+        ],
+        [
+          "notes.md",
+          "debug-terminal"
+        ]
+      ],
+      "axes": [
+        "horizontal",
+        "vertical",
+        "horizontal",
+        "horizontal"
+      ]
+    },
+    {
+      "name": "pane affinity repositions a legacy terminal without disturbing Files or other empty groups",
+      "steps": [
+        {
+          "op": "open",
+          "group": 0,
+          "tab": "agent-history"
+        },
+        {
+          "op": "open",
+          "group": 0,
+          "tab": "debug-terminal"
+        },
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "main.py"
+        },
+        {
+          "op": "split",
+          "group": 1,
+          "axis": "horizontal",
+          "id": "empty"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        }
+      ],
+      "expected": [
+        [
+          "files",
+          "agent-history"
+        ],
+        [
+          "main.py"
+        ],
+        [
+          "debug-terminal"
+        ],
+        []
+      ],
+      "axes": [
+        "horizontal",
+        "horizontal",
+        "vertical"
+      ]
+    },
+    {
+      "name": "pane affinity removes only the previously occupied group when it becomes empty",
+      "steps": [
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "left.py"
+        },
+        {
+          "op": "split",
+          "group": 1,
+          "axis": "horizontal",
+          "id": "right"
+        },
+        {
+          "op": "open",
+          "group": 2,
+          "tab": "right.py"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        },
+        {
+          "op": "affinity",
+          "group": 3,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "next"
+        },
+        {
+          "op": "split",
+          "group": 2,
+          "axis": "horizontal",
+          "id": "unrelated"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "last"
+        }
+      ],
+      "expected": [
+        [
+          "files"
+        ],
+        [
+          "left.py"
+        ],
+        [
+          "debug-terminal"
+        ],
+        [
+          "right.py"
+        ],
+        []
+      ],
+      "axes": [
+        "horizontal",
+        "horizontal",
+        "vertical",
+        "horizontal"
+      ]
+    },
+    {
+      "name": "pane affinity supports opening a tab on the leading edge",
+      "steps": [
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "main.py"
+        },
+        {
+          "op": "affinity",
+          "group": 1,
+          "tab": "related.md",
+          "edge": "top",
+          "id": "new"
+        }
+      ],
+      "expected": [
+        [
+          "files"
+        ],
+        [
+          "related.md"
+        ],
+        [
+          "main.py"
+        ]
+      ],
+      "axes": [
+        "horizontal",
+        "vertical"
+      ]
+    },
+    {
+      "name": "pane affinity keeps the layout when the anchor no longer exists",
+      "steps": [
+        {
+          "op": "open",
+          "group": 1,
+          "tab": "main.py"
+        },
+        {
+          "op": "affinity",
+          "target": "closed",
+          "tab": "debug-terminal",
+          "edge": "bottom",
+          "id": "new"
+        }
+      ],
+      "expected": [
+        [
+          "files"
+        ],
+        [
+          "main.py"
+        ]
+      ],
+      "axes": [
+        "horizontal"
+      ]
+    },
+    {
       "name": "split and move preserve one tab identity",
       "steps": [
         {

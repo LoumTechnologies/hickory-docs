@@ -2694,6 +2694,7 @@ structural markup and applies a guarded cell edit.
                 case "open": layout.activate(step.tab!, in: group)
                 case "move": layout.move(step.tab!, to: group, before: step.before)
                 case "dock": layout.dock(step.tab!, to: group, edge: step.edge!, newID: step.id!)
+                case "affinity": layout.openAdjacent(step.tab!, to: group, edge: step.edge!, newID: step.id!)
                 case "remove": layout.remove(step.tab!)
                 case "split": _ = layout.split(group, axis: step.axis!, newID: step.id!)
                 default: XCTFail("Unknown shared operation: \(step.op)")

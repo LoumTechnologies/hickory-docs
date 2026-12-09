@@ -4282,7 +4282,7 @@ Every text document has a left line-number gutter, starting at 1, including empt
 
 While paused on unchanged source, tint the next execution line independently of the selection. Show watched expression answers in muted trailing whitespace at the selected frame where they were evaluated. Resume, frame changes and source edits retire those positional values. Right-gutter pictograms expose hover hints on pointer-capable surfaces. Container setup bodies receive shell syntax colors on each simple UI.
 
-An admitted Debug launch opens its retained session in a **Debug Terminal** tab using the workspace terminal. When another visible pane is available, the workspace can show the terminal beside the editor. Input goes to the debuggee through a pseudo-terminal, which puts stdout and stderr in one byte stream and makes prompts available while the program waits. A provider that only reports output events can supply a transcript in the terminal without accepting stdin. Existing-process Attach leaves the program’s I/O where it was connected. Debug launch output never adds editor rows. Closing or switching tabs leaves the terminal session and its scrollback available. Authored expectations, recorded execution output and explicit Run mirrors retain their existing presentations.
+An admitted Debug launch opens its retained session in a **Debug Terminal** tab using the workspace terminal. The workspace places the terminal below the launch source using the [pane affinity rule](#place-related-panes-beside-their-source). Input goes to the debuggee through a pseudo-terminal, which puts stdout and stderr in one byte stream and makes prompts available while the program waits. A provider that only reports output events can supply a transcript in the terminal without accepting stdin. Existing-process Attach leaves the program’s I/O where it was connected. Debug launch output never adds editor rows. Closing or switching tabs leaves the terminal session and its scrollback available. Authored expectations, recorded execution output and explicit Run mirrors retain their existing presentations.
 
 Wheel input retains its document recipient across successive gestures while the pointer stays still. A table or diagram moving beneath that pointer must not steal the next wheel gesture. On macOS, click the embedded table to scroll its rows. Leaving the table returns the next gesture to the document and requires another click to resume table scrolling. A phased gesture and its momentum stay with their original recipient. The document stays in place at a table's scroll edges. Other nested surfaces can become the wheel recipient when the pointer moves. Touch scrolling retains platform behavior.
 
@@ -4944,6 +4944,17 @@ HTTP fixture preserved the selected editor, draft and caret. The focused
 Android HTTP fixture also verified scroll, redo, active-tab close and focus
 across panes. See `target/apple-delayed-tab-open-focused.log` and
 `target/android-delayed-open-focused-receipt/` for the controller replays.
+
+## Place related panes beside their source
+
+An admitted debugger launch opens Debug Terminal below the pane containing its
+source. Find that pane from the launch source even if focus changed while the
+debugger started. Reuse the aligned group below it when the workspace is
+already split. Otherwise split the source group vertically, keep its active
+tab on top and open the terminal in the new bottom group. Repeated launches
+use one Debug Terminal tab. Compact layouts use the same tree for tab
+navigation.
+
 
 Android now carries the selected provider result's source and caret evidence
 through the destination read. The held HTTP regression changed the originating

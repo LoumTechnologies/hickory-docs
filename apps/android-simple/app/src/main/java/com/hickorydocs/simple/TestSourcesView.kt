@@ -225,7 +225,7 @@ internal fun Workspace.testPointNavigation(point: TestSourcePoint): suspend () -
                 Text("${run.framework}${run.targetFramework?.let{" · $it"} ?: ""} · ${run.inputPath} · ${run.inputHash}\nCandidate ${run.candidateID}\nProcess outcome only; no collected case verdict.\n${run.fingerprint}\n"+run.contributors.entries.joinToString("\n"){"${it.key}: ${it.value}"},fontSize=12.sp)
             }
             run.terminalID?.let { id ->
-                TextButton(onClick = { workspace.showTests = false; workspace.engine?.let { workspace.showDebugTerminal(it, id) } }) {
+                TextButton(onClick = { workspace.showTests = false; workspace.engine?.let { workspace.showDebugTerminal(it, id, sourceAddress = sourceTab(run.inputPath)) } }) {
                     Text("Open debug terminal")
                 }
             }

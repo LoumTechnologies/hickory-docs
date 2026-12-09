@@ -11,6 +11,13 @@ Drops use a destination tab identity as an optional insertion anchor. Validate i
 
 Resource publication remaps all open addresses simultaneously against the old tree. Swaps retain their original tab order and active source; deleted sources use an internal retained-buffer address. Reject collisions before adopting any buffer. Keep every branch, ratio and empty leaf unchanged so publication cannot collapse panes or move code.
 
+To open a tab beside its source, follow the requested edge to the nearest split
+that crosses it. Project the center of the source edge into the neighboring
+branch so a subdivided neighbor resolves to the aligned leaf. If the source
+has no neighbor on that edge, insert a split around its leaf and keep the
+original group ID. Move an existing tab in the same transaction and retire
+only its former group if it becomes empty.
+
 <ui:copy id="simple-bcf63acd46-0">
 import Foundation
 
@@ -71,10 +78,10 @@ struct PaneLayout: Codable {
     }
     // Preserve node identities when a sibling takes over the freed rectangle.
     // Sweep unreachable nodes too, so retired drop targets cannot be reused.
-    private mutating func collapse() {
+    private mutating func collapse(vacated: String? = nil) {
         func live(_ id: String) -> String? {
             guard let node = nodes[id] else { return nil }
-            guard let first = node.first, let second = node.second else { return node.tabs.isEmpty ? nil : id }
+            guard let first = node.first, let second = node.second else { return node.tabs.isEmpty && (vacated == nil || vacated == id) ? nil : id }
             let a = live(first), b = live(second)
             if let a, let b { nodes[id]?.first = a; nodes[id]?.second = b; return id }
             return a ?? b
@@ -131,6 +138,57 @@ Validate a move before removing membership. Splitting replaces the leaf position
         collapse()
         return newID
     }
+    @discardableResult mutating func openAdjacent(_ tab: String, to anchor: String, edge: String, newID: String) -> String? {
+        guard ["left", "right", "top", "bottom"].contains(edge),
+              let origin = nodes[anchor], origin.axis == nil, !origin.tabs.containsTab(tab) else { return nil }
+        let axis = edge == "left" || edge == "right" ? "horizontal" : "vertical"
+        let leading = edge == "left" || edge == "top"
+
+        func atEdge(_ id: String, _ point: Double) -> String {
+            guard let node = nodes[id], let first = node.first, let second = node.second else { return id }
+            if node.axis == axis { return atEdge(leading ? second : first, point) }
+            return point < node.ratio ? atEdge(first, point / node.ratio)
+                : atEdge(second, (point - node.ratio) / (1 - node.ratio))
+        }
+        enum Search { case point(Double), neighbor(String) }
+        func search(_ id: String) -> Search? {
+            if id == anchor { return .point(0.5) }
+            guard let node = nodes[id], let first = node.first, let second = node.second else { return nil }
+            let fromFirst = search(first)
+            let found = fromFirst ?? search(second)
+            guard case let .point(point) = found else { return found }
+            if node.axis != axis {
+                return .point(fromFirst != nil ? point * node.ratio : node.ratio + point * (1 - node.ratio))
+            }
+            return (fromFirst == nil) == leading ? .neighbor(atEdge(leading ? first : second, point)) : found
+        }
+
+        guard let found = search(rootID) else { return nil }
+        let previous = groups().first { $0.tabs.containsTab(tab) }
+        let destination: String
+        switch found {
+        case .neighbor(let id):
+            destination = id
+            if previous?.id == id { activate(tab, in: id); return id }
+        case .point:
+            let splitID = "split-" + newID
+            guard !newID.isEmpty, nodes[newID] == nil, nodes[splitID] == nil else { return nil }
+            let parent = nodes.values.first { $0.first == anchor || $0.second == anchor }
+            nodes[newID] = PaneNode(id: newID)
+            nodes[splitID] = PaneNode(id: splitID, axis: axis,
+                first: leading ? newID : anchor, second: leading ? anchor : newID)
+            if let parent {
+                if parent.first == anchor { nodes[parent.id]?.first = splitID }
+                else { nodes[parent.id]?.second = splitID }
+            } else { rootID = splitID }
+            destination = newID
+        }
+        detach(tab)
+        activate(tab, in: destination)
+        if let previous, previous.tabs.count == 1 { collapse(vacated: previous.id) }
+        return destination
+    }
+
     mutating func split(_ group: String, axis: String, newID: String) -> String? {
         guard var old = nodes[group], old.axis == nil else { return nil }
         let retained = "retained-" + newID
