@@ -1985,6 +1985,7 @@ if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
   cp target/release/hick_editor.dll "$build/app/"
 fi
 cp target/debug/examples/simple_dev.exe "$build/app/hickory-simple-host.exe"
+just _stage-csharp-language-server "$build/app/hick-lsp-tools"
 rm -rf "$build/app/web"
 cp -R "$build/web" "$build/app/web"
 </ui:copy>

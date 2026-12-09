@@ -46,6 +46,12 @@ The separate native and hosted cache origins prevent debug and release previews
 from being confused. The [artifact reading](../../mechanisms/preview-artifacts.md)
 owns the identity, integrity checks, and isolated test witnesses.
 
+The desktop package stages the pinned C# language server beside the workspace
+host's resources before signing. The package carries the tool and its .NET tool
+store together so the launcher stays valid when the app moves. .NET remains the
+project SDK. Packaging is where the dependency is fetched, so opening a C#
+file needs no language server installer.
+
 <maint:entry path="justfile">
 # Hickory Docs task runner — the only entry point for project tasks.
 
@@ -484,10 +490,34 @@ build-desktop-app configuration="Debug":
     ditto "$build/$configuration/HickorySimpleMac.app" "$app"
     install -m 0755 "target/$cargo_directory/examples/simple_dev" "$app/Contents/MacOS/hickory-simple-host"
     ditto apps/web/dist-simple "$app/Contents/Resources/HickoryWeb"
+    just _stage-csharp-language-server "$app/Contents/Resources/hick-lsp-tools"
     codesign --force --sign - "$app/Contents/MacOS/hickory-simple-host"
     codesign --force --sign - "$app"
     codesign --verify --deep --strict "$app"
 
+
+# Stage the same pinned .NET tool as the explicit C# server installer.
+_stage-csharp-language-server destination:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    destination={{quote(destination)}}
+    version=0.28.0
+    if [ -d "$destination/.store/csharp-ls/$version" ] \
+      && { [ -f "$destination/csharp-ls" ] || [ -f "$destination/csharp-ls.exe" ]; }; then
+      exit 0
+    fi
+    if ! command -v dotnet >/dev/null; then
+      echo 'Install the .NET 10 SDK or newer on the build machine to package C# IntelliSense.' >&2
+      exit 2
+    fi
+    mkdir -p "$(dirname "$destination")"
+    staging="$(mktemp -d "$(dirname "$destination")/.hick-lsp-tools.XXXXXX")"
+    trap 'rm -rf "$staging"' EXIT
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet tool install --tool-path "$staging" \
+      --allow-roll-forward --version "$version" csharp-ls
+    mkdir -p "$destination"
+    rm -rf "$destination/.store/csharp-ls"
+    cp -R "$staging/." "$destination/"
 
 # Agent context across open buffers, folder sessions, and folderless windows.
 test-agent-context:

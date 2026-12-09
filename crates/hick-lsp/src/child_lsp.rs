@@ -93,7 +93,22 @@ impl ChildLspHandle {
         ));
         let args = &cmd_parts[1..];
 
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        let program_path = std::path::Path::new(program);
+        if program_path.file_stem().is_some_and(|name| name == "csharp-ls") {
+            if let Some(root) = root.as_deref().filter(|_| program_path.is_absolute()) {
+                command.current_dir(root);
+            }
+            if let Some(dotnet) = csharp_dotnet_root() {
+                command.env("DOTNET_ROOT", &dotnet);
+                let inherited = std::env::var_os("PATH").unwrap_or_default();
+                let paths = std::iter::once(dotnet).chain(std::env::split_paths(&inherited));
+                if let Ok(path) = std::env::join_paths(paths) {
+                    command.env("PATH", path);
+                }
+            }
+        }
+        let mut child = command
             .args(args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
@@ -490,6 +505,29 @@ fn launches_typescript_language_server(command: &[String]) -> bool {
             && npm_entry(&args[1]) && args[2] == "--stdio"
     })
 }
+fn csharp_dotnet_root() -> Option<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let executable = if cfg!(windows) { "dotnet.exe" } else { "dotnet" };
+    let path = env::var_os("PATH").unwrap_or_default();
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from);
+    let inherited = env::var_os("DOTNET_ROOT").map(PathBuf::from);
+    let home_installs = home.into_iter().flat_map(|home| [
+        home.join("Library/Application Support/dotnetup/dotnet"),
+        home.join(".dotnet"),
+    ]);
+    let system_installs = ["/usr/local/share/dotnet", "/usr/share/dotnet"]
+        .into_iter().map(PathBuf::from)
+        .chain(env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("dotnet")));
+    inherited.into_iter().chain(env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .chain(home_installs).chain(system_installs)
+        .filter_map(|dir| dir.join(executable).canonicalize().ok())
+        .find_map(|binary| {
+            let root = binary.parent()?;
+            (binary.is_file() && root.join("sdk").is_dir()).then(|| root.to_path_buf())
+        })
+}
+
+
 // ------------------------------------------------------------------
 // Free-standing I/O helpers
 // ------------------------------------------------------------------

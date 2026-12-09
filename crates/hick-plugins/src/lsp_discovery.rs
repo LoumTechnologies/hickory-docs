@@ -21,7 +21,7 @@
 //!     several installed gets the one most people would have chosen.
 //!
 //! What it will not do is guess. A server that is not on the machine is
-//! reported as absent, never substituted — `pyright` standing in for `ruff`
+//! reported as absent after checking the bundled providers, never substituted — `pyright` standing in for `ruff`
 //! would produce diagnostics the project's own tooling disagrees with, which
 //! is worse than none.
 
@@ -254,7 +254,7 @@ fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
 pub struct Discovered {
     /// Command and arguments, ready to spawn.
     pub command: Vec<String>,
-    /// Where it came from, for reporting to a person: `project` or `machine`.
+    /// Where it came from: `project`, `machine`, or `bundled`.
     pub origin: &'static str,
     /// `initializationOptions` this server needs to work here, if any.
     ///
@@ -307,7 +307,26 @@ pub fn discover(language: &str, root: &Path) -> Option<Discovered> {
             }
         }
     }
-    None
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    #[cfg(target_os = "macos")]
+    let directory = if directory.ends_with("Contents/MacOS") {
+        directory.parent()?.join("Resources")
+    } else {
+        directory.to_path_buf()
+    };
+    bundled_provider(candidates, &directory.join("hick-lsp-tools"), root)
+}
+
+fn bundled_provider(candidates: &[Candidate], directory: &Path, root: &Path) -> Option<Discovered> {
+    candidates.iter().find_map(|candidate| {
+        let path = executable_in(directory, candidate.bin)?;
+        usable(candidate.bin, &path, root).then(|| Discovered {
+            command: with_args(path.clone(), candidate.args),
+            origin: "bundled",
+            init_options: init_options(candidate.bin, &path, root),
+        })
+    })
 }
 
 fn with_args(path: PathBuf, args: &[&str]) -> Vec<String> {
@@ -771,6 +790,17 @@ mod tests {
         );
         // And the ordering is the same on every run, whatever read_dir says.
         assert_eq!(dirs, toolchain_dirs(home.path()));
+    }
+
+    #[test]
+    fn bundled_csharp_provider_is_selected_without_project_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        fake_executable(directory.path(), "csharp-ls");
+        let found = bundled_provider(candidates("csharp"), directory.path(), directory.path())
+            .expect("the application provider is present");
+        assert_eq!(found.origin, "bundled");
+        assert_eq!(found.command, [directory.path().join("csharp-ls").to_string_lossy()]);
+        assert!(bundled_provider(candidates("python"), directory.path(), directory.path()).is_none());
     }
 
     #[test]

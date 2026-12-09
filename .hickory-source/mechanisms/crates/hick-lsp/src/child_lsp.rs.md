@@ -99,6 +99,12 @@ the semantic server when the command identifies the installed TypeScript
 Language Server. Custom transports and ordinary startup keep their existing
 initialization options.
 
+The C# server queries MSBuild at initialization. Give it the analysis directory
+for SDK selection and a discovered SDK location when the GUI inherited no
+usable .NET environment. MSBuild uses the SDK root for discovery and invokes
+`dotnet` by name to load projects. Set both in the language server's process
+environment so Finder launches work without shell setup.
+
 <storycode:copy id="f-ebc4fbd32a25-impl-ChildLspHandle">
 impl ChildLspHandle {
     /// Spawn a new child LSP server and start the background reader.
@@ -144,7 +150,22 @@ impl ChildLspHandle {
         ));
         let args = &cmd_parts[1..];
 
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        let program_path = std::path::Path::new(program);
+        if program_path.file_stem().is_some_and(|name| name == "csharp-ls") {
+            if let Some(root) = root.as_deref().filter(|_| program_path.is_absolute()) {
+                command.current_dir(root);
+            }
+            if let Some(dotnet) = csharp_dotnet_root() {
+                command.env("DOTNET_ROOT", &dotnet);
+                let inherited = std::env::var_os("PATH").unwrap_or_default();
+                let paths = std::iter::once(dotnet).chain(std::env::split_paths(&inherited));
+                if let Ok(path) = std::env::join_paths(paths) {
+                    command.env("PATH", path);
+                }
+            }
+        }
+        let mut child = command
             .args(args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
@@ -542,14 +563,45 @@ fn launches_typescript_language_server(command: &[String]) -> bool {
     })
 }
 </storycode:copy>
-<a id="f-ebc4fbd32a25-send_message"></a>
-### `send_message`
+### Locate the C# SDK for the child process
 
-<storycode:copy id="f-ebc4fbd32a25-send_message">
+The SDK search uses the inherited root and PATH before conventional
+installations. MSBuild receives the SDK directory even when Finder starts
+the host with only system directories on PATH.
+
+<storycode:copy id="csharp-dotnet-sdk">
+fn csharp_dotnet_root() -> Option<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let executable = if cfg!(windows) { "dotnet.exe" } else { "dotnet" };
+    let path = env::var_os("PATH").unwrap_or_default();
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from);
+    let inherited = env::var_os("DOTNET_ROOT").map(PathBuf::from);
+    let home_installs = home.into_iter().flat_map(|home| [
+        home.join("Library/Application Support/dotnetup/dotnet"),
+        home.join(".dotnet"),
+    ]);
+    let system_installs = ["/usr/local/share/dotnet", "/usr/share/dotnet"]
+        .into_iter().map(PathBuf::from)
+        .chain(env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("dotnet")));
+    inherited.into_iter().chain(env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .chain(home_installs).chain(system_installs)
+        .filter_map(|dir| dir.join(executable).canonicalize().ok())
+        .find_map(|binary| {
+            let root = binary.parent()?;
+            (binary.is_file() && root.join("sdk").is_dir()).then(|| root.to_path_buf())
+        })
+}
+
+
 // ------------------------------------------------------------------
 // Free-standing I/O helpers
 // ------------------------------------------------------------------
 
+</storycode:copy>
+<a id="f-ebc4fbd32a25-send_message"></a>
+### `send_message`
+
+<storycode:copy id="f-ebc4fbd32a25-send_message">
 async fn send_message(
     stdin: &Arc<Mutex<tokio::io::BufWriter<tokio::process::ChildStdin>>>,
     message: &Value,
@@ -844,6 +896,6 @@ mod tests {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-lsp/src/child_lsp.rs"><storycode:paste select="#f-ebc4fbd32a25-ChildNotification"/><storycode:paste select="#f-ebc4fbd32a25-ChildLspHandle"/><storycode:paste select="#f-ebc4fbd32a25-impl-ChildLspHandle"/><storycode:paste select="#f-ebc4fbd32a25-send_message"/><storycode:paste select="#f-ebc4fbd32a25-read_message"/><storycode:paste select="#f-ebc4fbd32a25-read_content_length"/><storycode:paste select="#f-ebc4fbd32a25-ChildLspError"/><storycode:paste select="#f-ebc4fbd32a25-lsp_command"/><storycode:paste select="#f-ebc4fbd32a25-lsp_launch"/><storycode:paste select="#f-ebc4fbd32a25-tests"/></storycode:file>
+<storycode:file path="crates/hick-lsp/src/child_lsp.rs"><storycode:paste select="#f-ebc4fbd32a25-ChildNotification"/><storycode:paste select="#f-ebc4fbd32a25-ChildLspHandle"/><storycode:paste select="#f-ebc4fbd32a25-impl-ChildLspHandle"/><storycode:paste select="#csharp-dotnet-sdk"/><storycode:paste select="#f-ebc4fbd32a25-send_message"/><storycode:paste select="#f-ebc4fbd32a25-read_message"/><storycode:paste select="#f-ebc4fbd32a25-read_content_length"/><storycode:paste select="#f-ebc4fbd32a25-ChildLspError"/><storycode:paste select="#f-ebc4fbd32a25-lsp_command"/><storycode:paste select="#f-ebc4fbd32a25-lsp_launch"/><storycode:paste select="#f-ebc4fbd32a25-tests"/></storycode:file>
 
 </storycode:doc>

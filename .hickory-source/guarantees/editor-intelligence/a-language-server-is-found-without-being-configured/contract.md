@@ -10,6 +10,11 @@ configuration written by anyone. Nothing in the product asks a user which
 language server to use, and a repository with no `.hick-lsp.json` gets the
 same intelligence as one with a hand-tuned file.
 
+When a desktop package supplies a provider, the workspace host can use that
+provider if the project and machine have none. The macOS and Windows packages
+supply C# completion through csharp-ls. The server uses the project's installed
+.NET SDK. File open does not fetch a language server.
+
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
 ## Read the detailed requirements

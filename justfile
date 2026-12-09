@@ -435,10 +435,34 @@ build-desktop-app configuration="Debug":
     ditto "$build/$configuration/HickorySimpleMac.app" "$app"
     install -m 0755 "target/$cargo_directory/examples/simple_dev" "$app/Contents/MacOS/hickory-simple-host"
     ditto apps/web/dist-simple "$app/Contents/Resources/HickoryWeb"
+    just _stage-csharp-language-server "$app/Contents/Resources/hick-lsp-tools"
     codesign --force --sign - "$app/Contents/MacOS/hickory-simple-host"
     codesign --force --sign - "$app"
     codesign --verify --deep --strict "$app"
 
+
+# Stage the same pinned .NET tool as the explicit C# server installer.
+_stage-csharp-language-server destination:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    destination={{quote(destination)}}
+    version=0.28.0
+    if [ -d "$destination/.store/csharp-ls/$version" ] \
+      && { [ -f "$destination/csharp-ls" ] || [ -f "$destination/csharp-ls.exe" ]; }; then
+      exit 0
+    fi
+    if ! command -v dotnet >/dev/null; then
+      echo 'Install the .NET 10 SDK or newer on the build machine to package C# IntelliSense.' >&2
+      exit 2
+    fi
+    mkdir -p "$(dirname "$destination")"
+    staging="$(mktemp -d "$(dirname "$destination")/.hick-lsp-tools.XXXXXX")"
+    trap 'rm -rf "$staging"' EXIT
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet tool install --tool-path "$staging" \
+      --allow-roll-forward --version "$version" csharp-ls
+    mkdir -p "$destination"
+    rm -rf "$destination/.store/csharp-ls"
+    cp -R "$staging/." "$destination/"
 
 # Agent context across open buffers, folder sessions, and folderless windows.
 test-agent-context:

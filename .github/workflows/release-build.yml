@@ -226,7 +226,7 @@ jobs:
           choco install nasm -y --no-progress
           echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
       - uses: actions/setup-dotnet@v4
-        if: matrix.platform == 'windows'
+        if: matrix.platform == 'windows' || matrix.platform == 'macos'
         with:
           dotnet-version: '10.0.x'
       - uses: actions/setup-java@v4
