@@ -2269,6 +2269,9 @@ typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;
 HickEditorMarkdownTables *hick_editor_markdown_tables(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_blocks(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_rich(const HickEditorSnapshot *source);
+/* Prose joins as JSON [following line, ASCII prefix length] pairs. Uses the
+ * same data and close functions as the other Markdown JSON entry points. */
+HickEditorMarkdownTables *hick_editor_markdown_prose(const uint8_t *data, size_t len);
 /* Bounded opening preview. Provisional cells carry no write ranges. */
 HickEditorMarkdownTables *hick_editor_markdown_opening(const HickEditorSnapshot *source,
                                                        bool equations, bool inline_math);
@@ -3741,6 +3744,39 @@ private func inlineRun(width: CGFloat) -> CTRunDelegate? {
     return nil
 }
 
+/// The parser supplies whole authored line groups and the prefix to hide
+/// after each soft break. An empty prefix still projects the line ending.
+public struct EditorMarkdownProse: Sendable {
+    public let paragraphs: [Range<Int>]
+    public let prefixes: [Int: Int]
+
+    public init(_ source: String) {
+        var source = source
+        let result = source.withUTF8 { hick_editor_markdown_prose($0.baseAddress, $0.count) }
+        defer { if let result { hick_editor_markdown_tables_close(result) } }
+        var length = 0
+        let pairs: [[Int]]
+        if let result, let bytes = hick_editor_markdown_tables_data(result, &length) {
+            pairs = (try? JSONDecoder().decode([[Int]].self, from: Data(bytes: bytes, count: length))) ?? []
+        } else {
+            pairs = []
+        }
+        var paragraphs: [Range<Int>] = []
+        var prefixes: [Int: Int] = [:]
+        for pair in pairs where pair.count == 2 {
+            let line = pair[0]
+            prefixes[line] = pair[1]
+            if let last = paragraphs.last, last.upperBound == line {
+                paragraphs[paragraphs.count - 1] = last.lowerBound..<(line + 1)
+            } else {
+                paragraphs.append((line - 1)..<(line + 1))
+            }
+        }
+        self.paragraphs = paragraphs
+        self.prefixes = prefixes
+    }
+}
+
 public struct EditorProseIndex: Sendable {
     fileprivate static let wrapUnitLimit = 8192
     private static let paragraphLineLimit = 64
@@ -3748,8 +3784,9 @@ public struct EditorProseIndex: Sendable {
     fileprivate let paragraphs: [(authored: Range<Int>, groups: Range<Int>)]
     private let groups: [Range<Int>]
     fileprivate let ordered: Bool
+    fileprivate let prefixes: [Int: Int]
 
-    public init?(source: RustEditorSnapshot, paragraphs: [Range<Int>]) {
+    public init?(source: RustEditorSnapshot, paragraphs: [Range<Int>], prefixes: [Int: Int] = [:]) {
         var entries: [(Range<Int>, Range<Int>)] = []
         var groups: [Range<Int>] = []
         var ordered = true
@@ -3773,6 +3810,7 @@ public struct EditorProseIndex: Sendable {
         self.paragraphs = entries
         self.groups = groups
         self.ordered = ordered
+        self.prefixes = prefixes
     }
 
     fileprivate func group(at line: Int, excluding occupied: IndexSet) -> Range<Int>? {
@@ -3915,7 +3953,7 @@ private final class EditorPresentation {
     let codeLines: IndexSet
     private var recentCodeRegion: CodeWrapRegion?
     private var recentCodeScope: (region: CodeWrapRegion, scope: CodeWrapScope?)?
-    private let proseIndex: EditorProseIndex
+    fileprivate let proseIndex: EditorProseIndex
     private let occupied: IndexSet
     private let fallbackParagraphGroups: [Range<Int>]?
     private let paragraphInlineLines: Set<Int>
@@ -4006,7 +4044,7 @@ private final class EditorPresentation {
     // revision. Retain only spans with unchanged bytes and whole-row bounds.
     func rebased(after edits: [EditorReplacement], onto source: RustEditorSnapshot,
                  rowHeight: CGFloat, selection: NSRange,
-                 visibleProse: [Range<Int>] = []) -> EditorPresentation? {
+                 visibleProse: [Range<Int>] = [], visiblePrefixes: [Int: Int] = [:]) -> EditorPresentation? {
         func map(_ range: Range<Int>) -> Range<Int>? {
             var delta = 0
             for edit in edits {
@@ -4045,8 +4083,13 @@ private final class EditorPresentation {
         for line in codeLines { if let mapped = rows(line..<(line + 1)) { code.insert(integersIn: mapped) } }
         let paragraphs = Array(Set(proseIndex.paragraphs.compactMap { rows($0.authored) } + visibleProse))
             .sorted { $0.lowerBound < $1.lowerBound }
+        var prefixes: [Int: Int] = [:]
+        for (line, length) in proseIndex.prefixes where length > 0 {
+            if let mapped = rows(line..<(line + 1)) { prefixes[mapped.lowerBound] = length }
+        }
+        prefixes.merge(visiblePrefixes) { _, fresh in fresh }
         guard let styles = styles.retaining(in: source, map: map),
-              let prose = EditorProseIndex(source: source, paragraphs: paragraphs) else { return nil }
+              let prose = EditorProseIndex(source: source, paragraphs: paragraphs, prefixes: prefixes) else { return nil }
         return EditorPresentation(rowHeight: rowHeight, blocks: blocks, styles: styles, palette: palette,
                                   inlineViews: inline, codeLines: code, proseIndex: prose)
     }
@@ -5443,7 +5486,7 @@ mounted text window. Mark changes keep editing and selection in place.
             return view
         }.filter { displayedRange.lowerBound <= $0.range.lowerBound && $0.range.upperBound <= displayedRange.upperBound }
         let (replacements, positions) = projectText(styled, sourceText: text, sourceStart: range.lowerBound,
-                                                    foldEndings: fragment != nil, views: views,
+                                                    foldEndings: fragment != nil, source: source, draft: draft, views: views,
                                                     selection: draft == nil ? sourceSelection : nil, measuring: false)
         let line = CTLineCreateWithAttributedString(styled)
         let frames = positions.map { view, start, end in
@@ -7329,37 +7372,32 @@ viewport or adding entries to the visible fragment cache.
     // after the asynchronous markup scan. Only the touched paragraph needs
     // local classification; unrelated paragraphs translate by the line delta.
     private func visibleProseAfterEdit(_ range: Range<Int>, in base: RustEditorSnapshot,
-                                       removed: String, inserted: String) -> [Range<Int>] {
-        guard wrapsSourceLines, !wrappedParagraphEnds.isEmpty else { return [] }
+                                       removed: String, inserted: String) -> (paragraphs: [Range<Int>], prefixes: [Int: Int]) {
+        guard wrapsSourceLines, !wrappedParagraphEnds.isEmpty else { return ([], [:]) }
         let delta = inserted.utf16.filter { $0 == 10 }.count - removed.utf16.filter { $0 == 10 }.count
+        let previousPrefixes = (presentation?.proseIndex ?? provisionalProse)?.prefixes ?? [:]
         var retained: [Range<Int>] = []
+        var prefixes: [Int: Int] = [:]
+        func retain(_ lines: Range<Int>, shifting shift: Int) {
+            retained.append((lines.lowerBound + shift)..<(lines.upperBound + shift))
+            for line in lines.dropFirst() {
+                prefixes[line + shift] = previousPrefixes[line]
+            }
+        }
         for first in wrappedParagraphEnds.keys.sorted() {
             guard let end = wrappedParagraphEnds[first], end - first > 1,
                   let head = base.line(first), let tail = base.line(end - 1) else { continue }
             let span = head.lowerBound..<tail.upperBound
-            if span.upperBound <= range.lowerBound { retained.append(first..<end); continue }
-            if range.upperBound < span.lowerBound { retained.append((first + delta)..<(end + delta)); continue }
+            if span.upperBound <= range.lowerBound { retain(first..<end, shifting: 0); continue }
+            if range.upperBound < span.lowerBound { retain(first..<end, shifting: delta); continue }
             guard span.lowerBound <= range.lowerBound, range.upperBound < span.upperBound,
                   let original = base.string(in: span), original.utf16.count + inserted.utf16.count <= 8192 else { continue }
             let fresh = (original as NSString).replacingCharacters(in: NSRange(location: range.lowerBound - span.lowerBound, length: range.count), with: inserted)
-            var start: Int? = nil
-            func flush(_ line: Int) {
-                if let start, line - start > 1 { retained.append(start..<line) }
-                start = nil
-            }
-            let rows = fresh.components(separatedBy: "\n")
-            for (index, raw) in rows.enumerated() {
-                let row = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
-                let line = first + index
-                let trimmed = row.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty || row.range(of: #"^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})"#, options: .regularExpression) != nil ||
-                    row.contains("|") || row.contains("<") || row.hasSuffix("  ") || row.hasSuffix("\\") {
-                    flush(line)
-                } else if start == nil { start = line }
-            }
-            flush(first + rows.count)
+            let prose = EditorMarkdownProse(fresh)
+            retained += prose.paragraphs.map { (first + $0.lowerBound)..<(first + $0.upperBound) }
+            for (line, length) in prose.prefixes { prefixes[first + line] = length }
         }
-        return retained
+        return (retained, prefixes)
     }
 
     private func applyEdit(_ range: Range<Int>, in base: RustEditorSnapshot,
@@ -7378,7 +7416,8 @@ viewport or adding entries to the visible fragment cache.
         discardComposition()
         let previousSelection = undoSelection ?? sourceSelection
         let current = document.snapshot()
-        provisionalProse = retainedProse.isEmpty ? nil : EditorProseIndex(source: current, paragraphs: retainedProse)
+        provisionalProse = retainedProse.paragraphs.isEmpty ? nil : EditorProseIndex(
+            source: current, paragraphs: retainedProse.paragraphs, prefixes: retainedProse.prefixes)
         let inserted = range.lowerBound..<(range.lowerBound + text.utf16.count)
         if !usesReplicaUndo {
             undoManager?.registerUndo(withTarget: self) { view in
@@ -7393,7 +7432,8 @@ viewport or adding entries to the visible fragment cache.
         if let presentation {
             self.presentation = presentation.rebased(after: [EditorReplacement(range: range, text: text)],
                                                       onto: current, rowHeight: rowHeight, selection: nextSelection,
-                                                      visibleProse: retainedProse)
+                                                      visibleProse: retainedProse.paragraphs,
+                                                      visiblePrefixes: retainedProse.prefixes)
         }
         foreground = nil
         resizeDocument()
@@ -7557,14 +7597,30 @@ viewport or adding entries to the visible fragment cache.
     }
 
     private func projectText(_ styled: NSMutableAttributedString, sourceText: String, sourceStart: Int,
-                             foldEndings: Bool, views: [EditorInlineView], selection: NSRange?, measuring: Bool)
+                             foldEndings: Bool, source: RustEditorSnapshot, draft: MarkedComposition?,
+                             views: [EditorInlineView], selection: NSRange?, measuring: Bool)
         -> ([(source: Range<Int>, display: Int)], [(EditorInlineView, Int, Int)]) {
         var endings: [Range<Int>] = []
         if foldEndings {
+            let prefixes = (presentation?.proseIndex ?? provisionalProse)?.prefixes ?? [:]
             var offset = 0
             for character in sourceText {
                 let end = offset + character.utf16.count
-                if character == "\r\n" || character == "\n" || character == "\r" { endings.append(offset..<end) }
+                if character == "\r\n" || character == "\n" || character == "\r" {
+                    let line = source.line(at: sourceStart + end)
+                    let prefix = line.flatMap { line -> Int? in
+                        if let draft {
+                            guard let original = draft.sourceLines(forPreviewLine: line).first,
+                                  let range = draft.base.line(original),
+                                  let length = prefixes[original], length > 0,
+                                  draft.previewRange(forUnedited: range.lowerBound..<(range.lowerBound + length))?.lowerBound
+                                    == sourceStart + end else { return nil }
+                            return length
+                        }
+                        return prefixes[line]
+                    } ?? 0
+                    endings.append(offset..<min(styled.length, end + prefix))
+                }
                 offset = end
             }
         }
@@ -7657,7 +7713,8 @@ viewport or adding entries to the visible fragment cache.
             let end = first.lowerBound + styled.length
             let nearby = views.filter { $0.range.upperBound <= end }
             let (replacements, _) = projectText(styled, sourceText: authored, sourceStart: first.lowerBound,
-                                                foldEndings: true, views: nearby, selection: selection, measuring: true)
+                                                foldEndings: true, source: source, draft: draft,
+                                                views: nearby, selection: selection, measuring: true)
             let projection = ShapedEditorLine(line: CTLineCreateWithAttributedString(styled), xOrigin: 0,
                                               sourceStart: first.lowerBound, sourceLength: authored.utf16.count,
                                               replacements: replacements, inlineFrames: [])

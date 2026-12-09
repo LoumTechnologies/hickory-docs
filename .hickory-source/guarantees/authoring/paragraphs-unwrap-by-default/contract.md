@@ -5,8 +5,11 @@ For: Authors editing executable documents and the files those documents produce.
 
 In the default editable or read-only Document view, Markdown soft breaks are
 projected as spaces without modifying authored source. The display wraps the
-whole paragraph at the reading measure; blank lines and explicit hard breaks
-stay distinct. An explicit **Unwrap Markdown paragraphs** preference can still
+whole paragraph at the reading measure. The same rule applies inside list items,
+including ordered, nested and task items, and blockquotes. A continuation's
+indentation and repeated quote markers are part of the display join. Setext
+heading text can flow while its underline stays on its own line. Blank
+paragraphs and explicit hard breaks stay distinct. An explicit **Unwrap Markdown paragraphs** preference can still
 request an undoable source edit when opening, synchronizing or pasting.
 
 The December 3 maintainer request changes the earlier default: display reflow
@@ -29,6 +32,12 @@ lifecycle behavior. Source/output `check` and ownership `audit` passed. This is
 focused automated evidence; broad regressions and human visual acceptance have
 not been run for this extension.
 
+
+Focused verification (2026-12-08) passed the Rust Markdown container test, two
+mounted macOS workspace tests and 23 browser editor tests. The mounted test
+measured a one-space quote join and edited the continuation using its authored
+offset. Browser tests checked the rendered lines in read-only and editable
+views. Source reconstruction and the ownership audit passed.
 
 ## Read the retained requirement detail
 

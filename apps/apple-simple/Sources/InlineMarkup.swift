@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS) && canImport(HickoryRustEditor)
+import HickoryRustEditor
+#endif
 // Diagram links are paths relative to the document, bounded by the workspace root.
 func diagramFilePath(_ href: String, relativeTo source: String) -> String? {
     guard !href.isEmpty, !href.contains(":"), !href.hasPrefix("/"), !href.contains("\\"), !href.contains("\n") else { return nil }
@@ -68,13 +71,6 @@ extension InlineSnapshot {
         let activeRows = Set(active.map { $0.range.location })
         let activeQuotes = Set(active.compactMap(\.quoteStart))
         var glyphs: [Int: UInt16] = [:]
-        // TextKit's control-character delegate turns a classified prose newline
-        // into whitespace without replacing the stored source character.
-        for paragraph in proseParagraphs {
-            for line in paragraph.dropFirst() where line < lineStarts.count {
-                glyphs[lineStarts[line] - 1] = 32
-            }
-        }
         for line in blockLines where !activeRows.contains(line.range.location) {
             if let quote = line.quoteStart, activeQuotes.contains(quote) { continue }
             for marker in line.markers {
@@ -83,6 +79,15 @@ extension InlineSnapshot {
                     // A zero entry suppresses a glyph without moving any source offset.
                     glyphs[marker.range.location + index] = index < label.count ? label[index] : 0
                 }
+            }
+        }
+        // A joined continuation contributes one display space. Its quote
+        // marker and indentation are still in the source for selection and copy.
+        for paragraph in proseParagraphs {
+            for line in paragraph.dropFirst() where line < lineStarts.count {
+                let start = lineStarts[line]
+                glyphs[start - 1] = 32
+                for offset in start..<(start + (prosePrefixes[line] ?? 0)) { glyphs[offset] = 0 }
             }
         }
         return glyphs
@@ -108,7 +113,7 @@ extension InlineSnapshot {
     }
 }
 
-struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var syntaxCache = InlineSyntaxCache() }
+struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var prosePrefixes: [Int: Int] = [:]; var syntaxCache = InlineSyntaxCache() }
 
 let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] != "0"
 // Tables are presentation ranges over the original source, never replacement text.
@@ -737,6 +742,16 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         result.marks = marks
         return result
     }
+    #if os(macOS) && canImport(HickoryRustEditor)
+    if rustParagraphWrappingEnabled {
+        let prose = EditorMarkdownProse(source)
+        result.proseParagraphs = prose.paragraphs
+        result.prosePrefixes = prose.prefixes
+    }
+    let scanOrdinaryProse = false
+    #else
+    let scanOrdinaryProse = rustParagraphWrappingEnabled
+    #endif
     let document = source as NSString
     let rows = source.components(separatedBy: "\n")
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
@@ -777,7 +792,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         let bytes = row.utf8
         var proseLine = false
         defer {
-            if rustParagraphWrappingEnabled {
+            if scanOrdinaryProse {
                 if trimmed.isEmpty { finishProse(line) }
                 else { ordinaryProse = ordinaryProse && proseLine }
             }
@@ -905,7 +920,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         // Admit whole blank-delimited, top-level prose runs. A heading,
         // container, list, hard break or other structural row leaves its
         // entire run on authored-line layout. Fences and payloads exit above.
-        if rustParagraphWrappingEnabled {
+        if scanOrdinaryProse {
             proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isWhitespace == false
                 && heading.firstMatch(in: row, range: all) == nil && quoteMarker.firstMatch(in: row, range: all) == nil
                 && listMarker.firstMatch(in: row, range: all) == nil && ruleMarker.firstMatch(in: row, range: all) == nil
@@ -914,7 +929,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 && !row.contains("|") && !row.contains("<") && !isSeparator && !nextSeparator && !table
         }
     }
-    if rustParagraphWrappingEnabled { finishProse(rows.count) }
+    if scanOrdinaryProse { finishProse(rows.count) }
     guard !Task.isCancelled else { return InlineSnapshot(source: source) }
     var cache = syntaxCache
     let syntax = inlineSyntaxMarks(source, path: path, rows: rows, cache: &cache) { result.codeLines.insert($0) }

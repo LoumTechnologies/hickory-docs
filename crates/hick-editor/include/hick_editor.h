@@ -179,6 +179,9 @@ typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;
 HickEditorMarkdownTables *hick_editor_markdown_tables(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_blocks(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_rich(const HickEditorSnapshot *source);
+/* Prose joins as JSON [following line, ASCII prefix length] pairs. Uses the
+ * same data and close functions as the other Markdown JSON entry points. */
+HickEditorMarkdownTables *hick_editor_markdown_prose(const uint8_t *data, size_t len);
 /* Bounded opening preview. Provisional cells carry no write ranges. */
 HickEditorMarkdownTables *hick_editor_markdown_opening(const HickEditorSnapshot *source,
                                                        bool equations, bool inline_math);

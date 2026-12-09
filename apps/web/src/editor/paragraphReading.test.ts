@@ -2,6 +2,7 @@ import { it, expect } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { paragraphReading } from "./paragraphReading";
+import { markdownStyling } from "./markdownStyling";
 import { loadHickLang } from "./hickLang";
 
 it("joins prose visually without changing code, explicit breaks or document offsets", async () => {
@@ -23,5 +24,21 @@ it("joins prose visually without changing code, explicit breaks or document offs
     }
     expect(changed).toEqual([[13, 14]]);
     expect(view.state.doc.toString()).toBe("New paragraph\ncontinues.\n\nSeparate.");
+  } finally { view.destroy(); }
+});
+
+it.each([true, false])("renders list and quote continuations inline (readOnly=%s)", async (readOnly) => {
+  await loadHickLang();
+  const source = "- First item\n  with more text\n- Next item\n\n> A quote\n> with more prose\n>\n> Another paragraph";
+  const view = new EditorView({ state: EditorState.create({
+    doc: source,
+    extensions: [EditorState.readOnly.of(readOnly), readOnly ? paragraphReading() : markdownStyling()],
+  }) });
+  try {
+    const lines = [...view.contentDOM.querySelectorAll(".cm-line")].map(line => line.textContent);
+    expect(lines).toContainEqual(expect.stringContaining("First item with more text"));
+    expect(lines).toContainEqual(expect.stringContaining("A quote with more prose"));
+    expect(lines).toContainEqual(expect.stringContaining("Another paragraph"));
+    expect(view.state.doc.toString()).toBe(source);
   } finally { view.destroy(); }
 });

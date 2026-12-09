@@ -2552,7 +2552,15 @@ fn run(name: &str, text: &str) {
 }
 </editor:copy>
 
-## Find Markdown tables in a retained revision
+## Identify prose joins and Markdown tables in a retained revision
+
+The Markdown parser reports soft breaks even inside tight list items, where
+it emits no paragraph wrapper. Use the next inline event's source span to
+find the end of continuation indentation and quote markers. Return the
+following line and its ASCII prefix length so the host can replace the full
+join with one display space while keeping source coordinates. Mask Hickory
+tags and verbatim bodies at their original byte lengths before parsing.
+
 
 Parse Markdown on the worker using the same Markdown library used by Hickory's
 renderer. Interpret table and cell offsets against the original bytes and emit
@@ -2600,6 +2608,85 @@ mod markdown {
     struct Table {
         span: Range<usize>,
         rows: Vec<Vec<Value>>,
+    }
+
+    // Tight list items do not emit Paragraph tags. The soft-break events
+    // themselves identify the safe joins in all Markdown prose containers.
+    fn prose_joins(source: &str) -> Vec<(usize, usize)> {
+        if !source.contains('\n') {
+            return Vec::new();
+        }
+        let masked = if source.contains('<') && source.contains(':') {
+            let structure = hick_lang::structure::structure(source);
+            let mut bytes = source.as_bytes().to_vec();
+            let tags = structure.tags.into_iter().map(|tag| tag.from..tag.to);
+            let payloads = structure.blocks.into_iter().filter_map(|block| {
+                (!matches!(block.name.as_str(),
+                    "doc" | "when" | "session" | "user" | "assistant" | "observation"))
+                    .then_some(block.from..block.to)
+            });
+            for range in tags.chain(payloads) {
+                for byte in &mut bytes[range] {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
+                }
+            }
+            Cow::Owned(String::from_utf8(bytes).expect("masked complete UTF-8 ranges"))
+        } else {
+            Cow::Borrowed(source)
+        };
+        let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_MATH;
+        let mut pending = None;
+        let mut link_depth = 0;
+        let mut joins = Vec::new();
+        for (event, span) in Parser::new_ext(&masked, options).into_offset_iter() {
+            if let Some(next_line) = pending {
+                if span.start >= next_line && !matches!(event, Event::End(_)) {
+                    let skipped = &source[next_line..span.start];
+                    // Escaped punctuation starts its text event after the
+                    // backslash. Leave that byte visible with the punctuation.
+                    let prefix = skipped.strip_suffix('\\').unwrap_or(skipped);
+                    if prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'>')) {
+                        joins.push((next_line, prefix.len()));
+                    }
+                    pending = None;
+                }
+            }
+            match event {
+                Event::SoftBreak if link_depth == 0 && source.as_bytes()[span.end - 1] == b'\n' => {
+                    pending = Some(span.end);
+                }
+                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => link_depth += 1,
+                Event::End(TagEnd::Link | TagEnd::Image) => link_depth -= 1,
+                _ => {}
+            }
+        }
+        joins
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_prose(data: *const u8, len: usize) -> *mut Vec<u8> {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller lends len readable bytes for this call.
+        let Ok(source) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(data, len) }) else {
+            return std::ptr::null_mut();
+        };
+        let mut joins = prose_joins(source).into_iter().peekable();
+        let mut offset = 0;
+        let mut lines = Vec::new();
+        for (line, row) in source.split_inclusive('\n').enumerate() {
+            offset += row.len();
+            if joins.peek().is_some_and(|&(start, _)| start == offset) {
+                let (_, prefix) = joins.next().unwrap();
+                lines.push((line + 1, prefix));
+            }
+        }
+        Box::into_raw(Box::new(serde_json::to_vec(&lines).unwrap()))
     }
 
     fn literal_cell(text: &str) -> bool {
@@ -3197,6 +3284,33 @@ mod markdown {
     mod tests {
         use super::*;
         use crate::Buffer;
+
+        #[test]
+        fn prose_joins_follow_markdown_containers_and_preserve_boundaries() {
+            let source = concat!(
+                "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\r\n",
+                "- 😀 list item\r\n  with continuation\r\n- sibling\r\n",
+                "  - nested\r\n    with nesting\r\n\r\n",
+                "> quote\r\n> with quote text\r\n>\r\n",
+                "> > deep quote\r\n> > with deep text\r\n>\r\n",
+                "> 1. [x] quoted task\r\n>    with task text\r\n",
+                "> 2. hard break  \r\n>    still separate\r\n\r\n",
+                "Title over\r\ntwo lines\r\n===\r\n\r\n",
+                "> ```\r\n> code line\r\n> code continuation\r\n> ```\r\n\r\n",
+                "<h:file path=\"payload.md\">\r\n- literal\r\n  bytes\r\n</h:file>\r\n",
+                "- escaped start\r\n  \\> literal\r\n\r\n",
+                "</h:doc>\r\n",
+            );
+            let joined: Vec<_> = prose_joins(source)
+                .into_iter()
+                .map(|(at, prefix)| (&source[at..at + prefix], source[at + prefix..].lines().next().unwrap()))
+                .collect();
+            assert_eq!(joined, [
+                ("  ", "with continuation"), ("    ", "with nesting"), ("> ", "with quote text"),
+                ("> > ", "with deep text"), (">    ", "with task text"), ("", "two lines"),
+                ("  ", "\\> literal"),
+            ]);
+        }
 
         #[test]
         fn opening_preview_is_bounded_and_withholds_cell_write_ranges() {

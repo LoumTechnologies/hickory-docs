@@ -4282,7 +4282,8 @@ private struct RustMarkupProjection: Sendable {
             return $0.range.lowerBound < $1.range.lowerBound
         }
         guard !Task.isCancelled, let styles = EditorStyleIndex(source: source, spans: spans),
-              let proseIndex = EditorProseIndex(source: source, paragraphs: markup.proseParagraphs) else { return nil }
+              let proseIndex = EditorProseIndex(source: source, paragraphs: markup.proseParagraphs,
+                                               prefixes: markup.prosePrefixes) else { return nil }
 
         var blocks: [Block] = inlineTables(markup).compactMap { table in
             checkedRange(table.range).map { Block(lines: rows(for: $0), content: .table(table)) }

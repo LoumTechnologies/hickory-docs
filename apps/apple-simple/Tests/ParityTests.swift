@@ -2769,6 +2769,55 @@ extension ParityTests {
         XCTAssertFalse(buffer.inlineMarkup.proseParagraphs.contains { $0.contains(1) })
     }
 
+    @MainActor func testMountedRustWorkspaceReflowsMarkdownContainers() async throws {
+        guard RustWorkspaceEditor.isEnabled, rustParagraphWrappingEnabled else {
+            throw XCTSkip("Enable the macOS Rust paragraph wrapper.")
+        }
+        _ = NSApplication.shared
+        let rows = [
+            "- List start", "  List continuation", "- Sibling",
+            "  - Nested start", "    Nested continuation", "",
+            "> Quote start", "> Quote continuation", ">", "> > Inner start", "> > Inner continuation", "",
+            "> 1. [x] Task start", ">    Task continuation", "> 2. Hard break  ", ">    Separate line", "",
+            "Heading start", "Heading continuation", "===", ""
+        ]
+        let source = rows.joined(separator: "\r\n")
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 500, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while editor.visibleSourceRows().contains(where: { $0.line == 13 }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let expected = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20]
+        XCTAssertEqual(editor.visibleSourceRows().map(\.line), expected)
+        let original = source as NSString
+        func caret(_ offset: Int) -> NSRect {
+            editor.firstRect(forCharacterRange: NSRange(location: offset, length: 0), actualRange: nil)
+        }
+        let prior = NSMaxRange(original.range(of: "Quote start"))
+        let continuation = original.range(of: "Quote continuation").location
+        XCTAssertEqual(caret(prior).minY, caret(continuation).minY, accuracy: 0.5)
+        XCTAssertEqual(caret(continuation).minX - caret(prior).minX,
+                       caret(prior).minX - caret(prior - 1).minX, accuracy: 1)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+
+        XCTAssertTrue(editor.setSelection(NSRange(location: continuation, length: 0)))
+        editor.insertText("X")
+        XCTAssertTrue(exactUTF8(buffer.text, original.replacingCharacters(
+            in: NSRange(location: continuation, length: 0), with: "X")))
+        XCTAssertEqual(caret(prior).minY, caret(continuation).minY, accuracy: 0.5)
+        XCTAssertEqual(buffer.selection.location, continuation + 1)
+    }
+
     @MainActor func testMountedRustWorkspaceWrapsAndEditsContinuation() async throws {
         guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
         _ = NSApplication.shared
