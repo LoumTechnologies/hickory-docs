@@ -2043,6 +2043,23 @@ final class ParityTests: XCTestCase {
             XCTAssertLessThanOrEqual(preview.frame.maxX, editor.text.bounds.width + 1, "Wrapped math stays within the editor")
         }
         window.setContentSize(NSSize(width: 600, height: 400)); editor.measureDebugLines()
+        // The first layout after double-click must already have the measured block.
+        let displayEquation = equations[2]
+        XCTAssertTrue(buffer.toggleEquationSource(displayEquation.id, in: source))
+        XCTAssertNil(host(displayEquation))
+        let sourceStyle = editor.text.textStorage?.attribute(.paragraphStyle, at: displayEquation.range.location, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(sourceStyle?.alignment, .center)
+        let blockSourceRect = rect(displayEquation.range.location + 1)
+        let blockClick = editor.text.convert(CGPoint(x: blockSourceRect.midX, y: blockSourceRect.midY), to: nil)
+        let blockEvent = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: blockClick, modifierFlags: [],
+                                                          timestamp: 0, windowNumber: window.windowNumber,
+                                                          context: nil, eventNumber: 1, clickCount: 2, pressure: 1))
+        editor.text.mouseDown(with: blockEvent)
+        XCTAssertNil(buffer.sourceTable)
+        let restoredBlock = try XCTUnwrap(host(displayEquation))
+        XCTAssertTrue(restoredBlock === block, "Returning to the preview must reuse its measured host synchronously")
+        XCTAssertEqual(editor.text.string, source)
+        XCTAssertEqual(editor.text.selectedRange(), NSRange(location: 3, length: 0))
         // Source reveal is presentation only; restore the same measured inline row.
         XCTAssertFalse(buffer.toggleEquationSource(equations[0].id, in: source + "old"))
         XCTAssertTrue(buffer.toggleEquationSource(equations[0].id, in: source))

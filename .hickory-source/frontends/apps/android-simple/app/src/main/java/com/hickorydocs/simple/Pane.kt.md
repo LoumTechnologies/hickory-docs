@@ -1441,11 +1441,17 @@ private data class AndroidSymbolDocumentationRequest(
             equation.from to (content to counts.merge(content, 1, Int::plus))
         }
     }
-    val previews = equations.filter { equation ->
-        equation.from != buffer.exposedEquation && folds.none { it.from < equation.renderedTo && it.to > equation.renderedFrom }
+    val availableEquations = equations.filter { equation ->
+        folds.none { it.from < equation.renderedTo && it.to > equation.renderedFrom }
     }
+    val exposedEquation = buffer.exposedEquation
+    val previews = availableEquations.filter { it.from != exposedEquation }
     val readyMath = remember(buffer) { mutableStateMapOf<Pair<Pair<String, Boolean>, Int?>, Boolean>() }
-    val renderedEquations = previews.filter { readyMath[equationKeys.getValue(it.from)] == true }
+    // Use one readiness snapshot for both the source alignment and the replacements
+    // so a WebView callback cannot update one without the other.
+    val (renderedEquations, sourceEquations) = availableEquations.partition {
+        it.from != exposedEquation && readyMath[equationKeys.getValue(it.from)] == true
+    }
     val hiddenRanges = editorReplacements(folds, tables, diagrams = diagrams, renderedEquations = renderedEquations)
     val outputs = buffer.recordedOutputPlacements() +
         buffer.terminalOutput.takeIf { buffer.terminalOutputRevision == buffer.sourceRevision }.orEmpty()
@@ -1936,10 +1942,10 @@ private data class AndroidSymbolDocumentationRequest(
                             }
                         }
                     }
-                    val exposed = equations.firstOrNull { it.from == buffer.exposedEquation && it.displayBlock }
-                    if (exposed != null) {
-                        val from = source.lastIndexOf('\n', exposed.renderedFrom - 1) + 1
-                        val to = source.indexOf('\n', exposed.renderedTo).let { if (it < 0) source.length else it + 1 }
+                    for (equation in sourceEquations) {
+                        if (!equation.displayBlock) continue
+                        val from = source.lastIndexOf('\n', equation.renderedFrom - 1) + 1
+                        val to = source.indexOf('\n', equation.renderedTo).let { if (it < 0) source.length else it + 1 }
                         val displayFrom = editorDisplayOffset(from, replacements)
                         val displayTo = editorDisplayOffset(to, replacements)
                         if (displayTo > displayFrom) addStyle(androidx.compose.ui.text.ParagraphStyle(textAlign = androidx.compose.ui.text.style.TextAlign.Center), displayFrom, displayTo)

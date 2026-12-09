@@ -2049,6 +2049,7 @@ textarea:focus {
   display: block;
   overflow-x: auto;
   padding: 0.15rem 0;
+  text-align: center; /* Keep the source fallback aligned with the typeset block. */
 }
 /* The engine failed to LOAD (not "the LaTeX is wrong" — KaTeX draws what it
    understood for that). The source stays visible, marked as untypeset. */

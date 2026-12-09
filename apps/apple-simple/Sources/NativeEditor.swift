@@ -2736,17 +2736,17 @@ private struct EquationLayout: Equatable {
         if rows != buffer.visibleDebugLines { buffer.visibleDebugLines = rows }
     }
 
-    // Until WebKit has measured a formula, keep its actual source readable.
-    // Replace presentation glyphs only; the backing storage and undo never change.
+    // Keep the measured WebKit view mounted when source is exposed, so returning
+    // to the same formula can swap the layout and preview in one update. When a
+    // changed formula needs measuring, leave the visible source centered.
     private var centeredMath = NSRange(location: 0, length: 0)
     private func presentMath() {
         let source = text.string, storage = text.textStorage!
         let style = text.typingAttributes[.paragraphStyle] as? NSParagraphStyle ?? .default
-        buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style)
         let manager = text.layoutManager!, container = text.textContainer!
         let previous = folding.equations
         let equations = tableSnapshot.equations.filter { equation in
-            equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
+            NSMaxRange(equation.renderedRange) <= storage.length &&
                 !folding.hides(equation.renderedRange)
         }
         let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
@@ -2770,7 +2770,7 @@ private struct EquationLayout: Equatable {
             let request = UUID(); mathRequests[equation.id] = request
             let preview = AnyView(NativeMathView(source: equation.body, inline: !equation.displayBlock, onSize: { [weak self] size in
                 guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
-                      exactUTF8(self.mathSource, self.buffer.text), self.buffer.sourceTable != id else { return }
+                      exactUTF8(self.mathSource, self.buffer.text) else { return }
                 if self.mathMeasurements[id] != size {
                     self.mathMeasurements[id] = size
                     self.measureDebugLines()
@@ -2799,10 +2799,12 @@ private struct EquationLayout: Equatable {
         }
         let width = max(1, container.size.width - container.lineFragmentPadding * 2 - 1)
         let layouts = equations.compactMap { equation -> EquationLayout? in
-            guard let natural = mathMeasurements[equation.id] else { return nil }
+            guard equation.id != buffer.sourceTable, let natural = mathMeasurements[equation.id] else { return nil }
             let scale = min(1, width / natural.width, (equation.displayBlock ? 240 : 120) / natural.height)
             return EquationLayout(range: equation.renderedRange, size: CGSize(width: equation.displayBlock ? width : ceil(natural.width * scale), height: ceil(natural.height * scale)))
         }
+        buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style,
+                                    equations: equations, measured: mathMeasurements)
         if previous != layouts {
             folding.equations = layouts
             for item in previous {
@@ -2817,7 +2819,11 @@ private struct EquationLayout: Equatable {
         for layout in layouts { storage.addAttribute(.foregroundColor, value: NSColor.clear, range: layout.range) }
         let origin = text.textContainerOrigin
         for equation in equations {
-            guard let host = mathViews[equation.id], let layout = layouts.first(where: { $0.range == equation.renderedRange }) else { continue }
+            guard let host = mathViews[equation.id] else { continue }
+            guard let layout = layouts.first(where: { $0.range == equation.renderedRange }) else {
+                host.alphaValue = 0
+                continue
+            }
             manager.ensureLayout(forCharacterRange: layout.range)
             let glyph = manager.glyphIndexForCharacter(at: layout.range.location)
             let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil), position = manager.location(forGlyphAt: glyph)
@@ -3764,17 +3770,17 @@ import UIKit
         if rows != buffer.visibleDebugLines { buffer.visibleDebugLines = rows }
     }
 
-    // Until WebKit has measured a formula, keep its actual source readable.
-    // Replace presentation glyphs only; the backing storage and undo never change.
+    // Keep the measured WebKit view mounted when source is exposed, so returning
+    // to the same formula can swap the layout and preview in one update. When a
+    // changed formula needs measuring, leave the visible source centered.
     private var centeredMath = NSRange(location: 0, length: 0)
     private func presentMath() {
         let source = text.text ?? "", storage = text.textStorage
         let style = text.typingAttributes[.paragraphStyle] as? NSParagraphStyle ?? .default
-        buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style)
         let manager = text.layoutManager, container = text.textContainer
         let previous = folding.equations
         let equations = tableSnapshot.equations.filter { equation in
-            equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
+            NSMaxRange(equation.renderedRange) <= storage.length &&
                 !folding.hides(equation.renderedRange)
         }
         let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
@@ -3798,7 +3804,7 @@ import UIKit
             let request = UUID(); mathRequests[equation.id] = request
             let preview = AnyView(NativeMathView(source: equation.body, inline: !equation.displayBlock, onSize: { [weak self] size in
                 guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
-                      exactUTF8(self.mathSource, self.buffer.text), self.buffer.sourceTable != id else { return }
+                      exactUTF8(self.mathSource, self.buffer.text) else { return }
                 if self.mathMeasurements[id] != size {
                     self.mathMeasurements[id] = size
                     self.measureDebugLines()
@@ -3827,10 +3833,12 @@ import UIKit
         }
         let width = max(1, container.size.width - container.lineFragmentPadding * 2 - 1)
         let layouts = equations.compactMap { equation -> EquationLayout? in
-            guard let natural = mathMeasurements[equation.id] else { return nil }
+            guard equation.id != buffer.sourceTable, let natural = mathMeasurements[equation.id] else { return nil }
             let scale = min(1, width / natural.width, (equation.displayBlock ? 240 : 120) / natural.height)
             return EquationLayout(range: equation.renderedRange, size: CGSize(width: equation.displayBlock ? width : ceil(natural.width * scale), height: ceil(natural.height * scale)))
         }
+        buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style,
+                                    equations: equations, measured: mathMeasurements)
         if previous != layouts {
             folding.equations = layouts
             for item in previous {
@@ -3845,7 +3853,11 @@ import UIKit
         for layout in layouts { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: layout.range) }
         let origin = CGPoint(x: text.textContainerInset.left, y: text.textContainerInset.top)
         for equation in equations {
-            guard let host = mathViews[equation.id], let layout = layouts.first(where: { $0.range == equation.renderedRange }) else { continue }
+            guard let host = mathViews[equation.id] else { continue }
+            guard let layout = layouts.first(where: { $0.range == equation.renderedRange }) else {
+                host.view.alpha = 0
+                continue
+            }
             manager.ensureLayout(forCharacterRange: layout.range)
             let glyph = manager.glyphIndexForCharacter(at: layout.range.location)
             let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil), position = manager.location(forGlyphAt: glyph)
@@ -4448,7 +4460,9 @@ private struct RustEquationBlock: View {
                 onSize?(size)
             })
                 .opacity(ready ? 1 : 0).allowsHitTesting(false).accessibilityHidden(!ready)
-            if !ready { Text(verbatim: raw).font(.system(size: 13, design: .monospaced)) }
+            if !ready {
+                Text(verbatim: raw).font(.system(size: 13, design: .monospaced)).multilineTextAlignment(.center)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
@@ -6602,7 +6616,8 @@ struct NativeFindPanel: View {
 // Source editing stays in TextKit. A double activation on the exposed
 // equation returns to its preview only when it hits a glyph of that equation.
 @MainActor extension DocumentBuffer {
-    func centerEquationSource(_ storage: NSTextStorage, previous: inout NSRange, baseStyle: NSParagraphStyle) {
+    func centerEquationSource(_ storage: NSTextStorage, previous: inout NSRange, baseStyle: NSParagraphStyle,
+                              equations: [InlineEquation], measured: [Int: CGSize]) {
         if sourceTable != nil && !exactUTF8(inlineMarkup.source, text) { return }
         let full = NSRange(location: 0, length: storage.length)
         let old = NSIntersectionRange(previous, full)
@@ -6610,6 +6625,11 @@ struct NativeFindPanel: View {
         let range: NSRange
         if let equation, exactUTF8(inlineMarkup.source, text), NSMaxRange(equation.renderedRange) <= storage.length {
             range = (storage.string as NSString).lineRange(for: equation.renderedRange)
+        } else if old.length > 0, equations.contains(where: {
+            $0.displayBlock && measured[$0.id] == nil &&
+                (storage.string as NSString).lineRange(for: $0.renderedRange) == old
+        }) {
+            range = old
         } else { range = NSRange(location: 0, length: 0) }
         if range != previous && old.length > 0 { storage.addAttribute(.paragraphStyle, value: baseStyle, range: old) }
         previous = range
