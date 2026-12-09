@@ -162,6 +162,14 @@ impl Host<'_> {
         let name = params["name"]
             .as_str()
             .context("Tool name must be a string")?;
+        ensure!(
+            !self.review.read_only() || planning_tool(name),
+            "Read-only planning cannot call {name}"
+        );
+        if name.starts_with("mcp_") {
+            crate::engine::require_ordinary_agent_context_at(&self.config.root).await?;
+            return self.external_tools.call(name, &params["arguments"]).await;
+        }
         if name == command::NAME {
             return self.run_command(&params["arguments"]).await;
         }
@@ -764,8 +772,8 @@ impl Host<'_> {
             }
             "handoff" => {
                 ensure!(
-                    self.private.is_none(),
-                    "Private predictions have no ordinary handoff"
+                    self.private.is_none() && !self.review.read_only(),
+                    "Private predictions and read-only plans have no changeset handoff"
                 );
                 self.review.refresh().await?;
                 let artifact = self.server.agent_completion()?;
@@ -782,27 +790,32 @@ impl Host<'_> {
                 if self.private.is_some() {
                     return self.private_complete(summary).await;
                 }
-                self.review.refresh().await?;
-                self.record_ui_verifications()?;
-                // Independent byte verification, never a model assertion.
-                let artifact = self.server.agent_completion()?;
-                metadata(
-                    &self.session,
-                    "python-verified-changeset",
-                    &serde_json::to_value(&artifact)?,
-                )?;
-                metadata(
-                    &self.session,
-                    "python-completion",
-                    &json!({"actor":"harness","model_summary":summary,"model_stopped":true,"verification":"source-output-equality-only","runtime_checks":if self.ui_checks_recorded {"See separately recorded document check receipts; changeset-wide coverage is not established"} else {"No completed runtime check recorded"},"unchecked_edits":self.unchecked_edits,"assumption_coverage":"Not established"}),
-                )?;
-                // The receipt above owns verification evidence. The answer is exact
-                // document text so readers and recorded fence actions share one source.
-                self.summary = artifact
-                    .sources
-                    .get(&artifact.entry)
-                    .context("Accepted artifact entry missing")?
-                    .clone();
+                if self.review.read_only() {
+                    self.summary = summary.to_owned();
+                    metadata(&self.session, "python-plan-completion", &json!({"read_only":true}))?;
+                } else {
+                    self.review.refresh().await?;
+                    self.record_ui_verifications()?;
+                    // Independent byte verification, never a model assertion.
+                    let artifact = self.server.agent_completion()?;
+                    metadata(
+                        &self.session,
+                        "python-verified-changeset",
+                        &serde_json::to_value(&artifact)?,
+                    )?;
+                    metadata(
+                        &self.session,
+                        "python-completion",
+                        &json!({"actor":"harness","model_summary":summary,"model_stopped":true,"verification":"source-output-equality-only","runtime_checks":if self.ui_checks_recorded {"See separately recorded document check receipts; changeset-wide coverage is not established"} else {"No completed runtime check recorded"},"unchecked_edits":self.unchecked_edits,"assumption_coverage":"Not established"}),
+                    )?;
+                    // The receipt above owns verification evidence. The answer is exact
+                    // document text so readers and recorded fence actions share one source.
+                    self.summary = artifact
+                        .sources
+                        .get(&artifact.entry)
+                        .context("Accepted artifact entry missing")?
+                        .clone();
+                }
                 append(
                     &self.session,
                     SessionEvent::Assistant {

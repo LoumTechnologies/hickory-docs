@@ -1005,7 +1005,7 @@ struct NativeAgentStatus: View {
                 .popover(isPresented: $open, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Provider", selection: $session.provider) {
-                        Text("Codex subscription").tag("codex-subscription")
+                        Text("ChatGPT Subscription").tag("codex-subscription")
                         Text("Claude subscription").tag("claude-subscription")
                         Text("Grok subscription").tag("grok-subscription")
                         ForEach(apiProviders.filter { $0.configured || $0.id == session.provider }) { provider in

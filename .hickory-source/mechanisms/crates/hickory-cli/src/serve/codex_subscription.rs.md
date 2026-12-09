@@ -5,7 +5,7 @@ For maintainers tracing subscription authentication, confinement and accounting.
 
 ## Keep transport separate from agent decisions
 
-The existing Python loop still chooses Hickory actions. Codex receives only the validated message array and returns text; it never receives Hickory tools. The separate ACP harness keeps its existing permissions. We reuse its JSON-RPC implementation only for Codex-managed sign-in. No token file is opened by Hickory.
+The existing Python loop still chooses Hickory actions. Codex receives validated messages and their explicitly attached captures, then returns text; it never receives Hickory tools. The separate ACP harness keeps its existing permissions. We reuse its JSON-RPC implementation only for Codex-managed sign-in. No token file is opened by Hickory.
 
 <storycode:copy id="subscription-0a2ec44b-0">
 //! Subscription inference, not a second agent loop. Codex owns all credentials.
@@ -60,7 +60,7 @@ pub fn select_client(
 ) -> ApiResult<(Arc<dyn LlmClient>, String, String)> {
     if limit.is_some() {
         return Err(ApiError::unavailable(
-            "Subscription Codex is unavailable for private prediction inference; no fallback was attempted.",
+            "ChatGPT Subscription is unavailable for private prediction inference; no fallback was attempted.",
         ));
     }
     let mut client = Client::new(state, selection.model.as_deref())
@@ -79,7 +79,7 @@ impl Client {
     pub fn new(state: &LocalState, model: Option<&str>) -> Result<Self> {
         ensure!(
             state.private_prediction.is_none() && !crate::engine::private_policy::active()?,
-            "Subscription Codex is unavailable during private prediction; no fallback was attempted."
+            "ChatGPT Subscription is unavailable during private prediction; no fallback was attempted."
         );
         Ok(Self {
             effort: None,
@@ -90,7 +90,7 @@ impl Client {
 }
 fn binary(state: &LocalState) -> Result<std::path::PathBuf> {
     config::executable("codex", &config::directory(state))
-        .context("Install Codex CLI 0.166 or later, then retry Codex — ChatGPT subscription.")
+        .context("Install Codex CLI 0.166 or later, then retry ChatGPT Subscription.")
 }
 fn without_api_keys(cmd: &mut tokio::process::Command) {
     for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"] {
@@ -113,7 +113,7 @@ fn inference_command(
 ) -> Result<tokio::process::Command> {
     ensure!(
         cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file(),
-        "Subscription Codex inference requires a macOS workspace server with sandbox-exec. Connect to that server and retry; Hickory will not switch to API billing."
+        "ChatGPT Subscription requires a macOS workspace server with sandbox-exec. Connect to that server and retry; Hickory will not switch to API billing."
     );
     let home = std::env::var_os("HOME")
         .context("HOME is missing; restart Hickory from your user account.")?;
@@ -191,7 +191,7 @@ fn inference_command_for(
     for feature in DISABLED {
         cmd.args(["--disable", feature]);
     }
-    cmd.arg("-").current_dir(&scratch).kill_on_drop(true);
+    cmd.current_dir(&scratch).kill_on_drop(true);
     without_api_keys(&mut cmd);
     Ok(cmd)
 }
@@ -341,10 +341,38 @@ async fn collect(mut cmd: tokio::process::Command, prompt: String) -> Result<Cha
     let (_, response) = tokio::try_join!(writer, reader)?;
     ensure!(
         child.wait().await?.success(),
-        "Codex subscription request failed. Check sign-in, network and limits, or update Codex CLI. No API billing fallback was attempted."
+        "ChatGPT Subscription request failed. Check sign-in, network and limits, or update Codex CLI. No API billing fallback was attempted."
     );
     response.finish()
 }
+// Codex exec takes ordered local image arguments. Give it only bytes already
+// admitted by Hickory, and retain their message positions in the text envelope.
+fn inference_input(
+    messages: Vec<Message>,
+    scratch: &Path,
+) -> Result<(String, Vec<std::path::PathBuf>)> {
+    let mut paths = Vec::new();
+    let mut text = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut attachments = Vec::with_capacity(message.images.len());
+        for image in message.images {
+            let bytes = super::ui_images::decode(&image.media_type, &image.data)?;
+            let index = paths.len() + 1;
+            let path = scratch.join(format!("capture-{index}.png"));
+            std::fs::write(&path, bytes).context("Could not stage captured image for inference")?;
+            paths.push(path);
+            attachments.push(index);
+        }
+        text.push(json!({"role":message.role,"content":message.content,"image_attachments":attachments}));
+    }
+    let prompt = format!(
+        "Continue this complete conversation with one assistant response. Use no native tools. Image attachment numbers refer to the attached images in order, starting at one.\n{}",
+        serde_json::to_string(&text)?
+    );
+    ensure!(prompt.len() <= LIMIT, "Codex input exceeds the transport limit");
+    Ok((prompt, paths))
+}
+
 #[async_trait]
 impl LlmClient for Client {
     async fn complete(&self, messages: Vec<Message>) -> Result<String> {
@@ -357,25 +385,17 @@ impl LlmClient for Client {
             .delta)
     }
     async fn complete_stream(&self, messages: Vec<Message>) -> Result<ChatStream> {
-        // Images require a separately audited input path; never silently omit one.
-        ensure!(
-            messages.iter().all(|m| m.images.is_empty()),
-            "Subscription Codex does not yet support captured images. Remove the image context or explicitly select another provider."
-        );
-        let prompt = format!(
-            "Continue this complete conversation with one assistant response. Use no native tools.\n{}",
-            serde_json::to_string(&messages)?
-        );
-        ensure!(
-            prompt.len() <= LIMIT,
-            "Codex input exceeds the transport limit"
-        );
         let scratch = tempfile::tempdir()?;
+        let (prompt, images) = inference_input(messages, scratch.path())?;
         let mut cmd = inference_command(&self.binary, scratch.path(), &self.model)?;
+        for image in images {
+            cmd.arg("--image").arg(image);
+        }
         if let Some(effort) = &self.effort {
             // Append an explicit config override; the enum is quoted as TOML.
             cmd.args(["-c", &format!("model_reasoning_effort={effort:?}")]);
         }
+        cmd.args(["--", "-"]);
         let binary = self.binary.clone();
         Ok(Box::pin(futures::stream::once(async move {
             let _scratch = scratch;
@@ -387,7 +407,7 @@ impl LlmClient for Client {
                 .context("Codex sign-in check timed out. Check your connection and retry.")??;
             ensure!(
                 chatgpt_login(status.status.success(), &status.stdout, &status.stderr),
-                "Sign in with ChatGPT in Agent settings before using subscription Codex. API-key authentication is not accepted; no billing fallback was attempted."
+                "Sign in with ChatGPT in Agent settings before using ChatGPT Subscription. API-key authentication is not accepted; no billing fallback was attempted."
             );
             collect(cmd, prompt).await
         })))
@@ -657,6 +677,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn subscription_request_preserves_capture_bytes_and_message_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jgX0AAAAASUVORK5CYII=";
+        let image = hickory_agent::Image { media_type: "image/png".into(), data: data.into() };
+        let messages = vec![
+            Message::new(hickory_agent::Role::System, "instructions"),
+            Message { role: hickory_agent::Role::User, content: "first capture".into(), images: vec![image.clone()] },
+            Message { role: hickory_agent::Role::User, content: "second capture".into(), images: vec![image] },
+        ];
+        let (prompt, attachments) = inference_input(messages, dir.path()).unwrap();
+        let body: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+        assert_eq!(body[0]["image_attachments"], json!([]));
+        assert_eq!(body[1]["image_attachments"], json!([1]));
+        assert_eq!(body[2]["image_attachments"], json!([2]));
+        assert!(!prompt.contains(data));
+        assert_eq!(attachments, [dir.path().join("capture-1.png"), dir.path().join("capture-2.png")]);
+        for path in attachments {
+            assert_eq!(std::fs::read(path).unwrap(), super::super::ui_images::decode("image/png", data).unwrap());
+        }
+    }
+
     #[test]
     fn subscription_totals_never_apply_an_api_price_even_for_a_priced_model() {
         let turn = super::super::agent::TurnRecord {

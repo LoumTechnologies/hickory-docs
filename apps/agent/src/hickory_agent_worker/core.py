@@ -71,7 +71,13 @@ class Agent:
         if not 0 <= config.model_retries <= 5:
             raise ValueError('model_retries must be between 0 and 5')
         # Build a fresh branch here. The host supplies data, never prompt policy.
-        self.messages = [{'role': 'system', 'content': select_instructions(config.tools, config.instruction_profile) +
+        guidance = select_instructions(config.tools, config.instruction_profile)
+        if config.tools.get("read_only"):
+            guidance += (
+                '\nThis turn is in read-only planning mode. Inspect with the advertised tools. '
+                'Return a proposed plan in the done field. Do not submit a changeset or claim implementation.'
+            )
+        self.messages = [{'role': 'system', 'content': guidance +
                           '\nTool schemas:\n' + json.dumps(config.tools)}]
         for turn in config.prior_turns:
             self.messages.append({'role': 'user', 'content': turn['prompt']})

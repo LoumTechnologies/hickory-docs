@@ -490,6 +490,9 @@ pub struct AgentRequest {
     /// Explicitly assign this user instruction as the goal for subsequent writes on its branch.
     #[serde(default)]
     pub goal_assigned: bool,
+    /// Restrict this turn to observations and return a plan as conversation text.
+    #[serde(default)]
+    pub plan: bool,
     #[serde(default)]
     pub context: super::agent_context::EditorContext,
     /// The turn this one continues from. Naming an older turn forks a
@@ -675,6 +678,9 @@ pub async fn start_turn(
         return Err(ApiError::bad_request("Branch explicitly to continue from a user message."));
     }
     if backend != "python" {
+        if body.plan {
+            return Err(ApiError::bad_request("Select Hickory Python to use Hickory's read-only planning mode."));
+        }
         return super::acp::start_turn(state, id, body, backend).await;
     }
     if let Some(lens) = id.strip_prefix("lens:") {
@@ -696,7 +702,12 @@ pub async fn start_turn(
     let doc_path = super::agent_context::subject(&state, &id)?;
     let context = json!({"folder_open":state.folder_open,"editors":body.context}).to_string();
     let primary = super::agent_context::primary(&state, &body.context);
-    let prompt = body.prompt.trim().to_string();
+    let entered = body.prompt.trim();
+    let slash_plan = entered.strip_prefix("/plan").filter(|rest| {
+        rest.is_empty() || rest.starts_with(char::is_whitespace)
+    });
+    let plan = body.plan || slash_plan.is_some();
+    let prompt = slash_plan.unwrap_or(entered).trim().to_string();
     if prompt.is_empty() {
         return Err(ApiError::bad_request(
             "the agent needs a prompt — say what to do to this document",
@@ -843,18 +854,22 @@ pub async fn start_turn(
     let run_key = turn_id.clone();
     tokio::spawn(async move {
         let _annotation_gate = task_state.agent.annotations_gate.read().await;
-        let project_capture = tokio::select! {
-            capture = super::agent_projects::begin_editors(
-                &task_state,
-                &doc_id,
-                task_state.index.root().join(&session_rel),
-                capture_edits,
-            ) => capture,
-            _ = async {
-                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            } => Err(anyhow::anyhow!(hickory_agent::STOPPED_BY_USER)),
+        let project_capture = if plan {
+            Ok(None)
+        } else {
+            tokio::select! {
+                capture = super::agent_projects::begin_editors(
+                    &task_state,
+                    &doc_id,
+                    task_state.index.root().join(&session_rel),
+                    capture_edits,
+                ) => capture,
+                _ = async {
+                    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                } => Err(anyhow::anyhow!(hickory_agent::STOPPED_BY_USER)),
+            }
         };
         if let Ok(Some(capture)) = &project_capture {
             task_state
@@ -896,7 +911,8 @@ pub async fn start_turn(
                     turn: run_key.clone(),
                     parent: parent_for_run.clone(),
                     parent_is_user: body.parent_is_user,
-                    goal_assigned: body.goal_assigned,
+                    goal_assigned: body.goal_assigned && !plan,
+                    plan,
                     cancel,
                     context,
                     primary,
@@ -937,7 +953,7 @@ pub async fn start_turn(
                 );
             }
         }
-        if outcome.is_ok()
+        if outcome.is_ok() && !plan
             && !task_state
                 .agent
                 .projects
@@ -1105,6 +1121,7 @@ pub(super) struct TurnIdentity {
     pub(super) parent: Option<String>,
     pub(super) parent_is_user: bool,
     pub(super) goal_assigned: bool,
+    pub(super) plan: bool,
     /// The stop button's flag for this run — travels with the identity
     /// because a run without its cord is the bug this exists to fix.
     pub(super) cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -2127,7 +2144,7 @@ Resolve the same configured provider for ordinary and private conversations.
 
 <storycode:copy id="f-2ce16640df92-selected_client">
 /// Resolve the same configured provider for ordinary and private conversations.
-pub(super) fn selected_client(
+pub fn selected_client(
     state: &LocalState,
     selection: &DocSelection,
 ) -> ApiResult<(Arc<dyn LlmClient>, String, String)> {
