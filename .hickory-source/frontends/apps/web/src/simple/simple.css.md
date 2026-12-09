@@ -296,7 +296,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-md-strong { font-weight: 700; }
 .cm-md-em { font-style: italic; }
 .cm-md-code, .markdown-message code { font-family: ui-monospace, monospace; background: color-mix(in srgb, CanvasText 6%, Canvas); }
-.markdown-message { white-space: normal; }
+.markdown-message { white-space: normal; font-family: var(--markdown-prose-font, Georgia, ui-serif, serif); }
 .markdown-message p { white-space: pre-wrap; margin: .5em 0; }
 .markdown-message pre { white-space: pre; overflow: auto; padding: 8px; }
 .markdown-message h1 { font-size: 1.8em; }
@@ -378,6 +378,10 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-cm-host .cm-search input::placeholder { color: GrayText; }
 .simple-rust-source-host :is(.rust-editor, .rust-editor-field) { background: var(--editor-background); color: var(--editor-foreground); }
 .simple-rust-source-host :is(.rust-editor-field, .rust-editor-caret-measure) { font-family: var(--editor-font); }
+.simple-rust-source-host[data-markdown] :is(.rust-editor-field, .rust-editor-caret-measure),
+.simple-rust-source-host[data-markdown] > pre {
+  font-family: var(--markdown-prose-font, Georgia, ui-serif, serif);
+}
 .simple-rust-source-host .rust-editor-field::selection { background: var(--editor-selection); }
 .simple-rust-source-host { position: relative; flex: 1; min-height: 0; min-width: 0; background: var(--editor-background); --rust-editor-font-size: 13px; }
 .simple-rust-opening-preview {

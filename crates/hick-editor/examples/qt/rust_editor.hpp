@@ -119,6 +119,7 @@ public:
 #ifdef HICK_EDITOR_QT_MARKDOWN
     using EquationRenderer = std::function<QWidget*(const QString&, QWidget*)>;
     void setMarkdownTablesEnabled(bool enabled);
+    void setMarkdownProseFont(const QFont& prose, const QFont& code);
     void setMarkdownEquationRenderer(EquationRenderer renderer, EquationRenderer inlineRenderer = {});
 #ifdef HICK_EDITOR_QT_KATEX
     static EquationRenderer katexRenderer(const QString& directory, bool inlineEquation = false);
@@ -345,6 +346,10 @@ private:
     std::vector<Occurrence> delimiters_;
     std::size_t occurrenceCaret_ = 0;
     std::unique_ptr<StyleHighlighter> highlighter_;
+    std::optional<QFont> proseFont_;
+    QFont literalFont_;
+    SourceSnapshot typographySource_{nullptr, hick_editor_release};
+    std::vector<HickEditorRange> literalRanges_;
     struct ProjectedBlock {
         SourceBlock source;
         HickEditorRange range;
@@ -353,6 +358,7 @@ private:
     struct BlockProjection {
         std::vector<ProjectedBlock> entries;
         bool hasInline = false;
+        std::vector<HickEditorRange> literals;
     };
     static std::optional<BlockProjection> projectSourceBlocks(const HickEditorSnapshot* source,
                                                               std::vector<SourceBlock> blocks);

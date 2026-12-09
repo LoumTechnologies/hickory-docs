@@ -143,10 +143,12 @@ class MainActivity : ComponentActivity() {
         if (workspace.engine != null) connection = false
     }
     val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
+    var sansProse by remember(editorPreferences) { mutableStateOf(editorPreferences.getString("proseFont", null) == "sans") }
     var studio by remember(editorPreferences) { mutableStateOf(editorPreferences.getBoolean("studioPalette", false)) }
     DisposableEffect(editorPreferences) {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
             if (key == "studioPalette") studio = prefs.getBoolean(key, false)
+            if (key == "proseFont") sansProse = prefs.getString(key, null) == "sans"
         }
         editorPreferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { editorPreferences.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -190,6 +192,11 @@ class MainActivity : ComponentActivity() {
                 CommandMenu("Edit", editCommands + insertElement + multipleSelectionCommands(workspace), extraItems = {
                     DropdownMenuItem(text = { Text(if (studio) "Use Classic editor theme" else "Use Studio editor theme") },
                         onClick = { editorPreferences.edit().putBoolean("studioPalette", !studio).apply() })
+                    Text("Markdown prose font", modifier = Modifier.padding(horizontal = 12.dp))
+                    for ((sans, label) in listOf(false to "Serif", true to "System sans-serif")) {
+                        DropdownMenuItem(text = { Text((if (sans == sansProse) "✓ " else "") + label) },
+                            onClick = { editorPreferences.edit().putString("proseFont", if (sans) "sans" else "serif").apply() })
+                    }
                 }, overlays = {
                     DropdownMenu(expanded = workspace.showAnalysis, onDismissRequest = { workspace.showAnalysis = false }) {
                         WorkspaceAnalysisView(workspace)
@@ -220,7 +227,7 @@ class MainActivity : ComponentActivity() {
         HorizontalDivider()
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
             if (!workspace.windowConnectionLost && (workspace.engine != null || workspace.currentBuffer != null)) {
-                CompositionLocalProvider(LocalIDEEditorPalette provides ideEditorPalette(studio)) {
+                CompositionLocalProvider(LocalIDEEditorPalette provides ideEditorPalette(studio), LocalSansMarkdownProse provides sansProse) {
                     Pane(workspace, workspace.layout.rootID)
                 }
             } else {

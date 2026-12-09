@@ -4699,6 +4699,16 @@ at the primary caret after retiring the secondary carets.
 
 Background presentation preserves the visible source position. Enter may reveal its new caret, but parsing and formatting must not jump the viewport. Native tables retain mapped presentation while their next parse is pending, including edits before or after a grid and ordinary cell-value changes. Presentation mapping does not grant debugger ownership or authorize stale source edits.
 
+Markdown prose uses a proportional face in editable source and read-only
+reading (Open Sans by default on Apple, serif elsewhere). Choose system sans-serif under **Markdown prose font** in the editor
+settings or published reader settings. Android exposes the choice in **Edit**.
+The choice persists locally. Code spans, fenced source, literal Hickory payloads
+and terminal output use a fixed-width face. Font changes belong to presentation
+and preserve the open source and its editing history. The opt-in browser Rust
+source controls use a native textarea, which applies the prose choice to the
+whole Markdown field. The default browser editor and the published reader
+support mixed font runs.
+
 Inline presentation preserves editable source. Inserting or removing lines outside
 an already rendered block moves its existing presentation with the document.
 Pressing Enter between a Markdown heading and its table moves the grid down

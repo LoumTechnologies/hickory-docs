@@ -44,6 +44,7 @@ import { sourceLinks } from "./sourceLinks";
 import { SourceFileTree } from "./SourceFileTree";
 import { DocumentEmbed } from "./DocumentEmbed";
 import { paragraphReading } from "../editor/paragraphReading";
+import { applyStoredProseFont, FeatureSettings, ProseFontSetting } from "../components/FeatureSettings";
 import { ingestedFolds } from "../editor/folding";
 import { sha256 } from "../lib/reviews";
 import { UiLink, requestLinkNavigation } from "../components/UiLink";
@@ -101,7 +102,7 @@ function SourceBreadcrumbs({ path, index }: { path: string; index: SourceIndex }
     const folder = parts.slice(0, i + 1).join("/");
     const owner = index.documents.find(doc => doc.path === `${folder}/index.md` || doc.path === `${folder}/catalog.md`);
     return <li key={folder}>{i === parts.length - 1 ? <span aria-current="page">{part}</span> : owner ? <UiLink href={`?path=${encodeURIComponent(owner.path)}`}>{part}</UiLink> : <span>{part}</span>}</li>;
-  })}</ol></nav>;
+  })}</ol><FeatureSettings label="Reading settings"><ProseFontSetting /></FeatureSettings></nav>;
 }
 
 </storycode:copy>
@@ -122,6 +123,7 @@ function InspectionDocumentation({ text }: { text: string }) {
 }
 
 export function SourcePage() {
+  useEffect(() => { applyStoredProseFont(); }, []);
   const [index, setIndex] = useState<SourceIndex | null>(null);
   const path = new URL(location.href).searchParams.get("path") ?? index?.entry ?? "project.md";
   const [source, setSource] = useState<string | null>(null);

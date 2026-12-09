@@ -679,6 +679,36 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             SourceSelection(shift(selection.anchor), shift(selection.caret)))
     }
 
+    private class LiteralFontSpan : android.text.style.MetricAffectingSpan() {
+        override fun updateDrawState(paint: android.text.TextPaint) { paint.typeface = Typeface.MONOSPACE }
+        override fun updateMeasureState(paint: android.text.TextPaint) { paint.typeface = Typeface.MONOSPACE }
+    }
+    private var typographySnapshot: EditorSnapshot? = null
+    private var literalRanges = emptyList<LongRange>()
+
+    fun presentLiteralFont(expected: EditorSnapshot, ranges: List<LongRange>) {
+        if (!snapshot.matches(expected)) return
+        typographySnapshot?.close()
+        typographySnapshot = if (ranges.isEmpty()) null else buffer.snapshot()
+        literalRanges = ranges
+        paintLiteralFont()
+    }
+
+    private fun paintLiteralFont() {
+        val editable = text ?: return
+        if (composition != null) return
+        editable.getSpans(0, editable.length, LiteralFontSpan::class.java).forEach(editable::removeSpan)
+        if (typographySnapshot?.matches(snapshot) != true) return
+        val stop = window.source(window.text.length)
+        for (range in literalRanges) {
+            if (range.last < window.start) continue
+            if (range.first >= stop) break
+            val from = window.local(maxOf(range.first, window.start)) ?: continue
+            val to = window.local(minOf(range.last + 1, stop), beforeSeam = true) ?: continue
+            if (from < to) editable.setSpan(LiteralFontSpan(), from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
     private class AuthorshipSpan(color: Int) : android.text.style.ForegroundColorSpan(color)
     private var authorshipSnapshot: EditorSnapshot? = null
     private var authorshipRanges = emptyList<LongRange>()
@@ -947,6 +977,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         retireCodeIndex()
         authorshipSnapshot?.close()
         authorshipSnapshot = null
+        typographySnapshot?.close()
+        typographySnapshot = null
         snapshot.close()
         val detach = roomDetached
         roomDetached = null
@@ -1293,6 +1325,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             }
             if (text.toString() != window.text || window.hasWraps) setText(window.widgetText())
             paintAuthorship()
+            paintLiteralFont()
             projectSelection(selected)
         } finally {
             installing = false
@@ -1991,6 +2024,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             }
         }
         if (authorshipSnapshot?.matches(snapshot) == false) paintAuthorship()
+        if (typographySnapshot?.matches(snapshot) == false) paintLiteralFont()
         publishSourceChange(change)
         if (change.removed.isEmpty() && change.inserted.length in 1..2 &&
             previous.anchor == change.start && previous.caret == change.start &&

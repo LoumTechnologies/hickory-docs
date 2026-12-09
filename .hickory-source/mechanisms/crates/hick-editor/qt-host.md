@@ -134,6 +134,7 @@ public:
 #ifdef HICK_EDITOR_QT_MARKDOWN
     using EquationRenderer = std::function<QWidget*(const QString&, QWidget*)>;
     void setMarkdownTablesEnabled(bool enabled);
+    void setMarkdownProseFont(const QFont& prose, const QFont& code);
     void setMarkdownEquationRenderer(EquationRenderer renderer, EquationRenderer inlineRenderer = {});
 #ifdef HICK_EDITOR_QT_KATEX
     static EquationRenderer katexRenderer(const QString& directory, bool inlineEquation = false);
@@ -360,6 +361,10 @@ private:
     std::vector<Occurrence> delimiters_;
     std::size_t occurrenceCaret_ = 0;
     std::unique_ptr<StyleHighlighter> highlighter_;
+    std::optional<QFont> proseFont_;
+    QFont literalFont_;
+    SourceSnapshot typographySource_{nullptr, hick_editor_release};
+    std::vector<HickEditorRange> literalRanges_;
     struct ProjectedBlock {
         SourceBlock source;
         HickEditorRange range;
@@ -368,6 +373,7 @@ private:
     struct BlockProjection {
         std::vector<ProjectedBlock> entries;
         bool hasInline = false;
+        std::vector<HickEditorRange> literals;
     };
     static std::optional<BlockProjection> projectSourceBlocks(const HickEditorSnapshot* source,
                                                               std::vector<SourceBlock> blocks);
@@ -855,6 +861,11 @@ keep their existing behavior. Recheck when native column widths or scrollbar
 ranges change as well as on editor resize. Neither case enlarges the source
 block or moves neighboring source lines.
 
+Install the base font immediately. The exact Markdown worker provides the
+code runs with the same revision check used for preview blocks. Qt paints
+those runs through its highlighter, where authorship and semantic colors
+compose with the font attributes.
+
 <qthost:copy id="editor-qt-mount">
 class Editor::TextControl final : public QPlainTextEdit {
 public:
@@ -1256,7 +1267,7 @@ public:
 
 protected:
     void highlightBlock(const QString& text) override {
-        if ((!owner_->sourceStyles_ && !owner_->semanticStyles_) || text.isEmpty()) return;
+        if (text.isEmpty()) return;
         const auto& window = owner_->window_;
         const int local = currentBlock().position();
         if (local < 0 || local + text.size() > window.text.size() ||
@@ -1272,24 +1283,35 @@ protected:
                 const auto left = window.local(std::max(start, span->range.start));
                 const auto right = window.local(std::min(end, span->range.end), true);
                 if (!left || !right || *left >= *right) continue;
-                if (!semantic || !owner_->sourceStyles_) {
-                    setFormat(*left - local, *right - *left, span->format);
-                    continue;
-                }
-                const auto authoredBrush = [this](int at) { return format(at).foreground(); };
                 for (int from = *left - local; from < *right - local;) {
-                    const auto authored = authoredBrush(from);
+                    auto styled = format(from);
+                    const auto previous = styled;
                     auto to = from + 1;
-                    while (to < *right - local && authoredBrush(to) == authored) ++to;
-                    auto styled = span->format;
-                    auto color = styled.foreground().color();
-                    if (authored.style() != Qt::NoBrush) color.setAlphaF(authored.color().alphaF());
-                    styled.setForeground(color);
+                    while (to < *right - local && format(to) == previous) ++to;
+                    styled.merge(span->format);
+                    const auto authored = previous.foreground();
+                    if (semantic && authored.style() != Qt::NoBrush) {
+                        auto color = styled.foreground().color();
+                        color.setAlphaF(authored.color().alphaF());
+                        styled.setForeground(color);
+                    }
                     setFormat(from, to - from, styled);
                     from = to;
                 }
             }
         };
+        if (owner_->proseFont_ && hick_editor_snapshot_matches(owner_->typographySource_.get(), owner_->snapshot_.get())) {
+            const auto& ranges = owner_->literalRanges_;
+            auto range = std::upper_bound(ranges.begin(), ranges.end(), start,
+                [](std::size_t offset, const HickEditorRange& entry) { return offset < entry.end; });
+            QTextCharFormat literal;
+            literal.setFont(owner_->literalFont_);
+            for (; range != ranges.end() && range->start < end; ++range) {
+                const auto left = window.local(std::max(start, range->start));
+                const auto right = window.local(std::min(end, range->end), true);
+                if (left && right && *left < *right) setFormat(*left - local, *right - *left, literal);
+            }
+        }
         paint(owner_->sourceStyles_, false);
         paint(owner_->semanticStyles_, true);
     }
@@ -1792,7 +1814,8 @@ void Editor::refreshStyles() {
     if (sourceStyles_ && !hick_editor_snapshot_matches(sourceStyles_->source_.get(), snapshot_.get())) sourceStyles_.reset();
     if (semanticStyles_ && !hick_editor_snapshot_matches(semanticStyles_->source_.get(), snapshot_.get())) semanticStyles_.reset();
     QScopedValueRollback guard(installing_, true);
-    if (!highlighter_ && (sourceStyles_ || semanticStyles_)) highlighter_ = std::make_unique<StyleHighlighter>(this);
+    if (proseFont_ && control_->font() != *proseFont_) control_->setFont(*proseFont_);
+    if (!highlighter_ && (proseFont_ || sourceStyles_ || semanticStyles_)) highlighter_ = std::make_unique<StyleHighlighter>(this);
     if (!highlighter_) return;
     highlighter_->rehighlight();
 }
@@ -2145,6 +2168,13 @@ private:
 };
 }
 
+void Editor::setMarkdownProseFont(const QFont& prose, const QFont& code) {
+    if (proseFont_ == prose && literalFont_ == code) return;
+    proseFont_ = prose;
+    literalFont_ = code;
+    refreshStyles();
+}
+
 void Editor::setMarkdownTablesEnabled(bool enabled) {
     if (markdownEnabled_ == enabled) return;
     markdownEnabled_ = enabled;
@@ -2272,10 +2302,15 @@ void Editor::startMarkdownReading(bool opening) {
         return markdownEnabled_ && configuration == markdownConfiguration_ &&
             hick_editor_snapshot_matches(revision.get(), snapshot_.get());
     };
-    connect(watcher, &QFutureWatcher<Reading>::resultReadyAt, this, [this, watcher, current](int index) {
-        if (current()) {
-            if (auto reading = watcher->resultAt(index))
-                installSourceBlocks(std::move(*reading));
+    connect(watcher, &QFutureWatcher<Reading>::resultReadyAt, this, [this, watcher, current, opening](int index) {
+        if (!current()) return;
+        if (auto reading = watcher->resultAt(index)) {
+            if (!opening && proseFont_) {
+                typographySource_ = captureSource();
+                literalRanges_ = std::move(reading->literals);
+                refreshStyles();
+            }
+            installSourceBlocks(std::move(*reading));
         }
     });
     connect(watcher, &QFutureWatcher<Reading>::finished, this, [this, watcher, opening] {
@@ -2367,8 +2402,17 @@ void Editor::startMarkdownReading(bool opening) {
                 return grid;
             }, true});
         }
-        if (auto projection = projectSourceBlocks(revision.get(), std::move(blocks)))
+        if (auto projection = projectSourceBlocks(revision.get(), std::move(blocks))) {
+            if (!opening) {
+                const auto literals = read(hick_editor_markdown_literals(revision.get()));
+                for (const auto& value : literals) {
+                    const auto range = value.toArray();
+                    if (range.size() == 2)
+                        projection->literals.push_back({std::size_t(range.at(0).toInteger()), std::size_t(range.at(1).toInteger())});
+                }
+            }
             promise->addResult(std::make_shared<BlockProjection>(std::move(*projection)));
+        }
         promise->finish();
     });
 }
@@ -3065,7 +3109,7 @@ void Editor::panHorizontal(int column, Selection selected) {
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+        if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -3121,7 +3165,7 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
             keyEditRun_.reset();
             control_->setPlainText(window_.text);
         }
-        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+        if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         ++windowGeneration_;
         repairSelection_.reset();
         projectSelection(selected);
@@ -3718,7 +3762,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             const auto token = hick_editor_replica_history_token(replica_.get(), true);
             if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
         }
-        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+        if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
         scheduleMarkdownTables();
@@ -3745,7 +3789,7 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
             if (receiver) receiver(std::move(edit));
         }, Qt::QueuedConnection);
     }
-    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+    if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -3999,7 +4043,7 @@ std::function<void()> Editor::prepareReviewedDraft(const HickEditorSnapshot* exp
         linked_.reset();
         keyEditRun_.reset();
         beforeEdit_.reset();
-        if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+        if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
         scheduleMarkdownTables();
@@ -4435,7 +4479,7 @@ bool Editor::writeBatch(const std::vector<SourceReplacement>& edits, Selection& 
     }
     keyEditRun_.reset();
     beforeEdit_.reset();
-    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+    if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();
@@ -4703,7 +4747,7 @@ Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpda
     if (result != ReplicaUpdate::Applied) return result;
     keyEditRun_.reset();
     snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
-    if (sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
+    if (proseFont_ || sourceStyles_ || semanticStyles_ || diagnosticSource_ || inlaySource_) refreshStyles();
     scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
     scheduleMarkdownTables();

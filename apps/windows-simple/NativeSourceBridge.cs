@@ -21,6 +21,7 @@ internal sealed class NativeSourceBridge
     private readonly Dictionary<Guid, Pane> panes = [];
     private readonly Dictionary<Guid, Request> pendingOpens = [];
     private (Guid Page, bool Studio, bool Dark, int[]? Semantic) editorPalette;
+    private (Guid Page, bool Sans) proseFont;
     private readonly bool collaboration = Environment.GetEnvironmentVariable("HICKORY_RUST_ROOM") == "1";
 
     private sealed record HoverProbe(long Revision, HickoryEditor.WorkspaceHoverTarget Target)
@@ -85,6 +86,13 @@ internal sealed class NativeSourceBridge
         try { message = JsonSerializer.Deserialize<Request>(args.WebMessageAsJson, Json); }
         catch (JsonException) { return; }
         if (message is not { Channel: Channel } || message.Page == Guid.Empty) return;
+        if (message.Operation == "proseFont" && message.Text is ("serif" or "sans"))
+        {
+            proseFont = (message.Page, message.Text == "sans");
+            foreach (var current in panes.Values)
+                if (current.Page == message.Page) current.Editor.SetMarkdownProseFont(proseFont.Sans);
+            return;
+        }
         if (message.Operation == "palette" && message.Text is ("classic" or "studio"))
         {
             editorPalette = (message.Page, message.Text == "studio", message.Allow, message.Colors);
@@ -350,8 +358,12 @@ internal sealed class NativeSourceBridge
         var wrapping = Environment.GetEnvironmentVariable("HICKORY_RUST_WRAP");
         if (wrapping == "code") editor.SetSoftWrap(SoftWrap.Code);
         if (wrapping == "prose") editor.SetSoftWrap(SoftWrap.Prose);
-        if (message.Markdown) editor.ConfigureMarkdownPreviews(true, KatexEquationPreview.CreateFactory(),
-            KatexEquationPreview.CreateFactory(inline: true));
+        if (message.Markdown)
+        {
+            editor.ConfigureMarkdownPreviews(true, KatexEquationPreview.CreateFactory(),
+                KatexEquationPreview.CreateFactory(inline: true));
+            editor.SetMarkdownProseFont(proseFont.Page == message.Page && proseFont.Sans);
+        }
         if (live)
         {
             _ = editor.Handle;
@@ -1061,6 +1073,7 @@ internal sealed class NativeSourceBridge
     public void Clear()
     {
         editorPalette = default;
+        proseFont = default;
         pendingOpens.Clear();
         foreach (var pane in panes.Values) Close(pane);
         panes.Clear();
@@ -1145,6 +1158,7 @@ internal sealed class NativeSourceBridge
             sourceCommandRequested, sourceFocused, fileReferenceRequested,
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen, sourceHoverChanged,
             collaboration: __HICKORY_ROOM__,
+            setMarkdownProseFont: text => send('proseFont', page, {text}),
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
             setEditorPaletteWithSemantic: (text, dark, colors) => send('palette', page, {text, allow: dark, colors}),
             openPane: (id, text, caret, readOnly, markdown, done) => send('open', id, {text, caret, readOnly, markdown}, done),

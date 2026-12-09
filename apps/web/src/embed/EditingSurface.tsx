@@ -13,6 +13,7 @@ import { EnvRegistry, wysiwyg } from "../editor/wysiwyg";
 import { rangeHighlightField } from "../editor/rangeHighlight";
 import { foldRangesOf, hickoryFolding } from "../editor/folding";
 import { languageExtensions } from "../editor/languages";
+import { markdownTypography } from "../editor/markdownStyling";
 
 export interface EditingSurfaceProps {
   /** Buffer contents. Ignored when `collab` is set — the CRDT owns the text. */
@@ -105,7 +106,7 @@ export function EditingSurface({
         if (u.selectionSet) selectionRef.current?.(u.state.selection.main);
       }),
     ];
-    if (hick) extensions.push(wysiwyg(envRegistry), hickoryFolding());
+    if (hick) extensions.push(markdownTypography(), wysiwyg(envRegistry), hickoryFolding());
     else if (language) extensions.push(...languageExtensions(language));
     if (collab) extensions.push(yCollab(collab.ytext, collab.awareness));
     if (extraExtensions?.length) extensions.push(...extraExtensions);

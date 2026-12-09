@@ -634,6 +634,54 @@ mod markdown {
             && (explicit.is_some() || path.contains(['.', '/', '\\']))
     }
 
+    fn markdown_literal_ranges(source: &str) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let masked = if source.contains('<') && source.contains(':') {
+            let structure = hick_lang::structure::structure(source);
+            ranges.extend(structure.blocks.into_iter().filter_map(|block| {
+                (!matches!(block.name.as_str(),
+                    "doc" | "when" | "session" | "user" | "assistant" | "observation"))
+                    .then_some(block.content_from..block.content_to)
+            }));
+            let mut bytes = source.as_bytes().to_vec();
+            for range in ranges.iter().cloned().chain(structure.tags.into_iter().map(|tag| tag.from..tag.to)) {
+                for byte in &mut bytes[range] {
+                    if !matches!(*byte, b'\r' | b'\n') { *byte = b' '; }
+                }
+            }
+            Cow::Owned(String::from_utf8(bytes).expect("masked complete UTF-8 ranges"))
+        } else {
+            Cow::Borrowed(source)
+        };
+        let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+        ranges.extend(Parser::new_ext(&masked, options).into_offset_iter().filter_map(|(event, span)| {
+            matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)))
+                .then_some(span)
+        }));
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+            if let Some(previous) = merged.last_mut().filter(|previous| range.start <= previous.end) {
+                previous.end = previous.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        merged
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_literals(source: *const Snapshot) -> *mut Vec<u8> {
+        // SAFETY: the caller retains the immutable snapshot for the call.
+        let Some(source) = (unsafe { source.as_ref() }) else { return std::ptr::null_mut(); };
+        let text = source.rope.to_string();
+        let spans: Vec<_> = markdown_literal_ranges(&text).into_iter().filter_map(|range| {
+            Some([source.byte_to_utf16(range.start)?, source.byte_to_utf16(range.end)?])
+        }).collect();
+        Box::into_raw(Box::new(serde_json::to_vec(&spans).unwrap()))
+    }
+
     // Tight list items do not emit Paragraph tags. The soft-break events
     // themselves identify the safe joins in all Markdown prose containers.
     fn prose_joins(source: &str) -> Vec<(usize, usize)> {
@@ -1312,6 +1360,25 @@ mod markdown {
     mod tests {
         use super::*;
         use crate::Buffer;
+
+        #[test]
+        fn markdown_fonts_keep_literal_ranges_separate() {
+            let source = concat!(
+                "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\r\n",
+                "Unicode 😀 prose with `inline` code.\r\n\r\n",
+                "> ~~~~\r\n> quoted code\r\n> ~~~~\r\n\r\n",
+                "<h:output id=\"stdout\">\r\nresult\r\n</h:output>\r\n",
+                "More prose.\r\n\r\n",
+                "```\r\nunfinished fence\r\n"
+            );
+            let ranges = markdown_literal_ranges(source);
+            let literals: Vec<_> = ranges.iter().map(|range| &source[range.clone()]).collect();
+            assert!(literals.contains(&"`inline`"), "{literals:?}");
+            for expected in ["quoted code", "result", "unfinished fence"] {
+                assert!(literals.iter().any(|literal| literal.contains(expected)), "{literals:?}");
+            }
+            assert!(literals.iter().all(|span| !span.contains("prose")));
+        }
 
         #[test]
         fn prose_joins_follow_markdown_containers_and_preserve_boundaries() {

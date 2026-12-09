@@ -234,6 +234,13 @@ public:
     }
 
 public slots:
+    void setMarkdownProseFont(const QString &choice)
+    {
+        if (choice != QStringLiteral("serif") && choice != QStringLiteral("sans")) return;
+        useSansProse = choice == QStringLiteral("sans");
+        for (auto &pane : panes) if (pane.markdown) applyMarkdownProseFont(pane.editor);
+    }
+
     void setEditorPalette(const QString &family, bool dark)
     {
         setEditorPaletteWithSemantic(family, dark, {});
@@ -268,7 +275,7 @@ private:
         auto *editor = owned.get();
         editor->textControl()->setReadOnly(readOnly);
         prepareEditor(editor, caret, markdown);
-        panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
+        panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource()), markdown});
         panes[id].languageEnabled = true;
         owned.release();
         watchSelection(id, editor);
@@ -328,7 +335,7 @@ private:
         auto *editor = owned.get();
         prepareEditor(editor, caret, true);
         auto *room = new hick_editor::EditorRoom(*editor, endpoint, editor);
-        auto pane = panes.insert(id, {editor, 0, {}});
+        auto pane = panes.insert(id, {editor, 0, {}, true});
         owned.release();
         pane->room = room;
         watchSelection(id, editor);
@@ -1356,6 +1363,23 @@ private:
         editor->textControl()->setPalette(palette);
     }
 
+    void applyMarkdownProseFont(hick_editor::Editor *editor)
+    {
+#ifdef HICK_EDITOR_QT_MARKDOWN
+        auto code = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        code.setPixelSize(13);
+        auto prose = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+        if (!useSansProse) {
+            prose.setFamilies({QStringLiteral("Georgia"), QStringLiteral("serif")});
+            prose.setStyleHint(QFont::Serif);
+        }
+        prose.setPixelSize(13);
+        editor->setMarkdownProseFont(prose, code);
+#else
+        Q_UNUSED(editor);
+#endif
+    }
+
     void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
     {
         editor->hide();
@@ -1369,6 +1393,7 @@ private:
         if (caret >= 0) editor->reveal(std::size_t(caret));
 #ifdef HICK_EDITOR_QT_MARKDOWN
         if (markdown) {
+            applyMarkdownProseFont(editor);
 #ifdef HICK_EDITOR_QT_KATEX
             const QDir bin(QCoreApplication::applicationDirPath());
             const QDir assets(bin.absoluteFilePath(QStringLiteral(HICKORY_WEB_PATH)));
@@ -1392,6 +1417,7 @@ private:
         hick_editor::Editor *editor = nullptr;
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
+        bool markdown = false;
         bool selectionPending = false;
         int viewRevision = -1;
         std::size_t commandAnchor = 0;
@@ -1426,6 +1452,7 @@ private:
     QWebEngineView *view;
     QHash<QString, Pane> panes;
     bool studioPalette = false;
+    bool useSansProse = false;
     bool darkPalette = false;
     QVariantList semanticPalette;
     QHash<QString, std::shared_ptr<QPromise<bool>>> pending;

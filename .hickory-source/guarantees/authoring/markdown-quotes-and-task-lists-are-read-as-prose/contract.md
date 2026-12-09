@@ -89,6 +89,7 @@ import {
   fencedCodeRanges,
   isMarkdownPath,
   markdownDecorations,
+  markdownTypography,
   horizontalRuleStyling,
   parseMarkdownProse,
   proseDecorationRanges,
@@ -104,6 +105,10 @@ const classOf = (r: Range<Decoration>) =>
 Frontmatter is YAML rather than prose. This witness checks a malformed flow
 sequence still receives YAML colours, its comment is not drawn as a heading,
 and decorations leave the source intact.
+
+The focused editor witness mounts mixed Markdown in writable and read-only
+modes. It checks the literal DOM ranges, including a quoted fence and
+captured output, against the same unchanged source and selection.
 
 <storycode:copy id="f-59145de2de8b-expression_statement">
 it("colours YAML frontmatter and keeps its comments out of Markdown prose", async () => {
@@ -126,6 +131,41 @@ it("colours YAML frontmatter and keeps its comments out of Markdown prose", asyn
   expect(yamlFrontmatter("---\na: b\n")).toBeNull();
 });
 
+
+it("keeps code font ranges in both editable and read-only Markdown", async () => {
+  const { vi } = await import("vitest");
+  const source = [
+    '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">',
+    "A Unicode heading 🦀 with `inline code`.",
+    "",
+    "> ~~~~",
+    "> fenced source",
+    "> ~~~~",
+    "",
+    '<h:output id="result">',
+    "captured stdout",
+    "</h:output>",
+    "",
+    "More prose.",
+    "</h:doc>",
+  ].join("\n");
+  for (const readOnly of [false, true]) {
+    const view = new EditorView({ state: EditorState.create({
+      doc: source, selection: { anchor: 55 },
+      extensions: [EditorState.readOnly.of(readOnly), markdownTypography()],
+    }) });
+    try {
+      expect(view.contentDOM.classList.contains("cm-markdown-typography")).toBe(true);
+      await vi.waitFor(() => {
+        const literals = Array.from(view.contentDOM.querySelectorAll(".cm-md-literal-font"), span => span.textContent);
+        expect(literals).toEqual(expect.arrayContaining(["`inline code`", "> fenced source", "captured stdout"]));
+        expect(literals.join(" ")).not.toContain("More prose.");
+      });
+      expect(view.state.doc.toString()).toBe(source);
+      expect(view.state.selection.main.head).toBe(55);
+    } finally { view.destroy(); }
+  }
+});
 
 describe("markdownStyling — parseMarkdownProse", () => {
   it("finds headings with their level and dimmed `#` mark range", () => {
@@ -407,11 +447,12 @@ heading heights are part of the same update (CodeMirror's layout rule).
 //    blocks as verbatim, and provides the decorations from a StateField so
 //    heading heights are part of the same update (CodeMirror's layout rule).
 
-import { EditorState, StateField } from "@codemirror/state";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import type { Extension, Range, Transaction } from "@codemirror/state";
-import { Decoration, EditorView, WidgetType } from "@codemirror/view";
-import type { DecorationSet } from "@codemirror/view";
-import { scanMarkdownProse, yamlFrontmatter } from "./hickDoc";
+import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view";
+import type { DecorationSet, ViewUpdate } from "@codemirror/view";
+import { markdownCodeRanges, scanMarkdownProse, yamlFrontmatter } from "./hickDoc";
+import { hickLangReady, loadHickLang } from "./hickLang";
 import { paragraphReading } from "./paragraphReading";
 import type { Heading, InlineMark, ListMarker, ProseLine, QuoteLine, TaskItem } from "./hickDoc";
 
@@ -746,11 +787,69 @@ border uses the same pixel measure as the wrap ruler. Blank-separated dash rules
 are rendered; a dash underline immediately after prose remains a Setext heading.
 Fences, YAML frontmatter delimiters and executable payloads are excluded by both editor integrations.
 
+Apply the prose family to the content element so line numbers and other gutters
+keep their own metrics. Overlay the monospace family on literal ranges. The
+prose family is available at first paint. Parse literal ranges after mounting
+the text and refresh them when the Hickory parser arrives. The stock editor
+maps already displayed ranges over local changes until it can paint the next
+reading, with a snapshot of the scroll position.
+
 <storycode:copy id="f-432a956d4c21-markdownStyling">
-/**
- * The output panes' markdown styling extension: same look as the document
- * editor's prose, display-only, composes with whatever else the pane loads.
- */
+const markdownCodeFont = Decoration.mark({ class: "cm-md-literal-font" });
+const refreshTypography = StateEffect.define<DecorationSet>();
+const typographyMarks = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(marks, tr) {
+    for (const effect of tr.effects) if (effect.is(refreshTypography)) return effect.value;
+    return marks.map(tr.changes);
+  },
+  provide: field => EditorView.decorations.from(field),
+});
+
+const typographyReading = ViewPlugin.fromClass(class {
+  private destroyed = false;
+  private pending?: ReturnType<typeof setTimeout>;
+
+  constructor(private view: EditorView) {
+    this.request();
+    if (!hickLangReady()) void loadHickLang().then(() => {
+      if (!this.destroyed) this.request();
+    }).catch(() => { /* The Markdown parser still resolves ordinary code ranges. */ });
+  }
+
+  update(update: ViewUpdate) {
+    if (update.docChanged) this.request();
+  }
+
+  private request() {
+    clearTimeout(this.pending);
+    this.pending = setTimeout(() => {
+      const { view } = this;
+      const ranges = markdownCodeRanges(view.state.doc.toString()).map(
+        ([from, to]) => markdownCodeFont.range(from, to));
+      view.dispatch({ effects: [refreshTypography.of(Decoration.set(ranges, true)), view.scrollSnapshot()] });
+    }, 0);
+  }
+
+  destroy() {
+    this.destroyed = true;
+    clearTimeout(this.pending);
+  }
+});
+
+const typography = [
+  typographyMarks,
+  typographyReading,
+  EditorView.contentAttributes.of({ class: "cm-markdown-typography" }),
+  EditorView.baseTheme({
+    ".cm-content.cm-markdown-typography": { fontFamily: "var(--markdown-prose-font, Georgia, ui-serif, serif)" },
+    ".cm-md-literal-font, .cm-md-code": { fontFamily: 'var(--editor-font, ui-monospace, Menlo, Consolas, monospace)' },
+  }),
+];
+
+export function markdownTypography(): Extension { return typography; }
+
+/** Compose display-only Markdown styling into an existing source view. */
 export function markdownStyling(): Extension {
   return [proseStyling(markdownProseOf), horizontalRuleStyling()];
 }

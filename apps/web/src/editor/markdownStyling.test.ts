@@ -6,6 +6,7 @@ import {
   fencedCodeRanges,
   isMarkdownPath,
   markdownDecorations,
+  markdownTypography,
   horizontalRuleStyling,
   parseMarkdownProse,
   proseDecorationRanges,
@@ -34,6 +35,41 @@ it("colours YAML frontmatter and keeps its comments out of Markdown prose", asyn
   expect(yamlFrontmatter("---\na: b\n")).toBeNull();
 });
 
+
+it("keeps code font ranges in both editable and read-only Markdown", async () => {
+  const { vi } = await import("vitest");
+  const source = [
+    '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">',
+    "A Unicode heading 🦀 with `inline code`.",
+    "",
+    "> ~~~~",
+    "> fenced source",
+    "> ~~~~",
+    "",
+    '<h:output id="result">',
+    "captured stdout",
+    "</h:output>",
+    "",
+    "More prose.",
+    "</h:doc>",
+  ].join("\n");
+  for (const readOnly of [false, true]) {
+    const view = new EditorView({ state: EditorState.create({
+      doc: source, selection: { anchor: 55 },
+      extensions: [EditorState.readOnly.of(readOnly), markdownTypography()],
+    }) });
+    try {
+      expect(view.contentDOM.classList.contains("cm-markdown-typography")).toBe(true);
+      await vi.waitFor(() => {
+        const literals = Array.from(view.contentDOM.querySelectorAll(".cm-md-literal-font"), span => span.textContent);
+        expect(literals).toEqual(expect.arrayContaining(["`inline code`", "> fenced source", "captured stdout"]));
+        expect(literals.join(" ")).not.toContain("More prose.");
+      });
+      expect(view.state.doc.toString()).toBe(source);
+      expect(view.state.selection.main.head).toBe(55);
+    } finally { view.destroy(); }
+  }
+});
 
 describe("markdownStyling — parseMarkdownProse", () => {
   it("finds headings with their level and dimmed `#` mark range", () => {

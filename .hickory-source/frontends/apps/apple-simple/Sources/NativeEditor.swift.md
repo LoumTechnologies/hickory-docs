@@ -1235,6 +1235,11 @@ On iOS, publish Tab and Return on the native responder while the current
 caret offer is available. Marked text and the ordinary editing commands keep
 their existing routing whenever no offer owns the key.
 
+Resolve the preferred family while the native editor mounts. Prose,
+headings and emphasis share the selected family and literal marks select
+the fixed-width face. The setting lives with editor navigation and
+appearance, so both editable and read-only source views pick it up.
+
 <ui:copy id="simple-7fad175521-0">
 // Only inspect the current logical line. Identifier movement never waits for parsing.
 private let simpleWholeWord = try! NSRegularExpression(pattern: #"[\p{L}\p{N}_][\p{L}\p{M}\p{N}_\u200C\u200D]*"#)

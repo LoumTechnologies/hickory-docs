@@ -19,7 +19,7 @@ import { languageFromPath, normalizeLanguage } from "./languages";
 import { findFileReferences, findLinks, inlineCodePattern, type MdLink } from "../lib/mdLinks";
 import { markdownLanguage } from "@codemirror/lang-markdown";
 import type { LanguageId } from "./languages";
-import { rawStructure } from "./hickLang";
+import { hickLangReady, rawStructure } from "./hickLang";
 
 export interface HickTag {
   from: number;
@@ -426,6 +426,38 @@ export function parseHickDoc(text: string): HickDocStructure {
 }
 
 /** Local file references share the literal exclusions of ordinary prose links. */
+function maskMarkdownRanges(source: string, ranges: readonly (readonly [number, number])[]): string {
+  if (!ranges.length) return source;
+  const masked = source.split("");
+  for (const [from, to] of ranges) {
+    for (let i = from; i < to; i++) if (masked[i] !== "\n" && masked[i] !== "\r") masked[i] = " ";
+  }
+  return masked.join("");
+}
+
+export function markdownCodeRanges(source: string): [number, number][] {
+  const structure = hickLangReady() && source.includes("<") && source.includes(":") ? parseStructure(source) : undefined;
+  const metadata = yamlFrontmatter(source);
+  const literal: [number, number][] = structure ? verbatimRanges(structure.blocks) : [];
+  if (metadata) literal.push([0, metadata.end]);
+  const masked = maskMarkdownRanges(source, [
+    ...literal, ...(structure?.tags.map(tag => [tag.from, tag.to] as const) ?? []),
+  ]);
+  markdownLanguage.parser.parse(masked).iterate({ enter(node) {
+    if (node.name === "FencedCode" || node.name === "CodeBlock" || node.name === "InlineCode") {
+      literal.push([node.from, node.to]);
+      return false;
+    }
+  } });
+  const merged: [number, number][] = [];
+  for (const [from, to] of literal.sort((a, b) => a[0] - b[0])) {
+    const previous = merged.at(-1);
+    if (previous && from <= previous[1]) previous[1] = Math.max(previous[1], to);
+    else if (from < to) merged.push([from, to]);
+  }
+  return merged;
+}
+
 export function proseFileReferences(
   source: string,
   literal: readonly (readonly [number, number])[] = [],
@@ -440,11 +472,7 @@ export function proseFileReferences(
   const excluded = [...literal, ...hidden, ...markdownLinks.map(link => [link.from, link.to] as const)];
   // Blank Hickory tags and payloads so the Markdown parser can see the prose
   // inside a document container. Keep UTF-16 offsets in the authored buffer.
-  const masked = hidden.length ? source.split("") : undefined;
-  if (masked) for (const [from, to] of hidden) {
-    for (let i = from; i < to; i++) if (masked[i] !== "\n" && masked[i] !== "\r") masked[i] = " ";
-  }
-  markdownLanguage.parser.parse(masked?.join("") ?? source).iterate({ enter(node) {
+  markdownLanguage.parser.parse(maskMarkdownRanges(source, hidden)).iterate({ enter(node) {
     if (["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock", "Link", "Image"].includes(node.name)) {
       excluded.push([node.from, node.to]);
       return false;

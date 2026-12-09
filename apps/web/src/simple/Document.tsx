@@ -990,7 +990,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
   if (state === "fallback") return <WorkspaceDocument {...props} />;
   return <div className="document-body">
     <div className="editor-row">
-      <div className="simple-rust-source-host" ref={placeholder}>
+      <div className="simple-rust-source-host" data-markdown={usesLiteratePresentation(buffer) || undefined} ref={placeholder}>
         {state === "opening" && <pre style={{ margin: 0, overflow: "hidden" }}>{buffer.text.slice(0, 32_768)}</pre>}
       </div>
       {overview ? <Minimap buffer={buffer} desktop={overview} /> : <div className="minimap" aria-hidden="true" />}
@@ -3579,7 +3579,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
     openFind(buffer);
   }}>
     <div className="editor-row">
-      <div className="simple-rust-source-host" ref={host}>
+      <div className="simple-rust-source-host" data-markdown={usesLiteratePresentation(buffer) || undefined} ref={host}>
         {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
         {active && <RustInlineLanguage buffer={buffer} pane={active} />}
         {active && <RustHover buffer={buffer} pane={active} />}
@@ -3939,6 +3939,7 @@ import { positionToUtf16, utf16ToPosition } from "../lsp/positions";
 import { sameDocumentUri,documentUri } from "../lsp/documentUri";
 import { diagnosticBoundSource } from "../lsp/diagnosticRevision";
 import { renderHoverMarkdown } from "../lsp/hoverMarkdown";
+import { markdownTypography } from "../editor/markdownStyling";
 import type { LspDiagnostic } from "../lsp/client";
 import { requestContextualAction } from "./WorkspaceChangeEvents";
 import { Buffer } from "./buffers";
@@ -4476,7 +4477,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     if (!cached) {
       const language = new Compartment(), prose = new Compartment(), completion=new Compartment(), address=new Compartment(), permission=new Compartment();
       const view = new EditorView({ dispatchTransactions:dispatchSourceSnippetTransactions,state: EditorState.create({ doc: buffer.text, ...(buffer.recoveryView?{selection:EditorSelection.single(editorOffsetIn(buffer.text,buffer.recoveryView.selection.anchor),editorOffsetIn(buffer.text,buffer.recoveryView.selection.head))}:{}), extensions: [
-        sourceText(buffer.text), sourceDelimiterPairs(() => buffer.file.path), specificationField, specificationNumbers, specificationPaint, history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
+        sourceText(buffer.text), ...(literate ? [markdownTypography()] : []), sourceDelimiterPairs(() => buffer.file.path), specificationField, specificationNumbers, specificationPaint, history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
           const line = breakpointLine(editor.state, editor.state.doc.lineAt(block.from).number - 1);
           if (line === null) return false;
           event.preventDefault(); editors.get(buffer)?.toggleBreakpoint?.(line); return true;

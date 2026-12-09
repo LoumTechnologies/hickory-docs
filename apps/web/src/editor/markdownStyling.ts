@@ -11,11 +11,12 @@
 //    blocks as verbatim, and provides the decorations from a StateField so
 //    heading heights are part of the same update (CodeMirror's layout rule).
 
-import { EditorState, StateField } from "@codemirror/state";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import type { Extension, Range, Transaction } from "@codemirror/state";
-import { Decoration, EditorView, WidgetType } from "@codemirror/view";
-import type { DecorationSet } from "@codemirror/view";
-import { scanMarkdownProse, yamlFrontmatter } from "./hickDoc";
+import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view";
+import type { DecorationSet, ViewUpdate } from "@codemirror/view";
+import { markdownCodeRanges, scanMarkdownProse, yamlFrontmatter } from "./hickDoc";
+import { hickLangReady, loadHickLang } from "./hickLang";
 import { paragraphReading } from "./paragraphReading";
 import type { Heading, InlineMark, ListMarker, ProseLine, QuoteLine, TaskItem } from "./hickDoc";
 
@@ -243,10 +244,61 @@ export function proseStyling(
   })];
 }
 
-/**
- * The output panes' markdown styling extension: same look as the document
- * editor's prose, display-only, composes with whatever else the pane loads.
- */
+const markdownCodeFont = Decoration.mark({ class: "cm-md-literal-font" });
+const refreshTypography = StateEffect.define<DecorationSet>();
+const typographyMarks = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(marks, tr) {
+    for (const effect of tr.effects) if (effect.is(refreshTypography)) return effect.value;
+    return marks.map(tr.changes);
+  },
+  provide: field => EditorView.decorations.from(field),
+});
+
+const typographyReading = ViewPlugin.fromClass(class {
+  private destroyed = false;
+  private pending?: ReturnType<typeof setTimeout>;
+
+  constructor(private view: EditorView) {
+    this.request();
+    if (!hickLangReady()) void loadHickLang().then(() => {
+      if (!this.destroyed) this.request();
+    }).catch(() => { /* The Markdown parser still resolves ordinary code ranges. */ });
+  }
+
+  update(update: ViewUpdate) {
+    if (update.docChanged) this.request();
+  }
+
+  private request() {
+    clearTimeout(this.pending);
+    this.pending = setTimeout(() => {
+      const { view } = this;
+      const ranges = markdownCodeRanges(view.state.doc.toString()).map(
+        ([from, to]) => markdownCodeFont.range(from, to));
+      view.dispatch({ effects: [refreshTypography.of(Decoration.set(ranges, true)), view.scrollSnapshot()] });
+    }, 0);
+  }
+
+  destroy() {
+    this.destroyed = true;
+    clearTimeout(this.pending);
+  }
+});
+
+const typography = [
+  typographyMarks,
+  typographyReading,
+  EditorView.contentAttributes.of({ class: "cm-markdown-typography" }),
+  EditorView.baseTheme({
+    ".cm-content.cm-markdown-typography": { fontFamily: "var(--markdown-prose-font, Georgia, ui-serif, serif)" },
+    ".cm-md-literal-font, .cm-md-code": { fontFamily: 'var(--editor-font, ui-monospace, Menlo, Consolas, monospace)' },
+  }),
+];
+
+export function markdownTypography(): Extension { return typography; }
+
+/** Compose display-only Markdown styling into an existing source view. */
 export function markdownStyling(): Extension {
   return [proseStyling(markdownProseOf), horizontalRuleStyling()];
 }

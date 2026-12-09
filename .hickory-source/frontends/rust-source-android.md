@@ -212,6 +212,13 @@ internal fun WorkspaceFileEditor(
     var document by remember(buffer) { mutableStateOf<EditorBuffer?>(null) }
     var view by remember(buffer) { mutableStateOf<RustEditorView?>(null) }
     val palette = LocalIDEEditorPalette.current
+    val markdown = isMarkdownSource(buffer.file.path)
+    val sansProse = LocalSansMarkdownProse.current
+    val proseTypeface = when {
+        !markdown -> android.graphics.Typeface.MONOSPACE
+        sansProse -> android.graphics.Typeface.SANS_SERIF
+        else -> android.graphics.Typeface.SERIF
+    }
     val scope = rememberCoroutineScope()
     val caretLanguage = remember(buffer, binding, scope) { RustCaretLanguage(buffer, binding, scope) }
     val assets = LocalContext.current.assets
@@ -281,6 +288,7 @@ internal fun WorkspaceFileEditor(
     val cursorVisible = !buffer.readOnly && !buffer.saving
     if (mounted != null && !failed) {
         androidx.compose.runtime.SideEffect {
+            if (mounted.typeface != proseTypeface && !mounted.hasSourceComposition) mounted.typeface = proseTypeface
             mounted.setTextColor(palette.foreground.toArgb())
             mounted.setHighlightColor(palette.selection.toArgb())
             mounted.isCursorVisible = cursorVisible
@@ -336,7 +344,7 @@ internal fun WorkspaceFileEditor(
         opened == null -> Text(
             buffer.state.text.take(2048).toString().trimEnd { it.isHighSurrogate() },
             modifier = modifier.fillMaxSize().background(palette.background).padding(8.dp),
-            fontFamily = FontFamily.Monospace, color = palette.foreground, fontSize = 13.sp, lineHeight = 18.sp,
+            fontFamily = if (markdown) markdownProseFamily(sansProse) else FontFamily.Monospace, color = palette.foreground, fontSize = 13.sp, lineHeight = 18.sp,
         )
         else -> Box(modifier.fillMaxSize().background(palette.background)) {
             val wrap = when (BuildConfig.EDITOR_SOFT_WRAP) {
@@ -345,6 +353,7 @@ internal fun WorkspaceFileEditor(
                 else -> SoftWrap.OFF
             }
             RustEditor(opened, Modifier.fillMaxSize(), binding::admit, binding::changed, softWrap = wrap) { editor ->
+                editor.typeface = proseTypeface
                 editor.textSize = 13f
                 editor.setLineSpacing(2f * editor.resources.displayMetrics.density, 1f)
                 view = editor
@@ -421,14 +430,22 @@ private fun RustFileLinks(buffer: DocumentBuffer, view: RustEditorView, binding:
     val revision = binding.contentRevision
     val source = buffer.text
     LaunchedEffect(buffer, path, revision, source) {
-        if (!source.contains('@') || source.length > 200_000 ||
-            path.substringAfterLast('.').lowercase() !in listOf("md", "markdown")) return@LaunchedEffect
+        if (!isMarkdownSource(path) || source.length > 200_000) return@LaunchedEffect
         val reading = withContext(Dispatchers.Default) { computeInlineMarkup(source, path) }
         if (buffer.file.path == path && binding.contentRevision == revision && buffer.matchesSource(source)) {
             buffer.inlineMarkup = reading
         }
     }
     val reading = buffer.inlineMarkup
+    LaunchedEffect(view, reading, revision, path) {
+        if (!isMarkdownSource(path) || reading.source != source) return@LaunchedEffect
+        view.sourceSnapshot().use { base ->
+            if (base.read(0, base.length) != source) return@use
+            val literals = reading.marks.filter { it.kind == "literal-font" || it.kind == "code" }
+                .sortedBy { it.from }.map { it.from.toLong() until it.to.toLong() }
+            view.presentLiteralFont(base, literals)
+        }
+    }
     if (reading.source != source || reading.links.isEmpty()) return
     var visible by remember(view, reading, revision, path) { mutableStateOf<List<Pair<InlineLink, Rect>>>(emptyList()) }
     DisposableEffect(view, reading, revision, path) {

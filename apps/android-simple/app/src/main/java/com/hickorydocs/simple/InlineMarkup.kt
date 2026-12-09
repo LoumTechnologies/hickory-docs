@@ -492,7 +492,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val separator = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$")
     val heading = Regex("^(#{1,6})\\s+")
     val styles = listOf("code" to Regex("`[^`\\n]+`"), "strong" to Regex("\\*\\*[^*\\n]+\\*\\*"), "em" to Regex("(?<!\\*)\\*[^*\\n]+\\*(?!\\*)"), "math" to Regex("(?<!\\\\)\\$([^$\\n]+)\\$"))
-    val opening = Regex("^\\s*<[A-Za-z_][\\w.-]*:(file|copy|cut|exec|container|diagram|math|table|entry|patch|expect)\\b[^>]*>")
+    val opening = Regex("^\\s*<[A-Za-z_][\\w.-]*:(file|copy|cut|exec|container|diagram|math|table|entry|patch|expect|output)\\b[^>]*>")
     var offset = 0; var fence = ""; var payload = ""; var table = false; var diffFence = false; var equationStart: Int? = null; var equationLine = 0; var equationOpen = 0; var tableStart: Int? = null; var tableLine = 0; var delimiter = ","
     val quoteMarker = Regex("""^ {0,3}(?:>[ \t]?)+""")
     val listMarker = Regex("""^( *)([-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)[ \t]*""")
@@ -511,13 +511,19 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     rows.forEachIndexed { line, rawRow ->
         val row = rawRow.removeSuffix("\r")
         val start = offset; offset += rawRow.length + 1; val trimmed = row.trim()
+        fun markLiteral(from: Int = 0) {
+            if (from < row.length) marks.add(InlineMark("literal-font", start + from, start + row.length))
+        }
         if (fence.isNotEmpty()) {
-            if (trimmed.startsWith(fence)) { fence = ""; diffFence = false }
+            markLiteral()
+            if (trimmed.startsWith(fence) && trimmed.all { it == fence.first() }) { fence = ""; diffFence = false }
             else if (diffFence) marks.add(InlineMark(if (row.startsWith('+')) "diff-add" else if (row.startsWith('-')) "diff-remove" else "code", start, start + row.length))
             return@forEachIndexed
         }
-        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) { fence = trimmed.take(3); diffFence = trimmed.dropWhile { it == trimmed[0] }.trim().substringBefore(' ') in listOf("diff", "patch"); table = false; return@forEachIndexed }
+        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) { markLiteral(); fence = trimmed.takeWhile { it == trimmed.first() }; diffFence = trimmed.dropWhile { it == trimmed[0] }.trim().substringBefore(' ') in listOf("diff", "patch"); table = false; return@forEachIndexed }
+        if (line <= frontMatterEnd) { markLiteral(); return@forEachIndexed }
         if (payload.isNotEmpty()) {
+            markLiteral()
             val close = row.indexOf("</")
             if (trimmed.contains(":" + payload + ">") && close >= 0) {
                 val from = equationStart
@@ -531,6 +537,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
         val opened = opening.find(row)
         if (opened != null) {
             payload = opened.groupValues[1]
+            markLiteral(opened.range.last + 1)
             if (payload == "math") { equationStart = start + opened.range.last + 1; equationLine = line; equationOpen = start + opened.range.first }
             if (payload == "table") {
                 tableStart = start + opened.range.last + 1; tableLine = line
@@ -556,6 +563,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
             val content = row.substring(prefixLength)
             val inQuoteFence = quote != null && quoteFence.isNotEmpty()
             val quotedFence = if (quote == null) null else quoteFenceMarker.matchEntire(content)
+            if (inQuoteFence || quotedFence != null) markLiteral(prefixLength)
             if (quotedFence != null) {
                 val (delimiter, tail) = quotedFence.destructured
                 if (!inQuoteFence) quoteFence = delimiter
@@ -578,6 +586,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
             }
             if (markers.isNotEmpty()) blockLines.add(MarkdownBlockLine(start, start + rawRow.length,
                 if (quote == null) null else quoteStart, depth, markers))
+            if (inQuoteFence || quotedFence != null) return@forEachIndexed
         }
         heading.find(row)?.let { marks.add(InlineMark("heading", start, start + row.length, it.groupValues[1].length)) }
         val codeRanges = mutableListOf<IntRange>()

@@ -176,6 +176,8 @@ void hick_editor_transformed_edit_release(HickEditorTransformedPlan *plan);
 /* These exports require Cargo features ffi and markdown. The UTF-8 JSON
  * byte slice belongs to the returned table index until it is closed. */
 typedef struct HickEditorMarkdownTables HickEditorMarkdownTables;
+/* JSON pairs of half-open UTF-16 source ranges drawn in the code font. */
+HickEditorMarkdownTables *hick_editor_markdown_literals(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_tables(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_blocks(const HickEditorSnapshot *source);
 HickEditorMarkdownTables *hick_editor_markdown_rich(const HickEditorSnapshot *source);

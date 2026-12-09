@@ -379,6 +379,18 @@ internal sealed class EditorBuffer : IDisposable
             return DecodeMarkdown(index);
         }
 
+        internal SourceSpan[] ReadMarkdownLiterals()
+        {
+            using var index = Native.hick_editor_markdown_literals(Handle);
+            if (index.IsInvalid) return [];
+            var data = Native.hick_editor_markdown_tables_data(index, out var length);
+            if (data == 0 || length == 0) return [];
+            var bytes = new byte[checked((int)length)];
+            Marshal.Copy(data, bytes, 0, bytes.Length);
+            return (JsonSerializer.Deserialize<long[][]>(bytes) ?? [])
+                .Select(range => new SourceSpan(range[0], range[1])).ToArray();
+        }
+
         private static MarkdownBlock[] DecodeMarkdown(MarkdownIndexHandle index)
         {
             if (index.IsInvalid) return [];
@@ -777,6 +789,9 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
     internal static extern bool hick_editor_snapshot_equal(SnapshotHandle first, SnapshotHandle second);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern MarkdownIndexHandle hick_editor_markdown_literals(SnapshotHandle snapshot);
+
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern MarkdownIndexHandle hick_editor_markdown_blocks(SnapshotHandle snapshot);
 

@@ -765,7 +765,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         ("em", UInt8(ascii: "*"), #"(?<!\*)\*[^*\n]+\*(?!\*)"#),
         ("math", UInt8(ascii: "$"), #"(?<!\\)\$([^$\n]+)\$"#),
     ].map { ($0.0, $0.1, try! NSRegularExpression(pattern: $0.2)) }
-    let opening = try! NSRegularExpression(pattern: #"^\s*<[A-Za-z_][\w.-]*:(file|copy|cut|exec|container|diagram|math|table|entry|patch|expect)\b[^>]*>"#)
+    let opening = try! NSRegularExpression(pattern: #"^\s*<[A-Za-z_][\w.-]*:(file|copy|cut|exec|container|diagram|math|table|entry|patch|expect|output)\b[^>]*>"#)
     var offset = 0, fence = "", payload = "", table = false, diffFence = false
     var equationStart: Int?, equationLine = 0, equationOpen = 0
     var tableStart: Int?, tableLine = 0, delimiter = ","
@@ -800,6 +800,9 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
             }
         }
         let rowRange = NSRange(location: offset, length: rawRow.utf16.count)
+        func markCode(from: Int = 0) {
+            if from < rowRange.length { result.marks.append(InlineMark(kind: "code-font", range: NSRange(location: offset + from, length: rowRange.length - from))) }
+        }
         if !fence.isEmpty {
             if rowRange.length > 0 { result.marks.append(InlineMark(kind: "code-font", range: rowRange)) }
             if trimmed.hasPrefix(fence), trimmed.allSatisfy({ $0 == fence.first }) {
@@ -818,8 +821,9 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
             continue
         }
         let ns = row as NSString, all = NSRange(location: 0, length: row.utf16.count)
+        if frontMatterEnd.map({ line <= $0 }) == true { markCode(); continue }
         if !payload.isEmpty {
-            if rowRange.length > 0, ["file", "copy", "cut", "exec", "container", "entry", "patch", "expect"].contains(payload) {
+            if rowRange.length > 0, ["file", "copy", "cut", "exec", "container", "entry", "patch", "expect", "output"].contains(payload) {
                 result.marks.append(InlineMark(kind: "code-font", range: rowRange))
             }
             if trimmed.contains(":" + payload + ">"), let close = row.range(of: "</") {
@@ -838,6 +842,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         }
         if bytes.containsMarkupByte(UInt8(ascii: "<")), let match = opening.firstMatch(in: row, range: all) {
             payload = ns.substring(with: match.range(at: 1))
+            if ["file", "copy", "cut", "exec", "container", "entry", "patch", "expect", "output"].contains(payload) { markCode(from: NSMaxRange(match.range)) }
             if payload == "math" { equationStart = offset + NSMaxRange(match.range); equationLine = line; equationOpen = offset + match.range.location }
             if payload == "table" {
                 tableStart = offset + NSMaxRange(match.range); tableLine = line; delimiter = ","

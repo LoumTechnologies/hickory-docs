@@ -406,6 +406,18 @@ internal sealed class EditorBuffer : IDisposable
             return DecodeMarkdown(index);
         }
 
+        internal SourceSpan[] ReadMarkdownLiterals()
+        {
+            using var index = Native.hick_editor_markdown_literals(Handle);
+            if (index.IsInvalid) return [];
+            var data = Native.hick_editor_markdown_tables_data(index, out var length);
+            if (data == 0 || length == 0) return [];
+            var bytes = new byte[checked((int)length)];
+            Marshal.Copy(data, bytes, 0, bytes.Length);
+            return (JsonSerializer.Deserialize<long[][]>(bytes) ?? [])
+                .Select(range => new SourceSpan(range[0], range[1])).ToArray();
+        }
+
         private static MarkdownBlock[] DecodeMarkdown(MarkdownIndexHandle index)
         {
             if (index.IsInvalid) return [];
@@ -810,6 +822,9 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
     internal static extern bool hick_editor_snapshot_equal(SnapshotHandle first, SnapshotHandle second);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern MarkdownIndexHandle hick_editor_markdown_literals(SnapshotHandle snapshot);
+
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern MarkdownIndexHandle hick_editor_markdown_blocks(SnapshotHandle snapshot);
 
@@ -1335,6 +1350,11 @@ through the exact published ranges and clears them on a source replacement.
 For call hints, the batch notification includes the original typed opener
 and the caret now inside the pair.
 
+Keep font choices on the native source control. RichEdit paints the base
+font and revision-matched literal runs in the same selection and scroll
+preserving operation as source colors. The preview worker computes the runs
+off the UI thread.
+
 <winhost:copy id="editor-windows-mount">
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -1389,6 +1409,20 @@ public sealed class HickoryEditor : UserControl
     private EditorBuffer.Snapshot? authorshipSnapshot;
     private IReadOnlyList<SourceSpan> authorshipRanges = [];
     private bool paintedSourceColors;
+    private static readonly Font SerifProse = new("Georgia", 10f);
+    private static readonly Font SansProse = new("Segoe UI", 10f);
+    private Font? proseFont;
+    private EditorBuffer.Snapshot? typographySnapshot;
+    private SourceSpan[] literalRanges = [];
+
+    public void SetMarkdownProseFont(bool sans)
+    {
+        if (!markdownEnabled) return;
+        var font = sans ? SansProse : SerifProse;
+        if (font == proseFont) return;
+        proseFont = font;
+        PaintSourceColors();
+    }
     private bool deferredSourceColors;
     private EditorBuffer.Snapshot? semanticSnapshot;
     private (SourceSpan Span, int Slot)[] semanticRanges = [];
@@ -1510,7 +1544,7 @@ public sealed class HickoryEditor : UserControl
         if (!input.IsHandleCreated || input.TextLength == 0) return;
         var current = authorshipSnapshot == snapshot && !SystemInformation.HighContrast;
         var semantic = semanticSnapshot == snapshot && !SystemInformation.HighContrast && semanticPalette.Length == 7;
-        if (!paintedSourceColors && !current && !semantic) return;
+        if (!paintedSourceColors && !current && !semantic && proseFont is null) return;
         var previous = installing;
         installing = true;
         try
@@ -1563,7 +1597,19 @@ public sealed class HickoryEditor : UserControl
                     if (from < to) parts.Add((from, to - from, color));
                 }
             }
-            input.PaintSourceColors(parts);
+            var literals = new List<LocalSpan>();
+            if (typographySnapshot == snapshot)
+            {
+                foreach (var range in literalRanges)
+                {
+                    if (range.End <= window.Start) continue;
+                    if (range.Start >= stop) break;
+                    if (window.Local(Math.Max(window.Start, range.Start)) is int from &&
+                        window.Local(Math.Min(stop, range.End), true) is int to && from < to)
+                        literals.Add(new LocalSpan(from, to));
+                }
+            }
+            input.PaintSourceColors(parts, proseFont, literals);
             paintedSourceColors = parts.Count != 0;
         }
         finally { installing = previous; }
@@ -3114,10 +3160,18 @@ as a single band sized for the largest label.
             snapshot == expected && configuration == markdownConfiguration;
         try
         {
-            var reading = await Task.Run(() => new MarkdownPreviewIndex(opening
+            var typography = proseFont is not null;
+            var (reading, literals) = await Task.Run(() => (new MarkdownPreviewIndex(opening
                 ? captured.ReadMarkdownOpening(includeEquations, includeInline)
-                : captured.ReadMarkdownBlocks(includeInline)));
+                : captured.ReadMarkdownBlocks(includeInline)),
+                !opening && typography ? captured.ReadMarkdownLiterals() : null));
             if (!Current() || (opening && reading.IsEmpty)) return;
+            if (literals is not null)
+            {
+                typographySnapshot = snapshot;
+                literalRanges = literals;
+                PaintSourceColors();
+            }
             markdown = reading;
             markdownOpening = opening;
             ClearMarkdownViews();
@@ -4631,7 +4685,8 @@ return a backward selection with the original gesture intact.
             return new LocalSpan(first, end >= first && end <= length ? end : length);
         }
 
-        internal void PaintSourceColors(IReadOnlyList<(int Start, int Length, Color Color)> parts)
+        internal void PaintSourceColors(IReadOnlyList<(int Start, int Length, Color Color)> parts,
+            Font? prose, IReadOnlyList<LocalSpan> literals)
         {
             var start = SelectionStart;
             var length = SelectionLength;
@@ -4644,6 +4699,15 @@ return a backward selection with the original gesture intact.
             {
                 SelectAll();
                 SelectionColor = ForeColor;
+                if (prose is not null)
+                {
+                    SelectionFont = prose;
+                    foreach (var range in literals)
+                    {
+                        Select(range.Start, range.End - range.Start);
+                        SelectionFont = Font;
+                    }
+                }
                 foreach (var part in parts)
                 {
                     Select(part.Start, part.Length);

@@ -15,12 +15,47 @@ Related contracts: [Keep a prediction separate from the answer it is tested agai
 <a id="f-c9651595b18d-FeatureSettings"></a>
 ### `FeatureSettings`
 
+Keep the Markdown font preference local to the user's browser. An open
+editor and a published reader consume the same CSS property, so changing the
+choice does not recreate their text controls or change the source.
+
 <storycode:copy id="f-c9651595b18d-FeatureSettings">
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useUiCommands, useUiPendingHumanActions } from "../lib/uiActionBridge";
 import { useUiReading } from "../lib/uiReading";
 import "./FeatureSettings.css";
+
+const proseFontKey = "editor.proseFont";
+type ProseFont = "serif" | "sans";
+const proseFonts: Record<ProseFont, string> = {
+  serif: "Georgia, ui-serif, serif",
+  sans: "system-ui, sans-serif",
+};
+
+let currentProseFont: ProseFont = "serif";
+
+export function applyStoredProseFont() {
+  try { currentProseFont = localStorage.getItem(proseFontKey) === "sans" ? "sans" : "serif"; }
+  catch { /* Retain the current choice when browser storage is unavailable. */ }
+  document.documentElement.style.setProperty("--markdown-prose-font", proseFonts[currentProseFont]);
+  return currentProseFont;
+}
+
+export function ProseFontSetting({ onChange }: { onChange?: (choice: ProseFont) => void }) {
+  const [choice, setChoice] = useState(currentProseFont);
+  const [error, setError] = useState("");
+  return <><label>Markdown prose font <select value={choice} onChange={event => {
+    const next = event.target.value === "sans" ? "sans" : "serif";
+    currentProseFont = next;
+    setChoice(next);
+    document.documentElement.style.setProperty("--markdown-prose-font", proseFonts[next]);
+    onChange?.(next);
+    try { localStorage.setItem(proseFontKey, next); setError(""); }
+    catch { setError("The font changed for this session. Allow local storage to keep it after reload."); }
+  }}><option value="serif">Serif</option><option value="sans">System sans-serif</option></select></label>
+    {error && <p role="status">{error}</p>}</>;
+}
 
 /** Settings stay beside the feature they control, outside pane clipping. */
 export function FeatureSettings({ label, children, owner }: { label: string; children: ReactNode; owner?: string }) {

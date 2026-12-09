@@ -51,6 +51,20 @@ public sealed class HickoryEditor : UserControl
     private EditorBuffer.Snapshot? authorshipSnapshot;
     private IReadOnlyList<SourceSpan> authorshipRanges = [];
     private bool paintedSourceColors;
+    private static readonly Font SerifProse = new("Georgia", 10f);
+    private static readonly Font SansProse = new("Segoe UI", 10f);
+    private Font? proseFont;
+    private EditorBuffer.Snapshot? typographySnapshot;
+    private SourceSpan[] literalRanges = [];
+
+    public void SetMarkdownProseFont(bool sans)
+    {
+        if (!markdownEnabled) return;
+        var font = sans ? SansProse : SerifProse;
+        if (font == proseFont) return;
+        proseFont = font;
+        PaintSourceColors();
+    }
     private bool deferredSourceColors;
     private EditorBuffer.Snapshot? semanticSnapshot;
     private (SourceSpan Span, int Slot)[] semanticRanges = [];
@@ -172,7 +186,7 @@ public sealed class HickoryEditor : UserControl
         if (!input.IsHandleCreated || input.TextLength == 0) return;
         var current = authorshipSnapshot == snapshot && !SystemInformation.HighContrast;
         var semantic = semanticSnapshot == snapshot && !SystemInformation.HighContrast && semanticPalette.Length == 7;
-        if (!paintedSourceColors && !current && !semantic) return;
+        if (!paintedSourceColors && !current && !semantic && proseFont is null) return;
         var previous = installing;
         installing = true;
         try
@@ -225,7 +239,19 @@ public sealed class HickoryEditor : UserControl
                     if (from < to) parts.Add((from, to - from, color));
                 }
             }
-            input.PaintSourceColors(parts);
+            var literals = new List<LocalSpan>();
+            if (typographySnapshot == snapshot)
+            {
+                foreach (var range in literalRanges)
+                {
+                    if (range.End <= window.Start) continue;
+                    if (range.Start >= stop) break;
+                    if (window.Local(Math.Max(window.Start, range.Start)) is int from &&
+                        window.Local(Math.Min(stop, range.End), true) is int to && from < to)
+                        literals.Add(new LocalSpan(from, to));
+                }
+            }
+            input.PaintSourceColors(parts, proseFont, literals);
             paintedSourceColors = parts.Count != 0;
         }
         finally { installing = previous; }
@@ -1317,10 +1343,18 @@ public sealed class HickoryEditor : UserControl
             snapshot == expected && configuration == markdownConfiguration;
         try
         {
-            var reading = await Task.Run(() => new MarkdownPreviewIndex(opening
+            var typography = proseFont is not null;
+            var (reading, literals) = await Task.Run(() => (new MarkdownPreviewIndex(opening
                 ? captured.ReadMarkdownOpening(includeEquations, includeInline)
-                : captured.ReadMarkdownBlocks(includeInline)));
+                : captured.ReadMarkdownBlocks(includeInline)),
+                !opening && typography ? captured.ReadMarkdownLiterals() : null));
             if (!Current() || (opening && reading.IsEmpty)) return;
+            if (literals is not null)
+            {
+                typographySnapshot = snapshot;
+                literalRanges = literals;
+                PaintSourceColors();
+            }
             markdown = reading;
             markdownOpening = opening;
             ClearMarkdownViews();
@@ -2486,7 +2520,8 @@ public sealed class HickoryEditor : UserControl
             return new LocalSpan(first, end >= first && end <= length ? end : length);
         }
 
-        internal void PaintSourceColors(IReadOnlyList<(int Start, int Length, Color Color)> parts)
+        internal void PaintSourceColors(IReadOnlyList<(int Start, int Length, Color Color)> parts,
+            Font? prose, IReadOnlyList<LocalSpan> literals)
         {
             var start = SelectionStart;
             var length = SelectionLength;
@@ -2499,6 +2534,15 @@ public sealed class HickoryEditor : UserControl
             {
                 SelectAll();
                 SelectionColor = ForeColor;
+                if (prose is not null)
+                {
+                    SelectionFont = prose;
+                    foreach (var range in literals)
+                    {
+                        Select(range.Start, range.End - range.Start);
+                        SelectionFont = Font;
+                    }
+                }
                 foreach (var part in parts)
                 {
                     Select(part.Start, part.Length);

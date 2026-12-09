@@ -48,7 +48,7 @@ import type { AdoptResponse, PlainFile } from "../api/types";
 import { changeFlashField, flashSpans } from "../editor/changeFlash";
 import { languageExtensions, languageFromPath } from "../editor/languages";
 import { forgetFocusedEditor, markFocusedEditor } from "../editor/activeEditor";
-import { fencedCodeRanges, isMarkdownPath, markdownStyling } from "../editor/markdownStyling";
+import { fencedCodeRanges, isMarkdownPath, markdownStyling, markdownTypography } from "../editor/markdownStyling";
 import { mdLinks } from "../editor/mdLinks";
 import { taskCheckboxes } from "../editor/taskList";
 import { renderedMath } from "../editor/mathRender";
@@ -685,7 +685,7 @@ export function PlainFilePane({
       // Ordinary Markdown files use the same file-reference navigation as
       // literate documents. Preserve the source ranges inside code fences.
       ...(isMarkdownPath(path) ? [
-        markdownStyling(), taskCheckboxes(), renderedMath(),
+        markdownTypography(), markdownStyling(), taskCheckboxes(), renderedMath(),
         mdLinks({ docPath: () => path, skip: state => fencedCodeRanges(state.doc.toString()) }),
       ] : []),
       // Both kinds of completion: what is in scope here, from the

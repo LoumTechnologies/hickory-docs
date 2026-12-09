@@ -173,6 +173,8 @@ import { SearchQuery, search, setSearchQuery, replaceAll } from "@codemirror/sea
 import { gutterIconLayout } from "./gutterIconLayout";
 
 /** Which of the two looks an editor wears. */
+import { markdownTypography } from "./markdownStyling";
+
 export type ChromeKind = "document" | "code";
 
 </storycode:copy>
@@ -200,7 +202,7 @@ focus containment and Escape dismissal keep keyboard interaction consistent.
  */
 export function editorChrome(kind: ChromeKind): Extension {
   const code = kind === "code";
-  return [gutterIconLayout, EditorView.theme({
+  return [gutterIconLayout, ...(code ? [] : [markdownTypography()]), EditorView.theme({
     "&": {
       color: "var(--fg)",
       backgroundColor: "transparent",

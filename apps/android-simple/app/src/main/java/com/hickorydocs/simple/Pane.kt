@@ -105,6 +105,13 @@ private fun ideEditorPalette(vararg rgb: Int) =
     IDEEditorPalette(rgb.map { androidx.compose.ui.graphics.Color(it or 0xff000000.toInt()) })
 
 internal val LocalIDEEditorPalette = compositionLocalOf { classicLight }
+internal val LocalSansMarkdownProse = compositionLocalOf { false }
+
+internal fun isMarkdownSource(path: String) =
+    path.substringAfterLast('.', "").equals("md", ignoreCase = true) ||
+        path.substringAfterLast('.', "").equals("markdown", ignoreCase = true)
+
+internal fun markdownProseFamily(sans: Boolean) = if (sans) FontFamily.SansSerif else FontFamily.Serif
 
 @Composable internal fun ideEditorPalette(studio: Boolean): IDEEditorPalette {
     val dark = LocalWorkspaceDark.current
@@ -1104,6 +1111,7 @@ private data class AndroidSymbolDocumentationRequest(
     var menu by remember { mutableStateOf(false) }
     LaunchedEffect(buffer.showSnippetTools){if(buffer.showSnippetTools){menu=true;buffer.showSnippetTools=false}}
     val editorPalette = LocalIDEEditorPalette.current
+    val sourceFamily = if (isMarkdownSource(buffer.file.path)) markdownProseFamily(LocalSansMarkdownProse.current) else FontFamily.Monospace
     val authoredRanges = buffer.currentAuthorship?.ranges.orEmpty()
     val editorOutline = MaterialTheme.colorScheme.outline
     val color = MaterialTheme.colorScheme.primary
@@ -1971,7 +1979,7 @@ private data class AndroidSymbolDocumentationRequest(
                         }
                     }
                 },
-                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, color = editorPalette.foreground),
+                textStyle = TextStyle(fontFamily = sourceFamily, fontSize = 13.sp, lineHeight = 18.sp, color = editorPalette.foreground),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
             }
             }

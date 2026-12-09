@@ -59,10 +59,13 @@ import { Agent, AgentHistory, AgentHistoryPane, AgentSession, AgentTabTitle } fr
 import {AgentProposalReview} from "./AgentProposalView";
 import {prepareRecordedPatch,proposalEditorContext,type ProposalSelection,type ReviewRecordedPatch} from "./AgentProposalAdapter";
 import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move, remove, split, update, dock, dropEdge, type Edge, type Axis, type Layout } from "./layout";
+import { applyStoredProseFont, ProseFontSetting } from "../components/FeatureSettings";
+
 const editorPaletteKey = "editor.palette";
 const editorInlayHintsKey = "editor.inlayHints";
 type EditorPaletteFamily = "classic" | "studio";
 type NativePaletteBridge = {
+  setMarkdownProseFont?: (choice: "serif" | "sans") => void;
   setEditorPalette?: (palette: EditorPaletteFamily, dark: boolean) => void;
   setEditorPaletteWithSemantic?: (palette: EditorPaletteFamily, dark: boolean, semantic: number[]) => void;
 };
@@ -109,6 +112,13 @@ function applyEditorPalette(palette: EditorPaletteFamily) {
   })
     .catch(() => { /* CSS still styles the browser fallback. */ });
 }
+
+function applyNativeProseFont(choice: "serif" | "sans") {
+  const bridge = host.hickoryQtSource ?? host.hickoryWinFormsSource;
+  void bridge?.then(native => native?.setMarkdownProseFont?.(choice)).catch(() => {});
+}
+
+applyNativeProseFont(applyStoredProseFont());
 
 function applyAppearance(value: string | null) {
   appearance = value === "light" || value === "dark" ? value : "system";
@@ -173,6 +183,7 @@ function EditorSettings() {
   const [inlayHints, setInlayHints] = useState(() => document.documentElement.dataset.editorInlayHints !== "off");
   const [modes, setModes] = useState(() => ({ control: wordNavigationMode("control"), alt: wordNavigationMode("alt") }));
   return <fieldset><legend>Editor settings</legend>
+    <ProseFontSetting onChange={applyNativeProseFont} />
     <label><input type="checkbox" checked={inlayHints} onChange={event => {
       const enabled = event.target.checked;
       const value = enabled ? "on" : "off";
