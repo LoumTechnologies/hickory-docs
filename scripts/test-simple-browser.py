@@ -1625,9 +1625,13 @@ def table_focus_controls_acceptance(driver, folder, backend):
     assert above["y"] < previous[1] and above["y"] + above["height"] > previous[0], inline
     assert below["y"] < following[1] and below["y"] + below["height"] > following[0], inline
 
+    # The outline belongs to the full cell on both clicks, even when the text
+    # box occupies only the top of the row.
+    short = {"cell": "A2", "text": "one", "fullOutline": True}
+    empty = {"cell": "B2", "text": "", "fullOutline": True}
     driver.act("open", path="table-selection.md")
-    assert driver.act("select-table-cell-below-text", row=1, column=0) == {"cell": "A2", "text": "one"}
-    assert driver.act("select-table-cell-below-text", row=1, column=1) == {"cell": "B2", "text": ""}
+    assert driver.act("select-table-cell-below-text", row=1, column=0) == short
+    assert driver.act("select-table-cell-below-text", row=1, column=1) == empty
 
     native_url = (ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table"
     driver.act("native-table", url=native_url, backend=backend, source="A,B\none,two\n", format="csv",
@@ -1647,8 +1651,8 @@ def table_focus_controls_acceptance(driver, folder, backend):
     # Apple and Android package the same spreadsheet bundle. Exercise mouse
     # and touch input on it while keeping the host-supplied table unchanged.
     driver.act("native-table", url=native_url, backend=backend, source=selection_source, format="markdown", touch=True)
-    assert driver.act("select-table-cell-below-text", row=1, column=0) == {"cell": "A2", "text": "one"}
-    assert driver.act("select-table-cell-below-text", row=1, column=1, touch=True) == {"cell": "B2", "text": ""}
+    assert driver.act("select-table-cell-below-text", row=1, column=0) == short
+    assert driver.act("select-table-cell-below-text", row=1, column=1, touch=True) == empty
     assert driver.act("native-table-source") == selection_source
 
 

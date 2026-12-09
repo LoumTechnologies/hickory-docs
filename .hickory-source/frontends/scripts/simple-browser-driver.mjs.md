@@ -4469,9 +4469,15 @@ try {
           const position = { x: bounds.width / 2, y: (contentBottom + bounds.height) / 2 };
           if (request.touch) await cell.tap({ position });
           else await cell.click({ position });
+          const fullOutline = await cell.evaluate(element => {
+            const outline = getComputedStyle(element);
+            return outline.outlineStyle === "solid" && outline.outlineWidth === "2px"
+              && outline.outlineOffset === "-2px" && getComputedStyle(element.firstElementChild).outlineStyle === "none";
+          });
           value = {
             cell: await table.getByTestId("table-panel-name").textContent(),
             text: await table.locator(".table-panel__formula").inputValue(),
+            fullOutline,
           };
           break;
         }

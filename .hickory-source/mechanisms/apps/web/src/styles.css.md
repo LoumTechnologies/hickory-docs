@@ -38,6 +38,11 @@ horizontally without spending line height on a scrollbar. The
 [mounted Apple witness](../../../../frontends/apps/apple-simple/Tests/ParityTests.swift.md)
 checks the control bounds and keyboard access within that strip.
 
+Draw the selection outline on the table cell so it spans the row even when its
+text box is shorter than a neighboring wrapped value. The text box and inline
+input still receive focus. The [browser and native bundle witness](../../../../frontends/scripts/test-simple-browser.py.md)
+checks the outline on short and empty cells in a tall row.
+
 <storycode:entry path="apps/web/src/styles.css">
 /* Hickory Docs — restrained, tool-grade UI. System fonts, no framework. */
 
@@ -7905,13 +7910,8 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   display: block;
   padding: 0.16rem 0.4rem;
   min-height: 1.2em;
-  /* The cell fills its row, which matters the moment a row is dragged taller:
-     the span used to be as tall as its one line of text, so the space added
-     underneath belonged to the `td` and not to any cell. Clicking there hit
-     nothing — the selection did not move, focus left the grid, and the ruler
-     dropped back from naming the table's columns to measuring prose, which is
-     what it looks like from the outside. The row's height is declared on the
-     `td`, so this percentage always has something to resolve against. */
+  /* Fixed-height rows let the text box fill the cell. Prose-wrapped rows
+     size it to its content and use the tallest cell to size the row. */
   height: 100%;
   box-sizing: border-box;
   overflow: hidden;
@@ -7926,17 +7926,13 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
    set only where the table can be edited: a read-only table is text somebody
    may well want to select and copy. */
 .table-panel__cell[role="gridcell"] { user-select: none; }
-/* The selected cell keeps its ring when focus moves to a button — that is the
-   whole point of selection surviving blur, and the ring is how you can tell.
-   Focus draws the SAME ring rather than a competing one: the two are the same
-   rectangle, and a selected cell must look identical whether or not the
-   keyboard happens to be pointed at it. (Tabbing into the grid from outside
-   focuses a cell that was never selected, which is the one case where the
-   focus half earns its keep on its own.) */
-.table-panel__grid .table-panel__cell--selected,
-.table-panel__grid .table-panel__cell:focus-visible {
+/* Keep one full-cell ring for selection, keyboard focus and inline editing. */
+.table-panel__grid td:has(> .table-panel__cell--selected, > .table-panel__cell:focus-visible, > .table-panel__input) {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
+}
+.table-panel__grid .table-panel__cell:focus-visible {
+  outline: none;
 }
 /* The rest of a range. The anchor keeps the ring — it is still the cell the
    formula bar edits — and everything swept with it gets a wash instead, so a
@@ -7988,8 +7984,7 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   background: var(--bg-raised);
   color: var(--fg);
   font: inherit;
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  outline: none;
 }
 /* Match the pane dividers while giving the table its own pointer target. */
 .table-panel__height {
