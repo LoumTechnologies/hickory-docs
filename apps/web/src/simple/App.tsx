@@ -232,6 +232,15 @@ type OpenFileOptions = {
 };
 type OpenedFile = {buffer: Buffer; current: () => boolean};
 type NavigationPoint = SemanticLocation & { view?: SourceNavigationView };
+const newFileActions = [
+  ["file.new", "New Tab"], ["file.newProject", "New Project…"], ["file.window", "New Window"],
+] as const;
+type NewFileAction = typeof newFileActions[number][0];
+
+function openBlankWindow() {
+  window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");
+}
+
 export function App() {
   const [connection, setConnection] = useState<"opening" | "welcome" | "opened">(() =>
     new URLSearchParams(location.search).has("blank-window") ? "welcome" : "opening");
@@ -301,6 +310,7 @@ export function App() {
   return <>
     {mounted && <div hidden={connection !== "opened"} ref={element => { if (element) element.inert = connection !== "opened"; }}>
       <WorkspaceApp connected={connection === "opened"}
+        initialAction={new URLSearchParams(location.search).get("new") as NewFileAction | null}
         sendDecision={change => reviewOnWorkspaceWindow(claim.current, change)} />
     </div>}
     {connection === "opening" && <main className="workspace-welcome"><p role="status">Opening folder…</p></main>}
@@ -308,8 +318,9 @@ export function App() {
   </>;
 }
 
-export function WorkspaceApp({ connected = true, sendDecision }: {
+export function WorkspaceApp({ connected = true, sendDecision, initialAction }: {
   connected?: boolean;
+  initialAction?: NewFileAction | null;
   sendDecision?: (change: DecisionCommand) => Promise<void>;
 }) {
   const connectedNow = useRef(connected);
@@ -350,7 +361,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [coverageRequest, setCoverageRequest] = useState<{ scope: string; target?: ProjectCoverageTarget; opener?: HTMLButtonElement | null } | null>(null);
   const [showTests,setShowTests]=useState(false);
   const [performanceScope, setPerformanceScope] = useState<string | null>(null);
-  const [newProjectScope, setNewProjectScope] = useState<string | null>(null);
+  const [newProject, setNewProject] = useState<{scope: string; folder: string} | null>(null);
+  const startupAction = useRef(initialAction);
   const [scaffoldSessions, setScaffoldSessions] = useState<{id: string; scope: string}[]>([]);
   const [showTemplates,setShowTemplates]=useState(false);
   const [showRecovery,setShowRecovery]=useState(false);
@@ -404,6 +416,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const owner = agentOwner.current, agent = owner.session;
   const agentCurrent = () => connectedNow.current && agentOwner.current === owner;
   const overlayCurrent = () => connectedNow.current && overlayWorkspace() === overlayScope;
+  function openProject(folder: string) {
+    if (overlayCurrent() && (folder === "" || findPath(folder)?.dir)) {
+      setNewProject({scope: overlayScope, folder});
+    }
+  }
   useEffect(() => {
     if (!connected || !buffers.workspaceId) return;
     let stopped = false, reading = false;
@@ -661,7 +678,9 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       if (!current()) return;
       if (path === null) {
         resolved = true;
-        openFolderReadme(response.tree, () => attached && connectedNow.current && liveLayout.current === initial);
+        if (!startupAction.current) {
+          openFolderReadme(response.tree, () => attached && connectedNow.current && liveLayout.current === initial);
+        }
         return;
       }
       const file = findPath(path, response.tree);
@@ -1131,6 +1150,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
             } }} /></div>
         <footer className="pane-status" aria-label="Files status">
           <span className="pane-status-label" title={root}>{root}</span>
+          <button onClick={() => openProject(filesFolder)}>New Project Here…</button>
           {reading && <span role="status" title={listingFailure.current ?? undefined}>{reading}</span>}
           {filesReading === "failed" && <button aria-label="Retry Files refresh" onClick={() => void loadFiles()}>Retry</button>}
         </footer>
@@ -1243,8 +1263,22 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const selectionTarget = buffer ?? (active && isAgentTab(active) ? (conversations.get(active) ?? agent).draft : undefined);
   const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,commentEditor:!!selectionTarget&&!selectionTarget.readonly&&!selectionTarget.resourceDeleted&&!selectionTarget.saving,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
   const contextRef=useRef(context);contextRef.current=context;
+  useEffect(() => {
+    if (initialAction) startupAction.current = initialAction;
+  }, [initialAction]);
+  useEffect(() => {
+    if (!connected || workspaceLookup !== "opened" || !startupAction.current) return;
+    const action = startupAction.current;
+    startupAction.current = null;
+    const url = new URL(location.href);
+    url.searchParams.delete("new");
+    history.replaceState(history.state, "", url);
+    if (action === "file.new") newTab();
+    if (action === "file.newProject") openProject("");
+  }, [connected, workspaceLookup, initialAction]);
+
   const handlers:Record<string,()=>void>={
-    "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.newProject":()=>{if(overlayCurrent())setNewProjectScope(overlayScope);},"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
+    "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.newProject":()=>openProject(filesFolder),"file.window":openBlankWindow,
     "file.save":()=>{void saveCurrent();},"file.saveAs":()=>{void saveAs();},"file.saveAll":()=>{void saveAll();},"file.refresh":()=>{const recheck = buffer?.startupWorkspace === undefined; void loadFiles().then(() => { if (recheck) return refreshCurrentSource(); });},"file.close":()=>{if(active)close(active);},
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
     "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
@@ -1264,7 +1298,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const handlersRef=useRef(handlers);handlersRef.current=handlers;
   const commands=workspaceCommands(()=>contextRef.current,Object.fromEntries(Object.keys(handlers).map(id=>[id,()=>handlersRef.current[id]?.()])));
   const focusCurrent = () => { if (buffer) focusSourceEditor(buffer); };
-  const commandMenu = (group: string) => commands.filter(command => command.group === group && command.id in handlers).map(command => {
+  const commandMenu = (group: string, include = (_id: string) => true) => commands
+    .filter(command => command.group === group && command.id in handlers && include(command.id)).map(command => {
     if (command.id === "workspace.analysis") {
       return <WorkspaceAnalysisView key={command.id} buffers={buffers} files={workspaceFiles} model={analysis} focusCurrent={focusCurrent} />;
     }
@@ -1278,7 +1313,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     if (workspaceLookup === "opening") {
       return <main className="workspace-welcome"><p role="status">Opening folder…</p></main>;
     }
-    return <WorkspaceWelcome retry={async () => {
+    return <WorkspaceWelcome retry={async action => {
+      startupAction.current = action;
       await loadFiles();
       return listingFailure.current && "Could not open the folder. Try again or choose a remote folder.";
     }} />;
@@ -1291,7 +1327,9 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     <PlainDebugHosts />
     <RichOwners buffers={buffers} />
     <nav aria-label="Menu" onClick={event => { if ((event.target as HTMLElement).closest("button")) event.currentTarget.querySelectorAll("details[open]").forEach(menu => menu.removeAttribute("open")); }}><details><summary>File</summary><div className="menu">
-      {commandMenu("File")}
+      {commandMenu("File", id => newFileActions.some(([action]) => action === id))}
+      <hr />
+      {commandMenu("File", id => !newFileActions.some(([action]) => action === id))}
     </div></details><details><summary>Edit</summary><div className="menu">
       {commandMenu("Edit")}
       <button type="button" disabled={!elementParserReady || !canAuthorElements(buffer)}
@@ -1328,7 +1366,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     </div>
     {fileMenu && fileMenu.scope === overlayScope && <ContextMenu className="simple-file-menu"
       x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path}
-      items={[
+      items={fileMenu.file.dir ? [{id: "new-project", label: "New Project Here…"}] : [
         {id: "open", label: fileMenu.tab ? "Close tab" : "Open file"},
         {id: "copy", label: "Copy relative path"},
         {id: "history", label: "File history"},
@@ -1339,6 +1377,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       onPick={async id => {
         if (id === "copy") await copyText(fileMenu.file.path);
         setFileMenu(undefined);
+        if (id === "new-project") openProject(fileMenu.file.path);
         if (id === "open") {
           if (fileMenu.tab) close(fileMenu.tab);
           else if (findPath(fileMenu.file.path) === fileMenu.file) void openFileVisit(fileMenu.file);
@@ -1401,11 +1440,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     />}
     <SearchEverywhereView memberRequest={profileMemberSearch?.scope === overlayScope ? profileMemberSearch : undefined} visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) focusSourceEditor(buffer); }} />
-    {newProjectScope !== null && newProjectScope === overlayScope && <NewProjectDialog
-      key={newProjectScope} openFolder={filesFolder} current={overlayCurrent}
-      close={() => { setNewProjectScope(null); focusCurrent(); }}
+    {newProject?.scope === overlayScope && <NewProjectDialog
+      key={newProject.scope} openFolder={newProject.folder} current={overlayCurrent}
+      close={() => { setNewProject(null); focusCurrent(); }}
       started={({ session }) => {
-        setNewProjectScope(null);
+        setNewProject(null);
         setScaffoldSessions(previous => [...previous.filter(item => item.scope === overlayScope), {id: session.id, scope: overlayScope}]);
         showTerminalRequest(session.id, session.title);
       }}/>}
@@ -1474,18 +1513,24 @@ function DirectoryPicker({ folder, children, available, browse, cancel, open }: 
   </dialog>;
 }
 
-function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<string | null>; initialError?: string }) {
+function WorkspaceWelcome({ retry, initialError = "" }: { retry: (action: NewFileAction | null) => Promise<string | null>; initialError?: string }) {
   const [connecting, setConnecting] = useState(false);
+  const [action, setAction] = useState<NewFileAction | null>(null);
   const [address, setAddress] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  async function retryCurrent() {
+  async function retryCurrent(next: NewFileAction | null = null) {
+    const url = new URL(location.href);
+    if (next) url.searchParams.set("new", next);
+    else url.searchParams.delete("new");
+    history.replaceState(history.state, "", url);
     setBusy(true);
     setError("");
-    const failure = await retry();
+    const failure = await retry(next);
     if (failure) {
       setError(failure);
       setBusy(false);
+      if (next) { setAction(next); setConnecting(true); }
     }
   }
   function connect() {
@@ -1500,8 +1545,12 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
       setError("Enter the server’s HTTP or HTTPS address, without a path or credentials.");
       return;
     }
-    if (url.origin === window.location.origin) void retryCurrent();
-    else window.location.assign(new URL("/simple.html", url));
+    if (url.origin === window.location.origin) void retryCurrent(action);
+    else {
+      const destination = new URL("/simple.html", url);
+      if (action) destination.searchParams.set("new", action);
+      window.location.assign(destination);
+    }
   }
   const pendingReason = busy ? "A connection attempt is in progress." : undefined;
   const connectReason = pendingReason ?? (!address.trim() ? "Enter the workspace server address." : undefined);
@@ -1519,7 +1568,11 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
       <button type="button" disabled={busy} data-tip={pendingReason} aria-description={pendingReason} onClick={() => {
         if (!openDesktopDirectory()) void retryCurrent();
       }}>{"hickoryDesktopFolderPicker" in window ? "Open Folder…" : "Open Folder"}</button>
-      <button type="button" disabled={busy} data-tip={pendingReason} aria-description={pendingReason} onClick={() => { setConnecting(true); setError(""); }}>Open Remote Folder…</button>
+      <button type="button" disabled={busy} onClick={() => { setAction(null); setConnecting(true); setError(""); }}>Open Remote Folder…</button>
+      {newFileActions.map(([id, label]) => <button key={id} type="button" disabled={busy} onClick={() => {
+        if (id === "file.window") openBlankWindow();
+        else void retryCurrent(id);
+      }}>{label}</button>)}
     </div>}
     {(error || initialError) && <p role="alert">{error || initialError}</p>}
   </section></main>;
@@ -2090,7 +2143,7 @@ function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }
     const badge = count ? <span className="spec-tree-count" aria-hidden="true">{count}</span> : null;
     const description = count ? `${count} matching coverage ${count === 1 ? "entry" : "entries"}` : undefined;
     return <li key={node.path}>{node.dir
-    ? <details><summary aria-description={description}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} menu={menu} buffers={buffers} gitPaths={gitPaths} /></details>
+    ? <details><summary aria-description={description} onContextMenu={event => menu(event, node)}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} menu={menu} buffers={buffers} gitPaths={gitPaths} /></details>
     : <span className={node.project_members || node.project_packages || node.project_profile ? "file-project-row" : undefined}>
       <button title={node.path} aria-description={description} onClick={() => open(node)} onContextMenu={event => menu(event, node)}>
         <FileName name={node.name} path={node.path} dirty={buffers.values.get(node.path)?.dirty} gitPaths={gitPaths} />{badge}
@@ -3202,7 +3255,7 @@ function NewProjectDialog({ openFolder, current, close, started }: {
     const spec: ScaffoldSpec = {
       toolchain: catalog.kind, title: selected.name, template, language: language || null,
       name: name.trim(), output, location: location.trim(),
-      image: catalog.image, open: "none", init_repository: initialize,
+      image: catalog.image, open: "none", init_repository: false,
       options: detail.options.flatMap(option => {
         const value = values[option.flag];
         return !value ? [] : option.kind === "bool" && value === "true" ? [{flag: option.flag}]
@@ -3213,8 +3266,9 @@ function NewProjectDialog({ openFolder, current, close, started }: {
     setBusy(true);
     setError("");
     try {
-      if (preview && (preview.report.repository || preview.report.needs_repository && preview.spec.init_repository)) {
-        const session = await api.scaffoldCreate(preview.spec);
+      if (preview && canCreate) {
+        const session = await api.scaffoldCreate({...preview.spec,
+          init_repository: !!preview.report.needs_repository && initialize});
         if (mounted.current && current()) { dialog.current?.close(); started(session); }
       } else {
         const report = await api.scaffoldPreview(spec);
@@ -3233,7 +3287,7 @@ function NewProjectDialog({ openFolder, current, close, started }: {
     close();
   }
 
-  const canCreate = !!(preview && (preview.report.repository || preview.report.needs_repository && preview.spec.init_repository));
+  const canCreate = !!(preview && (preview.report.repository || preview.report.needs_repository && initialize));
   return <dialog ref={dialog} className="workspace-folder-picker" aria-label="New Project"
     onCancel={event => { event.preventDefault(); if (!inFlight.current) dismiss(); }}>
     <h2>New Project</h2>
@@ -3262,7 +3316,7 @@ function NewProjectDialog({ openFolder, current, close, started }: {
           onChange={event => revise(() => setName(event.target.value))}/></label></p>
         {catalog.separate_output && <p><label>Project folder <input required value={folder}
           onChange={event => revise(() => setFolder(event.target.value))}/></label></p>}
-        <p><label>Parent folder <input required value={location} onChange={event => revise(() => setLocation(event.target.value))}/></label></p>
+        <p><label>Parent folder <input required value={location} onChange={event => revise(() => { setInitialize(false); setLocation(event.target.value); })}/></label></p>
         {!detail && !error && <p role="status">Reading template options…</p>}
         {!!detail?.options.length && <details><summary>Template options</summary>
           {detail.options.map(option => {
@@ -3281,9 +3335,9 @@ function NewProjectDialog({ openFolder, current, close, started }: {
             </label></p>;
           })}
         </details>}
-        {(preview?.report.needs_repository || initialize) && <p><label>
-          <input type="checkbox" checked={initialize} onChange={event => revise(() => setInitialize(event.target.checked))}/>
-          Initialize a Git repository if needed
+        {preview?.report.needs_repository && <p><label>
+          <input type="checkbox" checked={initialize} onChange={event => setInitialize(event.target.checked)}/>
+          Initialize a Git repository in the parent folder
         </label></p>}
         {preview && <section aria-label="Project creation preview">
           {preview.report.problem && <p role="status">{preview.report.problem}</p>}

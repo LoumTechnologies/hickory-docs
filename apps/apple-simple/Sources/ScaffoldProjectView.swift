@@ -4,10 +4,13 @@ import UniformTypeIdentifiers
 
 struct ScaffoldProjectView: View {
     let provider: any ScaffoldProvider
-    var finish: (URL?) -> Void
+    let workspaceRoot: URL?
+    var finish: (LocalScaffoldResult?) -> Void
 
     @State private var parent: URL
     @State private var choosingFolder = false
+    @State private var gitEligible = false
+    @State private var initializeGit = false
     @State private var revision = UUID()
     @State private var templates: [ScaffoldTemplate]?
     @State private var catalogError: String?
@@ -20,8 +23,10 @@ struct ScaffoldProjectView: View {
     @State private var creating = false
     @State private var creationError: String?
 
-    init(provider: any ScaffoldProvider, initialParent: URL?, finish: @escaping (URL?) -> Void) {
+    init(provider: any ScaffoldProvider, initialParent: URL?, workspaceRoot: URL?,
+         finish: @escaping (LocalScaffoldResult?) -> Void) {
         self.provider = provider
+        self.workspaceRoot = workspaceRoot
         self.finish = finish
         _parent = State(initialValue: initialParent ?? FileManager.default.homeDirectoryForCurrentUser)
     }
@@ -68,11 +73,19 @@ struct ScaffoldProjectView: View {
             switch result {
             case .success(let folder):
                 guard folder != parent else { return }
+                gitEligible = false
+                initializeGit = false
                 parent = folder
                 reloadCatalog()
             case .failure(let error):
                 creationError = error.localizedDescription
             }
+        }
+        .interactiveDismissDisabled(creating)
+        .task(id: parent) {
+            let folder = parent, root = workspaceRoot
+            let allowed = await Task.detached { LocalScaffoldGit.available(at: folder, workspaceRoot: root) }.value
+            if !Task.isCancelled, parent == folder { gitEligible = allowed }
         }
         .task(id: revision) { await loadCatalog(in: parent, revision: revision) }
         .task(id: context) { await loadOptions(context) }
@@ -133,6 +146,9 @@ struct ScaffoldProjectView: View {
                         Button("Choose…") { choosingFolder = true }
                     }
                 }
+            }
+            if gitEligible {
+                Toggle("Initialize a Git repository", isOn: $initializeGit).toggleStyle(.checkbox)
             }
             Section("Template Options") {
                 if let request {
@@ -256,12 +272,20 @@ struct ScaffoldProjectView: View {
         guard let request, request.validationError == nil, !creating else { return }
         creating = true
         creationError = nil
-        let provider = provider
+        let provider = provider, root = workspaceRoot, initialize = gitEligible && initializeGit
         Task {
             defer { creating = false }
-            let operation = Task.detached(priority: .userInitiated) { try provider.create(request) }
+            let operation = Task.detached(priority: .userInitiated) {
+                let folder = try provider.create(request)
+                var result = LocalScaffoldResult(folder: folder)
+                if initialize {
+                    do { try LocalScaffoldGit.initialize(folder, workspaceRoot: root) }
+                    catch { result.warning = "Git could not be initialized in \(folder.path). \(error.localizedDescription)" }
+                }
+                return result
+            }
             switch await operation.result {
-            case .success(let folder): finish(folder)
+            case .success(let result): finish(result)
             case .failure(let error): creationError = error.localizedDescription
             }
         }

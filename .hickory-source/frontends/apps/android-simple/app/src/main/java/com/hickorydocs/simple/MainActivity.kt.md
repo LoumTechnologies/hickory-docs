@@ -52,6 +52,11 @@ Resolve appearance above the workspace so Material chrome, system bar icons and
 the source editor use the same mode. Keep the preference in the activity
 composition and update it from shared preferences in all open windows.
 
+The File menu and welcome screen share creation commands. A connected
+project request carries the workspace epoch and chosen parent, including
+requests from a Files row. Completing a server connection continues an
+explicit New Project request in the same activity.
+
 <ui:copy id="simple-d8c991adb6-0">
 package com.hickorydocs.simple
 
@@ -155,12 +160,14 @@ class MainActivity : ComponentActivity() {
     ObserveSimpleAgent(workspace)
     var connection by remember { mutableStateOf(false) }
     var connectionError by remember { mutableStateOf("") }
-    val showServerConnection = { connectionError = ""; connection = true }
+    var projectAfterConnection by remember { mutableStateOf(false) }
+    val showServerConnection = { projectAfterConnection = false; connectionError = ""; connection = true }
     val scope = rememberCoroutineScope()
     val projectEngine = workspace.engine
     val projectWorkspace = projectEngine?.sourceWorkspaceID
     val projectEpoch = workspace.sourceNavigationEpoch
-    var newProject by remember(projectEngine, projectWorkspace, projectEpoch, workspace.windowConnectionLost) { mutableStateOf(false) }
+    val newProjectFolder = workspace.providerProjectRequest?.takeIf { it.first == projectEpoch }?.second
+    val newFileCommands = setOf("file.new", "file.newProject", "file.window")
     var directoryPicker by remember(workspace.engine, workspace.windowConnectionLost) { mutableStateOf<String?>(null) }
     val folderOrigin = workspace.engine?.origin?.toString() ?: suggestedServer
     val openDirectory: () -> Unit = {
@@ -187,7 +194,14 @@ class MainActivity : ComponentActivity() {
     val commands = workspace.commands(descriptors, mapOf(
         "file.connect" to showServerConnection,
         "file.directory" to openDirectory,
-        "file.newProject" to { if (projectWorkspace != null && !workspace.windowConnectionLost) newProject = true },
+        "file.newProject" to {
+            if (projectWorkspace != null && !workspace.windowConnectionLost) {
+                workspace.requestProject(workspace.directoryScope)
+            } else if (!workspace.connecting) {
+                showServerConnection()
+                projectAfterConnection = true
+            }
+        },
         "file.window" to {
             context.startActivity(Intent(context, MainActivity::class.java)
                 .putExtra("hickory_suggested_origin", workspace.engine?.origin?.toString() ?: suggestedServer)
@@ -228,8 +242,8 @@ class MainActivity : ComponentActivity() {
     }) {
         Row(Modifier.fillMaxWidth().height(32.dp)) {
             CommandMenu("File", commands.filter {
-                it.group == "File" && (!workspace.windowConnectionLost || it.id in listOf("file.connect", "file.directory", "file.window"))
-            })
+                it.group == "File" && (!workspace.windowConnectionLost || it.id in newFileCommands || it.id in setOf("file.connect", "file.directory"))
+            }.sortedBy { it.id !in newFileCommands }, separatorAfter = newFileCommands.size)
             if (!workspace.windowConnectionLost) {
                 val editCommands = commands.filter { it.group == "Edit" }.map { command ->
                     when {
@@ -294,21 +308,24 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.semantics { heading() })
                         if (folderOrigin != null) Button(onClick = openDirectory) { Text("Open Folder") }
                         Button(onClick = showServerConnection) { Text("Open Remote Folder…") }
+                        commands.filter { it.id in newFileCommands }.forEach { command ->
+                            Button(onClick = command.run, enabled = command.reason == null) { Text(command.label) }
+                        }
                         if (workspace.status.isNotEmpty()) Text(workspace.status, fontSize = 12.sp)
                     }
                 }
             }
         }
     }
-    if (newProject && projectEngine != null && projectWorkspace != null) {
+    if (newProjectFolder != null && projectEngine != null && projectWorkspace != null && !workspace.windowConnectionLost) {
         fun currentProjectWorkspace() = workspace.engine === projectEngine &&
             projectEngine.sourceWorkspaceID == projectWorkspace &&
             workspace.sourceNavigationEpoch == projectEpoch && !workspace.windowConnectionLost
         NewProjectDialog(
-            projectEngine, workspace.directoryScope, ::currentProjectWorkspace,
-            close = { newProject = false; workspace.currentBuffer?.focusSource?.invoke() },
+            projectEngine, newProjectFolder, ::currentProjectWorkspace,
+            close = { workspace.providerProjectRequest = null; workspace.currentBuffer?.focusSource?.invoke() },
             started = { id ->
-                newProject = false
+                workspace.providerProjectRequest = null
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
                 workspace.show("terminal")
@@ -419,8 +436,13 @@ class MainActivity : ComponentActivity() {
                         connectionError = ""
                         workspace.address = workspace.address.trim()
                         scope.launch {
-                            if (workspace.connect()) connection = false
-                            else connectionError = workspace.status
+                            if (workspace.connect()) {
+                                connection = false
+                                if (projectAfterConnection) {
+                                    projectAfterConnection = false
+                                    workspace.requestProject(workspace.directoryScope)
+                                }
+                            } else connectionError = workspace.status
                         }
                     }) { Text("Connect") }
                 }
@@ -457,12 +479,14 @@ class MainActivity : ComponentActivity() {
     commands: List<WorkspaceCommand>,
     extraItems: @Composable () -> Unit = {},
     overlays: @Composable () -> Unit = {},
+    separatorAfter: Int? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text(label, fontSize = 13.sp) }
         DropdownMenu(expanded, { expanded = false }) {
-            commands.forEach { command ->
+            commands.forEachIndexed { index, command ->
+                if (index == separatorAfter) HorizontalDivider()
                 WithDisabledReason(command.reason) { available ->
                     DropdownMenuItem(
                         text = { Text(command.label) },
@@ -681,8 +705,8 @@ refresh waits for a committed receipt from the same workspace.
 
     val selected = rows(catalog, "templates").firstOrNull { strings(it, "short_names").firstOrNull() == template }
     val report = preview?.second
-    val canCreate = preview?.let { (spec, proposal) ->
-        !proposal.isNull("repository") || !proposal.isNull("needs_repository") && spec.optBoolean("init_repository")
+    val canCreate = report?.let {
+        !it.isNull("repository") || !it.isNull("needs_repository") && initialize
     } == true
     fun revise(change: () -> Unit) {
         preview = null
@@ -708,14 +732,16 @@ refresh waits for a committed receipt from the same workspace.
             .put("language", language.takeUnless { it.isEmpty() } ?: JSONObject.NULL)
             .put("name", name.trim()).put("output", output).put("location", location.trim())
             .put("image", installed.getString("image")).put("options", options)
-            .put("init_repository", initialize).put("open", "none")
-        val approved = preview?.first.takeIf { canCreate }
+            .put("init_repository", false).put("open", "none")
+        val approved = preview?.first?.takeIf { canCreate }
         busy = true
         failure = ""
         scope.launch {
             try {
                 if (approved != null) {
-                    val id = engine.startProjectScaffold(approved)
+                    val create = JSONObject(approved.toString())
+                        .put("init_repository", report?.isNull("needs_repository") == false && initialize)
+                    val id = engine.startProjectScaffold(create)
                     if (current()) started(id)
                 } else {
                     val result = engine.request("POST", "/api/scaffold/preview", spec)
@@ -769,7 +795,7 @@ refresh waits for a committed receipt from the same workspace.
                         OutlinedTextField(folder, { revise { folder = it } },
                             label = { Text("Project folder") }, enabled = !busy, singleLine = true)
                     }
-                    OutlinedTextField(location, { revise { location = it } }, label = { Text("Parent folder") },
+                    OutlinedTextField(location, { revise { location = it; initialize = false } }, label = { Text("Parent folder") },
                         enabled = !busy, singleLine = true)
                     if (detail == null && failure.isEmpty()) Text("Reading template options…")
                     var expanded by remember { mutableStateOf(false) }
@@ -793,10 +819,10 @@ refresh waits for a committed receipt from the same workspace.
                                 placeholder = { Text(default) }, singleLine = true)
                         }
                     }
-                    if (report?.isNull("needs_repository") == false || initialize) {
+                    if (report?.isNull("needs_repository") == false) {
                         Row {
-                            Checkbox(initialize, { choice -> revise { initialize = choice } }, enabled = !busy)
-                            Text("Initialize a Git repository if needed", Modifier.padding(top = 12.dp))
+                            Checkbox(initialize, { initialize = it }, enabled = !busy)
+                            Text("Initialize a Git repository in the parent folder", Modifier.padding(top = 12.dp))
                         }
                     }
                     report?.let {

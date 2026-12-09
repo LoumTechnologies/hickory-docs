@@ -6,11 +6,10 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
     var localFolder: URL? = nil
 }
 
+let newFileCommandIDs = ["file.new", "file.newProject", "file.window"]
+
 #if os(macOS)
-private struct LocalScaffoldLaunch: Codable, Hashable {
-    let providerID: String
-    let parent: URL?
-}
+let localScaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
 #endif
 
 @main struct HickorySimpleApp: App {
@@ -19,11 +18,10 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
     private var workspace: Workspace { focusedWorkspace ?? fallbackWorkspace }
     @Environment(\.openWindow) private var openWindow
     #if os(macOS)
-    @Environment(\.dismissWindow) private var dismissWindow
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
-    private static let scaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
     @FocusedValue(\.simpleOpenDirectory) private var openDirectory
-    @FocusedValue(\.simpleScaffoldParent) private var scaffoldParent
+    @FocusedValue(\.simpleLocalScaffold) private var localScaffold
+    @FocusedValue(\.simpleNewProject) private var newProject
     @FocusedValue(\.simpleNewWindow) private var newWindow
     private var menuCommands:[WorkspaceCommand] {
         var actions: [String: () -> Void] = [
@@ -31,6 +29,7 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
             "file.connect": { NotificationCenter.default.post(name: .simpleConnect, object: nil) },
         ]
         actions["file.directory"] = openDirectory
+        actions["file.newProject"] = newProject
         return workspace.commands(ui: actions)
     }
     #endif
@@ -49,17 +48,13 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
                 }
         }.commands {
             CommandGroup(replacing: .newItem) {
-                Menu("New") {
-                    ForEach(menuCommands.filter { ["file.new", "file.newProject", "file.window"].contains($0.id) }) {
-                        WorkspaceCommandButton(command: $0)
-                    }
-                    Divider()
-                    ForEach(Self.scaffoldProviders, id: \.id) { provider in
-                        Button(provider.title) {
-                            openWindow(id: "scaffold", value: LocalScaffoldLaunch(providerID: provider.id, parent: scaffoldParent?()))
-                        }
-                    }
+                ForEach(menuCommands.filter { newFileCommandIDs.contains($0.id) }) {
+                    WorkspaceCommandButton(command: $0)
                 }
+                ForEach(localScaffoldProviders, id: \.id) { provider in
+                    Button(provider.title) { localScaffold?(provider) }.disabled(localScaffold == nil)
+                }
+                Divider()
                 ForEach(menuCommands.filter { ["file.connect", "file.open", "file.directory"].contains($0.id) }) {
                     WorkspaceCommandButton(command: $0)
                 }
@@ -79,21 +74,6 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
                 if let focusedWorkspace { WorkspaceStatusMenu(workspace: focusedWorkspace) }
             }
         }
-        WindowGroup("New Project", id: "scaffold", for: LocalScaffoldLaunch.self) { $launch in
-            if let launch, let provider = Self.scaffoldProviders.first(where: { $0.id == launch.providerID }) {
-                ScaffoldProjectView(provider: provider, initialParent: launch.parent) { folder in
-                    if let folder {
-                        if LocalWorkspaceHost.isAvailable {
-                            openWindow(id: "workspace", value: SimpleWindowLaunch(localFolder: folder))
-                        } else {
-                            NSWorkspace.shared.activateFileViewerSelecting([folder])
-                        }
-                    }
-                    dismissWindow(id: "scaffold", value: launch)
-                }
-            }
-        }
-        .defaultSize(width: 760, height: 580)
         Settings { MacKeyboardSettings() }
         #else
         WindowGroup("Hickory Docs", id: "workspace", for: SimpleWindowLaunch.self) { $launch in
@@ -113,7 +93,8 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
 }
 private struct SimpleWorkspaceKey: FocusedValueKey { typealias Value = Workspace }
 #if os(macOS)
-private struct SimpleScaffoldParentKey: FocusedValueKey { typealias Value = () -> URL? }
+private struct SimpleLocalScaffoldKey: FocusedValueKey { typealias Value = (any ScaffoldProvider) -> Void }
+private struct SimpleNewProjectKey: FocusedValueKey { typealias Value = () -> Void }
 private struct SimpleOpenDirectoryKey: FocusedValueKey { typealias Value = () -> Void }
 private struct SimpleNewWindowKey: FocusedValueKey { typealias Value = () -> Void }
 #endif
@@ -123,9 +104,13 @@ extension FocusedValues {
         get { self[SimpleNewWindowKey.self] }
         set { self[SimpleNewWindowKey.self] = newValue }
     }
-    var simpleScaffoldParent: (() -> URL?)? {
-        get { self[SimpleScaffoldParentKey.self] }
-        set { self[SimpleScaffoldParentKey.self] = newValue }
+    var simpleLocalScaffold: ((any ScaffoldProvider) -> Void)? {
+        get { self[SimpleLocalScaffoldKey.self] }
+        set { self[SimpleLocalScaffoldKey.self] = newValue }
+    }
+    var simpleNewProject: (() -> Void)? {
+        get { self[SimpleNewProjectKey.self] }
+        set { self[SimpleNewProjectKey.self] = newValue }
     }
     var simpleOpenDirectory: (() -> Void)? {
         get { self[SimpleOpenDirectoryKey.self] }

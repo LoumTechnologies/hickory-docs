@@ -70,11 +70,6 @@ private struct NativeScaffoldResult: Decodable {
     private struct Approval {
         let report: NativeScaffoldPreview
         let body: [String: Any]
-        let initialize: Bool
-
-        var canCreate: Bool {
-            report.repository != nil || (report.needs_repository != nil && initialize)
-        }
     }
 
     let workspace: Workspace
@@ -113,10 +108,14 @@ private struct NativeScaffoldResult: Decodable {
         (catalog?.separate_output == true ? folder : name).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var canCreate: Bool {
+        approval.map { $0.report.repository != nil || ($0.report.needs_repository != nil && initialize) } ?? false
+    }
+
     private var canSubmit: Bool {
         !busy && detail != nil && !output.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (approval?.canCreate ?? true)
+            && (approval == nil || canCreate)
     }
 
     var body: some View {
@@ -134,7 +133,7 @@ private struct NativeScaffoldResult: Decodable {
                     workspace.currentBuffer?.focusSource?()
                 }.disabled(busy)
                 Spacer()
-                Button(approval?.canCreate == true ? "Create and commit" : "Preview project") {
+                Button(canCreate ? "Create and commit" : "Preview project") {
                     Task { await submit() }
                 }.disabled(!canSubmit)
             }
@@ -190,7 +189,10 @@ private struct NativeScaffoldResult: Decodable {
             if catalog.separate_output == true {
                 TextField("Project folder", text: editValue($folder)).autocorrectionDisabled()
             }
-            TextField("Parent folder", text: editValue($location)).autocorrectionDisabled()
+            TextField("Parent folder", text: Binding(get: { location }, set: {
+                initialize = false
+                editValue($location).wrappedValue = $0
+            })).autocorrectionDisabled()
             if let detail, !detail.options.isEmpty {
                 DisclosureGroup("Template options") {
                     ForEach(detail.options) { optionField($0, toolchain: catalog.kind) }
@@ -198,8 +200,8 @@ private struct NativeScaffoldResult: Decodable {
             } else if detail == nil && failure == nil {
                 ProgressView("Reading template options…")
             }
-            if approval?.report.needs_repository != nil || initialize {
-                Toggle("Initialize a Git repository if needed", isOn: editValue($initialize))
+            if approval?.report.needs_repository != nil {
+                Toggle("Initialize a Git repository in the parent folder", isOn: $initialize)
             }
             if let report = approval?.report {
                 Section("Project creation preview") {
@@ -275,8 +277,10 @@ private struct NativeScaffoldResult: Decodable {
         failure = nil
         defer { busy = false }
         do {
-            if let approval, approval.canCreate {
-                let started: NativeScaffoldStarted = try await engine.request("POST", "/api/scaffold", body: approval.body)
+            if let approval, canCreate {
+                var body = approval.body
+                body["init_repository"] = approval.report.needs_repository != nil && initialize
+                let started: NativeScaffoldStarted = try await engine.request("POST", "/api/scaffold", body: body)
                 guard current else { return }
                 let id = started.session.id
                 guard id.utf8.count == 37, id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
@@ -299,10 +303,10 @@ private struct NativeScaffoldResult: Decodable {
                     "language": language.isEmpty ? NSNull() as Any : language,
                     "name": project, "output": output,
                     "location": location.trimmingCharacters(in: .whitespacesAndNewlines),
-                    "image": catalog.image, "init_repository": initialize, "open": "none", "options": options
+                    "image": catalog.image, "init_repository": false, "open": "none", "options": options
                 ]
                 let result: NativeScaffoldPreview = try await engine.request("POST", "/api/scaffold/preview", body: body)
-                if current { approval = Approval(report: result, body: body, initialize: initialize) }
+                if current { approval = Approval(report: result, body: body) }
             }
         } catch {
             if current { approval = nil; failure = error.localizedDescription }

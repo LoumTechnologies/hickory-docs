@@ -4,6 +4,32 @@ import XCTest
 @testable import HickorySimple
 
 final class DotnetScaffoldTests: XCTestCase {
+    // An open root and a linked worktree each suppress a new repository.
+    // A free destination initializes the project only, even with a writable parent.
+    func testGitInitializationUsesOnlyAnEligibleProjectFolder() throws {
+        let files = FileManager.default
+        let parent = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let project = parent.appendingPathComponent("Project", isDirectory: true)
+        try files.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: parent) }
+
+        XCTAssertFalse(LocalScaffoldGit.available(at: parent, workspaceRoot: parent))
+        XCTAssertTrue(LocalScaffoldGit.available(at: parent, workspaceRoot: nil))
+        try LocalScaffoldGit.initialize(project, workspaceRoot: nil)
+        XCTAssertTrue(files.fileExists(atPath: project.appendingPathComponent(".git").path))
+        XCTAssertFalse(files.fileExists(atPath: parent.appendingPathComponent(".git").path))
+
+        let nested = project.appendingPathComponent("Nested", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        try LocalScaffoldGit.initialize(nested, workspaceRoot: nil)
+        XCTAssertFalse(files.fileExists(atPath: nested.appendingPathComponent(".git").path))
+
+        let linked = parent.appendingPathComponent("Linked", isDirectory: true)
+        try files.createDirectory(at: linked, withIntermediateDirectories: false)
+        try "gitdir: somewhere".write(to: linked.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(LocalScaffoldGit.available(at: linked, workspaceRoot: nil))
+    }
+
     func testInstalledTemplatesGenerateProjectsWithoutReplacingExistingFiles() throws {
         let files = FileManager.default
         let parent = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

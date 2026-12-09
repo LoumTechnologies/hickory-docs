@@ -358,7 +358,7 @@ extension Workspace {
         handlers["editor.shrinkSelection"] = { if let buffer = self.selectionCommandBuffer { buffer.selectionExpansion.move(false, in: self, buffer: buffer) } }
         for query in SemanticQuery.allCases {handlers["semantic."+query.rawValue]={Task {await self.currentBuffer?.language?.navigate(query)}}}
         if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
-            handlers["file.newProject"] = { self.showProviderProject = true }
+            handlers["file.newProject"] = { self.requestProject(in: self.openFolderPath) }
         }
         var descriptors = SimpleCommandCatalog.descriptors
         handlers["editor.complete"] = { _ = self.currentBuffer?.showCaretCompletions?() }

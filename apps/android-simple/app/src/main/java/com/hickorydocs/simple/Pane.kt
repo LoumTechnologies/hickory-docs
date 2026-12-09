@@ -3111,6 +3111,9 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             }
             PaneStatusBar {
                 PaneStatusText(workspace.directoryScope.ifEmpty { workspace.filesRoot }, Modifier.weight(1f))
+                PaneStatusAction("New Project Here…", "New Project Here") {
+                    workspace.requestProject(workspace.directoryScope)
+                }
                 if (workspace.filesRefreshing) {
                     PaneStatusText("Refreshing…")
                 } else if (workspace.filesRefreshError.isNotEmpty()) {
@@ -3294,6 +3297,7 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
 
 // Branches draw in child indentation, using the measured subtree height and Material outline color.
 // The final sibling ends at its first text line; decoration never adds an input target.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable private fun FileRows(nodes: List<FileNode>, workspace: Workspace, nested: Boolean = false) {
     val scope = rememberCoroutineScope()
     val guide = MaterialTheme.colorScheme.outlineVariant
@@ -3310,12 +3314,25 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                 }
             }.padding(start = if (nested) 12.dp else 0.dp)) {
                 val count = workspace.specificationCount(node.path)
-                Row(Modifier.fillMaxWidth().then(if (node.dir) Modifier.clickable { expanded = !expanded } else Modifier)
+                var folderMenu by remember { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth().then(if (node.dir) Modifier.combinedClickable(
+                    onClick = { expanded = !expanded },
+                    onLongClickLabel = "Folder actions",
+                    onLongClick = { folderMenu = true }
+                ) else Modifier)
                     .semantics { if (count != null) stateDescription = "$count matching coverage " + if (count == 1) "entry" else "entries" },
                     verticalAlignment = Alignment.CenterVertically) {
                     if (node.dir) {
-                        Text((if (expanded) "▾ " else "▸ ") + node.name, fontSize = 13.sp,
-                            modifier = Modifier.weight(1f).padding(vertical = 4.dp))
+                        Box(Modifier.weight(1f)) {
+                            Text((if (expanded) "▾ " else "▸ ") + node.name, fontSize = 13.sp,
+                                modifier = Modifier.padding(vertical = 4.dp))
+                            DropdownMenu(folderMenu, onDismissRequest = { folderMenu = false }) {
+                                DropdownMenuItem(text = { Text("New Project Here…") }, onClick = {
+                                    folderMenu = false
+                                    workspace.requestProject(node.path)
+                                })
+                            }
+                        }
                     } else {
                         FileContextLabel(node, workspace, modifier = Modifier.weight(1f),
                             open = { scope.launch { workspace.open(node) } }) { click, decoration ->

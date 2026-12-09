@@ -3,7 +3,7 @@
 
 For maintainers iterating on the equivalent Apple, Android and browser editor frontends.
 
-The new app has its own product identity and window. A terminal launch must explicitly adopt the regular macOS activation policy before launch finishes, then activate once its workspace window appears. Otherwise the process can finish building and run without a discoverable foreground app. Activation runs at startup, independently of the backend connection. Launch Services owns the app process, so a development-only host PID makes the app stop when its launcher exits. That explicit Ctrl-C teardown ends the session; ordinary app Quit still checks unsaved buffers. The macOS File menu groups creation commands under New. Cmd+N creates a tab and Cmd+Shift+N creates a window. Native window close and application termination refuse while any buffer is dirty or saving, rather than losing edits behind a closed tab.
+The new app has its own product identity and window. A terminal launch must explicitly adopt the regular macOS activation policy before launch finishes, then activate once its workspace window appears. Otherwise the process can finish building and run without a discoverable foreground app. Activation runs at startup, independently of the backend connection. Launch Services owns the app process, so a development-only host PID makes the app stop when its launcher exits. That explicit Ctrl-C teardown ends the session; ordinary app Quit still checks unsaved buffers. The macOS File menu places the creation commands above a separator. Cmd+N creates a tab and Cmd+Shift+N creates a window. Native window close and application termination refuse while any buffer is dirty or saving, rather than losing edits behind a closed tab.
 
 File commands act on the connected workspace: path entry opens a file or directory, New Tab keeps an unnamed buffer, and Save As exclusively creates a new destination before a hash-checked write. Existing destinations are never overwritten by Save As. Save All visits each named buffer; unnamed drafts ask for a path and failed saves retain their original edits. Refresh observes the tree without replacing open buffers.
 
@@ -18,7 +18,7 @@ switching windows later leaves the destination the user is reviewing intact. The
 and development build details. A user can switch folders after leaving the welcome screen, and the
 existing workspace guards still protect unsaved changes.
 
-Place the macOS workspace save commands after the File menu's New group.
+Place the macOS workspace save commands after the File menu’s creation and open commands.
 The workspace uses a SwiftUI `WindowGroup`, where replacing `.saveItem`
 left these commands absent. The New group provides an insertion point for
 Save, its Command-S shortcut, and the other workspace file commands.
@@ -34,11 +34,9 @@ scene so the focused workspace can save while that popover is closed. The
 scene uses the same workspace command and availability checks as the popover,
 including the source guard that holds a draft during composition.
 
-Register scaffold providers with their own menu labels. The project window
-receives the selected provider ID and uses the same form for every provider.
-Open a successful result in a fresh workspace so the original window keeps its
-buffers. A build without a bundled or configured local host reveals the result
-in Finder.
+Send each standalone provider from the File menu to the focused
+workspace scene. The scene owns the form and can decide where to show the result
+using the workspace that started it. The welcome screen uses those same providers.
 
 <ui:copy id="simple-967795f4aa-0">
 import SwiftUI
@@ -49,11 +47,10 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
     var localFolder: URL? = nil
 }
 
+let newFileCommandIDs = ["file.new", "file.newProject", "file.window"]
+
 #if os(macOS)
-private struct LocalScaffoldLaunch: Codable, Hashable {
-    let providerID: String
-    let parent: URL?
-}
+let localScaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
 #endif
 
 @main struct HickorySimpleApp: App {
@@ -62,11 +59,10 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
     private var workspace: Workspace { focusedWorkspace ?? fallbackWorkspace }
     @Environment(\.openWindow) private var openWindow
     #if os(macOS)
-    @Environment(\.dismissWindow) private var dismissWindow
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
-    private static let scaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
     @FocusedValue(\.simpleOpenDirectory) private var openDirectory
-    @FocusedValue(\.simpleScaffoldParent) private var scaffoldParent
+    @FocusedValue(\.simpleLocalScaffold) private var localScaffold
+    @FocusedValue(\.simpleNewProject) private var newProject
     @FocusedValue(\.simpleNewWindow) private var newWindow
     private var menuCommands:[WorkspaceCommand] {
         var actions: [String: () -> Void] = [
@@ -74,6 +70,7 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
             "file.connect": { NotificationCenter.default.post(name: .simpleConnect, object: nil) },
         ]
         actions["file.directory"] = openDirectory
+        actions["file.newProject"] = newProject
         return workspace.commands(ui: actions)
     }
     #endif
@@ -92,17 +89,13 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
                 }
         }.commands {
             CommandGroup(replacing: .newItem) {
-                Menu("New") {
-                    ForEach(menuCommands.filter { ["file.new", "file.newProject", "file.window"].contains($0.id) }) {
-                        WorkspaceCommandButton(command: $0)
-                    }
-                    Divider()
-                    ForEach(Self.scaffoldProviders, id: \.id) { provider in
-                        Button(provider.title) {
-                            openWindow(id: "scaffold", value: LocalScaffoldLaunch(providerID: provider.id, parent: scaffoldParent?()))
-                        }
-                    }
+                ForEach(menuCommands.filter { newFileCommandIDs.contains($0.id) }) {
+                    WorkspaceCommandButton(command: $0)
                 }
+                ForEach(localScaffoldProviders, id: \.id) { provider in
+                    Button(provider.title) { localScaffold?(provider) }.disabled(localScaffold == nil)
+                }
+                Divider()
                 ForEach(menuCommands.filter { ["file.connect", "file.open", "file.directory"].contains($0.id) }) {
                     WorkspaceCommandButton(command: $0)
                 }
@@ -122,21 +115,6 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
                 if let focusedWorkspace { WorkspaceStatusMenu(workspace: focusedWorkspace) }
             }
         }
-        WindowGroup("New Project", id: "scaffold", for: LocalScaffoldLaunch.self) { $launch in
-            if let launch, let provider = Self.scaffoldProviders.first(where: { $0.id == launch.providerID }) {
-                ScaffoldProjectView(provider: provider, initialParent: launch.parent) { folder in
-                    if let folder {
-                        if LocalWorkspaceHost.isAvailable {
-                            openWindow(id: "workspace", value: SimpleWindowLaunch(localFolder: folder))
-                        } else {
-                            NSWorkspace.shared.activateFileViewerSelecting([folder])
-                        }
-                    }
-                    dismissWindow(id: "scaffold", value: launch)
-                }
-            }
-        }
-        .defaultSize(width: 760, height: 580)
         Settings { MacKeyboardSettings() }
         #else
         WindowGroup("Hickory Docs", id: "workspace", for: SimpleWindowLaunch.self) { $launch in
@@ -156,7 +134,8 @@ private struct LocalScaffoldLaunch: Codable, Hashable {
 }
 private struct SimpleWorkspaceKey: FocusedValueKey { typealias Value = Workspace }
 #if os(macOS)
-private struct SimpleScaffoldParentKey: FocusedValueKey { typealias Value = () -> URL? }
+private struct SimpleLocalScaffoldKey: FocusedValueKey { typealias Value = (any ScaffoldProvider) -> Void }
+private struct SimpleNewProjectKey: FocusedValueKey { typealias Value = () -> Void }
 private struct SimpleOpenDirectoryKey: FocusedValueKey { typealias Value = () -> Void }
 private struct SimpleNewWindowKey: FocusedValueKey { typealias Value = () -> Void }
 #endif
@@ -166,9 +145,13 @@ extension FocusedValues {
         get { self[SimpleNewWindowKey.self] }
         set { self[SimpleNewWindowKey.self] = newValue }
     }
-    var simpleScaffoldParent: (() -> URL?)? {
-        get { self[SimpleScaffoldParentKey.self] }
-        set { self[SimpleScaffoldParentKey.self] = newValue }
+    var simpleLocalScaffold: ((any ScaffoldProvider) -> Void)? {
+        get { self[SimpleLocalScaffoldKey.self] }
+        set { self[SimpleLocalScaffoldKey.self] = newValue }
+    }
+    var simpleNewProject: (() -> Void)? {
+        get { self[SimpleNewProjectKey.self] }
+        set { self[SimpleNewProjectKey.self] = newValue }
     }
     var simpleOpenDirectory: (() -> Void)? {
         get { self[SimpleOpenDirectoryKey.self] }

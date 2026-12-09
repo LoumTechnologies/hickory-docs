@@ -332,20 +332,33 @@ Opening a workspace root or confirming **Open Directory** opens its immediate
 `README.md` in the editor when present. An explicitly requested file takes
 precedence. Browsing folders and refreshing Files leave the active document alone.
 
-On macOS, **File → New → .NET Project…** shows the templates available from
-the local .NET SDK for the chosen destination. Choosing a template and language
-reveals its parameters and defaults. **Create** runs the selected template in
-a new folder and opens it in a separate workspace when a local host is available.
-Creation refuses an existing destination and surfaces SDK errors in the form.
-The standalone form starts in the focused window's open local folder, with
-Home as the default when no local folder is open.
+File places creation commands above a separator. The welcome screen offers the
+same creation actions as buttons. A connected provider uses the workspace host.
+Starting one from welcome opens the connection in the same window before opening
+the provider form.
+
+On macOS, **File → .NET Project…** uses the local .NET SDK. Each standalone
+provider presents its form in the originating window. Start in the folder shown
+in Files, or in Home from welcome. Each template exposes its language and
+parameters. Creation refuses an occupied destination and reports provider errors
+in the form. When a new project is outside the open workspace and the
+destination has no containing repository, offer an unchecked **Initialize a Git
+repository** checkbox for the new project folder. Recheck before initializing.
+
+A successful project from welcome opens in that window when a local host is
+available. A project inside the current workspace refreshes Files and preserves
+open editors. A project outside an occupied workspace can open in a separate
+window. Builds without local hosting reveal the result in Finder.
 
 In connected workspaces, **File → New Project…** offers the installed
 scaffold providers for .NET, Python, Rust, Go, Node.js and PHP. Select a
 template, language and destination to preview the command and recipe commit
 before creation. Every provider starts with the folder displayed in Files as
 the parent, using the workspace root when no subfolder is open. The user can
-change the parent before previewing.
+change the parent before previewing. **New Project Here…** in Files uses its
+folder as the destination. If the preview needs a repository for the recipe
+commit, the checkbox names the parent folder where it will be initialized.
+Changing the parent clears that choice.
 For Go, enter the module import path and the project folder separately.
 For Node.js, npm creates the package manifest without installing dependencies.
 The manifest records the npm version, so the Packages popover can restore the

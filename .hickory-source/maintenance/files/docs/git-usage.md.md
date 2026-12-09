@@ -54,6 +54,17 @@ extra work Git leaves to Hickory or the maintainer.
   to Git alone leaves an incomplete project, even when the file builds.
   [Ownership audit](../hickory-dogfood/tools/behavior.py) · [Maintainer workflow](developers/literate-workflow.md)
 
+## Project creation
+
+- **Offer Git initialization with new projects.** Standalone scaffolders can
+  initialize an opted-in project in its own folder. Connected scaffolders
+  record the command and generated tree as a recipe commit, so they require a
+  containing repository and can initialize the parent folder with approval.
+  Git initialization and project creation can fail independently. Hickory checks
+  for an existing repository before initializing, including linked worktrees
+  where Git stores a pointer file instead of a directory.
+  [Scaffolding workflow](../.hickory-source/frontends/project-scaffolding.md)
+
 ## Candidate commits, builds, and releases
 
 - **Verify the exact staged tree before Git accepts it.** The pre-commit hook

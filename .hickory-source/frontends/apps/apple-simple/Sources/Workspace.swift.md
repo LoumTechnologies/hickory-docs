@@ -654,6 +654,14 @@ struct StartupSourceObservation {
     var agentProposals=AgentProposalModel()
     var sourceTemplates=SourceTemplatesModel()
     var showProviderProject = false
+    private(set) var providerProjectFolder = ""
+
+    func requestProject(in folder: String) {
+        guard engine != nil, sourceWorkspaceID != nil, !windowConnectionLost,
+              folder.isEmpty || workspaceFile(folder)?.dir == true else { return }
+        providerProjectFolder = folder
+        showProviderProject = true
+    }
     var sourceHistory=SourceHistoryModel()
     var editorRecovery=EditorRecoveryModel()
     var sourceRootAddress:String?

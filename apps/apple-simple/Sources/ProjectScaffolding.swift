@@ -55,6 +55,59 @@ struct ScaffoldRequest: Sendable {
     }
 }
 
+struct LocalScaffoldResult: Sendable {
+    let folder: URL
+    var warning: String? = nil
+}
+
+func localScaffoldContains(_ folder: URL, in root: URL?) -> Bool {
+    guard let root else { return false }
+    let path = folder.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    return path.starts(with: root.resolvingSymlinksInPath().standardizedFileURL.pathComponents)
+}
+
+enum LocalScaffoldGit {
+    static func available(at parent: URL, workspaceRoot: URL?) -> Bool {
+        let parent = parent.resolvingSymlinksInPath().standardizedFileURL
+        guard !localScaffoldContains(parent, in: workspaceRoot) else { return false }
+        return !hasRepository(at: parent)
+    }
+
+    private static func hasRepository(at folder: URL) -> Bool {
+        var location = folder
+        let files = FileManager.default
+        while true {
+            // A linked worktree has a .git file. Treat any marker as occupied.
+            if (try? files.attributesOfItem(atPath: location.appendingPathComponent(".git").path)) != nil {
+                return true
+            }
+            // Foundation can append ".." when deleting a bridged root URL.
+            guard location.path != "/" else { return false }
+            location.deleteLastPathComponent()
+        }
+    }
+
+    static func initialize(_ folder: URL, workspaceRoot: URL?) throws {
+        // Resolve again after the provider has written the folder.
+        guard available(at: folder, workspaceRoot: workspaceRoot) else { return }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.currentDirectoryURL = folder
+        process.arguments = ["init"]
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let detail = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ScaffoldFailure(message: detail.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+}
+
 struct ScaffoldFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }

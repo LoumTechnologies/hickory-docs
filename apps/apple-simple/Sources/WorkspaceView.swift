@@ -47,6 +47,7 @@ struct WorkspaceView: View {
     var launchFile = ProcessInfo.processInfo.environment["HICKORY_OPEN_FILE"]
     @State private var connection = false
     @State private var connectionError = ""
+    @State private var projectAfterConnection = false
     @State private var startupResolved = false
     @State private var directoryPicker: String?
     @State private var directoryPickerEpoch: UUID?
@@ -55,6 +56,16 @@ struct WorkspaceView: View {
     @State private var localHost: LocalWorkspaceHost?
     @State private var openingLocalWorkspace = false
     @State private var choosingLocalWorkspace = false
+    @State private var localScaffold: LocalScaffoldPresentation?
+    @State private var scaffoldWarning: String?
+    private struct LocalScaffoldPresentation: Identifiable {
+        let id = UUID()
+        let provider: any ScaffoldProvider
+        let parent: URL?
+        let root: URL?
+        let epoch: UUID
+        let fromWelcome: Bool
+    }
     #endif
     #if os(iOS)
     @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
@@ -63,7 +74,7 @@ struct WorkspaceView: View {
     @State private var selectionReplacement = ""
     #endif
     private var menuCommands:[WorkspaceCommand] {
-        workspace.commands(ui: ["file.window": newWindow, "file.connect": showServerConnection, "file.directory": openDirectory])
+        workspace.commands(ui: ["file.window": newWindow, "file.connect": showServerConnection, "file.directory": openDirectory, "file.newProject": startProviderProject])
     }
 
     private func newWindow() {
@@ -84,8 +95,11 @@ struct WorkspaceView: View {
             #if !os(macOS)
             HStack {
                 Menu("File") {
+                    ForEach(menuCommands.filter { newFileCommandIDs.contains($0.id) }) { WorkspaceCommandButton(command: $0) }
+                    Divider()
                     ForEach(menuCommands.filter {
-                        $0.group == "File" && (!workspace.windowConnectionLost || ["file.connect", "file.directory", "file.window"].contains($0.id))
+                        $0.group == "File" && !newFileCommandIDs.contains($0.id)
+                            && (!workspace.windowConnectionLost || ["file.connect", "file.directory"].contains($0.id))
                     }) { WorkspaceCommandButton(command: $0) }
                     if let closeWindow {
                         Button("Close Window", action: closeWindow)
@@ -257,7 +271,7 @@ struct WorkspaceView: View {
         .sheet(isPresented: $workspace.showProviderProject) {
             if let engine = workspace.engine, let identity = workspace.sourceWorkspaceID {
                 ProviderProjectView(workspace: workspace, engine: engine, identity: identity, epoch: epoch,
-                                    openFolder: workspace.openFolderPath)
+                                    openFolder: workspace.providerProjectFolder)
                     .id(epoch)
             }
         }
@@ -335,8 +349,19 @@ struct WorkspaceView: View {
         .background(WindowGuard(workspace: workspace))
         .background(MacWorkspaceKeySequences(workspace: workspace, commands: { menuCommands }))
         .focusedSceneValue(\.simpleOpenDirectory, openDirectory)
-        .focusedSceneValue(\.simpleScaffoldParent, localScaffoldParent)
+        .focusedSceneValue(\.simpleLocalScaffold, startLocalScaffold)
+        .focusedSceneValue(\.simpleNewProject, startProviderProject)
+        .sheet(item: $localScaffold) { launch in
+            ScaffoldProjectView(provider: launch.provider, initialParent: launch.parent,
+                                workspaceRoot: launch.root) { result in
+                localScaffold = nil
+                if let result { Task { await finishLocalScaffold(result, launch: launch) } }
+            }
+        }
         .focusedSceneValue(\.simpleNewWindow, newWindow)
+        .alert("Project created", isPresented: Binding(get: { scaffoldWarning != nil }, set: { if !$0 { scaffoldWarning = nil } })) {
+            Button("OK") { scaffoldWarning = nil }
+        } message: { Text(scaffoldWarning ?? "") }
         .onOpenURL { url in
             if url.isFileURL { Task { await openLocalWorkspace(url) } }
         }
@@ -357,6 +382,14 @@ struct WorkspaceView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 Button("Open Remote Folder…", action: showServerConnection)
+                ForEach(menuCommands.filter { newFileCommandIDs.contains($0.id) }) { command in
+                    Button(command.label, action: command.run).disabled(reason: command.reason)
+                }
+                #if os(macOS)
+                ForEach(localScaffoldProviders, id: \.id) { provider in
+                    Button(provider.title) { startLocalScaffold(provider) }
+                }
+                #endif
                 if !workspace.status.isEmpty {
                     Text(workspace.status).font(.caption).textSelection(.enabled)
                 }
@@ -396,8 +429,18 @@ struct WorkspaceView: View {
         }
     }
 
+    private func startProviderProject() {
+        if workspace.engine != nil && workspace.sourceWorkspaceID != nil && !workspace.windowConnectionLost {
+            workspace.requestProject(in: workspace.openFolderPath)
+        } else if !connectingWorkspace {
+            showServerConnection()
+            projectAfterConnection = true
+        }
+    }
+
     private func showServerConnection() {
         guard !connectingWorkspace else { return }
+        projectAfterConnection = false
         connectionError = ""
         connection = true
     }
@@ -420,19 +463,46 @@ struct WorkspaceView: View {
             }
             #endif
             connection = false
+            if projectAfterConnection {
+                projectAfterConnection = false
+                startProviderProject()
+            }
         } else {
             connectionError = workspace.status
         }
     }
 
     #if os(macOS)
-    private func localScaffoldParent() -> URL? {
-        // Standalone scaffolders run here. The connected form handles remote paths.
-        guard let origin = localHost?.origin, workspace.engine?.origin.absoluteString == origin,
-              !workspace.windowConnectionLost, let root = workspace.sourceRootAddress else { return nil }
-        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+    private func startLocalScaffold(_ provider: any ScaffoldProvider) {
+        guard !connectingWorkspace, localScaffold == nil else { return }
+        // Standalone tools use local paths. A remote workspace path belongs to its host.
+        let root: URL?
+        if let origin = localHost?.origin, workspace.engine?.origin.absoluteString == origin,
+           !workspace.windowConnectionLost, let path = workspace.sourceRootAddress {
+            root = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            root = nil
+        }
         let folder = workspace.openFolderPath
-        return folder.isEmpty ? rootURL : rootURL.appendingPathComponent(folder, isDirectory: true)
+        let parent = folder.isEmpty ? root : root?.appendingPathComponent(folder, isDirectory: true)
+        localScaffold = LocalScaffoldPresentation(provider: provider, parent: parent, root: root,
+            epoch: workspace.sourceNavigationEpoch, fromWelcome: workspace.engine == nil || workspace.windowConnectionLost)
+    }
+
+    private func finishLocalScaffold(_ result: LocalScaffoldResult, launch: LocalScaffoldPresentation) async {
+        let sameWorkspace = workspace.sourceNavigationEpoch == launch.epoch
+        if sameWorkspace, localScaffoldContains(result.folder, in: launch.root) {
+            await workspace.refresh()
+        } else if sameWorkspace, launch.fromWelcome, !workspace.hasUnsavedChanges, LocalWorkspaceHost.isAvailable {
+            await openLocalWorkspace(result.folder)
+        } else if LocalWorkspaceHost.isAvailable {
+            openWindow(id: "workspace", value: SimpleWindowLaunch(localFolder: result.folder))
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([result.folder])
+        }
+        if let warning = result.warning {
+            scaffoldWarning = warning
+        }
     }
 
     private func chooseLocalWorkspace() {
@@ -811,6 +881,8 @@ struct PaneView: View {
                 PaneStatusBar {
                     Text(folder).help(folder)
                     Spacer(minLength: 0)
+                    Button("New Project Here…") { workspace.requestProject(in: workspace.openFolderPath) }
+                        .disabled(workspace.sourceWorkspaceID == nil || workspace.windowConnectionLost)
                     if workspace.filesRefreshing {
                         Text("Refreshing…").layoutPriority(1)
                     } else if !workspace.filesRefreshError.isEmpty {
@@ -2119,6 +2191,9 @@ struct FileRows: View {
                         label(node)
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        Button("New Project Here…") { workspace.requestProject(in: node.path) }
+                    }
                 } else {
                     HStack(spacing: 4) {
                         Button {

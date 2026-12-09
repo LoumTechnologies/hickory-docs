@@ -46,6 +46,10 @@ row anchors the explanatory tooltip to the same bounds.
 The welcome button and the editor's directory command share the WinForms folder
 picker. A canceled picker yields no launch target.
 
+The native welcome dialog uses the same creation labels as File. New Tab
+and New Project choose a local folder and carry the action to the browser
+editor once its host opens. New Window starts another blank launch.
+
 <ui:copy id="windows-workspace-target">
 namespace HickorySimple;
 
@@ -69,7 +73,7 @@ internal static class Program
     }
 }
 
-internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, Uri? Server = null)
+internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, Uri? Server = null, string? InitialAction = null)
 {
     public static WorkspaceLaunch? Parse(string[] args)
     {
@@ -77,6 +81,7 @@ internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, U
         string? file = null;
         ushort port = 38174;
         var hasPort = false;
+        string? initialAction = null;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
@@ -106,6 +111,7 @@ internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, U
             if (choice.Server is not null) return new WorkspaceLaunch("", null, 0, choice.Server);
             root = choice.Folder;
             if (root is null) return null;
+            initialAction = choice.InitialAction;
         }
 
         root = Path.GetFullPath(root);
@@ -127,13 +133,16 @@ internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, U
                 throw new ArgumentException("Choose an existing file inside the workspace.");
             file = file.Replace('\\', '/');
         }
-        return new WorkspaceLaunch(root, file, port);
+        return new WorkspaceLaunch(root, file, port, InitialAction: initialAction);
     }
 
-    private static (string? Folder, Uri? Server) ShowWelcome(bool allowServer)
+    private static (string? Folder, Uri? Server, string? InitialAction) ShowWelcome(bool allowServer)
     {
         var folder = new TaskDialogButton("Open Directory…");
         var server = new TaskDialogButton("Connect to a Workspace Server…");
+        var newTab = new TaskDialogButton("New Tab");
+        var newProject = new TaskDialogButton("New Project…");
+        var newWindow = new TaskDialogButton("New Window");
         var page = new TaskDialogPage
         {
             Caption = "Hickory Docs",
@@ -141,29 +150,43 @@ internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, U
             DefaultButton = folder,
         };
         page.Buttons.Add(folder);
-        if (allowServer) page.Buttons.Add(server);
+        if (allowServer)
+        {
+            page.Buttons.Add(server);
+            page.Buttons.Add(newTab);
+            page.Buttons.Add(newProject);
+            page.Buttons.Add(newWindow);
+        }
         page.Buttons.Add(TaskDialogButton.Cancel);
 
         while (true)
         {
             var choice = TaskDialog.ShowDialog(page);
-            if (choice == folder)
+            if (choice == folder || choice == newTab || choice == newProject)
             {
-                var path = PickFolder();
-                if (path is not null) return (path, null);
+                var action = choice == newTab ? "file.new" : choice == newProject ? "file.newProject" : null;
+                var description = choice == newProject ? "Choose the parent folder" : "Open Directory";
+                var path = PickFolder(description: description);
+                if (path is not null) return (path, null, action);
             }
             else if (choice == server)
             {
                 var address = PromptForServer();
-                if (address is not null) return (null, address);
+                if (address is not null) return (null, address, null);
             }
-            else return (null, null);
+            else if (choice == newWindow)
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath);
+                start.ArgumentList.Add("--blank-window");
+                using var launched = System.Diagnostics.Process.Start(start);
+            }
+            else return (null, null, null);
         }
     }
 
-    internal static string? PickFolder(IWin32Window? owner = null)
+    internal static string? PickFolder(IWin32Window? owner = null, string description = "Open Directory")
     {
-        using var picker = new FolderBrowserDialog { Description = "Open Directory" };
+        using var picker = new FolderBrowserDialog { Description = description, UseDescriptionForTitle = true };
         return picker.ShowDialog(owner) == DialogResult.OK ? picker.SelectedPath : null;
     }
 
@@ -246,7 +269,8 @@ internal sealed record WorkspaceLaunch(string Root, string? File, ushort Port, U
 
     public Uri EditorUri(int boundPort) => new UriBuilder("http", "127.0.0.1", boundPort, "/simple.html")
     {
-        Query = File is null ? "" : $"path={Uri.EscapeDataString(File)}"
+        Query = File is not null ? $"path={Uri.EscapeDataString(File)}"
+            : InitialAction is not null ? $"new={Uri.EscapeDataString(InitialAction)}" : ""
     }.Uri;
 }
 </ui:copy>

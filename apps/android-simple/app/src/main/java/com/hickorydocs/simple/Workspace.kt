@@ -815,6 +815,14 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     private fun findFileNode(path: String, tree: List<FileNode>): FileNode? =
         tree.firstNotNullOfOrNull { if (it.path == path) it else findFileNode(path, it.children) }
 
+    var providerProjectRequest by mutableStateOf<Pair<UUID, String>?>(null)
+
+    fun requestProject(folder: String) {
+        if (!windowConnectionLost && engine?.sourceWorkspaceID != null && workspaceFolder(folder) != null) {
+            providerProjectRequest = sourceNavigationEpoch to folder
+        }
+    }
+
     fun workspaceFolder(path: String): List<FileNode>? =
         if (path.isEmpty()) rootFiles else findFileNode(path, rootFiles)?.takeIf { it.dir }?.children
 

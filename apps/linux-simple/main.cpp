@@ -1637,16 +1637,18 @@ void configureProfile(QWebEngineProfile &profile)
         });
 }
 
-QUrl editorUrl(int port, const QString &file)
+QUrl editorUrl(int port, const QString &file, const QString &action = {})
 {
     QUrl url(QStringLiteral("http://127.0.0.1:%1/simple.html").arg(port));
     if (!file.isEmpty()) {
         url.setQuery(QStringLiteral("path=") + QString::fromLatin1(QUrl::toPercentEncoding(file)));
+    } else if (!action.isEmpty()) {
+        url.setQuery(QStringLiteral("new=") + action);
     }
     return url;
 }
 
-bool chooseWorkspace(QString &folder, QUrl &server, bool allowServer)
+bool chooseWorkspace(QString &folder, QUrl &server, QString &action, bool allowServer)
 {
     QDialog welcome;
     welcome.setWindowTitle(QObject::tr("Hickory Docs"));
@@ -1684,6 +1686,26 @@ bool chooseWorkspace(QString &folder, QUrl &server, bool allowServer)
             url.setPath(QStringLiteral("/simple.html"));
             server = url;
             welcome.accept();
+        });
+
+        const auto addCreationAction = [&](const QString &label, const QString &command, const QString &title) {
+            auto *button = new QPushButton(label, &welcome);
+            layout->addWidget(button);
+            QObject::connect(button, &QPushButton::clicked, &welcome, [&, command, title] {
+                folder = QFileDialog::getExistingDirectory(&welcome, title);
+                if (folder.isEmpty()) return;
+                action = command;
+                welcome.accept();
+            });
+        };
+        addCreationAction(QObject::tr("New Tab"), QStringLiteral("file.new"), QObject::tr("Open Directory"));
+        addCreationAction(QObject::tr("New Project…"), QStringLiteral("file.newProject"), QObject::tr("Choose the parent folder"));
+        auto *newWindow = new QPushButton(QObject::tr("New Window"), &welcome);
+        layout->addWidget(newWindow);
+        QObject::connect(newWindow, &QPushButton::clicked, &welcome, [&] {
+            if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), {QStringLiteral("--blank-window")})) {
+                QMessageBox::warning(&welcome, QObject::tr("Could not open another window"), QObject::tr("Try New Window again."));
+            }
         });
     }
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &welcome);
@@ -1779,9 +1801,10 @@ int main(int argc, char **argv)
     }
 
     auto workspace = parser.positionalArguments().value(0);
+    QString action;
     if (workspace.isEmpty()) {
         QUrl server;
-        if (!chooseWorkspace(workspace, server, file.isEmpty()))
+        if (!chooseWorkspace(workspace, server, action, file.isEmpty()))
             return 0;
         if (!server.isEmpty()) {
             open(server, true);
@@ -1817,7 +1840,7 @@ int main(int argc, char **argv)
             if (valid && port >= 1 && port <= 65535 && (requestedPort == 0 || port == requestedPort)) {
                 ready = true;
                 deadline.stop();
-                open(editorUrl(port, file), requestedPort == 0);
+                open(editorUrl(port, file, action), requestedPort == 0);
                 stdoutBuffer.clear();
                 break;
             }

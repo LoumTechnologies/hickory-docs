@@ -2787,9 +2787,43 @@ try {
           await page.getByRole("alert").getByText(/Could not open the folder/).waitFor();
           await expect(address).toHaveCount(0);
           await page.unroute(files, unavailable);
-          await open.click();
+          const destinations = [];
+          await page.route("**/api/scaffold/templates?*", route => {
+            const folder = new URL(route.request().url()).searchParams.get("folder") ?? "";
+            destinations.push(folder);
+            return route.fulfill({ json: {
+              kind: "dotnet", image: "sdk", location: folder ? `/workspace/${folder}` : "/workspace",
+              toolchains: [{ id: "dotnet", label: ".NET" }],
+              templates: [{ name: "Console", short_names: ["console"], languages: ["C#"], default_language: "C#" }],
+            } });
+          });
+          await page.route("**/api/scaffold/options?*", route => route.fulfill({ json: { options: [] } }));
+          await page.route("**/api/scaffold/preview", route => route.fulfill({ json: {
+            output: "Example", folder: "/workspace/src/Example", repository: null,
+            needs_repository: "/workspace/src", command: "dotnet new console", message: "Create Example",
+          } }));
+          await expect(page.getByRole("button", { name: "New Tab", exact: true })).toBeVisible();
+          await expect(page.getByRole("button", { name: "New Window", exact: true })).toBeVisible();
+          await page.getByRole("button", { name: "New Project…", exact: true }).click();
           await welcome.waitFor({ state: "detached" });
+          const project = page.getByRole("dialog", { name: "New Project", exact: true });
+          await expect(project.getByRole("textbox", { name: "Parent folder" })).toHaveValue("/workspace");
+          await project.getByRole("button", { name: "Cancel" }).click();
           const tree = page.locator(".file-tree");
+          await tree.getByText("src", { exact: true }).click({ button: "right" });
+          await page.getByRole("menuitem", { name: "New Project Here…" }).click();
+          const parent = project.getByRole("textbox", { name: "Parent folder" });
+          await expect(parent).toHaveValue("/workspace/src");
+          expect(destinations).toEqual(["", "src"]);
+          await project.getByRole("textbox", { name: "Project name" }).fill("Example");
+          await project.getByRole("button", { name: "Preview project" }).click();
+          const initialize = project.getByRole("checkbox", { name: /Initialize a Git repository/ });
+          await expect(initialize).not.toBeChecked();
+          await initialize.check();
+          await expect(project.getByRole("button", { name: "Create and commit" })).toBeEnabled();
+          await parent.fill("/workspace/other");
+          await expect(initialize).toHaveCount(0);
+          await project.getByRole("button", { name: "Cancel" }).click();
           const notes = tree.getByRole("button", { name: "notes.txt", exact: true });
           await expect(notes).toBeVisible();
           const picker = page.getByRole("dialog", { name: "Open Directory" });

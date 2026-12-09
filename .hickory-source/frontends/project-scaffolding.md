@@ -13,6 +13,12 @@ shared across languages or template types keeps its own form. Retain SDK
 defaults as hints. Sending only deliberate selections keeps conditional
 defaults and omitted parameters under the provider's control.
 
+Creation and Git setup have separate outcomes. Check the selected parent
+against the open root and Git metadata, including linked worktrees. After the
+provider creates a fresh folder, recheck before initializing it. If Git fails,
+return the created project with a warning so retrying the scaffold cannot
+collide with the project that already exists.
+
 <ui:copy id="scaffold-form-model">
 #if os(macOS)
 import Foundation
@@ -68,6 +74,59 @@ struct ScaffoldRequest: Sendable {
             }
         }
         return nil
+    }
+}
+
+struct LocalScaffoldResult: Sendable {
+    let folder: URL
+    var warning: String? = nil
+}
+
+func localScaffoldContains(_ folder: URL, in root: URL?) -> Bool {
+    guard let root else { return false }
+    let path = folder.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    return path.starts(with: root.resolvingSymlinksInPath().standardizedFileURL.pathComponents)
+}
+
+enum LocalScaffoldGit {
+    static func available(at parent: URL, workspaceRoot: URL?) -> Bool {
+        let parent = parent.resolvingSymlinksInPath().standardizedFileURL
+        guard !localScaffoldContains(parent, in: workspaceRoot) else { return false }
+        return !hasRepository(at: parent)
+    }
+
+    private static func hasRepository(at folder: URL) -> Bool {
+        var location = folder
+        let files = FileManager.default
+        while true {
+            // A linked worktree has a .git file. Treat any marker as occupied.
+            if (try? files.attributesOfItem(atPath: location.appendingPathComponent(".git").path)) != nil {
+                return true
+            }
+            // Foundation can append ".." when deleting a bridged root URL.
+            guard location.path != "/" else { return false }
+            location.deleteLastPathComponent()
+        }
+    }
+
+    static func initialize(_ folder: URL, workspaceRoot: URL?) throws {
+        // Resolve again after the provider has written the folder.
+        guard available(at: folder, workspaceRoot: workspaceRoot) else { return }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.currentDirectoryURL = folder
+        process.arguments = ["init"]
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let detail = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ScaffoldFailure(message: detail.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
     }
 }
 
@@ -334,6 +393,32 @@ import XCTest
 @testable import HickorySimple
 
 final class DotnetScaffoldTests: XCTestCase {
+    // An open root and a linked worktree each suppress a new repository.
+    // A free destination initializes the project only, even with a writable parent.
+    func testGitInitializationUsesOnlyAnEligibleProjectFolder() throws {
+        let files = FileManager.default
+        let parent = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let project = parent.appendingPathComponent("Project", isDirectory: true)
+        try files.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: parent) }
+
+        XCTAssertFalse(LocalScaffoldGit.available(at: parent, workspaceRoot: parent))
+        XCTAssertTrue(LocalScaffoldGit.available(at: parent, workspaceRoot: nil))
+        try LocalScaffoldGit.initialize(project, workspaceRoot: nil)
+        XCTAssertTrue(files.fileExists(atPath: project.appendingPathComponent(".git").path))
+        XCTAssertFalse(files.fileExists(atPath: parent.appendingPathComponent(".git").path))
+
+        let nested = project.appendingPathComponent("Nested", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        try LocalScaffoldGit.initialize(nested, workspaceRoot: nil)
+        XCTAssertFalse(files.fileExists(atPath: nested.appendingPathComponent(".git").path))
+
+        let linked = parent.appendingPathComponent("Linked", isDirectory: true)
+        try files.createDirectory(at: linked, withIntermediateDirectories: false)
+        try "gitdir: somewhere".write(to: linked.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(LocalScaffoldGit.available(at: linked, workspaceRoot: nil))
+    }
+
     func testInstalledTemplatesGenerateProjectsWithoutReplacingExistingFiles() throws {
         let files = FileManager.default
         let parent = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -416,7 +501,7 @@ final class DotnetScaffoldTests: XCTestCase {
 <ui:file path="apps/apple-simple/Sources/ProjectScaffolding.swift"><ui:paste select="#scaffold-form-model" /><ui:paste select="#scaffold-dotnet-process" /><ui:paste select="#scaffold-dotnet-metadata" /><ui:paste select="#scaffold-dotnet-create" /></ui:file>
 <ui:file path="apps/apple-simple/Tests/DotnetScaffoldTests.swift"><ui:paste select="#scaffold-dotnet-witness" /></ui:file>
 
-## Render the tool’s choices in a native project window
+## Render the provider form in the originating window
 
 The local provider starts in the folder captured from the focused workspace,
 or Home when no local folder is open. The form owns later destination changes
@@ -432,10 +517,13 @@ import UniformTypeIdentifiers
 
 struct ScaffoldProjectView: View {
     let provider: any ScaffoldProvider
-    var finish: (URL?) -> Void
+    let workspaceRoot: URL?
+    var finish: (LocalScaffoldResult?) -> Void
 
     @State private var parent: URL
     @State private var choosingFolder = false
+    @State private var gitEligible = false
+    @State private var initializeGit = false
     @State private var revision = UUID()
     @State private var templates: [ScaffoldTemplate]?
     @State private var catalogError: String?
@@ -448,8 +536,10 @@ struct ScaffoldProjectView: View {
     @State private var creating = false
     @State private var creationError: String?
 
-    init(provider: any ScaffoldProvider, initialParent: URL?, finish: @escaping (URL?) -> Void) {
+    init(provider: any ScaffoldProvider, initialParent: URL?, workspaceRoot: URL?,
+         finish: @escaping (LocalScaffoldResult?) -> Void) {
         self.provider = provider
+        self.workspaceRoot = workspaceRoot
         self.finish = finish
         _parent = State(initialValue: initialParent ?? FileManager.default.homeDirectoryForCurrentUser)
     }
@@ -503,11 +593,19 @@ and keep ordinary editor commands and drafts in their original workspace.
             switch result {
             case .success(let folder):
                 guard folder != parent else { return }
+                gitEligible = false
+                initializeGit = false
                 parent = folder
                 reloadCatalog()
             case .failure(let error):
                 creationError = error.localizedDescription
             }
+        }
+        .interactiveDismissDisabled(creating)
+        .task(id: parent) {
+            let folder = parent, root = workspaceRoot
+            let allowed = await Task.detached { LocalScaffoldGit.available(at: folder, workspaceRoot: root) }.value
+            if !Task.isCancelled, parent == folder { gitEligible = allowed }
         }
         .task(id: revision) { await loadCatalog(in: parent, revision: revision) }
         .task(id: context) { await loadOptions(context) }
@@ -568,6 +666,9 @@ and keep ordinary editor commands and drafts in their original workspace.
                         Button("Choose…") { choosingFolder = true }
                     }
                 }
+            }
+            if gitEligible {
+                Toggle("Initialize a Git repository", isOn: $initializeGit).toggleStyle(.checkbox)
             }
             Section("Template Options") {
                 if let request {
@@ -699,12 +800,20 @@ reply. One explicit Create submits the current form.
         guard let request, request.validationError == nil, !creating else { return }
         creating = true
         creationError = nil
-        let provider = provider
+        let provider = provider, root = workspaceRoot, initialize = gitEligible && initializeGit
         Task {
             defer { creating = false }
-            let operation = Task.detached(priority: .userInitiated) { try provider.create(request) }
+            let operation = Task.detached(priority: .userInitiated) {
+                let folder = try provider.create(request)
+                var result = LocalScaffoldResult(folder: folder)
+                if initialize {
+                    do { try LocalScaffoldGit.initialize(folder, workspaceRoot: root) }
+                    catch { result.warning = "Git could not be initialized in \(folder.path). \(error.localizedDescription)" }
+                }
+                return result
+            }
             switch await operation.result {
-            case .success(let folder): finish(folder)
+            case .success(let result): finish(result)
             case .failure(let error): creationError = error.localizedDescription
             }
         }
@@ -717,8 +826,10 @@ reply. One explicit Create submits the current form.
 
 The File menu uses the server's provider catalogue on macOS and iOS. The
 catalogue resolves the open Files folder on the connected host and provides
-the initial parent. A form edit retires its preview. The affirmative action sends the exact
-reviewed parameters to the server and opens the resulting Terminal session.
+the initial parent. A form edit retires its preview. The checkbox approves
+Git initialization at the parent shown in that preview. Editing the parent
+clears its approval. Create sends the reviewed parameters and opens the
+resulting Terminal session.
 A committed result refreshes Files only while its originating workspace
 remains current.
 
@@ -795,11 +906,6 @@ private struct NativeScaffoldResult: Decodable {
     private struct Approval {
         let report: NativeScaffoldPreview
         let body: [String: Any]
-        let initialize: Bool
-
-        var canCreate: Bool {
-            report.repository != nil || (report.needs_repository != nil && initialize)
-        }
     }
 
     let workspace: Workspace
@@ -838,10 +944,14 @@ private struct NativeScaffoldResult: Decodable {
         (catalog?.separate_output == true ? folder : name).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var canCreate: Bool {
+        approval.map { $0.report.repository != nil || ($0.report.needs_repository != nil && initialize) } ?? false
+    }
+
     private var canSubmit: Bool {
         !busy && detail != nil && !output.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (approval?.canCreate ?? true)
+            && (approval == nil || canCreate)
     }
 
     var body: some View {
@@ -859,7 +969,7 @@ private struct NativeScaffoldResult: Decodable {
                     workspace.currentBuffer?.focusSource?()
                 }.disabled(busy)
                 Spacer()
-                Button(approval?.canCreate == true ? "Create and commit" : "Preview project") {
+                Button(canCreate ? "Create and commit" : "Preview project") {
                     Task { await submit() }
                 }.disabled(!canSubmit)
             }
@@ -915,7 +1025,10 @@ private struct NativeScaffoldResult: Decodable {
             if catalog.separate_output == true {
                 TextField("Project folder", text: editValue($folder)).autocorrectionDisabled()
             }
-            TextField("Parent folder", text: editValue($location)).autocorrectionDisabled()
+            TextField("Parent folder", text: Binding(get: { location }, set: {
+                initialize = false
+                editValue($location).wrappedValue = $0
+            })).autocorrectionDisabled()
             if let detail, !detail.options.isEmpty {
                 DisclosureGroup("Template options") {
                     ForEach(detail.options) { optionField($0, toolchain: catalog.kind) }
@@ -923,8 +1036,8 @@ private struct NativeScaffoldResult: Decodable {
             } else if detail == nil && failure == nil {
                 ProgressView("Reading template options…")
             }
-            if approval?.report.needs_repository != nil || initialize {
-                Toggle("Initialize a Git repository if needed", isOn: editValue($initialize))
+            if approval?.report.needs_repository != nil {
+                Toggle("Initialize a Git repository in the parent folder", isOn: $initialize)
             }
             if let report = approval?.report {
                 Section("Project creation preview") {
@@ -1000,8 +1113,10 @@ private struct NativeScaffoldResult: Decodable {
         failure = nil
         defer { busy = false }
         do {
-            if let approval, approval.canCreate {
-                let started: NativeScaffoldStarted = try await engine.request("POST", "/api/scaffold", body: approval.body)
+            if let approval, canCreate {
+                var body = approval.body
+                body["init_repository"] = approval.report.needs_repository != nil && initialize
+                let started: NativeScaffoldStarted = try await engine.request("POST", "/api/scaffold", body: body)
                 guard current else { return }
                 let id = started.session.id
                 guard id.utf8.count == 37, id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
@@ -1024,10 +1139,10 @@ private struct NativeScaffoldResult: Decodable {
                     "language": language.isEmpty ? NSNull() as Any : language,
                     "name": project, "output": output,
                     "location": location.trimmingCharacters(in: .whitespacesAndNewlines),
-                    "image": catalog.image, "init_repository": initialize, "open": "none", "options": options
+                    "image": catalog.image, "init_repository": false, "open": "none", "options": options
                 ]
                 let result: NativeScaffoldPreview = try await engine.request("POST", "/api/scaffold/preview", body: body)
-                if current { approval = Approval(report: result, body: body, initialize: initialize) }
+                if current { approval = Approval(report: result, body: body) }
             }
         } catch {
             if current { approval = nil; failure = error.localizedDescription }
