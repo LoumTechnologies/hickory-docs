@@ -4289,9 +4289,11 @@ Wheel input retains its document recipient across successive gestures while the 
 On 2026-12-09, the focused macOS witnesses passed in the Rust-enabled build.
 The AppKit window fixture moved a WebKit table beneath a stationary pointer,
 then checked click admission, pointer exit, momentum and retirement of a
-detached recipient. The mounted spreadsheet verified WebKit's scroll
-containment, and the floating form retained its own wheel region. Physical
-wheel and trackpad delivery remain unverified.
+detached recipient. The click regression fixture passes a synthesized AppKit
+mouse-down through the event monitor's handler and checks that the handler
+returns the original event and enables table scrolling. The mounted spreadsheet
+verified WebKit's scroll containment, and the floating form retained its own
+wheel region. Physical wheel and trackpad delivery remain unverified.
 
 Every document has an interactive fixed-width minimap. Language services attach independently after readable text. Browser, Apple and Android use the existing engine LSP channel for semantic colors and completions. Native **Edit → Language tools** (Ctrl-Space) exposes diagnostics, hover, signatures and inlay information. Source, selection and connection guards reject obsolete replies. Native diagnostics without a matching version remain readable messages without navigation positions. Unsupported capabilities fail independently. Edits retain semantic colors on unchanged regions while background refresh runs; native UTF-16 caches resize a token containing a single-line edit and discard spans crossed by a replacement. Pending, null and failed semantic reads do not blank the cache. Cached language-tool results remain readable, but stale diagnostic navigation and completion edits are disabled and still guarded at application time. Fresh replies replace only their own capability. The browser already maps semantic decorations through editor transactions. Code-model bulk indexing can supply compiler facts for static TypeScript exports, but is not a cross-language replacement for this live LSP cache. Later completion and semantic-change extensions below provide retained resolution, import edits, navigation, rename and code actions. Snippet field interaction remains required.
 

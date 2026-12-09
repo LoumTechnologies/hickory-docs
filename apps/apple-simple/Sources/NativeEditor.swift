@@ -2297,9 +2297,11 @@ private struct EquationLayout: Equatable {
         if let monitor { NSEvent.removeMonitor(monitor) }
     }
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
-        switch destination(for: event.type, in: event.window, at: event.locationInWindow,
-                           phase: event.phase, momentum: event.momentumPhase) {
+    func handle(_ event: NSEvent) -> NSEvent? {
+        let type = event.type
+        let isWheel = type == .scrollWheel
+        switch destination(for: type, in: event.window, at: event.locationInWindow,
+                           phase: isWheel ? event.phase : [], momentum: isWheel ? event.momentumPhase : []) {
         case .system: return event
         case .discard: break
         case .scroll(let view): view.scrollWheel(with: event)

@@ -1510,6 +1510,12 @@ router keeps the chosen recipient for AppKit's phased gesture and its momentum.
 A phase-less mouse wheel event makes a fresh decision using the same click
 requirement. Both Mac document editors install the router.
 
+The AppKit monitor reads phase and momentum only for wheel events. Reading
+phase on a mouse-down raises an exception before AppKit can deliver the click.
+Mouse events can update the table's scroll eligibility and then continue
+through normal dispatch. The [wheel routing test](../Tests/ParityTests.swift.md)
+passes an AppKit mouse-down through the monitor's handler and checks both results.
+
 Find the grid through the window's actual hit-test path. WebKit can move its
 view out of the SwiftUI host to align controls with source lines, so recognize
 the portal directly. Preserve its native scroll handling and contain its page
@@ -2238,9 +2244,11 @@ private struct EquationLayout: Equatable {
         if let monitor { NSEvent.removeMonitor(monitor) }
     }
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
-        switch destination(for: event.type, in: event.window, at: event.locationInWindow,
-                           phase: event.phase, momentum: event.momentumPhase) {
+    func handle(_ event: NSEvent) -> NSEvent? {
+        let type = event.type
+        let isWheel = type == .scrollWheel
+        switch destination(for: type, in: event.window, at: event.locationInWindow,
+                           phase: isWheel ? event.phase : [], momentum: isWheel ? event.momentumPhase : []) {
         case .system: return event
         case .discard: break
         case .scroll(let view): view.scrollWheel(with: event)

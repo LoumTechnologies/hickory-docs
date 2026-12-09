@@ -265,7 +265,11 @@ final class ParityTests: XCTestCase {
         check(scroll) // The grid has moved under the stationary pointer.
         _ = router.destination(for: .mouseMoved, in: window, at: point)
         check(scroll) // Hover alone still scrolls the document.
-        _ = router.destination(for: .leftMouseDown, in: window, at: point)
+        // Use an AppKit event so this also exercises the monitor's event-property reads.
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                                     timestamp: 0, windowNumber: window.windowNumber,
+                                                     context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        XCTAssertTrue(router.handle(click) === click)
         check(web)
         check(web, phase: .began)
         _ = router.destination(for: .mouseMoved, in: window, at: outside)
