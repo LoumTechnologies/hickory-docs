@@ -1454,7 +1454,7 @@ final class ParityTests: XCTestCase {
         let storage = try XCTUnwrap(editor.text.textStorage)
         let keyword = (source as NSString).range(of: "return").location
         for (limit, size, color) in [(0, CGFloat(23), IDEEditorTheme().color(.keyword)),
-                                    (length - 1, CGFloat(13), IDEEditorTheme().color(.foreground)),
+                                    (length - 1, CGFloat(16), IDEEditorTheme().color(.foreground)),
                                     (0, CGFloat(23), IDEEditorTheme().color(.keyword))] {
             buffer.setInlineFormattingLimit(limit)
             for _ in 0..<100 {
@@ -2107,6 +2107,94 @@ final class ParityTests: XCTestCase {
         coordinator.source = #"\href{javascript:alert(1)}{click}"#; coordinator.display(view)
         let links = try await view.evaluateJavaScript("document.querySelectorAll('a').length") as? Int
         XCTAssertEqual(links, 0)
+    }
+    @MainActor func testBundledMarkdownFontFaces() throws {
+        let theme = IDEEditorTheme()
+        for face in IDEEditorTheme.ProseFace.allCases {
+            XCTAssertNotNil(simpleResource(face.openSansName, withExtension: "ttf"))
+            XCTAssertEqual(theme.prose(face).fontName, face.openSansName)
+            XCTAssertEqual(theme.prose(face).pointSize, 16)
+        }
+        XCTAssertNotNil(simpleResource("OpenSans-OFL", withExtension: "txt"))
+        XCTAssertEqual(theme.sourceFont(for: "Readme.MARKDOWN").fontName, "OpenSans-Regular")
+        XCTAssertEqual(theme.sourceFont(for: "main.swift"), IDEEditorTheme.font)
+        XCTAssertEqual(IDEEditorTheme.markdownCodeFont.pointSize, 14.4, accuracy: 0.001)
+        XCTAssertEqual(IDEEditorTheme.markdownCodeFont.familyName, IDEEditorTheme.font.familyName)
+        XCTAssertEqual(MarkdownProseFont(rawValue: "serif"), .serif)
+        XCTAssertEqual(MarkdownProseFont(rawValue: "systemSansSerif"), .systemSansSerif)
+        XCTAssertNotEqual(IDEEditorTheme(proseFont: .serif).prose().familyName,
+                          IDEEditorTheme(proseFont: .systemSansSerif).prose().familyName)
+    }
+
+    @MainActor func testMarkdownFontChangeKeepsNativeEditorState() throws {
+        let source = "Prose **bold** *italic* ***both*** `inline`.\n\n```\ncode body\n```\n"
+            + String(repeating: "Another paragraph.\n\n", count: 80)
+        let file = FileNode(name: "Readme.md", path: "Readme.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
+        let editor = MacEditor(buffer)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = editor.scroll
+        window.makeFirstResponder(editor.text)
+        defer { window.orderOut(nil) }
+        buffer.renderMarkup?()
+        let storage = try XCTUnwrap(editor.text.textStorage)
+        for (word, face) in [("Prose", "Regular"), ("bold", "Bold"), ("italic", "Italic"), ("both", "BoldItalic")] {
+            let location = (source as NSString).range(of: word).location
+            XCTAssertEqual((storage.attribute(.font, at: location, effectiveRange: nil) as? NSFont)?.fontName,
+                           "OpenSans-" + face)
+        }
+        for word in ["inline", "code body"] {
+            let location = (source as NSString).range(of: word).location
+            XCTAssertEqual(storage.attribute(.font, at: location, effectiveRange: nil) as? NSFont, IDEEditorTheme.markdownCodeFont)
+        }
+        let undo = try XCTUnwrap(editor.text.undoManager)
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        XCTAssertTrue(editor.applySourceEdits([NativeSourceEdit(range: NSRange(location: 0, length: 5), text: "Draft")], source: source))
+        undo.endUndoGrouping()
+        let draft = buffer.text
+        let selection = NSRange(location: 130, length: 3)
+        editor.text.setSelectedRange(selection)
+
+        let manager = try XCTUnwrap(editor.text.layoutManager)
+        let container = try XCTUnwrap(editor.text.textContainer)
+        let clip = editor.scroll.contentView
+        let anchor = 500
+        func anchorY() -> CGFloat {
+            manager.ensureLayout(forCharacterRange: NSRange(location: anchor, length: 1))
+            return manager.lineFragmentRect(forGlyphAt: manager.glyphIndexForCharacter(at: anchor), effectiveRange: nil).minY
+                + editor.text.textContainerOrigin.y
+        }
+        manager.ensureLayout(for: container)
+        clip.scroll(to: NSPoint(x: 0, y: anchorY() + 2))
+        let inset = anchorY() - clip.bounds.minY
+        let revision = buffer.sourceEditIdentity
+        let chosen = IDEEditorTheme(proseFont: .serif)
+        editor.applyTheme(chosen)
+        XCTAssertEqual(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, chosen.prose())
+        XCTAssertEqual(buffer.sourceEditIdentity, revision)
+        XCTAssertEqual(buffer.text, draft)
+        XCTAssertEqual(editor.text.selectedRange(), selection)
+        XCTAssertEqual(anchorY() - clip.bounds.minY, inset, accuracy: 2)
+        XCTAssertTrue(undo.canUndo)
+        undo.undo()
+        XCTAssertEqual(buffer.text, source)
+    }
+
+    @MainActor func testReadOnlyMarkdownUsesTheChosenFont() throws {
+        let file = FileNode(name: "Readme.md", path: "Readme.md", dir: false, generated_by: "owner.md")
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: "Read only", hash: "base"))
+        let chosen = IDEEditorTheme(proseFont: .systemSansSerif)
+        let editor = MacEditor(buffer, theme: chosen)
+        let storage = try XCTUnwrap(editor.text.textStorage)
+        XCTAssertFalse(editor.text.isEditable)
+        XCTAssertEqual(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, chosen.prose())
+        editor.applyTheme(IDEEditorTheme())
+        XCTAssertFalse(editor.text.isEditable)
+        XCTAssertEqual((storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName, "OpenSans-Regular")
+        XCTAssertEqual(buffer.text, "Read only")
     }
     @MainActor func testInlinePresentationAndCellEditPreserveNativeState() {
         let source = "# Heading\n\n| A | B |\n| --- | --- |\n| x | y |\n"
@@ -3653,6 +3741,39 @@ extension ParityTests {
         XCTAssertFalse(dense.error.isEmpty)
         XCTAssertTrue(dense.edits.isEmpty)
         XCTAssertFalse(exact.hasMaterializedText)
+    }
+
+    @MainActor func testMountedRustMarkdownFontChangeKeepsSourceAnchorAndUndo() throws {
+        _ = NSApplication.shared
+        let source = String(repeating: "An authored paragraph.\n\n", count: 100)
+        let file = FileNode(name: "Readme.md", path: "Readme.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { window.contentView = nil }
+        try XCTUnwrap(editor.undoManager).groupsByEvent = false
+        let first = NSRange(location: 0, length: 2)
+        XCTAssertEqual((editor.accessibilityAttributedString(for: first)?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName,
+                       "OpenSans-Regular")
+        XCTAssertTrue(buffer.applySourceEdits?([NativeSourceEdit(range: first, text: "My")], source) == true)
+        let draft = buffer.text
+        let selection = NSRange(location: 120, length: 3)
+        XCTAssertTrue(editor.setSelection(selection, reveal: false))
+        XCTAssertTrue(editor.scroll(toLine: 40))
+        let firstVisibleLine = try XCTUnwrap(editor.visibleSourceRows().first?.line)
+        let revision = buffer.sourceEditIdentity
+        let chosen = IDEEditorTheme(proseFont: .serif)
+        host.applyTheme(chosen)
+        XCTAssertEqual(editor.accessibilityAttributedString(for: first)?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, chosen.prose())
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, firstVisibleLine)
+        XCTAssertEqual(editor.sourceSelection, selection)
+        XCTAssertEqual(buffer.sourceEditIdentity, revision)
+        XCTAssertEqual(buffer.text, draft)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, source)
     }
 
     @MainActor func testMountedRustFindBatchAndElementDraftShareNativeUndo() throws {

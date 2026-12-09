@@ -29,6 +29,7 @@ Each client reads text before requesting optional capabilities. A save uses the 
 <ui:include file="apps/apple-simple/Sources/Engine.swift.md" />
 <ui:include file="apps/apple-simple/Sources/Workspace.swift.md" />
 <ui:include file="apps/apple-simple/Sources/NativeEditor.swift.md" />
+<ui:include file="apple-markdown-font-assets.md" />
 <ui:include file="apps/apple-simple/Sources/AgentPane.swift.md" />
 <ui:include file="apps/apple-simple/Sources/WorkspaceView.swift.md" />
 <ui:include file="apps/apple-simple/Sources/HickorySimpleApp.swift.md" />

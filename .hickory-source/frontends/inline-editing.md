@@ -895,7 +895,8 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
     let styles = [
         ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
-        ("strong", UInt8(ascii: "*"), #"\*\*[^*\n]+\*\*"#),
+        ("strong-em", UInt8(ascii: "*"), #"(?<!\*)\*{3}[^*\n]+\*{3}(?!\*)"#),
+        ("strong", UInt8(ascii: "*"), #"(?<!\*)\*{2}[^*\n]+\*{2}(?!\*)"#),
         ("em", UInt8(ascii: "*"), #"(?<!\*)\*[^*\n]+\*(?!\*)"#),
         ("math", UInt8(ascii: "$"), #"(?<!\\)\$([^$\n]+)\$"#),
     ].map { ($0.0, $0.1, try! NSRegularExpression(pattern: $0.2)) }
@@ -933,14 +934,29 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 else { ordinaryProse = ordinaryProse && proseLine }
             }
         }
+        let rowRange = NSRange(location: offset, length: rawRow.utf16.count)
         if !fence.isEmpty {
-            if trimmed.hasPrefix(fence) { fence = ""; diffFence = false }
-            else if diffFence { result.marks.append(InlineMark(kind: row.hasPrefix("+") ? "diff-add" : row.hasPrefix("-") ? "diff-remove" : "code", range: NSRange(location: offset, length: row.utf16.count))) }
+            if rowRange.length > 0 { result.marks.append(InlineMark(kind: "code-font", range: rowRange)) }
+            if trimmed.hasPrefix(fence), trimmed.allSatisfy({ $0 == fence.first }) {
+                fence = ""; diffFence = false
+            } else if diffFence, row.hasPrefix("+") || row.hasPrefix("-") {
+                result.marks.append(InlineMark(kind: row.hasPrefix("+") ? "diff-add" : "diff-remove", range: rowRange))
+            }
             continue
         }
-        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { fence = String(trimmed.prefix(3)); diffFence = ["diff", "patch"].contains(String(trimmed.drop(while: { $0 == trimmed.first! })).trimmingCharacters(in: .whitespaces).components(separatedBy: " ")[0]); table = false; continue }
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            fence = String(trimmed.prefix(while: { $0 == trimmed.first }))
+            let language = trimmed.dropFirst(fence.count).split(whereSeparator: \.isWhitespace).first
+            diffFence = language == "diff" || language == "patch"
+            if rowRange.length > 0 { result.marks.append(InlineMark(kind: "code-font", range: rowRange)) }
+            table = false
+            continue
+        }
         let ns = row as NSString, all = NSRange(location: 0, length: row.utf16.count)
         if !payload.isEmpty {
+            if rowRange.length > 0, ["file", "copy", "cut", "exec", "container", "entry", "patch", "expect"].contains(payload) {
+                result.marks.append(InlineMark(kind: "code-font", range: rowRange))
+            }
             if trimmed.contains(":" + payload + ">"), let close = row.range(of: "</") {
                 if payload == "math", let start = equationStart {
                     let end = offset + row[..<close.lowerBound].utf16.count
@@ -976,6 +992,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
             if trimmed.contains("</") || trimmed.hasSuffix("/>") { payload = ""; equationStart = nil }
             table = false; continue
         }
+        var quotedCode = false
         if frontMatterEnd.map({ line > $0 }) ?? true {
             var content = row, base = offset, prefix: NSRange?, markers: [MarkdownMarker] = []
             if bytes.containsMarkupByte(UInt8(ascii: ">")), let match = quoteMarker.firstMatch(in: row, range: all) {
@@ -998,6 +1015,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 if !inQuoteFence { quoteFence = delimiter }
                 else if delimiter.hasPrefix(quoteFence), tail.trimmingCharacters(in: .whitespaces).isEmpty { quoteFence = "" }
             }
+            quotedCode = inQuoteFence || quotedFence != nil
             let listLead = content.utf8.first { $0 != UInt8(ascii: " ") }
             if !inQuoteFence, quotedFence == nil, let listLead,
                listLead == UInt8(ascii: "-") || listLead == UInt8(ascii: "*") || listLead == UInt8(ascii: "+") || (48...57).contains(listLead),
@@ -1022,6 +1040,10 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 result.blockLines.append(MarkdownBlockLine(range: NSRange(location: offset, length: rawRow.utf16.count),
                     quoteStart: prefix == nil ? nil : quoteStart, quotePrefix: prefix, markers: markers))
             }
+        }
+        if quotedCode {
+            if rowRange.length > 0 { result.marks.append(InlineMark(kind: "code-font", range: rowRange)) }
+            continue
         }
         if bytes.first == UInt8(ascii: "#"), let match = heading.firstMatch(in: row, range: all) { result.marks.append(InlineMark(kind: "heading", range: NSRange(location: offset, length: row.utf16.count), level: match.range(at: 1).length)) }
         var codeRanges: [NSRange] = []

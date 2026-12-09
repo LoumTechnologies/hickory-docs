@@ -953,6 +953,12 @@ private final class EditorPresentation {
     private let palette: [[NSAttributedString.Key: Any]]
     let wrapStyles: EditorWrapStyles
 
+    func restyled(rowHeight: CGFloat, palette: [[NSAttributedString.Key: Any]]) -> EditorPresentation? {
+        EditorPresentation(rowHeight: rowHeight, blocks: blocks, styles: styles, palette: palette,
+                           inlineViews: inlineViews.values.flatMap { $0 }.sorted { $0.range.lowerBound < $1.range.lowerBound },
+                           codeLines: codeLines, proseIndex: proseIndex)
+    }
+
     init?(
         rowHeight: CGFloat, blocks: [EditorBlock], styles: EditorStyleIndex,
         palette: [[NSAttributedString.Key: Any]], inlineViews: [EditorInlineView], codeLines: IndexSet,
@@ -1212,19 +1218,25 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         return nil
     }
     public let document: RustEditorDocument
-    let font: NSFont
-    private let rowHeight: CGFloat
-    private let baseline: CGFloat
+    private(set) var font: NSFont
+    private let minimumLineHeight: CGFloat
+    private var rowHeight: CGFloat
+    private var baseline: CGFloat
     private let lineInset: CGFloat = 5
     private var viewportWidth: CGFloat { enclosingScrollView?.contentSize.width ?? bounds.width }
     public var blockViewportWidth: CGFloat { max(0, viewportWidth - 2 * lineInset) }
     private var columnBudget: Int { max(64, Int(viewportWidth / font.pointSize) * 8) }
-    private lazy var columnAdvance = max(1, ("M" as NSString).size(withAttributes: [.font: font]).width)
-    private lazy var horizontalFont = HorizontalFont(
-        core: font as CTFont, monospaced: font.fontDescriptor.symbolicTraits.contains(.monoSpace),
-        systemMonospace: font.fontName == NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular).fontName,
-        advance: columnAdvance, tabInterval: NSParagraphStyle.default.tabStops.first?.location ?? 28
-    )
+    private var columnAdvance: CGFloat { horizontalFont.advance }
+    private var horizontalFont: HorizontalFont
+
+    private static func horizontalMetrics(for font: NSFont) -> HorizontalFont {
+        HorizontalFont(
+            core: font as CTFont, monospaced: font.fontDescriptor.symbolicTraits.contains(.monoSpace),
+            systemMonospace: font.fontName == NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular).fontName,
+            advance: max(1, ("M" as NSString).size(withAttributes: [.font: font]).width),
+            tabInterval: NSParagraphStyle.default.tabStops.first?.location ?? 28
+        )
+    }
     /// Opt-in wrapping of authored lines. The unwrapped native profile remains the default.
     public var wrapsSourceLines = false {
         didSet {
@@ -1401,12 +1413,18 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     init(document: RustEditorDocument, font: NSFont, minimumLineHeight: CGFloat = 0) {
         self.document = document
         self.font = font
-        let layout = NSLayoutManager()
-        let nativeLineHeight = layout.defaultLineHeight(for: font)
-        rowHeight = max(nativeLineHeight, minimumLineHeight)
-        baseline = layout.defaultBaselineOffset(for: font) + (rowHeight - nativeLineHeight) / 2
+        self.minimumLineHeight = minimumLineHeight
+        horizontalFont = Self.horizontalMetrics(for: font)
+        (rowHeight, baseline) = Self.verticalMetrics(for: font, minimumLineHeight: minimumLineHeight)
         super.init(frame: .zero)
         registerForDraggedTypes([.string])
+    }
+
+    private static func verticalMetrics(for font: NSFont, minimumLineHeight: CGFloat) -> (CGFloat, CGFloat) {
+        let layout = NSLayoutManager()
+        let nativeHeight = layout.defaultLineHeight(for: font)
+        let height = max(nativeHeight, minimumLineHeight)
+        return (height, layout.defaultBaselineOffset(for: font) + (height - nativeHeight) / 2)
     }
 
     @available(*, unavailable)
@@ -1627,6 +1645,20 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
                                                 proseIndex: proseIndex),
               let line = styles.source.line(at: caret),
               prepared.row(forLine: line)?.is_block == 0 else { return false }
+        installPresentation(prepared, source: styles.source)
+        return true
+    }
+
+    /// Replace measured appearance on the mounted view, retaining its source and history.
+    public func setSourceFont(_ value: NSFont, palette: [[NSAttributedString.Key: Any]]) {
+        let (height, _) = Self.verticalMetrics(for: value, minimumLineHeight: minimumLineHeight)
+        let updated = presentation?.restyled(rowHeight: height, palette: palette)
+        guard presentation == nil || updated != nil else { return }
+        guard font != value || updated != nil else { return }
+        installPresentation(updated, source: document.snapshot(), font: value)
+    }
+
+    private func installPresentation(_ prepared: EditorPresentation?, source: RustEditorSnapshot, font newFont: NSFont? = nil) {
         let scroll = enclosingScrollView
         let origin = scroll?.contentView.bounds.origin ?? .zero
         let previous = displayRow(y: origin.y)
@@ -1636,26 +1668,38 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         let wasWrapped = wrappedLines[firstLine] != nil
         let anchor = wrappedLines[firstLine].map { fragments in
             fragments[min(fragments.count - 1, Int(displacement / rowHeight))].source.lowerBound
-        } ?? styles.source.line(firstLine)?.lowerBound
+        } ?? source.line(firstLine)?.lowerBound
+        let previousRowHeight = rowHeight
         installingPresentation = true
         defer {
             installingPresentation = false
             updateBlockViews()
         }
+        if let newFont, newFont != font {
+            font = newFont
+            (rowHeight, baseline) = Self.verticalMetrics(for: font, minimumLineHeight: minimumLineHeight)
+            horizontalFont = Self.horizontalMetrics(for: font)
+            cancelHorizontalMeasurements()
+            horizontalExtent = 0
+            widestHorizontalLine = nil
+            longLineWindow = nil
+            compositionLayout = nil
+        }
         presentation = prepared
         resizeDocument()
-        if let scroll, let anchor, let line = styles.source.line(at: anchor), let first = displayRow(line: line) {
+        if let scroll, let anchor, let line = source.line(at: anchor) {
             let clip = scroll.contentView
-            let rowTop = EditorPresentation.points(first.top)
-            let rowHeight = EditorPresentation.points(first.height)
+            let row = displayRow(line: line)
+            let rowTop = row.map { EditorPresentation.points($0.top) } ?? CGFloat(line) * rowHeight
+            let height = row.map { EditorPresentation.points($0.height) } ?? rowHeight
             let within = wasWrapped || wrappedLines[wrapOwner(line)] != nil
-                ? displacement.truncatingRemainder(dividingBy: self.rowHeight) : displacement
-            let offset = min(continuationOffset(line: line, caret: anchor) + within, max(0, rowHeight - 1))
+                ? displacement.truncatingRemainder(dividingBy: previousRowHeight) : displacement
+            let offset = min(continuationOffset(line: line, caret: anchor) + within, max(0, height - 1))
             let maximum = max(0, frame.height - clip.bounds.height)
             clip.scroll(to: NSPoint(x: origin.x, y: min(rowTop + offset, maximum)))
             scroll.reflectScrolledClipView(clip)
         }
-        return true
+        needsDisplay = true
     }
 
     /// A reconciled projection may reuse the current mounted attachment,
@@ -4967,7 +5011,9 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private static let scrollWindowHistoryLimit = 16
 
     private let document: RustEditorDocument
-    private let font: UIFont
+    private let initialFont: UIFont
+    private var sourceFont: UIFont?
+    private var font: UIFont { sourceFont ?? initialFont }
     private let input = RustEditorTextView(frame: .zero, textContainer: nil)
     private let indicator = RustEditorScrollIndicator()
     private lazy var container = RustEditorContainer(editor: input, indicator: indicator)
@@ -5030,6 +5076,13 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     public var fieldCommandsAvailable: (() -> Bool)?
     public var handleFieldCommand: ((FieldCommand) -> Bool)?
     public var sourceForegroundColor: UIColor? { didSet { refreshStyles() } }
+
+    /// Repaint the current text window without replacing its text or edit history.
+    public func setSourceFont(_ value: UIFont) {
+        guard value != font else { return }
+        sourceFont = value
+        refreshStyles()
+    }
     public var sourceParagraphStyle: NSParagraphStyle? { didSet { refreshStyles() } }
 
     public var editor: UITextView { input }
@@ -5071,7 +5124,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
 
     private init?(document: RustEditorDocument, font: UIFont) {
         self.document = document
-        self.font = font
+        self.initialFont = font
         base = document.snapshot()
         super.init()
         input.surface = self
@@ -5213,7 +5266,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     public func visibleInlineSourceRange() -> Range<Int>? {
         guard installed, !input.hasMarkedInput, mountedUnits > 0, !input.bounds.isEmpty else { return nil }
         let inset = input.textContainerInset
-        let lineHeight = ceil(input.font?.lineHeight ?? 0)
+        let lineHeight = ceil(font.lineHeight)
         let viewport = input.bounds.offsetBy(dx: -inset.left, dy: -inset.top).insetBy(dx: 0, dy: -lineHeight)
         let manager = input.layoutManager
         let glyphs = manager.glyphRange(forBoundingRect: viewport, in: input.textContainer)
@@ -5473,7 +5526,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private func refreshStyles() {
         stylePaintPending = input.hasMarkedInput
         guard !stylePaintPending, !installing,
-              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
+              paintedStyles || sourceFont != nil || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
         previousScrollWindows.removeAll()
         let anchor = viewportSeek ?? viewportAnchor()
         // Late block measurements can increase the height after a seek has
@@ -5501,7 +5554,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         if !slots.isEmpty || !inlineLayout.slots.isEmpty {
             inlineLayout.update(slots, in: input.layoutManager)
         }
-        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
+        guard paintedStyles || sourceFont != nil || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || occurrences != nil || diagnosticMarks != nil || blockGaps != nil || inlinePreviews != nil else { return }
         let storage = input.textStorage
         var plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sourceForegroundColor ?? UIColor.label]
         if let sourceParagraphStyle { plain[.paragraphStyle] = sourceParagraphStyle }

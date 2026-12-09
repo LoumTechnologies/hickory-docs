@@ -1283,6 +1283,33 @@ private func fadeNativeAuthorship(_ storage: NSMutableAttributedString, ranges: 
     }
 }
 
+</ui:copy>
+
+## Resolve Markdown typography before parsing
+
+Use the document path to select the base face as soon as its text opens.
+The app preference follows both editable and read-only editors. Open Sans
+uses the bundled regular, bold, italic and bold italic faces at 16 points
+for prose. Inline code, fences and literate code bodies use the editor's
+monospace family at 90 percent of the prose size. Standalone source keeps
+its 13-point base font.
+
+<ui:copy id="apple-markdown-font-theme">
+enum MarkdownProseFont: String, CaseIterable {
+    case openSans, serif, systemSansSerif
+
+    static let preference = "editor.markdownProseFont"
+    static let defaultChoice = Self.openSans
+
+    var title: String {
+        switch self {
+        case .openSans: return "Open Sans"
+        case .serif: return "Serif"
+        case .systemSansSerif: return "System sans-serif"
+        }
+    }
+}
+
 struct IDEEditorTheme: Equatable {
     enum Role: Int, CaseIterable {
         case background, foreground, gutter, selection, keyword, string, number, comment, function, type, property
@@ -1304,6 +1331,7 @@ struct IDEEditorTheme: Equatable {
     static let preference = "editor.studioPalette"
     var studio = false
     var dark = false
+    var proseFont = MarkdownProseFont.defaultChoice
     private static let classicLight = [0xffffff, 0x202020, 0x666666, 0xadd6ff, 0x0000b8, 0xa31515, 0x08785b, 0x387033, 0x795e26, 0x267269, 0x005a88]
     private static let classicDark = [0x1e1e1e, 0xd4d4d4, 0xa0a0a0, 0x264f78, 0x569cd6, 0xce9178, 0xb5cea8, 0x83a672, 0xdcdcaa, 0x4ec9b0, 0x9cdcfe]
     private static let studioLight = [0xf6f8fa, 0x24292f, 0x57606a, 0xc7dbf4, 0x8125a1, 0x174c8c, 0x15613b, 0x57606a, 0x634390, 0x185f79, 0x0757a1]
@@ -1317,8 +1345,68 @@ struct IDEEditorTheme: Equatable {
     typealias NativeFont = UIFont
     #endif
 
-    static var font: NativeFont {
-        NativeFont(name: "Menlo-Regular", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+    static let proseSize: CGFloat = 16
+    static let markdownCodeSize: CGFloat = proseSize * 0.9
+
+    static let font = monospace(size: 13)
+    static let markdownCodeFont = monospace(size: markdownCodeSize)
+
+    private static func monospace(size: CGFloat) -> NativeFont {
+        NativeFont(name: "Menlo-Regular", size: size) ?? .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    enum ProseFace: String, CaseIterable {
+        case regular = "Regular", bold = "Bold", italic = "Italic", boldItalic = "BoldItalic"
+
+        var openSansName: String { "OpenSans-" + rawValue }
+        var isBold: Bool { self == .bold || self == .boldItalic }
+        var isItalic: Bool { self == .italic || self == .boldItalic }
+    }
+
+    // Register the exact bundled faces once, using either Apple packaging layout.
+    private static let bundledFaces: Set<String> = Set(ProseFace.allCases.compactMap { face in
+        guard let url = simpleResource(face.openSansName, withExtension: "ttf") else { return nil }
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        return face.openSansName
+    })
+
+    func prose(_ face: ProseFace = .regular, size: CGFloat = IDEEditorTheme.proseSize) -> NativeFont {
+        if proseFont == .openSans, Self.bundledFaces.contains(face.openSansName),
+           let font = NativeFont(name: face.openSansName, size: size) { return font }
+
+        let system = NativeFont.systemFont(ofSize: size, weight: face.isBold ? .bold : .regular)
+        var descriptor = system.fontDescriptor
+        if proseFont == .serif { descriptor = descriptor.withDesign(.serif) ?? descriptor }
+        #if os(macOS)
+        if face.isItalic { descriptor = descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.italic)) }
+        return NSFont(descriptor: descriptor, size: size) ?? system
+        #else
+        if face.isItalic { descriptor = descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.traitItalic)) ?? descriptor }
+        return UIFont(descriptor: descriptor, size: size)
+        #endif
+    }
+
+    static func isMarkdown(_ path: String) -> Bool {
+        ["md", "markdown"].contains((path as NSString).pathExtension.lowercased())
+    }
+
+    func sourceFont(for path: String) -> NativeFont {
+        Self.isMarkdown(path) ? prose() : Self.font
+    }
+
+    func headingFont(level: Int) -> NativeFont {
+        prose(.bold, size: max(Self.proseSize, CGFloat(25 - 2 * level)))
+    }
+
+    func markupFont(_ kind: String, level: Int = 0) -> NativeFont? {
+        switch kind {
+        case "heading": return headingFont(level: level)
+        case "strong": return prose(.bold)
+        case "em", "math": return prose(.italic)
+        case "strong-em": return prose(.boldItalic)
+        case "code", "code-font": return Self.markdownCodeFont
+        default: return nil
+        }
     }
 
     private func rgb(_ role: Role) -> Int {
@@ -1350,12 +1438,16 @@ struct IDEEditorTheme: Equatable {
 // treating appearance changes as new source or grid revisions.
 @propertyWrapper struct WorkspaceEditorPalette: DynamicProperty {
     @AppStorage(IDEEditorTheme.preference) private var studio = false
+    @AppStorage(MarkdownProseFont.preference) private var proseFont = MarkdownProseFont.defaultChoice
     @Environment(\.colorScheme) private var colorScheme
-    var wrappedValue: IDEEditorTheme { IDEEditorTheme(studio: studio, dark: colorScheme == .dark) }
+    var wrappedValue: IDEEditorTheme {
+        IDEEditorTheme(studio: studio, dark: colorScheme == .dark, proseFont: proseFont)
+    }
 }
 
 struct EditorNavigationSettings: View {
     @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
+    @AppStorage(MarkdownProseFont.preference) private var proseFont = MarkdownProseFont.defaultChoice
     @AppStorage("editor.inlayHints") private var showInlayHints = true
     @AppStorage(reserveTableControlSpaceKey) private var reserveTableControlSpace = false
     @AppStorage("editor.controlArrow") private var control = "native"
@@ -1367,6 +1459,11 @@ struct EditorNavigationSettings: View {
             Picker("Color theme", selection: $studioPalette) {
                 Text("Classic").tag(false)
                 Text("Studio").tag(true)
+            }
+            Picker("Markdown prose font", selection: $proseFont) {
+                ForEach(MarkdownProseFont.allCases, id: \.self) { choice in
+                    Text(choice.title).tag(choice)
+                }
             }
             Toggle("Reserve space for table controls", isOn: $reserveTableControlSpace)
             Toggle("Show inlay hints", isOn: $showInlayHints)
@@ -1393,6 +1490,17 @@ struct EditorNavigationSettings: View {
         }
     }
 }
+</ui:copy>
+
+## Repaint the attached text view
+
+Font changes use the same presentation path as syntax updates. Attribute
+edits leave the source and its undo records in the mounted text view.
+Capture the visible source character before layout so a font with different
+metrics keeps the current passage on screen. AppKit and UIKit defer this
+paint while marked text is active.
+
+<ui:copy id="apple-native-editor-interactions">
 // Remember the anchor only while this exact selection continues a Shift gesture.
 struct SimpleWordSelection {
     var previous: NSRange?; var anchor = 0; var head = 0
@@ -1974,6 +2082,7 @@ private struct EquationLayout: Equatable {
         ranges.contains { NSIntersectionRange($0, range).length > 0 }
     }
 
+    var baseFont = IDEEditorTheme.font
     private var markdownGlyphs: [Int: UInt16] = [:]
     private let checkboxFallback: [UInt16: UInt16] = [0x2610: 0x25A1, 0x2611: 0x2713]
 
@@ -2027,7 +2136,7 @@ private struct EquationLayout: Equatable {
     }
     func layoutManager(_ manager: NSLayoutManager, boundingBoxForControlGlyphAt glyphIndex: Int, for textContainer: NSTextContainer, proposedLineFragment proposedRect: CGRect, glyphPosition: CGPoint, characterIndex: Int) -> CGRect {
         if markdownGlyphs[characterIndex] == 32 {
-            return CGRect(x: 0, y: 0, width: (" " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width, height: 0)
+            return CGRect(x: 0, y: 0, width: (" " as NSString).size(withAttributes: [.font: baseFont]).width, height: 0)
         }
         guard let equation = equations.first(where: { $0.range.location == characterIndex }) else { return .zero }
         return CGRect(origin: .zero, size: equation.size)
@@ -2049,14 +2158,14 @@ private struct EquationLayout: Equatable {
             if characters.location == row.location, NSMaxRange(characters) >= row.location + content.utf16.count,
                row.location > 0, NSMaxRange(row) < source.length,
                let headingFont = storage.attribute(.font, at: row.location, effectiveRange: nil) as? FoldFont,
-               headingFont.pointSize > IDEEditorTheme.font.pointSize,
+               headingFont.pointSize > baseFont.pointSize,
                content.range(of: #"^#{1,6}\s+"#, options: .regularExpression) != nil,
                source.substring(with: source.lineRange(for: NSRange(location: row.location - 1, length: 0))).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                source.substring(with: source.lineRange(for: NSRange(location: NSMaxRange(row), length: 0))).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 #if os(macOS)
-                let normal = manager.defaultLineHeight(for: IDEEditorTheme.font)
+                let normal = manager.defaultLineHeight(for: baseFont)
                 #else
-                let normal = ceil(IDEEditorTheme.font.lineHeight)
+                let normal = ceil(baseFont.lineHeight)
                 #endif
                 let reduction = rect.pointee.height - normal
                 if reduction > 0 {
@@ -2120,13 +2229,13 @@ private struct EquationLayout: Equatable {
         text.isRichText = false; text.isAutomaticQuoteSubstitutionEnabled = false
         text.isAutomaticDashSubstitutionEnabled = false; text.isAutomaticTextReplacementEnabled = false
         text.isAutomaticSpellingCorrectionEnabled = false; text.isContinuousSpellCheckingEnabled = false
-        text.font = IDEEditorTheme.font
+        text.font = theme.sourceFont(for: buffer.file.path)
         text.backgroundColor = theme.color(.background)
         text.textColor = theme.color(.foreground)
         text.insertionPointColor = theme.color(.foreground)
         text.selectedTextAttributes[.backgroundColor] = theme.color(.selection)
         let tabs = NSMutableParagraphStyle(); tabs.tabStops = []; tabs.lineSpacing = 2
-        tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: text.font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+        tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width
         text.defaultParagraphStyle = tabs
         text.typingAttributes[.paragraphStyle] = tabs
         text.isVerticallyResizable = true; text.isHorizontallyResizable = false
@@ -2816,7 +2925,7 @@ private struct EquationLayout: Equatable {
                 if range.length > 0 { storage.addAttribute(.foregroundColor, value: theme.color(.foreground), range: range) }
             }
             let tabs = NSMutableParagraphStyle(); tabs.tabStops = []; tabs.lineSpacing = 2
-            tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: text.font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+            tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width
             if geometryChanged {
                 storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
                     if let style = value as? NSParagraphStyle, style.minimumLineHeight > 0 { storage.addAttribute(.paragraphStyle, value: tabs, range: range) }
@@ -2889,9 +2998,11 @@ private struct EquationLayout: Equatable {
         presentMarkdown()
         guard exactUTF8(text.string,source), !text.hasMarkedText(), let storage = text.textStorage else { return }
         let restore = preserveViewport(); defer { restore() }
+        folding.baseFont = theme.sourceFont(for: buffer.file.path)
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: theme.color(.foreground), range: NSRange(location: 0, length: storage.length))
         // Foreground colors reset on every paint, including provider-only refreshes.
+        let baseFont = folding.baseFont
         let hasInlineMarks = !tableSnapshot.marks.isEmpty
         for mark in tableSnapshot.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: mark.kind)), range: mark.range)
@@ -2899,19 +3010,14 @@ private struct EquationLayout: Equatable {
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: token.kind)), range: token.range)
         }
-        if hasInlineMarks || hadInlineFonts || hadOccurrences {
-            storage.addAttribute(.font, value: IDEEditorTheme.font, range: NSRange(location: 0, length: storage.length))
+        if IDEEditorTheme.isMarkdown(buffer.file.path) || hasInlineMarks || hadInlineFonts || hadOccurrences {
+            storage.addAttribute(.font, value: baseFont, range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
                 for mark in tableSnapshot.marks where NSMaxRange(mark.range) <= storage.length {
-                    let font: NSFont
-                    switch mark.kind {
-                    case "heading": font = .systemFont(ofSize: CGFloat(max(14, 25 - mark.level * 2)), weight: .semibold)
-                    case "strong": font = .boldSystemFont(ofSize: 13)
-                    case "em", "math": font = NSFontManager.shared.convert(.systemFont(ofSize: 13), toHaveTrait: .italicFontMask)
-                    default: font = IDEEditorTheme.font
+                    if let font = theme.markupFont(mark.kind, level: mark.level) {
+                        storage.addAttribute(.font, value: font, range: mark.range)
                     }
-                    storage.addAttribute(.font, value: font, range: mark.range)
                     if mark.kind == "link" { storage.addAttribute(.foregroundColor, value: theme.color(.property), range: mark.range) }
                     if mark.kind == "code" { storage.addAttribute(.backgroundColor, value: NSColor.quaternaryLabelColor, range: mark.range) }
                     if mark.kind == "diff-add" || mark.kind == "diff-remove" { storage.addAttribute(.backgroundColor, value: (mark.kind == "diff-add" ? NSColor.systemGreen : NSColor.systemRed).withAlphaComponent(0.15), range: mark.range) }
@@ -2930,7 +3036,9 @@ private struct EquationLayout: Equatable {
             hadDiagnosticMarks = !diagnosticMarks.isEmpty
         }
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
-        storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
+        storage.endEditing()
+        text.typingAttributes[.font] = baseFont
+        text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
     }
 }
@@ -2969,9 +3077,7 @@ private final class MacEditorHost: NSView {
     override func layout() { super.layout(); attach() }
 }
 struct NativeEditor: NSViewRepresentable {
-    @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
-    @Environment(\.colorScheme) private var colorScheme
-    private var theme: IDEEditorTheme { IDEEditorTheme(studio: studioPalette, dark: colorScheme == .dark) }
+    @WorkspaceEditorPalette private var theme: IDEEditorTheme
     @AppStorage(inlineFormattingLimitKey) private var formattingLimit = 0
     let buffer: DocumentBuffer
     var readOnly: Bool? = nil
@@ -3074,11 +3180,11 @@ import UIKit
         self.sourceLayoutManager=manager
         self.text=SimpleTextView(frame:.zero,textContainer:container)
         super.init()
-        text.font = IDEEditorTheme.font
+        text.font = theme.sourceFont(for: buffer.file.path)
         text.backgroundColor = theme.color(.background)
         text.textColor = theme.color(.foreground)
         let tabs = NSMutableParagraphStyle(); tabs.tabStops = []; tabs.lineSpacing = 2
-        tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: text.font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+        tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width
         text.typingAttributes[.paragraphStyle] = tabs
         text.autocorrectionType = .no; text.autocapitalizationType = .none
         text.smartQuotesType = .no; text.smartDashesType = .no; text.smartInsertDeleteType = .no
@@ -3832,7 +3938,7 @@ import UIKit
             tableParseCurrent = parseCurrent
             tableSource = source; tableSourceVisible = buffer.tableSourceVisible; sourceTable = buffer.sourceTable
             let tabs = NSMutableParagraphStyle(); tabs.tabStops = []; tabs.lineSpacing = 2
-            tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: text.font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+            tabs.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width
             storage.beginEditing()
             for table in folding.tables {
                 let range = NSIntersectionRange(table.range, NSRange(location: 0, length: storage.length))
@@ -3909,9 +4015,11 @@ import UIKit
         guard exactUTF8(text.text,source), text.markedTextRange == nil else { return }
         let storage = text.textStorage
         let restore = preserveViewport(); defer { restore() }
+        folding.baseFont = theme.sourceFont(for: buffer.file.path)
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: theme.color(.foreground), range: NSRange(location: 0, length: storage.length))
         // Foreground colors reset on every paint, including provider-only refreshes.
+        let baseFont = folding.baseFont
         let hasInlineMarks = !tableSnapshot.marks.isEmpty
         for mark in tableSnapshot.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: mark.kind)), range: mark.range)
@@ -3919,19 +4027,14 @@ import UIKit
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: theme.color(.init(token: token.kind)), range: token.range)
         }
-        if hasInlineMarks || hadInlineFonts || hadOccurrences {
-            storage.addAttribute(.font, value: IDEEditorTheme.font, range: NSRange(location: 0, length: storage.length))
+        if IDEEditorTheme.isMarkdown(buffer.file.path) || hasInlineMarks || hadInlineFonts || hadOccurrences {
+            storage.addAttribute(.font, value: baseFont, range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
                 for mark in tableSnapshot.marks where NSMaxRange(mark.range) <= storage.length {
-                    let font: UIFont
-                    switch mark.kind {
-                    case "heading": font = .systemFont(ofSize: CGFloat(max(14, 25 - mark.level * 2)), weight: .semibold)
-                    case "strong": font = .boldSystemFont(ofSize: 13)
-                    case "em", "math": font = .italicSystemFont(ofSize: 13)
-                    default: font = IDEEditorTheme.font
+                    if let font = theme.markupFont(mark.kind, level: mark.level) {
+                        storage.addAttribute(.font, value: font, range: mark.range)
                     }
-                    storage.addAttribute(.font, value: font, range: mark.range)
                     if mark.kind == "link" { storage.addAttribute(.foregroundColor, value: theme.color(.property), range: mark.range) }
                     if mark.kind == "code" { storage.addAttribute(.backgroundColor, value: UIColor.secondarySystemBackground, range: mark.range) }
                     if mark.kind == "diff-add" || mark.kind == "diff-remove" { storage.addAttribute(.backgroundColor, value: (mark.kind == "diff-add" ? UIColor.systemGreen : UIColor.systemRed).withAlphaComponent(0.15), range: mark.range) }
@@ -3950,7 +4053,9 @@ import UIKit
             hadDiagnosticMarks = !diagnosticMarks.isEmpty
         }
         fadeNativeAuthorship(storage, ranges: paintedAuthorship)
-        storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
+        storage.endEditing()
+        text.typingAttributes[.font] = baseFont
+        text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
     }
 }
@@ -3981,9 +4086,7 @@ private final class MobileEditorHost: UIView {
     override func layoutSubviews() { super.layoutSubviews(); attach(); Task { @MainActor in measure() } }
 }
 struct NativeEditor: UIViewRepresentable {
-    @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
-    @Environment(\.colorScheme) private var colorScheme
-    private var theme: IDEEditorTheme { IDEEditorTheme(studio: studioPalette, dark: colorScheme == .dark) }
+    @WorkspaceEditorPalette private var theme: IDEEditorTheme
     @AppStorage(inlineFormattingLimitKey) private var formattingLimit = 0
     let buffer: DocumentBuffer
     var readOnly: Bool? = nil
@@ -4180,16 +4283,21 @@ private struct RustEquationBlock: View {
 }
 
 private enum RustMarkupStyle: Int, CaseIterable {
-    case strong, italic, link, keyword, string, number, comment
+    case heading1, heading2, heading3, heading4, heading5, heading6
+    case strong, italic, boldItalic, link, code, codeFont, keyword, string, number, comment
 
-    init?(_ kind: String) {
-        switch kind {
-        case "heading", "strong": self = .strong
+    init?(_ mark: InlineMark) {
+        switch mark.kind {
+        case "heading": self = Self(rawValue: min(6, max(1, mark.level)) - 1)!
+        case "strong": self = .strong
+        case "strong-em": self = .boldItalic
         case "em", "math": self = .italic
         case "link": self = .link
         case "syntax-keyword": self = .keyword
         case "syntax-number": self = .number
-        case "code", "syntax-string": self = .string
+        case "code": self = .code
+        case "code-font": self = .codeFont
+        case "syntax-string": self = .string
         case "syntax-comment": self = .comment
         default: return nil
         }
@@ -4197,8 +4305,12 @@ private enum RustMarkupStyle: Int, CaseIterable {
 
     @MainActor func attributes(in theme: IDEEditorTheme) -> [NSAttributedString.Key: Any] {
         switch self {
-        case .strong: return [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)]
-        case .italic: return [.font: NSFontManager.shared.convert(.monospacedSystemFont(ofSize: 13, weight: .regular), toHaveTrait: .italicFontMask)]
+        case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6: return [.font: theme.headingFont(level: rawValue + 1)]
+        case .strong: return [.font: theme.prose(.bold)]
+        case .italic: return [.font: theme.prose(.italic)]
+        case .boldItalic: return [.font: theme.prose(.boldItalic)]
+        case .code: return [.font: IDEEditorTheme.markdownCodeFont, .foregroundColor: theme.color(.string)]
+        case .codeFont: return [.font: IDEEditorTheme.markdownCodeFont]
         case .link: return [.foregroundColor: theme.color(.property)]
         case .keyword: return [.foregroundColor: theme.color(.keyword)]
         case .string: return [.foregroundColor: theme.color(.string)]
@@ -4275,7 +4387,7 @@ private struct RustMarkupProjection: Sendable {
         }
 
         let spans = markup.marks.compactMap { mark -> EditorStyleIndex.Span? in
-            guard let style = RustMarkupStyle(mark.kind), let range = checkedRange(mark.range) else { return nil }
+            guard let style = RustMarkupStyle(mark), let range = checkedRange(mark.range) else { return nil }
             return EditorStyleIndex.Span(range: range, paletteIndex: style.rawValue)
         }.sorted {
             if $0.range.lowerBound == $1.range.lowerBound { return $0.range.count > $1.range.count }
@@ -4444,8 +4556,8 @@ content before updating the same view's source action.
     private var roomRead = UUID()
     #endif
 
-    init?(_ buffer: DocumentBuffer) {
-        let font = IDEEditorTheme.font
+    init?(_ buffer: DocumentBuffer, theme: IDEEditorTheme = IDEEditorTheme()) {
+        let font = theme.sourceFont(for: buffer.file.path)
         let current = buffer.sourceRevision
         let mounted: RustEditorSurface?
         if let snapshot = current.retainedSnapshot {
@@ -4821,10 +4933,18 @@ content before updating the same view's source action.
     func applyTheme(_ value: IDEEditorTheme) {
         guard value != theme || surface.editor.sourceBackgroundColor == nil else { return }
         theme = value
+        let oldGeneration = surface.editor.presentationGeneration
         surface.editor.sourceBackgroundColor = theme.color(.background)
         surface.editor.sourceForegroundColor = theme.color(.foreground)
         surface.editor.recolorForeground(IDEEditorTheme.Role.allCases.map(theme.color))
-        refreshMarkup()
+        if let buffer {
+            surface.editor.setSourceFont(value.sourceFont(for: buffer.file.path),
+                                         palette: RustMarkupStyle.allCases.map { $0.attributes(in: value) })
+        }
+        if let applied = appliedMarkupLayout, applied.generation == oldGeneration {
+            appliedMarkupLayout = (applied.inputs, surface.editor.presentationGeneration)
+        }
+        scheduleMeasurement()
     }
 
     private func refreshCachedLanguage() {
@@ -5344,8 +5464,7 @@ private struct RustTableProjection: View {
 }
 
 private struct RustWorkspaceSource: NSViewRepresentable {
-    @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
-    @Environment(\.colorScheme) private var colorScheme
+    @WorkspaceEditorPalette private var theme: IDEEditorTheme
     let buffer: DocumentBuffer
     let revision: UUID
     let showSnapshot: (UUID, RustEditorSnapshot) -> Void
@@ -5359,14 +5478,14 @@ private struct RustWorkspaceSource: NSViewRepresentable {
     }
 
     func updateNSView(_ host: MacEditorHost, context: Context) {
-        context.coordinator.update(buffer: buffer, revision: revision, host: host, theme: IDEEditorTheme(studio: studioPalette, dark: colorScheme == .dark), showSnapshot: showSnapshot)
+        context.coordinator.update(buffer: buffer, revision: revision, host: host, theme: theme, showSnapshot: showSnapshot)
     }
 
     @MainActor final class Coordinator {
         func update(buffer: DocumentBuffer, revision: UUID, host: MacEditorHost,
                     theme: IDEEditorTheme, showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
             guard buffer.sourceEditIdentity == revision else { return }
-            guard let editor = buffer.rustEditor ?? RustWorkspaceEditor(buffer) else {
+            guard let editor = buffer.rustEditor ?? RustWorkspaceEditor(buffer, theme: theme) else {
                 host.present(NSHostingView(rootView: NativeEditor(buffer: buffer)))
                 return
             }
@@ -5477,13 +5596,15 @@ import HickoryRustEditor
 
 private enum MobileRustInlineStyle: Int, CaseIterable {
     case heading1, heading2, heading3, heading4, heading5, heading6
-    case strong, emphasis, link, code, diffAdd, diffRemove, keyword, string, number, comment
+    case strong, emphasis, boldItalic, link, code, codeFont, diffAdd, diffRemove, keyword, string, number, comment
 
     init?(_ mark: InlineMark) {
         switch mark.kind {
         case "heading": self = Self(rawValue: min(6, max(1, mark.level)) - 1)!
         case "strong": self = .strong
         case "em", "math": self = .emphasis
+        case "strong-em": self = .boldItalic
+        case "code-font": self = .codeFont
         case "link": self = .link
         case "code": self = .code
         case "diff-add": self = .diffAdd
@@ -5499,11 +5620,13 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
     func attributes(in theme: IDEEditorTheme) -> [NSAttributedString.Key: Any] {
         switch self {
         case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6:
-            return [.font: UIFont.systemFont(ofSize: CGFloat(max(14, 23 - rawValue * 2)), weight: .semibold)]
-        case .strong: return [.font: UIFont.boldSystemFont(ofSize: 13)]
-        case .emphasis: return [.font: UIFont.italicSystemFont(ofSize: 13)]
+            return [.font: theme.headingFont(level: rawValue + 1)]
+        case .strong: return [.font: theme.prose(.bold)]
+        case .emphasis: return [.font: theme.prose(.italic)]
+        case .boldItalic: return [.font: theme.prose(.boldItalic)]
         case .link: return [.foregroundColor: theme.color(.property)]
-        case .code: return [.backgroundColor: UIColor.secondarySystemBackground]
+        case .code: return [.font: IDEEditorTheme.markdownCodeFont, .backgroundColor: UIColor.secondarySystemBackground]
+        case .codeFont: return [.font: IDEEditorTheme.markdownCodeFont]
         case .diffAdd: return [.backgroundColor: UIColor.systemGreen.withAlphaComponent(0.15)]
         case .diffRemove: return [.backgroundColor: UIColor.systemRed.withAlphaComponent(0.15)]
         case .keyword: return [.foregroundColor: theme.color(.keyword)]
@@ -5678,8 +5801,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         usesBoundedRustEditor(path: buffer.file.path, byteCount: buffer.base.utf8.count)
     }
 
-    init?(_ buffer: DocumentBuffer) {
-        let font = IDEEditorTheme.font
+    init?(_ buffer: DocumentBuffer, theme: IDEEditorTheme = IDEEditorTheme()) {
+        let font = theme.sourceFont(for: buffer.file.path)
         let source = buffer.sourceRevision
         let mounted = source.retainedSnapshot.map { RustEditorSurface(snapshot: $0, font: font) }
             ?? RustEditorSurface(text: source.text, font: font)
@@ -5881,6 +6004,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         theme = value
         surface.editor.backgroundColor = theme.color(.background)
         surface.view.backgroundColor = theme.color(.background)
+        if let buffer { surface.setSourceFont(value.sourceFont(for: buffer.file.path)) }
         surface.sourceForegroundColor = theme.color(.foreground)
         if let markup = richMarkup { _ = surface.presentStyles(markup.styles, palette: inlinePalette) }
     }
@@ -5985,7 +6109,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
                     markup = opening
                 }
                 let spans = markup.marks.compactMap { mark -> EditorStyleIndex.Span? in
-                    guard !Task.isCancelled, let style = MobileRustInlineStyle(mark) else { return nil }
+                    guard !Task.isCancelled, mark.range.length > 0,
+                          let style = MobileRustInlineStyle(mark) else { return nil }
                     return EditorStyleIndex.Span(range: mark.range.location..<NSMaxRange(mark.range), paletteIndex: style.rawValue)
                 }.sorted { $0.range.lowerBound < $1.range.lowerBound }
                 guard let styles = EditorStyleIndex(source: snapshot, spans: spans) else { return nil }
@@ -6360,8 +6485,7 @@ only if this host still owns the editor.
 
 <ui:copy id="simple-ios-rust-workspace-view">
 private struct MobileRustWorkspaceSource: UIViewRepresentable {
-    @AppStorage(IDEEditorTheme.preference) private var studioPalette = false
-    @Environment(\.colorScheme) private var colorScheme
+    @WorkspaceEditorPalette private var theme: IDEEditorTheme
     let buffer: DocumentBuffer
     let revision: UUID
     let showSnapshot: (UUID, RustEditorSnapshot) -> Void
@@ -6375,7 +6499,7 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
     }
 
     func updateUIView(_ host: MobileEditorHost, context: Context) {
-        context.coordinator.update(buffer: buffer, revision: revision, host: host, theme: IDEEditorTheme(studio: studioPalette, dark: colorScheme == .dark), showSnapshot: showSnapshot)
+        context.coordinator.update(buffer: buffer, revision: revision, host: host, theme: theme, showSnapshot: showSnapshot)
     }
 
     static func dismantleUIView(_ host: MobileEditorHost, coordinator: Coordinator) {
@@ -6391,7 +6515,7 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
         func update(buffer: DocumentBuffer, revision: UUID, host: MobileEditorHost,
                     theme: IDEEditorTheme, showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
             guard buffer.sourceEditIdentity == revision else { return }
-            guard let editor = buffer.mobileRustEditor ?? MobileRustWorkspaceEditor(buffer) else {
+            guard let editor = buffer.mobileRustEditor ?? MobileRustWorkspaceEditor(buffer, theme: theme) else {
                 let fallback = UIHostingConfiguration { NativeEditor(buffer: buffer) }.margins(.all, 0)
                 host.present(fallback.makeContentView())
                 return
@@ -8993,6 +9117,6 @@ func macCaretPopupFrame(caret: CGRect, viewport: CGRect, size: CGSize, flipped: 
 #endif
 </ui:copy>
 
-<ui:file path="apps/apple-simple/Sources/NativeEditor.swift"><ui:paste select="#simple-mac-caret-language"/><ui:paste select="#simple-native-table-grid"/><ui:paste select="#simple-7fad175521-0"/><ui:paste select="#simple-native-search-model"/><ui:paste select="#simple-apple-rust-room-address"/><ui:paste select="#simple-mac-rust-workspace-editor"/><ui:paste select="#simple-mac-rust-markup-projection"/><ui:paste select="#simple-mac-rust-workspace-coordinator"/><ui:paste select="#simple-ios-rust-workspace-editor"/><ui:paste select="#simple-ios-rust-workspace-room"/><ui:paste select="#simple-ios-rust-workspace-view"/><ui:paste select="#simple-apple-language-preview"/><ui:paste select="#simple-apple-debug-rail"/></ui:file>
+<ui:file path="apps/apple-simple/Sources/NativeEditor.swift"><ui:paste select="#simple-mac-caret-language"/><ui:paste select="#simple-native-table-grid"/><ui:paste select="#simple-7fad175521-0"/><ui:paste select="#apple-markdown-font-theme"/><ui:paste select="#apple-native-editor-interactions"/><ui:paste select="#simple-native-search-model"/><ui:paste select="#simple-apple-rust-room-address"/><ui:paste select="#simple-mac-rust-workspace-editor"/><ui:paste select="#simple-mac-rust-markup-projection"/><ui:paste select="#simple-mac-rust-workspace-coordinator"/><ui:paste select="#simple-ios-rust-workspace-editor"/><ui:paste select="#simple-ios-rust-workspace-room"/><ui:paste select="#simple-ios-rust-workspace-view"/><ui:paste select="#simple-apple-language-preview"/><ui:paste select="#simple-apple-debug-rail"/></ui:file>
 
 </ui:doc>

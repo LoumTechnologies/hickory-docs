@@ -25,6 +25,51 @@ import WebKit
 
 /// Simulator UIKit integration: actual text input/history plus the production Debug route.
 @MainActor final class UIKitParityAcceptanceTests: XCTestCase {
+    func testMountedUIKitMarkdownUsesSavedFontAndKeepsReadOnlySelection() async throws {
+        let suite = "MarkdownFontTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(MarkdownProseFont.serif.rawValue, forKey: MarkdownProseFont.preference)
+        let file = FileNode(name: "Readme.md", path: "Readme.md", dir: false, generated_by: "owner.md")
+        let source = "Read only **bold** and `code`."
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        let host = UIHostingController(rootView: NativeEditor(buffer: buffer, readOnly: true).defaultAppStorage(defaults))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        func findEditor(in view: UIView) -> UITextView? {
+            if let editor = view as? UITextView, editor.accessibilityLabel == file.path { return editor }
+            return view.subviews.lazy.compactMap { findEditor(in: $0) }.first
+        }
+        host.view.layoutIfNeeded()
+        let editor = try XCTUnwrap(findEditor(in: host.view))
+        func font(at word: String) -> UIFont? {
+            let offset = (source as NSString).range(of: word).location
+            return editor.textStorage.attribute(.font, at: offset, effectiveRange: nil) as? UIFont
+        }
+        XCTAssertEqual(font(at: "Read"), IDEEditorTheme(proseFont: .serif).prose())
+        let selection = NSRange(location: 0, length: 4)
+        editor.selectedRange = selection
+        defaults.set(MarkdownProseFont.openSans.rawValue, forKey: MarkdownProseFont.preference)
+        for _ in 0..<100 {
+            if font(at: "Read")?.fontName == "OpenSans-Regular" { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(font(at: "Read")?.fontName, "OpenSans-Regular")
+        XCTAssertEqual(font(at: "Read")?.pointSize, 16)
+        XCTAssertEqual(font(at: "bold")?.fontName, "OpenSans-Bold")
+        XCTAssertEqual(font(at: "code"), IDEEditorTheme.markdownCodeFont)
+        XCTAssertEqual(editor.selectedRange, selection)
+        XCTAssertFalse(editor.isEditable)
+        XCTAssertEqual(buffer.text, source)
+    }
+
     func testMountedUIKitEditingAndSelectedRustDebug() async throws {
         let origin = try XCTUnwrap(ProcessInfo.processInfo.environment["HICKORY_IOS_PARITY_ORIGIN"], "Use the maintained owned simulator fixture")
         func mark(_ label:String){NSLog("HickoryUIKitParity %@",label)}
@@ -3024,9 +3069,12 @@ extension UIKitParityAcceptanceTests {
         let firstPreview = try await equationPreview(firstEquation)
         let firstFont = editor.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
         XCTAssertEqual(firstFont?.pointSize, 23)
+        XCTAssertEqual(firstFont?.fontName, IDEEditorTheme().prose(.bold).fontName)
         let code = (editor.text as NSString).range(of: "`code`")
         XCTAssertNotEqual(code.location, NSNotFound)
         if code.location != NSNotFound {
+            XCTAssertEqual(editor.textStorage.attribute(.font, at: code.location, effectiveRange: nil) as? UIFont,
+                           IDEEditorTheme.markdownCodeFont)
             XCTAssertEqual(editor.textStorage.attribute(.backgroundColor, at: code.location, effectiveRange: nil) as? UIColor,
                            UIColor.secondarySystemBackground)
         }
