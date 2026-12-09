@@ -4585,6 +4585,12 @@ content before updating the same view's source action.
         editor.documentUndoManager = UndoManager()
         _ = editor.setSelection(buffer.selection, reveal: false)
         editor.permitsEdit = { [weak self] in self?.canEdit == true }
+        editor.followSourceLink = { [weak self] selection in
+            guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity,
+                  let markup = buffer.currentInlineMarkup,
+                  let link = buffer.inlineLink(at: selection, in: markup.source) else { return false }
+            return buffer.followInlineLink(link)
+        }
         editor.didEdit = { [weak self] snapshot, selection in
             self?.captureEditorChange(snapshot, selection)
         }

@@ -1403,8 +1403,23 @@ Open the destination before checking a cross-file provider name. If the current 
             val scope = generation
             val revision = buffer.sourceRevision
             workspaceScope.launch {
-                openSemanticLocation(SemanticLocation(languageURI(target.path), target.line ?: 0, 0), allowDirty = true,
-                    isCurrent = { generation == scope && buffers[buffer.file.path] === buffer && buffer.sourceRevision == revision })
+                fun current() = generation == scope && buffers[buffer.file.path] === buffer && buffer.sourceRevision == revision
+                val origin = active
+                try {
+                    val file = buffers[target.path]?.file ?: workspaceFile(target.path) ?: server.linkedFile(target.path)
+                    if (!current() || active != origin) return@launch
+                    if (file.dir || file.path != target.path) {
+                        status = "The link must name an exact workspace file."
+                        return@launch
+                    }
+                    if (target.line == null) activateFile(file, recordNavigation = true, isCurrent = ::current)
+                    else openSemanticLocation(SemanticLocation(languageURI(target.path), target.line, 0), allowDirty = true,
+                        linkedFile = file, isCurrent = ::current)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (current() && active == origin) status = "Could not open ${target.path}. ${error.message.orEmpty()}"
+                }
             }
         }
         buffer.openSemanticLocation = { location, current -> workspaceScope.launch {
@@ -1483,12 +1498,12 @@ Open the destination before checking a cross-file provider name. If the current 
         val (next, location) = navigationTrail.step(direction, currentSemanticLocation()); navigationTrail = next
         if (location != null) openSemanticLocation(location, recordHistory = false, allowDirty = true)
     }
-    suspend fun openSemanticLocation(location: SemanticLocation, recordHistory: Boolean = true, allowDirty: Boolean = false, expectedSource: String? = null, selectionEnd: Int? = null, isCurrent: () -> Boolean = {true}, onRevealed: () -> Unit = {}) {
+    suspend fun openSemanticLocation(location: SemanticLocation, recordHistory: Boolean = true, allowDirty: Boolean = false, expectedSource: String? = null, selectionEnd: Int? = null, linkedFile: FileNode? = null, isCurrent: () -> Boolean = {true}, onRevealed: () -> Unit = {}) {
         if(!isCurrent())return
         val departed = currentSemanticLocation()
         val path = location.path ?: return
         fun find(nodes: List<FileNode>): FileNode? { nodes.forEach { if (it.path == path) return it; find(it.children)?.let { child -> return child } }; return null }
-        val file = (buffers[path]?.file ?: find(rootFiles))?.takeUnless { it.dir } ?: run { status = "Location not found: $path. Refresh files and query again."; return }
+        val file = (buffers[path]?.file ?: linkedFile ?: find(rootFiles))?.takeUnless { it.dir || it.path != path } ?: run { status = "Location not found: $path. Refresh files and query again."; return }
         val current = generation
         if (!activateFile(file, recordNavigation = false, isCurrent = isCurrent)) return
         if (!isCurrent() || generation != current || active != sourceTab(path)) return

@@ -25,6 +25,7 @@ Images retain their source and preview below the line.
 // Read links as labels, edit their Markdown in place, and follow on double-click.
 
 import { request } from "../api/client";
+import { openFileLink, workspaceLinkTarget } from "../lib/revealLine";
 import { editorLanguageActions } from "./languageActions";
 import type { UiOutcome } from "../lib/uiActions";
 import { Prec, RangeSetBuilder, StateField } from "@codemirror/state";
@@ -261,11 +262,8 @@ to the web has always gone.
 /**
  * Follow `target` from the document at `docPath`.
  *
- * A folder-relative destination goes through the window event the shell
- * already uses for File > Open File… (`hickory-open-path`, matched by
- * path suffix), so this module needs no route table and no props threaded
- * down from the workspace. A URL goes to the browser, which is where a link
- * to the web has always gone.
+ * The workspace opens a local link by its exact resolved path with its
+ * regular source-navigation handler. The OS opens external URLs.
  */
 export function followLink(docPath: string | null, target: string): UiOutcome {
   if (!isLocalTarget(target)) {
@@ -277,12 +275,12 @@ export function followLink(docPath: string | null, target: string): UiOutcome {
     }
     return { status: "unavailable", reason: "This link has no supported navigation target" };
   }
-  const resolved = resolveTarget(docPath, target);
+  const resolved = target.startsWith("/")
+    ? workspaceLinkTarget(target.slice(1), "")
+    : workspaceLinkTarget(target, docPath ?? "");
   if (!resolved) return { status: "unavailable", reason: "This link cannot resolve against the current document" };
-  window.dispatchEvent(
-    new CustomEvent<string>("hickory-open-path", { detail: resolved }),
-  );
-  return { status: "completed", value: { navigation_requested: true, path: resolved, scope: "Shell open request only; no loaded-document witness" } };
+  openFileLink(resolved.path, resolved.line);
+  return { status: "completed", value: { navigation_requested: true, path: resolved.path, scope: "Shell open request only; no loaded-document witness" } };
 }
 
 </storycode:copy>
@@ -577,12 +575,12 @@ describe("following a link", () => {
     expect(linkAt(state, inNotes, 12)).toBeNull();
   });
   it("asks the shell to open a document in the folder", () => {
-    const seen: string[] = [];
-    const listener = (e: Event) => seen.push((e as CustomEvent<string>).detail);
-    window.addEventListener("hickory-open-path", listener);
+    const seen: unknown[] = [];
+    const listener = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener("hickory:open-location", listener);
     followLink("notes/weekly/mon.md", "../plan.md");
-    window.removeEventListener("hickory-open-path", listener);
-    expect(seen).toEqual(["notes/plan.md"]);
+    window.removeEventListener("hickory:open-location", listener);
+    expect(seen).toEqual([expect.objectContaining({ path: "notes/plan.md", line: 1, fileLink: true })]);
   });
 
   it("sends a web address to the default OS browser", async () => {
@@ -594,11 +592,11 @@ describe("following a link", () => {
 
   it("does nothing for a destination with nowhere to go", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    const seen: string[] = [];
-    const listener = (e: Event) => seen.push((e as CustomEvent<string>).detail);
-    window.addEventListener("hickory-open-path", listener);
+    const seen: unknown[] = [];
+    const listener = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener("hickory:open-location", listener);
     followLink("a.md", "#section");
-    window.removeEventListener("hickory-open-path", listener);
+    window.removeEventListener("hickory:open-location", listener);
     expect(open).not.toHaveBeenCalled();
     expect(seen).toEqual([]);
     open.mockRestore();

@@ -497,6 +497,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const listingFailure = useRef<string | null>(null);
   const [filesReading, setFilesReading] = useState<"idle" | "refreshing" | "failed">("idle");
   const acceptStartupFiles = useRef<((response: Awaited<ReturnType<typeof api.files>>) => void) | null>(null);
+  const pendingLinkLookup = useRef(0);
   const pendingStartupLocation = useRef<{
     location: OpenLocation;
     origin: Buffer;
@@ -854,7 +855,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     if (buffer) return onDesktopHistoryRequest(buffer, direction => { void navigateHistory(direction); });
   });
   useEffect(() => {
-    function navigate(location: OpenLocation) {
+    async function navigate(location: OpenLocation) {
+      const lookup = ++pendingLinkLookup.current;
       if (workspaceLookup === "opening" && buffer && buffer.startupWorkspace !== undefined &&
           !location.capture && !location.providerName) {
         pendingStartupLocation.current = {
@@ -874,7 +876,23 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       const find = (nodes: FileNode[]): FileNode | undefined => {
         for (const node of nodes) { if (node.path === location.path) return node; const child = find(node.children ?? []); if (child) return child; }
       };
-      const file = buffers.values.get(location.path)?.file ?? find(workspaceFiles);
+      let file = buffers.values.get(location.path)?.file ?? find(workspaceFiles);
+      let originCurrent = location.originCurrent;
+      if (!file && location.fileLink) {
+        const requestIsCurrent = captureProblemOrigin().editorCurrent;
+        const stillCurrent = () => current() && lookup === pendingLinkLookup.current
+          && requestIsCurrent() && location.originCurrent?.() !== false;
+        originCurrent = stillCurrent;
+        try {
+          const entry = await request<FileNode>("GET", "/api/files/entry?path=" + encodeURIComponent(location.path));
+          if (!stillCurrent()) return;
+          if (entry.path !== location.path || entry.dir) throw new Error("The link must name an exact workspace file.");
+          file = entry;
+        } catch (error) {
+          if (stillCurrent()) setNotice(`Could not open ${location.path}. ${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
+      }
       let accepted: OpenedFile | null = null;
       const name = location.providerName;
       const verify = name && file?.path !== buffer?.file.path ? async (target: Buffer) => {
@@ -883,7 +901,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
           throw new Error("The reported symbol has moved or changed. Query the location again.");
         }
       } : undefined;
-      if (file) { void open(file, {current, originCurrent: location.originCurrent, verify}).then(async opened => {
+      if (file) { void open(file, {current, originCurrent, verify}).then(async opened => {
         if (!opened?.current()) return;
         accepted = opened;
         const target = opened.buffer;

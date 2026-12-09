@@ -104,12 +104,12 @@ describe("following a link", () => {
     expect(linkAt(state, inNotes, 12)).toBeNull();
   });
   it("asks the shell to open a document in the folder", () => {
-    const seen: string[] = [];
-    const listener = (e: Event) => seen.push((e as CustomEvent<string>).detail);
-    window.addEventListener("hickory-open-path", listener);
+    const seen: unknown[] = [];
+    const listener = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener("hickory:open-location", listener);
     followLink("notes/weekly/mon.md", "../plan.md");
-    window.removeEventListener("hickory-open-path", listener);
-    expect(seen).toEqual(["notes/plan.md"]);
+    window.removeEventListener("hickory:open-location", listener);
+    expect(seen).toEqual([expect.objectContaining({ path: "notes/plan.md", line: 1, fileLink: true })]);
   });
 
   it("sends a web address to the default OS browser", async () => {
@@ -121,11 +121,11 @@ describe("following a link", () => {
 
   it("does nothing for a destination with nowhere to go", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    const seen: string[] = [];
-    const listener = (e: Event) => seen.push((e as CustomEvent<string>).detail);
-    window.addEventListener("hickory-open-path", listener);
+    const seen: unknown[] = [];
+    const listener = (e: Event) => seen.push((e as CustomEvent).detail);
+    window.addEventListener("hickory:open-location", listener);
     followLink("a.md", "#section");
-    window.removeEventListener("hickory-open-path", listener);
+    window.removeEventListener("hickory:open-location", listener);
     expect(open).not.toHaveBeenCalled();
     expect(seen).toEqual([]);
     open.mockRestore();

@@ -1294,6 +1294,48 @@ pub async fn files(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
     })))
 }
 
+/// Resolve an explicitly named workspace file independently of the Files listing.
+pub async fn file_entry(
+    State(state): State<LocalState>,
+    Query(query): Query<super::plain_file::PlainFileQuery>,
+) -> ApiResult<Json<Value>> {
+    if !state.folder_open {
+        return Err(ApiError::not_found("Open a workspace before following a file link."));
+    }
+    tokio::task::spawn_blocking(move || {
+        state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
+        let file = workspace_file_entry(&state.index, &query.path)?;
+        Ok(Json(json!(file)))
+    }).await.map_err(|error| ApiError::internal(format!("File lookup failed: {error}. Try opening the link again.")))?
+}
+
+fn workspace_file_entry(index: &super::store::DocIndex, path: &str) -> ApiResult<TreeNode> {
+    super::resource_changes::validate_path(path).map_err(ApiError::bad_request)?;
+    let root = index.root();
+    let physical_root = root.canonicalize().map_err(|error| ApiError::not_found(error.to_string()))?;
+    let candidate = super::workspace_fs::view::confined(&physical_root, path)
+        .map_err(|error| ApiError::forbidden(error.to_string()))?;
+    // Inspect the safely opened entry before registering a Markdown document.
+    // The exact lookup admits hidden files but uses the same read and write
+    // surfaces as files selected from the tree.
+    let file = super::plain_file::open_startup_file(&physical_root, path, &candidate)
+        .map_err(|error| ApiError::not_found(format!("Cannot open {path:?}: {error}")))?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(ApiError::unprocessable("Choose an ordinary file in the workspace."));
+    }
+    let mut entries = Vec::new();
+    insert_tree_node(&mut entries, path, false, index, false);
+    let mut entry = entries.pop().expect("validated workspace path has at least one component");
+    while let Some(mut children) = entry.children.take() {
+        entry = children.pop().expect("exact lookup assembled one path");
+    }
+    if entry.doc_id.is_none() && candidate.extension().is_some_and(|extension| extension == "md") {
+        entry.doc_id = Some(index.add(path));
+    }
+    entry.generated_by = generated_by(&generated_outputs(root, index), path);
+    Ok(entry)
+}
+
 /// Walk the root and assemble the tree. Same walker configuration as
 /// `hick-search`'s indexer: gitignore honoured even outside a git repository,
 /// dotfiles skipped except the root launch configuration and registered project

@@ -2805,6 +2805,76 @@ extension ParityTests {
         XCTAssertTrue(exactUTF8(buffer.text, long))
     }
 
+    @MainActor func testMountedRustWorkspaceOpensHiddenAgentInstructions() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let source = "Agent instructions\n\n@.instructions/just.md\n"
+        let destination = ".instructions/just.md"
+        let workspace = Workspace()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ResponseProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let engine = try Engine(address: "http://127.0.0.1:1", session: session)
+        workspace.engine = engine
+        let responses = ResponseProtocol.responsesByPath
+        let status = ResponseProtocol.status
+        defer {
+            session.invalidateAndCancel()
+            ResponseProtocol.responsesByPath = responses
+            ResponseProtocol.status = status
+        }
+        ResponseProtocol.status = 200
+        ResponseProtocol.responsesByPath = [
+            "/api/files/entry": try JSONSerialization.data(withJSONObject: [
+                "name": "just.md", "path": destination, "dir": false, "doc_id": "instruction",
+            ]),
+            "/api/docs/instruction": try JSONSerialization.data(withJSONObject: [
+                "path": destination, "source": "# Local instructions\n",
+            ]),
+        ]
+        let file = FileNode(name: "AGENTS.md", path: "AGENTS.md", dir: false)
+        workspace.rootFiles = [file]
+        let buffer = workspace.retainBuffer(file, text: FileText(path: file.path, content: source, hash: "fixture"), engine: engine)
+        defer { workspace.buffers.values.forEach { $0.language?.stop() } }
+        await workspace.open(file)
+        buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 480, height: 420),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let at = (source as NSString).range(of: ".instructions").location
+        _ = editor.setSelection(NSRange(location: at, length: 0))
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        editor.keyDown(with: event)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while workspace.currentBuffer?.file.path != destination, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(workspace.currentBuffer?.file.path, destination)
+        XCTAssertEqual(workspace.currentBuffer?.text, "# Local instructions\n")
+        XCTAssertNil(workspace.workspaceFile(destination))
+
+        await workspace.open(file)
+        let rect = editor.firstRect(forCharacterRange: NSRange(location: at, length: 1), actualRange: nil)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY)),
+            modifierFlags: [.command], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        let pointerDeadline = ContinuousClock.now + .seconds(5)
+        while workspace.currentBuffer?.file.path != destination, ContinuousClock.now < pointerDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(workspace.currentBuffer?.file.path, destination)
+        XCTAssertEqual(buffer.text, source)
+    }
+
     @MainActor func testMountedRustWorkspaceWrapsAcrossAuthoredProseLines() async throws {
         guard RustWorkspaceEditor.isEnabled, rustParagraphWrappingEnabled else {
             throw XCTSkip("Enable the macOS Rust paragraph wrapper.")

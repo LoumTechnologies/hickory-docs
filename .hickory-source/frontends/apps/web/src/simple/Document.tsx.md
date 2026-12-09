@@ -269,7 +269,7 @@ import { DebugStrip } from "../debug/DebugStrip";
 import { observationSourceChanged } from "../debug/observations";
 import { api, request } from "../api/client";
 import { isLaunchSettingsFile, launchWithProfiles, readLaunchProfileLines, type LaunchMode } from "../debug/launchProfiles";
-import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget, openLocation } from "../lib/revealLine";
+import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget, openFileLink } from "../lib/revealLine";
 async function loadCsvGrid() {
   const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), loadCsvGridStyles()]);
   return { TablePanel, css };
@@ -3019,7 +3019,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
       if (!target) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      openLocation(target.path, target.line);
+      openFileLink(target.path, target.line);
     }
     function pointer(event: MouseEvent) {
       if (event.button === 0 && (event.type === "dblclick" || event.metaKey || event.ctrlKey))
@@ -6069,7 +6069,7 @@ function attachDesktopFileReferences(bridge: DesktopSourceBridge, id: string, bu
     const link = projection.find(({ from, to }) => offset >= from && offset < to);
     if (!link) return;
     const href = workspaceLinkTarget(link.target, buffer.file.path);
-    if (href) openLocation(href.path, href.line);
+    if (href) openFileLink(href.path, href.line);
   }
   bridge.fileReferenceRequested.connect(follow);
   return { refresh, dispose() { disposed = true; bridge.fileReferenceRequested?.disconnect(follow); } };

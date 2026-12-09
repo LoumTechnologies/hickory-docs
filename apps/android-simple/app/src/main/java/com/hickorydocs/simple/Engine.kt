@@ -451,6 +451,13 @@ class Engine(address: String) {
         } } }
         return WorkspaceSearchResult(hits, result.getBoolean("truncated"))
     }
+    suspend fun linkedFile(path: String): FileNode {
+        val row = request("GET", "/api/files/entry?path=" + URLEncoder.encode(path, "UTF-8"))
+        return FileNode(row.getString("name"), row.getString("path"), row.getBoolean("dir"), emptyList(),
+            row.optional("doc_id"), row.optional("generated_by"), row.optional("language"),
+            row.opt("project_packages") == true, row.opt("project_members") == true, row.opt("project_profile") == true)
+    }
+
     suspend fun files(): Pair<String, List<FileNode>> {
         val response = request("GET", "/api/files")
         fun decode(array: JSONArray): List<FileNode> = array.objects().map {

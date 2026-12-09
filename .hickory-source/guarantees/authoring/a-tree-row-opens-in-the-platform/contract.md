@@ -23,7 +23,9 @@ references such as `@AGENTS.md` and `@.instructions/just.md`. Quoted paths
 support spaces; `@include path` is also recognized. Each standalone reference
 keeps its own line, and the published viewer uses a normal anchor. Email addresses, bare mentions
 and references inside inline or fenced code stay literal. Relative file paths
-resolve against the linking document and open inside Hickory. A local link's
+resolve against the linking document and open inside Hickory. An explicit file
+link can open a hidden workspace destination such as `.instructions/just.md`
+by its exact path while the Files tree keeps its ordinary visibility rules. A local link's
 context menu offers the same applicable actions as its Files row, including the
 OS default program. Web links use the OS default browser; their menu also offers
 named browsers. Browser launch errors are shown with recovery instructions.

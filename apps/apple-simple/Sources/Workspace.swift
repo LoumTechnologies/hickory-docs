@@ -1440,19 +1440,30 @@ struct StartupSourceObservation {
                 return
             }
             let path = target.path, scope = self.generation, revision = buffer.sourceEditIdentity
+            let preparation = self.beginSourceNavigationPreparation()
             Task {
-                if self.treeEntry(path, in: self.rootFiles) == nil { await self.refresh() }
                 @MainActor func current() -> Bool {
                     self.generation == scope && self.buffers[buffer.file.path] === buffer && buffer.sourceEditIdentity == revision
                 }
-                guard current() else { return }
-                guard let file = self.treeEntry(path, in: self.rootFiles)?.file, !file.dir else {
-                    self.status = "File not found: \(path). Refresh Files and check the link."
-                    return
+                guard current(), preparation() else { return }
+                do {
+                    let file: FileNode
+                    if let listed = self.buffers[path]?.file ?? self.workspaceFile(path) { file = listed }
+                    else {
+                        file = try await engine.request("GET", "/api/files/entry", query: [URLQueryItem(name: "path", value: path)])
+                    }
+                    guard current(), preparation() else { return }
+                    guard !file.dir, exactUTF8(file.path, path) else {
+                        self.status = "Link targets must name an exact file in the workspace."
+                        return
+                    }
+                    if let line = target.line {
+                        await self.openSemanticLocation(SemanticLocation(uri: nativeDebugURI(path), line: line, character: 0),
+                            allowDirty: true, linkedFile: file, isCurrent: current)
+                    } else { _ = await self.activateFile(file, recordNavigation: true, isCurrent: current) }
+                } catch {
+                    if current(), preparation() { self.status = "Could not open \(path). \(error.localizedDescription)" }
                 }
-                if let line = target.line {
-                    await self.openSemanticLocation(SemanticLocation(uri: nativeDebugURI(path), line: line, character: 0), allowDirty: true, isCurrent: current)
-                } else { _ = await self.activateFile(file, recordNavigation: true, isCurrent: current) }
             }
         }
         buffer.rememberNavigation = { [weak self] from, to in self?.navigationTrail.record(from: from, to: to) }
@@ -1573,7 +1584,7 @@ struct StartupSourceObservation {
         let endsIdentifier = end == scalars.endIndex || !continuesIdentifier(scalars[end])
         return startsIdentifier && endsIdentifier
     }
-    func openSemanticLocation(_ location: SemanticLocation, recordHistory: Bool = true, allowDirty: Bool = false, expectedSource: String? = nil, selectionEnd: Int? = nil, isCurrent: @escaping () -> Bool = {true}, onRevealed: () -> Void = {}) async {
+    func openSemanticLocation(_ location: SemanticLocation, recordHistory: Bool = true, allowDirty: Bool = false, expectedSource: String? = nil, selectionEnd: Int? = nil, linkedFile: FileNode? = nil, isCurrent: @escaping () -> Bool = {true}, onRevealed: () -> Void = {}) async {
         guard isCurrent(), !Task.isCancelled else { return }
         sourcePreparation = UUID()
         let departed = currentSemanticLocation()
@@ -1581,7 +1592,7 @@ struct StartupSourceObservation {
         func find(_ nodes: [FileNode]) -> FileNode? {
             for node in nodes { if exactUTF8(node.path,path) { return node }; if let child = find(node.children ?? []) { return child } }; return nil
         }
-        guard let file = buffers[path]?.file ?? find(rootFiles), !file.dir else { status = "Location not found: \(path). Refresh files and query again."; return }
+        guard let file = buffers[path]?.file ?? linkedFile ?? find(rootFiles), !file.dir, exactUTF8(file.path, path) else { status = "Location not found: \(path). Refresh files and query again."; return }
         let current = generation, ticket = UUID()
         semanticReveal = ticket
         func ownsRequest() -> Bool {

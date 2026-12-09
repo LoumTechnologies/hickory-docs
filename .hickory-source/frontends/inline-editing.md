@@ -2620,7 +2620,7 @@ import { DebugRailGroup, debugRailElement } from "../debug/DebugRail";
 import type { RenderedSlot } from "../editor/rendered";
 import type { Block, ExecBlock, DiagramBlock } from "../api/types";
 import { request } from "../api/client";
-import { openLocation, workspaceLinkTarget } from "../lib/revealLine";
+import { openFileLink, workspaceLinkTarget } from "../lib/revealLine";
 
 const inlineUnavailable = "Inline rendering unavailable. Continue editing source or reload to retry.";
 
@@ -2718,7 +2718,7 @@ function RichOwner({ buffer, view, keepPatchSource, browserLink }: {
           onFollow: href => {
             const target = workspaceLinkTarget(href, buffer.file.path);
             if (!target || !view.dom.isConnected) return { status: "unavailable", reason: "Choose a link to a file in this workspace." };
-            openLocation(target.path, target.line);
+            openFileLink(target.path, target.line);
             return { status: "completed", value: { navigation_requested: true } };
           },
         }),

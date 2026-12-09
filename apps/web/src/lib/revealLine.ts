@@ -117,6 +117,8 @@ export function onRevealLine(handler: (path: string) => void): () => void {
 export const OPEN_LOCATION_EVENT = "hickory:open-location";
 
 export interface OpenLocation {
+  /** A reader explicitly followed a local file link. */
+  fileLink?: true;
   path: string;
   line: number;
   character?: number;
@@ -150,6 +152,13 @@ export function openLocation(path: string, line: number, character?: number, rec
   window.dispatchEvent(
     new CustomEvent<OpenLocation>(OPEN_LOCATION_EVENT, { detail: { path, line, ...(character === undefined ? {} : { character }), ...(recordHistory ? {} : { recordHistory: false }), ...(expectedSource === undefined ? {} : { expectedSource }) } }),
   );
+}
+
+/** Open an explicit file link, including paths outside the Files listing. */
+export function openFileLink(path: string, line: number, originCurrent?: () => boolean): void {
+  window.dispatchEvent(new CustomEvent<OpenLocation>(OPEN_LOCATION_EVENT, {
+    detail: { path, line, fileLink: true, originCurrent },
+  }));
 }
 
 /** Keep a diagram's source current through the workspace's asynchronous open. */

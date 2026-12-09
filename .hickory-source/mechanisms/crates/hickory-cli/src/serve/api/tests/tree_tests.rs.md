@@ -15,6 +15,32 @@ This page owns the output construction and the explained fragments below. Source
 use super::*;
 
 #[test]
+fn a_link_can_open_an_exact_hidden_instruction_without_listing_private_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".instructions")).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let path = ".instructions/just.md";
+    std::fs::write(root.join(path), "# Local instructions").unwrap();
+    std::fs::write(root.join(".git/config"), "[core]").unwrap();
+    let index = crate::serve::store::DocIndex::scan(root).unwrap();
+    let (tree, _) = file_tree(root, &index);
+    assert!(tree.iter().all(|file| file.name != ".instructions"));
+    let entry = workspace_file_entry(&index, path).unwrap();
+    assert_eq!(entry.path, path);
+    let file = index.absolute(&entry.doc_id.unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "# Local instructions");
+    for invalid in [".git/config", "../just.md", ".instructions", ".instructions/missing.md"] {
+        assert!(workspace_file_entry(&index, invalid).is_err(), "{invalid}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join(path), root.join("alias.md")).unwrap();
+        assert!(workspace_file_entry(&index, "alias.md").is_err());
+    }
+}
+
+#[test]
 fn file_tree_lists_hidden_project_manifests_but_not_other_dotfiles() {
     let root = tempfile::tempdir().unwrap();
     let nested = root.path().join("package");

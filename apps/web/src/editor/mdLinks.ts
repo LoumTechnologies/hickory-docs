@@ -1,6 +1,7 @@
 // Read links as labels, edit their Markdown in place, and follow on double-click.
 
 import { request } from "../api/client";
+import { openFileLink, workspaceLinkTarget } from "../lib/revealLine";
 import { editorLanguageActions } from "./languageActions";
 import type { UiOutcome } from "../lib/uiActions";
 import { Prec, RangeSetBuilder, StateField } from "@codemirror/state";
@@ -168,11 +169,8 @@ function decorationsFor(state: EditorState, config: MdLinksConfig): DecorationSe
 /**
  * Follow `target` from the document at `docPath`.
  *
- * A folder-relative destination goes through the window event the shell
- * already uses for File > Open File… (`hickory-open-path`, matched by
- * path suffix), so this module needs no route table and no props threaded
- * down from the workspace. A URL goes to the browser, which is where a link
- * to the web has always gone.
+ * The workspace opens a local link by its exact resolved path with its
+ * regular source-navigation handler. The OS opens external URLs.
  */
 export function followLink(docPath: string | null, target: string): UiOutcome {
   if (!isLocalTarget(target)) {
@@ -184,12 +182,12 @@ export function followLink(docPath: string | null, target: string): UiOutcome {
     }
     return { status: "unavailable", reason: "This link has no supported navigation target" };
   }
-  const resolved = resolveTarget(docPath, target);
+  const resolved = target.startsWith("/")
+    ? workspaceLinkTarget(target.slice(1), "")
+    : workspaceLinkTarget(target, docPath ?? "");
   if (!resolved) return { status: "unavailable", reason: "This link cannot resolve against the current document" };
-  window.dispatchEvent(
-    new CustomEvent<string>("hickory-open-path", { detail: resolved }),
-  );
-  return { status: "completed", value: { navigation_requested: true, path: resolved, scope: "Shell open request only; no loaded-document witness" } };
+  openFileLink(resolved.path, resolved.line);
+  return { status: "completed", value: { navigation_requested: true, path: resolved.path, scope: "Shell open request only; no loaded-document witness" } };
 }
 
 /** The link whose text covers `pos`, or null. */

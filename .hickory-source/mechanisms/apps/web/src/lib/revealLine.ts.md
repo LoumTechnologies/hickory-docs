@@ -217,6 +217,8 @@ authority.
 
 <storycode:copy id="f-bca672428db0-OpenLocation">
 export interface OpenLocation {
+  /** A reader explicitly followed a local file link. */
+  fileLink?: true;
   path: string;
   line: number;
   character?: number;
@@ -268,6 +270,13 @@ export function openLocation(path: string, line: number, character?: number, rec
 The workspace's side. Returns the unsubscribe.
 
 <storycode:copy id="f-bca672428db0-onOpenLocation">
+/** Open an explicit file link, including paths outside the Files listing. */
+export function openFileLink(path: string, line: number, originCurrent?: () => boolean): void {
+  window.dispatchEvent(new CustomEvent<OpenLocation>(OPEN_LOCATION_EVENT, {
+    detail: { path, line, fileLink: true, originCurrent },
+  }));
+}
+
 /** Keep a diagram's source current through the workspace's asynchronous open. */
 export function openDiagramLocation(href: string, source: string, originCurrent: () => boolean): void {
   if (!originCurrent()) return;

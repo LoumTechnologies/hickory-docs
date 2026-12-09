@@ -1398,6 +1398,7 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     public var handleTypedSourceInput: ((String?) -> Bool)?
     public var handleSourceInput: ((Range<Int>, String, Int?) -> Bool)?
     public var handleInputCommand: ((Selector) -> Bool)?
+    public var followSourceLink: ((NSRange) -> Bool)?
     #if HICKORY_EDITOR_COLLABORATION
     public var didProduceUpdate: ((Data) -> Void)?
     public var didApplyRemote: ((RustEditorSnapshot, NSRange) -> Void)?
@@ -2985,10 +2986,24 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
             showSourceMenu(for: event)
             return
         }
+        let point = convert(event.locationInWindow, from: nil)
+        if !isComposingText, event.modifierFlags.intersection([.control, .option, .command, .shift]) == .command,
+           let followSourceLink, visibleRect.contains(point) {
+            let hit = sourceHit(at: point, word: true)
+            let offset = hit.wordOffset ?? hit.offset
+            let snapshot = document.snapshot()
+            if offset < snapshot.length {
+                let end = boundary(snapshot, offset + 1, movingBack: false)
+                let range = NSRange(location: offset, length: end - offset)
+                if let glyph = inputGeometry(range, source: snapshot),
+                   glyph.range.length > 0, glyph.rect.contains(point),
+                   followSourceLink(NSRange(location: offset, length: 0)) { return }
+            }
+        }
         window?.makeFirstResponder(self)
         unmarkText()
         let extending = event.modifierFlags.contains(.shift)
-        let hit = sourceHit(at: convert(event.locationInWindow, from: nil), word: !extending && event.clickCount == 2)
+        let hit = sourceHit(at: point, word: !extending && event.clickCount == 2)
         if extending, anchor != caret {
             let lower = min(anchor, caret)
             let upper = max(anchor, caret)
@@ -3199,6 +3214,7 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if modifiers == .command || modifiers == [.command, .shift] {
             let key = event.charactersIgnoringModifiers
+            if modifiers == [.command, .shift], key == "\r", followSourceLink?(sourceSelection) == true { return true }
             if usesReplicaUndo, key?.lowercased() == "z" {
                 _ = replayUndo(redo: modifiers.contains(.shift))
                 return true
