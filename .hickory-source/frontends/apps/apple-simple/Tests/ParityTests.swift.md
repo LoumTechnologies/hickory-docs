@@ -2989,7 +2989,7 @@ extension ParityTests {
         let file = FileNode(name: "AGENTS.md", path: "AGENTS.md", dir: false)
         workspace.rootFiles = [file]
         let buffer = workspace.retainBuffer(file, text: FileText(path: file.path, content: source, hash: "fixture"), engine: engine)
-        defer { workspace.buffers.values.forEach { $0.language?.stop() } }
+        defer { workspace.buffers.values.forEach { $0.language?.close() } }
         await workspace.open(file)
         buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
         let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
