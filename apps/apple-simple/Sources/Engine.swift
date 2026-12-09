@@ -400,6 +400,7 @@ struct AgentTurn: Decodable, Identifiable {
     var backend: String? = nil
     var usage: NativeAgentEvent.Usage? = nil
     var commands: [NativeAgentCommand]? = nil
+    var attachments: [NativeAgentMedia]? = nil
 
     var historyLabel: String {
         if let title, !title.isEmpty { return title }

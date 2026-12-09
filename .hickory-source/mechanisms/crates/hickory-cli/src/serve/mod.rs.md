@@ -1267,7 +1267,9 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/docs/{id}/agent/acp/configure", post(acp::configure))
         .route("/docs/{id}/agent/acp/permission", post(acp::permission))
         .route("/docs/{id}/agent/acp/edits", post(acp::edit_decision))
-        .route("/docs/{id}/agent", post(agent::start_turn))
+        .route("/docs/{id}/agent", post(agent::start_turn)
+            .layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)))
+        .route("/docs/{id}/agent/turns/{turn}/attachments/{index}", get(agent::attachment))
         .route("/docs/{id}/agent/branch", post(agent::save_assistant_branch))
         .route("/docs/{id}/agent/stop", post(agent::stop_turn))
         .route(

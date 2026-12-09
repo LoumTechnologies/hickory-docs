@@ -501,6 +501,9 @@ Use the same 80 ms feedback, 100 ms tab emphasis and 120 ms reveal as native
 chrome. Keep editor text, pane dimensions and gutter anchors steady. Reduced
 motion sets the timings to zero.
 
+The attachment menu floats above the existing composer, leaving the draft and
+conversation scroll in place. Media tabs use the same document pane as text tabs.
+
 <ui:copy id="simple-browser-motion">
 /* Motion affects paint only: content, anchors and hit targets stay stationary. */
 :root {
@@ -567,6 +570,14 @@ button:active:not(:disabled), summary:active {
 .agent-status-trigger { margin-inline: 4px; font: inherit; max-width: 45vw; overflow: hidden; text-overflow: ellipsis; }
 .agent-settings { position: fixed; z-index: 100; width: min(288px, calc(100vw - 16px)); box-sizing: border-box; background: Canvas; color: CanvasText; box-shadow: 0 4px 20px #0003; border: 1px solid GrayText; border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
 .agent-settings label { display: grid; grid-template-columns: 85px minmax(0, 1fr); align-items: center; gap: 6px; font-size: 12px; }
+.workspace-media-embeds { display: flex; flex: 0 0 auto; gap: 8px; align-items: center; padding: 6px 12px; overflow: auto; max-height: 25%; }
+.workspace-media-pane { display: grid; place-items: center; height: 100%; overflow: auto; padding: 12px; box-sizing: border-box; }
+.agent-attachments { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.agent-attachments:empty { display: none; }
+.agent-attachments > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+.agent-attachments > div > :is(img, video) { grid-column: span 2; }
+.agent-attachment-menu { position: absolute; z-index: 4; bottom: calc(100% + 4px); inset-inline-start: 0; padding: 4px; display: grid; white-space: nowrap; background: Canvas; border: 1px solid GrayText; border-radius: 6px; }
+
 .agent-composer small { line-height: 1.4; }
 </ui:copy>
 

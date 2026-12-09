@@ -17741,6 +17741,50 @@
     }
   },
   "constructors": {
+    "apps/android-simple/app/src/main/res/xml/agent_camera_paths.xml": {
+      "source": ".hickory-source/frontends/apps/android-simple/app/src/main/AndroidManifest.xml.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "3f9c594ccedcdc1f1a83d028588b5e3c684d17a4425d3d32996fc9d7e40e4b56",
+      "construction": "fragments",
+      "fragments": [
+        "android-agent-media-camera-paths"
+      ]
+    },
+    "apps/android-simple/app/src/main/java/com/hickorydocs/simple/NativeMedia.kt": {
+      "source": ".hickory-source/frontends/apps/android-simple/app/src/main/java/com/hickorydocs/simple/AgentPane.kt.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "2e816b94549cdf9a73159bab6f1ddd9014a7ae349036ab3902897545ddccde0d",
+      "construction": "fragments",
+      "fragments": [
+        "android-agent-media"
+      ]
+    },
+    "apps/apple-simple/Sources/NativeMedia.swift": {
+      "source": ".hickory-source/frontends/apps/apple-simple/Sources/AgentPane.swift.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "0fad1555066dfaaf483e82723c6b1e208f3a9472cf5ab56ccea6b03d95113400",
+      "construction": "fragments",
+      "fragments": [
+        "apple-agent-media"
+      ]
+    },
+    "apps/web/src/components/AgentMedia.tsx": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Agent.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "d4a82a40974264a9452194f43a6ee870215593a691bf0a7f0609ba4f78c6e479",
+      "construction": "fragments",
+      "fragments": [
+        "agent-media-capture"
+      ]
+    },
     "crates/hickory-cli/src/test_debug_vstest/Hickory.TestDebug.VSTest.csproj": {
       "source": ".hickory-source/mechanisms/test-debug-session.md",
       "owner": "shared",

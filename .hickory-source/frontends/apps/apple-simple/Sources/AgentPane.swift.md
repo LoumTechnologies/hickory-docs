@@ -159,6 +159,18 @@ struct NativePendingAgentReview: Decodable, Identifiable {
 }
 
 @MainActor @Observable final class AgentSession {
+    var attachments: [NativeMediaAttachment] = []
+    var preparingMedia = false
+    func attach(_ file: NativeMediaAttachment) {
+        let next = attachments + [file]
+        let small = next.filter { !$0.video }.reduce(0) { $0 + ($1.bytes.count + 2) / 3 * 4 }
+        let video = next.filter(\.video).reduce(0) { $0 + ($1.bytes.count + 2) / 3 * 4 }
+        guard next.count <= 8, small <= 524288, video <= 11184812 else {
+            error = "Use at most eight files, 384 KiB for photos and 8 MiB for videos. Remove a file and retry."; return
+        }
+        attachments = next; error = ""
+    }
+
     private static let pythonPath = "/api/docs/workspace/agent/python"
     private struct ReviewState: Decodable {
         struct Edits: Decodable { let captureRequest: String?; let changes: [NativePendingAgentReview] }
@@ -212,7 +224,7 @@ struct NativePendingAgentReview: Decodable, Identifiable {
     func select(_ id: String?, fork: Bool? = nil) {
         guard !running else { return }
         guard fork == nil || messageForks else { return }
-        guard prompt.isEmpty else { error = "Send or clear your current draft before switching conversations."; return }
+        guard prompt.isEmpty, attachments.isEmpty, !preparingMedia else { error = "Send or clear your current draft before switching conversations."; return }
         selection = Selection(id: id, userFork: fork)
         error = ""
     }
@@ -1083,6 +1095,26 @@ struct AgentPane: View {
         let epoch: UUID?
     }
     private enum ConversationAnchor: Hashable { case latest }
+    @State private var cameraMode: NativeCameraMode?
+    @State private var importingMedia = false
+    @State private var mediaLease = UUID()
+
+    private var canAttach: Bool { engine != nil && !session.running && !session.preparingMedia && session.branchEdit?.user != false }
+
+    private func attachExisting(_ result: Result<URL, Error>) {
+        guard canAttach, workspaceCurrent() else { return }
+        let lease = mediaLease, tip = session.tip
+        session.preparingMedia = true
+        Task {
+            defer { session.preparingMedia = false }
+            do {
+                let file = try await NativeMediaAttachment.read(result.get())
+                if mediaLease == lease, session.tip == tip, workspaceCurrent() { session.attach(file) }
+            } catch {
+                if mediaLease == lease, session.tip == tip, workspaceCurrent() { session.error = error.localizedDescription }
+            }
+        }
+    }
     #if os(iOS)
     @State private var recordedInspection: NativeDebugInspector?
     #endif
@@ -1104,6 +1136,10 @@ struct AgentPane: View {
 
                             }
                             message(session.document("\(turn.id)-user", turn.prompt), turn: turn.id, side: .user).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 12)).padding(.leading, 24)
+                            ForEach(turn.attachments ?? []) { item in
+                                NativeMediaPreview(url: engine?.attachmentURL(turn.id, item.index), name: item.name,
+                                                   video: item.media_type.hasPrefix("video/")).frame(height: 160)
+                            }
                             branchAction(turn, user: true)
                             if !row.userOnly {
                             let activity = session.activity[turn.id]
@@ -1188,7 +1224,31 @@ struct AgentPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let edit = session.branchEdit { Text("Edit \(edit.user ? "user" : "assistant") message · The original stays unchanged.").font(.caption) }
                 composer
+                if !session.attachments.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(session.attachments) { file in
+                                VStack {
+                                    NativeMediaPreview(url: nil, name: file.name, video: file.video, draft: file)
+                                        .frame(width: 140, height: 94)
+                                    Button("Remove \(file.name)", systemImage: "xmark") {
+                                        session.attachments.removeAll { $0.id == file.id }
+                                    }.labelStyle(.iconOnly).disabled(!canAttach)
+                                }
+                            }
+                        }
+                    }
+                }
+                if session.preparingMedia { ProgressView("Preparing attachment…").controlSize(.small) }
                 HStack {
+                    if session.branchEdit?.user != false {
+                        Menu {
+                            Button("Attach media…") { importingMedia = true }
+                            Button("Take picture") { cameraMode = .photo }
+                            Button("Record video") { cameraMode = .video }
+                        } label: { Label("Attachments", systemImage: "paperclip").labelStyle(.iconOnly) }
+                        .disabled(!canAttach)
+                    }
                     Spacer()
                     if session.canStop {
                         Button { Task { await session.stop(engine) } } label: {
@@ -1280,7 +1340,10 @@ struct AgentPane: View {
         if engine == nil { return "Connect to a workspace server first." }
         if !session.historyLoaded { return "Wait for conversation history to load." }
         if session.sending || session.branchEdit?.user != false && session.running { return "Wait for the current agent turn to finish." }
-        if session.branchEdit?.user != false && session.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a message first." }
+        if session.preparingMedia { return "Wait for the attachment to finish preparing." }
+        if session.branchEdit?.user != false && session.attachments.isEmpty && session.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Enter a message or attach a file."
+        }
         return nil
     }
 </ui:copy>
@@ -1342,7 +1405,16 @@ without changing the open conversation or its activity subscription.
             }
             .onAppear { updateDraftLanguage(languageScope) }
             .onChange(of: languageScope) { _, scope in updateDraftLanguage(scope) }
+            .fileImporter(isPresented: $importingMedia, allowedContentTypes: [.image, .movie], onCompletion: attachExisting)
+            .sheet(item: $cameraMode) { mode in
+                let lease = mediaLease, tip = session.tip
+                NativeCameraSheet(mode: mode) { file in
+                    if mediaLease == lease, session.tip == tip, workspaceCurrent(), canAttach { session.attach(file) }
+                }
+            }
             .onDisappear {
+                mediaLease = UUID()
+                cameraMode = nil
                 debugger?.retireAgentDraft(buffer)
                 updateDraftLanguage(nil)
             }
@@ -1353,12 +1425,15 @@ without changing the open conversation or its activity subscription.
             guard let session, let buffer, workspaceCurrent() else { return false }
             return session.owns(buffer, turn: turn, side: side)
         }
-        return LanguageEditor(buffer: buffer, debugger: debugger, recordedDebug: source, recordedRunEngine: engine, recordedPatchReview: reviewPatch.map { review in
+        return VStack(alignment: .leading, spacing: 4) {
+        LanguageEditor(buffer: buffer, debugger: debugger, recordedDebug: source, recordedRunEngine: engine, recordedPatchReview: reviewPatch.map { review in
             { line in review(buffer, source, line) }
         }, presentRecordedInspection: presentRecordedInspection).id(buffer.id)
             .frame(height: min(420, max(100, CGFloat(buffer.text.components(separatedBy: "\n").count) * 22 + 36)))
             .accessibilityElement(children: .contain)
             .accessibilityLabel(side == .user ? "Recorded user message" : "Recorded assistant message")
+        NativeEmbeddedMedia(buffer: buffer, engine: engine, isMessage: true)
+        }
     }
     private func send(goalAssigned: Bool = false) async {
         guard let engine, workspaceCurrent(), sendDisabled == nil,
@@ -1376,7 +1451,8 @@ without changing the open conversation or its activity subscription.
             } catch { if workspaceCurrent() { session.error = error.localizedDescription + " Your edited answer is retained. Refresh history before retrying." } }
             return
         }
-        let submitted = session.prompt
+        let draft = session.prompt, attachments = session.attachments
+        let submitted = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Please inspect the attached files." : draft
         let parent = session.tip, fork = session.selection?.userFork
         if let backend = session.turns.first(where: { $0.id == parent })?.backend, backend != "python" {
             session.error = "This conversation uses a different agent. Start a new conversation to send with Hickory Python."
@@ -1390,15 +1466,21 @@ without changing the open conversation or its activity subscription.
         session.sending = true; session.error = ""; session.mutation += 1
         defer { if workspaceCurrent() { session.replayEarlyEvents(for: ""); session.sending = false; session.mutation += 1 } }
         do {
-            let context = try session.liveAgentContext()
+            var context = try session.liveAgentContext()
+            if !attachments.isEmpty {
+                if context == nil { context = ["buffers": []] }
+                context?["attachments"] = attachments.map(\.wire)
+            }
             let started = try await engine.send(submitted, parent: parent, provider: session.provider, model: session.model, effort: session.effort, context: context, fork: fork, goalAssigned: goalAssigned)
             guard workspaceCurrent() else { return }
             session.liveTurn = context == nil ? nil : started.session_id
             session.conversationKey = fork == nil ? session.conversationKey ?? session.turns.first(where: { $0.id == parent })?.session : nil
             session.selection = .init(id: started.session_id); session.openedTip = started.session_id; session.branchEdit = nil
-            session.turns.append(AgentTurn(id: started.session_id, prompt: submitted, status: "running", parent_id: parent, parent_is_user: fork))
+            session.turns.append(AgentTurn(id: started.session_id, prompt: submitted, status: "running", parent_id: parent, parent_is_user: fork,
+                attachments: attachments.enumerated().map { NativeAgentMedia(name: $0.element.name, media_type: $0.element.type, index: $0.offset) }))
+            session.attachments = []
             session.replayEarlyEvents(for: started.session_id)
-            if session.draft.sourceEditIdentity == submittedDraft && exactUTF8(session.prompt, submitted)
+            if session.draft.sourceEditIdentity == submittedDraft && exactUTF8(session.prompt, draft)
                 && session.draft.sourceEditorState?()?.composing != true {
                 session.prompt = ""
                 #if os(iOS)
@@ -1545,5 +1627,416 @@ struct NativePatchCommentView: View {
 </ui:copy>
 
 <ui:file path="apps/apple-simple/Sources/AgentPane.swift"><ui:paste select="#simple-42e0887630-0"/><ui:paste select="#simple-apple-agent-history"/><ui:paste select="#simple-apple-agent-pane"/><ui:paste select="#simple-42e0887630-1"/><ui:paste select="#apple-recorded-patch-comment"/></ui:file>
+
+## `apps/apple-simple/Sources/NativeMedia.swift`
+
+Photos are oriented and resized before admission. A native camera session starts after the user selects a capture action and retires when its sheet closes. Accepted video uses the same playback path as workspace media, while temporary draft copies exist only during preview.
+
+<ui:copy id="apple-agent-media">
+import AVFoundation
+import AVKit
+import ImageIO
+import SwiftUI
+import WebKit
+import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+struct NativeAgentMedia: Decodable, Identifiable {
+    let name: String
+    let media_type: String
+    let index: Int
+    var id: Int { index }
+}
+
+struct NativeMediaAttachment: Identifiable {
+    let id = UUID()
+    let name: String
+    let type: String
+    let bytes: Data
+    var video: Bool { type.hasPrefix("video/") }
+    var wire: [String: Any] { ["name": name, "media_type": type, "data": bytes.base64EncodedString()] }
+
+    static func read(_ url: URL) async throws -> Self {
+        try await Task.detached(priority: .userInitiated) {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+            guard let size = values.fileSize, size > 0, size <= 25 * 1024 * 1024 else {
+                throw EngineError(message: "Choose a nonempty image or video smaller than 25 MiB.")
+            }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            if let type = nativeMediaKind(url.lastPathComponent), type.hasPrefix("video/") {
+                let bytes = try handle.read(upToCount: 8 * 1024 * 1024 + 1) ?? Data()
+                return try Self.video(url.lastPathComponent, type, bytes)
+            }
+            guard values.contentType?.conforms(to: .image) == true || nativeMediaKind(url.lastPathComponent)?.hasPrefix("image/") == true else {
+                throw EngineError(message: "Choose an image or an MP4, MOV, WebM or Ogg video.")
+            }
+            let bytes = try handle.read(upToCount: 25 * 1024 * 1024 + 1) ?? Data()
+            guard bytes.count <= 25 * 1024 * 1024 else { throw EngineError(message: "Choose an image smaller than 25 MiB.") }
+            return try Self.photo(url.lastPathComponent, bytes)
+        }.value
+    }
+
+    static func video(_ name: String, _ type: String, _ bytes: Data) throws -> Self {
+        guard !bytes.isEmpty, bytes.count <= 8 * 1024 * 1024 else {
+            throw EngineError(message: "Choose a nonempty video of at most 8 MiB or record a shorter clip.")
+        }
+        return Self(name: name, type: type, bytes: bytes)
+    }
+
+    static func photo(_ name: String, _ bytes: Data) throws -> Self {
+        guard let image = CGImageSourceCreateWithData(bytes as CFData, nil) else {
+            throw EngineError(message: "Could not read the image. Try a PNG or JPEG.")
+        }
+        for size in [1024, 768, 512, 256] {
+            let options: [String: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways as String: true,
+                kCGImageSourceCreateThumbnailWithTransform as String: true,
+                kCGImageSourceThumbnailMaxPixelSize as String: size,
+            ]
+            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary) else { break }
+            let png = NSMutableData()
+            guard let encoder = CGImageDestinationCreateWithData(png as CFMutableData, UTType.png.identifier as CFString, 1, nil) else { break }
+            CGImageDestinationAddImage(encoder, thumbnail, nil)
+            if CGImageDestinationFinalize(encoder), png.length <= 128 * 1024 {
+                let stem = (name as NSString).deletingPathExtension
+                return Self(name: String(stem.prefix(60)) + ".png", type: "image/png", bytes: png as Data)
+            }
+        }
+        throw EngineError(message: "Could not prepare the photo. Crop it or choose a smaller picture.")
+    }
+}
+
+func nativeMediaKind(_ path: String) -> String? {
+    switch (path as NSString).pathExtension.lowercased() {
+    case "mp4", "m4v": "video/mp4"
+    case "mov": "video/quicktime"
+    case "webm": "video/webm"
+    case "ogv": "video/ogg"
+    case "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico", "tif", "tiff", "heic", "heif": "image/*"
+    default: nil
+    }
+}
+
+extension Engine {
+    func mediaURL(_ path: String) -> URL? {
+        var url = URLComponents(url: origin, resolvingAgainstBaseURL: false)
+        url?.path = "/api/asset"
+        url?.queryItems = [URLQueryItem(name: "path", value: path)]
+        return url?.url
+    }
+
+    func attachmentURL(_ turn: String, _ index: Int) -> URL? {
+        guard !turn.isEmpty, turn.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) || $0 == 45 }) else { return nil }
+        return URL(string: "/api/docs/workspace/agent/turns/\(turn)/attachments/\(index)", relativeTo: origin)?.absoluteURL
+    }
+}
+
+private func mediaHTML(_ url: String, name: String, video: Bool) -> String {
+    func escape(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+    }
+    let src = escape(url), label = escape(name)
+    let element = video
+        ? "<video controls playsinline preload=metadata src=\"\(src)\" aria-label=\"\(label)\"></video>"
+        : "<img src=\"\(src)\" alt=\"\(label)\">"
+    return """
+    <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data:; media-src https: http: data:; style-src 'unsafe-inline'">
+    <style>html,body{margin:0;height:100%;color-scheme:light dark}body{display:grid;place-items:center}img,video{width:100%;height:100%;object-fit:contain}</style>
+    \(element)
+    """
+}
+
+#if os(macOS)
+private struct NativeWebMedia: NSViewRepresentable {
+    let address: String
+    let name: String
+    var video = false
+    func makeNSView(context: Context) -> WKWebView { makeMediaWebView(address, name: name, video: video) }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}
+#else
+private struct NativeWebMedia: UIViewRepresentable {
+    let address: String
+    let name: String
+    var video = false
+    func makeUIView(context: Context) -> WKWebView { makeMediaWebView(address, name: name, video: video) }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+#endif
+
+@MainActor private func makeMediaWebView(_ address: String, name: String, video: Bool) -> WKWebView {
+    let config = WKWebViewConfiguration()
+    #if os(iOS)
+    config.allowsInlineMediaPlayback = true
+    #endif
+    config.defaultWebpagePreferences.allowsContentJavaScript = false
+    config.websiteDataStore = .nonPersistent()
+    let view = WKWebView(frame: .zero, configuration: config)
+    view.loadHTMLString(mediaHTML(address, name: name, video: video), baseURL: nil)
+    return view
+}
+
+struct NativeMediaPreview: View {
+    let url: URL?
+    let name: String
+    let video: Bool
+    var draft: NativeMediaAttachment? = nil
+    @State private var player: AVPlayer?
+    @State private var temporary: URL?
+    @State private var notice: String?
+    @State private var fallback = false
+
+    var body: some View {
+        Group {
+            if let notice { Text(notice).font(.caption) }
+            else if fallback, let address = draft.map({ "data:\($0.type);base64,\($0.bytes.base64EncodedString())" }) ?? url?.absoluteString {
+                NativeWebMedia(address: address, name: name, video: true).id(address).accessibilityLabel(name)
+            } else if video {
+                if let player { VideoPlayer(player: player).accessibilityLabel(name) }
+                else { ProgressView().accessibilityLabel("Opening \(name)") }
+            } else if let address = draft.map({ "data:image/png;base64,\($0.bytes.base64EncodedString())" }) ?? url?.absoluteString {
+                NativeWebMedia(address: address, name: name).id(address).accessibilityLabel(name)
+            } else { Text("Media is unavailable. Reconnect to the workspace and try again.") }
+        }
+        .task(id: draft?.id.uuidString ?? url?.absoluteString) {
+            guard video else { return }
+            fallback = false; notice = nil
+            do {
+                var target = url
+                if let draft {
+                    let ext = (draft.name as NSString).pathExtension
+                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("hickory-\(UUID()).\(ext)")
+                    try draft.bytes.write(to: copy, options: .atomic)
+                    temporary = copy
+                    target = copy
+                }
+                guard let target else { throw EngineError(message: "Video is unavailable. Refresh the conversation.") }
+                let item = AVPlayerItem(url: target)
+                player = AVPlayer(playerItem: item)
+                if !(try await item.asset.load(.isPlayable)), !Task.isCancelled {
+                    player = nil
+                    fallback = true
+                }
+            } catch {
+                if !Task.isCancelled {
+                    player = nil
+                    if url != nil || draft != nil { fallback = true }
+                    else { notice = "Could not open \(name). Check the file and try again." }
+                }
+            }
+        }.onDisappear {
+            player?.pause(); player = nil
+            if let temporary { try? FileManager.default.removeItem(at: temporary) }
+            temporary = nil
+        }
+    }
+}
+
+struct NativeEmbeddedMedia: View {
+    let buffer: DocumentBuffer
+    let engine: Engine?
+    var isMessage = false
+
+    private struct Embed: Identifiable {
+        let id: Int
+        let url: URL
+        let name: String
+        let video: Bool
+    }
+
+    private var embeds: [Embed] {
+        let markup = buffer.inlineMarkup
+        guard let engine, exactUTF8(markup.source, buffer.text) else { return [] }
+        let text = buffer.text as NSString
+        let path = isMessage ? "" : buffer.file.path
+        return markup.media.compactMap { link in
+            let start = link.sourceRange.location
+            guard NSMaxRange(link.range) <= text.length else { return nil }
+            let local = workspaceLinkTarget(link.href, relativeTo: path)?.path
+            let remote = URL(string: link.href).flatMap { ["https", "http"].contains($0.scheme ?? "") && $0.host != nil ? $0 : nil }
+            guard let url = local.flatMap(engine.mediaURL) ?? remote else { return nil }
+            return Embed(id: start, url: url, name: text.substring(with: link.range),
+                         video: nativeMediaKind(local ?? url.path)?.hasPrefix("video/") == true)
+        }
+    }
+
+    var body: some View {
+        let reading = embeds
+        if !reading.isEmpty {
+            ScrollView(.horizontal) {
+                LazyHStack {
+                    ForEach(reading) { item in
+                        NativeMediaPreview(url: item.url, name: item.name, video: item.video)
+                            .frame(width: 224, height: 142)
+                    }
+                }
+            }.frame(height: 142)
+        }
+    }
+}
+
+enum NativeCameraMode: String, Identifiable {
+    case photo, video
+    var id: Self { self }
+}
+
+@MainActor
+private final class NativeCamera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
+    let session = AVCaptureSession()
+    let photoOutput = AVCapturePhotoOutput()
+    let movieOutput = AVCaptureMovieFileOutput()
+    private let queue = DispatchQueue(label: "com.hickorydocs.camera-session")
+    @Published private(set) var ready = false
+    @Published private(set) var recording = false
+    @Published private(set) var notice: String?
+    private var active = true
+    var deliver: ((NativeMediaAttachment) -> Void)?
+
+    func open(_ mode: NativeCameraMode) async {
+        let allowed = await AVCaptureDevice.requestAccess(for: .video)
+        guard active, !Task.isCancelled else { return }
+        guard allowed, let device = AVCaptureDevice.default(for: .video) else {
+            notice = "Allow camera access in Settings or attach an existing file."; return
+        }
+        var microphone: AVCaptureDevice?
+        if mode == .video, let device = AVCaptureDevice.default(for: .audio),
+           await AVCaptureDevice.requestAccess(for: .audio) { microphone = device }
+        guard active, !Task.isCancelled else { return }
+        let configured = await withCheckedContinuation { (result: CheckedContinuation<Bool, Never>) in
+            let session = session, photo = photoOutput, movie = movieOutput, mic = microphone
+            queue.async {
+                guard let camera = try? AVCaptureDeviceInput(device: device), session.canAddInput(camera) else {
+                    result.resume(returning: false); return
+                }
+                session.beginConfiguration()
+                if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+                session.addInput(camera)
+                let output: AVCaptureOutput = mode == .photo ? photo : movie
+                guard session.canAddOutput(output) else {
+                    session.commitConfiguration(); result.resume(returning: false); return
+                }
+                session.addOutput(output)
+                if let mic, let input = try? AVCaptureDeviceInput(device: mic), session.canAddInput(input) { session.addInput(input) }
+                session.commitConfiguration()
+                session.startRunning()
+                result.resume(returning: session.isRunning)
+            }
+        }
+        guard active else { return }
+        ready = configured
+        if !configured { notice = "Could not start the camera. Try again or attach an existing file." }
+    }
+
+    func capture(_ mode: NativeCameraMode) {
+        guard ready, active else { return }
+        if mode == .photo {
+            ready = false
+            photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+        } else if recording {
+            movieOutput.stopRecording()
+        } else {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("hickory-camera-\(UUID()).mov")
+            movieOutput.maxRecordedDuration = CMTime(seconds: 15, preferredTimescale: 600)
+            movieOutput.maxRecordedFileSize = 8 * 1024 * 1024
+            recording = true
+            movieOutput.startRecording(to: url, recordingDelegate: self)
+        }
+    }
+
+    func close() {
+        active = false; ready = false; deliver = nil
+        if movieOutput.isRecording { movieOutput.stopRecording() }
+        let session = session
+        queue.async { if session.isRunning { session.stopRunning() } }
+    }
+
+    nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let bytes = photo.fileDataRepresentation()
+        Task { @MainActor in
+            guard active else { return }
+            do {
+                guard let bytes, error == nil else { throw EngineError(message: "Could not take a picture. Try again.") }
+                deliver?(try NativeMediaAttachment.photo("camera-photo.png", bytes))
+            } catch { notice = error.localizedDescription; ready = true }
+        }
+    }
+
+    nonisolated func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL,
+                               from connections: [AVCaptureConnection], error: Error?) {
+        Task { @MainActor in
+            defer { try? FileManager.default.removeItem(at: url) }
+            guard active else { return }
+            recording = false
+            do {
+                if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true { throw error }
+                deliver?(try NativeMediaAttachment.video("camera-video.mov", "video/quicktime", Data(contentsOf: url)))
+            } catch { notice = "Could not save the recording. Try a shorter clip or attach a video." }
+        }
+    }
+}
+
+#if os(macOS)
+private struct NativeCameraPreview: NSViewRepresentable {
+    let session: AVCaptureSession
+    final class Surface: NSView {
+        let camera = AVCaptureVideoPreviewLayer()
+        override func layout() { super.layout(); camera.frame = bounds }
+    }
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.wantsLayer = true; view.layer?.addSublayer(view.camera)
+        view.camera.session = session; view.camera.videoGravity = .resizeAspect
+        return view
+    }
+    func updateNSView(_ view: Surface, context: Context) {}
+}
+#else
+private struct NativeCameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
+    final class Surface: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    }
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        if let layer = view.layer as? AVCaptureVideoPreviewLayer { layer.session = session; layer.videoGravity = .resizeAspect }
+        return view
+    }
+    func updateUIView(_ view: Surface, context: Context) {}
+}
+#endif
+
+struct NativeCameraSheet: View {
+    let mode: NativeCameraMode
+    let accept: (NativeMediaAttachment) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var camera = NativeCamera()
+
+    var body: some View {
+        VStack(spacing: 12) {
+            NativeCameraPreview(session: camera.session).frame(minWidth: 260, minHeight: 210, idealHeight: 360)
+            if let notice = camera.notice { Text(notice) }
+            HStack {
+                Button("Cancel") { dismiss() }
+                Button(mode == .photo ? "Use photo" : camera.recording ? "Stop and use video" : "Start recording") {
+                    camera.capture(mode)
+                }.disabled(!camera.ready)
+            }
+        }.padding().task {
+            camera.deliver = { file in accept(file); dismiss() }
+            await camera.open(mode)
+        }.onDisappear { camera.close() }
+    }
+}
+</ui:copy>
+<ui:file path="apps/apple-simple/Sources/NativeMedia.swift"><ui:paste select="#apple-agent-media"/></ui:file>
 
 </ui:doc>

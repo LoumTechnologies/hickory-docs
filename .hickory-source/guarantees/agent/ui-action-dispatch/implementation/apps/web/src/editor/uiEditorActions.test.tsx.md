@@ -16,6 +16,7 @@ Related contracts: [Explicit UI action dispatch checks scope, state, policy and 
 ### `expression_statement`
 
 <storycode:copy id="f-20ef02f76b56-expression_statement">
+import { onOpenLocation } from "../lib/revealLine";
 import { mdLinks } from "./mdLinks";
 import * as client from "../api/client";
 import { codeFolding, foldEffect } from "@codemirror/language";
@@ -133,8 +134,8 @@ it("follows only current prose links through the native navigation handler and r
   const action = (label: string) => registry.groups().groups.flatMap(g => registry.observe(g).actions).find(a => a.label === label)!;
   let id = 0;
   const run = (label: string, args: Record<string, number>) => registry.act(registry.scope, { id: "agent", kind: "agent" }, { handle: action(label).handle, arguments: args, request_id: String(++id) });
-  const seen: string[] = []; const listener = (event: Event) => seen.push((event as CustomEvent<string>).detail);
-  window.addEventListener("hickory-open-path", listener);
+  const seen: string[] = [];
+  const stop = onOpenLocation(location => { seen.push(location.path); }, true);
   const open = vi.spyOn(client, "request").mockResolvedValue({ ok: true });
   try {
     expect(await run("Read markdown link page", { first: 0, count: 1 })).toMatchObject({ outcome: { value: { total: 2, next: 1, links: [{ target: "../plan.md" }] } } });
@@ -147,7 +148,7 @@ it("follows only current prose links through the native navigation handler and r
     expect(await registry.act(registry.scope, { id: "agent", kind: "agent" }, { handle: old.handle, arguments: { position: 2 }, request_id: "old-path" })).toMatchObject({ status: "stale" });
     act(() => { view.dispatch({ changes: { from: 0, to: text.length, insert: "no links" } }); });
     expect(await run("Follow markdown link", { position: 2 })).toMatchObject({ outcome: { status: "unavailable" } });
-  } finally { open.mockRestore(); window.removeEventListener("hickory-open-path", listener); hook.unmount(); view.destroy(); host.remove(); }
+  } finally { open.mockRestore(); stop(); hook.unmount(); view.destroy(); host.remove(); }
 });
 
 </storycode:copy>

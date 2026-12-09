@@ -988,7 +988,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     val debugTerminal = TerminalSession()
     val active get() = layout.nodes[focused]?.active
     val currentBuffer get() = bufferForTab(active)
-    val hasUnsavedChanges get() = allAgentSessions.any { it.prompt.isNotEmpty() || it.running } || resourceChanges.busy || resourceChanges.hasPending || gitResolution.hasPending || (buffers.values+retainedResourceEditors.values).any { it.dirty || it.saving } || debugger?.active == true || agent.debugger?.active == true
+    val hasUnsavedChanges get() = allAgentSessions.any { it.prompt.isNotEmpty() || it.attachments.isNotEmpty() || it.preparingMedia || it.running } || resourceChanges.busy || resourceChanges.hasPending || gitResolution.hasPending || (buffers.values+retainedResourceEditors.values).any { it.dirty || it.saving } || debugger?.active == true || agent.debugger?.active == true
     fun connectFromLaunch(origin: String?, path: String?) {
         if (engine != null || address.isNotEmpty() || origin.isNullOrEmpty()) return
         address = origin
@@ -1067,7 +1067,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             var requestedGeneration = generation
             var requestedNavigation = foregroundNavigation
             val startupIsCurrent = { generation == requestedGeneration && foregroundNavigation == requestedNavigation }
-            if (requested != null && engine == null) reading = workspaceScope.launch {
+            if (requested != null && mediaType(requested) == null && engine == null) reading = workspaceScope.launch {
                 val observed = try { next.startupSource(requested) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { return@launch }
@@ -1330,6 +1330,11 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     private suspend fun activateFile(file: FileNode, recordNavigation: Boolean, isCurrent: (() -> Boolean)? = null,
                                      forStartup: Boolean = false): Boolean {
         if (isCurrent?.invoke() == false) return false
+        if (!file.dir && mediaType(file.path) != null) {
+            show(sourceTab(file.path))
+            status = file.path
+            return true
+        }
         val departed = currentSemanticLocation()
         if (file.path in buffers) {
             show(sourceTab(file.path))
@@ -1458,7 +1463,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     }
     fun close(tab: String) {
         agentSession(tab)?.let {
-            if (it.prompt.isNotEmpty() || it.sending || it.canStop) {
+            if (it.prompt.isNotEmpty() || it.attachments.isNotEmpty() || it.preparingMedia || it.sending || it.canStop) {
                 status = if (it.canStop) "Stop this request or wait for it to finish before closing its tab." else "Send or clear this conversation's draft before closing its tab."
                 it.error = status
                 return

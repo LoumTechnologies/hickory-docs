@@ -21,7 +21,14 @@ export interface AgentCommand {
   stderr_truncated?: boolean;
 }
 
+export interface AgentMedia {
+  name: string;
+  media_type: string;
+  index: number;
+}
+
 export interface AgentTurn {
+  attachments?: AgentMedia[];
   commands?: AgentCommand[];
   backend?: string;
   id: string;

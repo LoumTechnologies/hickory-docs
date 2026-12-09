@@ -113,7 +113,7 @@ extension InlineSnapshot {
     }
 }
 
-struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var prosePrefixes: [Int: Int] = [:]; var syntaxCache = InlineSyntaxCache() }
+struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var media: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var prosePrefixes: [Int: Int] = [:]; var syntaxCache = InlineSyntaxCache() }
 
 let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] != "0"
 // Tables are presentation ranges over the original source, never replacement text.
@@ -757,7 +757,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
     let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
     let include = try! NSRegularExpression(pattern: #"^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$"#)
-    let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
+    let links = try! NSRegularExpression(pattern: #"(?<![!\\])(!?)\[([^\]\n]*)\]\(([^\s()]+)\)"#)
     let styles = [
         ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
         ("strong-em", UInt8(ascii: "*"), #"(?<!\*)\*{3}[^*\n]+\*{3}(?!\*)"#),
@@ -944,12 +944,16 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         }
         let linkMatches = bytes.containsMarkupByte(UInt8(ascii: "[")) ? links.matches(in: row, range: all) : []
         for match in linkMatches where !codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
-            let label = match.range(at: 1), href = ns.substring(with: match.range(at: 2))
-            guard workspaceLinkTarget(href, relativeTo: path) != nil else { continue }
+            let label = match.range(at: 2), href = ns.substring(with: match.range(at: 3))
             let range = NSRange(location: offset + label.location, length: label.length)
             let syntax = NSRange(location: offset + match.range.location, length: match.range.length)
-            result.links.append(InlineLink(range: range, sourceRange: syntax, href: href))
-            result.marks.append(InlineMark(kind: "link", range: range))
+            let link = InlineLink(range: range, sourceRange: syntax, href: href)
+            if match.range(at: 1).length > 0 {
+                result.media.append(link)
+            } else if label.length > 0, workspaceLinkTarget(href, relativeTo: path) != nil {
+                result.links.append(link)
+                result.marks.append(InlineMark(kind: "link", range: range))
+            }
         }
         let isSeparator = bytes.containsMarkupByte(UInt8(ascii: "|")) && separator.firstMatch(in: row, range: all) != nil
         let nextSeparator = line + 1 < rows.count && rows[line + 1].utf8.containsMarkupByte(UInt8(ascii: "|"))

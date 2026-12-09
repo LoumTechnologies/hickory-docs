@@ -1154,10 +1154,10 @@ struct StartupSourceObservation {
     var activeTab:String? {layout.nodes[focused]?.active}
     var active: String? {activeTab.map{NativeTabIdentity(address:$0).sourcePath ?? $0}}
     var currentBuffer: DocumentBuffer? {activeTab.flatMap{bufferForTab($0)}}
-    var hasUnsavedChanges: Bool { gitResolution.hasPending || gitResolution.hasDraft || resourceRestoration.busy || resourceRestoration.hasPending || allAgentSessions.contains { !$0.prompt.isEmpty || $0.running } || (Array(buffers.values)+Array(retainedResourceEditors.values)).contains { $0.dirty || $0.saving } || debugger?.active == true }
+    var hasUnsavedChanges: Bool { gitResolution.hasPending || gitResolution.hasDraft || resourceRestoration.busy || resourceRestoration.hasPending || allAgentSessions.contains { !$0.prompt.isEmpty || !$0.attachments.isEmpty || $0.preparingMedia || $0.running } || (Array(buffers.values)+Array(retainedResourceEditors.values)).contains { $0.dirty || $0.saving } || debugger?.active == true }
     private func startRequestedReading(_ path: String?, engine next: Engine,
                                        isCurrent: @escaping () -> Bool) -> Task<Void, Never>? {
-        guard let path, !path.isEmpty, engine == nil, buffers.isEmpty else { return nil }
+        guard let path, !path.isEmpty, nativeMediaKind(path) == nil, engine == nil, buffers.isEmpty else { return nil }
         return Task { [weak self] in
             guard let reply = try? await next.startupSource(path), !Task.isCancelled,
                   let self, self.connecting, isCurrent(), self.buffers.isEmpty,
@@ -1501,6 +1501,11 @@ struct StartupSourceObservation {
     private func activateFile(_ file: FileNode, recordNavigation: Bool, isCurrent: (() -> Bool)? = nil,
                               forStartup: Bool = false) async -> Bool {
         guard isCurrent?() != false else { return false }
+        if !file.dir, nativeMediaKind(file.path) != nil {
+            showSource(file.path)
+            status = file.path
+            return true
+        }
         let departed = currentSemanticLocation()
         if let existing = buffers[file.path] {
             showSource(file.path)
@@ -1712,7 +1717,7 @@ struct StartupSourceObservation {
     }
 
     func close(_ tab: String) {
-        if let session = agentSession(tab), !session.prompt.isEmpty || session.sending || session.canStop {
+        if let session = agentSession(tab), !session.prompt.isEmpty || !session.attachments.isEmpty || session.preparingMedia || session.sending || session.canStop {
             status = session.canStop ? "Stop this request or wait for it to finish before closing its tab." : "Send or clear this conversation's draft before closing its tab."
             session.error = status
             return

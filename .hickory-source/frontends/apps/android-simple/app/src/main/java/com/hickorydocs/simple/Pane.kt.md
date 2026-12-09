@@ -3317,6 +3317,12 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
 @Composable private fun PaneContent(workspace: Workspace, tab: String?, group: String) {
     val conversation = workspace.agentSession(tab)
     if (conversation != null) { key(conversation) { AgentPane(workspace.engine, conversation, workspace) }; return }
+    val path = (tab?.let(::tabIdentity) as? SourceTabIdentity.Source)?.path
+    val type = path?.let(::mediaType)
+    if (path != null && type != null) {
+        NativeMediaPreview(workspace.engine?.mediaUrl(path), path, type.startsWith("video/"), Modifier.fillMaxSize())
+        return
+    }
     when (tab) {
         "files" -> Column(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(5.dp)) {
@@ -3385,6 +3391,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                             }
                         })
                 }
+                EmbeddedMedia(buffer, server)
                 if (buffer.error.isNotEmpty()) Text(buffer.error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(6.dp))
                 PaneStatusBar {
                     PaneStatusText(editorPosition(buffer), Modifier.weight(1f))

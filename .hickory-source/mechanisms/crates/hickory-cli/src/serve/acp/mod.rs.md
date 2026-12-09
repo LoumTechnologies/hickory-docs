@@ -632,6 +632,7 @@ pub async fn start_turn(
             ));
         }
         turns.push(TurnRecord {
+            attachments: Vec::new(),
             backend: backend.clone(),
             title: None,
             id: turn_id.clone(),

@@ -216,6 +216,10 @@ requiring project. The Go witness serves a complete Go module through a
 local file proxy and confirms the checksum and extracted source after
 the same guarded workflow.
 
+The browser replay uses the real workspace service for startup, relative file
+reads and retained media. A synthetic camera drives the composer. A deliberately
+refused send checks the exact attachment payload and leaves it available to retry.
+
 <ui:copy id="simple-0799b7d31b-0">
 # Contract: .hickory-source/frontends/contract.md
 """Focused real-engine browser acceptance for the independent frontend."""
@@ -277,10 +281,10 @@ def eventually(read, expected):
     raise AssertionError((actual, expected))
 
 class BrowserDriver:
-    def __init__(self, url, *, navigate=True):
+    def __init__(self, url, *, navigate=True, camera=False):
         self.url = url
         self.process = start(["node", "scripts/simple-browser-driver.mjs"])
-        try: self.act("launch", url=url if navigate else None)
+        try: self.act("launch", url=url if navigate else None, camera=camera)
         except Exception:
             stop(self.process); raise
     def act(self, action, **arguments):
@@ -1911,7 +1915,100 @@ def table_dataflow_acceptance(driver, folder, backend):
     state = driver.act("native-output", url=(ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri(), source=output)
     assert "=1+1" in state["text"] and state["editable"] == 0, state
 
+def workspace_media_acceptance():
+    """Open, embed, replay and capture media against a fresh workspace engine."""
+    # Contract: .hickory-source/guarantees/agent/the-agent-pane-is-a-live-document/contract.md
+    import base64
+    import urllib.error
+    import urllib.request
+
+    with tempfile.TemporaryDirectory(prefix="hickory-media-") as temporary:
+        folder = Path(temporary) / "workspace"
+        (folder / "sessions").mkdir(parents=True)
+        (folder / "notes").mkdir()
+        photo = folder / "notes/photo.png"
+        clip = folder / "notes/clip.webm"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x48",
+                        "-frames:v", "1", "-threads", "1", "-update", "1", str(photo)], check=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x48:d=1",
+                        "-c:v", "libvpx", str(clip)], check=True)
+        (folder / "notes/Photo #1.png").write_bytes(photo.read_bytes())
+        source = "# Media\n\n![A photo](Photo%20%231.png)\n\n![A clip](clip.webm)\n\n`![Code](clip.webm)`\n"
+        (folder / "notes/media.md").write_text(source)
+        files = [{"name": file.name, "media_type": mime, "data": base64.b64encode(file.read_bytes()).decode()}
+                 for file, mime in [(photo, "image/png"), (clip, "video/webm")]]
+        runtime = json.dumps({"turn": "recorded-media", "backend": "python",
+                              "context": json.dumps({"editors": {"attachments": files}})})
+        (folder / "sessions/media.md").write_text(
+            '<hick:session xmlns:hick="http://www.hickorydocs.com/1.0" start="2026-11-13T10:00:00Z" doc=".hick-workspace-agent">\n'
+            '<hick:user id="media" turn="recorded-media" provider="codex-subscription" model="test">Recorded media</hick:user>\n'
+            f'<hick:context kind="python-runtime">{runtime}</hick:context>\n'
+            '<hick:assistant>![Message clip](notes/clip.webm)</hick:assistant>\n'
+            '<hick:context kind="acp-turn-status">{"turn":"recorded-media","status":"ok"}</hick:context>\n'
+            '</hick:session>\n')
+        outside = Path(temporary) / "outside.png"
+        outside.write_bytes(photo.read_bytes())
+        (folder / "notes/linked.png").symlink_to(outside)
+        processes = []
+        driver = None
+        environment = {**os.environ, "HICKORY_STATE_DIR": str(Path(temporary) / "state")}
+        try:
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            ui = f"http://127.0.0.1:{port}"
+            engine = start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE", str(ROOT / "target/debug/examples/engine_client")),
+                            str(folder), "window", ui], env=environment)
+            processes.append(engine)
+            backend = origin(engine)
+
+            response = urllib.request.urlopen(urllib.request.Request(
+                backend + "/api/asset?path=notes%2Fclip.webm", headers={"Range": "bytes=4-9"}))
+            with response:
+                assert response.status == 206 and response.read() == clip.read_bytes()[4:10]
+            try:
+                urllib.request.urlopen(backend + "/api/asset?path=notes%2Flinked.png")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403, error
+            else:
+                raise AssertionError("A media reference escaped the workspace")
+
+            turns = json.load(urllib.request.urlopen(backend + "/api/docs/workspace/agent/turns"))["turns"]
+            assert turns[0]["attachments"] == [{"name": item["name"], "media_type": item["media_type"], "index": index}
+                                               for index, item in enumerate(files)], turns
+            recorded = backend + "/api/docs/workspace/agent/turns/recorded-media/attachments/"
+            with urllib.request.urlopen(recorded + "1") as response:
+                assert response.read() == clip.read_bytes()
+            forged = urllib.request.Request(backend + "/api/docs/workspace/agent", method="POST",
+                headers={"Content-Type": "application/json"}, data=json.dumps({"prompt": "x", "backend": "python",
+                "context": {"attachments": [{**files[0], "media_type": "video/webm"}]}}).encode())
+            try:
+                urllib.request.urlopen(forged)
+            except urllib.error.HTTPError as error:
+                assert error.code == 400 and b"video container" in error.read()
+            else:
+                raise AssertionError("Forged video attachment was admitted")
+
+            vite = start(["node", "node_modules/vite/bin/vite.js", "--config", "vite.config.ts",
+                          "--mode", "test", "--host", "127.0.0.1", "--port", str(port), "--strictPort"],
+                         cwd=ROOT / "apps/web", env={**environment, "HICKORY_API_ORIGIN": backend,
+                                                     "VITE_HICKORY_RUST_EDITOR_ASSET": ""})
+            processes.append(vite)
+            driver = BrowserDriver(origin(vite), navigate=False, camera=True)
+            driver.act("workspace-media", url=driver.url, photo=str(photo), video=str(clip))
+            assert (folder / "notes/media.md").read_text() == source
+        finally:
+            if driver is not None:
+                driver.close()
+            for process in reversed(processes):
+                stop(process)
+    print("Workspace media: real asset ranges and recorded media, Markdown rendering, file selection and synthetic photo/video capture passed")
+
+
 if __name__ == "__main__":
+    if "--media-only" in sys.argv:
+        workspace_media_acceptance()
+        sys.exit(0)
     processes = []; driver = None
     with tempfile.TemporaryDirectory(prefix="hickory-simple-") as temporary:
         folder = Path(temporary) / "workspace"; folder.mkdir()

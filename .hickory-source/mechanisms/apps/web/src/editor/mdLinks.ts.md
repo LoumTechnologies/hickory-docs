@@ -33,7 +33,7 @@ import type { EditorState, Extension, Range } from "@codemirror/state";
 import { Decoration, EditorView, keymap, WidgetType } from "@codemirror/view";
 import type { DecorationSet } from "@codemirror/view";
 
-import { proseFileReferences } from "./hickDoc";
+import { proseFileReferences, scanMarkdownProse } from "./hickDoc";
 import { findLinks, isLocalTarget, resolveTarget } from "../lib/mdLinks";
 import type { MdLink } from "../lib/mdLinks";
 
@@ -66,9 +66,27 @@ const linkMark = Decoration.mark({ class: "cm-md-mark cm-md-link-mark" });
 The bytes route an image is read through. Same origin, so no base URL.
 
 <storycode:copy id="f-1645f056db0c-assetUrl">
-/** The bytes route an image is read through. Same origin, so no base URL. */
+export function mediaKind(path: string): "image" | "video" | null {
+  const name = /^https?:\/\//i.test(path) ? new URL(path).pathname : path;
+  if (/\.(mp4|m4v|mov|webm|ogv)$/i.test(name)) return "video";
+  if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|tiff?|hei[cf])$/i.test(name)) return "image";
+  return null;
+}
+
+/** The workspace media route is same origin. */
 export function assetUrl(rootRelative: string): string {
   return `/api/asset?path=${encodeURIComponent(rootRelative)}`;
+}
+
+export function mediaTarget(docPath: string | null, target: string) {
+  try {
+    const resolved = target.startsWith("/") && !target.startsWith("//")
+      ? workspaceLinkTarget(target.slice(1), "")?.path
+      : workspaceLinkTarget(target, docPath ?? "")?.path;
+    const src = resolved ? assetUrl(resolved) : /^https?:\/\//i.test(target) ? target : null;
+    if (!src) return null;
+    return { src, resolved: resolved ?? null, video: mediaKind(resolved ?? target) === "video" };
+  } catch { return null; }
 }
 
 </storycode:copy>
@@ -86,6 +104,7 @@ class ImageWidget extends WidgetType {
     /** Root-relative path of the pictured file, for click-through. */
     readonly target: string | null,
     readonly onOpenSource?: (rootRelative: string) => boolean,
+    readonly video = false,
   ) {
     super();
   }
@@ -94,27 +113,31 @@ class ImageWidget extends WidgetType {
   // every keystroke elsewhere on the line rebuilds the <img> and the image
   // visibly reloads while you type.
   eq(other: ImageWidget): boolean {
-    return other.src === this.src && other.alt === this.alt && other.target === this.target && other.onOpenSource === this.onOpenSource;
+    return other.video === this.video && other.src === this.src && other.alt === this.alt && other.target === this.target && other.onOpenSource === this.onOpenSource;
   }
 
   toDOM(): HTMLElement {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-image";
-    const img = document.createElement("img");
+    const img = this.video ? document.createElement("video") : document.createElement("img");
     img.src = this.src;
-    img.alt = this.alt;
+    if (img instanceof HTMLVideoElement) {
+      img.controls = true;
+      img.playsInline = true;
+      img.preload = "metadata";
+      img.setAttribute("aria-label", this.alt || "Embedded video");
+      img.style.cssText = "display:block;max-width:100%;max-height:24rem";
+    } else img.alt = this.alt;
     // A missing picture says so in words. An <img> that fails silently leaves
     // a broken-icon glyph and no clue which file is not there.
     img.addEventListener("error", () => {
       wrap.classList.add("cm-md-image--missing");
-      wrap.textContent = `${this.alt || "image"} — not found at ${decodeURIComponent(
-        this.src.replace(/^.*path=/, ""),
-      )}`;
+      wrap.textContent = `Could not display ${this.alt || (this.video ? "video" : "image")}. Check the path or try another format.`;
     });
     // A picture this document GENERATES can answer "where did you come
     // from?": clicking it jumps to the block that writes it. The handler
     // says whether it knew the file; an outside image keeps a plain cursor.
-    if (this.target && this.onOpenSource) {
+    if (!this.video && this.target && this.onOpenSource) {
       const target = this.target;
       const open = this.onOpenSource;
       img.addEventListener("click", () => {
@@ -211,6 +234,9 @@ function decorationsFor(state: EditorState, config: MdLinksConfig): DecorationSe
   const ranges: Range<Decoration>[] = [];
   const docPath = config.docPath();
   const seenLines = new Set<number>();
+  const text = state.doc.toString();
+  const proseCode = config.images && text.includes("![")
+    ? scanMarkdownProse(text, config.skip?.(state).map(([from, to]) => [from, to]) ?? [], []).inline.filter(mark => mark.kind === "code") : [];
   for (const { link } of linksIn(state, config)) {
     // Keep a destination editable after entering its label, until the caret
     // leaves the whole link. A caret elsewhere on this line reveals nothing.
@@ -220,13 +246,8 @@ function decorationsFor(state: EditorState, config: MdLinksConfig): DecorationSe
     if (link.textTo > link.textFrom) ranges.push(linkLabel.range(link.textFrom, link.textTo));
     if (link.textTo < link.to) ranges.push(punctuation.range(link.textTo, link.to));
     if (!config.images || !link.image) continue;
-    const resolved = resolveTarget(docPath, link.target);
-    const src = resolved
-      ? assetUrl(resolved)
-      : isLocalTarget(link.target)
-        ? null
-        : link.target;
-    if (!src) continue;
+    const media = mediaTarget(docPath, link.target);
+    if (!media || proseCode.some(mark => link.from >= mark.openFrom && link.from < mark.closeTo)) continue;
     // One picture per line, drawn after it: two images on one line would
     // otherwise stack two block widgets at the same offset in an order
     // nobody chose.
@@ -235,7 +256,7 @@ function decorationsFor(state: EditorState, config: MdLinksConfig): DecorationSe
     seenLines.add(line.number);
     ranges.push(
       Decoration.widget({
-        widget: new ImageWidget(src, link.text, resolved, config.onOpenImageSource),
+        widget: new ImageWidget(media.src, link.text, media.resolved, config.onOpenImageSource, media.video),
         side: 1,
         block: true,
       }).range(line.to),

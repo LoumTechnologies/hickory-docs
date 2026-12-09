@@ -74,6 +74,10 @@ exited phases so the browser must show each phase in the same turn. It drives
 the ordinary buttons and verifies that an open terminal disclosure survives the
 final history refresh. The HTTP sandbox witness separately executes real processes.
 
+The visible actions exercise the same controls a reader uses. Camera tracks
+must end after accepting each capture, and a refused Send must leave both drafts
+playable in the same composer.
+
 <ui:copy id="simple-b622660cef-0">
 import { chromium, expect, firefox, webkit } from "../apps/web/node_modules/@playwright/test/index.mjs";
 import { createInterface } from "node:readline";
@@ -169,13 +173,78 @@ try {
           const engine = process.env.HICKORY_SIMPLE_BROWSER ?? "chromium";
           const browserType = new Map([["chromium", chromium], ["firefox", firefox], ["webkit", webkit]]).get(engine);
           if (!browserType) throw new Error(`Unsupported Simple Browser test engine: ${engine}`);
-          browser = await browserType.launch({ headless: true });
+          const camera = request.camera ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : [];
+          browser = await browserType.launch({ headless: true, args: camera });
           // The context outlives its first page so a popup can remain open after that page closes.
-          page = await (await browser.newContext({ viewport: { width: 1100, height: 750 } })).newPage();
+          page = await (await browser.newContext({ viewport: { width: 1100, height: 750 },
+            permissions: request.camera ? ["camera", "microphone"] : [] })).newPage();
           page.on("pageerror", error => { pageErrors.push(String(error)); if (pageErrors.length > 8) pageErrors.shift(); });
           page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,line:value.line,frames:value.event==="stopped"?value.frames?.slice(0,3):undefined,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,exit_code:value.exit_code,output:value.event==="run_output"?value.events.map(row=>row.text).join("").slice(-16000):undefined,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
           page.on("request",request=>{if(new URL(request.url()).pathname==="/api/agent-proposals/report"&&request.method()==="POST"){try{proposalReports.push(request.postDataJSON());if(proposalReports.length>8)proposalReports.shift();}catch{}}if(new URL(request.url()).pathname!=="/api/behavior/verify"||request.method()!=="POST")return;const body=request.postData();if(body&&body.length<=1048576){try{behaviorRequests.push(JSON.parse(body));if(behaviorRequests.length>16)behaviorRequests.shift();}catch{}}});
           if (request.url) await page.goto(request.url);
+          break;
+        }
+        case "workspace-media": {
+          await page.goto(new URL("?path=notes/photo.png", request.url).href);
+          const opened = page.locator(".workspace-media-pane img");
+          await expect(opened).toHaveJSProperty("naturalWidth", 64);
+          await page.getByRole("button", { name: "clip.webm", exact: true }).click();
+          const clip = page.locator(".workspace-media-pane video");
+          await expect.poll(() => clip.evaluate(video => video.readyState)).toBeGreaterThan(0);
+          await expect(clip).toHaveJSProperty("controls", true);
+          await page.getByRole("button", { name: "media.md", exact: true }).click();
+          await expect(page.locator('img[alt="A photo"]')).toHaveJSProperty("naturalWidth", 64);
+          await expect(page.locator('video[aria-label="A clip"]')).toHaveJSProperty("controls", true);
+          await expect(page.locator('video[aria-label="Code"]')).toHaveCount(0);
+          await menu("View", "Agent History");
+          await page.getByRole("region", { name: "Agent History" }).getByRole("button", { name: "Recorded media", exact: true }).click();
+          const recorded = page.locator(".user-message");
+          await expect(recorded.locator('img[alt="photo.png"]')).toHaveJSProperty("naturalWidth", 64);
+          await expect(recorded.locator('video[aria-label="clip.webm"]')).toHaveJSProperty("controls", true);
+          await expect(page.locator('video[aria-label="Message clip"]')).toHaveJSProperty("controls", true);
+
+          const attachments = page.getByRole("button", { name: "Attachments", exact: true });
+          const fileInput = page.locator('input[aria-label="Attach files"]');
+          await fileInput.setInputFiles(request.video);
+          const composer = page.locator(".agent-composer");
+          await expect(composer.locator('video[aria-label="clip.webm"]')).toBeVisible();
+          await composer.getByRole("button", { name: "Remove clip.webm" }).click();
+          await page.evaluate(() => {
+            const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            window.mediaTracks = [];
+            navigator.mediaDevices.getUserMedia = async options => {
+              const stream = await open(options);
+              window.mediaTracks.push(...stream.getTracks());
+              return stream;
+            };
+          });
+          const camera = page.getByRole("dialog", { name: "Camera", exact: true });
+          await attachments.click();
+          await page.getByRole("button", { name: "Take picture" }).click();
+          await expect.poll(() => camera.locator("video").evaluate(video => video.videoWidth)).toBeGreaterThan(0);
+          await camera.getByRole("button", { name: "Use photo" }).click();
+          await expect(composer.locator('img[alt="camera-photo.png"]')).toBeVisible();
+          await expect.poll(() => page.evaluate(() => window.mediaTracks.every(track => track.readyState === "ended"))).toBe(true);
+          await attachments.click();
+          await page.getByRole("button", { name: "Record video" }).click();
+          await expect.poll(() => camera.locator("video").evaluate(video => video.videoWidth)).toBeGreaterThan(0);
+          await camera.getByRole("button", { name: "Start recording" }).click();
+          await page.waitForTimeout(400); // Give the fake device time to produce an encoded frame.
+          await camera.getByRole("button", { name: "Stop and use video" }).click();
+          await expect(composer.locator("video")).toBeVisible();
+          await expect.poll(() => page.evaluate(() => window.mediaTracks.every(track => track.readyState === "ended"))).toBe(true);
+
+          let submitted;
+          await page.route("**/api/docs/workspace/agent", route => {
+            submitted = route.request().postDataJSON();
+            return route.fulfill({ status: 400, json: { error: "Owned fixture refused the send." } });
+          }, { times: 1 });
+          await composer.getByRole("button", { name: "Send", exact: true }).click();
+          await expect(page.getByRole("alert").filter({ hasText: "Owned fixture refused" })).toBeVisible();
+          expect(submitted.context.attachments.map(item => item.media_type.split("/")[0])).toEqual(["image", "video"]);
+          expect(submitted.context.attachments.every(item => item.data.length > 20)).toBe(true);
+          await expect(composer.locator("img")).toBeVisible();
+          await expect(composer.locator("video")).toBeVisible();
           break;
         }
         case "browser-surface":

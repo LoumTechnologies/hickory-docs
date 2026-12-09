@@ -533,6 +533,8 @@ const desktopSource = typeof window === "undefined" ? undefined : (() => {
   return host.hickoryQtSource ?? host.hickoryWinFormsSource;
 })();
 
+import { WorkspaceMediaEmbeds } from "../components/AgentMedia";
+
 function DesktopSourcePane(props: WorkspaceDocumentProps) {
   const { buffer, current } = props;
   const language = useSimpleLanguage(buffer);
@@ -995,6 +997,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       </div>
       {overview ? <Minimap buffer={buffer} desktop={overview} /> : <div className="minimap" aria-hidden="true" />}
     </div>
+    <WorkspaceMediaEmbeds buffer={buffer} />
     {state === "conflict" && <div role="status">The workspace source changed. Copy any unsaved text from this editor before reopening the file.</div>}
   </div>;
 }
@@ -3591,6 +3594,7 @@ function RustDocumentBody({ buffer, host, active, openingText }: {
       </div>
       {!buffer.transient && (active ? <Minimap buffer={buffer} rust={active} /> : <div className="minimap" aria-hidden="true" />)}
     </div>
+    <WorkspaceMediaEmbeds buffer={buffer} />
     {!!findRequest && active && <RustFind buffer={buffer} pane={active} focusRequest={findRequest} close={() => {
       setFindRequest(0);
       focusSourceEditor(buffer);

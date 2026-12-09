@@ -65,6 +65,9 @@ that the returned preimage still hashes to the inspected manifest.
 The solution report witness exercises the Apple source-jump gate with a
 completed report, changed bytes, absent evidence and invalid UTF-16 columns.
 
+Separate media from link navigation in the native parser so inline code stays
+readable as source and never causes a media load.
+
 <ui:copy id="simple-7d7b2a4b09-0">
 // Contract: .hickory-source/frontends/contract.md
 import XCTest
@@ -1291,6 +1294,14 @@ final class ParityTests: XCTestCase {
         XCTAssertNil(simpleBackspaceRange("\t", at: 1))
     }
     #if os(macOS)
+    // Contract: .hickory-source/guarantees/agent/the-agent-pane-is-a-live-document/contract.md
+    func testMediaEmbedsStayOutsideNavigationAndCode() {
+        let source = "# Media\n\n![Picture](photo.png)\n![Clip](clip.mp4)\n`![Code](hidden.png)`\n\n[File](code.md)\n"
+        let markup = computeInlineMarkup(source, path: "notes/media.md")
+        XCTAssertEqual(markup.media.map(\.href), ["photo.png", "clip.mp4"])
+        XCTAssertEqual(markup.links.map(\.href), ["code.md"])
+    }
+
     @MainActor func testLocalMarkdownLinkShortcutRequiresCurrentSourceAndCaret() throws {
         let source = "😀 [Open source](../../code.kt) next\n@../first.md\n@include \"../my plan.md\"\n```md\n@literal.md\n```"
         let file = FileNode(name: "audit.md", path: "docs/literate/audit.md", dir: false)

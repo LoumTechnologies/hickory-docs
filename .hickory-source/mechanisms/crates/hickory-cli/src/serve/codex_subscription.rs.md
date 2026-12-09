@@ -702,6 +702,7 @@ mod tests {
     #[test]
     fn subscription_totals_never_apply_an_api_price_even_for_a_priced_model() {
         let turn = super::super::agent::TurnRecord {
+            attachments: Vec::new(),
             title: None,
             backend: "python".into(),
             id: "fixture".into(),

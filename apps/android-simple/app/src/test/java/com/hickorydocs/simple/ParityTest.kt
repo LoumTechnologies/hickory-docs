@@ -1659,6 +1659,14 @@ class ParityTest {
         assertEquals("# Audit draft", origin.text)
     }
 
+    // Contract: .hickory-source/guarantees/agent/the-agent-pane-is-a-live-document/contract.md
+    @Test fun mediaEmbedsStayOutsideNavigationAndCode() {
+        val source = "# Media\n\n![Picture](photo.png)\n![Clip](clip.mp4)\n`![Code](hidden.png)`\n\n[File](code.md)\n"
+        val markup = computeInlineMarkup(source, "notes/media.md")
+        assertEquals(listOf("photo.png", "clip.mp4"), markup.media.map { it.href })
+        assertEquals(listOf("code.md"), markup.links.map { it.href })
+    }
+
     @org.junit.Test fun localMarkdownLinkCaretRequiresCurrentSource() {
         val source = "😀 [Open source](../../code.kt) next\n@../first.md\n@include \"../my plan.md\"\n`[literal](ignored.kt)`\n```md\n@include ignored.md\n```"
         val snapshot = computeInlineMarkup(source, "docs/literate/audit.md")

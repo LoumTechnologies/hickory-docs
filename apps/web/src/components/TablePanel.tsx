@@ -1693,7 +1693,7 @@ export function TablePanel({
  * answered "here is the whole cell instead" would be taking the clipboard off
  * the person using it.
  */
-function inAField(event: React.ClipboardEvent): boolean {
+function inAField(event: Pick<React.SyntheticEvent, "target">): boolean {
   const target = event.target as HTMLElement | null;
   return target?.closest?.("input, textarea") != null;
 }

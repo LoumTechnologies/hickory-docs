@@ -66,24 +66,66 @@ pub struct ChatAttachment {
     pub media_type: String,
     pub data: String,
 }
+const SMALL_ATTACHMENT_BASE64: usize = 512 * 1024;
+const VIDEO_ATTACHMENT_BASE64: usize = (8 * 1024 * 1024 + 2) / 3 * 4;
+
 impl ChatAttachment {
+    pub fn video_type(&self) -> Option<&'static str> {
+        match self.media_type.as_str() {
+            "video/mp4" => Some("video/mp4"),
+            "video/quicktime" => Some("video/quicktime"),
+            "video/webm" => Some("video/webm"),
+            "video/ogg" => Some("video/ogg"),
+            _ => None,
+        }
+    }
+
+    pub fn preview_type(&self) -> Option<&'static str> {
+        if self.media_type == "image/png" { Some("image/png") } else { self.video_type() }
+    }
+
+    pub fn validate_all(files: &[Self]) -> anyhow::Result<()> {
+        let (mut ordinary, mut video) = (0, 0);
+        anyhow::ensure!(files.len() <= 8, "Attach at most eight files. Remove a file and retry.");
+        for file in files {
+            if file.video_type().is_some() { video += file.data.len(); } else { ordinary += file.data.len(); }
+        }
+        anyhow::ensure!(ordinary <= SMALL_ATTACHMENT_BASE64 && video <= VIDEO_ATTACHMENT_BASE64,
+            "Attachments exceed 384 KiB for files or 8 MiB for videos. Remove files or choose a shorter clip.");
+        for file in files {
+            file.bytes().map_err(|e| anyhow::anyhow!("Cannot attach {}: {e}", file.name))?;
+        }
+        Ok(())
+    }
+
     pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
         use base64::Engine;
         anyhow::ensure!(
             self.name.len() <= 255 && !self.name.is_empty(),
             "Attachment needs a name of at most 255 bytes. Rename the file and retry."
         );
-        anyhow::ensure!(
-            self.data.len() <= 524288,
-            "Attachment is too large. Choose a smaller file."
-        );
+        let video = self.video_type();
+        anyhow::ensure!(!self.media_type.starts_with("video/") || video.is_some(),
+            "Use an MP4, MOV, WebM or Ogg video.");
+        let (encoded, decoded) = if video.is_some() { (VIDEO_ATTACHMENT_BASE64, 8 * 1024 * 1024) }
+            else { (SMALL_ATTACHMENT_BASE64, 384 * 1024) };
+        anyhow::ensure!(self.data.len() <= encoded, "Attachment is too large. Choose a smaller file.");
         let bytes = base64::engine::general_purpose::STANDARD.decode(&self.data)?;
         anyhow::ensure!(
-            bytes.len() <= 393216,
+            bytes.len() <= decoded,
             "Attachment is too large. Choose a smaller file."
         );
         if self.media_type.starts_with("image/") {
             super::ui_images::decode(&self.media_type, &self.data)?;
+        }
+        if let Some(mime) = video {
+            let valid = match mime {
+                "video/mp4" | "video/quicktime" => bytes.get(4..8) == Some(b"ftyp"),
+                "video/webm" => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+                "video/ogg" => bytes.starts_with(b"OggS"),
+                _ => false,
+            };
+            anyhow::ensure!(valid, "The bytes do not match the video container. Choose the original video file.");
         }
         Ok(bytes)
     }
@@ -246,6 +288,9 @@ pub fn model_projection(mut context: serde_json::Value) -> serde_json::Value {
 <a id="f-792dad4f8311-tests"></a>
 ### `tests`
 
+A clip can use the video budget only when its declared format matches the
+container header. A vocabulary change alone cannot upgrade an ordinary file.
+
 <storycode:copy id="f-792dad4f8311-tests">
 #[cfg(test)]
 mod tests {
@@ -281,6 +326,24 @@ mod tests {
         file.data = "A".repeat(524289);
         assert!(file.bytes().is_err());
     }
+    #[test]
+    fn attachment_media_has_its_own_budget_and_refuses_the_wrong_container() {
+        use super::ChatAttachment;
+        use base64::Engine;
+        let mut video = b"\0\0\0\x18ftypmp42".to_vec();
+        video.resize(2 * 1024 * 1024, 0);
+        let mut file = ChatAttachment {
+            name: "clip.mp4".into(),
+            media_type: "video/mp4".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(&video),
+        };
+        assert!(ChatAttachment::validate_all(std::slice::from_ref(&file)).is_ok());
+        file.media_type = "video/webm".into();
+        assert!(file.bytes().is_err());
+        file.media_type = "application/octet-stream".into();
+        assert!(file.bytes().is_err());
+    }
+
     // Guarantee: docs/guarantees/agent/expanded-reading-projection.md
     #[test]
     fn projection_keeps_edit_buffers_out_of_model_description() {

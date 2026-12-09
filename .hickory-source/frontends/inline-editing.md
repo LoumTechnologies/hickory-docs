@@ -254,7 +254,7 @@ extension InlineSnapshot {
     }
 }
 
-struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var prosePrefixes: [Int: Int] = [:]; var syntaxCache = InlineSyntaxCache() }
+struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var media: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var prosePrefixes: [Int: Int] = [:]; var syntaxCache = InlineSyntaxCache() }
 
 let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] != "0"
 // Tables are presentation ranges over the original source, never replacement text.
@@ -898,7 +898,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
     let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
     let include = try! NSRegularExpression(pattern: #"^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$"#)
-    let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
+    let links = try! NSRegularExpression(pattern: #"(?<![!\\])(!?)\[([^\]\n]*)\]\(([^\s()]+)\)"#)
     let styles = [
         ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
         ("strong-em", UInt8(ascii: "*"), #"(?<!\*)\*{3}[^*\n]+\*{3}(?!\*)"#),
@@ -1085,12 +1085,16 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         }
         let linkMatches = bytes.containsMarkupByte(UInt8(ascii: "[")) ? links.matches(in: row, range: all) : []
         for match in linkMatches where !codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
-            let label = match.range(at: 1), href = ns.substring(with: match.range(at: 2))
-            guard workspaceLinkTarget(href, relativeTo: path) != nil else { continue }
+            let label = match.range(at: 2), href = ns.substring(with: match.range(at: 3))
             let range = NSRange(location: offset + label.location, length: label.length)
             let syntax = NSRange(location: offset + match.range.location, length: match.range.length)
-            result.links.append(InlineLink(range: range, sourceRange: syntax, href: href))
-            result.marks.append(InlineMark(kind: "link", range: range))
+            let link = InlineLink(range: range, sourceRange: syntax, href: href)
+            if match.range(at: 1).length > 0 {
+                result.media.append(link)
+            } else if label.length > 0, workspaceLinkTarget(href, relativeTo: path) != nil {
+                result.links.append(link)
+                result.marks.append(InlineMark(kind: "link", range: range))
+            }
         }
         let isSeparator = bytes.containsMarkupByte(UInt8(ascii: "|")) && separator.firstMatch(in: row, range: all) != nil
         let nextSeparator = line + 1 < rows.count && rows[line + 1].utf8.containsMarkupByte(UInt8(ascii: "|"))
@@ -1203,7 +1207,8 @@ fun InlineSnapshot.renderedBlockLines(caret: Int?): List<MarkdownBlockLine> {
 }
 
 data class InlineSnapshot(val source: String, val lineStarts: List<Int> = listOf(0), val marks: List<InlineMark> = emptyList(), val cells: List<InlineCell> = emptyList(), val equations: List<InlineEquation> = emptyList(), val debug: InlineDebugContext = InlineDebugContext(), val diagrams: List<InlineDiagram> = emptyList(), val gridOverrides: List<InlineTable> = emptyList(), val links: List<InlineLink> = emptyList(),
-    val blockLines: List<MarkdownBlockLine> = emptyList(), val proseBreaks: List<Int> = emptyList())
+    val blockLines: List<MarkdownBlockLine> = emptyList(), val proseBreaks: List<Int> = emptyList(),
+    val media: List<InlineLink> = emptyList())
 // Keep source offsets authoritative while the field displays a grid-sized placeholder.
 data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCell>>, val visibleRows: Int? = null) {
     val displayRows: Int get() = visibleRows ?: maxOf(22, minOf(32, rows.size * 2 + 10))
@@ -1652,8 +1657,9 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     if (path.substringAfterLast('.', "").lowercase() !in listOf("md", "markdown") || source.length > 200_000) return InlineSnapshot(source, lineStarts = starts, debug = debug)
     val rows = source.split('\n'); val marks = mutableListOf<InlineMark>(); val cells = mutableListOf<InlineCell>(); val equations = mutableListOf<InlineEquation>()
     val links = mutableListOf<InlineLink>()
+    val media = mutableListOf<InlineLink>()
     val includePattern = Regex("""^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$""")
-    val linkPattern = Regex("""(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)""")
+    val linkPattern = Regex("""(?<![!\\])(!?)\[([^\]\n]*)\]\(([^\s()]+)\)""")
     val separator = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$")
     val heading = Regex("^(#{1,6})\\s+")
     val styles = listOf("code" to Regex("`[^`\\n]+`"), "strong" to Regex("\\*\\*[^*\\n]+\\*\\*"), "em" to Regex("(?<!\\*)\\*[^*\\n]+\\*(?!\\*)"), "math" to Regex("(?<!\\\\)\\$([^$\\n]+)\\$"))
@@ -1782,12 +1788,16 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
         }
         for (match in linkPattern.findAll(row)) {
             if (codeRanges.any { match.range.first <= it.last && match.range.last >= it.first }) continue
-            val href = match.groupValues[2]
-            if (workspaceLinkTarget(href, path) == null) continue
-            val label = match.groups[1]!!.range
-            links.add(InlineLink(start + label.first, start + label.last + 1, href,
-                start + match.range.first, start + match.range.last + 1))
-            marks.add(InlineMark("link", start + label.first, start + label.last + 1))
+            val href = match.groupValues[3]
+            val label = match.groups[2]!!.range
+            val span = InlineLink(start + label.first, start + label.last + 1, href,
+                start + match.range.first, start + match.range.last + 1)
+            if (match.groupValues[1].isNotEmpty()) {
+                media.add(span)
+            } else if (!label.isEmpty() && workspaceLinkTarget(href, path) != null) {
+                links.add(span)
+                marks.add(InlineMark("link", span.from, span.to))
+            }
         }
         val isSeparator = separator.matches(row); val nextSeparator = rows.getOrNull(line + 1)?.let { separator.matches(it) } == true
         if (nextSeparator || table && row.contains('|')) { table = true; if (!isSeparator) cells.addAll(inlineCells(row, line, start)) } else if (!isSeparator) table = false
@@ -1809,7 +1819,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val patchMarks = debug.code.flatMap { (line, target) ->
         if (rows.getOrNull(line)?.startsWith('+') == true) inlineSyntaxMarks(rows[line].drop(1), target).map { it.copy(from = it.from + starts[line] + 1, to = it.to + starts[line] + 1) } else emptyList()
     }
-    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines, proseBreaks = proseBreaks)
+    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines, proseBreaks = proseBreaks, media = media)
 }
 
 fun inlineTableAttribute(name: String, table: InlineTable, source: String): String? {
@@ -2610,6 +2620,9 @@ In the published Simple Browser reader, the host supplies a URL resolver. Its
 links navigate in the browser. Live editors still resolve links against the
 workspace, with the same source-position checks.
 
+Messages have no workspace directory of their own. Their media destinations
+resolve from the open workspace root, while file embeds resolve from the note.
+
 <ui:copy id="simple-inline-browser-owners">
 import { Component, useEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
@@ -2688,6 +2701,10 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
 }
 `}</style>{children}</>, root);
 }
+function recordedMessagePath(buffer: Buffer): string | null {
+  return buffer.transient && buffer.file.path.startsWith("conversation/") ? null : buffer.file.path;
+}
+
 function RichOwner({ buffer, view, keepPatchSource, browserLink }: {
   buffer: Buffer; view: EditorView; keepPatchSource: boolean; browserLink?: BrowserLink;
 }) {
@@ -2712,11 +2729,12 @@ function RichOwner({ buffer, view, keepPatchSource, browserLink }: {
         EditorView.updateListener.of(update => { if (update.transactions.length) queueMicrotask(() => { if (!disposed) setSlots(registry.list()); }); }),
         libs.math.renderedMath(state => simpleMathSpans(libs, state)),
         browserLink ? libs.publicLinks.publishedProseLinks(browserLink) : libs.links.mdLinks({
-          docPath: () => buffer.file.path,
+          docPath: () => recordedMessagePath(buffer),
+          images: true,
           skip: state => [...libs.hick.verbatimRanges(libs.prose.structureOf(state).blocks),
             ...libs.markdown.fencedCodeRanges(state.doc.toString())].sort(([a], [b]) => a - b),
           onFollow: href => {
-            const target = workspaceLinkTarget(href, buffer.file.path);
+            const target = workspaceLinkTarget(href, recordedMessagePath(buffer) ?? "");
             if (!target || !view.dom.isConnected) return { status: "unavailable", reason: "Choose a link to a file in this workspace." };
             openFileLink(target.path, target.line);
             return { status: "completed", value: { navigation_requested: true } };

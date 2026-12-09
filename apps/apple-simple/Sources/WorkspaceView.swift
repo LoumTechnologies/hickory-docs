@@ -829,6 +829,9 @@ struct PaneView: View {
                 return workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceRootAddress, root)
                     && exactUTF8(workspace.sourceWorkspaceID, id)
             }).id(ObjectIdentifier(session)).onAppear{workspace.configureAgentContext()}
+        } else if let tab, let path = NativeTabIdentity(address: tab).sourcePath,
+                  let type = nativeMediaKind(path) {
+            NativeMediaPreview(url: workspace.engine?.mediaURL(path), name: path, video: type.hasPrefix("video/")).id(path)
         } else if let tab, let buffer = workspace.bufferForTab(tab) {
             let session = workspace.engine?.session
             let origin = workspace.engine?.origin
@@ -839,6 +842,7 @@ struct PaneView: View {
                     workspace.showUtility(.terminal)
                 }, buffer: buffer, debugger: workspace.debugger, buildWorkspace: workspace)
                     .modifier(GitEditorComparisonTask(buffer: buffer)).id(buffer.id)
+                NativeEmbeddedMedia(buffer: buffer, engine: workspace.engine)
                 if !buffer.error.isEmpty { Text(buffer.error).font(.caption).foregroundStyle(.red).padding(6).textSelection(.enabled) }
                 PaneStatusBar {
                     Text(editorPosition(buffer))

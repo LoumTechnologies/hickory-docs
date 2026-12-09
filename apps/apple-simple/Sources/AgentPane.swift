@@ -96,6 +96,18 @@ struct NativePendingAgentReview: Decodable, Identifiable {
 }
 
 @MainActor @Observable final class AgentSession {
+    var attachments: [NativeMediaAttachment] = []
+    var preparingMedia = false
+    func attach(_ file: NativeMediaAttachment) {
+        let next = attachments + [file]
+        let small = next.filter { !$0.video }.reduce(0) { $0 + ($1.bytes.count + 2) / 3 * 4 }
+        let video = next.filter(\.video).reduce(0) { $0 + ($1.bytes.count + 2) / 3 * 4 }
+        guard next.count <= 8, small <= 524288, video <= 11184812 else {
+            error = "Use at most eight files, 384 KiB for photos and 8 MiB for videos. Remove a file and retry."; return
+        }
+        attachments = next; error = ""
+    }
+
     private static let pythonPath = "/api/docs/workspace/agent/python"
     private struct ReviewState: Decodable {
         struct Edits: Decodable { let captureRequest: String?; let changes: [NativePendingAgentReview] }
@@ -149,7 +161,7 @@ struct NativePendingAgentReview: Decodable, Identifiable {
     func select(_ id: String?, fork: Bool? = nil) {
         guard !running else { return }
         guard fork == nil || messageForks else { return }
-        guard prompt.isEmpty else { error = "Send or clear your current draft before switching conversations."; return }
+        guard prompt.isEmpty, attachments.isEmpty, !preparingMedia else { error = "Send or clear your current draft before switching conversations."; return }
         selection = Selection(id: id, userFork: fork)
         error = ""
     }
@@ -972,6 +984,26 @@ struct AgentPane: View {
         let epoch: UUID?
     }
     private enum ConversationAnchor: Hashable { case latest }
+    @State private var cameraMode: NativeCameraMode?
+    @State private var importingMedia = false
+    @State private var mediaLease = UUID()
+
+    private var canAttach: Bool { engine != nil && !session.running && !session.preparingMedia && session.branchEdit?.user != false }
+
+    private func attachExisting(_ result: Result<URL, Error>) {
+        guard canAttach, workspaceCurrent() else { return }
+        let lease = mediaLease, tip = session.tip
+        session.preparingMedia = true
+        Task {
+            defer { session.preparingMedia = false }
+            do {
+                let file = try await NativeMediaAttachment.read(result.get())
+                if mediaLease == lease, session.tip == tip, workspaceCurrent() { session.attach(file) }
+            } catch {
+                if mediaLease == lease, session.tip == tip, workspaceCurrent() { session.error = error.localizedDescription }
+            }
+        }
+    }
     #if os(iOS)
     @State private var recordedInspection: NativeDebugInspector?
     #endif
@@ -993,6 +1025,10 @@ struct AgentPane: View {
 
                             }
                             message(session.document("\(turn.id)-user", turn.prompt), turn: turn.id, side: .user).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 12)).padding(.leading, 24)
+                            ForEach(turn.attachments ?? []) { item in
+                                NativeMediaPreview(url: engine?.attachmentURL(turn.id, item.index), name: item.name,
+                                                   video: item.media_type.hasPrefix("video/")).frame(height: 160)
+                            }
                             branchAction(turn, user: true)
                             if !row.userOnly {
                             let activity = session.activity[turn.id]
@@ -1077,7 +1113,31 @@ struct AgentPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let edit = session.branchEdit { Text("Edit \(edit.user ? "user" : "assistant") message · The original stays unchanged.").font(.caption) }
                 composer
+                if !session.attachments.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(session.attachments) { file in
+                                VStack {
+                                    NativeMediaPreview(url: nil, name: file.name, video: file.video, draft: file)
+                                        .frame(width: 140, height: 94)
+                                    Button("Remove \(file.name)", systemImage: "xmark") {
+                                        session.attachments.removeAll { $0.id == file.id }
+                                    }.labelStyle(.iconOnly).disabled(!canAttach)
+                                }
+                            }
+                        }
+                    }
+                }
+                if session.preparingMedia { ProgressView("Preparing attachment…").controlSize(.small) }
                 HStack {
+                    if session.branchEdit?.user != false {
+                        Menu {
+                            Button("Attach media…") { importingMedia = true }
+                            Button("Take picture") { cameraMode = .photo }
+                            Button("Record video") { cameraMode = .video }
+                        } label: { Label("Attachments", systemImage: "paperclip").labelStyle(.iconOnly) }
+                        .disabled(!canAttach)
+                    }
                     Spacer()
                     if session.canStop {
                         Button { Task { await session.stop(engine) } } label: {
@@ -1169,7 +1229,10 @@ struct AgentPane: View {
         if engine == nil { return "Connect to a workspace server first." }
         if !session.historyLoaded { return "Wait for conversation history to load." }
         if session.sending || session.branchEdit?.user != false && session.running { return "Wait for the current agent turn to finish." }
-        if session.branchEdit?.user != false && session.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a message first." }
+        if session.preparingMedia { return "Wait for the attachment to finish preparing." }
+        if session.branchEdit?.user != false && session.attachments.isEmpty && session.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Enter a message or attach a file."
+        }
         return nil
     }
     private var presentRecordedInspection: ((NativeDebugInspector) -> Void)? {
@@ -1215,7 +1278,16 @@ struct AgentPane: View {
             }
             .onAppear { updateDraftLanguage(languageScope) }
             .onChange(of: languageScope) { _, scope in updateDraftLanguage(scope) }
+            .fileImporter(isPresented: $importingMedia, allowedContentTypes: [.image, .movie], onCompletion: attachExisting)
+            .sheet(item: $cameraMode) { mode in
+                let lease = mediaLease, tip = session.tip
+                NativeCameraSheet(mode: mode) { file in
+                    if mediaLease == lease, session.tip == tip, workspaceCurrent(), canAttach { session.attach(file) }
+                }
+            }
             .onDisappear {
+                mediaLease = UUID()
+                cameraMode = nil
                 debugger?.retireAgentDraft(buffer)
                 updateDraftLanguage(nil)
             }
@@ -1226,12 +1298,15 @@ struct AgentPane: View {
             guard let session, let buffer, workspaceCurrent() else { return false }
             return session.owns(buffer, turn: turn, side: side)
         }
-        return LanguageEditor(buffer: buffer, debugger: debugger, recordedDebug: source, recordedRunEngine: engine, recordedPatchReview: reviewPatch.map { review in
+        return VStack(alignment: .leading, spacing: 4) {
+        LanguageEditor(buffer: buffer, debugger: debugger, recordedDebug: source, recordedRunEngine: engine, recordedPatchReview: reviewPatch.map { review in
             { line in review(buffer, source, line) }
         }, presentRecordedInspection: presentRecordedInspection).id(buffer.id)
             .frame(height: min(420, max(100, CGFloat(buffer.text.components(separatedBy: "\n").count) * 22 + 36)))
             .accessibilityElement(children: .contain)
             .accessibilityLabel(side == .user ? "Recorded user message" : "Recorded assistant message")
+        NativeEmbeddedMedia(buffer: buffer, engine: engine, isMessage: true)
+        }
     }
     private func send(goalAssigned: Bool = false) async {
         guard let engine, workspaceCurrent(), sendDisabled == nil,
@@ -1249,7 +1324,8 @@ struct AgentPane: View {
             } catch { if workspaceCurrent() { session.error = error.localizedDescription + " Your edited answer is retained. Refresh history before retrying." } }
             return
         }
-        let submitted = session.prompt
+        let draft = session.prompt, attachments = session.attachments
+        let submitted = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Please inspect the attached files." : draft
         let parent = session.tip, fork = session.selection?.userFork
         if let backend = session.turns.first(where: { $0.id == parent })?.backend, backend != "python" {
             session.error = "This conversation uses a different agent. Start a new conversation to send with Hickory Python."
@@ -1263,15 +1339,21 @@ struct AgentPane: View {
         session.sending = true; session.error = ""; session.mutation += 1
         defer { if workspaceCurrent() { session.replayEarlyEvents(for: ""); session.sending = false; session.mutation += 1 } }
         do {
-            let context = try session.liveAgentContext()
+            var context = try session.liveAgentContext()
+            if !attachments.isEmpty {
+                if context == nil { context = ["buffers": []] }
+                context?["attachments"] = attachments.map(\.wire)
+            }
             let started = try await engine.send(submitted, parent: parent, provider: session.provider, model: session.model, effort: session.effort, context: context, fork: fork, goalAssigned: goalAssigned)
             guard workspaceCurrent() else { return }
             session.liveTurn = context == nil ? nil : started.session_id
             session.conversationKey = fork == nil ? session.conversationKey ?? session.turns.first(where: { $0.id == parent })?.session : nil
             session.selection = .init(id: started.session_id); session.openedTip = started.session_id; session.branchEdit = nil
-            session.turns.append(AgentTurn(id: started.session_id, prompt: submitted, status: "running", parent_id: parent, parent_is_user: fork))
+            session.turns.append(AgentTurn(id: started.session_id, prompt: submitted, status: "running", parent_id: parent, parent_is_user: fork,
+                attachments: attachments.enumerated().map { NativeAgentMedia(name: $0.element.name, media_type: $0.element.type, index: $0.offset) }))
+            session.attachments = []
             session.replayEarlyEvents(for: started.session_id)
-            if session.draft.sourceEditIdentity == submittedDraft && exactUTF8(session.prompt, submitted)
+            if session.draft.sourceEditIdentity == submittedDraft && exactUTF8(session.prompt, draft)
                 && session.draft.sourceEditorState?()?.composing != true {
                 session.prompt = ""
                 #if os(iOS)

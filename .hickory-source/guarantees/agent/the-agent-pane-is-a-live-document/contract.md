@@ -75,34 +75,35 @@ agent is introduced. Focused lifecycle tests and a browser transport fixture che
 insertion, undo, explicit Send and cleanup with deterministic recognition events;
 physical microphone and recognition-quality acceptance remain manual.
 
-For Hickory Python, the response accepts selected files, clipboard files/images
-and dropped files. Attachments are removable before Send, image thumbnails allow
-inspection, and an attachment-only message can be sent. Preparation must finish
-before sending; a failed request retains the selection for retry. Selected images
-are converted to PNG at a bounded resolution. Each message accepts at most eight
-files and 384 KiB of total decoded attachment bytes (512 KiB base64); image
-preparation targets at most 128 KiB per image. Oversized selections explain how to
-retry with fewer or smaller files.
+The attachment button in an Agent response offers file selection, **Take picture**
+and **Record video** on Browser, Linux, Windows, macOS, iOS and Android. Browser
+and desktop also accept files from the clipboard and drag and drop. Captures
+stay in the composer until Send, where they can be viewed, played or removed.
+An attachment-only message is valid. A rejected request retains the attachments
+for retry. Cancel or leave the capture surface to release its camera.
 
-**Take picture** requests camera access only after a click, shows a floating
-preview and captures a photo after **Use photo**. Cancel, capture and unmount stop
-the camera tracks; obsolete capture replies cannot attach to another document.
-Camera availability and permission failures offer attaching an existing photo.
+Each message accepts up to eight attachments, with 384 KiB for photos and other
+small files and 8 MiB for video. Photos are prepared as PNG. A camera recording
+is limited to a short clip. An accepted user message keeps its media with the
+recorded turn. History refreshes carry names and media types, and playback reads
+the bytes separately. The agent receives images through the existing artifact
+path when its provider supports vision. It receives video metadata. Users can
+play clips using the controls in the conversation.
 
-The host validates bytes independently before starting a turn. Image bytes enter
-the existing immutable artifact/reference path; UTF-8 files enter labeled user
-context. Other binary files retain their bytes as labeled base64; this does not
-promise PDF/Office extraction or archive execution. Attachments currently require
-Hickory Python; a selected model/provider must support images to see a photo.
-The subscription Codex/Grok adapters still explicitly refuse image context.
-Unsent selections are in memory; the accepted turn records its supplied context.
+Use `![Description](path/to/file)` to embed a picture or video in Markdown
+or a draft or recorded Agent message. Relative file references resolve from
+the containing folder, or from the workspace root for a message. Open supported
+media directly from Files to use the same workspace pane. Supported video
+containers are MP4, MOV, WebM and Ogg. Playback depends on the host’s codecs.
+Workspace reads stay inside the open folder and honor byte ranges for seeking.
 
-Focused evidence: the attachment component witness checks exact clipboard bytes,
-removal and retention on failure; host unit and real HTTP witnesses reject forged
-PNG, invalid encoding, oversized names and oversized payloads. The confined-worker
-browser flow exercises file selection, clipboard paste, synthetic camera capture
-and the accepted turn. Synthetic camera coverage does not certify physical devices
-or model vision quality. Broad regressions remain a separate maintainer check.
+Run `python3 scripts/test-simple-browser.py --media-only` with the built
+`engine_client` example and FFmpeg. Its Chromium camera is synthetic. The
+witness opens and embeds real files, plays media from a reconstructed recording,
+checks exact range responses and invalid container refusal, and retains both
+captured files after a failed send. `ChatAttachment::validate_all` has a focused
+budget and format witness. Device permissions, physical cameras and hardware
+codec coverage require platform acceptance.
 
 Requirement decision: this card-based conversation supersedes the historical
 single-buffer wording below. Original captures remain history. Focused component

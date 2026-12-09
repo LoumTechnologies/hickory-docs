@@ -85,7 +85,9 @@ use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::header;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, StatusCode, header};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -196,56 +198,93 @@ pub struct AssetQuery {
 <a id="f-a83dd2c67bbf-get_asset"></a>
 ### `get_asset`
 
-`GET /api/asset?path=…` — the image's bytes, so the editor can show it.
-A route rather than a `data:` URL in the decoration: the picture is a file
-on disk that the note points at, and reading it through the same path the
-woven markdown would is what makes "the editor shows what the markdown
-says" true rather than approximately true. Images only — this is a
-viewer's read, not a way to exfiltrate arbitrary bytes over a route with
-no other checks on it.
+An inline image or video and a media tab read the same workspace path. The
+file handle is confined before bytes are streamed. Respond to byte ranges so a
+video player can seek without reading the whole clip, and sandbox direct SVG
+navigation because a workspace SVG can contain executable markup.
 
 <storycode:copy id="f-a83dd2c67bbf-get_asset">
-/// `GET /api/asset?path=…` — the image's bytes, so the editor can show it.
+/// `GET /api/asset?path=…` — workspace media for inline and standalone playback.
 ///
-/// A route rather than a `data:` URL in the decoration: the picture is a file
-/// on disk that the note points at, and reading it through the same path the
-/// woven markdown would is what makes "the editor shows what the markdown
-/// says" true rather than approximately true. Images only — this is a
-/// viewer's read, not a way to exfiltrate arbitrary bytes over a route with
-/// no other checks on it.
+/// Use the same confined workspace path for complete reads and seeks.
 pub async fn get_asset(
     State(state): State<LocalState>,
     Query(q): Query<AssetQuery>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let root = state.index.root().to_path_buf();
-    let rel = q.path.trim();
-    let ext = rel
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(ApiError::unprocessable(format!(
-            "{rel} is not an image. This route serves only {} — use \
-             GET /api/file for text.",
-            IMAGE_EXTENSIONS.join(", ")
-        )));
+    let root = state.index.root();
+    let rel = &q.path;
+    let mime = rel.rsplit_once('.').map(|(_, ext)| mime_of(&ext.to_ascii_lowercase()))
+        .filter(|mime| *mime != "application/octet-stream")
+        .ok_or_else(|| ApiError::unprocessable(format!("{rel} has no supported media extension. Open an image or video file.")))?;
+    let path = safe_existing(root, rel)?;
+    let canonical_relative = path.strip_prefix(root).ok().and_then(FsPath::to_str)
+        .ok_or_else(|| ApiError::forbidden("Media moved outside this workspace. Choose its current location."))?;
+    super::resource_changes::validate_path(canonical_relative).map_err(ApiError::forbidden)?;
+    let file = super::plain_file::open_startup_file(root, canonical_relative, &path)
+        .map_err(|e| ApiError::not_found(format!("Cannot open {rel}: {e}. Check the file and try again.")))?;
+    let metadata = file.metadata().map_err(|e| ApiError::internal(e.to_string()))?;
+    if !metadata.is_file() {
+        return Err(ApiError::unprocessable("Choose an ordinary media file."));
     }
-    let path = safe_existing(&root, rel)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ApiError::internal(format!("could not read {rel}: {e}")))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime_of(&ext)),
-            // The bytes at a path can change when the file is replaced, and
-            // the window is the only client — a revalidation each time costs
-            // nothing on loopback and is never wrong.
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        bytes,
-    )
-        .into_response())
+    let length = metadata.len();
+    let mut file = tokio::fs::File::from_std(file);
+    media_response(mime, length, &headers, |start, count| async move {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let body = futures::stream::try_unfold(file.take(count), |mut file| async move {
+            let mut chunk = vec![0; 64 * 1024];
+            let read = file.read(&mut chunk).await?;
+            chunk.truncate(read);
+            Ok::<_, std::io::Error>((read != 0).then(|| (Bytes::from(chunk), file)))
+        });
+        Ok(Body::from_stream(body))
+    }).await
 }
 
+pub(super) async fn media_response<F, Fut>(mime: &str, length: u64, headers: &HeaderMap, body: F) -> ApiResult<Response>
+where
+    F: FnOnce(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Body>>,
+{
+    let range = headers.get(header::RANGE);
+    let bounds = range.and_then(|value| value.to_str().ok()).and_then(|value| byte_range(value, length));
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
+        // A top-level SVG load must never execute workspace-authored code.
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let (start, count) = match bounds {
+        Some((start, end)) => {
+            response = response.status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{length}"));
+            (start, end - start + 1)
+        }
+        None if range.is_some() => {
+            return Ok(response.status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{length}"))
+                .body(Body::empty()).expect("static response headers"));
+        }
+        None => (0, length),
+    };
+    let bytes = body(start, count).await
+        .map_err(|e| ApiError::internal(format!("Cannot read media: {e}. Reopen the file and retry.")))?;
+    response.header(header::CONTENT_LENGTH, count)
+        .body(bytes).map_err(|e| ApiError::internal(e.to_string()))
+}
+
+fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
+    let last = length.checked_sub(1)?;
+    let (first, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if first.is_empty() {
+        let suffix = end.parse::<u64>().ok()?.min(length);
+        return (suffix > 0).then_some((length - suffix, last));
+    }
+    let start = first.parse::<u64>().ok()?;
+    let end = if end.is_empty() { last } else { end.parse::<u64>().ok()?.min(last) };
+    (start <= end).then_some((start, end))
+}
 </storycode:copy>
 <a id="f-a83dd2c67bbf-mime_of"></a>
 ### `mime_of`
@@ -268,6 +307,12 @@ fn mime_of(ext: &str) -> &'static str {
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
         _ => "application/octet-stream",
     }
 }
@@ -283,6 +328,7 @@ through a symlink, which only a canonicalized path can catch.
 /// `rel` inside `root`, refusing anything that names its way out — including
 /// through a symlink, which only a canonicalized path can catch.
 fn safe_existing(root: &FsPath, rel: &str) -> Result<PathBuf, ApiError> {
+    super::resource_changes::validate_path(rel).map_err(ApiError::bad_request)?;
     let as_path = FsPath::new(rel);
     if rel.is_empty()
         || as_path.is_absolute()
@@ -297,8 +343,7 @@ fn safe_existing(root: &FsPath, rel: &str) -> Result<PathBuf, ApiError> {
     let joined = root.join(rel);
     if !joined.is_file() {
         return Err(ApiError::not_found(format!(
-            "no image named {rel} in the open folder. If the note was moved \
-             without its assets folder, the picture moved with the folder."
+            "No media file named {rel} in the open folder. Check the reference and refresh Files."
         )));
     }
     let canonical_root = root
@@ -535,6 +580,10 @@ fn relative_to_doc(doc_path: Option<&str>, rel: &str) -> String {
 <a id="f-a83dd2c67bbf-tests"></a>
 ### `tests`
 
+Playback must support an explicit byte window so a seek can read just the
+requested part of a clip. The witness checks closed, suffix and open ranges
+and verifies that a request past the end returns no bytes.
+
 <storycode:copy id="f-a83dd2c67bbf-tests">
 #[cfg(test)]
 mod tests {
@@ -549,6 +598,26 @@ mod tests {
         assert!(safe_existing(dir.path(), "../outside.png").is_err());
         assert!(safe_existing(dir.path(), "assets/missing.png").is_err());
         assert_eq!(mime_of("svg"), "image/svg+xml");
+    }
+
+    // Contract: authoring/an-image-dropped-in-becomes-a-file-and-a-reference
+    #[tokio::test]
+    async fn media_seek_returns_exact_bytes_and_rejects_unsatisfiable_ranges() {
+        for (request, status, content_range, expected) in [
+            ("bytes=2-4", StatusCode::PARTIAL_CONTENT, "bytes 2-4/6", "234"),
+            ("bytes=-2", StatusCode::PARTIAL_CONTENT, "bytes 4-5/6", "45"),
+            ("bytes=5-", StatusCode::PARTIAL_CONTENT, "bytes 5-5/6", "5"),
+            ("bytes=6-", StatusCode::RANGE_NOT_SATISFIABLE, "bytes */6", ""),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RANGE, request.parse().unwrap());
+            let reply = media_response("video/mp4", 6, &headers, |start, size| async move {
+                Ok(Body::from(&"012345"[start as usize..(start+size) as usize]))
+            }).await.unwrap();
+            assert_eq!(reply.status(), status);
+            assert_eq!(reply.headers()[header::CONTENT_RANGE], content_range);
+            assert_eq!(axum::body::to_bytes(reply.into_body(), 6).await.unwrap(), expected);
+        }
     }
 
     #[test]

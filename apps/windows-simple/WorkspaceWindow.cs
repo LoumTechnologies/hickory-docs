@@ -95,14 +95,16 @@ internal sealed class WorkspaceWindow : Form
         {
             request.SavesInProfile = false;
             request.State = CoreWebView2PermissionState.Deny;
-            if (request.PermissionKind != CoreWebView2PermissionKind.ClipboardRead ||
-                !request.IsUserInitiated || !SameOrigin(request.Uri, workspace)) return;
+            var clipboard = request.PermissionKind == CoreWebView2PermissionKind.ClipboardRead;
+            var media = request.PermissionKind is CoreWebView2PermissionKind.Camera or CoreWebView2PermissionKind.Microphone;
+            if ((!clipboard && !media) || !request.IsUserInitiated || !SameOrigin(request.Uri, workspace)) return;
 
             using var deferral = request.GetDeferral();
             await Task.Yield();
             if (!IsDisposed && MessageBox.Show(this,
-                "Allow this workspace to read the clipboard for this editor request?",
-                "Clipboard access", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                clipboard ? "Allow this workspace to read the clipboard for this editor request?"
+                    : $"Allow this workspace to use the {request.PermissionKind.ToString().ToLowerInvariant()} for an Agent attachment?",
+                clipboard ? "Clipboard access" : "Agent attachment access", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                 request.State = CoreWebView2PermissionState.Allow;
         };

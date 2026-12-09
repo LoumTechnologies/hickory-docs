@@ -38,7 +38,8 @@ fun InlineSnapshot.renderedBlockLines(caret: Int?): List<MarkdownBlockLine> {
 }
 
 data class InlineSnapshot(val source: String, val lineStarts: List<Int> = listOf(0), val marks: List<InlineMark> = emptyList(), val cells: List<InlineCell> = emptyList(), val equations: List<InlineEquation> = emptyList(), val debug: InlineDebugContext = InlineDebugContext(), val diagrams: List<InlineDiagram> = emptyList(), val gridOverrides: List<InlineTable> = emptyList(), val links: List<InlineLink> = emptyList(),
-    val blockLines: List<MarkdownBlockLine> = emptyList(), val proseBreaks: List<Int> = emptyList())
+    val blockLines: List<MarkdownBlockLine> = emptyList(), val proseBreaks: List<Int> = emptyList(),
+    val media: List<InlineLink> = emptyList())
 // Keep source offsets authoritative while the field displays a grid-sized placeholder.
 data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCell>>, val visibleRows: Int? = null) {
     val displayRows: Int get() = visibleRows ?: maxOf(22, minOf(32, rows.size * 2 + 10))
@@ -487,8 +488,9 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     if (path.substringAfterLast('.', "").lowercase() !in listOf("md", "markdown") || source.length > 200_000) return InlineSnapshot(source, lineStarts = starts, debug = debug)
     val rows = source.split('\n'); val marks = mutableListOf<InlineMark>(); val cells = mutableListOf<InlineCell>(); val equations = mutableListOf<InlineEquation>()
     val links = mutableListOf<InlineLink>()
+    val media = mutableListOf<InlineLink>()
     val includePattern = Regex("""^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$""")
-    val linkPattern = Regex("""(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)""")
+    val linkPattern = Regex("""(?<![!\\])(!?)\[([^\]\n]*)\]\(([^\s()]+)\)""")
     val separator = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$")
     val heading = Regex("^(#{1,6})\\s+")
     val styles = listOf("code" to Regex("`[^`\\n]+`"), "strong" to Regex("\\*\\*[^*\\n]+\\*\\*"), "em" to Regex("(?<!\\*)\\*[^*\\n]+\\*(?!\\*)"), "math" to Regex("(?<!\\\\)\\$([^$\\n]+)\\$"))
@@ -617,12 +619,16 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
         }
         for (match in linkPattern.findAll(row)) {
             if (codeRanges.any { match.range.first <= it.last && match.range.last >= it.first }) continue
-            val href = match.groupValues[2]
-            if (workspaceLinkTarget(href, path) == null) continue
-            val label = match.groups[1]!!.range
-            links.add(InlineLink(start + label.first, start + label.last + 1, href,
-                start + match.range.first, start + match.range.last + 1))
-            marks.add(InlineMark("link", start + label.first, start + label.last + 1))
+            val href = match.groupValues[3]
+            val label = match.groups[2]!!.range
+            val span = InlineLink(start + label.first, start + label.last + 1, href,
+                start + match.range.first, start + match.range.last + 1)
+            if (match.groupValues[1].isNotEmpty()) {
+                media.add(span)
+            } else if (!label.isEmpty() && workspaceLinkTarget(href, path) != null) {
+                links.add(span)
+                marks.add(InlineMark("link", span.from, span.to))
+            }
         }
         val isSeparator = separator.matches(row); val nextSeparator = rows.getOrNull(line + 1)?.let { separator.matches(it) } == true
         if (nextSeparator || table && row.contains('|')) { table = true; if (!isSeparator) cells.addAll(inlineCells(row, line, start)) } else if (!isSeparator) table = false
@@ -644,7 +650,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val patchMarks = debug.code.flatMap { (line, target) ->
         if (rows.getOrNull(line)?.startsWith('+') == true) inlineSyntaxMarks(rows[line].drop(1), target).map { it.copy(from = it.from + starts[line] + 1, to = it.to + starts[line] + 1) } else emptyList()
     }
-    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines, proseBreaks = proseBreaks)
+    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines, proseBreaks = proseBreaks, media = media)
 }
 
 fun inlineTableAttribute(name: String, table: InlineTable, source: String): String? {

@@ -1223,6 +1223,14 @@ final class ParityTests: XCTestCase {
         XCTAssertNil(simpleBackspaceRange("\t", at: 1))
     }
     #if os(macOS)
+    // Contract: .hickory-source/guarantees/agent/the-agent-pane-is-a-live-document/contract.md
+    func testMediaEmbedsStayOutsideNavigationAndCode() {
+        let source = "# Media\n\n![Picture](photo.png)\n![Clip](clip.mp4)\n`![Code](hidden.png)`\n\n[File](code.md)\n"
+        let markup = computeInlineMarkup(source, path: "notes/media.md")
+        XCTAssertEqual(markup.media.map(\.href), ["photo.png", "clip.mp4"])
+        XCTAssertEqual(markup.links.map(\.href), ["code.md"])
+    }
+
     @MainActor func testLocalMarkdownLinkShortcutRequiresCurrentSourceAndCaret() throws {
         let source = "😀 [Open source](../../code.kt) next\n@../first.md\n@include \"../my plan.md\"\n```md\n@literal.md\n```"
         let file = FileNode(name: "audit.md", path: "docs/literate/audit.md", dir: false)

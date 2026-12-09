@@ -1,3 +1,5 @@
+import { assetUrl, mediaKind } from "../editor/mdLinks";
+import { MediaPreview } from "../components/AgentMedia";
 import { canAuthorElements, insertDocumentElement } from './ElementAuthoring';
 import { useHickLangStatus } from "../editor/hickLang";
 import {isAgentTab} from './layout';
@@ -623,7 +625,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       authorityFailure = `${message} Choose File → Refresh to check ownership again.`;
       setNotice(authorityFailure);
     };
-    if (path) void api.startupSource(path).then(snapshot => {
+    if (path && mediaKind(path)) {
+      showContainingFolder(path);
+    }
+    if (path && !mediaKind(path)) void api.startupSource(path).then(snapshot => {
       if (!current() || snapshot?.version !== 1 || snapshot.path !== path || typeof snapshot.content !== "string" || !snapshot.root_path) return;
       const preview = buffers.observeStartup(snapshot);
       if (preview) {
@@ -654,6 +659,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         });
       } else {
         showContainingFolder(file.path);
+        if (mediaKind(file.path)) {
+          void openFileVisit(file, {current});
+          resolved = true;
+          return;
+        }
         void open(file, {current, startup: {
           observe: owner => {
             if (owner.startupWorkspace === undefined) return;
@@ -901,6 +911,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
           throw new Error("The reported symbol has moved or changed. Query the location again.");
         }
       } : undefined;
+      if (file && mediaKind(file.path) && !verify && !location.capture && location.expectedSource === undefined) {
+        await openFileVisit(file, {current, originCurrent});
+        return;
+      }
       if (file) { void open(file, {current, originCurrent, verify}).then(async opened => {
         if (!opened?.current()) return;
         accepted = opened;
@@ -946,6 +960,16 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   useEffect(()=>{const inspect=(event:Event)=>{const path=(event as CustomEvent<{path:string}>).detail.path,file=buffers.values.get(path)?.file??findPath(path);if(!file||!overlayCurrent())return;void open(file,{current:overlayCurrent}).then(opened=>{if(opened?.current())setCoverageRequest({scope:overlayScope});});};window.addEventListener(SOURCE_COVERAGE_INSPECTION,inspect);return()=>window.removeEventListener(SOURCE_COVERAGE_INSPECTION,inspect);},[workspaceFiles,layout,focused,overlayScope]);
   useEffect(()=>{const inspect=(event:Event)=>{const request=(event as CustomEvent<SourceTestInspection>).detail,owner=request.owner??buffers.values.get(request.path),namespace=buffers.workspace;const current=()=>!!owner&&!owner.resourceDeleted&&buffers.values.get(request.path)===owner&&owner.file.path===request.path&&owner.namespace===namespace&&buffers.workspace===namespace&&(request.revision===undefined||owner.sourceRevision===request.revision);const file=owner?.file;if(!file||!current())return;void open(file,{current}).then(opened=>{if(opened?.current()){setTestInspection(request);setShowTests(true);}});};window.addEventListener(SOURCE_TEST_INSPECTION,inspect);return()=>window.removeEventListener(SOURCE_TEST_INSPECTION,inspect);},[workspaceFiles,layout,focused]);
   async function openFileVisit(file: FileNode, options?: OpenFileOptions) {
+    if (!file.dir && mediaKind(file.path)) {
+      if (options?.current?.() === false || options?.originCurrent?.() === false || options?.verify) return false;
+      const tab = sourceTab(file.path), panes = groups(liveLayout.current);
+      const content = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history"));
+      const target = panes.find(group => group.tabs.includes(tab)) ?? content.find(group => group.id === focused) ?? content[0] ?? currentGroup;
+      if (buffer) releaseDesktopFocusAnchor(buffer);
+      activateTab(target.id, tab);
+      setStatus(file.path);
+      return true;
+    }
     const departed = currentLocation(), opened = await open(file, options);
     if (!opened?.current()) return false;
     const start = sourceEditorPosition(opened.buffer) ?? { line: 0, character: 0 };
@@ -954,7 +978,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   }
   function close(tab: string) {
     const session = conversations.get(tab);
-    if (session && (session.prompt.length || session.busy || session.canStop)) {
+    if (session && (session.prompt.length || session.attachments.length || session.preparingMedia || session.busy || session.canStop)) {
       session.error = session.canStop ? "Stop this request or wait for it to finish before closing its tab." : "Send or clear this conversation's draft before closing its tab.";
       session.publish(); return;
     }
@@ -1063,6 +1087,11 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       const session = conversations.get(tab) ?? agent;
       return <Agent key={tab} session={session} newConversation={(id = null, fork) => openConversation(id, fork, session)} reviewProposals={() => openAgentProposals()} reviewRecordedPatch={reviewRecordedPatch} />;
     }
+    const identity = tabIdentity(tab);
+    const kind = identity.kind === "source" ? mediaKind(identity.key) : null;
+    if (identity.kind === "source" && kind) return <div className="workspace-media-pane" key={identity.key}>
+      <MediaPreview name={identity.key} src={assetUrl(identity.key)} video={kind === "video"} />
+    </div>;
     const document = bufferForTab(tab);
     return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document} sendDecision={sendDecision}
       onNativeFocus={() => {

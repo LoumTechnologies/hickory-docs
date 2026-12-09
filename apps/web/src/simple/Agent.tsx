@@ -7,6 +7,7 @@ import { completionStatus } from "@codemirror/autocomplete";
 import { enterEditsSource } from "./SmartEnter";
 import { DraftLanguages } from "./WorkspaceLanguages";
 import { Buffer, Buffers } from "./buffers";
+import { AttachmentButton, AttachmentPreview, RecordedMedia, attachmentMetadata, mediaBudget, prepareAttachment, type Attachment } from "../components/AgentMedia";
 import type {AgentEditorContext} from "../api/agentTypes";
 import { projectionEstimate } from "../lib/contextProjection";
 import { Document, editorForBuffer } from "./Document";
@@ -162,6 +163,26 @@ export function AgentTabTitle({session, history}: {session: AgentSession; histor
 }
 
 export class AgentSession {
+  attachments: Attachment[] = [];
+  preparingMedia = false;
+  async addFiles(files: File[], current: () => boolean) {
+    if (!files.length || !current() || this.running || this.preparingMedia) return;
+    if (this.attachments.length + files.length > 8) {
+      this.error = "Attach at most eight files. Remove a file and retry."; this.publish(); return;
+    }
+    this.preparingMedia = true; this.publish();
+    const tip = this.tip;
+    try {
+      const prepared = await Promise.all(files.map(prepareAttachment));
+      if (!current() || tip !== this.tip) return;
+      const next = [...this.attachments, ...prepared];
+      if (!mediaBudget(next)) throw Error("Use at most 384 KiB for files and 8 MiB for videos per message.");
+      this.attachments = next;
+      this.error = "";
+    } catch (error) {
+      if (current() && tip === this.tip) this.error = String(error);
+    } finally { this.preparingMedia = false; this.publish(); }
+  }
   openedTip: string | null = null;
   conversationKey?: string;
   branchEdit?: {turn: string; side: 'user' | 'assistant'; source: string; request: string};
@@ -205,7 +226,7 @@ export class AgentSession {
     if (!this.workspaceCurrent() || this.running) return false;
     if (fork && !this.messageForks) return false;
     // Preserve the in-progress draft instead of moving it to another thread.
-    if (this.prompt.length) {
+    if (this.prompt.length || this.attachments.length || this.preparingMedia) {
       this.error = "Send or clear your current draft before switching conversations.";
       this.publish();
       return false;
@@ -361,8 +382,9 @@ export class AgentSession {
   }
   async send(goalAssigned = false) {
     if (this.branchEdit?.side === 'assistant') return this.saveAssistantBranch();
-    if (!this.workspaceCurrent() || !this.prompt.trim() || this.running) return;
-    const text = this.prompt, parent = this.tip, fork = this.selection?.fork;
+    if (!this.workspaceCurrent() || this.preparingMedia || (!this.prompt.trim() && !this.attachments.length) || this.running) return;
+    const draft = this.prompt, parent = this.tip, fork = this.selection?.fork, files = this.attachments;
+    const text = draft.trim() ? draft : "Please inspect the attached files.";
     const backend = this.turns.find(turn => turn.id === parent)?.backend;
     if (backend && backend !== "python") {
       this.error = "This conversation uses a different agent. Start a new conversation to send with Hickory Python.";
@@ -376,7 +398,8 @@ export class AgentSession {
     }
     this.busy = true; this.error = ""; this.mutation++; this.publish();
     try {
-      const context = this.liveAgentContext();
+      const live = this.liveAgentContext();
+      const context = files.length ? { ...(live ?? { buffers: [] }), attachments: files } : live;
       const args = ["workspace", text, this.selection ? parent : parent ?? undefined, this.provider, this.model, "python", context, undefined, this.effort || undefined] as const;
       const started = await (goalAssigned ? api.agent(...args, fork, true)
         : fork ? api.agent(...args, fork) : api.agent(...args));
@@ -384,11 +407,12 @@ export class AgentSession {
       this.liveTurn = context ? started.session_id : null;
       this.conversationKey = fork ? undefined : this.conversationKey ?? this.turns.find(turn => turn.id === parent)?.session;
       this.selection = { id: started.session_id }; this.openedTip = started.session_id; this.branchEdit = undefined;
-      this.setTurns([...this.turns.filter(turn => turn.id !== started.session_id), { id: started.session_id, prompt: text, answer: null, status: "running", parent_id: parent, parent_is_user: fork === "user", error: null, created_at: "", provider: this.provider, model: this.model, usage: null }]);
+      this.setTurns([...this.turns.filter(turn => turn.id !== started.session_id), { id: started.session_id, prompt: text, attachments: attachmentMetadata(files), answer: null, status: "running", parent_id: parent, parent_is_user: fork === "user", error: null, created_at: "", provider: this.provider, model: this.model, usage: null }]);
       const early = this.early;
       this.early = [];
       for (const message of early) if ("run_id" in message && message.run_id === started.session_id) this.receive(message);
-      if (this.prompt === text) this.prompt = "";
+      this.attachments = [];
+      if (this.prompt === draft) this.prompt = "";
     } catch (reason) {
       if (this.workspaceCurrent()) this.error = `${String(reason)} The request was not retried. Refresh history before sending again.`;
     }
@@ -619,7 +643,15 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
   useSyncExternalStore(session.subscribe, session.snapshot);
   const conversation = useRef<HTMLDivElement>(null);
   const following = useRef(session.following);
-  const { transcript, prompt, error } = session;
+  const mediaLease = useRef(0);
+  useEffect(() => () => { mediaLease.current++; }, [session]);
+  const editableMedia = session.branchEdit?.side !== "assistant" && !session.preparingMedia && !session.running;
+  const addFiles = (files: File[]) => {
+    const scope = mediaLease.current;
+    if (editableMedia) void session.addFiles(files, () => mediaLease.current === scope && session.workspaceCurrent());
+  };
+  const sendable = !!session.prompt.trim() || session.attachments.length > 0;
+  const { transcript, error } = session;
   const [review, setReview] = useState<{ turn: string; preview: AgentChange; anchor: HTMLButtonElement } | null>(null);
   const tail = transcript.at(-1)?.turn;
   const liveAnswer = tail && session.activity.get(tail.id)?.answer;
@@ -644,6 +676,7 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
         const commandActive = turn.commands?.some(record => record.state === "awaiting_approval" || record.state === "running");
         return <article key={turn.id}>
           <section className="agent-message user-message"><p className="message-label">You</p><RecordedMessage turn={turn.id} side="user" reviewRecordedPatch={reviewRecordedPatch} buffer={session.document(`${turn.id}-user`, turn.prompt)} />
+            <RecordedMedia subject="workspace" turn={turn.id} files={turn.attachments} />
             {session.messageForks && (!turn.backend || turn.backend === "python") && <button onClick={() => newConversation ? newConversation(turn.id, "user") : session.select(turn.id, "user")}>Branch from user message</button>}</section>
           {!userOnly && <section className="agent-message">
             <p className="message-label">Agent{turn.model && ` · ${turn.model}`}</p>
@@ -674,7 +707,11 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
     {review && <AgentExactReview session={session} review={review} close={() => setReview(value => value === review ? null : value)} />}
     {session.selection?.fork && <p className="message-label" role="status">New branch from {session.selection.fork === "user" ? "user" : "assistant"} message. {session.branchEdit?.side === "assistant" ? "Save the edited answer to create it." : "Send to start it."}</p>}
     {(error || session.reviewReadError) && <div role="alert" className="notice">{error || session.reviewReadError}</div>}
-    <form className="agent-composer" onKeyDownCapture={event => {
+    <form className="agent-composer"
+      onPasteCapture={event => { if (editableMedia && event.clipboardData.files.length) { event.preventDefault(); addFiles(Array.from(event.clipboardData.files)); } }}
+      onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+      onDropCapture={event => { if (event.dataTransfer.files.length) { event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); } }}
+      onKeyDownCapture={event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
         && !event.nativeEvent.isComposing && event.target instanceof Element
         && event.target.closest('.cm-content[contenteditable="true"]')) {
@@ -688,12 +725,18 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>
       <label className="message-label">{session.branchEdit ? `Edit ${session.branchEdit.side} message · The original stays unchanged.` : 'Your message · Paste any source excerpts you want the model to read.'}</label>
       <DraftMessage buffer={session.draft} />
+      <AttachmentPreview files={session.attachments} disabled={!editableMedia} remove={index => {
+        session.attachments = session.attachments.filter((_, item) => item !== index); session.publish();
+      }} />
+      {session.preparingMedia && <small role="status">Preparing attachments…</small>}
       <div className="agent-send">
+        {session.branchEdit?.side !== "assistant" && <AttachmentButton key={session.tip ?? "draft"} disabled={!editableMedia} onFiles={addFiles}
+          onError={error => { session.error = error; session.publish(); }} />}
         {!session.canStop && session.branchEdit?.side !== "assistant" && <button type="button"
-          disabled={running || !prompt.trim()} onClick={() => void session.send(true)}>Send as goal</button>}
+          disabled={running || session.preparingMedia || !sendable} onClick={() => void session.send(true)}>Send as goal</button>}
         {session.canStop
           ? <button type="button" aria-label="Stop" title={session.stopPending ? "A stop request is in progress." : "Stop"} disabled={session.stopPending} onClick={() => void session.stop()}>■</button>
-          : <button aria-label={session.branchEdit?.side === "assistant" ? "Save assistant branch" : "Send"} title={session.branchEdit?.side === "assistant" ? "Save this edited answer on the new branch without calling a model" : running ? "Wait for the current operation to finish." : !prompt.trim() ? "Enter a message first." : "Send"} disabled={running || session.branchEdit?.side !== "assistant" && !prompt.trim()}>{session.branchEdit?.side === "assistant" ? "✓" : "↑"}</button>}
+          : <button aria-label={session.branchEdit?.side === "assistant" ? "Save assistant branch" : "Send"} title={session.branchEdit?.side === "assistant" ? "Save this edited answer on the new branch without calling a model" : running ? "Wait for the current operation to finish." : !sendable ? "Enter a message or attach a file." : "Send"} disabled={running || session.preparingMedia || session.branchEdit?.side !== "assistant" && !sendable}>{session.branchEdit?.side === "assistant" ? "✓" : "↑"}</button>}
       </div>
     </form>
     <footer className="pane-status agent-pane-status" aria-label="Agent status"><AgentStatus session={session} />

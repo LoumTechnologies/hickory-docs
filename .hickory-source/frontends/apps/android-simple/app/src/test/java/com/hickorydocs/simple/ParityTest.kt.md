@@ -69,6 +69,10 @@ The indentation witness checks four spaces, two spaces, literal tabs, whitespace
 The Agent Send witness checks the real HTTP request for an explicit empty reading
 scope alongside the host capture. Newer local drafts still survive an older reply.
 
+The native preview can resolve media while the link navigator continues to
+see only ordinary links. Inline code contributes neither a media preview nor
+a navigation target.
+
 <ui:copy id="simple-de002213e5-0">
 // Contract: .hickory-source/frontends/contract.md
 package com.hickorydocs.simple
@@ -1729,6 +1733,14 @@ class ParityTest {
         assertEquals(history, workspace.navigationTrail)
         assertEquals(range, origin.state.selection)
         assertEquals("# Audit draft", origin.text)
+    }
+
+    // Contract: .hickory-source/guarantees/agent/the-agent-pane-is-a-live-document/contract.md
+    @Test fun mediaEmbedsStayOutsideNavigationAndCode() {
+        val source = "# Media\n\n![Picture](photo.png)\n![Clip](clip.mp4)\n`![Code](hidden.png)`\n\n[File](code.md)\n"
+        val markup = computeInlineMarkup(source, "notes/media.md")
+        assertEquals(listOf("photo.png", "clip.mp4"), markup.media.map { it.href })
+        assertEquals(listOf("code.md"), markup.links.map { it.href })
     }
 
     @org.junit.Test fun localMarkdownLinkCaretRequiresCurrentSource() {

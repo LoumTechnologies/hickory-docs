@@ -75,6 +75,10 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
 }
 `}</style>{children}</>, root);
 }
+function recordedMessagePath(buffer: Buffer): string | null {
+  return buffer.transient && buffer.file.path.startsWith("conversation/") ? null : buffer.file.path;
+}
+
 function RichOwner({ buffer, view, keepPatchSource, browserLink }: {
   buffer: Buffer; view: EditorView; keepPatchSource: boolean; browserLink?: BrowserLink;
 }) {
@@ -99,11 +103,12 @@ function RichOwner({ buffer, view, keepPatchSource, browserLink }: {
         EditorView.updateListener.of(update => { if (update.transactions.length) queueMicrotask(() => { if (!disposed) setSlots(registry.list()); }); }),
         libs.math.renderedMath(state => simpleMathSpans(libs, state)),
         browserLink ? libs.publicLinks.publishedProseLinks(browserLink) : libs.links.mdLinks({
-          docPath: () => buffer.file.path,
+          docPath: () => recordedMessagePath(buffer),
+          images: true,
           skip: state => [...libs.hick.verbatimRanges(libs.prose.structureOf(state).blocks),
             ...libs.markdown.fencedCodeRanges(state.doc.toString())].sort(([a], [b]) => a - b),
           onFollow: href => {
-            const target = workspaceLinkTarget(href, buffer.file.path);
+            const target = workspaceLinkTarget(href, recordedMessagePath(buffer) ?? "");
             if (!target || !view.dom.isConnected) return { status: "unavailable", reason: "Choose a link to a file in this workspace." };
             openFileLink(target.path, target.line);
             return { status: "completed", value: { navigation_requested: true } };

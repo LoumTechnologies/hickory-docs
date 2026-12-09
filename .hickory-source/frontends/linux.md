@@ -1720,10 +1720,14 @@ public:
             }
         });
         connect(page, &QWebEnginePage::permissionRequested, this, [this](QWebEnginePermission permission) {
-            if (permission.permissionType() == QWebEnginePermission::PermissionType::ClipboardReadWrite
-                && sameOrigin(permission.origin(), this->workspace)
-                && QMessageBox::question(this, tr("Clipboard access"),
-                    tr("Allow this workspace to access the clipboard for this editor request?"),
+            using Permission = QWebEnginePermission::PermissionType;
+            const auto kind = permission.permissionType();
+            const bool clipboard = kind == Permission::ClipboardReadWrite;
+            const bool camera = kind == Permission::MediaVideoCapture || kind == Permission::MediaAudioVideoCapture;
+            if ((clipboard || camera) && sameOrigin(permission.origin(), this->workspace)
+                && QMessageBox::question(this, clipboard ? tr("Clipboard access") : tr("Camera access"),
+                    clipboard ? tr("Allow this workspace to access the clipboard for this editor request?")
+                              : tr("Allow this workspace to use the camera for an Agent attachment? Video may include microphone audio."),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
                 permission.grant();
             } else {

@@ -9,6 +9,8 @@ settings:
     SWIFT_VERSION: "5.0"
     GENERATE_INFOPLIST_FILE: YES
     CODE_SIGNING_ALLOWED: NO
+    INFOPLIST_KEY_NSCameraUsageDescription: Take pictures and record videos to attach to an Agent message.
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: Record sound when making an Agent video attachment.
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Hickory workspace server.
     INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
 targetTemplates:

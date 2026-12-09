@@ -85,6 +85,19 @@ internal fun formattedToolJSON(source: String): String {
 internal data class PendingAgentCommand(val turn: String, val id: String, val preview: String)
 
 class AgentSession {
+    internal var attachments by mutableStateOf<List<NativeMediaAttachment>>(emptyList())
+    internal var preparingMedia by mutableStateOf(false)
+    internal fun attach(file: NativeMediaAttachment) {
+        val next = attachments + file
+        val (video, photo) = next.partition { it.video }
+        if (next.size > 8 || photo.sumOf { it.encodedSize } > 524288 || video.sumOf { it.encodedSize } > 11184812) {
+            error = "Use at most eight files, 384 KiB for photos and 8 MiB for videos. Remove a file and retry."
+            return
+        }
+        attachments = next
+        error = ""
+    }
+
     internal var pendingCommand by mutableStateOf<PendingAgentCommand?>(null)
     data class BranchEdit(val turn: String, val user: Boolean, val source: String, val request: String = java.util.UUID.randomUUID().toString().replace("-", ""))
     var branchEdit by mutableStateOf<BranchEdit?>(null)
@@ -177,7 +190,7 @@ class AgentSession {
     fun select(id: String?, fork: Boolean? = null) {
         if (running) return
         if (fork != null && !messageForks) return
-        if (prompt.isNotEmpty()) { error = "Send or clear your current draft before switching conversations."; return }
+        if (prompt.isNotEmpty() || attachments.isNotEmpty() || preparingMedia) { error = "Send or clear your current draft before switching conversations."; return }
         selection = Selection(id, fork)
         error = ""
     }
@@ -301,8 +314,10 @@ class AgentSession {
             finally { sending = false; mutation++ }
             return
         }
-        val submitted = prompt
-        if (running || submitted.isBlank()) return
+        val draftText = prompt
+        val files = attachments
+        if (running || preparingMedia || (draftText.isBlank() && files.isEmpty())) return
+        val submitted = draftText.ifBlank { "Please inspect the attached files." }
         val revision = draft.sourceRevision
         val parent = tip
         val fork = selection?.userFork
@@ -319,14 +334,18 @@ class AgentSession {
         error = ""
         mutation++
         try {
-            val id = engine.send(submitted, parent, provider, model, effort, liveAgentContext(captureContext()), fork, goalAssigned)
+            val context = liveAgentContext(captureContext())
+            if (files.isNotEmpty()) context.put("attachments", JSONArray(files.map { it.wire() }))
+            val id = engine.send(submitted, parent, provider, model, effort, context, fork, goalAssigned)
             if (!current()) return
             liveTurn = id
             conversationKey = if (fork == null) conversationKey ?: turns.firstOrNull { it.id == parent }?.session else null
             selection = Selection(id); openedTip = id; branchEdit = null
-            turns = turns.filter { it.id != id } + AgentTurn(id, submitted, null, null, "running", parentID = parent, parentIsUser = fork == true)
+            turns = turns.filter { it.id != id } + AgentTurn(id, submitted, null, null, "running", parentID = parent, parentIsUser = fork == true,
+                attachments = files.mapIndexed { index, item -> NativeAgentMedia(item.name, item.type, index) })
+            attachments = emptyList()
             earlyEvents.filter { it.optString("run_id") == id }.forEach(::receive)
-            if (draft.sourceRevision == revision && prompt == submitted && draft.state.composition == null) prompt = ""
+            if (draft.sourceRevision == revision && prompt == draftText && draft.state.composition == null) prompt = ""
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
             if (current()) error = "${failure.message} The request was not retried. Refresh history before sending again."
@@ -798,6 +817,9 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
     val list = rememberLazyListState()
     val approvalPosition = remember(session) { BringIntoViewRequester() }
     val pending = session.pendingCommand?.takeIf { current(it) }
+    val mediaEpoch = workspace.sourceNavigationEpoch
+    val sendable = session.prompt.isNotBlank() || session.attachments.isNotEmpty()
+    val canAttach = engine != null && !running && !session.preparingMedia && session.branchEdit?.user != false
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (session.transcript.isEmpty()) item {
@@ -810,6 +832,10 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                     Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
                         AgentDocument(session, session.document("${turn.id}-user", turn.prompt), session.fenceReading(turn, false), workspace)
                     }
+                }
+                turn.attachments.forEach { item ->
+                    NativeMediaPreview(engine?.attachmentUrl(turn.id, item.index), item.name, item.type.startsWith("video/"),
+                        Modifier.fillMaxWidth().height(156.dp))
                 }
                 if (session.messageForks && (turn.backend == null || turn.backend == "python"))
                     TextButton(onClick = { workspace.openConversation(turn.id, true, session) }) { Text("Branch from user message") }
@@ -898,20 +924,34 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                     },
                 )
             }
+            if (session.attachments.isNotEmpty()) androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(session.attachments) { item ->
+                    Column {
+                        NativeMediaPreview(null, item.name, item.video, Modifier.width(140.dp).height(90.dp), draft = item)
+                        TextButton(enabled = canAttach, onClick = { session.attachments = session.attachments.filter { it !== item } }) {
+                            Text("Remove ${item.name}")
+                        }
+                    }
+                }
+            }
+            if (session.preparingMedia) Text("Preparing attachment…", fontSize = 12.sp)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (session.branchEdit?.user != false) NativeAttachmentButton(session, canAttach) {
+                    workspace.engine === engine && workspace.sourceNavigationEpoch == mediaEpoch
+                }
                 if (session.canStop) {
                     WithDisabledReason(if (session.stopPending) "A stop request is in progress." else null) { available -> FilledIconButton(enabled = available, onClick = { scope.launch { session.stop(engine) } }) {
                         Text("■", Modifier.semantics { contentDescription = "Stop" })
                     } }
                 } else {
                     if (session.branchEdit?.user != false) {
-                        TextButton(enabled = engine != null && !running && session.prompt.isNotBlank(), onClick = {
+                        TextButton(enabled = engine != null && !running && !session.preparingMedia && sendable, onClick = {
                             if (engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 session.send(engine, current = { workspace.engine === engine }, goalAssigned = true) { simpleAgentContext(workspace) }
                             }
                         }) { Text("Send as goal") }
                     }
-                    WithDisabledReason(if (engine == null) "Connect to a workspace server first." else if (running) "Wait for the current agent turn to finish." else if (session.branchEdit?.user != false && !(session.prompt.isNotBlank())) "Enter a message first." else null) { available -> FilledIconButton(enabled = available, onClick = {
+                    WithDisabledReason(if (engine == null) "Connect to a workspace server first." else if (running) "Wait for the current agent turn to finish." else if (session.preparingMedia) "Wait for the attachment to finish preparing." else if (session.branchEdit?.user != false && !sendable) "Enter a message or attach a file." else null) { available -> FilledIconButton(enabled = available, onClick = {
                         if (engine != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }
                         }
@@ -967,6 +1007,7 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
             patchCommentEngine = engine.takeIf { reading != null && !reading.draft },
             submitMessage = submitMessage,
         )
+        if (reading?.draft != true) EmbeddedMedia(buffer, engine, isMessage = true)
     }
 }
 @Composable internal fun AgentStatus(session: AgentSession, engine: Engine?, modifier: Modifier = Modifier) {

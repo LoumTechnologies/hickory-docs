@@ -96,7 +96,8 @@ data class AgentCommand(
 
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
     val parentID: String? = null, val parentIsUser: Boolean = false, val session: String? = null, val backend: String? = null,
-    val tokens: Long? = null, val lastMessageAtMs: Long? = null, val title: String? = null, val commands: List<AgentCommand> = emptyList()) {
+    val tokens: Long? = null, val lastMessageAtMs: Long? = null, val title: String? = null, val commands: List<AgentCommand> = emptyList(),
+    val attachments: List<NativeAgentMedia> = emptyList()) {
     val historyLabel: String get() {
         if (!title.isNullOrBlank()) return title
         val line = prompt.trim().lineSequence().first().trimEnd().ifEmpty { "Conversation" }
@@ -119,6 +120,9 @@ internal fun decodedAgentTurn(it: JSONObject): AgentTurn = AgentTurn(it.getStrin
                             row.optional("reason"), row.optional("stdout"), row.optional("stderr"),
                             row.optBoolean("stdout_truncated") || row.optBoolean("stderr_truncated"))
                     }
+                }.orEmpty(),
+                it.optJSONArray("attachments")?.objects()?.map { item ->
+                    NativeAgentMedia(item.getString("name"), item.getString("media_type"), item.getInt("index"))
                 }.orEmpty())
 data class AgentTotals(val tokens: Long, val usd: Double?)
 private fun JSONObject.optional(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }

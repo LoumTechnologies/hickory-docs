@@ -50,6 +50,7 @@ import { completionStatus } from "@codemirror/autocomplete";
 import { enterEditsSource } from "./SmartEnter";
 import { DraftLanguages } from "./WorkspaceLanguages";
 import { Buffer, Buffers } from "./buffers";
+import { AttachmentButton, AttachmentPreview, RecordedMedia, attachmentMetadata, mediaBudget, prepareAttachment, type Attachment } from "../components/AgentMedia";
 import type {AgentEditorContext} from "../api/agentTypes";
 import { projectionEstimate } from "../lib/contextProjection";
 import { Document, editorForBuffer } from "./Document";
@@ -239,6 +240,26 @@ export function AgentTabTitle({session, history}: {session: AgentSession; histor
 }
 
 export class AgentSession {
+  attachments: Attachment[] = [];
+  preparingMedia = false;
+  async addFiles(files: File[], current: () => boolean) {
+    if (!files.length || !current() || this.running || this.preparingMedia) return;
+    if (this.attachments.length + files.length > 8) {
+      this.error = "Attach at most eight files. Remove a file and retry."; this.publish(); return;
+    }
+    this.preparingMedia = true; this.publish();
+    const tip = this.tip;
+    try {
+      const prepared = await Promise.all(files.map(prepareAttachment));
+      if (!current() || tip !== this.tip) return;
+      const next = [...this.attachments, ...prepared];
+      if (!mediaBudget(next)) throw Error("Use at most 384 KiB for files and 8 MiB for videos per message.");
+      this.attachments = next;
+      this.error = "";
+    } catch (error) {
+      if (current() && tip === this.tip) this.error = String(error);
+    } finally { this.preparingMedia = false; this.publish(); }
+  }
   openedTip: string | null = null;
   conversationKey?: string;
   branchEdit?: {turn: string; side: 'user' | 'assistant'; source: string; request: string};
@@ -282,7 +303,7 @@ export class AgentSession {
     if (!this.workspaceCurrent() || this.running) return false;
     if (fork && !this.messageForks) return false;
     // Preserve the in-progress draft instead of moving it to another thread.
-    if (this.prompt.length) {
+    if (this.prompt.length || this.attachments.length || this.preparingMedia) {
       this.error = "Send or clear your current draft before switching conversations.";
       this.publish();
       return false;
@@ -438,8 +459,9 @@ export class AgentSession {
   }
   async send(goalAssigned = false) {
     if (this.branchEdit?.side === 'assistant') return this.saveAssistantBranch();
-    if (!this.workspaceCurrent() || !this.prompt.trim() || this.running) return;
-    const text = this.prompt, parent = this.tip, fork = this.selection?.fork;
+    if (!this.workspaceCurrent() || this.preparingMedia || (!this.prompt.trim() && !this.attachments.length) || this.running) return;
+    const draft = this.prompt, parent = this.tip, fork = this.selection?.fork, files = this.attachments;
+    const text = draft.trim() ? draft : "Please inspect the attached files.";
     const backend = this.turns.find(turn => turn.id === parent)?.backend;
     if (backend && backend !== "python") {
       this.error = "This conversation uses a different agent. Start a new conversation to send with Hickory Python.";
@@ -453,7 +475,8 @@ export class AgentSession {
     }
     this.busy = true; this.error = ""; this.mutation++; this.publish();
     try {
-      const context = this.liveAgentContext();
+      const live = this.liveAgentContext();
+      const context = files.length ? { ...(live ?? { buffers: [] }), attachments: files } : live;
       const args = ["workspace", text, this.selection ? parent : parent ?? undefined, this.provider, this.model, "python", context, undefined, this.effort || undefined] as const;
       const started = await (goalAssigned ? api.agent(...args, fork, true)
         : fork ? api.agent(...args, fork) : api.agent(...args));
@@ -461,11 +484,12 @@ export class AgentSession {
       this.liveTurn = context ? started.session_id : null;
       this.conversationKey = fork ? undefined : this.conversationKey ?? this.turns.find(turn => turn.id === parent)?.session;
       this.selection = { id: started.session_id }; this.openedTip = started.session_id; this.branchEdit = undefined;
-      this.setTurns([...this.turns.filter(turn => turn.id !== started.session_id), { id: started.session_id, prompt: text, answer: null, status: "running", parent_id: parent, parent_is_user: fork === "user", error: null, created_at: "", provider: this.provider, model: this.model, usage: null }]);
+      this.setTurns([...this.turns.filter(turn => turn.id !== started.session_id), { id: started.session_id, prompt: text, attachments: attachmentMetadata(files), answer: null, status: "running", parent_id: parent, parent_is_user: fork === "user", error: null, created_at: "", provider: this.provider, model: this.model, usage: null }]);
       const early = this.early;
       this.early = [];
       for (const message of early) if ("run_id" in message && message.run_id === started.session_id) this.receive(message);
-      if (this.prompt === text) this.prompt = "";
+      this.attachments = [];
+      if (this.prompt === draft) this.prompt = "";
     } catch (reason) {
       if (this.workspaceCurrent()) this.error = `${String(reason)} The request was not retried. Refresh history before sending again.`;
     }
@@ -737,7 +761,15 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
   useSyncExternalStore(session.subscribe, session.snapshot);
   const conversation = useRef<HTMLDivElement>(null);
   const following = useRef(session.following);
-  const { transcript, prompt, error } = session;
+  const mediaLease = useRef(0);
+  useEffect(() => () => { mediaLease.current++; }, [session]);
+  const editableMedia = session.branchEdit?.side !== "assistant" && !session.preparingMedia && !session.running;
+  const addFiles = (files: File[]) => {
+    const scope = mediaLease.current;
+    if (editableMedia) void session.addFiles(files, () => mediaLease.current === scope && session.workspaceCurrent());
+  };
+  const sendable = !!session.prompt.trim() || session.attachments.length > 0;
+  const { transcript, error } = session;
   const [review, setReview] = useState<{ turn: string; preview: AgentChange; anchor: HTMLButtonElement } | null>(null);
   const tail = transcript.at(-1)?.turn;
   const liveAnswer = tail && session.activity.get(tail.id)?.answer;
@@ -770,6 +802,7 @@ actions.
         const commandActive = turn.commands?.some(record => record.state === "awaiting_approval" || record.state === "running");
         return <article key={turn.id}>
           <section className="agent-message user-message"><p className="message-label">You</p><RecordedMessage turn={turn.id} side="user" reviewRecordedPatch={reviewRecordedPatch} buffer={session.document(`${turn.id}-user`, turn.prompt)} />
+            <RecordedMedia subject="workspace" turn={turn.id} files={turn.attachments} />
             {session.messageForks && (!turn.backend || turn.backend === "python") && <button onClick={() => newConversation ? newConversation(turn.id, "user") : session.select(turn.id, "user")}>Branch from user message</button>}</section>
           {!userOnly && <section className="agent-message">
             <p className="message-label">Agent{turn.model && ` · ${turn.model}`}</p>
@@ -800,7 +833,11 @@ actions.
     {review && <AgentExactReview session={session} review={review} close={() => setReview(value => value === review ? null : value)} />}
     {session.selection?.fork && <p className="message-label" role="status">New branch from {session.selection.fork === "user" ? "user" : "assistant"} message. {session.branchEdit?.side === "assistant" ? "Save the edited answer to create it." : "Send to start it."}</p>}
     {(error || session.reviewReadError) && <div role="alert" className="notice">{error || session.reviewReadError}</div>}
-    <form className="agent-composer" onKeyDownCapture={event => {
+    <form className="agent-composer"
+      onPasteCapture={event => { if (editableMedia && event.clipboardData.files.length) { event.preventDefault(); addFiles(Array.from(event.clipboardData.files)); } }}
+      onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+      onDropCapture={event => { if (event.dataTransfer.files.length) { event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); } }}
+      onKeyDownCapture={event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
         && !event.nativeEvent.isComposing && event.target instanceof Element
         && event.target.closest('.cm-content[contenteditable="true"]')) {
@@ -814,12 +851,18 @@ actions.
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>
       <label className="message-label">{session.branchEdit ? `Edit ${session.branchEdit.side} message · The original stays unchanged.` : 'Your message · Paste any source excerpts you want the model to read.'}</label>
       <DraftMessage buffer={session.draft} />
+      <AttachmentPreview files={session.attachments} disabled={!editableMedia} remove={index => {
+        session.attachments = session.attachments.filter((_, item) => item !== index); session.publish();
+      }} />
+      {session.preparingMedia && <small role="status">Preparing attachments…</small>}
       <div className="agent-send">
+        {session.branchEdit?.side !== "assistant" && <AttachmentButton key={session.tip ?? "draft"} disabled={!editableMedia} onFiles={addFiles}
+          onError={error => { session.error = error; session.publish(); }} />}
         {!session.canStop && session.branchEdit?.side !== "assistant" && <button type="button"
-          disabled={running || !prompt.trim()} onClick={() => void session.send(true)}>Send as goal</button>}
+          disabled={running || session.preparingMedia || !sendable} onClick={() => void session.send(true)}>Send as goal</button>}
         {session.canStop
           ? <button type="button" aria-label="Stop" title={session.stopPending ? "A stop request is in progress." : "Stop"} disabled={session.stopPending} onClick={() => void session.stop()}>■</button>
-          : <button aria-label={session.branchEdit?.side === "assistant" ? "Save assistant branch" : "Send"} title={session.branchEdit?.side === "assistant" ? "Save this edited answer on the new branch without calling a model" : running ? "Wait for the current operation to finish." : !prompt.trim() ? "Enter a message first." : "Send"} disabled={running || session.branchEdit?.side !== "assistant" && !prompt.trim()}>{session.branchEdit?.side === "assistant" ? "✓" : "↑"}</button>}
+          : <button aria-label={session.branchEdit?.side === "assistant" ? "Save assistant branch" : "Send"} title={session.branchEdit?.side === "assistant" ? "Save this edited answer on the new branch without calling a model" : running ? "Wait for the current operation to finish." : !sendable ? "Enter a message or attach a file." : "Send"} disabled={running || session.preparingMedia || session.branchEdit?.side !== "assistant" && !sendable}>{session.branchEdit?.side === "assistant" ? "✓" : "↑"}</button>}
       </div>
     </form>
     <footer className="pane-status agent-pane-status" aria-label="Agent status"><AgentStatus session={session} />
@@ -1348,5 +1391,246 @@ function ActiveFenceDebugger({ capture, source, view, current, marks, publish, l
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
 <ui:file path="apps/web/src/simple/Agent.tsx"><ui:paste select="#simple-981c695688-0"/><ui:paste select="#simple-agent-document-session"/><ui:paste select="#simple-agent-ancestry"/><ui:paste select="#simple-agent-history-refresh"/><ui:paste select="#simple-981c695688-1"/><ui:paste select="#simple-agent-status-controls"/><ui:paste select="#recorded-message-fence-controls"/></ui:file>
+
+## `apps/web/src/components/AgentMedia.tsx`
+
+The composer keeps capture and file preparation local until Send. Each camera opening has its own lease so cancellation, switching panes and late permission replies stop their own tracks. The preview uses the same file payload that Send validates. Recorded media uses turn URLs so history refreshes carry metadata only.
+
+<ui:copy id="agent-media-capture">
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { mediaTarget } from "../editor/mdLinks";
+import { findLinks } from "../lib/mdLinks";
+import { fencedCodeRanges } from "../editor/markdownStyling";
+import { parseHickDoc, scanMarkdownProse, verbatimRanges } from "../editor/hickDoc";
+import type { Buffer } from "../simple/buffers";
+import { createPortal } from "react-dom";
+import type { AgentEditorContext, AgentMedia } from "../api/agentTypes";
+import { base64Of } from "../editor/mdPaste";
+
+export type Attachment = NonNullable<AgentEditorContext["attachments"]>[number];
+
+export function attachmentMetadata(items: readonly Attachment[]): AgentMedia[] {
+  return items.flatMap((item, index) => item.media_type.startsWith("image/") || item.media_type.startsWith("video/")
+    ? [{ name: item.name, media_type: item.media_type, index }] : []);
+}
+
+export function mediaBudget(items: readonly Attachment[]): boolean {
+  let small = 0, video = 0;
+  for (const item of items) {
+    if (item.media_type.startsWith("video/")) video += item.data.length;
+    else small += item.data.length;
+  }
+  return items.length <= 8 && small <= 524288 && video <= 11184812;
+}
+
+function videoType(file: File) {
+  const ext = file.name.split(".").at(-1)?.toLowerCase();
+  if (ext === "mp4" || ext === "m4v") return "video/mp4";
+  if (ext === "mov") return "video/quicktime";
+  if (ext === "webm") return "video/webm";
+  if (ext === "ogv") return "video/ogg";
+  const type = file.type.split(";")[0];
+  return ["video/mp4", "video/quicktime", "video/webm", "video/ogg"].includes(type) ? type : null;
+}
+
+export async function prepareAttachment(file: File): Promise<Attachment> {
+  const movie = videoType(file);
+  let bytes: Blob = file;
+  let media_type = movie ?? (file.type || "application/octet-stream");
+  if (!file.size) throw Error(`${file.name} is empty. Choose another file.`);
+  if (file.type.startsWith("image/")) {
+    if (file.size > 25 * 1024 * 1024) throw Error("Choose an image smaller than 25 MiB.");
+    const image = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement("canvas");
+      for (const limit of [1024, 768, 512, 256]) {
+        const scale = Math.min(1, limit / Math.max(image.width, image.height));
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        canvas.getContext("2d")!.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const png = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
+        if (png && png.size <= 131072) { bytes = png; media_type = "image/png"; break; }
+      }
+      if (bytes === file) throw Error("Crop the image or choose a smaller one.");
+    } finally { image.close(); }
+  } else {
+    if (file.type.startsWith("video/") && !movie) throw Error("Choose an MP4, MOV, WebM or Ogg video.");
+    if (file.size > (movie ? 8 * 1024 * 1024 : 384 * 1024)) {
+      throw Error(movie ? "Choose a clip smaller than 8 MiB." : "Choose a file smaller than 384 KiB.");
+    }
+  }
+  const encoded = await base64Of(bytes);
+  return { name: file.name || "pasted-image.png", media_type, data: encoded.slice(encoded.indexOf(",") + 1) };
+}
+
+export function MediaPreview({ src, name, video, compact = false }: {
+  src: string; name: string; video: boolean; compact?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+  const [attempt, retry] = useState(0);
+  const size = { maxWidth: compact ? 180 : "100%", maxHeight: compact ? 110 : "min(70vh, 720px)" };
+  if (failed) return <span role="status">Could not display {name}. Check the file or try another format.{" "}
+    <button type="button" onClick={() => { retry(value => value + 1); setFailed(false); }}>Retry</button></span>;
+  return video
+    ? <video key={attempt} aria-label={name} src={src} controls playsInline preload="metadata" style={size} onError={() => setFailed(true)} />
+    : <img key={attempt} alt={name} src={src} style={size} onError={() => setFailed(true)} />;
+}
+
+// Native and Rust-backed text hosts keep their editor and selection. Their
+// adjacent previews read authored destinations from the same immutable snapshot.
+export function WorkspaceMediaEmbeds({ buffer }: { buffer: Buffer }) {
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
+  const { text, file: { path } } = buffer;
+  const media = useMemo(() => {
+    if (!/\.m(?:d|arkdown)$/i.test(path) || !text.includes("![")) return [];
+    const ranges = [...fencedCodeRanges(text), ...verbatimRanges(parseHickDoc(text).blocks)];
+    const code = scanMarkdownProse(text, ranges, []).inline.filter(mark => mark.kind === "code");
+    return findLinks(text).flatMap(link => {
+      if (!link.image || ranges.some(([from, to]) => link.from >= from && link.from < to) ||
+        code.some(mark => link.from >= mark.openFrom && link.from < mark.closeTo)) return [];
+      const preview = mediaTarget(path, link.target);
+      return preview ? [{ ...preview, name: link.text, offset: link.from }] : [];
+    });
+  }, [text, path]);
+  if (!media.length) return null;
+  return <div className="workspace-media-embeds">{media.map(item =>
+    <MediaPreview key={item.offset + ":" + item.src} name={item.name} src={item.src} video={item.video} compact />)}
+  </div>;
+}
+
+export function RecordedMedia({ subject, turn, files }: { subject: string; turn: string; files?: AgentMedia[] }) {
+  if (!files?.length) return null;
+  return <div className="agent-attachments">{files.map(item => <MediaPreview key={item.index}
+    src={`/api/docs/${encodeURIComponent(subject)}/agent/turns/${encodeURIComponent(turn)}/attachments/${item.index}`}
+    name={item.name} video={item.media_type.startsWith("video/")} compact />)}</div>;
+}
+
+export function AttachmentPreview({ files, disabled, remove }: {
+  files: readonly Attachment[]; disabled: boolean; remove: (index: number) => void;
+}) {
+  return <div className="agent-attachments">{files.map((item, index) => <div key={index}>
+    {/^(image|video)\//.test(item.media_type) && <MediaPreview key={item.data.slice(0, 80) + item.name + item.data.length}
+      src={`data:${item.media_type};base64,${item.data}`} name={item.name} video={item.media_type.startsWith("video/")} compact />}
+    <span>{item.name}</span> <button type="button" aria-label={`Remove ${item.name}`} disabled={disabled} onClick={() => remove(index)}>×</button>
+  </div>)}</div>;
+}
+
+export function AttachmentButton({ disabled, onFiles, onError }: {
+  disabled: boolean; onFiles: (files: File[]) => void; onError: (error: string) => void;
+}) {
+  const [menu, setMenu] = useState(false);
+  const [mode, setMode] = useState<"photo" | "video" | null>(null);
+  const [recording, setRecording] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const preview = useRef<HTMLVideoElement>(null);
+  const stream = useRef<MediaStream | null>(null);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const timer = useRef<number>(0);
+  const epoch = useRef(0);
+  const report = useRef(onError);
+  report.current = onError;
+  function release() {
+    epoch.current++;
+    window.clearTimeout(timer.current);
+    if (recorder.current?.state === "recording") recorder.current.stop();
+    recorder.current = null;
+    stream.current?.getTracks().forEach(track => track.stop());
+    stream.current = null;
+  }
+  function close() { release(); setMode(null); setRecording(false); }
+  useEffect(() => release, []);
+  useEffect(() => {
+    if (!mode) return;
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+    if (preview.current) {
+      preview.current.srcObject = stream.current;
+      void preview.current.play().catch(() => {
+        if (stream.current) report.current("Could not start the camera preview. Close it and try again.");
+      });
+    }
+  }, [mode]);
+  async function open(next: "photo" | "video") {
+    setMenu(false);
+    const intent = ++epoch.current;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || (next === "video" && typeof MediaRecorder === "undefined")) {
+        throw Error("Camera capture is unavailable here. Use a secure connection or attach an existing file.");
+      }
+      const options = { video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } }, audio: next === "video" };
+      let camera: MediaStream;
+      try { camera = await navigator.mediaDevices.getUserMedia(options); }
+      catch (error) {
+        if (intent !== epoch.current) return;
+        if (next !== "video" || !(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
+        camera = await navigator.mediaDevices.getUserMedia({ ...options, audio: false });
+      }
+      if (intent !== epoch.current) { camera.getTracks().forEach(track => track.stop()); return; }
+      stream.current = camera;
+      setMode(next);
+    } catch (error) {
+      if (intent === epoch.current) onError(`Could not open the camera. Allow camera access or attach an existing file. ${String(error)}`);
+    }
+  }
+  function photo() {
+    const view = preview.current;
+    if (!view?.videoWidth) { onError("Wait for the camera preview and retry."); return; }
+    const canvas = document.createElement("canvas");
+    canvas.width = view.videoWidth; canvas.height = view.videoHeight;
+    canvas.getContext("2d")!.drawImage(view, 0, 0);
+    const intent = epoch.current;
+    canvas.toBlob(blob => {
+      if (intent !== epoch.current) return;
+      if (blob) { close(); onFiles([new File([blob], "camera-photo.png", { type: "image/png" })]); }
+      else onError("Could not take a picture. Try again or attach an existing photo.");
+    }, "image/png");
+  }
+  function record() {
+    if (!stream.current) return;
+    if (recorder.current?.state === "recording") { recorder.current.stop(); return; }
+    const intent = epoch.current, chunks: Blob[] = [];
+    try {
+      const mimeType = ["video/mp4", "video/webm"].find(value => MediaRecorder.isTypeSupported(value));
+      const active = new MediaRecorder(stream.current, { mimeType, videoBitsPerSecond: 1_500_000 });
+      recorder.current = active;
+      active.ondataavailable = event => { if (event.data.size && intent === epoch.current) chunks.push(event.data); };
+      active.onerror = () => {
+        if (intent === epoch.current) { close(); onError("Could not record video. Try again or attach an existing clip."); }
+      };
+      active.onstop = () => {
+        if (intent !== epoch.current) return;
+        const type = (active.mimeType || chunks[0]?.type || "").split(";")[0];
+        close();
+        if (!chunks.length || !type.startsWith("video/")) { onError("No video was recorded. Try again."); return; }
+        onFiles([new File(chunks, type === "video/mp4" ? "camera-video.mp4" : "camera-video.webm", { type })]);
+      };
+      active.start(250);
+      setRecording(true);
+      timer.current = window.setTimeout(() => { if (active.state === "recording") active.stop(); }, 15_000);
+    } catch (error) {
+      close();
+      onError(`Could not record video. Try again or attach an existing clip. ${String(error)}`);
+    }
+  }
+  return <span style={{ position: "relative" }}>
+    <button type="button" aria-label="Attachments" aria-expanded={menu} disabled={disabled} onClick={() => setMenu(value => !value)}>📎</button>
+    <input ref={picker} aria-label="Attach files" type="file" multiple hidden disabled={disabled} onChange={event => {
+      onFiles(Array.from(event.target.files ?? [])); event.target.value = "";
+    }} />
+    {menu && !disabled && <span className="agent-attachment-menu" onKeyDown={event => { if (event.key === "Escape") setMenu(false); }}>
+      <button type="button" onClick={() => { setMenu(false); picker.current?.click(); }}>Attach files</button>
+      <button type="button" onClick={() => void open("photo")}>Take picture</button>
+      <button type="button" onClick={() => void open("video")}>Record video</button>
+    </span>}
+    {mode && createPortal(<dialog ref={dialog} aria-label="Camera" onCancel={event => { event.preventDefault(); close(); }}
+      style={{ width: "min(85vw, 720px)", background: "Canvas", color: "CanvasText", padding: 12 }}>
+      <video ref={preview} autoPlay playsInline muted style={{ width: "100%", maxHeight: "70vh" }} />
+      <button type="button" onClick={mode === "photo" ? photo : record}>{mode === "photo" ? "Use photo" : recording ? "Stop and use video" : "Start recording"}</button>
+      <button type="button" onClick={close}>Cancel</button>
+    </dialog>, document.body)}
+  </span>;
+}
+</ui:copy>
+<ui:file path="apps/web/src/components/AgentMedia.tsx"><ui:paste select="#agent-media-capture"/></ui:file>
 
 </ui:doc>

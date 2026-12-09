@@ -71,7 +71,31 @@ pub struct TurnRecord {
     pub session: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<Value>,
+    #[serde(serialize_with = "attachment_metadata", skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Arc<super::agent_context::ChatAttachment>>,
 }
+fn attachment_metadata<S: serde::Serializer>(
+    items: &[Arc<super::agent_context::ChatAttachment>], serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let metadata: Vec<_> = items.iter().enumerate().filter_map(|(index, item)| {
+        Some(json!({"name":item.name, "media_type":item.preview_type()?, "index":index}))
+    }).collect();
+    metadata.serialize(serializer)
+}
+
+fn restored_attachments(turn: &hickory_agent::session_view::SessionTurn) -> Vec<Arc<super::agent_context::ChatAttachment>> {
+    turn.steps.iter().find_map(|step| {
+        let hickory_agent::session_view::Step::Context { kind, text, .. } = step else { return None };
+        if kind != "python-runtime" { return None; }
+        let runtime: Value = serde_json::from_str(text).ok()?;
+        if runtime["turn"].as_str()? != turn.id { return None; }
+        let context: Value = serde_json::from_str(runtime["context"].as_str()?).ok()?;
+        let files: Vec<_> = serde_json::from_value(context["editors"]["attachments"].clone()).ok()?;
+        super::agent_context::ChatAttachment::validate_all(&files).ok()?;
+        Some(files.into_iter().map(Arc::new).collect())
+    }).unwrap_or_default()
+}
+
 /// The per-document model choice the dock last posted. `None` fields mean
 /// "the resolved default".
 #[derive(Default, Clone)]
@@ -170,7 +194,9 @@ impl AgentHub {
                     .flatten()
                     .and_then(|path| std::fs::read_to_string(path).ok())
                     .and_then(|title| normalize_conversation_title(&title));
+                let attachments = restored_attachments(&t);
                 turns.push(TurnRecord {
+                    attachments,
                     backend: super::python_agent::session_backend(
                         &path,
                         t.provider.as_deref().unwrap_or_default(),
@@ -475,7 +501,7 @@ pub async fn save_assistant_branch(
     drop(record);
     pending.persist_noclobber(&path).map_err(|error| ApiError::conflict(format!("The branch record was not published: {error}. Keep your draft and refresh history.")))?;
     let last_message_at_ms = recorded_message_time(&path, &turn_id);
-    let turn = TurnRecord {backend: "python".into(), id: turn_id, parent_id: source.parent_id, parent_is_user: source.parent_is_user, prompt: source.prompt, title: None, answer: Some(body.answer), status: "ok".into(), error: None, created_at: now_rfc3339(), last_message_at_ms, provider: "human-edited".into(), model: "Edited answer".into(), usage: Some(Usage::default()), commands: Vec::new(),
+    let turn = TurnRecord {attachments: Vec::new(), backend: "python".into(), id: turn_id, parent_id: source.parent_id, parent_is_user: source.parent_is_user, prompt: source.prompt, title: None, answer: Some(body.answer), status: "ok".into(), error: None, created_at: now_rfc3339(), last_message_at_ms, provider: "human-edited".into(), model: "Edited answer".into(), usage: Some(Usage::default()), commands: Vec::new(),
         session: path.strip_prefix(state.index.root()).unwrap_or(&path).display().to_string() };
     turns.push(turn.clone());
     Ok(Json(turn))
@@ -529,24 +555,8 @@ pub async fn start_turn(
                 "Chat attachments currently require Hickory Python. Switch agents and retry.",
             ));
         }
-        if body.context.attachments.len() > 8
-            || body
-                .context
-                .attachments
-                .iter()
-                .map(|a| a.data.len())
-                .sum::<usize>()
-                > 524288
-        {
-            return Err(ApiError::bad_request(
-                "Attachments exceed the message budget. Remove some files and retry.",
-            ));
-        }
-        for attachment in &body.context.attachments {
-            attachment.bytes().map_err(|e| {
-                ApiError::bad_request(format!("Cannot attach {}: {e}", attachment.name))
-            })?;
-        }
+        super::agent_context::ChatAttachment::validate_all(&body.context.attachments)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
     }
     if backend == "builtin" {
         return Err(ApiError::bad_request(
@@ -687,6 +697,7 @@ pub async fn start_turn(
                     .unwrap_or_else(|_| abs.display().to_string())
             });
         turns.push(TurnRecord {
+            attachments: body.context.attachments.iter().cloned().map(Arc::new).collect(),
             backend: backend.clone(),
             id: turn_id.clone(),
             parent_id: body.parent_id.clone(),
@@ -1337,6 +1348,10 @@ fn allow_message_fences(state: &LocalState) -> ApiResult<()> {
 
 fn recorded_turn(state: &LocalState, doc: &str, turn_id: &str) -> ApiResult<TurnRecord> {
     allow_message_fences(state)?;
+    find_recorded_turn(state, doc, turn_id)
+}
+
+fn find_recorded_turn(state: &LocalState, doc: &str, turn_id: &str) -> ApiResult<TurnRecord> {
     let subject = super::agent_context::subject(state, doc)?;
     let root = super::agent_context::session_root(state, doc)?;
     state.agent.hydrate(&root, doc, &subject);
@@ -1397,6 +1412,7 @@ mod recorded_fence_debug_tests {
 
     fn fixture() -> TurnRecord {
         TurnRecord {
+            attachments: Vec::new(),
             backend: "fixture".into(), id: "fixture".into(), parent_id: None, parent_is_user: false,
             title: None,
             prompt: "Prose 😀\r\n  ```python\r\n  value = 41\r\n  print(value + 1)\r\n  ```\r\n\r\n```python\r\nraise RuntimeError('wrong fence')\r\n```\r\n".into(),
@@ -1681,6 +1697,23 @@ pub(super) fn recorded_message_time(path: &std::path::Path, turn: &str) -> Optio
         .last_message_at_ms
 }
 
+pub async fn attachment(
+    State(state): State<LocalState>,
+    Path((doc, turn, index)): Path<(String, String, usize)>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<axum::response::Response> {
+    let row = find_recorded_turn(&state, &doc, &turn)?;
+    let item = row.attachments.get(index)
+        .ok_or_else(|| ApiError::not_found("Attachment is unavailable. Refresh this conversation."))?;
+    let mime = item.preview_type()
+        .ok_or_else(|| ApiError::unprocessable("This attachment has no media preview."))?;
+    let bytes = item.bytes().map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let bytes = axum::body::Bytes::from(bytes);
+    super::asset::media_response(mime, bytes.len() as u64, &headers, |start, count| async move {
+        Ok(axum::body::Body::from(bytes.slice(start as usize..(start + count) as usize)))
+    }).await
+}
+
 pub async fn list_turns(State(state): State<LocalState>, Path(id): Path<String>) -> Json<Value> {
     if let Ok(doc_path) = super::agent_context::subject(&state, &id)
         && let Ok(root) = super::agent_context::session_root(&state, &id)
@@ -1748,6 +1781,7 @@ mod tests {
 
     fn turn(id: &str, parent: Option<&str>, answer: Option<&str>) -> TurnRecord {
         TurnRecord {
+            attachments: Vec::new(),
             backend: "python".into(),
             id: id.into(),
             title: None,
@@ -1855,6 +1889,7 @@ mod tests {
 
     fn priced_turn(id: &str, model: &str, usage: Option<Usage>) -> TurnRecord {
         TurnRecord {
+            attachments: Vec::new(),
             model: model.into(),
             usage,
             ..turn(id, None, Some("a"))

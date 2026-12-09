@@ -682,8 +682,12 @@ pub async fn run_conversation(
     }
     initial.record(SessionEvent::Context { kind: "python-runtime", data: &json!({"backend":"python","turn":conversation.turn,"context":conversation.context,"prior_turns":conversation.prior_turns.iter().map(|t| json!({"prompt":t.prompt,"answer":t.answer})).collect::<Vec<_>>()}) });
     if !conversation.context.is_empty() {
+        let context_for_reading = serde_json::from_str::<Value>(&conversation.context).ok().and_then(|mut value| {
+            value["editors"].as_object_mut()?.remove("attachments")?;
+            Some(value.to_string())
+        });
         initial.record(SessionEvent::EditorContext {
-            text: &conversation.context,
+            text: context_for_reading.as_deref().unwrap_or(&conversation.context),
         });
     }
     initial.record(SessionEvent::End);
@@ -800,6 +804,9 @@ pub async fn run_conversation(
                     bootstrap_references.push(node.id);
                     descriptions
                         .push(json!({"name":attachment.name,"kind":"image","bytes":bytes.len()}));
+                } else if attachment.video_type().is_some() {
+                    descriptions.push(json!({"name":attachment.name,"kind":"video","bytes":bytes.len(),
+                        "notice":"Video is available for playback in the conversation."}));
                 } else {
                     let representation = match String::from_utf8(bytes) {
                         Ok(text) => json!({"encoding":"utf-8","content":text}),
