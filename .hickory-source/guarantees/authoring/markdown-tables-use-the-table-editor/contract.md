@@ -8,6 +8,9 @@ when the document opens,
 then the table uses the same grid as a CSV table, with the first row as its
 header and a rail action to reveal its Markdown source.
 
+Clicking anywhere inside an editable cell selects it, including the blank
+area in a row made taller by another cell's wrapped text.
+
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
 ## Read the detailed requirements

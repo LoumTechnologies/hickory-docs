@@ -1826,6 +1826,13 @@ def table_focus_controls_acceptance(driver, folder, backend):
     (folder / "table-focus.md").write_text(
         "Before the table.\n\n| A | B |\n| --- | --- |\n| one | two |\n\nAfter the table.\n"
     )
+    # A long value wraps in the third column. The other cells share its height.
+    selection_source = (
+        "| A | B | C |\n| --- | --- | --- |\n"
+        "| one | | This text wraps and makes the row taller than the other cells. "
+        "This second sentence gives the row more room to wrap. |\n"
+    )
+    (folder / "table-selection.md").write_text("# Select cells\n\n" + selection_source)
     driver.act("open", path="table-focus.md")
     inline = driver.act("table-focus-controls", adjacent=True)
     assert inline["geometry"] == inline["focusedGeometry"], inline
@@ -1836,6 +1843,10 @@ def table_focus_controls_acceptance(driver, folder, backend):
     above, below = inline["above"], inline["below"]
     assert above["y"] < previous[1] and above["y"] + above["height"] > previous[0], inline
     assert below["y"] < following[1] and below["y"] + below["height"] > following[0], inline
+
+    driver.act("open", path="table-selection.md")
+    assert driver.act("select-table-cell-below-text", row=1, column=0) == {"cell": "A2", "text": "one"}
+    assert driver.act("select-table-cell-below-text", row=1, column=1) == {"cell": "B2", "text": ""}
 
     native_url = (ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table"
     driver.act("native-table", url=native_url, backend=backend, source="A,B\none,two\n", format="csv",
@@ -1851,6 +1862,13 @@ def table_focus_controls_acceptance(driver, folder, backend):
     assert bounded["geometry"] == bounded["focusedGeometry"], bounded
     assert bounded["above"]["y"] + bounded["above"]["height"] <= bounded["geometry"]["y"], bounded
     assert bounded["below"]["y"] >= bounded["geometry"]["y"] + bounded["geometry"]["height"], bounded
+
+    # Apple and Android package the same spreadsheet bundle. Exercise mouse
+    # and touch input on it while keeping the host-supplied table unchanged.
+    driver.act("native-table", url=native_url, backend=backend, source=selection_source, format="markdown", touch=True)
+    assert driver.act("select-table-cell-below-text", row=1, column=0) == {"cell": "A2", "text": "one"}
+    assert driver.act("select-table-cell-below-text", row=1, column=1, touch=True) == {"cell": "B2", "text": ""}
+    assert driver.act("native-table-source") == selection_source
 
 
 def table_dataflow_acceptance(driver, folder, backend):

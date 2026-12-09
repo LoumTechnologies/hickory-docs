@@ -4380,6 +4380,24 @@ try {
           value = await content.locator('[class*="cm-st-"]').allTextContents();
           break;
         }
+        case "select-table-cell-below-text": {
+          const table = page.getByTestId("table-panel");
+          const text = table.locator(`.table-panel__cell[data-row="${request.row}"][data-column="${request.column}"]`);
+          const cell = text.locator("..");
+          await cell.scrollIntoViewIfNeeded();
+          const content = await text.boundingBox(), bounds = await cell.boundingBox();
+          const contentBottom = content.y + content.height - bounds.y;
+          // Aim below the text box and clear of the resize edge.
+          if (bounds.height - contentBottom < 10) throw new Error("Expected room below cell text");
+          const position = { x: bounds.width / 2, y: (contentBottom + bounds.height) / 2 };
+          if (request.touch) await cell.tap({ position });
+          else await cell.click({ position });
+          value = {
+            cell: await table.getByTestId("table-panel-name").textContent(),
+            text: await table.locator(".table-panel__formula").inputValue(),
+          };
+          break;
+        }
         case "table-focus-controls": {
           const table = page.getByTestId("table-panel");
           const formula = table.getByRole("textbox", { name: "Cell contents", includeHidden: true });
@@ -4450,7 +4468,7 @@ try {
           value = { text: await region.textContent(), editable: await page.locator('.table-panel__formula:not(:disabled),[contenteditable="true"]').count() }; break;
         }
         case "native-table": {
-          await page.close(); page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+          await page.close(); page = await browser.newPage({ viewport: { width: 900, height: 700 }, hasTouch: request.touch ?? false });
           nativeTable = { revision: "native:0", source: request.source, format: request.format, readonly: false, language: request.language, header: request.header ?? false, scope: request.scope, reserveControlSpace: request.reserveControlSpace };
           let revision = 0;
           await page.exposeBinding("tableHostMessage", async (_, json) => {

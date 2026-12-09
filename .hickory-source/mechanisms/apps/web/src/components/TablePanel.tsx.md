@@ -315,6 +315,12 @@ Touch and pen also use the sweep to extend ordinary cell selection. Keep
 native panning available on unselected cells, and let a second stationary tap
 open a cell for editing. Only the pointer that began a sweep can end it.
 
+Mouse gestures belong to the table cell. Wrapped prose in a neighboring
+column can make the row taller than this cell's text box, so clicks and drag
+selection must also work in the space below the text. Keep the inline input
+available for normal text editing and let links and resize grips handle their
+own gestures.
+
 An undeclared Simple grid offers Python as soon as the author types a formula.
 Commit the first formula before enabling the interpreter. If the opened source
 already contains equals-prefixed cells, the language picker enables calculation
@@ -1512,7 +1518,28 @@ export function TablePanel({
                           if (event.target instanceof Element && event.target.closest(".table-panel__link")) return;
                           if ("pointerType" in event.nativeEvent && ["touch", "pen"].includes(String(event.nativeEvent.pointerType))) { event.preventDefault(); event.stopPropagation(); }
                         }}
-                        onMouseEnter={() => fill.over(row, column)}
+                        onMouseDown={event => {
+                          if (!editable || event.button === 2 || inAField(event)) return;
+                          event.preventDefault();
+                          // Formula pointing keeps the draft focused until the pick or click.
+                          if (pointing) return;
+                          dragging.current = "cells";
+                          if (event.shiftKey) extend(row, column);
+                          else select(row, column);
+                        }}
+                        onMouseEnter={() => {
+                          if (fill.dragging()) fill.over(row, column);
+                          else if (editable && dragging.current === "cells") extend(row, column);
+                        }}
+                        onClick={event => {
+                          if (!editable || inAField(event) || pointTo(row, column)) return;
+                          // A click can also arrive without a mousedown.
+                          if (event.shiftKey) extend(row, column);
+                          else select(row, column);
+                        }}
+                        onDoubleClick={event => {
+                          if (!inAField(event)) edit(row, column);
+                        }}
                         onContextMenu={(event) => openMenu(event, row, column)}
                       >
                         <TableCell
@@ -1545,38 +1572,6 @@ export function TablePanel({
                           editable={editable}
                           inputRef={inputRef}
                           selectedRef={selectedRef}
-                          onDown={(event) => {
-                            // A successful formula pick consumes the pointer press.
-                            // A declined pick leaves the draft focused until click.
-                            if (pointing) return;
-                            dragging.current = "cells";
-                            if (event.shiftKey) extend(row, column);
-                            else select(row, column);
-                          }}
-                          onEnter={() => {
-                            if (fill.dragging()) { fill.over(row, column); return; }
-                            if (dragging.current === "cells")
-                              extend(row, column);
-                          }}
-                          onSelect={(event) => {
-                            if (pointTo(row, column)) return;
-                            // Not a reference: the ordinary click it was, and
-                            // the formula it interrupted ends here rather
-                            // than through a blur that never came (the
-                            // mousedown was swallowed to keep the input
-                            // focused).
-                            // The mousedown has already selected this cell
-                            // — unless we were pointing, when it was
-                            // swallowed to keep the input focused, and this
-                            // click is the whole act.
-                            // Doing it again is how a click stands on its own
-                            // — a synthetic one, or a browser that sends no
-                            // mousedown — and re-selecting the same cell
-                            // costs nothing.
-                            if (event.shiftKey) extend(row, column);
-                            else select(row, column);
-                          }}
-                          onEdit={() => edit(row, column)}
                           onDraft={typed}
                           onCaretActivity={() => { preferredCaretX.current = null; }}
                           onPoint={pointKey}

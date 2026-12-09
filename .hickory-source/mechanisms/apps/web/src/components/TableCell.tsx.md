@@ -57,10 +57,6 @@ export interface TableCellProps {
   editable: boolean;
   inputRef: React.MutableRefObject<HTMLInputElement | null>;
   selectedRef: React.MutableRefObject<HTMLElement | null>;
-  onDown: (event: React.MouseEvent) => void;
-  onEnter: () => void;
-  onSelect: (event: React.MouseEvent) => void;
-  onEdit: () => void;
   onDraft: (value: string) => void;
   onCaretActivity: () => void;
   onPoint: (event: React.KeyboardEvent<HTMLInputElement>) => boolean;
@@ -74,6 +70,9 @@ export interface TableCellProps {
 </storycode:copy>
 <a id="f-59dbc5d33133-TableCell"></a>
 ### `TableCell`
+
+Keep keyboard focus on the displayed value or the input while editing. The
+surrounding table cell owns mouse selection across the full row height.
 
 <storycode:copy id="f-59dbc5d33133-TableCell">
 export function TableCell({
@@ -93,10 +92,6 @@ export function TableCell({
   editable,
   inputRef,
   selectedRef,
-  onDown,
-  onEnter,
-  onSelect,
-  onEdit,
   onDraft,
   onCaretActivity,
   onPoint,
@@ -127,18 +122,6 @@ export function TableCell({
         role={editable ? "gridcell" : undefined}
         tabIndex={editable ? 0 : undefined}
         data-tip={problem ?? (value !== shown ? value : undefined)}
-        onMouseDown={
-          editable
-            ? (event) => {
-                if (event.button === 2) return;
-                event.preventDefault();
-                onDown(event);
-              }
-            : undefined
-        }
-        onMouseEnter={editable ? onEnter : undefined}
-        onClick={editable ? onSelect : undefined}
-        onDoubleClick={editable ? onEdit : undefined}
         onKeyDown={editable ? onKeys : undefined}
       >
         {renderedText ?? (shown === "" ? " " : shown)}
