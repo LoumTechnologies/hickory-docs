@@ -45,6 +45,10 @@ Use `behavior.py locate <output-path>` to find its construction and every fragme
 A narrative owner is not proof of adequate explanation: inspect the explicit gaps
 in `hickory-dogfood/narrative-map.json` and do not invent coverage or guarantees.
 
+When making adjustments to the UI, apply that change to all frontends in this repository unless the user has specified otherwise.
+
+Keep a list of features we have tacked on top of git in docs/git-usage.md; also include annoyances with using git with hickory docs. I will use this to evaluate the features needed for a new VCS should I decide to implement such a thing.
+
 ## UI responsiveness
 
 Prefer a snappy, eventually consistent UI. Open every file — literate or plain,
