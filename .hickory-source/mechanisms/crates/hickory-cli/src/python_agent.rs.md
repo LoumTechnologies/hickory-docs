@@ -167,6 +167,12 @@ pub struct HistoryCapture {
 
 #[async_trait::async_trait]
 pub trait Review: Send {
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn standalone_turn(&self) -> Option<String> {
+        None
+    }
     fn command_access(&self) -> bool {
         false
     }
@@ -231,44 +237,142 @@ pub struct TerminalReview;
 ### `impl-Review for TerminalReview`
 
 <storycode:copy id="f-609d98dd1fad-impl-Review-for-TerminalReview">
+// The document cell runner still uses TerminalReview. Only the explicit
+// workspace CLI entry point can request command grants.
+pub struct WorkspaceTerminalReview {
+    read_only: bool,
+    state: crate::serve::LocalState,
+    turn: String,
+    history: crate::serve::python_agent::History,
+    command_grants: Vec<(Value, command::Grant)>,
+}
+
+impl WorkspaceTerminalReview {
+    pub fn new(state: crate::serve::LocalState, read_only: bool) -> Self {
+        let turn = hick_context_store::fresh_id();
+        Self {
+            read_only,
+            history: crate::serve::python_agent::History::standalone(&state, &turn),
+            state,
+            turn,
+            command_grants: Vec::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Review for WorkspaceTerminalReview {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn standalone_turn(&self) -> Option<String> {
+        Some(self.turn.clone())
+    }
+
+    fn command_access(&self) -> bool {
+        !self.read_only
+    }
+
+    async fn approve_command(
+        &mut self, details: &Value, grant: &command::Grant, preview: &str,
+    ) -> Result<Option<&'static str>> {
+        let argv = &details["argv"];
+        if self.command_grants.iter().any(|(args, directory)| args == argv && directory.same_directory(grant)) {
+            return Ok(Some("remembered"));
+        }
+        let decision = terminal_decision(format!(
+            "\nAgent command proposal\n{preview}Type 'approve' to run once or 'always' for matching commands in this run: "
+        )).await?;
+        Ok(match decision.as_str() {
+            "approve" => Some("once"),
+            "always" => {
+                if self.command_grants.len() >= 128 {
+                    self.command_grants.remove(0);
+                }
+                self.command_grants.push((argv.clone(), grant.clone()));
+                Some("always")
+            }
+            _ => None,
+        })
+    }
+
+    fn publish_command(&self, record: &Value) {
+        if matches!(record["state"].as_str(), Some("exited" | "timed_out" | "cancelled" | "refused" | "declined")) {
+            eprintln!("Agent command: {}", record);
+        }
+    }
+
+    fn ui_tools(&self) -> Vec<Value> {
+        let mut tools = crate::serve::agent_proposals::catalogue();
+        tools.push(crate::serve::python_agent::git_status_tool());
+        tools.extend(crate::serve::python_agent::history_tools());
+        tools
+    }
+
+    async fn history_tool(&mut self, name: &str, arguments: Value) -> Result<(Value, Option<HistoryCapture>)> {
+        self.history.call(name, arguments).await
+    }
+
+    async fn ui_call(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        if name == "git_status" {
+            return crate::serve::python_agent::git_status(&self.state, arguments).await;
+        }
+        ensure!(name == "propose_workspace_changes", "This action needs a connected Agent pane");
+        let result = crate::serve::agent_proposals::from_agent(
+            self.state.clone(),
+            &crate::serve::acp::edits::Edits::default(),
+            format!("python-agent-turn:{}", self.turn),
+            &arguments,
+        ).await.map_err(|error| anyhow::anyhow!("{}", error.message()))?.0;
+        Ok(crate::serve::agent_proposals::summary(&result))
+    }
+
+    async fn approve(&mut self, proposal: &Proposal) -> Result<bool> {
+        TerminalReview.approve(proposal).await
+    }
+}
+
 #[async_trait::async_trait]
 impl Review for TerminalReview {
     fn private_prediction_safe(&self) -> bool {
         true
     }
     async fn approve(&mut self, proposal: &Proposal) -> Result<bool> {
-        use std::io::{IsTerminal, Write};
-        if !std::io::stdin().is_terminal() {
-            eprintln!("agent: edit refused: separate interactive human approval required");
-            return Ok(false);
-        }
-        let proposal = proposal.clone();
-        // A blocked terminal read cannot be cancelled. Do not put it in Tokio's
-        // blocking pool: runtime shutdown would wait for it after Ctrl-C.
-        let (send, receive) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("hickory-agent-review".into())
-            .spawn(move || {
-                let result = (|| -> Result<bool> {
-                    let diff = similar::TextDiff::from_lines(&proposal.before, &proposal.after);
-                    eprintln!(
-                        "\nAgent edit proposal: {} ({})\n{}",
-                        proposal.surface,
-                        proposal.tool,
-                        diff.unified_diff().header("before", "proposed")
-                    );
-                    eprint!("Modify these protected bytes? Type 'approve' to accept: ");
-                    std::io::stderr().flush()?;
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    Ok(line.trim() == "approve")
-                })();
-                let _ = send.send(result);
-            })?;
-        receive
-            .await
-            .context("Terminal review ended without a decision")?
+        let diff = similar::TextDiff::from_lines(&proposal.before, &proposal.after);
+        Ok(terminal_decision(format!(
+            "\nAgent edit proposal: {} ({})\n{}\nModify these protected bytes? Type 'approve' to accept: ",
+            proposal.surface,
+            proposal.tool,
+            diff.unified_diff().header("before", "proposed")
+        )).await? == "approve")
     }
+}
+
+async fn terminal_decision(preview: String) -> Result<String> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        eprintln!("agent: approval requires an interactive terminal");
+        return Ok(String::new());
+    }
+    // A blocked terminal read cannot be cancelled. Do not put it in Tokio's
+    // blocking pool: runtime shutdown would wait for it after Ctrl-C.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("hickory-agent-review".into())
+        .spawn(move || {
+            let result = (|| -> Result<String> {
+                eprint!("{preview}");
+                std::io::stderr().flush()?;
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                Ok(line.trim().to_owned())
+            })();
+            let _ = send.send(result);
+        })?;
+    receive
+        .await
+        .context("Terminal review ended without a decision")?
 }
 </storycode:copy>
 <a id="f-609d98dd1fad-append"></a>
@@ -415,6 +519,13 @@ fn validate_source(root: &Path, path: &Path, replacement: Option<&str>) -> Resul
 ### `allowed`
 
 <storycode:copy id="f-609d98dd1fad-allowed">
+/// Only known observations are eligible in planning mode. Running a checker,
+/// acting on the UI or contacting an arbitrary external tool can have effects.
+fn planning_tool(name: &str) -> bool {
+    matches!(name, "read_doc" | "read_output" | "read_file" | "list_docs" | "search"
+        | "git_status" | "history_search" | "history_read" | "ui_observe")
+}
+
 fn allowed(name: &str) -> bool {
     matches!(
         name,
@@ -474,6 +585,7 @@ struct Host<'a> {
     limits: RuntimeLimits,
     client: &'a dyn LlmClient,
     review: &'a mut dyn Review,
+    external_tools: crate::serve::python_agent::ExternalTools,
     server: Server,
     private: Option<crate::engine::mcp::Remote>,
     private_failure: Option<PrivateFailure>,
@@ -548,6 +660,15 @@ pub async fn run(
     client: &dyn LlmClient,
     review: &mut dyn Review,
 ) -> Result<PathBuf> {
+    run_with_context(config, client, review, String::new()).await
+}
+
+pub async fn run_with_context(
+    config: Config,
+    client: &dyn LlmClient,
+    review: &mut dyn Review,
+    context: String,
+) -> Result<PathBuf> {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let signal = tokio::spawn(async move {
@@ -555,15 +676,25 @@ pub async fn run(
             flag.store(true, Ordering::Relaxed);
         }
     });
+    let turn = review.standalone_turn();
     let result = run_conversation(
         config,
         client,
         review,
         Conversation {
             cancel: Some(cancel),
+            context,
+            turn,
+            provider: client.provider_name().to_owned(),
             ..Default::default()
         },
-        &mut |_| {},
+        &mut |event| {
+            if let AgentEvent::ToolFinished { name, text, .. } = event
+                && name == "mcp_configuration"
+            {
+                eprintln!("{text}");
+            }
+        },
     )
     .await;
     signal.abort();
@@ -742,6 +873,8 @@ pub async fn run_conversation(
         executor.clone(),
         session.clone(),
     );
+    let read_only = review.read_only();
+    ensure!(!read_only || private.is_none(), "Planning is unavailable in private prediction");
     let mut catalogue = if let Some(remote) = &private {
         remote.private_catalogue().await?
     } else {
@@ -755,19 +888,40 @@ pub async fn run_conversation(
             .as_array_mut()
             .unwrap()
             .retain(|tool| tool["name"].as_str().is_some_and(allowed));
-        if let Some(contract) = conversation.changeset {
-            server.agent_set_changeset(contract);
-        } else {
-            server.agent_begin_changeset()?;
+        if !read_only {
+            if let Some(contract) = conversation.changeset {
+                server.agent_set_changeset(contract);
+            } else {
+                server.agent_begin_changeset()?;
+            }
         }
     }
     catalogue["tools"]
         .as_array_mut()
         .unwrap()
         .extend(review.ui_tools());
-    if private.is_none() && review.command_access() {
+    if private.is_none() && review.command_access() && !read_only {
         catalogue["tools"].as_array_mut().unwrap().push(command::schema());
     }
+    if read_only {
+        catalogue["read_only"] = json!(true);
+        catalogue["tools"].as_array_mut().unwrap().retain(|tool| {
+            tool["name"].as_str().is_some_and(planning_tool)
+        });
+    }
+    let external_tools = if private.is_none() && !read_only {
+        let (tools, schemas, issues) = crate::serve::python_agent::ExternalTools::load(&config.root).await;
+        catalogue["tools"].as_array_mut().unwrap().extend(schemas);
+        if !issues.is_empty() {
+            metadata(&session, "python-mcp-configuration", &json!({"issues":issues}))?;
+            (on_event)(AgentEvent::ToolFinished {
+                name: "mcp_configuration".into(), ok: false, text: issues.join("\n"),
+            });
+        }
+        tools
+    } else {
+        Default::default()
+    };
     let mut bootstrap = json!({
         "prompt":config.prompt,"max_turns":config.max_turns,"context":conversation.context,
         "document":config.doc.as_ref().map(|doc| doc.strip_prefix(&config.root).unwrap_or(doc).display().to_string()),
@@ -916,6 +1070,7 @@ pub async fn run_conversation(
         cancel: conversation.cancel.as_deref(),
         client,
         review,
+        external_tools,
         server,
         private,
         private_failure: None,
@@ -1060,7 +1215,7 @@ pub async fn run_conversation(
         }
         return Err(error);
     }
-    let artifact = if host.private.is_some() {
+    let artifact = if host.private.is_some() || read_only {
         None
     } else {
         Some(host.server.agent_completion()?)

@@ -374,6 +374,33 @@ async fn python_history_search_reads_exact_branch_bound_receipts() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn planning_returns_prose_and_refuses_hidden_mutation_tools() {
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    let model = Model::new([
+        json!({"python":"print(tool('run_command', {'argv':['touch','planned-file']}))"}),
+        json!({"python":"print(tool('create_doc', {'doc':'invented.md','input':'mutation'}))"}),
+        json!({"done":"## Plan\n\nRead the source, then add a focused test."}),
+    ]);
+    app.state.agent.set_llm_override(model.clone());
+    let id = app.send("/plan Inspect before making changes", None).await;
+    let turn = app.wait(&id).await;
+    assert_eq!(turn["status"], "ok", "{turn}");
+    assert_eq!(turn["answer"], "## Plan\n\nRead the source, then add a focused test.");
+    assert!(!app.root.join("planned-file").exists());
+    assert!(!app.root.join("invented.md").exists());
+    let requests = model.requests.lock().unwrap();
+    let system = &requests[0][0].content;
+    assert!(system.contains("read-only planning mode"));
+    assert!(!system.contains("\"name\": \"run_command\""));
+    assert!(requests.iter().flatten().any(|message| message.content.contains("Read-only planning cannot call")));
+    let session = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
+    assert!(session.contains("python-plan-completion"));
+    assert!(!session.contains("python-verified-changeset"));
+}
+
 // Contract: .hickory-source/frontends/contract.md
 #[tokio::test(flavor = "multi_thread")]
 async fn python_git_status_is_read_only_and_answers_with_bare_markdown() {

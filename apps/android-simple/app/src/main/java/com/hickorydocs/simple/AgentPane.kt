@@ -1004,7 +1004,7 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
                     })
             DropdownMenu(expanded, { expanded = false }) {
                 Column(Modifier.widthIn(max = 280.dp).padding(12.dp)) {
-                    AgentChoice("Provider", session.provider, listOf("codex-subscription" to "Codex", "claude-subscription" to "Claude", "grok-subscription" to "Grok"), !session.running) {
+                    AgentChoice("Provider", session.provider, listOf("codex-subscription" to "ChatGPT Subscription", "claude-subscription" to "Claude", "grok-subscription" to "Grok"), !session.running) {
                         session.provider = it; session.model = ""; session.effort = ""; custom = false
                     }
                     AgentChoice("Model", if (custom) "custom" else session.model, listOf("" to "Default (${models.first()})") + models.map { it to it } + ("custom" to "Custom model…"), !session.running) {

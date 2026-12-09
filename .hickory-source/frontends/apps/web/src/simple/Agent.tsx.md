@@ -871,7 +871,7 @@ workspace server's catalog, with a provider default and a manual model fallback.
 
 <ui:copy id="simple-agent-status-controls">
 const subscriptionChoices = {
-  "codex-subscription": { name: "Codex", icon: "⌘", models: ["gpt-6.1-sol"], efforts: ["low", "medium", "high", "xhigh", "max"], login: "codex login" },
+  "codex-subscription": { name: "ChatGPT", icon: "⌘", models: ["gpt-6.1-sol"], efforts: ["low", "medium", "high", "xhigh", "max"], login: "codex login" },
   "claude-subscription": { name: "Claude", icon: "✳", models: ["sonnet", "opus", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"], login: "claude auth login" },
   "grok-subscription": { name: "Grok", icon: "◈", models: ["grok-build"], efforts: [], login: "grok login" },
 };
@@ -926,7 +926,7 @@ export function AgentStatus({ session }: { session: AgentSession }) {
       style={{ left: Math.max(8, Math.min(anchor.current?.getBoundingClientRect().left ?? 8, window.innerWidth - 298)), bottom: window.innerHeight - (anchor.current?.getBoundingClientRect().top ?? window.innerHeight) + 4 }}>
       <label>Provider<select aria-label="Provider" disabled={session.running} title={session.running ? "Wait for the current operation to finish." : undefined} value={provider} onChange={event => {
         session.provider = event.target.value; session.model = ""; session.effort = ""; setCustom(false); session.publish();
-      }}>{Object.entries(subscriptionChoices).map(([id, option]) => <option key={id} value={id}>{option.name} subscription</option>)}</select></label>
+      }}>{Object.entries(subscriptionChoices).map(([id, option]) => <option key={id} value={id}>{id === "codex-subscription" ? "ChatGPT Subscription" : option.name + " subscription"}</option>)}</select></label>
       <label>Model<select aria-label="Model" disabled={session.running} title={session.running ? "Wait for the current operation to finish." : undefined} value={custom ? "custom" : session.model} onChange={event => {
         setCustom(event.target.value === "custom");
         if (event.target.value !== "custom") change("model", event.target.value);

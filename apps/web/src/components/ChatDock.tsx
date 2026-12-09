@@ -52,7 +52,7 @@ export const PROVIDERS: { id: string; label: string; defaultModel: string }[] =
   [
     { id: "anthropic", label: "Anthropic", defaultModel: "claude-sonnet-5" },
     { id: "openai", label: "OpenAI", defaultModel: "gpt-5" },
-    { id: "codex-subscription", label: "Codex — ChatGPT subscription", defaultModel: "gpt-6.1-sol" },
+    { id: "codex-subscription", label: "ChatGPT Subscription", defaultModel: "gpt-6.1-sol" },
     { id: "grok-subscription", label: "Grok — subscription", defaultModel: "grok-build" },
     { id: "deepseek", label: "DeepSeek", defaultModel: "deepseek-chat" },
     { id: "grok", label: "xAI (Grok)", defaultModel: "grok-4" },

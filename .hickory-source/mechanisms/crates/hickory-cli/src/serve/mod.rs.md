@@ -373,7 +373,7 @@ mod project_publish;
 ### `python_agent`
 
 <storycode:copy id="f-09ea558208cd-python_agent">
-mod python_agent;
+pub mod python_agent;
 </storycode:copy>
 <a id="f-09ea558208cd-revision_projects"></a>
 ### `revision_projects`
@@ -1879,7 +1879,7 @@ mod specification_coverage;
 </storycode:copy>
 
 <storycode:copy id="agent-proposal-server-module">
-mod agent_proposals;
+pub(crate) mod agent_proposals;
 mod editor_recovery;
 </storycode:copy>
 

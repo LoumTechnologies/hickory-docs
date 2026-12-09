@@ -4,10 +4,11 @@
 For: Authors using an agent to change documents while retaining review control.
 
 A model snippet runs in Monty and can request `run_command` through the ordinary
-host tool protocol. In an open workspace folder, the Agent pane asks the user
-to authorize the exact arguments and resolved directory in the conversation.
-The user can decline, allow the invocation once, or allow repeats of the same
-arguments and directory for this conversation while the server is running.
+host tool protocol. The Agent pane and `hick agent` each ask the user to
+authorize the exact arguments and resolved directory. A user can decline,
+allow one invocation, or allow repeats with the same arguments and directory.
+The Agent pane keeps repeat grants for the conversation while the server runs.
+The terminal keeps repeat grants for its invocation.
 Document auto-accept does not authorize commands. The approved directory is
 both the working directory and the persistent write scope, including for child
 processes. A command can initialize Git in the actual folder.
@@ -31,7 +32,9 @@ command and cleans up its descendants. Writes already made may persist.
 ## Limits of the evidence
 
 Trusted runtime installations and host policies remain assumptions. This is not an adversarial same-user security boundary. Standalone development has a different confinement boundary.
-The command tool is exposed in the ordinary Agent pane with an open folder.
+An implementation turn in an open folder can request commands. In a planning
+turn the host advertises observation tools and rejects mutations, even when a
+snippet names a hidden tool directly. The plan remains ordinary session text.
 Linux uses PID namespaces for descendant cleanup. macOS also looks for
 descendants that left the process group using a sandbox marker. A process
 scan is best effort when processes are being created or reaped concurrently.

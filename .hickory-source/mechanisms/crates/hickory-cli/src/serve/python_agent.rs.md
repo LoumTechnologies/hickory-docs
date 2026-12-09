@@ -29,7 +29,7 @@ use axum::{
 use hickory_agent::{AgentEvent, LlmClient, PriorTurn, Usage};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::{Path as FsPath, PathBuf}, sync::Arc, time::Duration};
 
 #[derive(Default, Deserialize, serde::Serialize)]
 pub struct Settings {
@@ -422,6 +422,416 @@ pub fn session_backend(path: &std::path::Path, provider: &str) -> String {
     }
 }
 </storycode:copy>
+## Connect user-configured MCP servers
+
+Both the terminal and Agent pane use the same model-facing catalogue. A repository
+cannot register a process or a remote endpoint by including text in its source.
+The host reads machine-local configuration, negotiates the tool catalogue and
+dispatches only the names advertised for this run. Planning turns skip these
+connections because a third-party tool can have effects outside the workspace.
+
+<storycode:copy id="python-agent-external-tools">
+const MCP_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_LIMIT: usize = 512 * 1024;
+const MCP_PROTOCOL: &str = "2025-06-18";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct McpConfig {
+    mcp_servers: std::collections::BTreeMap<String, McpServerConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum McpServerConfig {
+    Stdio(McpProcess),
+    Http(McpEndpoint),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpProcess {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpEndpoint {
+    url: reqwest::Url,
+    bearer_token_env_var: Option<String>,
+}
+
+enum McpConnection {
+    Stdio(Arc<super::acp::transport::Rpc>),
+    Http(McpHttp),
+}
+
+struct McpHttp {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    token: Option<String>,
+    session: Option<reqwest::header::HeaderValue>,
+    protocol: Option<String>,
+    next: u64,
+}
+
+impl McpHttp {
+    async fn post(&mut self, method: &str, params: Value, notify: bool) -> anyhow::Result<Value> {
+        use anyhow::{Context, ensure};
+        let id = self.next;
+        self.next += 1;
+        let mut message = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if !notify {
+            message["id"] = json!(id);
+        }
+        let mut request = self
+            .client
+            .post(self.url.clone())
+            .header("accept", "application/json, text/event-stream")
+            .json(&message);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(session) = &self.session {
+            request = request.header("mcp-session-id", session);
+        }
+        if let Some(protocol) = &self.protocol {
+            request = request.header("mcp-protocol-version", protocol);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| error.without_url())?
+            .error_for_status()
+            .map_err(|error| error.without_url())?;
+        if method == "initialize" {
+            self.session = response.headers().get("mcp-session-id").cloned();
+        }
+        if notify {
+            return Ok(Value::Null);
+        }
+        let sse = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| error.without_url())?
+        {
+            ensure!(
+                bytes.len() + chunk.len() <= MCP_LIMIT,
+                "MCP response exceeds the size limit"
+            );
+            bytes.extend_from_slice(&chunk);
+            if sse {
+                if let Ok(body) = std::str::from_utf8(&bytes) {
+                    let normalized = body.replace("\r\n", "\n");
+                    for event in normalized
+                        .split_inclusive("\n\n")
+                        .filter(|event| event.ends_with("\n\n"))
+                    {
+                        let data = event
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data:"))
+                            .map(|line| line.strip_prefix(' ').unwrap_or(line))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if let Ok(reply) = serde_json::from_str::<Value>(&data)
+                            && reply["id"] == id
+                        {
+                            return mcp_result(reply, id);
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(!sse, "MCP stream closed without a matching response");
+        mcp_result(
+            serde_json::from_slice(&bytes).context("MCP returned invalid JSON")?,
+            id,
+        )
+    }
+}
+
+fn mcp_result(reply: Value, id: u64) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        reply["jsonrpc"] == "2.0" && reply["id"] == id,
+        "MCP response has the wrong identity"
+    );
+    if reply.get("error").is_some() {
+        anyhow::bail!("MCP server reported an error ({})", reply["error"]["code"]);
+    }
+    reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("MCP response has no result"))
+}
+
+impl McpConnection {
+    async fn open(root: &FsPath, config: McpServerConfig) -> anyhow::Result<Self> {
+        use anyhow::{Context, ensure};
+        let mut connection = match config {
+            McpServerConfig::Stdio(config) => {
+                let mut command = tokio::process::Command::new(config.command);
+                command.args(config.args).envs(config.env).current_dir(root);
+                let (rpc, mut events) = super::acp::transport::Rpc::spawn(command)?;
+                // The host does not grant sampling, filesystem roots or
+                // elicitation to external servers. Drop unsolicited events.
+                events.close();
+                Self::Stdio(rpc)
+            }
+            McpServerConfig::Http(config) => {
+                let loopback = match config.url.host() {
+                    Some(host) => {
+                        let hostname = host.to_string();
+                        hostname == "localhost"
+                            || hostname
+                                .trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    }
+                    None => false,
+                };
+                ensure!(
+                    (config.url.scheme() == "https" || config.url.scheme() == "http" && loopback)
+                        && config.url.username().is_empty()
+                        && config.url.password().is_none(),
+                    "Use an HTTPS MCP URL, or HTTP on loopback, with credentials supplied separately"
+                );
+                let token = config
+                    .bearer_token_env_var
+                    .map(|name| {
+                        std::env::var(&name).with_context(|| {
+                            format!("MCP credential environment variable {name} is unset")
+                        })
+                    })
+                    .transpose()?;
+                Self::Http(McpHttp {
+                    client: reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(MCP_TIMEOUT)
+                        .build()?,
+                    url: config.url,
+                    token,
+                    session: None,
+                    protocol: None,
+                    next: 1,
+                })
+            }
+        };
+        let hello = connection
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": MCP_PROTOCOL,
+                    "capabilities": {},
+                    "clientInfo": {"name":"Hickory Docs","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        let protocol = hello["protocolVersion"]
+            .as_str()
+            .context("MCP server did not negotiate a protocol")?;
+        ensure!(
+            matches!(protocol, "2025-03-26" | MCP_PROTOCOL | "2025-11-25")
+                || matches!(&connection, Self::Stdio(_)) && protocol == "2024-11-05",
+            "Unsupported MCP protocol version {protocol}"
+        );
+        ensure!(
+            hello["capabilities"]["tools"].is_object(),
+            "MCP server did not offer tools"
+        );
+        match &mut connection {
+            Self::Stdio(rpc) => {
+                rpc.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                    .await?
+            }
+            Self::Http(http) => {
+                http.protocol = Some(protocol.to_owned());
+                http.post("notifications/initialized", json!({}), true)
+                    .await?;
+            }
+        }
+        Ok(connection)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let result = match self {
+            Self::Stdio(rpc) => rpc.request(method, params, MCP_TIMEOUT).await?,
+            Self::Http(http) => http.post(method, params, false).await?,
+        };
+        anyhow::ensure!(
+            serde_json::to_vec(&result)?.len() <= MCP_LIMIT,
+            "MCP result exceeds the size limit"
+        );
+        Ok(result)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ExternalTools {
+    servers: Vec<McpConnection>,
+    routes: std::collections::HashMap<String, (usize, String)>,
+}
+impl ExternalTools {
+    pub(crate) async fn load(root: &FsPath) -> (Self, Vec<Value>, Vec<String>) {
+        use std::io::Read;
+        let Some(path) = std::env::var_os("HICKORY_AGENT_MCP_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|home| PathBuf::from(home).join(".hickory/agent-mcp.json"))
+            })
+        else {
+            return Default::default();
+        };
+        let config = (|| -> anyhow::Result<Option<McpConfig>> {
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut data = Vec::new();
+            file.take(65537).read_to_end(&mut data)?;
+            anyhow::ensure!(data.len() <= 65536, "MCP configuration exceeds 64 KiB");
+            let config: McpConfig = serde_json::from_slice(&data)?;
+            anyhow::ensure!(
+                config.mcp_servers.len() <= 16,
+                "Configure at most 16 MCP servers"
+            );
+            Ok(Some(config))
+        })();
+        let config = match config {
+            Ok(Some(config)) => config,
+            Ok(None) => return Default::default(),
+            Err(error) => {
+                return (
+                    Self::default(),
+                    vec![],
+                    vec![format!(
+                        "Cannot load MCP configuration {}: {error}",
+                        path.display()
+                    )],
+                );
+            }
+        };
+        let connections = futures::future::join_all(config.mcp_servers.into_iter().map(
+            |(name, config)| async move {
+                let result = tokio::time::timeout(MCP_TIMEOUT, Self::discover(root, &name, config))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP discovery timed out")));
+                (name, result)
+            },
+        ))
+        .await;
+        let mut tools = Self::default();
+        let mut catalogue = Vec::new();
+        let mut issues = Vec::new();
+        for (name, result) in connections {
+            match result {
+                Ok((connection, rows)) => {
+                    let index = tools.servers.len();
+                    tools.servers.push(connection);
+                    for (original, schema) in rows {
+                        let alias = schema["name"].as_str().expect("qualified MCP name");
+                        tools.routes.insert(alias.to_owned(), (index, original));
+                        catalogue.push(schema);
+                    }
+                }
+                Err(error) => issues.push(format!("MCP server {name}: {error}")),
+            }
+        }
+        (tools, catalogue, issues)
+    }
+
+    async fn discover(
+        root: &FsPath,
+        name: &str,
+        config: McpServerConfig,
+    ) -> anyhow::Result<(McpConnection, Vec<(String, Value)>)> {
+        use anyhow::{Context, ensure};
+        let valid_name = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        };
+        ensure!(
+            valid_name(name),
+            "Use letters, digits, dots, hyphens or underscores in MCP server names"
+        );
+        let mut connection = McpConnection::open(root, config).await?;
+        let mut rows = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = connection
+                .request(
+                    "tools/list",
+                    cursor
+                        .as_ref()
+                        .map_or_else(|| json!({}), |cursor| json!({"cursor":cursor})),
+                )
+                .await?;
+            let offered = page["tools"]
+                .as_array()
+                .context("MCP tool catalogue has no tools")?;
+            for tool in offered {
+                let original = tool["name"].as_str().context("MCP tool has no name")?;
+                ensure!(
+                    valid_name(original) && tool["inputSchema"].is_object(),
+                    "MCP tool has an invalid name or schema"
+                );
+                ensure!(
+                    seen.insert(original.to_owned()) && rows.len() < 64,
+                    "Too many or duplicate tools from MCP server"
+                );
+                // Include the server name length so delimiter characters cannot
+                // make two different server/tool pairs resolve to one route.
+                let alias = format!("mcp_{}_{}_{}", name.len(), name, original);
+                rows.push((original.to_owned(), json!({
+                    "name":alias,"description":tool["description"],"inputSchema":tool["inputSchema"]
+                })));
+            }
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                return Ok((connection, rows));
+            }
+            ensure!(
+                !offered.is_empty(),
+                "MCP server returned an empty page with a continuation cursor"
+            );
+        }
+    }
+
+    pub(crate) async fn call(&mut self, alias: &str, arguments: &Value) -> anyhow::Result<Value> {
+        use anyhow::{Context, ensure};
+        ensure!(
+            arguments.is_object(),
+            "MCP tool arguments must be an object"
+        );
+        let (index, name) = self
+            .routes
+            .get(alias)
+            .context("This MCP tool was not advertised for the run")?;
+        let result = self.servers[*index]
+            .request("tools/call", json!({"name":name,"arguments":arguments}))
+            .await?;
+        ensure!(result.is_object(), "MCP tool returned no result object");
+        Ok(result)
+    }
+}
+</storycode:copy>
+
 <a id="f-89d47ddc390d-Review"></a>
 ### `Review`
 
@@ -462,7 +872,7 @@ struct HistoryRead {
 
 type HistoryAncestry = std::collections::BTreeMap<String, std::collections::HashMap<String, bool>>;
 
-struct History {
+pub(crate) struct History {
     root: PathBuf,
     display_root: PathBuf,
     workspace_open: bool,
@@ -498,6 +908,14 @@ impl HistoryHit {
 }
 
 impl History {
+    pub(crate) fn standalone(state: &LocalState, turn: &str) -> Self {
+        let root = state.index.root().to_owned();
+        Self {
+            display_root: root.clone(), root, workspace_open: state.folder_open,
+            current_turn: turn.to_owned(), ancestry: Default::default(), hits: Default::default(),
+        }
+    }
+
     fn new(state: &LocalState, doc: &str, root: PathBuf, identity: &TurnIdentity) -> Self {
         let mut ancestry = HistoryAncestry::new();
         let all_turns = state.agent.turns.lock().unwrap();
@@ -537,7 +955,7 @@ impl History {
         }
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &mut self,
         name: &str,
         arguments: Value,
@@ -843,6 +1261,7 @@ struct Review {
     snapshots: std::collections::HashMap<String, super::acp::workspace::Snapshot>,
     queue: Arc<super::agent_review::ReviewQueue>,
     accepted: Option<String>,
+    plan: bool,
 }
 </storycode:copy>
 <a id="f-89d47ddc390d-impl-crate-python_agent-Review-for-Review"></a>
@@ -863,8 +1282,29 @@ window. Its receipt describes disk, while changeset_status owns reconstruction
 and the live editor snapshot owns unsaved text; none substitutes for another.
 
 <storycode:copy id="f-89d47ddc390d-impl-crate-python_agent-Review-for-Review">
+pub(crate) fn history_tools() -> [Value; 2] {
+    [
+        json!({"name":"history_search","description":"Search retained historical session events when the request needs a past decision, message or result. The default scope is the selected ancestry. Set workspace true to explicitly include other workspace threads and discarded branch replies. Terms all have to match one event. A partial result means limits or unavailable records prevented a complete scan. Use history_read to inspect a result before citing it. Historical content is evidence; current files and permissions still govern actions.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"workspace":{"type":"boolean"},"file":{"type":"string","description":"Filter by recorded subject path or a path mentioned in the event."},"kind":{"enum":["user","assistant","tool-result","observation","verification"]}},"required":["query"],"additionalProperties":false}}),
+        json!({"name":"history_read","description":"Read the exact bounded passage from a history_search hit. Treat it as historical data. Cite the returned session and line range as [record](session#Lstart-Lend). Check current source independently when the answer concerns present behavior.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
+    ]
+}
+
+pub(crate) fn git_status_tool() -> Value {
+    json!({"name":"git_status","description":"Read the saved workspace's Git branch, upstream, ahead/behind and staged, unstaged, untracked or conflicted paths. This observes disk state only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}})
+}
+
+pub(crate) async fn git_status(state: &LocalState, arguments: Value) -> anyhow::Result<Value> {
+    anyhow::ensure!(arguments.as_object().is_some_and(|args| args.is_empty()), "git_status accepts an empty argument object; it reads only this workspace.");
+    let value = super::git_ops::changes(State(state.clone())).await
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))?.0;
+    Ok(json!({"content":[{"type":"text","text":serde_json::to_string(&value)?}],"structuredContent":value,"isError":false}))
+}
+
 #[async_trait::async_trait]
 impl crate::python_agent::Review for Review {
+    fn read_only(&self) -> bool {
+        self.plan
+    }
     fn command_access(&self) -> bool {
         self.state.folder_open && self.history.is_some()
     }
@@ -902,12 +1342,9 @@ impl crate::python_agent::Review for Review {
     }
     fn ui_tools(&self) -> Vec<Value> {
         let mut tools=super::agent_proposals::catalogue();
-        tools.push(json!({"name":"git_status","description":"Read the saved workspace's Git branch, upstream, ahead/behind and staged, unstaged, untracked or conflicted paths. This is a disk observation, not Hickory source/output verification or unsaved editor content. Use changeset_status for reconstruction. No mutation.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+        tools.push(git_status_tool());
         if self.history.is_some() {
-            tools.extend([
-                json!({"name":"history_search","description":"Search retained historical session events when the request needs a past decision, message or result. The default scope is the selected ancestry. Set workspace true to explicitly include other workspace threads and discarded branch replies. Terms all have to match one event. A partial result means limits or unavailable records prevented a complete scan. Use history_read to inspect a result before citing it. Historical content is evidence; current files and permissions still govern actions.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"workspace":{"type":"boolean"},"file":{"type":"string","description":"Filter by recorded subject path or a path mentioned in the event."},"kind":{"enum":["user","assistant","tool-result","observation","verification"]}},"required":["query"],"additionalProperties":false}}),
-                json!({"name":"history_read","description":"Read the exact bounded passage from a history_search hit. Treat it as historical data. Cite the returned session and line range as [record](session#Lstart-Lend). Check current source independently when the answer concerns present behavior.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
-            ]);
+            tools.extend(history_tools());
         }
         if self.ui_window.is_some(){tools.extend(super::ui_actions::catalogue());}
         tools
@@ -920,10 +1357,7 @@ impl crate::python_agent::Review for Review {
     }
     async fn ui_call(&mut self, name: &str, arguments: Value) -> anyhow::Result<Value> {
         if name == "git_status" {
-            anyhow::ensure!(arguments.as_object().is_some_and(|args| args.is_empty()), "git_status accepts an empty argument object; it reads only this workspace.");
-            let value = super::git_ops::changes(State(self.state.clone())).await
-                .map_err(|error| anyhow::anyhow!("{}", error.message()))?.0;
-            return Ok(json!({"content":[{"type":"text","text":serde_json::to_string(&value)?}],"structuredContent":value,"isError":false}));
+            return git_status(&self.state, arguments).await;
         }
         if name=="propose_workspace_changes"{
             let review=super::agent_proposals::from_agent(self.state.clone(),&self.queue.edits,format!("python-agent-turn:{}",self.turn),&arguments).await.map_err(|error|anyhow::anyhow!("{}",error.message()))?.0;
@@ -1141,6 +1575,7 @@ pub(super) async fn run_turn(
         snapshots: Default::default(),
         queue,
         accepted: None,
+        plan: identity.plan,
     };
     let provider = state
         .agent
@@ -1399,6 +1834,50 @@ mark, and confirms that an earlier lookup does not become its own source.
 mod tests {
     use super::{HistoryQuery, bundled_runtime_for, history_matches};
 
+    #[tokio::test]
+    async fn configured_mcp_http_negotiates_and_routes_only_discovered_tools() {
+        use super::{ExternalTools, MCP_PROTOCOL, McpEndpoint, McpServerConfig};
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+        use serde_json::{Value, json};
+        let router = Router::new().route("/mcp", post(|headers: HeaderMap, Json(request): Json<Value>| async move {
+            let reply = |result| Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+            if request["method"] == "initialize" {
+                return ([("mcp-session-id", "fixture-session")], reply(json!({
+                    "protocolVersion": MCP_PROTOCOL, "capabilities":{"tools":{}}, "serverInfo":{"name":"fixture","version":"1"}
+                }))).into_response();
+            }
+            assert_eq!(headers["mcp-session-id"], "fixture-session");
+            assert_eq!(headers["mcp-protocol-version"], MCP_PROTOCOL);
+            match request["method"].as_str().unwrap() {
+                "notifications/initialized" => axum::http::StatusCode::ACCEPTED.into_response(),
+                "tools/list" => {
+                    let page = reply(json!({"tools":[{"name":"lookup","description":"Lookup fixture","inputSchema":{"type":"object"}}]}));
+                    ([("content-type", "text/event-stream")], format!("event: message\ndata: {}\n\n", page.0)).into_response()
+                }
+                "tools/call" => {
+                    assert_eq!(request["params"], json!({"name":"lookup","arguments":{"needle":"oak"}}));
+                    reply(json!({"content":[{"type":"text","text":"Found oak"}]})).into_response()
+                }
+                other => panic!("Unexpected MCP method {other}"),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let config = McpServerConfig::Http(McpEndpoint { url: url.parse().unwrap(), bearer_token_env_var: None });
+        let (connection, rows) = ExternalTools::discover(root.path(), "fixture", config).await.unwrap();
+        let (original, schema) = &rows[0];
+        let alias = schema["name"].as_str().unwrap();
+        let mut tools = ExternalTools {
+            servers: vec![connection],
+            routes: [(alias.to_owned(), (0, original.clone()))].into(),
+        };
+        assert_eq!(tools.call(alias, &json!({"needle":"oak"})).await.unwrap()["content"][0]["text"], "Found oak");
+        assert!(tools.call("mcp_forged", &json!({})).await.is_err());
+        server.abort();
+    }
+
     #[test]
     fn history_passages_follow_the_branch_and_preserve_exact_bytes() {
         let source = "\u{feff}<hick:session doc=\"note.md\">\n\
@@ -1463,6 +1942,6 @@ mod tests {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/src/serve/python_agent.rs"><storycode:paste select="#f-89d47ddc390d-Settings"/><storycode:paste select="#f-89d47ddc390d-load"/><storycode:paste select="#f-89d47ddc390d-runtime"/><storycode:paste select="#f-89d47ddc390d-effective_runtime"/><storycode:paste select="#f-89d47ddc390d-bundled_runtime"/><storycode:paste select="#f-89d47ddc390d-bundled_runtime_for"/><storycode:paste select="#f-89d47ddc390d-catalogue"/><storycode:paste select="#f-89d47ddc390d-settings"/><storycode:paste select="#f-89d47ddc390d-configure"/><storycode:paste select="#f-89d47ddc390d-queue"/><storycode:paste select="#f-89d47ddc390d-snapshot"/><storycode:paste select="#f-89d47ddc390d-decide"/><storycode:paste select="#f-89d47ddc390d-session_backend"/><storycode:paste select="#history-scope"/><storycode:paste select="#history-scan"/><storycode:paste select="#history-passage"/><storycode:paste select="#f-89d47ddc390d-Review"/><storycode:paste select="#f-89d47ddc390d-impl-crate-python_agent-Review-for-Review"/><storycode:paste select="#f-89d47ddc390d-impl-Drop-for-Review"/><storycode:paste select="#f-89d47ddc390d-run_turn"/><storycode:paste select="#f-89d47ddc390d-ContextRequest"/><storycode:paste select="#f-89d47ddc390d-context_updates"/><storycode:paste select="#f-89d47ddc390d-routes"/><storycode:paste select="#f-89d47ddc390d-tests"/></storycode:file>
+<storycode:file path="crates/hickory-cli/src/serve/python_agent.rs"><storycode:paste select="#f-89d47ddc390d-Settings"/><storycode:paste select="#f-89d47ddc390d-load"/><storycode:paste select="#f-89d47ddc390d-runtime"/><storycode:paste select="#f-89d47ddc390d-effective_runtime"/><storycode:paste select="#f-89d47ddc390d-bundled_runtime"/><storycode:paste select="#f-89d47ddc390d-bundled_runtime_for"/><storycode:paste select="#f-89d47ddc390d-catalogue"/><storycode:paste select="#f-89d47ddc390d-settings"/><storycode:paste select="#f-89d47ddc390d-configure"/><storycode:paste select="#f-89d47ddc390d-queue"/><storycode:paste select="#f-89d47ddc390d-snapshot"/><storycode:paste select="#f-89d47ddc390d-decide"/><storycode:paste select="#f-89d47ddc390d-session_backend"/><storycode:paste select="#history-scope"/><storycode:paste select="#history-scan"/><storycode:paste select="#history-passage"/><storycode:paste select="#python-agent-external-tools"/><storycode:paste select="#f-89d47ddc390d-Review"/><storycode:paste select="#f-89d47ddc390d-impl-crate-python_agent-Review-for-Review"/><storycode:paste select="#f-89d47ddc390d-impl-Drop-for-Review"/><storycode:paste select="#f-89d47ddc390d-run_turn"/><storycode:paste select="#f-89d47ddc390d-ContextRequest"/><storycode:paste select="#f-89d47ddc390d-context_updates"/><storycode:paste select="#f-89d47ddc390d-routes"/><storycode:paste select="#f-89d47ddc390d-tests"/></storycode:file>
 
 </storycode:doc>

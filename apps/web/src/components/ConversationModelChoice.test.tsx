@@ -7,7 +7,7 @@ import { UiActions } from "../lib/uiActions";
 import { UiActionContext } from "../lib/uiActionBridge";
 vi.mock("../api/client", () => ({ request: vi.fn() }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
-const providers = [{ id: "openai", label: "OpenAI" }, { id: "grok-subscription", label: "Grok — subscription" }, { id: "codex-subscription", label: "Codex — ChatGPT subscription" }];
+const providers = [{ id: "openai", label: "OpenAI" }, { id: "grok-subscription", label: "Grok — subscription" }, { id: "codex-subscription", label: "ChatGPT Subscription" }];
 function Picker() {
   const [provider, setProvider] = useState("openai");
   return <ConversationModelChoice scope="fixture" provider={provider} model="" disabled={false} providers={providers} defaultModel="" onProvider={setProvider} onModel={() => {}} />;

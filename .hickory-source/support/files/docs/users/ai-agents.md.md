@@ -50,6 +50,43 @@ confined process, and call Hickory tools. They cannot execute a shell, write
 workspace files directly or invoke unrestricted verification commands. `HICKORY_EXECUTOR=local`
 does not disable this confinement. Hosted Windows support remains unavailable.
 
+### Plan before making changes
+
+Send `/plan <task>` in the Hickory Python Agent pane or run
+`hick agent --plan "<task>"`. The turn can inspect files and report a plan.
+Editing, commands and third-party tools are unavailable during that turn.
+Send the implementation request without `/plan` when you are ready.
+
+Use `hick agent --image path/to/capture.png "<task>"` to attach a PNG from the
+terminal. Repeat `--image` for additional captures. The **ChatGPT Subscription**
+provider uses the Codex sign-in and accepts captured PNGs through the same
+Hickory agent. Its provider ID stays `codex-subscription` in saved sessions
+and command-line options.
+
+### Connect MCP tools
+
+On the machine hosting your workspace, save `~/.hickory/agent-mcp.json` or set
+`HICKORY_AGENT_MCP_CONFIG` to an alternate local file. The Agent pane and
+`hick agent` both read this configuration when starting an implementation turn.
+
+```json
+{
+  "mcpServers": {
+    "local": { "command": "/absolute/path/to/my-mcp-server", "args": [] },
+    "remote": {
+      "url": "https://tools.example.com/mcp",
+      "bearer_token_env_var": "MY_MCP_TOKEN"
+    }
+  }
+}
+```
+
+Use a server you trust to start on this host and receive tool arguments. Local
+server commands run with the host user's permissions. Remote servers accept a
+token from the named environment variable. Changes take effect on the next turn.
+The agent calls only tools the configured servers advertise, and tool results
+are retained in the conversation.
+
 ### Run a command in an open folder
 
 Open the real folder in Hickory, choose **Hickory Python** in the Agent pane, and
@@ -58,6 +95,9 @@ conversation shows the command and the folder it can modify. Choose **Run once**
 **Decline**, or **Always approve**. Always approve covers repeats with the same
 arguments and folder in the active conversation while the server is running.
 Document-edit approval is independent of command permission.
+In `hick agent`, the terminal shows the same command and write scope.
+Type `approve` to run once or `always` to allow matching commands during
+that invocation.
 
 An approved `git init` creates `.git/` in that directory. Commands can use other
 executables available inside the sandbox, with the same folder scope. The host

@@ -15,8 +15,7 @@ The existing requirement is retained. Its original detail is below; implementati
 
 ## Choose subscription-backed Codex
 
-In the built-in Hickory Python agent, the provider selector offers **Codex —
-ChatGPT subscription** alongside API-key providers. Codex manages sign-in and
+In the built-in Hickory Python agent, the provider selector offers **ChatGPT Subscription** alongside API-key providers. Codex manages sign-in and
 reuses its existing ChatGPT session. Hickory never reads credential files or
 extracts tokens. An API-key Codex login does not qualify. Authentication, network
 and usage-limit failures remain on this backend; Hickory never switches to API
@@ -24,8 +23,7 @@ billing or purchases credits. Reopening a retained subscription conversation
 keeps this provider; an empty provider field cannot switch it to API billing.
 
 To use it on macOS with Codex CLI 0.166 or later installed, open the Agent pane's
-**Agent settings**, choose **Hickory Python** as the agent and **Codex — ChatGPT
-subscription** as the provider. If sign-in is ready, keep using that Codex login.
+**Agent settings**, choose **Hickory Python** as the agent and **ChatGPT Subscription** as the provider. If sign-in is ready, keep using that Codex login.
 Otherwise choose **Sign in with ChatGPT**, follow **Continue ChatGPT sign-in**,
 complete the browser flow and choose **Check sign-in**. Leave **Model** empty for
 the default, then send a request and review edits normally.
@@ -34,8 +32,8 @@ The transport supplies model text to the existing Python loop. Hickory's editing
 review, tool allowlist, cancellation and ordinary prediction gates remain in that
 loop. Native execution and integration tools are disabled; other native tool items are
 refused. Process confinement blocks filesystem
-content outside the selected runtime, credentials and scratch. Private prediction
-inference and captured image input are refused until supported safely. The first
+content outside the selected runtime, credentials and scratch. Private prediction inference remains unavailable. Host-validated image bytes are
+materialized in the confined request directory and sent as ordered attachments. The first
 implementation requires macOS sandbox-exec and Codex CLI 0.166 or later.
 
 Reported token totals are subscription observations, potentially partial, rather
