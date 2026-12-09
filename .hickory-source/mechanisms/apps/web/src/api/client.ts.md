@@ -389,11 +389,12 @@ export const api = {
    * has. 422 with `{missing: "dotnet"}` when there is no SDK at all — the
    * dialog keys off that field, never off the sentence.
    * See crates/hickory-cli/src/serve/scaffold.rs. */
-  scaffoldTemplates: (toolchain?: string) =>
+  scaffoldTemplates: (toolchain: string, folder: string) =>
     request<ScaffoldCatalog>(
       "GET",
       "/api/scaffold/templates" +
-        (toolchain ? `?toolchain=${encodeURIComponent(toolchain)}` : "?auto=true"),
+        (toolchain ? `?toolchain=${encodeURIComponent(toolchain)}` : "?auto=true") +
+        (folder ? `&folder=${encodeURIComponent(folder)}` : ""),
     ),
 
   /** One template's options, as fields. A second `dotnet` process, so it is

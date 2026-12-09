@@ -305,7 +305,7 @@ class MainActivity : ComponentActivity() {
             projectEngine.sourceWorkspaceID == projectWorkspace &&
             workspace.sourceNavigationEpoch == projectEpoch && !workspace.windowConnectionLost
         NewProjectDialog(
-            projectEngine, ::currentProjectWorkspace,
+            projectEngine, workspace.directoryScope, ::currentProjectWorkspace,
             close = { newProject = false; workspace.currentBuffer?.focusSource?.invoke() },
             started = { id ->
                 newProject = false
@@ -614,7 +614,7 @@ refresh waits for a committed receipt from the same workspace.
 
 <ui:copy id="android-provider-project-dialog">
 @Composable private fun NewProjectDialog(
-    engine: Engine, current: () -> Boolean, close: () -> Unit, started: (String) -> Unit,
+    engine: Engine, openFolder: String, current: () -> Boolean, close: () -> Unit, started: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var toolchain by remember { mutableStateOf("") }
@@ -639,14 +639,17 @@ refresh waits for a committed receipt from the same workspace.
         row?.takeUnless { it.isNull("default_language") }?.optString("default_language")
             ?: strings(row, "languages").firstOrNull().orEmpty()
 
-    LaunchedEffect(toolchain) {
+    LaunchedEffect(toolchain, openFolder) {
         catalog = null
         detail = null
         failure = ""
         val query = if (toolchain.isEmpty()) "auto=true"
             else "toolchain=" + java.net.URLEncoder.encode(toolchain, "UTF-8")
+        // Let the host resolve the Files folder in its own filesystem.
+        val folderQuery = if (openFolder.isEmpty()) ""
+            else "&folder=" + java.net.URLEncoder.encode(openFolder, "UTF-8")
         try {
-            val result = engine.request("GET", "/api/scaffold/templates?$query")
+            val result = engine.request("GET", "/api/scaffold/templates?$query$folderQuery")
             if (!current()) return@LaunchedEffect
             val first = rows(result, "templates").firstOrNull()
             template = strings(first, "short_names").firstOrNull().orEmpty()

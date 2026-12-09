@@ -81,6 +81,7 @@ private struct NativeScaffoldResult: Decodable {
     let engine: Engine
     let identity: String
     let epoch: UUID
+    let openFolder: String
     @State private var tool = ""
     @State private var catalog: NativeScaffoldCatalog?
     @State private var template = ""
@@ -239,7 +240,8 @@ private struct NativeScaffoldResult: Decodable {
         let query = tool.isEmpty ? URLQueryItem(name: "auto", value: "true")
             : URLQueryItem(name: "toolchain", value: tool)
         do {
-            let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates", query: [query])
+            let folder = URLQueryItem(name: "folder", value: openFolder)
+            let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates", query: [query, folder])
             guard current else { return }
             let first = result.templates.first { !$0.id.isEmpty }
             template = first?.id ?? ""

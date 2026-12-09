@@ -784,6 +784,21 @@ async fn the_catalogue_answers_or_says_there_is_no_sdk() {
     }
 
     assert_eq!(status, 200, "{body}");
+    let root = session.root.canonicalize().unwrap();
+    assert_eq!(body["location"], json!(root));
+
+    let parent = root.join("examples").join("new + projects");
+    std::fs::create_dir_all(&parent).unwrap();
+    for (folder, expected) in [
+        ("examples%2Fnew%20%2B%20projects", &parent),
+        ("missing", &root),
+        ("..", &root),
+    ] {
+        let (status, catalog) = get(&session, &format!("/api/scaffold/templates?folder={folder}")).await;
+        assert_eq!(status, 200, "{catalog}");
+        assert_eq!(catalog["location"], json!(expected));
+    }
+
     let templates = body["templates"].as_array().expect("templates");
     assert!(templates.len() > 5, "{body}");
     assert!(
@@ -826,7 +841,9 @@ fn has(program: &str) -> bool {
 #[tokio::test]
 async fn the_catalogue_names_every_scaffolder_this_machine_has() {
     let session = start().await;
-    let (status, body) = get(&session, "/api/scaffold/templates?toolchain=uv").await;
+    let parent = session.root.join("examples");
+    std::fs::create_dir(&parent).unwrap();
+    let (status, body) = get(&session, "/api/scaffold/templates?toolchain=uv&folder=examples").await;
     if !has("uv") {
         // The typed refusal, not a shell's "command not found": the dialog
         // draws its own screen from `missing`, never from the sentence.
@@ -836,6 +853,7 @@ async fn the_catalogue_names_every_scaffolder_this_machine_has() {
     }
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["kind"], "uv");
+    assert_eq!(body["location"], json!(parent.canonicalize().unwrap()));
 
     // Measured, never declared. Whatever is listed is on this machine.
     let ids: Vec<&str> = body["toolchains"]

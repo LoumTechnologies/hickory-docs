@@ -6,7 +6,7 @@ struct ScaffoldProjectView: View {
     let provider: any ScaffoldProvider
     var finish: (URL?) -> Void
 
-    @State private var parent = FileManager.default.homeDirectoryForCurrentUser
+    @State private var parent: URL
     @State private var choosingFolder = false
     @State private var revision = UUID()
     @State private var templates: [ScaffoldTemplate]?
@@ -19,6 +19,12 @@ struct ScaffoldProjectView: View {
     @State private var name = ""
     @State private var creating = false
     @State private var creationError: String?
+
+    init(provider: any ScaffoldProvider, initialParent: URL?, finish: @escaping (URL?) -> Void) {
+        self.provider = provider
+        self.finish = finish
+        _parent = State(initialValue: initialParent ?? FileManager.default.homeDirectoryForCurrentUser)
+    }
 
     private struct TemplateContext: Equatable, Sendable {
         let template: ScaffoldTemplate

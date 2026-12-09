@@ -130,6 +130,8 @@ pub struct ToolchainQuery {
     pub toolchain: Option<String>,
     #[serde(default)]
     pub auto: bool,
+    #[serde(default)]
+    pub folder: String,
 }
 
 /// Read the toolchain out of whatever named it, refusing an id nothing
@@ -179,6 +181,9 @@ pub async fn templates(
     // same rule `hick lang` follows for every other capability.
     let root = state.index.root().to_path_buf();
     let root = root.canonicalize().unwrap_or(root);
+    let location = root.join(&query.folder).canonicalize().ok()
+        .filter(|folder| folder.starts_with(&root) && folder.is_dir())
+        .unwrap_or(root);
     Ok(Json(json!({
         "kind": toolchain.id(),
         "toolchains": installed
@@ -198,7 +203,7 @@ pub async fn templates(
         // The location field opens on the folder the app has open, spelled
         // absolutely: the person is choosing a place on their machine, and a
         // field that starts as `.` hides which place that is.
-        "location": root.to_string_lossy(),
+        "location": location.to_string_lossy(),
         "separator": std::path::MAIN_SEPARATOR_STR,
         // Whether the program hosting this engine can put a native folder
         // chooser in front of anyone. A browser tab cannot, and a button that

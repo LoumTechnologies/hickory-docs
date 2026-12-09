@@ -337,11 +337,15 @@ the local .NET SDK for the chosen destination. Choosing a template and language
 reveals its parameters and defaults. **Create** runs the selected template in
 a new folder and opens it in a separate workspace when a local host is available.
 Creation refuses an existing destination and surfaces SDK errors in the form.
+The standalone form starts in the focused window's open local folder, with
+Home as the default when no local folder is open.
 
 In connected workspaces, **File → New Project…** offers the installed
 scaffold providers for .NET, Python, Rust, Go, Node.js and PHP. Select a
 template, language and destination to preview the command and recipe commit
-before creation.
+before creation. Every provider starts with the folder displayed in Files as
+the parent, using the workspace root when no subfolder is open. The user can
+change the parent before previewing.
 For Go, enter the module import path and the project folder separately.
 For Node.js, npm creates the package manifest without installing dependencies.
 The manifest records the npm version, so the Packages popover can restore the

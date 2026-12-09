@@ -496,7 +496,10 @@ struct Engine {
     private func exchange(_ method: String, _ path: String, query: [URLQueryItem],
                           body: [String: Any]? = nil, accept: String? = nil, uploadFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
-        components.path = path; components.queryItems = query.isEmpty ? nil : query
+        components.path = path
+        components.queryItems = query.isEmpty ? nil : query
+        // The server decodes form queries, where an unescaped plus means a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
         request.timeoutInterval = method == "POST" && ["/api/git/commit-message", "/api/git/commit", "/api/git/push"].contains(path) ? 120 : 30

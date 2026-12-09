@@ -1529,7 +1529,7 @@ reuses the current Files entry and the ordinary editor path.
     <SearchEverywhereView memberRequest={profileMemberSearch?.scope === overlayScope ? profileMemberSearch : undefined} visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) focusSourceEditor(buffer); }} />
     {newProjectScope !== null && newProjectScope === overlayScope && <NewProjectDialog
-      key={newProjectScope} current={overlayCurrent}
+      key={newProjectScope} openFolder={filesFolder} current={overlayCurrent}
       close={() => { setNewProjectScope(null); focusCurrent(); }}
       started={({ session }) => {
         setNewProjectScope(null);
@@ -3329,13 +3329,15 @@ function DevBuildStatus({ ui }: { ui: string }) {
 ## Review a language provider's project scaffold
 
 The dialog reads one toolchain catalogue and loads option metadata only after
-a template and language are selected. Field changes discard the preview.
+a template and language are selected. The catalog resolves the Files folder on
+the server and supplies the initial location. Once filled in, the field keeps
+its value across toolchain changes. Field changes discard the preview.
 Creation submits the reviewed parameters once, then hands the command to
 Terminal. Files refreshes after the scaffold service reports its commit.
 
 <ui:copy id="browser-project-scaffold-dialog">
-function NewProjectDialog({ current, close, started }: {
-  current: () => boolean; close: () => void; started: (session: ScaffoldStarted) => void;
+function NewProjectDialog({ openFolder, current, close, started }: {
+  openFolder: string; current: () => boolean; close: () => void; started: (session: ScaffoldStarted) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const mounted = useRef(false);
@@ -3365,7 +3367,7 @@ function NewProjectDialog({ current, close, started }: {
     setCatalog(null);
     setDetail(null);
     setError("");
-    void api.scaffoldTemplates(tool || undefined).then(result => {
+    void api.scaffoldTemplates(tool, openFolder).then(result => {
       if (!live) return;
       setCatalog(result);
       setLocation(previous => previous || result.location);
@@ -3376,7 +3378,7 @@ function NewProjectDialog({ current, close, started }: {
       if (live) setError(String(cause));
     });
     return () => { live = false; };
-  }, [tool]);
+  }, [tool, openFolder]);
 
   const selected = catalog?.templates.find(row => row.short_names[0] === template);
   useEffect(() => {

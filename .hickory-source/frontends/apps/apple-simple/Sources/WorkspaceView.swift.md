@@ -1451,7 +1451,8 @@ struct WorkspaceView: View {
         .sheet(isPresented: Binding(get: { workspace.changes.mode != nil }, set: { if !$0 { workspace.changes.close(workspace) } })) { WorkspaceChangesView(workspace:workspace) }
         .sheet(isPresented: $workspace.showProviderProject) {
             if let engine = workspace.engine, let identity = workspace.sourceWorkspaceID {
-                ProviderProjectView(workspace: workspace, engine: engine, identity: identity, epoch: epoch)
+                ProviderProjectView(workspace: workspace, engine: engine, identity: identity, epoch: epoch,
+                                    openFolder: workspace.openFolderPath)
                     .id(epoch)
             }
         }
@@ -1529,6 +1530,7 @@ struct WorkspaceView: View {
         .background(WindowGuard(workspace: workspace))
         .background(MacWorkspaceKeySequences(workspace: workspace, commands: { menuCommands }))
         .focusedSceneValue(\.simpleOpenDirectory, openDirectory)
+        .focusedSceneValue(\.simpleScaffoldParent, localScaffoldParent)
         .focusedSceneValue(\.simpleNewWindow, newWindow)
         .onOpenURL { url in
             if url.isFileURL { Task { await openLocalWorkspace(url) } }
@@ -1619,6 +1621,15 @@ struct WorkspaceView: View {
     }
 
     #if os(macOS)
+    private func localScaffoldParent() -> URL? {
+        // Standalone scaffolders run here. The connected form handles remote paths.
+        guard let origin = localHost?.origin, workspace.engine?.origin.absoluteString == origin,
+              !workspace.windowConnectionLost, let root = workspace.sourceRootAddress else { return nil }
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        let folder = workspace.openFolderPath
+        return folder.isEmpty ? rootURL : rootURL.appendingPathComponent(folder, isDirectory: true)
+    }
+
     private func chooseLocalWorkspace() {
         guard !choosingLocalWorkspace else { return }
         choosingLocalWorkspace = true

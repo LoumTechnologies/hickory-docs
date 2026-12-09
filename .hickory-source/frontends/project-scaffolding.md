@@ -418,7 +418,10 @@ final class DotnetScaffoldTests: XCTestCase {
 
 ## Render the tool’s choices in a native project window
 
-The form owns the destination, selection and edited values. Bind an option list
+The local provider starts in the folder captured from the focused workspace,
+or Home when no local folder is open. The form owns later destination changes
+so the selected folder also governs template discovery and SDK selection.
+Bind an option list
 to the template and catalog revision that produced it so a form from an earlier
 folder cannot be submitted.
 
@@ -431,7 +434,7 @@ struct ScaffoldProjectView: View {
     let provider: any ScaffoldProvider
     var finish: (URL?) -> Void
 
-    @State private var parent = FileManager.default.homeDirectoryForCurrentUser
+    @State private var parent: URL
     @State private var choosingFolder = false
     @State private var revision = UUID()
     @State private var templates: [ScaffoldTemplate]?
@@ -444,6 +447,12 @@ struct ScaffoldProjectView: View {
     @State private var name = ""
     @State private var creating = false
     @State private var creationError: String?
+
+    init(provider: any ScaffoldProvider, initialParent: URL?, finish: @escaping (URL?) -> Void) {
+        self.provider = provider
+        self.finish = finish
+        _parent = State(initialValue: initialParent ?? FileManager.default.homeDirectoryForCurrentUser)
+    }
 
     private struct TemplateContext: Equatable, Sendable {
         let template: ScaffoldTemplate
@@ -706,8 +715,9 @@ reply. One explicit Create submits the current form.
 
 ## Preview a scaffold from the connected workspace
 
-The File menu uses the server's provider catalogue on macOS and iOS. A
-form edit retires its preview. The affirmative action sends the exact
+The File menu uses the server's provider catalogue on macOS and iOS. The
+catalogue resolves the open Files folder on the connected host and provides
+the initial parent. A form edit retires its preview. The affirmative action sends the exact
 reviewed parameters to the server and opens the resulting Terminal session.
 A committed result refreshes Files only while its originating workspace
 remains current.
@@ -796,6 +806,7 @@ private struct NativeScaffoldResult: Decodable {
     let engine: Engine
     let identity: String
     let epoch: UUID
+    let openFolder: String
     @State private var tool = ""
     @State private var catalog: NativeScaffoldCatalog?
     @State private var template = ""
@@ -954,7 +965,8 @@ private struct NativeScaffoldResult: Decodable {
         let query = tool.isEmpty ? URLQueryItem(name: "auto", value: "true")
             : URLQueryItem(name: "toolchain", value: tool)
         do {
-            let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates", query: [query])
+            let folder = URLQueryItem(name: "folder", value: openFolder)
+            let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates", query: [query, folder])
             guard current else { return }
             let first = result.templates.first { !$0.id.isEmpty }
             template = first?.id ?? ""

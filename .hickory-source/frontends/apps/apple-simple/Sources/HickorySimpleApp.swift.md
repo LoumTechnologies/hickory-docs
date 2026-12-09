@@ -13,7 +13,8 @@ port before calling the ordinary workspace connection. The window owns the
 host's input pipe. Closing the window releases the host's client lease.
 
 On macOS the File menu takes its local folder action from the focused
-window. The Panes menu uses that same window’s workspace for editor status
+window. Capture that window's local folder when launching a scaffold so
+switching windows later leaves the destination the user is reviewing intact. The Panes menu uses that same window’s workspace for editor status
 and development build details. A user can switch folders after leaving the welcome screen, and the
 existing workspace guards still protect unsaved changes.
 
@@ -48,6 +49,13 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
     var localFolder: URL? = nil
 }
 
+#if os(macOS)
+private struct LocalScaffoldLaunch: Codable, Hashable {
+    let providerID: String
+    let parent: URL?
+}
+#endif
+
 @main struct HickorySimpleApp: App {
     @State private var fallbackWorkspace = Workspace()
     @FocusedValue(\.simpleWorkspace) private var focusedWorkspace
@@ -58,6 +66,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
     private static let scaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
     @FocusedValue(\.simpleOpenDirectory) private var openDirectory
+    @FocusedValue(\.simpleScaffoldParent) private var scaffoldParent
     @FocusedValue(\.simpleNewWindow) private var newWindow
     private var menuCommands:[WorkspaceCommand] {
         var actions: [String: () -> Void] = [
@@ -89,7 +98,9 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
                     }
                     Divider()
                     ForEach(Self.scaffoldProviders, id: \.id) { provider in
-                        Button(provider.title) { openWindow(id: "scaffold", value: provider.id) }
+                        Button(provider.title) {
+                            openWindow(id: "scaffold", value: LocalScaffoldLaunch(providerID: provider.id, parent: scaffoldParent?()))
+                        }
                     }
                 }
                 ForEach(menuCommands.filter { ["file.connect", "file.open", "file.directory"].contains($0.id) }) {
@@ -111,9 +122,9 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
                 if let focusedWorkspace { WorkspaceStatusMenu(workspace: focusedWorkspace) }
             }
         }
-        WindowGroup("New Project", id: "scaffold", for: String.self) { $providerID in
-            if let provider = Self.scaffoldProviders.first(where: { $0.id == providerID }) {
-                ScaffoldProjectView(provider: provider) { folder in
+        WindowGroup("New Project", id: "scaffold", for: LocalScaffoldLaunch.self) { $launch in
+            if let launch, let provider = Self.scaffoldProviders.first(where: { $0.id == launch.providerID }) {
+                ScaffoldProjectView(provider: provider, initialParent: launch.parent) { folder in
                     if let folder {
                         if LocalWorkspaceHost.isAvailable {
                             openWindow(id: "workspace", value: SimpleWindowLaunch(localFolder: folder))
@@ -121,7 +132,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
                             NSWorkspace.shared.activateFileViewerSelecting([folder])
                         }
                     }
-                    dismissWindow(id: "scaffold", value: provider.id)
+                    dismissWindow(id: "scaffold", value: launch)
                 }
             }
         }
@@ -145,6 +156,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
 }
 private struct SimpleWorkspaceKey: FocusedValueKey { typealias Value = Workspace }
 #if os(macOS)
+private struct SimpleScaffoldParentKey: FocusedValueKey { typealias Value = () -> URL? }
 private struct SimpleOpenDirectoryKey: FocusedValueKey { typealias Value = () -> Void }
 private struct SimpleNewWindowKey: FocusedValueKey { typealias Value = () -> Void }
 #endif
@@ -153,6 +165,10 @@ extension FocusedValues {
     var simpleNewWindow: (() -> Void)? {
         get { self[SimpleNewWindowKey.self] }
         set { self[SimpleNewWindowKey.self] = newValue }
+    }
+    var simpleScaffoldParent: (() -> URL?)? {
+        get { self[SimpleScaffoldParentKey.self] }
+        set { self[SimpleScaffoldParentKey.self] = newValue }
     }
     var simpleOpenDirectory: (() -> Void)? {
         get { self[SimpleOpenDirectoryKey.self] }
