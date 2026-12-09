@@ -1133,6 +1133,28 @@ bool Editor::setInlayHints(const HickEditorSnapshot* source, std::vector<InlayHi
     return true;
 }
 
+bool Editor::setFileReferences(const HickEditorSnapshot* source, std::vector<HickEditorRange> ranges) {
+    if (!hick_editor_snapshot_matches(source, snapshot_.get()) || ranges.size() > 4096) return false;
+    std::size_t previous = 0;
+    for (const auto range : ranges) {
+        std::size_t first = 0, last = 0;
+        if (range.start < previous || range.end <= range.start ||
+            hick_editor_line_at(source, range.start, &first) != HICK_EDITOR_OK ||
+            hick_editor_line_at(source, range.end, &last) != HICK_EDITOR_OK || first != last) return false;
+        previous = range.end;
+    }
+    fileReferenceSource_ = ranges.empty() ? SourceSnapshot{nullptr, hick_editor_release} : captureSource();
+    fileReferences_ = std::move(ranges);
+    refreshCaretMarks();
+    return true;
+}
+
+bool Editor::fileReferenceAt(std::size_t offset) const {
+    if (control_->composing() || !hick_editor_snapshot_matches(fileReferenceSource_.get(), snapshot_.get())) return false;
+    return std::any_of(fileReferences_.begin(), fileReferences_.end(),
+        [offset](const auto range) { return offset >= range.start && offset < range.end; });
+}
+
 // Use an independent snapshot for provider diagnostics. Their styles coexist
 // with caret marks and the tooltip resolves against the visible source window.
 bool Editor::setDiagnostics(const HickEditorSnapshot* source, std::vector<Diagnostic> diagnostics) {
@@ -1259,6 +1281,15 @@ void Editor::refreshCaretMarks() {
         format.setUnderlineColor(color);
         format.setUnderlineStyle(QTextCharFormat::SingleUnderline);
         appendMark(range, format);
+    }
+    if (hick_editor_snapshot_matches(fileReferenceSource_.get(), snapshot_.get()) && !control_->composing()) {
+        QTextCharFormat format;
+        format.setForeground(control_->palette().color(QPalette::Link));
+        format.setUnderlineStyle(QTextCharFormat::SingleUnderline);
+        for (const auto range : fileReferences_) {
+            if (range.start >= end) break;
+            appendMark(range, format);
+        }
     }
     if (hick_editor_snapshot_matches(diagnosticSource_.get(), snapshot_.get()) && !control_->composing()) {
         for (const auto& [range, severity, message] : diagnostics_) {

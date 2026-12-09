@@ -1660,12 +1660,16 @@ class ParityTest {
     }
 
     @org.junit.Test fun localMarkdownLinkCaretRequiresCurrentSource() {
-        val source = "😀 [Open source](../../code.kt) next\n`[literal](ignored.kt)`"
+        val source = "😀 [Open source](../../code.kt) next\n@../first.md\n@include \"../my plan.md\"\n`[literal](ignored.kt)`\n```md\n@include ignored.md\n```"
         val snapshot = computeInlineMarkup(source, "docs/literate/audit.md")
         val position = source.indexOf("code.kt")
         assertEquals("../../code.kt", snapshot.linkAtCaret(source, position, position)?.href)
         assertNull(snapshot.linkAtCaret(source, position, position + 12))
         assertNull(snapshot.linkAtCaret(source + "!", position, position))
+        val include = source.indexOf("@include")
+        assertEquals("../my plan.md", snapshot.linkAtCaret(source, include, include)?.href)
+        assertEquals(listOf("../../code.kt", "../first.md", "../my plan.md"), snapshot.links.map { it.href })
+        assertEquals(emptyList<Int>(), snapshot.proseBreaks)
         val literal = source.indexOf("ignored.kt")
         assertNull(snapshot.linkAtCaret(source, literal, literal))
     }

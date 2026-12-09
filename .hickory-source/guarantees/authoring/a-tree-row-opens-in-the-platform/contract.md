@@ -20,7 +20,8 @@ that link reveals its complete Markdown for editing; entering other text on the
 same line does not. Leaving the link hides its syntax without changing source.
 Double-click follows links, parsed Hickory include tags and agent-style `@path`
 references such as `@AGENTS.md` and `@.instructions/just.md`. Quoted paths
-support spaces; `@include path` is also recognized. Email addresses, bare mentions
+support spaces; `@include path` is also recognized. Each standalone reference
+keeps its own line, and the published viewer uses a normal anchor. Email addresses, bare mentions
 and references inside inline or fenced code stay literal. Relative file paths
 resolve against the linking document and open inside Hickory. A local link's
 context menu offers the same applicable actions as its Files row, including the

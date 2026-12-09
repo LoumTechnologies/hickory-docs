@@ -1,4 +1,5 @@
-import { parseHickDoc, proseCodeFences, verbatimRanges, type InlineMark } from "../editor/hickDoc";
+import { isFileReferenceLine } from "../lib/mdLinks";
+import { parseHickDoc, proseCodeFences, proseFileReferences, verbatimRanges, type InlineMark } from "../editor/hickDoc";
 import type { Span } from "../../examples/rust-editor/buffer";
 import { loadHickLang } from "../editor/hickLang";
 import { markdownTableBlocks } from "../editor/markdownTables";
@@ -9,7 +10,7 @@ export type RustTable = { kind: "table"; from: number; to: number; contentFrom: 
 export type RustDiagram = { kind: "diagram"; from: number; to: number; contentFrom: number; contentTo: number; renderer: string };
 export type RustPatch = { kind: "patch"; id: string; from: number; to: number; contentFrom: number; contentTo: number };
 export type RustRichItem = RustEquation | RustTable | RustDiagram | RustPatch;
-export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] };
+export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] | "link"; href?: string };
 type RustRichItems = { items: RustRichItem[]; marks: RustMark[] };
 export type RustRichEntries = {
   starts: Uint32Array<ArrayBuffer>;
@@ -64,6 +65,12 @@ async function proseParagraphs(source: string, excluded: [number, number][]): Pr
       if (!match[1] && !match[2]) break;
       const start = node.from + match.index;
       const end = start + match[1].length;
+      if (isFileReferenceLine(match[1])) {
+        if (lines > 1) paragraphs.push({ start: first, end: last });
+        first = end + match[2].length;
+        lines = 0;
+        continue;
+      }
       if (lines === 16 || end - first > 2048) {
         if (lines > 1) paragraphs.push({ start: first, end: last });
         first = start;
@@ -85,7 +92,7 @@ async function proseParagraphs(source: string, excluded: [number, number][]): Pr
 }
 
 async function read(source: string, prose: boolean): Promise<{ index: RustRichItems; excluded: [number, number][] }> {
-  if (!/[|$`*_]|:(?:math|table|diagram|patch)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
+  if (!/[@|$`*_]|:(?:math|table|diagram|patch)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
     return { index: { items: [], marks: [] }, excluded: [] };
   }
   await loadHickLang();
@@ -126,14 +133,18 @@ async function read(source: string, prose: boolean): Promise<{ index: RustRichIt
     spans.push({ kind: "table", from: block.from, to: block.to, contentFrom: block.from, markdown: true, attrs: block.attrs });
   }
   const items = spans.sort((a, b) => a.from - b.from);
-  const marks: RustMark[] = [];
+  const references = source.includes("@") ? proseFileReferences(source, skip) : [];
+  const marks: RustMark[] = references.map(({ from, to, target }) =>
+    ({ from, to, contentFrom: from, contentTo: to, style: "link", href: target }));
+  let reference = 0;
   let item = 0;
   let coveredUntil = 0;
   for (const mark of structure.inline) {
     while (item < items.length && items[item].from < mark.closeTo) {
       coveredUntil = Math.max(coveredUntil, items[item++].to);
     }
-    if (coveredUntil <= mark.openFrom) {
+    while (references[reference]?.to <= mark.openFrom) reference++;
+    if (coveredUntil <= mark.openFrom && !(references[reference]?.from < mark.closeTo)) {
       marks.push({ from: mark.openFrom, to: mark.closeTo, contentFrom: mark.from, contentTo: mark.to, style: mark.kind });
     }
   }
@@ -141,6 +152,7 @@ async function read(source: string, prose: boolean): Promise<{ index: RustRichIt
     ...verbatimRanges(structure.blocks), ...structure.tags.map(tag => [tag.from, tag.to] as [number, number]),
     ...items.filter(item => item.kind !== "equation" || item.display).map(item => [item.from, item.to] as [number, number]),
   ] : [];
+  marks.sort((a, b) => a.from - b.from);
   return { index: { items, marks }, excluded };
 }
 

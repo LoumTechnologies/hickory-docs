@@ -8,8 +8,7 @@ import type { EditorState, Extension, Range } from "@codemirror/state";
 import { Decoration, EditorView, keymap, WidgetType } from "@codemirror/view";
 import type { DecorationSet } from "@codemirror/view";
 
-import { scanMarkdownProse } from "./hickDoc";
-import { fencedCodeRanges } from "./markdownStyling";
+import { proseFileReferences } from "./hickDoc";
 import { findLinks, isLocalTarget, resolveTarget } from "../lib/mdLinks";
 import type { MdLink } from "../lib/mdLinks";
 
@@ -122,24 +121,7 @@ export function linksIn(
   const text = state.doc.toString();
   const skips = config.skip?.(state) ?? [];
   const links = findLinks(text).filter(link => !skipped(link.from, skips));
-  // Agent instruction files use @path references, optionally quoted for spaces.
-  // Require a filename/path rather than treating @mentions as filesystem links.
-  if (!text.includes("@")) return links.map(link => ({ link, from: link.from }));
-  const excluded = [...skips, ...fencedCodeRanges(text)];
-  const code = scanMarkdownProse(text, [], []).inline.filter(mark => mark.kind === "code");
-  const reference = /(?:^|[\s(])@(?:include[ \t]+)?(?:"([^"\n]+)"|'([^'\n]+)'|([^\s<>()[\]`"',;!?]+))/gm;
-  for (const match of text.matchAll(reference)) {
-    const target = match[1] ?? match[2] ?? match[3];
-    const from = match.index! + match[0].indexOf("@");
-    const to = match.index! + match[0].length;
-    if (text[from - 1] === "\\" || !/[/.\\]/.test(target) || !isLocalTarget(target) || target.includes(":") ||
-        excluded.some(([start, end]) => from < end && to > start) ||
-        code.some(mark => from >= mark.openFrom && from < mark.closeTo) ||
-        links.some(link => from >= link.from && from < link.to)) continue;
-    const targetFrom = match.index! + match[0].indexOf(target, match[0].indexOf("@") + 1);
-    links.push({ from, to, textFrom: from, textTo: to, targetFrom,
-      targetTo: targetFrom + target.length, text: text.slice(from, to), target, image: false });
-  }
+  if (text.includes("@")) links.push(...proseFileReferences(text, skips, links));
   return links.sort((a, b) => a.from - b.from).map(link => ({ link, from: link.from }));
 }
 

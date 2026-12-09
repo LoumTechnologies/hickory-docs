@@ -2610,6 +2610,29 @@ mod markdown {
         rows: Vec<Vec<Value>>,
     }
 
+    // A standalone include keeps the breaks on both sides of its authored row.
+    fn is_file_reference_line(line: &str) -> bool {
+        let Some(reference) = line.trim_start_matches([' ', '\t', '>']).trim_end().strip_prefix('@') else {
+            return false;
+        };
+        let explicit = reference.strip_prefix("include")
+            .filter(|tail| tail.starts_with([' ', '\t']));
+        let target = explicit.map_or(reference, |tail| tail.trim_start_matches([' ', '\t']));
+        let path = match target.as_bytes().first() {
+            Some(b'"' | b'\'') => {
+                let quote = target.as_bytes()[0] as char;
+                let Some(inner) = target[1..].strip_suffix(quote) else { return false };
+                if inner.contains(quote) { return false; }
+                inner
+            }
+            _ if target.chars().any(|ch| ch.is_whitespace() || "<>()[]`\"',;!?".contains(ch)) => return false,
+            _ => target,
+        };
+        !path.is_empty() && !path.starts_with('#') && !path.starts_with("//")
+            && !path.contains(':') && !path.chars().any(char::is_control)
+            && (explicit.is_some() || path.contains(['.', '/', '\\']))
+    }
+
     // Tight list items do not emit Paragraph tags. The soft-break events
     // themselves identify the safe joins in all Markdown prose containers.
     fn prose_joins(source: &str) -> Vec<(usize, usize)> {
@@ -2656,7 +2679,11 @@ mod markdown {
             }
             match event {
                 Event::SoftBreak if link_depth == 0 && source.as_bytes()[span.end - 1] == b'\n' => {
-                    pending = Some(span.end);
+                    let previous = source[..span.end - 1].rsplit('\n').next().unwrap();
+                    let next = source[span.end..].split('\n').next().unwrap();
+                    if !is_file_reference_line(previous) && !is_file_reference_line(next) {
+                        pending = Some(span.end);
+                    }
                 }
                 Event::Start(Tag::Link { .. } | Tag::Image { .. }) => link_depth += 1,
                 Event::End(TagEnd::Link | TagEnd::Image) => link_depth -= 1,
@@ -3310,6 +3337,14 @@ mod markdown {
                 ("> > ", "with deep text"), (">    ", "with task text"), ("", "two lines"),
                 ("  ", "\\> literal"),
             ]);
+        }
+
+        #[test]
+        fn prose_keeps_adjacent_file_references_on_their_own_lines() {
+            let source = "wrapped\r\nprose\r\n@.instructions/start.md\r\n@include \"a plan.md\"\r\nnext\r\nparagraph\r\n";
+            let joins: Vec<_> = prose_joins(source).into_iter()
+                .map(|(at, _)| source[at..].lines().next().unwrap()).collect();
+            assert_eq!(joins, ["prose", "paragraph"]);
         }
 
         #[test]

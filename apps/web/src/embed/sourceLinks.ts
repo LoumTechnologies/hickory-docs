@@ -1,7 +1,7 @@
 import { StateField, type Extension, type Range } from "@codemirror/state";
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { verbatimRanges } from "../editor/hickDoc";
+import { proseFileReferences, verbatimRanges } from "../editor/hickDoc";
 import { structureOf } from "../editor/wysiwyg";
 
 interface LinkIndex { revision: string; source_url?: string; documents: readonly { path: string }[] }
@@ -50,6 +50,14 @@ export function publishedProseLinks(resolveHref: (target: string) => string | nu
         ranges.push(Decoration.mark({ tagName: "a", class: "source-prose-link", attributes: { href } }).range(open.to, close.from));
         ranges.push(Decoration.replace({}).range(close.from, node.to));
       } });
+      if (source.includes("@")) {
+        for (const reference of proseFileReferences(source, literal)) {
+          const href = resolveHref(reference.target);
+          if (href) ranges.push(Decoration.mark({
+            tagName: "a", class: "source-prose-link", attributes: { href },
+          }).range(reference.from, reference.to));
+        }
+      }
       return Decoration.set(ranges, true);
     },
     update(value, transaction) { return transaction.docChanged ? this.create(transaction.state) : value; },

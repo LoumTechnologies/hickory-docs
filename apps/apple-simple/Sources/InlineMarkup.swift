@@ -756,6 +756,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let rows = source.components(separatedBy: "\n")
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
     let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
+    let include = try! NSRegularExpression(pattern: #"^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$"#)
     let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
     let styles = [
         ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
@@ -791,10 +792,10 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         if Task.isCancelled { return InlineSnapshot(source: source) }
         let trimmed = row.trimmingCharacters(in: .whitespaces)
         let bytes = row.utf8
-        var proseLine = false
+        var proseLine = false, includeLine = false
         defer {
             if scanOrdinaryProse {
-                if trimmed.isEmpty { finishProse(line) }
+                if trimmed.isEmpty || includeLine { finishProse(line) }
                 else { ordinaryProse = ordinaryProse && proseLine }
             }
         }
@@ -921,6 +922,19 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 }
                 result.marks.append(InlineMark(kind: kind, range: NSRange(location: offset + match.range.location, length: match.range.length)))
                 if kind == "math" { let body = match.range(at: 1); result.equations.append(InlineEquation(line: line, range: NSRange(location: offset + body.location, length: body.length), body: ns.substring(with: body), presentationRange: NSRange(location: offset + match.range.location, length: match.range.length))) }
+            }
+        }
+        if frontMatterEnd.map({ line > $0 }) ?? true,
+           trimmed.hasPrefix("@"), let match = include.firstMatch(in: row, range: all),
+           let targetRange = (3...5).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }) {
+            let href = ns.substring(with: targetRange)
+            includeLine = (match.range(at: 2).location != NSNotFound || href.contains(".") || href.contains("/"))
+                && !href.hasPrefix("#") && !href.contains(":")
+            if includeLine, workspaceLinkTarget(href, relativeTo: path) != nil {
+                let label = match.range(at: 1)
+                let range = NSRange(location: offset + label.location, length: label.length)
+                result.links.append(InlineLink(range: range, sourceRange: range, href: href))
+                result.marks.append(InlineMark(kind: "link", range: range))
             }
         }
         let linkMatches = bytes.containsMarkupByte(UInt8(ascii: "[")) ? links.matches(in: row, range: all) : []

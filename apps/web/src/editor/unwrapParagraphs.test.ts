@@ -65,6 +65,12 @@ describe("paragraph unwrapping", () => {
     expect(reflow(output)).toBe(output);
   });
 
+  it("keeps adjacent file references and their prose boundaries", () => {
+    const input = 'First\nparagraph\n@.instructions/start.md\n@include "my plan.md"\nSecond\nparagraph';
+    expect(reflow(input)).toBe('First paragraph\n@.instructions/start.md\n@include "my plan.md"\nSecond paragraph');
+    expect(reflow("Inline @notes.md\ncontinues.")).toBe("Inline @notes.md continues.");
+  });
+
   it("preserves explicit breaks, tables, code, HTML and YAML", () => {
     const input = [
       "---\nsummary: |\n  first line\n  second line\n---",

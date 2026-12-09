@@ -6,13 +6,14 @@ document do that job instead. Use the existing Markdown parser to locate prose
 links, excluding Hickory literal blocks. Decorations hide link syntax and attach
 a browser anchor to the label without altering source bytes. Published source
 targets stay in the reader; other repository paths retain the exact commit on
-GitHub. Refuse non-HTTP schemes.
+GitHub. Refuse non-HTTP schemes. Agent-style file references use the same
+anchor and keep their authored spelling, including the leading `@`.
 
 <storycode:copy id="public-source-document-links">
 import { StateField, type Extension, type Range } from "@codemirror/state";
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { verbatimRanges } from "../editor/hickDoc";
+import { proseFileReferences, verbatimRanges } from "../editor/hickDoc";
 import { structureOf } from "../editor/wysiwyg";
 
 interface LinkIndex { revision: string; source_url?: string; documents: readonly { path: string }[] }
@@ -61,6 +62,14 @@ export function publishedProseLinks(resolveHref: (target: string) => string | nu
         ranges.push(Decoration.mark({ tagName: "a", class: "source-prose-link", attributes: { href } }).range(open.to, close.from));
         ranges.push(Decoration.replace({}).range(close.from, node.to));
       } });
+      if (source.includes("@")) {
+        for (const reference of proseFileReferences(source, literal)) {
+          const href = resolveHref(reference.target);
+          if (href) ranges.push(Decoration.mark({
+            tagName: "a", class: "source-prose-link", attributes: { href },
+          }).range(reference.from, reference.to));
+        }
+      }
       return Decoration.set(ranges, true);
     },
     update(value, transaction) { return transaction.docChanged ? this.create(transaction.state) : value; },

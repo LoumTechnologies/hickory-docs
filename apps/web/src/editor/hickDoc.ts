@@ -16,7 +16,8 @@
 // about prose, not about hick, and the language has no opinion on it.
 
 import { languageFromPath, normalizeLanguage } from "./languages";
-import { inlineCodePattern } from "../lib/mdLinks";
+import { findFileReferences, findLinks, inlineCodePattern, type MdLink } from "../lib/mdLinks";
+import { markdownLanguage } from "@codemirror/lang-markdown";
 import type { LanguageId } from "./languages";
 import { rawStructure } from "./hickLang";
 
@@ -422,6 +423,36 @@ export function parseHickDoc(text: string): HickDocStructure {
   const tagRanges: [number, number][] = tags.map((t) => [t.from, t.to]);
   const prose = scanMarkdownProse(text, verbatim, tagRanges);
   return { tags, blocks, ...prose, prefix, error };
+}
+
+/** Local file references share the literal exclusions of ordinary prose links. */
+export function proseFileReferences(
+  source: string,
+  literal: readonly (readonly [number, number])[] = [],
+  markdownLinks = findLinks(source),
+): MdLink[] {
+  const references = findFileReferences(source);
+  if (!references.length) return references;
+  const structure = source.includes("<") && source.includes(":") ? parseStructure(source) : undefined;
+  const hidden = structure ? [
+    ...verbatimRanges(structure.blocks), ...structure.tags.map(tag => [tag.from, tag.to] as const),
+  ] : [];
+  const excluded = [...literal, ...hidden, ...markdownLinks.map(link => [link.from, link.to] as const)];
+  // Blank Hickory tags and payloads so the Markdown parser can see the prose
+  // inside a document container. Keep UTF-16 offsets in the authored buffer.
+  const masked = hidden.length ? source.split("") : undefined;
+  if (masked) for (const [from, to] of hidden) {
+    for (let i = from; i < to; i++) if (masked[i] !== "\n" && masked[i] !== "\r") masked[i] = " ";
+  }
+  markdownLanguage.parser.parse(masked?.join("") ?? source).iterate({ enter(node) {
+    if (["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock", "Link", "Image"].includes(node.name)) {
+      excluded.push([node.from, node.to]);
+      return false;
+    }
+  } });
+  const metadata = yamlFrontmatter(source);
+  if (metadata) excluded.push([0, metadata.end]);
+  return references.filter(link => !excluded.some(([from, to]) => link.from < to && link.to > from));
 }
 
 /** Exec blocks in document order (the widget/cell list). */

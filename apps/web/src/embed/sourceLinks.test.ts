@@ -13,12 +13,14 @@ it("keeps source links and anchors in the tutorial and binds other repository pa
   expect(sourceHref("https://example.com/guide", "project.md", index)).toBe("https://example.com/guide");
 });
 it("renders prose links without interpreting link-looking code or changing the source", () => {
-  const source = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n\n[Build the language](.hickory-source/01-language.md)\n\n<a id="part"></a>\n\n```md\n[Code example](private.md)\n<a id="literal-anchor"></a>\n```\n\n<h:copy id="code">\n[Literal file bytes](private.md)\n</h:copy>\n</h:doc>';
+  const source = '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n\n[Build the language](.hickory-source/01-language.md)\n@.hickory-source/01-language.md\n@include "docs/my guide.md"\n\n<a id="part"></a>\n\n```md\n@literal.md\n[Code example](private.md)\n<a id="literal-anchor"></a>\n```\n\n<h:copy id="code">\n[Literal file bytes](private.md)\n</h:copy>\n</h:doc>';
   const host = document.body.appendChild(document.createElement("div"));
   view = new EditorView({ parent: host, state: EditorState.create({ doc: source, extensions: [sourceLinks("project.md", index), EditorState.readOnly.of(true)] }) });
   const links = [...view.dom.querySelectorAll("a")];
-  expect(links.map(link => link.textContent)).toEqual(["Build the language"]);
+  expect(links.map(link => link.textContent)).toEqual(["Build the language", "@.hickory-source/01-language.md", '@include "docs/my guide.md"']);
   expect(links[0].getAttribute("href")).toBe(`?path=${encodeURIComponent(".hickory-source/01-language.md")}`);
+  expect(links[1].getAttribute("href")).toBe(links[0].getAttribute("href"));
+  expect(links[2].getAttribute("href")).toContain("/docs/my%20guide.md");
   expect(view.state.doc.toString()).toBe(source);
   expect(view.dom.textContent).not.toContain('<a id="part">');
   expect(view.dom.textContent).toContain('<a id="literal-anchor">');

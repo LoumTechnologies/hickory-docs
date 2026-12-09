@@ -35,6 +35,31 @@ export interface MdLink {
   text: string;
 }
 
+// A standalone file reference also acts as a paragraph boundary.
+export function isFileReferenceLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("@")) return false;
+  const reference = findFileReferences(trimmed)[0];
+  return reference?.from === 0 && reference.to === trimmed.length;
+}
+
+export function findFileReferences(text: string): MdLink[] {
+  const references: MdLink[] = [];
+  const pattern = /(?:^|[\s(])@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()[\]`"',;!?]+))/gm;
+  for (const match of text.matchAll(pattern)) {
+    const target = match[2] ?? match[3] ?? match[4];
+    if ((!match[1] && !/[/.\\]/.test(target)) || !isLocalTarget(target) ||
+        /[:\u0000-\u001f]/.test(target)) continue;
+    const label = match[0].slice(match[0].indexOf("@"));
+    const to = match.index + match[0].length;
+    const targetTo = to - (match[2] || match[3] ? 1 : 0);
+    const from = to - label.length;
+    references.push({ from, to, textFrom: from, textTo: to, targetFrom: targetTo - target.length,
+      targetTo, text: label, target, image: false });
+  }
+  return references;
+}
+
 /**
  * Every inline link and image in `text`.
  *

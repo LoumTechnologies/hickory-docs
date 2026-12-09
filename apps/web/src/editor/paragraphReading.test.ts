@@ -4,6 +4,8 @@ import { EditorView } from "@codemirror/view";
 import { paragraphReading } from "./paragraphReading";
 import { markdownStyling } from "./markdownStyling";
 import { loadHickLang } from "./hickLang";
+import { mdLinks } from "./mdLinks";
+import { publishedProseLinks } from "../embed/sourceLinks";
 
 it("joins prose visually without changing code, explicit breaks or document offsets", async () => {
   await loadHickLang();
@@ -39,6 +41,25 @@ it.each([true, false])("renders list and quote continuations inline (readOnly=%s
     expect(lines).toContainEqual(expect.stringContaining("First item with more text"));
     expect(lines).toContainEqual(expect.stringContaining("A quote with more prose"));
     expect(lines).toContainEqual(expect.stringContaining("Another paragraph"));
+    expect(view.state.doc.toString()).toBe(source);
+  } finally { view.destroy(); }
+});
+
+it.each([true, false])("keeps each file reference on its own linked line (readOnly=%s)", async readOnly => {
+  await loadHickLang();
+  const references = ['@.instructions/just.md', '@include "notes/my plan.md"'];
+  const source = ["First", "paragraph", ...references, "Last", "paragraph"].join("\n");
+  const view = new EditorView({ state: EditorState.create({
+    doc: source,
+    extensions: [EditorState.readOnly.of(readOnly), paragraphReading(), readOnly
+      ? publishedProseLinks(target => "?path=" + encodeURIComponent(target))
+      : mdLinks({ docPath: () => "AGENTS.md" })],
+  }) });
+  try {
+    const lines = [...view.contentDOM.querySelectorAll(".cm-line")];
+    expect(lines.map(line => line.textContent)).toEqual(["First paragraph", ...references, "Last paragraph"]);
+    expect(lines.slice(1, 3).map(line => line.querySelector(readOnly ? "a" : ".cm-md-link")?.textContent))
+      .toEqual(references);
     expect(view.state.doc.toString()).toBe(source);
   } finally { view.destroy(); }
 });

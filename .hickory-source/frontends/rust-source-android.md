@@ -352,7 +352,9 @@ internal fun WorkspaceFileEditor(
                 editor.onSourceSelectionChange = binding::selectionChanged
                 editor.onSourceTransaction = binding::changedMany
                 editor.onTypedSourceInsertion = { typed -> caretLanguage.typed(editor, typed) }
-                editor.handleSourceKeyDown = { event -> caretLanguage.key(editor, event) }
+                editor.handleSourceKeyDown = { event ->
+                    followRustCaretLink(buffer, editor, event) || caretLanguage.key(editor, event)
+                }
                 caretLanguage.focused = editor.hasFocus()
                 editor.commitSelectionInput = { entered ->
                     if (buffer.multiRanges.size > 1) binding.replaceSelections(entered)
@@ -389,6 +391,7 @@ internal fun WorkspaceFileEditor(
                 }
             }
             if (mounted != null) {
+                RustFileLinks(buffer, mounted, binding)
                 RustMarkdownRail(buffer, mounted, binding)
                 caretLanguage.PopupAtCaret(mounted)
                 if (buffer.showFind) NativeFindPanel(
@@ -396,6 +399,75 @@ internal fun WorkspaceFileEditor(
                     binding.contentRevision, captureFind,
                 )
             }
+        }
+    }
+}
+
+// Keep link geometry on the native viewport while leaving authored text
+// available to the input control. Only a current snapshot can follow a link.
+private fun followRustCaretLink(buffer: DocumentBuffer, view: RustEditorView, event: KeyEvent): Boolean {
+    if (event.action != KeyEvent.ACTION_DOWN || event.keyCode != KeyEvent.KEYCODE_ENTER ||
+        !event.hasModifiers(KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON) || view.hasSourceComposition) return false
+    val open = buffer.followWorkspaceLink ?: return false
+    val selection = view.sourceSelection().asTextRange()
+    val link = buffer.inlineMarkup.linkAtCaret(buffer.text, selection.min, selection.max) ?: return false
+    open(link.href)
+    return true
+}
+
+@Composable
+private fun RustFileLinks(buffer: DocumentBuffer, view: RustEditorView, binding: RustFileBinding) {
+    val path = buffer.file.path
+    val revision = binding.contentRevision
+    val source = buffer.text
+    LaunchedEffect(buffer, path, revision, source) {
+        if (!source.contains('@') || source.length > 200_000 ||
+            path.substringAfterLast('.').lowercase() !in listOf("md", "markdown")) return@LaunchedEffect
+        val reading = withContext(Dispatchers.Default) { computeInlineMarkup(source, path) }
+        if (buffer.file.path == path && binding.contentRevision == revision && buffer.matchesSource(source)) {
+            buffer.inlineMarkup = reading
+        }
+    }
+    val reading = buffer.inlineMarkup
+    if (reading.source != source || reading.links.isEmpty()) return
+    var visible by remember(view, reading, revision, path) { mutableStateOf<List<Pair<InlineLink, Rect>>>(emptyList()) }
+    DisposableEffect(view, reading, revision, path) {
+        val base = view.sourceSnapshot()
+        fun measure() {
+            val viewport = view.visibleSourceViewport(base)
+            visible = if (viewport == null) emptyList() else reading.links.asSequence()
+                .filter { it.from.toLong() in viewport.offsets }
+                .mapNotNull { link ->
+                    view.visibleInlineSourceRect(base, link.from.toLong() until link.to.toLong())?.let { link to it }
+                }.toList()
+        }
+        val observer = view.viewTreeObserver
+        val scroll = ViewTreeObserver.OnScrollChangedListener { measure() }
+        val layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> measure() }
+        if (base.read(0, base.length) == reading.source) {
+            observer.addOnScrollChangedListener(scroll)
+            view.addOnLayoutChangeListener(layout)
+            measure()
+        }
+        onDispose {
+            if (observer.isAlive) observer.removeOnScrollChangedListener(scroll)
+            view.removeOnLayoutChangeListener(layout)
+            base.close()
+        }
+    }
+    val density = LocalDensity.current
+    for ((link, bounds) in visible) {
+        val width = with(density) { bounds.width().toDp() }
+        Box(Modifier.absoluteOffset { IntOffset(bounds.left, bounds.top) }
+            .width(width).height(with(density) { bounds.height().toDp() })
+            .semantics { contentDescription = source.substring(link.from, link.to) }
+            .then(if (buffer.readOnly) Modifier.clickable {
+                if (!view.hasSourceComposition && binding.contentRevision == revision &&
+                    buffer.file.path == path && buffer.matchesSource(reading.source)) {
+                    buffer.followWorkspaceLink?.invoke(link.href)
+                }
+            } else Modifier), contentAlignment = Alignment.BottomStart) {
+            Box(Modifier.width(width).height(1.dp).background(MaterialTheme.colorScheme.primary))
         }
     }
 }

@@ -1292,7 +1292,7 @@ final class ParityTests: XCTestCase {
     }
     #if os(macOS)
     @MainActor func testLocalMarkdownLinkShortcutRequiresCurrentSourceAndCaret() throws {
-        let source = "😀 [Open source](../../code.kt) next"
+        let source = "😀 [Open source](../../code.kt) next\n@../first.md\n@include \"../my plan.md\"\n```md\n@literal.md\n```"
         let file = FileNode(name: "audit.md", path: "docs/literate/audit.md", dir: false)
         let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
         buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
@@ -1311,12 +1311,18 @@ final class ParityTests: XCTestCase {
             timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
         view.keyDown(with: event)
         XCTAssertEqual(opened, ["../../code.kt"])
+        XCTAssertEqual(buffer.inlineMarkup.links.map(\.href), ["../../code.kt", "../first.md", "../my plan.md"])
+        XCTAssertTrue(buffer.inlineMarkup.proseParagraphs.isEmpty)
+        let include = (source as NSString).range(of: "@include").location
+        view.setSelectedRange(NSRange(location: include, length: 0))
+        view.keyDown(with: event)
+        XCTAssertEqual(opened, ["../../code.kt", "../my plan.md"])
         XCTAssertEqual(view.string, source)
         XCTAssertNil(buffer.inlineLink(at: NSRange(location: position, length: 12), in: source))
         XCTAssertNil(buffer.inlineLink(at: NSRange(location: position, length: 0), in: source + "!"))
         buffer.text = source.replacingOccurrences(of: "code.kt", with: "else.kt")
         XCTAssertNil(view.linkAtCaret?())
-        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(opened.count, 2)
     }
 
     @MainActor func testConfiguredWordKeysPreserveNativeTextAndShiftAnchor() throws {

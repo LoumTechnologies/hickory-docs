@@ -133,6 +133,11 @@ document and shift the table's cells. Including the newline in the provisional
 grid range would give the spreadsheet a different header until parsing catches
 up. Apple and Android apply the same boundary rule.
 
+A standalone agent file reference uses its complete authored spelling as the
+link label. The local resolver checks the destination against the document's
+folder before making it actionable. Its row also ends any preceding prose run,
+so adjacent references and nearby prose cannot collapse into one line.
+
 <ui:copy id="simple-inline-model-0">
 import Foundation
 #if os(macOS) && canImport(HickoryRustEditor)
@@ -892,6 +897,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let rows = source.components(separatedBy: "\n")
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
     let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
+    let include = try! NSRegularExpression(pattern: #"^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$"#)
     let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
     let styles = [
         ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
@@ -927,10 +933,10 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         if Task.isCancelled { return InlineSnapshot(source: source) }
         let trimmed = row.trimmingCharacters(in: .whitespaces)
         let bytes = row.utf8
-        var proseLine = false
+        var proseLine = false, includeLine = false
         defer {
             if scanOrdinaryProse {
-                if trimmed.isEmpty { finishProse(line) }
+                if trimmed.isEmpty || includeLine { finishProse(line) }
                 else { ordinaryProse = ordinaryProse && proseLine }
             }
         }
@@ -1057,6 +1063,19 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 }
                 result.marks.append(InlineMark(kind: kind, range: NSRange(location: offset + match.range.location, length: match.range.length)))
                 if kind == "math" { let body = match.range(at: 1); result.equations.append(InlineEquation(line: line, range: NSRange(location: offset + body.location, length: body.length), body: ns.substring(with: body), presentationRange: NSRange(location: offset + match.range.location, length: match.range.length))) }
+            }
+        }
+        if frontMatterEnd.map({ line > $0 }) ?? true,
+           trimmed.hasPrefix("@"), let match = include.firstMatch(in: row, range: all),
+           let targetRange = (3...5).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }) {
+            let href = ns.substring(with: targetRange)
+            includeLine = (match.range(at: 2).location != NSNotFound || href.contains(".") || href.contains("/"))
+                && !href.hasPrefix("#") && !href.contains(":")
+            if includeLine, workspaceLinkTarget(href, relativeTo: path) != nil {
+                let label = match.range(at: 1)
+                let range = NSRange(location: offset + label.location, length: label.length)
+                result.links.append(InlineLink(range: range, sourceRange: range, href: href))
+                result.marks.append(InlineMark(kind: "link", range: range))
             }
         }
         let linkMatches = bytes.containsMarkupByte(UInt8(ascii: "[")) ? links.matches(in: row, range: all) : []
@@ -1624,6 +1643,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     if (path.substringAfterLast('.', "").lowercase() !in listOf("md", "markdown") || source.length > 200_000) return InlineSnapshot(source, lineStarts = starts, debug = debug)
     val rows = source.split('\n'); val marks = mutableListOf<InlineMark>(); val cells = mutableListOf<InlineCell>(); val equations = mutableListOf<InlineEquation>()
     val links = mutableListOf<InlineLink>()
+    val includePattern = Regex("""^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$""")
     val linkPattern = Regex("""(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)""")
     val separator = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$")
     val heading = Regex("^(#{1,6})\\s+")
@@ -1643,6 +1663,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     // Classify only complete prose rows after structural payload/fence checks.
     // A replacement consumes the newline alone, never the authored text.
     val proseRows = BooleanArray(rows.size)
+    val includeRows = BooleanArray(rows.size)
     rows.forEachIndexed { line, rawRow ->
         val row = rawRow.removeSuffix("\r")
         val start = offset; offset += rawRow.length + 1; val trimmed = row.trim()
@@ -1726,6 +1747,21 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
             marks.add(InlineMark(kind, start + match.range.first, start + match.range.last + 1))
             if (kind == "math") { val body = match.groups[1]!!; equations.add(InlineEquation(line, start + body.range.first, start + body.range.last + 1, body.value, start + match.range.first, start + match.range.last + 1)) }
         }
+        if (line > frontMatterEnd && trimmed.startsWith('@')) {
+            val include = includePattern.matchEntire(row)
+            if (include != null) {
+                val href = (3..5).firstNotNullOf { include.groups[it]?.value }
+                includeRows[line] = (include.groups[2] != null || '.' in href || '/' in href) &&
+                    !href.startsWith('#') && ':' !in href
+                if (includeRows[line] && workspaceLinkTarget(href, path) != null) {
+                    val label = include.groups[1]!!.range
+                    val from = start + label.first
+                    val to = start + label.last + 1
+                    links.add(InlineLink(from, to, href, from, to))
+                    marks.add(InlineMark("link", from, to))
+                }
+            }
+        }
         for (match in linkPattern.findAll(row)) {
             if (codeRanges.any { match.range.first <= it.last && match.range.last >= it.first }) continue
             val href = match.groupValues[2]
@@ -1746,7 +1782,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val proseBreaks = mutableListOf<Int>()
     var first = 0
     for (end in 0..rows.size) {
-        if (end < rows.size && rows[end].isNotBlank()) continue
+        if (end < rows.size && !includeRows[end] && rows[end].isNotBlank()) continue
         if ((first until end).all { proseRows[it] }) {
             for (line in first + 1 until end) proseBreaks.add(starts[line] - 1)
         }

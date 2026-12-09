@@ -487,6 +487,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     if (path.substringAfterLast('.', "").lowercase() !in listOf("md", "markdown") || source.length > 200_000) return InlineSnapshot(source, lineStarts = starts, debug = debug)
     val rows = source.split('\n'); val marks = mutableListOf<InlineMark>(); val cells = mutableListOf<InlineCell>(); val equations = mutableListOf<InlineEquation>()
     val links = mutableListOf<InlineLink>()
+    val includePattern = Regex("""^ {0,3}(@(?:(include)[ \t]+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>()\[\]`"',;!?]+)))[ \t]*$""")
     val linkPattern = Regex("""(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)""")
     val separator = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$")
     val heading = Regex("^(#{1,6})\\s+")
@@ -506,6 +507,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     // Classify only complete prose rows after structural payload/fence checks.
     // A replacement consumes the newline alone, never the authored text.
     val proseRows = BooleanArray(rows.size)
+    val includeRows = BooleanArray(rows.size)
     rows.forEachIndexed { line, rawRow ->
         val row = rawRow.removeSuffix("\r")
         val start = offset; offset += rawRow.length + 1; val trimmed = row.trim()
@@ -589,6 +591,21 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
             marks.add(InlineMark(kind, start + match.range.first, start + match.range.last + 1))
             if (kind == "math") { val body = match.groups[1]!!; equations.add(InlineEquation(line, start + body.range.first, start + body.range.last + 1, body.value, start + match.range.first, start + match.range.last + 1)) }
         }
+        if (line > frontMatterEnd && trimmed.startsWith('@')) {
+            val include = includePattern.matchEntire(row)
+            if (include != null) {
+                val href = (3..5).firstNotNullOf { include.groups[it]?.value }
+                includeRows[line] = (include.groups[2] != null || '.' in href || '/' in href) &&
+                    !href.startsWith('#') && ':' !in href
+                if (includeRows[line] && workspaceLinkTarget(href, path) != null) {
+                    val label = include.groups[1]!!.range
+                    val from = start + label.first
+                    val to = start + label.last + 1
+                    links.add(InlineLink(from, to, href, from, to))
+                    marks.add(InlineMark("link", from, to))
+                }
+            }
+        }
         for (match in linkPattern.findAll(row)) {
             if (codeRanges.any { match.range.first <= it.last && match.range.last >= it.first }) continue
             val href = match.groupValues[2]
@@ -609,7 +626,7 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val proseBreaks = mutableListOf<Int>()
     var first = 0
     for (end in 0..rows.size) {
-        if (end < rows.size && rows[end].isNotBlank()) continue
+        if (end < rows.size && !includeRows[end] && rows[end].isNotBlank()) continue
         if ((first until end).all { proseRows[it] }) {
             for (line in first + 1 until end) proseBreaks.add(starts[line] - 1)
         }

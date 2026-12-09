@@ -9,7 +9,9 @@ whole paragraph at the reading measure. The same rule applies inside list items,
 including ordered, nested and task items, and blockquotes. A continuation's
 indentation and repeated quote markers are part of the display join. Setext
 heading text can flow while its underline stays on its own line. Blank
-paragraphs and explicit hard breaks stay distinct. An explicit **Unwrap Markdown paragraphs** preference can still
+paragraphs and explicit hard breaks stay distinct. Standalone agent file
+references such as `@.instructions/just.md` and `@include "my plan.md"` keep
+their authored lines in editable and read-only views. An explicit **Unwrap Markdown paragraphs** preference can still
 request an undoable source edit when opening, synchronizing or pasting.
 
 The December 3 maintainer request changes the earlier default: display reflow
@@ -149,6 +151,12 @@ describe("paragraph unwrapping", () => {
     expect(reflow(output)).toBe(output);
   });
 
+  it("keeps adjacent file references and their prose boundaries", () => {
+    const input = 'First\nparagraph\n@.instructions/start.md\n@include "my plan.md"\nSecond\nparagraph';
+    expect(reflow(input)).toBe('First paragraph\n@.instructions/start.md\n@include "my plan.md"\nSecond paragraph');
+    expect(reflow("Inline @notes.md\ncontinues.")).toBe("Inline @notes.md continues.");
+  });
+
   it("preserves explicit breaks, tables, code, HTML and YAML", () => {
     const input = [
       "---\nsummary: |\n  first line\n  second line\n---",
@@ -241,7 +249,8 @@ same prose need, but their underline must remain on its own line. Record parsed
 quote and header marks so continuation prefixes can be removed without mistaking
 a literal `>` in prose for structure. Keep byte-sensitive payload exclusions and
 explicit hard breaks ahead of every join; the editor and static reader share
-these decisions.
+these decisions. A line consisting of a file reference keeps its boundaries
+with neighboring references and prose, even without blank lines.
 
 <storycode:copy id="f-e98ba828b293-paragraphUnwrapChanges">
 import { markdownLanguage } from "@codemirror/lang-markdown";
@@ -250,6 +259,7 @@ import { Transaction, type ChangeSpec, type Extension } from "@codemirror/state"
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { loadUnwrapParagraphs } from "../lib/unwrapParagraphs";
 import { parseHickDoc, verbatimRanges } from "./hickDoc";
+import { isFileReferenceLine } from "../lib/mdLinks";
 
 /** Join Markdown soft breaks in prose leaves, including lists and quotes. Hickory's own
  * parser supplies the byte-preserving payload and tag boundaries. */
@@ -293,7 +303,20 @@ export function paragraphUnwrapChanges(source: string): ChangeSpec[] {
         },
       });
       if (sensitive || paragraph.includes("$$")) return false;
+      const includeLines = new Set<number>();
+      let lineStart = node.from;
+      for (const row of paragraph.split("\n")) {
+        let content = lineStart;
+        while (source[content] === " " || source[content] === "\t" || quoteMarks.has(content)) content++;
+        if (isFileReferenceLine(source.slice(content, lineStart + row.length))) includeLines.add(lineStart);
+        lineStart += row.length + 1;
+      }
+      let beforeStart = node.from;
       for (const match of paragraph.matchAll(/\n[ \t]*/g)) {
+        const nextStart = node.from + match.index + 1;
+        const includeBoundary = includeLines.has(beforeStart) || includeLines.has(nextStart);
+        beforeStart = nextStart;
+        if (includeBoundary) continue;
         const before = paragraph.slice(0, match.index);
         // Two trailing spaces or an odd run of backslashes is an explicit
         // Markdown hard break, and must keep its newline.

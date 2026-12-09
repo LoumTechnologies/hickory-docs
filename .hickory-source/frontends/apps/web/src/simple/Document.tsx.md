@@ -268,7 +268,7 @@ import { DebugStrip } from "../debug/DebugStrip";
 import { observationSourceChanged } from "../debug/observations";
 import { api, request } from "../api/client";
 import { isLaunchSettingsFile, launchWithProfiles, readLaunchProfileLines, type LaunchMode } from "../debug/launchProfiles";
-import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget } from "../lib/revealLine";
+import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget, openLocation } from "../lib/revealLine";
 async function loadCsvGrid() {
   const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), loadCsvGridStyles()]);
   return { TablePanel, css };
@@ -1655,6 +1655,8 @@ type DesktopSourceBridge = {
   presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   presentSemanticColors?(id: string, revision: number, ranges: [number, number, number][]): void;
   presentInlayHints?(id: string, revision: number, rows: {end: number; label: string}[]): void;
+  presentFileReferences?(id: string, revision: number, ranges: readonly [number, number][]): void;
+  fileReferenceRequested?: DesktopSignal<[string, number, number]>;
   presentDiagnostics?(id: string, revision: number, marks: SourceDiagnosticMark[]): void;
   openFind?(id: string): void;
   requestCaretCompletion?(id: string): void;
@@ -1802,7 +1804,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       next = next.slice(0, edit.start) + edit.text + next.slice(edit.end);
     }
     revision++;
-    if (next === source) return;
+    if (next === source) { references?.refresh(); return; }
     buffer.text = source = next;
     buffer.sourceRevision++;
     room.pending = true;
@@ -1820,6 +1822,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       : value === "failed" ? "Live room · unavailable" : value === "connecting" ? "Live room · connecting"
       : buffer.dirty ? "Live room · offline draft" : "Live room · offline");
     queueConfirmation();
+    references?.refresh();
   };
   const selected = (pane: string, base: number, anchor: number, caret: number) => {
     if (pane === id && owns()) applyDesktopSelection(buffer, { source, revision }, { revision: base, anchor, caret });
@@ -1840,6 +1843,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       const showRetainedDraft = detachedFallback;
       detach();
       unsubscribe();
+      references?.dispose();
       bridge.roomAdmission.disconnect(admit);
       bridge.roomEdited.disconnect(edited);
       bridge.roomState.disconnect(state);
@@ -1854,7 +1858,8 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
     },
   };
   buffer.liveRoom = room;
-  const unsubscribe = buffer.subscribe(() => { if (!owns()) room.close(); });
+  const references = attachDesktopFileReferences(bridge, id, buffer, () => synced && owns() ? { revision, text: source } : undefined);
+  const unsubscribe = buffer.subscribe(() => { if (!owns()) room.close(); else references?.refresh(); });
   bridge.roomAdmission.connect(admit);
   bridge.roomEdited.connect(edited);
   bridge.roomState.connect(state);
@@ -2018,6 +2023,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
             painted = reading;
             paintedRevision = revision;
           }
+          references?.refresh();
           return;
         }
         pending = true;
@@ -2282,6 +2288,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       const sourceReading = () => readable() ? { revision, text, writable: allowed() && !buffer.saving } : undefined;
       const caretLanguage = attachDesktopCaretLanguage(bridge, id, buffer, () => languageRef.current, sourceReading);
       const hover = attachDesktopHover(bridge, id, buffer, () => languageRef.current, sourceReading);
+      const references = attachDesktopFileReferences(bridge, id, buffer, sourceReading);
       const colors = attachDesktopSourceColors(bridge, id, buffer, () => languageRef.current, sourceReading);
       const inlays = attachDesktopInlayHints(bridge, id, buffer, () => languageRef.current, sourceReading,
         () => desktop.view, element.ownerDocument.documentElement);
@@ -2304,6 +2311,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         caretLanguage?.dispose();
         hover?.dispose();
         colors?.dispose();
+        references?.dispose();
         inlays?.dispose();
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
@@ -2976,6 +2984,7 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
         return rect ? [{ span, rect }] : [];
       }));
       const marks = (offsets ? visibleRustItems<RustMark>(rows, current?.marks, offsets, change) : []).flatMap(({ items }) => items.flatMap(span => {
+        if (span.href && stale) return [];
         const rect = surface.inlineRect({ start: span.from, end: span.to });
         return rect ? [{ span, rect }] : [];
       }));
@@ -2999,6 +3008,36 @@ function RustRichRail({ buffer, surface, diagnostics, openDiagnostics, openDiagn
   }, [reading, path, sourceRevision, surface, table?.item.from, patch?.item.from, diagnostics, comparisons, text]);
   const layout = viewportRows?.revision === sourceRevision && viewportRows.path === path ? viewportRows : undefined;
   const rows = layout?.rows ?? [];
+  useEffect(() => {
+    if (layout?.opening || !layout?.marks.some(({ span }) => span.href)) return;
+    function follow(offset: number | undefined, event: Event) {
+      if (offset === undefined || buffer.sourceRevision !== sourceRevision || buffer.text !== text ||
+          buffer.file.path !== path || currentRustSource(buffer)?.surface !== surface || surface.isComposing()) return;
+      const link = layout?.marks.find(({ span }) => span.href && span.from <= offset && offset < span.to)?.span;
+      const target = link?.href && workspaceLinkTarget(link.href, path);
+      if (!target) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openLocation(target.path, target.line);
+    }
+    function pointer(event: MouseEvent) {
+      if (event.button === 0 && (event.type === "dblclick" || event.metaKey || event.ctrlKey))
+        follow(surface.sourceOffsetAtPoint(event.clientX, event.clientY), event);
+    }
+    function key(event: KeyboardEvent) {
+      if (event.key !== "Enter" || !event.shiftKey || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
+      const { start, end } = surface.selection();
+      if (start === end) follow(start, event);
+    }
+    surface.input.addEventListener("pointerdown", pointer, true);
+    surface.input.addEventListener("dblclick", pointer, true);
+    surface.input.addEventListener("keydown", key, true);
+    return () => {
+      surface.input.removeEventListener("pointerdown", pointer, true);
+      surface.input.removeEventListener("dblclick", pointer, true);
+      surface.input.removeEventListener("keydown", key, true);
+    };
+  }, [layout, buffer, sourceRevision, text, path, surface]);
   const exactIndex = reading?.revision === table?.revision && reading?.path === table?.path && !reading?.opening
     ? reading : undefined;
   const tableMode: RustTableMode = !table?.opening ? "exact" : !exactIndex ? "opening"
@@ -5431,7 +5470,8 @@ confirms the same range, but cell, formatting and diagram writes stay guarded
 until that report arrives. Paragraph wrapping still comes independently.
 
 <ui:copy id="simple-browser-rust-rich-worker">
-import { parseHickDoc, proseCodeFences, verbatimRanges, type InlineMark } from "../editor/hickDoc";
+import { isFileReferenceLine } from "../lib/mdLinks";
+import { parseHickDoc, proseCodeFences, proseFileReferences, verbatimRanges, type InlineMark } from "../editor/hickDoc";
 import type { Span } from "../../examples/rust-editor/buffer";
 import { loadHickLang } from "../editor/hickLang";
 import { markdownTableBlocks } from "../editor/markdownTables";
@@ -5442,7 +5482,7 @@ export type RustTable = { kind: "table"; from: number; to: number; contentFrom: 
 export type RustDiagram = { kind: "diagram"; from: number; to: number; contentFrom: number; contentTo: number; renderer: string };
 export type RustPatch = { kind: "patch"; id: string; from: number; to: number; contentFrom: number; contentTo: number };
 export type RustRichItem = RustEquation | RustTable | RustDiagram | RustPatch;
-export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] };
+export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] | "link"; href?: string };
 type RustRichItems = { items: RustRichItem[]; marks: RustMark[] };
 export type RustRichEntries = {
   starts: Uint32Array<ArrayBuffer>;
@@ -5497,6 +5537,12 @@ async function proseParagraphs(source: string, excluded: [number, number][]): Pr
       if (!match[1] && !match[2]) break;
       const start = node.from + match.index;
       const end = start + match[1].length;
+      if (isFileReferenceLine(match[1])) {
+        if (lines > 1) paragraphs.push({ start: first, end: last });
+        first = end + match[2].length;
+        lines = 0;
+        continue;
+      }
       if (lines === 16 || end - first > 2048) {
         if (lines > 1) paragraphs.push({ start: first, end: last });
         first = start;
@@ -5518,7 +5564,7 @@ async function proseParagraphs(source: string, excluded: [number, number][]): Pr
 }
 
 async function read(source: string, prose: boolean): Promise<{ index: RustRichItems; excluded: [number, number][] }> {
-  if (!/[|$`*_]|:(?:math|table|diagram|patch)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
+  if (!/[@|$`*_]|:(?:math|table|diagram|patch)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
     return { index: { items: [], marks: [] }, excluded: [] };
   }
   await loadHickLang();
@@ -5559,14 +5605,18 @@ async function read(source: string, prose: boolean): Promise<{ index: RustRichIt
     spans.push({ kind: "table", from: block.from, to: block.to, contentFrom: block.from, markdown: true, attrs: block.attrs });
   }
   const items = spans.sort((a, b) => a.from - b.from);
-  const marks: RustMark[] = [];
+  const references = source.includes("@") ? proseFileReferences(source, skip) : [];
+  const marks: RustMark[] = references.map(({ from, to, target }) =>
+    ({ from, to, contentFrom: from, contentTo: to, style: "link", href: target }));
+  let reference = 0;
   let item = 0;
   let coveredUntil = 0;
   for (const mark of structure.inline) {
     while (item < items.length && items[item].from < mark.closeTo) {
       coveredUntil = Math.max(coveredUntil, items[item++].to);
     }
-    if (coveredUntil <= mark.openFrom) {
+    while (references[reference]?.to <= mark.openFrom) reference++;
+    if (coveredUntil <= mark.openFrom && !(references[reference]?.from < mark.closeTo)) {
       marks.push({ from: mark.openFrom, to: mark.closeTo, contentFrom: mark.from, contentTo: mark.to, style: mark.kind });
     }
   }
@@ -5574,6 +5624,7 @@ async function read(source: string, prose: boolean): Promise<{ index: RustRichIt
     ...verbatimRanges(structure.blocks), ...structure.tags.map(tag => [tag.from, tag.to] as [number, number]),
     ...items.filter(item => item.kind !== "equation" || item.display).map(item => [item.from, item.to] as [number, number]),
   ] : [];
+  marks.sort((a, b) => a.from - b.from);
   return { index: { items, marks }, excluded };
 }
 
@@ -5979,6 +6030,48 @@ function attachDesktopInlayHints(bridge: DesktopSourceBridge, id: string, buffer
   const settingsObserver = new MutationObserver(refresh);
   settingsObserver.observe(settings, { attributeFilter: ["data-editor-inlay-hints"] });
   return { refresh, dispose() { active = undefined; clearTimeout(timer); stop(); settingsObserver.disconnect(); } };
+}
+
+// Native hosts paint ranges from a delivered revision and send back a hit
+// offset. Resolve the destination here, from the same text and current path.
+function attachDesktopFileReferences(bridge: DesktopSourceBridge, id: string, buffer: Buffer,
+  readSource: () => { revision: number; text: string } | undefined) {
+  if (!bridge.presentFileReferences || !bridge.fileReferenceRequested) return;
+  let previous: (NonNullable<ReturnType<typeof readSource>> & { path: string }) | undefined;
+  let projection: ReturnType<typeof import("../editor/hickDoc")["proseFileReferences"]> = [];
+  let load: Promise<typeof import("../editor/hickDoc")> | undefined;
+  let disposed = false;
+  function refresh() {
+    const source = readSource();
+    const path = buffer.file.path;
+    if (!source || previous?.revision === source.revision && previous.text === source.text && previous.path === path) return;
+    const reading = { ...source, path };
+    previous = reading;
+    projection = [];
+    if (!/\.(md|markdown)$/i.test(path) || !source.text.includes("@")) {
+      bridge.presentFileReferences?.(id, source.revision, []);
+      return;
+    }
+    load ??= Promise.all([import("../editor/hickDoc"), loadHickLang()]).then(([links]) => links);
+    void load.then(({ proseFileReferences }) => {
+      const current = readSource();
+      if (disposed || previous !== reading || current?.revision !== source.revision ||
+          current.text !== source.text || buffer.file.path !== path) return;
+      projection = proseFileReferences(source.text).filter(link => workspaceLinkTarget(link.target, path)).slice(0, 4096);
+      bridge.presentFileReferences?.(id, source.revision, projection.map(({ from, to }) => [from, to]));
+    }).catch(() => { /* Keep the native source available if prose parsing fails. */ });
+  }
+  function follow(pane: string, revision: number, offset: number) {
+    const source = readSource();
+    if (pane !== id || source?.revision !== revision || previous?.revision !== revision ||
+        previous.text !== source.text || previous.path !== buffer.file.path) return;
+    const link = projection.find(({ from, to }) => offset >= from && offset < to);
+    if (!link) return;
+    const href = workspaceLinkTarget(link.target, buffer.file.path);
+    if (href) openLocation(href.path, href.line);
+  }
+  bridge.fileReferenceRequested.connect(follow);
+  return { refresh, dispose() { disposed = true; bridge.fileReferenceRequested?.disconnect(follow); } };
 }
 
 function attachDesktopSourceColors(bridge: DesktopSourceBridge, id: string, buffer: Buffer,

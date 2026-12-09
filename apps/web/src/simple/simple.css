@@ -392,6 +392,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
   position: absolute; overflow: hidden; pointer-events: none; white-space: pre;
   color: var(--editor-foreground); background: var(--editor-background); font: 13px/18px var(--editor-font);
 }
+.simple-rust-mark[data-style="link"] { color: LinkText; text-decoration: underline; }
 .simple-rust-mark[data-style="strong"] { font-weight: bold; }
 .simple-rust-mark[data-style="em"] { font-style: italic; }
 .simple-rust-mark[data-style="code"] { background: color-mix(in srgb, FieldText 10%, Field); }

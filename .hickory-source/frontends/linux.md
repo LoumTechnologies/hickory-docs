@@ -746,6 +746,22 @@ public slots:
         pane->editor->setInlayHints(pane->delivered.get(), std::move(hints));
     }
 
+    void presentFileReferences(const QString &id, int revision, const QVariantList &rows)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend() || pane->revision != revision || !pane->delivered || rows.size() > 4096) return;
+        std::vector<HickEditorRange> ranges;
+        for (const auto &row : rows) {
+            const auto pair = row.toList();
+            if (pair.size() != 2) return;
+            bool validFrom = false, validTo = false;
+            const auto from = pair[0].toLongLong(&validFrom), to = pair[1].toLongLong(&validTo);
+            if (!validFrom || !validTo || from < 0 || to <= from) return;
+            ranges.push_back({std::size_t(from), std::size_t(to)});
+        }
+        pane->editor->setFileReferences(pane->delivered.get(), std::move(ranges));
+    }
+
     void presentDiagnostics(const QString &id, int revision, const QVariantList &rows)
     {
         const auto pane = panes.constFind(id);
@@ -1064,6 +1080,21 @@ protected:
                 break;
             }
         }
+        if (type == QEvent::MouseButtonDblClick || type == QEvent::MouseButtonPress) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton &&
+                (type == QEvent::MouseButtonDblClick || mouse->modifiers().testFlag(Qt::ControlModifier))) {
+                for (auto pane = panes.cbegin(); pane != panes.cend(); ++pane) {
+                    if (widget != pane->editor->textControl()->viewport()) continue;
+                    const auto hit = pane->editor->workspacePointerHover(mouse->position().toPoint());
+                    if (hit && pane->editor->fileReferenceAt(hit->offset)) {
+                        emit fileReferenceRequested(pane.key(), pane->revision, double(hit->offset));
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
         if (type == QEvent::FocusIn || type == QEvent::FocusOut || type == QEvent::InputMethod ||
             type == QEvent::MouseButtonPress) {
             for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
@@ -1088,6 +1119,15 @@ protected:
             if (!editor->isAncestorOf(widget)) continue;
             if (!save) {
                 if (widget != editor->textControl()) return false;
+                const auto modifiers = Qt::ControlModifier | Qt::ShiftModifier;
+                if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && key->modifiers() == modifiers) {
+                    const auto caret = editor->workspaceCaret();
+                    if (caret && editor->fileReferenceAt(caret->offset)) {
+                        if (type == QEvent::KeyPress) emit fileReferenceRequested(pane.key(), pane->revision, double(caret->offset));
+                        key->accept();
+                        return true;
+                    }
+                }
                 auto current = panes.find(pane.key());
                 return handleCaretKey(current.key(), *current, key, type == QEvent::KeyPress);
             }
@@ -1110,6 +1150,7 @@ signals:
     void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
     void sourceViewChanged(const QString &id, int base, const QVariantMap &view);
     void sourceFocused(const QString &id);
+    void fileReferenceRequested(const QString &id, int revision, double offset);
     void historyRequested(const QString &id, int direction);
     void sourceCommandRequested(const QString &id, int revision, double anchor, double caret, const QString &command,
                                 int epoch, int ticket);

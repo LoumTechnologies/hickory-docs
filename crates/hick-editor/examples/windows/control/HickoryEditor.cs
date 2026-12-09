@@ -60,6 +60,34 @@ public sealed class HickoryEditor : UserControl
     private EditorBuffer.Snapshot? diagnosticSnapshot;
     private Diagnostic[] diagnostics = [];
 
+    private EditorBuffer.Snapshot? fileReferenceSnapshot;
+    private SourceSpan[] fileReferences = [];
+    public event Action<long>? FileReferenceRequested;
+
+    public void PresentFileReferences(long revision, long[][] ranges)
+    {
+        if (revision != WorkspaceRevision || ranges.Length > 4096) return;
+        var result = new List<SourceSpan>(ranges.Length);
+        long previous = 0;
+        foreach (var pair in ranges)
+        {
+            if (pair is not { Length: 2 } || pair[0] < previous || pair[1] <= pair[0] ||
+                snapshot.LineAt(pair[0]) is not { } line || snapshot.LineAt(pair[1]) != line) return;
+            result.Add(new SourceSpan(pair[0], pair[1]));
+            previous = pair[1];
+        }
+        fileReferenceSnapshot = result.Count == 0 ? null : snapshot;
+        fileReferences = result.ToArray();
+        input.Invalidate();
+    }
+
+    private bool FollowFileReference(long offset)
+    {
+        if (fileReferenceSnapshot != snapshot || !fileReferences.Any(span => span.Start <= offset && offset < span.End)) return false;
+        FileReferenceRequested?.Invoke(offset);
+        return true;
+    }
+
     public sealed record Diagnostic(long From, long To, int Severity, string Message);
 
     /// <summary>Retain a positioned provider report only for the current RichEdit draft.</summary>
@@ -396,9 +424,14 @@ public sealed class HickoryEditor : UserControl
             var point = input.PointToClient(PointToScreen(new Point(caret.Bounds.Left, caret.Bounds.Bottom)));
             return new WorkspaceHoverTarget(caret.Offset, caret.Anchor, point, false);
         }
+        if (Control.MouseButtons != MouseButtons.None) return null;
+        return ReadWorkspacePointer(input.PointToClient(Control.MousePosition));
+    }
+
+    private WorkspaceHoverTarget? ReadWorkspacePointer(Point mouse)
+    {
         if (IsDisposed || installing || input.Composing || !input.IsHandleCreated || !input.Visible ||
-            pendingProjectionSelection is not null || Control.MouseButtons != MouseButtons.None) return null;
-        var mouse = input.PointToClient(Control.MousePosition);
+            pendingProjectionSelection is not null) return null;
         if (!input.ClientRectangle.Contains(mouse)) return null;
         var local = input.GetCharIndexFromPosition(mouse);
         if (local < 0 || local >= window.Text.Length || window.Text[local] is '\r' or '\n') return null;
@@ -1140,6 +1173,19 @@ public sealed class HickoryEditor : UserControl
 
     private bool HasCurrentDiagnostics() =>
         diagnosticSnapshot == snapshot && !installing && !input.Composing && !pendingProjectionSelection.HasValue;
+
+    private void PaintFileReferences(Graphics graphics)
+    {
+        if (fileReferenceSnapshot != snapshot || installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        var visible = input.VisibleCharacterRange(window.Text.Length);
+        using var pen = new Pen(SystemInformation.HighContrast ? input.ForeColor : SystemColors.HotTrack);
+        foreach (var span in fileReferences)
+        {
+            if (span.Start >= window.End) break;
+            foreach (var rect in VisibleMarkRectangles(span.Start, span.End, visible))
+                graphics.DrawLine(pen, rect.Left, rect.Bottom - 1, rect.Right - 1, rect.Bottom - 1);
+        }
+    }
 
     private void PaintDiagnostics(Graphics graphics)
     {
@@ -1968,6 +2014,8 @@ public sealed class HickoryEditor : UserControl
     {
         if (keys is Keys.Tab or Keys.Escape)
             return workspaceCaretKey?.Invoke(keys) == true || HandleLinkedKey(keys);
+        if (keys == (Keys.Control | Keys.Shift | Keys.Enter) &&
+            ReadWorkspaceCaret() is { } caret && FollowFileReference(caret.Offset)) return true;
         return HandleLinkedKey(keys) || workspaceCaretKey?.Invoke(keys) == true;
     }
 
@@ -2351,6 +2399,13 @@ public sealed class HickoryEditor : UserControl
             if (tooltipPoint is null) return;
             tooltipPoint = null;
             diagnosticTooltip?.Hide(this);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && (e.Clicks == 2 || ModifierKeys == Keys.Control) &&
+                owner.ReadWorkspacePointer(e.Location) is { } hit && owner.FollowFileReference(hit.Offset)) return;
+            base.OnMouseDown(e);
         }
 
         protected override void OnMouseHover(EventArgs e)
@@ -2741,6 +2796,7 @@ public sealed class HickoryEditor : UserControl
                     ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
                 owner.PaintWorkspaceCaretMarks(graphics);
                 owner.PaintSourceSelections(graphics);
+                owner.PaintFileReferences(graphics);
                 owner.PaintDiagnostics(graphics);
                 owner.PaintPeerCarets(graphics);
                 owner.PaintInlayHints(graphics);

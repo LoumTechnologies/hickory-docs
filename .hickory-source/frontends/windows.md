@@ -903,6 +903,10 @@ internal sealed class NativeSourceBridge
                 if (pane.Room is null && message.Revision == pane.DeliveredRevision && message.Hints is { } hints)
                     pane.Editor.PresentInlayHints(message.Revision, hints);
                 break;
+            case "fileReferences":
+                if (message.Revision == (pane.Room is null ? pane.DeliveredRevision : pane.Revision) && message.Ranges is { } references)
+                    pane.Editor.PresentFileReferences(pane.Editor.WorkspaceRevision, references);
+                break;
             case "diagnostics":
                 if (pane.Room is null && message.Revision == pane.DeliveredRevision && message.Diagnostics is { } diagnostics)
                     pane.Editor.PresentDiagnostics(message.Revision, diagnostics);
@@ -1027,6 +1031,8 @@ internal sealed class NativeSourceBridge
         var pane = new Pane(message.Page, editor);
         panes.Add(message.Id, pane);
         editor.Enter += (_, _) => Post(new { channel = Channel, kind = "sourceFocused", pane.Page, message.Id });
+        editor.FileReferenceRequested += offset => Post(new { channel = Channel, kind = "fileReferenceRequested",
+            pane.Page, message.Id, revision = pane.Room is null ? pane.DeliveredRevision : pane.Revision, offset });
         editor.WorkspaceCaretChanged += () =>
         {
             if (editor.ReadWorkspaceView() is { } view) ObserveCommandSelection(pane, view);
@@ -1817,7 +1823,7 @@ internal sealed class NativeSourceBridge
               emit: (...args) => listeners.forEach(listener => listener(...args)) };
           }
           const sourceEdited = signal(), sourceBatchEdited = signal(), sourceViewChanged = signal(), historyRequested = signal(), saveRequested = signal(),
-            sourceCommandRequested = signal(), sourceFocused = signal(),
+            sourceCommandRequested = signal(), sourceFocused = signal(), fileReferenceRequested = signal(),
             caretLanguageChanged = signal(), caretCompletionSelected = signal(), caretCompletionChosen = signal(),
             sourceHoverChanged = signal(),
             roomEdited = signal(), roomAdmission = signal(), roomState = signal();
@@ -1828,6 +1834,7 @@ internal sealed class NativeSourceBridge
             if (data.kind === 'sourceView') sourceViewChanged.emit(data.id, data.revision, data.view);
             if (data.kind === 'sourceFocused') sourceFocused.emit(data.id);
             if (data.kind === 'historyRequested') historyRequested.emit(data.id, data.direction);
+            if (data.kind === 'fileReferenceRequested') fileReferenceRequested.emit(data.id, data.revision, data.offset);
             if (data.kind === 'sourceCommand') sourceCommandRequested.emit(data.id, data.revision, data.anchor, data.caret, data.command, data.epoch, data.sequence);
             if (data.kind === 'caretLanguage') caretLanguageChanged.emit(data.id, data.revision, data.sequence, data.caret, data.reason, data.typed);
             if (data.kind === 'hoverChanged') sourceHoverChanged.emit(data.id, data.revision, data.ticket, data.offset);
@@ -1863,7 +1870,7 @@ internal sealed class NativeSourceBridge
             }
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, sourceViewChanged, historyRequested, saveRequested, roomEdited, roomAdmission, roomState,
-            sourceCommandRequested, sourceFocused,
+            sourceCommandRequested, sourceFocused, fileReferenceRequested,
             caretLanguageChanged, caretCompletionSelected, caretCompletionChosen, sourceHoverChanged,
             collaboration: __HICKORY_ROOM__,
             setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
@@ -1884,6 +1891,7 @@ internal sealed class NativeSourceBridge
             presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             presentSemanticColors: (id, revision, ranges) => send('semanticColors', id, {revision, ranges}),
             presentInlayHints: (id, revision, hints) => send('inlayHints', id, {revision, hints}),
+            presentFileReferences: (id, revision, ranges) => send('fileReferences', id, {revision, ranges}),
             presentDiagnostics: (id, revision, diagnostics) => send('diagnostics', id, {revision, diagnostics}),
             openFind: id => send('find', id),
             requestSourceCommand: (id, query) => send('requestSourceCommand', id, {query}),

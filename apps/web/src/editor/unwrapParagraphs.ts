@@ -4,6 +4,7 @@ import { Transaction, type ChangeSpec, type Extension } from "@codemirror/state"
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { loadUnwrapParagraphs } from "../lib/unwrapParagraphs";
 import { parseHickDoc, verbatimRanges } from "./hickDoc";
+import { isFileReferenceLine } from "../lib/mdLinks";
 
 /** Join Markdown soft breaks in prose leaves, including lists and quotes. Hickory's own
  * parser supplies the byte-preserving payload and tag boundaries. */
@@ -47,7 +48,20 @@ export function paragraphUnwrapChanges(source: string): ChangeSpec[] {
         },
       });
       if (sensitive || paragraph.includes("$$")) return false;
+      const includeLines = new Set<number>();
+      let lineStart = node.from;
+      for (const row of paragraph.split("\n")) {
+        let content = lineStart;
+        while (source[content] === " " || source[content] === "\t" || quoteMarks.has(content)) content++;
+        if (isFileReferenceLine(source.slice(content, lineStart + row.length))) includeLines.add(lineStart);
+        lineStart += row.length + 1;
+      }
+      let beforeStart = node.from;
       for (const match of paragraph.matchAll(/\n[ \t]*/g)) {
+        const nextStart = node.from + match.index + 1;
+        const includeBoundary = includeLines.has(beforeStart) || includeLines.has(nextStart);
+        beforeStart = nextStart;
+        if (includeBoundary) continue;
         const before = paragraph.slice(0, match.index);
         // Two trailing spaces or an odd run of backslashes is an explicit
         // Markdown hard break, and must keep its newline.
