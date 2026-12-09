@@ -2077,6 +2077,9 @@ struct FileRows: View {
         let count = workspace.specificationCount(node.path)
         let decoration = FileNameDecoration(workspace: workspace, path: node.dir ? nil : node.path)
         return HStack(spacing: 4) {
+            if !node.dir {
+                Image(systemName: Workspace.fileIcon).imageScale(.small).accessibilityHidden(true)
+            }
             (Text(node.name).underline(decoration.problem, color: .red) +
                 Text((decoration.dirty ? " ●" : "") + decoration.gitMark).foregroundColor(.secondary)).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)

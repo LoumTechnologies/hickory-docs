@@ -2488,8 +2488,8 @@ describe("simple closed saved source", () => {
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-Both file labels read the same current diagnostic and independent saved Git
-status. Change the editor text to retire the diagnostic while keeping the
+Both file labels display the same document glyph, current diagnostic and
+independent saved Git status. Change the editor text to retire the diagnostic while keeping the
 Git mark, then invoke Delete from the file tab. The resource proposal derives
 its target from that tab and the menu itself never publishes.
 
@@ -2518,6 +2518,8 @@ it("shares file menu and separate status across the tree and file tab", async ()
     const content = await screen.findByLabelText(path);
     const view = EditorView.findFromDOM(content)!;
     const tab = screen.getByRole("tab", {name: /notes.ts/});
+    expect(row.querySelector(".simple-file-icon")?.textContent?.trim()).toBe("▤");
+    expect(tab.querySelector(".simple-file-icon")?.textContent).toBe(row.querySelector(".simple-file-icon")?.textContent);
     await waitFor(() => {
       expect(row.querySelector(".simple-file-problem")).toBeTruthy();
       expect(tab.querySelector(".simple-file-problem")).toBeTruthy();

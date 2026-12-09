@@ -1310,11 +1310,13 @@ reuses the current Files entry and the ordinary editor path.
       </div>
       {buildStamp && <DevBuildStatus ui={buildStamp} />}
     </div></details><span className="app-name">Hickory Simple</span><AppearanceMenu /></nav>
-    <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : <><span aria-hidden="true">{tabIdentity(tab).kind === "source" ? "▤ " : ""}</span>{(() => {
+    <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : (() => {
+        if (tabIdentity(tab).kind !== "source") return label(tab);
         const source = bufferForTab(tab);
-        return source ? <FileName name={source.file.name + (source.resourceDeleted ? " (deleted source)" : "")}
-          path={source.resourceDeleted || source.isUntitledDraft ? undefined : source.file.path} dirty={source.dirty} gitPaths={gitPaths} /> : label(tab);
-      })()}</>} content={content} close={close} fileMenu={(event, tab) => {
+        return <FileName name={source ? source.file.name + (source.resourceDeleted ? " (deleted source)" : "") : label(tab)}
+          path={source && !source.resourceDeleted && !source.isUntitledDraft ? source.file.path : undefined}
+          dirty={source?.dirty} gitPaths={gitPaths} />;
+      })()} content={content} close={close} fileMenu={(event, tab) => {
         const file = menuTabFile(tab);
         if (file) showFileMenu(event, file, tab);
       }}

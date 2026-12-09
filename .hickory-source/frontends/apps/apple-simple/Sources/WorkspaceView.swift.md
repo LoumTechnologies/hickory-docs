@@ -2156,7 +2156,7 @@ Project and package requests recheck the workspace session, navigation epoch
 and identity on the main actor before publishing results. Local guard functions
 need explicit actor isolation even when declared inside an actor-isolated task.
 
-A row and a source tab share one menu and one status reading. On macOS
+A row and a source tab share the same system file icon, actions, and status. On macOS
 the tab label owns secondary clicks in AppKit alongside its native drag loop.
 Rows and touch tabs use the SwiftUI context menu. Both routes keep review tied
 to the clicked file and workspace epoch.
@@ -2234,6 +2234,9 @@ struct FileRows: View {
         let count = workspace.specificationCount(node.path)
         let decoration = FileNameDecoration(workspace: workspace, path: node.dir ? nil : node.path)
         return HStack(spacing: 4) {
+            if !node.dir {
+                Image(systemName: Workspace.fileIcon).imageScale(.small).accessibilityHidden(true)
+            }
             (Text(node.name).underline(decoration.problem, color: .red) +
                 Text((decoration.dirty ? " ●" : "") + decoration.gitMark).foregroundColor(.secondary)).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)

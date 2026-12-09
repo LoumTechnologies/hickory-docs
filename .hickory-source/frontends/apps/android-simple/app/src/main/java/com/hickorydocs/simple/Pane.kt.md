@@ -302,7 +302,7 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
                                 modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
                         } else {
                             FileContextLabel(file, workspace, tab, open = { workspace.show(tab, id) }) { click, decoration ->
-                                Text("▤ " + file.name + decoration.marks, color = tabTextColor, fontSize = 13.sp,
+                                Text(FILE_LABEL_PREFIX + file.name + decoration.marks, color = tabTextColor, fontSize = 13.sp,
                                     textDecoration = if (decoration.problem) TextDecoration.Underline else null,
                                     modifier = click.padding(horizontal = 7.dp, vertical = 5.dp))
                             }
@@ -2472,8 +2472,8 @@ Large consequence lists have a disclosure. Place the review button before
 the rationale fields so a mobile keyboard leaves the action reachable, and
 dismiss the keyboard after submission.
 
-A file label opens the same popup from the tree or tab strip, using secondary
-click or touch long press. A tab keeps its own close action. The popup knows
+Files rows and file tabs use the same leading glyph. Either label opens the
+file popup with a secondary click or touch long press. A tab keeps its own close action. The popup knows
 which file supplied it, so another selected editor cannot redirect a rename
 or delete.
 
@@ -3502,7 +3502,7 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                     } else {
                         FileContextLabel(node, workspace, modifier = Modifier.weight(1f),
                             open = { scope.launch { workspace.open(node) } }) { click, decoration ->
-                            Text(node.name + decoration.marks, fontSize = 13.sp,
+                            Text(FILE_LABEL_PREFIX + node.name + decoration.marks, fontSize = 13.sp,
                                 textDecoration = if (decoration.problem) TextDecoration.Underline else null,
                                 modifier = click.fillMaxWidth().padding(vertical = 4.dp))
                         }

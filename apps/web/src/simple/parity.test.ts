@@ -2442,6 +2442,8 @@ it("shares file menu and separate status across the tree and file tab", async ()
     const content = await screen.findByLabelText(path);
     const view = EditorView.findFromDOM(content)!;
     const tab = screen.getByRole("tab", {name: /notes.ts/});
+    expect(row.querySelector(".simple-file-icon")?.textContent?.trim()).toBe("▤");
+    expect(tab.querySelector(".simple-file-icon")?.textContent).toBe(row.querySelector(".simple-file-icon")?.textContent);
     await waitFor(() => {
       expect(row.querySelector(".simple-file-problem")).toBeTruthy();
       expect(tab.querySelector(".simple-file-problem")).toBeTruthy();

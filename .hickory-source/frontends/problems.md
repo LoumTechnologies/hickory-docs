@@ -42,8 +42,8 @@ even when the authored buffer still matches. The browser compares the hash
 asynchronously and checks the buffer revision and authored editor text. A marker opens Problems. The
 rail's existing overflow behavior keeps neighboring line centers stable.
 
-Files and tabs use one set of paths with current provider problems or
-source-bound build reports. Editing a file retires its saved build decoration.
+Files rows and file tabs use the same document glyph and read the same set
+of paths with current provider problems or source-bound build reports. Editing a file retires its saved build decoration.
 The filename itself carries the underline so it does not compete with the
 separate indicators for editor drafts and saved Git changes.
 
@@ -112,6 +112,7 @@ export function FileName({name, path, dirty, gitPaths}: {
   const problem = path !== undefined && problems.has(path);
   const changed = path !== undefined && gitPaths?.has(path);
   return <span className="simple-file-name">
+    <span className="simple-file-icon" aria-hidden="true">▤ </span>
     <span className={problem ? "simple-file-problem" : undefined}>{name}</span>
     {problem && <span className="simple-status-description"> · Problems reported</span>}
     {dirty && <span className="simple-file-unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"> ●</span>}

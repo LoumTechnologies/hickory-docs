@@ -1792,13 +1792,15 @@ struct StartupSourceObservation {
         let target = groups[(index + 1) % groups.count].id
         moveTab(active, to: target)
     }
+    static let fileIcon = "doc.text"
+
     func tabIcon(_ tab: String) -> String {
         if let session = agentSession(tab) { return session.working() ? "arrow.triangle.2.circlepath" : "bubble.left" }
         switch NativeTabIdentity(address: tab).utility {
         case .files: return "folder"
         case .agentHistory: return "clock.arrow.circlepath"
         case .terminal, .debugTerminal: return "terminal"
-        default: return "doc.text"
+        default: return Self.fileIcon
         }
     }
     func label(_ tab: String) -> String {

@@ -14,6 +14,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import java.util.UUID
 
+internal const val FILE_LABEL_PREFIX = "▤ "
+
 internal fun fileRenameInvalid(file: FileNode, name: String): Boolean =
     name.isBlank() || name == file.name || name == "." || name == ".." || '/' in name || '\\' in name
 
@@ -1466,7 +1468,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         (if (session.working()) "✦ ● " else "✦ ○ ") + session.title
     } ?: when (tab) {
         "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "terminal" -> "Terminal"; "debug-terminal" -> "Debug Terminal"
-        else -> "▤ " + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " •" else ""
+        else -> FILE_LABEL_PREFIX + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " •" else ""
     }
     var savingAll = false
     var fileCommand by mutableStateOf<String?>(null)

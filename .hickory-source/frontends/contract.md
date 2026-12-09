@@ -296,8 +296,9 @@ saved and editor state before publication. The reviewed mutation flow
 accepts regular UTF-8 source files. Generated files keep their source-managed
 permissions.
 
-File labels show separate indicators for unsaved text, saved Git changes
-and current reported problems. An underline or warning mark identifies
+A file row uses the same document icon as its tab on each platform. File
+labels show separate indicators for unsaved text, saved Git changes and
+current reported problems. An underline or warning mark identifies
 problems without waiting for diagnostics or Git to open the file.
 
 The Files pane draws quiet parent-to-child connector lines inside the existing
