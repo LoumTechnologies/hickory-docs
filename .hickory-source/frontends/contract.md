@@ -7757,7 +7757,11 @@ Files and source tabs use the same name color for saved uncommitted changes,
 red underline for current problems, and an asterisk for an unsaved draft.
 Git status arrives independently of the editor and does not reset the buffer.
 
-**File → Commit…** opens the floating repository review. The checked files are
+**File → Commit…** opens a dedicated dockable Commit pane. On first open it
+splits below the editor group, leaving the existing Files and source panes
+available. Reopening reveals its current docked position. Closing the pane
+retains the commit message draft for this workspace. **View → Repository changes**
+opens the existing inspection view. The checked files in Commit are
 staged, including any previously staged files. Clearing a checkbox removes
 that path from the index. When a file has staged and unstaged changes, the
 staged diff shows the version that will be committed. Rename paths move

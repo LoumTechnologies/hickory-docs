@@ -1467,8 +1467,8 @@ Open the destination before checking a cross-file provider name. If the current 
             return true
         }
         val current = generation
-        val target = layout.groups().firstOrNull {it.id==focused && "files" !in it.tabs}?.id
-            ?: layout.groups().firstOrNull {"files" !in it.tabs}?.id ?: focused
+        val target = layout.groups().firstOrNull {it.id==focused && "files" !in it.tabs && it.tabs != listOf("commit")}?.id
+            ?: layout.groups().firstOrNull {"files" !in it.tabs && it.tabs != listOf("commit")}?.id ?: focused
         val request = Any()
         newestOpen[target] = request
         if (!forStartup) foregroundNavigation++
@@ -1563,10 +1563,27 @@ Open the destination before checking a cross-file provider name. If the current 
         val server = engine ?: run { status = "Connect to a workspace server before opening Terminal."; return }
         show("terminal"); terminal.open(server)
     }
+    fun openCommitPane() {
+        showReview = false
+        showHistory = false
+        showAttribution = false
+        val groups = layout.groups()
+        val existing = groups.firstOrNull { "commit" in it.tabs }
+        if (existing != null) {
+            show("commit", existing.id)
+            return
+        }
+        val editors = groups.filter { "files" !in it.tabs && "agent-history" !in it.tabs }
+        val anchor = editors.firstOrNull { it.id == focused } ?: editors.firstOrNull() ?: groups.firstOrNull() ?: return
+        val destination = UUID.randomUUID().toString()
+        val split = layout.split(anchor.id, "vertical", destination)
+        adoptTabLayout(split.activate("commit", destination), destination)
+        tabRevealRequest++
+    }
     fun show(tab: String, group: String? = null) {
         if (tab == "files" || tab == "agent-history") hiddenFilesPane = null
         val groups = layout.groups()
-        val documents = groups.filter { "files" !in it.tabs && "agent-history" !in it.tabs }
+        val documents = groups.filter { "files" !in it.tabs && "agent-history" !in it.tabs && it.tabs != listOf("commit") }
         val target = group ?: groups.firstOrNull { tab in it.tabs }?.id ?: when (tab) {
             "agent-history" -> groups.firstOrNull { "files" in it.tabs }?.id ?: groups.firstOrNull()?.id
             "files" -> null
@@ -1611,7 +1628,7 @@ Open the destination before checking a cross-file provider name. If the current 
     fun label(tab: String): String = agentSession(tab)?.let { session ->
         (if (session.working()) "✦ ● " else "✦ ○ ") + session.title
     } ?: when (tab) {
-        "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "terminal" -> "Terminal"; "debug-terminal" -> "Debug Terminal"
+        "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "commit" -> "Commit"; "terminal" -> "Terminal"; "debug-terminal" -> "Debug Terminal"
         else -> FILE_LABEL_PREFIX + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " *" else ""
     }
     var savingAll = false

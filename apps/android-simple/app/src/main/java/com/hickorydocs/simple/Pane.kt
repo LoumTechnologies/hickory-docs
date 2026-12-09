@@ -3119,6 +3119,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }
             }
         }
+        "commit" -> GitReviewView(workspace, commitPane = true)
         "terminal" -> TerminalPane(workspace, workspace.terminal)
         "debug-terminal" -> TerminalPane(workspace, workspace.debugTerminal)
         "agent-history" -> {

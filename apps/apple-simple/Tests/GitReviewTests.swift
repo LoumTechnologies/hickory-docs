@@ -1,6 +1,23 @@
 import XCTest
 @testable import HickorySimple
 @MainActor final class GitReviewTests:XCTestCase {
+ func testCommitOpensOnePaneBesideTheSourceAndRetainsItsDraft() throws {
+    let workspace = Workspace()
+    workspace.showSource("sample.py")
+    workspace.openCommitPane()
+    let commitID = try XCTUnwrap(workspace.layout.groups().first { $0.tabs == ["commit"] }?.id)
+    XCTAssertEqual(workspace.focused, commitID)
+    XCTAssertTrue(workspace.layout.groups().contains { $0.active == "sample.py" })
+    XCTAssertTrue(workspace.layout.groups().contains { $0.active == "files" })
+    XCTAssertEqual(NativeTabIdentity(address: nativeSourceTab("commit")), .source(NativeSourceKey("commit")))
+    workspace.gitReview.message = "Draft message"
+    workspace.openCommitPane()
+    XCTAssertEqual(workspace.layout.groups().filter { $0.tabs.containsUtility(.commit) }.map(\.id), [commitID])
+    workspace.close("commit")
+    workspace.openCommitPane()
+    XCTAssertEqual(workspace.gitReview.message, "Draft message")
+ }
+
  func testByteDistinctUnicodePathsKeepSeparateRowsAndDiffIdentities()async {
   let first="caf\u{e9}.py",second="cafe\u{301}.py",a=ReviewFile(path:first,index:"M",tree:"M"),b=ReviewFile(path:second,index:"M",tree:"M")
   XCTAssertNotEqual(a.id,b.id);let model=GitReviewModel();await model.refresh{ReviewChanges(repository:true,branch:"main",files:[a,b])}

@@ -343,6 +343,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [proposalSelection, setProposalSelection] = useState<ProposalSelection | null>(null);
   const proposalRequest = useRef(0);
   const [showReview,setShowReview]=useState(false);
+  const [commitPane, setCommitPane] = useState<HTMLDivElement | null>(null);
   const [attributionPath,setAttributionPath]=useState<string|null>(null);
   const [showSourceHistory,setShowSourceHistory]=useState(false);
   const [showHistory,setShowHistory]=useState(false),[historyRequest,setHistoryRequest]=useState<GitHistoryRequest>({kind:'log',path:null});
@@ -727,6 +728,23 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       : isAgentTab(tab) && sidebar(currentGroup) ? panes.find(group => !sidebar(group)) : undefined;
     activateTab(owner?.id ?? fallback?.id ?? currentGroup.id, tab);
   }
+  function openCommitPane() {
+    setShowReview(false);
+    setShowHistory(false);
+    setAttributionPath(null);
+    const current = liveLayout.current;
+    const panes = groups(current);
+    const existing = panes.find(group => group.tabs.includes("commit"));
+    if (existing) {
+      activateTab(existing.id, "commit");
+      return;
+    }
+    const separate = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history") && !(group.tabs.length === 1 && group.tabs[0] === "commit"));
+    const anchor = separate.find(group => group.id === focused) ?? separate[0] ?? currentGroup;
+    const destination = crypto.randomUUID();
+    setLayout(activate(split(current, anchor.id, "vertical", destination), destination, "commit"));
+    setFocused(destination);
+  }
   useEffect(() => onShowTerminal(({ id, kind, browserOnListen }) => {
     if (!/^term-[0-9a-f]{32}$/.test(id)) return;
     const debug = kind === "debug";
@@ -745,7 +763,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   async function open(file: FileNode, {current: isCurrent = () => true, originCurrent = () => true, foregroundOnly = false, observed, verify, startup}: OpenFileOptions = {}): Promise<OpenedFile | null> {
     if (!isCurrent() || !originCurrent()) return null;
     const path = file.path, tab = sourceTab(path), panes = groups(liveLayout.current);
-    const documents = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history"));
+    const documents = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history") && !(group.tabs.length === 1 && group.tabs[0] === "commit"));
     const target = panes.find(group => group.tabs.includes(tab))?.id
       ?? documents.find(group => group.id === focused)?.id
       ?? documents[0]?.id ?? currentGroup.id;
@@ -963,7 +981,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     if (!file.dir && mediaKind(file.path)) {
       if (options?.current?.() === false || options?.originCurrent?.() === false || options?.verify) return false;
       const tab = sourceTab(file.path), panes = groups(liveLayout.current);
-      const content = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history"));
+      const content = panes.filter(group => !group.tabs.includes("files") && !group.tabs.includes("agent-history") && !(group.tabs.length === 1 && group.tabs[0] === "commit"));
       const target = panes.find(group => group.tabs.includes(tab)) ?? content.find(group => group.id === focused) ?? content[0] ?? currentGroup;
       if (buffer) releaseDesktopFocusAnchor(buffer);
       activateTab(target.id, tab);
@@ -1057,7 +1075,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     } catch (error) { setNotice(String(error)); }
   }
   const gitPaths = gitFiles?.scope === overlayScope ? gitFiles.paths : undefined;
-  const label = (tab: string) => tab === "files" ? "Files" : isAgentTab(tab) ? "Conversation" : tab === "agent-history" ? "Agent History" : tab === "terminal" ? "Terminal" : tab === "debug-terminal" ? "Debug Terminal" : `${bufferForTab(tab)?.file.name ?? tab.split("/").at(-1)}${bufferForTab(tab)?.resourceDeleted?" (deleted source)":""}${bufferForTab(tab)?.dirty ? " •" : ""}`;
+  const label = (tab: string) => tab === "files" ? "Files" : isAgentTab(tab) ? "Conversation" : tab === "agent-history" ? "Agent History" : tab === "commit" ? "Commit" : tab === "terminal" ? "Terminal" : tab === "debug-terminal" ? "Debug Terminal" : `${bufferForTab(tab)?.file.name ?? tab.split("/").at(-1)}${bufferForTab(tab)?.resourceDeleted?" (deleted source)":""}${bufferForTab(tab)?.dirty ? " •" : ""}`;
   function content(tab: string) {
     if (tab === "files") {
       const root = filesFolder || workspaceRoot || "Workspace";
@@ -1080,6 +1098,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
         </footer>
       </div>;
     }
+    if (tab === "commit") return <div className="commit-pane-host" ref={setCommitPane} />;
     if (tab === "agent-history") return <AgentHistoryPane key={overlayScope} session={agent} open={openConversation} />;
     if (tab === "terminal") return <Terminal session={terminal} />;
     if (tab === "debug-terminal") return <Terminal session={debugTerminal} />;
@@ -1191,7 +1210,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     "file.save":()=>{void saveCurrent();},"file.saveAs":()=>{void saveAs();},"file.saveAll":()=>{void saveAll();},"file.refresh":()=>{const recheck = buffer?.startupWorkspace === undefined; void loadFiles().then(() => { if (recheck) return refreshCurrentSource(); });},"file.close":()=>{if(active)close(active);},
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
     "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
-    "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.commit":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setCoverageRequest({scope:overlayScope}),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
+    "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.commit":openCommitPane,"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setCoverageRequest({scope:overlayScope}),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
     "view.performance": () => {
       if (!overlayCurrent()) setNotice("Reconnect to the workspace to open performance profiles.");
       else if (!performanceOpen) void togglePerformance();
@@ -1380,7 +1399,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       if(!opened?.current()||!current()||opened.buffer.file.path!==comparison.path)return false;
       opened.buffer.setGitComparison(comparison);return true;
     }} close={()=>{setShowHistory(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
-    <GitReviewView agentChoice={()=>({provider:agent.provider,model:agent.model,effort:agent.effort})} key={`git-review:${overlayScope}`} workspace={overlayScope} buffers={buffers} history={changeHistory} alive={overlayCurrent} adopt={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} acquire={async path=>{if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");const file=buffers.values.get(path)?.file??findPath(path);if(!file||file.dir)throw new Error("Conflict source is no longer listed. Refresh files and try again.");const target=await buffers.open(file);if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");return target;}} visible={showReview} close={()=>{setShowReview(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
+    <GitReviewView agentChoice={()=>({provider:agent.provider,model:agent.model,effort:agent.effort})} key={`git-review:${overlayScope}`} workspace={overlayScope} buffers={buffers} history={changeHistory} alive={overlayCurrent} adopt={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} acquire={async path=>{if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");const file=buffers.values.get(path)?.file??findPath(path);if(!file||file.dir)throw new Error("Conflict source is no longer listed. Refresh files and try again.");const target=await buffers.open(file);if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");return target;}} visible={showReview || commitPane !== null} pane={showReview ? null : commitPane} close={()=>{if (!showReview) { close("commit"); return; } setShowReview(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
   </main></FileProblemNames></BuildProblemsProvider></SourceCoverageProvider></SourceTestGutterProvider></SimpleLanguages>;
 }
 function openDesktopDirectory() {

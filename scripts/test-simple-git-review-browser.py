@@ -50,7 +50,13 @@ def main():
    git("config","user.name","Fixture")
    git("config","user.email","fixture@example.invalid")
    git("config","commit.gpgsign","false")
-   driver.act("commit-open")
+   assert driver.act("commit-open")==""
+   assert driver.act("editor-is-retained",path="main.py")
+   assert driver.act("search-source",path="main.py")==draft
+   driver.act("commit-message",message="Keep this draft")
+   driver.act("commit-close")
+   assert driver.act("commit-open")=="Keep this draft"
+   assert driver.act("commit-open")=="Keep this draft"
    driver.act("commit-stage",path="main.py")
    driver.act("commit-publish",message="Change saved value")
    before=git("rev-parse","HEAD").stdout
@@ -62,7 +68,7 @@ def main():
    assert published==after
    assert git("show","HEAD:main.py").stdout==saved.encode()
    assert git("status","--porcelain").stdout
-   driver.act("review-close")
+   driver.act("commit-close")
    assert driver.act("editor-is-retained",path="main.py")
    assert driver.act("search-source",path="main.py")==draft
    assert driver.act("editor-size",path="main.py")==size

@@ -135,10 +135,12 @@ Stage and unstage use the selected saved path, never an editor draft. A rename s
 
 Keep the diff side controls disabled while a staging request is pending. Selecting an old row would otherwise retire the request before it can refresh the index. The close action can still retire the presentation.
 
-Use the existing floating surface for both Repository changes and Commit. Native checkboxes reflect the staged index. The message stays in the workspace review model through a close and reopen. Paging limits the visible file list; staged and working-tree buttons select an explicit side. Keep saved Git state visibly separate from unsaved editor drafts, preserve code focus on close and retire pending requests when the surface disappears. Diff text stays selectable and never becomes an editor mutation.
+Render commit controls in the dockable pane. Keep the existing floating view
+for Repository changes. Run writes in workspace scope so a docking change or
+tab switch does not cancel an already submitted operation. Native checkboxes reflect the staged index. The message stays in the workspace review model through a close and reopen. Paging limits the visible file list; staged and working-tree buttons select an explicit side. Keep saved Git state visibly separate from unsaved editor drafts, preserve code focus on close and retire pending requests when the surface disappears. Diff text stays selectable and never becomes an editor mutation.
 
 <ui:copy id="simple-git-review-android-view">
-@Composable fun GitReviewView(workspace:Workspace){
+@Composable fun GitReviewView(workspace:Workspace, commitPane:Boolean=false){
  val engine=workspace.engine;val model=workspace.gitReview;val scope=rememberCoroutineScope()
  suspend fun refresh(){if(engine==null){model.notice="Connect to a workspace server first.";return};model.refresh{reviewChanges(engine.request("GET","/api/git/changes?commit=true"))}}
  suspend fun select(path:String,staged:Boolean){if(engine==null)return;model.select(path,staged){value,index->val raw=engine.request("GET","/api/git/diff?path=${URLEncoder.encode(value,"UTF-8")}&staged=$index");ReviewDiff(raw.getString("path"),raw.getString("diff"),raw.getBoolean("binary"))}}
@@ -175,23 +177,25 @@ Use the existing floating surface for both Repository changes and Commit. Native
         }
     }, load = { reviewChanges(engine.request("GET", "/api/git/changes?commit=true")) })
  }
- LaunchedEffect(engine){refresh()};DisposableEffect(model){onDispose{model.close()}}
- Column(Modifier.widthIn(max=680.dp).heightIn(max=620.dp).padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
-  Text("Repository changes ${model.branch}",style=MaterialTheme.typography.titleMedium)
-  Row{WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else null) { available -> TextButton(enabled = available,onClick={scope.launch{refresh()}}){Text("Refresh")} };TextButton(enabled=!model.indexPending,onClick={workspace.showReview=false;workspace.currentBuffer?.focusSource?.invoke()}){Text("Close")}}
+ LaunchedEffect(engine, commitPane){if(!model.indexPending) refresh()}
+ val bounds = if (commitPane) Modifier.fillMaxSize().semantics { contentDescription = "Commit pane" }
+     else Modifier.widthIn(max=680.dp).heightIn(max=620.dp)
+ Column(bounds.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+  Text(if (commitPane) model.branch else "Repository changes ${model.branch}",style=MaterialTheme.typography.titleMedium)
+  Row{WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else null) { available -> TextButton(enabled = available,onClick={scope.launch{refresh()}}){Text("Refresh")} };if (!commitPane) TextButton(enabled=!model.indexPending,onClick={workspace.showReview=false;workspace.currentBuffer?.focusSource?.invoke()}){Text("Close")}}
   Text(model.notice,fontSize=12.sp);Text("Saved working tree and index. Unsaved editor drafts are not included.",fontSize=12.sp)
   model.files.drop(model.page*20).take(20).forEach{file->
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        Checkbox(checked = file.staged, enabled = !model.indexPending && !model.needsRefresh && !file.conflicted,
-            onCheckedChange = { checked -> scope.launch { changeIndex(file.path, !checked) } },
+        if (commitPane) Checkbox(checked = file.staged, enabled = !model.indexPending && !model.needsRefresh && !file.conflicted,
+            onCheckedChange = { checked -> workspace.runCommand { changeIndex(file.path, !checked) } },
             modifier = Modifier.semantics { contentDescription = "Stage ${file.path}" })
         Text(file.from?.let{"$it → ${file.path}"} ?: file.path)
     }
     Row{WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else null) { available -> TextButton(enabled = available,onClick={scope.launch{select(file.path,false)}}){Text("Working tree ${file.tree}")} };WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else null) { available -> TextButton(enabled = available,onClick={scope.launch{select(file.path,true)}}){Text("Staged ${file.index}")} }}}
   Row{WithDisabledReason(if (model.page <= 0) "You’re on the first page." else null) { available -> TextButton(enabled = available,onClick={model.page--}){Text("Previous")} };Text("${model.files.size} files · page ${model.page+1}");WithDisabledReason(if ((model.page+1)*20 >= model.files.size) "You’re on the last page." else null) { available -> TextButton(enabled = available,onClick={model.page++}){Text("Next")} }}
   if(model.needsRefresh&&!model.indexPending)Text("Refresh Git state before another index action.",fontSize=12.sp)
-  if (model.needsRoot) Text("Open the repository root to review the complete index and commit.", fontSize = 12.sp)
-  model.candidate?.let { candidate ->
+  if (commitPane && model.needsRoot) Text("Open the repository root to review the complete index and commit.", fontSize = 12.sp)
+  if (commitPane) model.candidate?.let { candidate ->
     val canCommit = model.canCommit && model.message.isNotBlank()
     OutlinedTextField(model.message, { model.message = it }, label = { Text("Commit message") },
         enabled = !model.indexPending, minLines = 3, maxLines = 5, modifier = Modifier.fillMaxWidth())
@@ -202,18 +206,18 @@ Use the existing floating surface for both Repository changes and Commit. Native
     }
     Text("AI sends the staged patch to the selected Agent provider.", fontSize = 12.sp)
     Row {
-        TextButton(enabled = model.canCommit, onClick = { scope.launch { draft() } }) { Text("Draft with AI") }
-        TextButton(enabled = canCommit, onClick = { scope.launch { publish() } }) { Text(if (model.amend) "Amend" else "Commit") }
+        TextButton(enabled = model.canCommit, onClick = { workspace.runCommand { draft() } }) { Text("Draft with AI") }
+        TextButton(enabled = canCommit, onClick = { workspace.runCommand { publish() } }) { Text(if (model.amend) "Amend" else "Commit") }
     }
     Row {
-        TextButton(enabled = canCommit && candidate.canPush, onClick = { scope.launch { publish(push = true) } }) {
+        TextButton(enabled = canCommit && candidate.canPush, onClick = { workspace.runCommand { publish(push = true) } }) {
             Text(if (model.amend) "Amend and Push" else "Commit and Push")
         }
         TextButton(enabled = model.canPublish && candidate.canPush && candidate.headMessage != null,
-            onClick = { scope.launch { publish(pushOnly = true, push = true) } }) { Text("Push") }
+            onClick = { workspace.runCommand { publish(pushOnly = true, push = true) } }) { Text("Push") }
     }
   }
-  model.selected?.let{path->GitConflictView(workspace,path);Text("$path · ${if(model.staged)"Staged" else "Working tree"}");Row{WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else if (model.needsRefresh) "Refresh repository changes after the previous Git operation." else if (model.files.firstOrNull{it.path==path}?.tree == " ") "The selected file has no saved changes to stage." else null) { available -> TextButton(enabled = available,onClick={scope.launch{changeIndex(path,false)}}){Text("Stage saved file")} };WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else if (model.needsRefresh) "Refresh repository changes after the previous Git operation." else if (!(model.files.firstOrNull{it.path==path}?.index !in listOf(" ","?","!"))) "The selected file has no staged changes to unstage." else null) { available -> TextButton(enabled = available,onClick={scope.launch{changeIndex(path,true)}}){Text("Unstage file")} }};androidx.compose.foundation.text.selection.SelectionContainer{Text(model.detail,fontFamily=FontFamily.Monospace,fontSize=12.sp,modifier=Modifier.horizontalScroll(rememberScrollState()))}}
+  model.selected?.let{path->GitConflictView(workspace,path);Text("$path · ${if(model.staged)"Staged" else "Working tree"}");Row{WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else if (model.needsRefresh) "Refresh repository changes after the previous Git operation." else if (model.files.firstOrNull{it.path==path}?.tree == " ") "The selected file has no saved changes to stage." else null) { available -> TextButton(enabled = available,onClick={workspace.runCommand{changeIndex(path,false)}}){Text("Stage saved file")} };WithDisabledReason(if (model.indexPending) "A Git index update is in progress." else if (model.needsRefresh) "Refresh repository changes after the previous Git operation." else if (!(model.files.firstOrNull{it.path==path}?.index !in listOf(" ","?","!"))) "The selected file has no staged changes to unstage." else null) { available -> TextButton(enabled = available,onClick={workspace.runCommand{changeIndex(path,true)}}){Text("Unstage file")} }};androidx.compose.foundation.text.selection.SelectionContainer{Text(model.detail,fontFamily=FontFamily.Monospace,fontSize=12.sp,modifier=Modifier.horizontalScroll(rememberScrollState()))}}
  }
 }
 </ui:copy>
@@ -229,6 +233,23 @@ import org.junit.Test
 import org.junit.Assert.*
 import kotlinx.coroutines.*
 class GitReviewTest {
+ @Test fun commitOpensOnePaneBesideTheSourceAndRetainsItsDraft() {
+    val workspace = Workspace()
+    workspace.show(sourceTab("sample.py"))
+    workspace.openCommitPane()
+    val commit = workspace.layout.groups().single { it.tabs == listOf("commit") }
+    assertEquals(commit.id, workspace.focused)
+    assertTrue(workspace.layout.groups().any { it.active == "sample.py" })
+    assertTrue(workspace.layout.groups().any { it.active == "files" })
+    assertEquals(SourceTabIdentity.Source("commit"), tabIdentity(sourceTab("commit")))
+    workspace.gitReview.message = "Draft message"
+    workspace.openCommitPane()
+    assertEquals(listOf(commit.id), workspace.layout.groups().filter { "commit" in it.tabs }.map { it.id })
+    workspace.close("commit")
+    workspace.openCommitPane()
+    assertEquals("Draft message", workspace.gitReview.message)
+ }
+
  @Test fun latestSideAndClosedRepliesRetainTheirOwnIdentity()=runBlocking {
   val model=GitReviewModel();model.refresh{ReviewChanges(true,"main",listOf("a.py","b.py").map{ReviewFile(it,null,"M","M")})}
   val held=CompletableDeferred<ReviewDiff>();val first=async(start=CoroutineStart.UNDISPATCHED){model.select("a.py",false){_,_->held.await()}}

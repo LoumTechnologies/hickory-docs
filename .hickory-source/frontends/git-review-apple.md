@@ -115,13 +115,16 @@ Stage and unstage use the selected saved path, never an editor draft. A rename s
 
 Keep the diff side controls disabled while a staging request is pending. Selecting an old row would otherwise retire the request before it can refresh the index. The close action can still retire the presentation.
 
-Use the existing floating surface for both Repository changes and Commit. Native toggles reflect the staged index. The message stays in the workspace review model through a close and reopen. Paging limits the visible file list; staged and working-tree buttons select an explicit side. Keep saved Git state visibly separate from unsaved editor drafts, preserve code focus on close and retire pending requests when the surface disappears. Diff text stays selectable and never becomes an editor mutation.
+Render commit controls in the dockable pane and keep Repository changes
+available for inspection and individual index actions. Both use the same
+workspace-owned review model, including when the Commit pane closes or moves. Native toggles reflect the staged index. The message stays in the workspace review model through a close and reopen. Paging limits the visible file list; staged and working-tree buttons select an explicit side. Keep saved Git state visibly separate from unsaved editor drafts, preserve code focus on close and retire pending requests when the surface disappears. Diff text stays selectable and never becomes an editor mutation.
 
 The iPhone simulator delivered a center tap inside the Working tree label without selecting it. Its upper-right corner still selected it. The iOS side controls use UIKit buttons so each measured title rectangle has a native touch target. A two-point gap below the selectable path anchors both actions. The list keeps system spacing between file rows. Forcing the old two-point gap between rows let a center touch reach the surrounding container instead of the native button.
 
 <ui:copy id="simple-git-review-apple-view">
 struct GitReviewView:View {
  var workspace:Workspace
+ var commitPane = false
  private var model:GitReviewModel{workspace.gitReview}
  private func refresh()async {guard let engine=workspace.engine else{model.notice="Connect to a workspace server first.";return};await model.refresh{try await engine.request("GET","/api/git/changes",query:[URLQueryItem(name:"commit",value:"true")])}}
  private func select(_ path:String,_ staged:Bool)async {guard let engine=workspace.engine else{return};await model.select(path,staged:staged){path,staged in try await engine.request("GET","/api/git/diff",query:[URLQueryItem(name:"path",value:path),URLQueryItem(name:"staged",value:String(staged))])}}
@@ -202,28 +205,53 @@ struct GitReviewView:View {
     Button(title, action: action).accessibilityLabel(name)
     #endif
  }
- var body:some View {
+ private var fileList: some View {
+    VStack(alignment: .leading) {
+        ForEach(Array(model.files.dropFirst(model.page * 20).prefix(20))) { file in
+            VStack(alignment: .leading, spacing: reviewRowSpacing) {
+                let name = file.from.map { "\($0) → \(file.path)" } ?? file.path
+                if commitPane {
+                    Toggle(isOn: Binding(get: { file.staged }, set: { checked in Task { await changeIndex(file.path, !checked) } })) {
+                        Text(name)
+                    }.disabled(model.indexPending || model.needsRefresh || file.conflicted)
+                        .accessibilityLabel("Stage \(file.path)")
+                } else {
+                    Text(name).textSelection(.enabled)
+                }
+                HStack {
+                    sideControl(for: file, staged: false)
+                    sideControl(for: file, staged: true)
+                }.disabled(reason: model.indexPending ? "A Git index update is in progress." : nil)
+            }
+        }
+    }
+ }
+ private var reviewContent: some View {
   VStack(alignment:.leading,spacing:8){
-   HStack{Text("Repository changes \(model.branch)").font(.headline);Spacer();Button("Refresh"){Task{await refresh()}}.disabled(reason: model.indexPending ? "A Git index update is in progress." : nil);Button("Close"){workspace.showReview=false;workspace.currentBuffer?.focusSource?()}.disabled(model.indexPending)}
+   HStack{Text(commitPane ? model.branch : "Repository changes \(model.branch)").font(.headline);Spacer();Button("Refresh"){Task{await refresh()}}.disabled(reason: model.indexPending ? "A Git index update is in progress." : nil);if !commitPane { Button("Close"){workspace.showReview=false;workspace.currentBuffer?.focusSource?()}.disabled(model.indexPending) }}
    Text(model.notice).font(.caption).textSelection(.enabled)
    Text("Saved working tree and index. Unsaved editor drafts are not included.").font(.caption)
-   ScrollView{VStack(alignment:.leading){ForEach(Array(model.files.dropFirst(model.page*20).prefix(20))){file in
-    VStack(alignment:.leading, spacing: reviewRowSpacing) {
-     Toggle(isOn: Binding(get: { file.staged }, set: { checked in Task { await changeIndex(file.path, !checked) } })) {
-         Text(file.from.map{"\($0) → \(file.path)"} ?? file.path)
-     }.disabled(model.indexPending || model.needsRefresh || file.conflicted)
-         .accessibilityLabel("Stage \(file.path)")
-     HStack {
-      sideControl(for: file, staged: false)
-      sideControl(for: file, staged: true)
-     }.disabled(reason: model.indexPending ? "A Git index update is in progress." : nil)
-    }
-   }}}
+   if commitPane {
+       fileList
+   } else {
+       ScrollView { fileList }
+   }
    HStack{Button("Previous"){model.page-=1}.disabled(reason: model.page==0 ? "You’re on the first page." : nil);Text("\(model.files.count) changed files · page \(model.page+1)");Button("Next"){model.page+=1}.disabled(reason: (model.page+1)*20>=model.files.count ? "You’re on the last page." : nil)}.font(.caption)
    if model.needsRefresh && !model.indexPending{Text("Refresh Git state before another index action.").font(.caption)}
-   commitControls
+   if commitPane { commitControls }
    if let selected=model.selected{Text("\(selected) · \(model.staged ? "Staged":"Working tree")").font(.headline);GitConflictView(workspace:workspace,path:selected).id(selected);HStack{Button("Stage saved file"){Task{await changeIndex(selected,false)}}.disabled(reason: model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : model.files.first(where:{exactUTF8($0.path,selected)})?.tree==" " ? "The selected file has no saved changes to stage." : nil);Button("Unstage file"){Task{await changeIndex(selected,true)}}.disabled(reason: model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : [" ","?","!"].contains(model.files.first(where:{exactUTF8($0.path,selected)})?.index ?? " ") ? "The selected file has no staged changes to unstage." : nil)};ScrollView([.horizontal,.vertical]){Text(model.detail).font(.system(.caption,design:.monospaced)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}}
-  }.padding().frame(idealWidth:640,idealHeight:520).task{await refresh()}.interactiveDismissDisabled(model.indexPending).onDisappear{model.close()}
+  }.padding()
+ }
+ var body: some View {
+    Group {
+        if commitPane {
+            ScrollView { reviewContent.frame(maxWidth: .infinity, alignment: .leading) }
+                .accessibilityIdentifier("commit-pane")
+        } else {
+            reviewContent.frame(idealWidth: 640, idealHeight: 520)
+        }
+    }.task { if !model.indexPending { await refresh() } }
+        .interactiveDismissDisabled(model.indexPending && !commitPane)
  }
 }
 
@@ -275,6 +303,23 @@ Hold two diff replies and release them in reverse order. The newer path and side
 import XCTest
 @testable import HickorySimple
 @MainActor final class GitReviewTests:XCTestCase {
+ func testCommitOpensOnePaneBesideTheSourceAndRetainsItsDraft() throws {
+    let workspace = Workspace()
+    workspace.showSource("sample.py")
+    workspace.openCommitPane()
+    let commitID = try XCTUnwrap(workspace.layout.groups().first { $0.tabs == ["commit"] }?.id)
+    XCTAssertEqual(workspace.focused, commitID)
+    XCTAssertTrue(workspace.layout.groups().contains { $0.active == "sample.py" })
+    XCTAssertTrue(workspace.layout.groups().contains { $0.active == "files" })
+    XCTAssertEqual(NativeTabIdentity(address: nativeSourceTab("commit")), .source(NativeSourceKey("commit")))
+    workspace.gitReview.message = "Draft message"
+    workspace.openCommitPane()
+    XCTAssertEqual(workspace.layout.groups().filter { $0.tabs.containsUtility(.commit) }.map(\.id), [commitID])
+    workspace.close("commit")
+    workspace.openCommitPane()
+    XCTAssertEqual(workspace.gitReview.message, "Draft message")
+ }
+
  func testByteDistinctUnicodePathsKeepSeparateRowsAndDiffIdentities()async {
   let first="caf\u{e9}.py",second="cafe\u{301}.py",a=ReviewFile(path:first,index:"M",tree:"M"),b=ReviewFile(path:second,index:"M",tree:"M")
   XCTAssertNotEqual(a.id,b.id);let model=GitReviewModel();await model.refresh{ReviewChanges(repository:true,branch:"main",files:[a,b])}

@@ -4494,11 +4494,15 @@ try {
         case "history-close":await page.getByRole("dialog",{name:"Repository history",exact:true}).getByRole("button",{name:"Close",exact:true}).click();await page.getByRole("dialog",{name:"Repository history",exact:true}).waitFor({state:"detached"});break;
         case "commit-open": {
           await menu("File", "Commit…");
-          await page.getByRole("textbox", {name:"Commit message", exact:true}).waitFor();
+          await expect(page.getByRole("tab", {name:"Commit", exact:true})).toHaveCount(1);
+          const commitPane = page.getByRole("region", {name:"Commit", exact:true});
+          await expect(commitPane).toBeVisible();
+          await expect(page.getByRole("dialog", {name:"Repository changes", exact:true})).toHaveCount(0);
+          value = await commitPane.getByRole("textbox", {name:"Commit message", exact:true}).inputValue();
           break;
         }
         case "commit-stage": {
-          const panel = page.getByRole("dialog", {name:"Repository changes", exact:true});
+          const panel = page.getByRole("region", {name:"Commit", exact:true});
           const checkbox = panel.getByRole("checkbox", {name:`Stage ${request.path}`, exact:true});
           await checkbox.click();
           await panel.getByRole("status", {name:"Repository change status", exact:true}).filter({hasText:"Saved paths staged"}).waitFor();
@@ -4506,7 +4510,7 @@ try {
           break;
         }
         case "commit-publish": {
-          const panel = page.getByRole("dialog", {name:"Repository changes", exact:true});
+          const panel = page.getByRole("region", {name:"Commit", exact:true});
           if (request.amend) await panel.getByRole("checkbox", {name:"Amend last commit", exact:true}).check();
           await panel.getByRole("textbox", {name:"Commit message", exact:true}).fill(request.message);
           await panel.getByRole("button", {name:request.amend ? "Amend and Push" : "Commit", exact:true}).click();
@@ -4514,6 +4518,13 @@ try {
           value = await receipt.innerText();
           break;
         }
+        case "commit-message":
+          await page.getByRole("region", {name:"Commit", exact:true}).getByRole("textbox", {name:"Commit message", exact:true}).fill(request.message);
+          break;
+        case "commit-close":
+          await page.getByRole("button", {name:"Close Commit", exact:true}).click();
+          await expect(page.getByRole("region", {name:"Commit", exact:true})).toHaveCount(0);
+          break;
         case "review-open":await menu("View","Repository changes");await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent;return !!text&&!text.startsWith("Reading");});value=await page.getByRole("dialog",{name:"Repository changes",exact:true}).innerText();break;
         case "review-select": {const panel=page.getByRole("dialog",{name:"Repository changes",exact:true});await panel.getByRole("button",{name:`${request.staged?'Staged':'Working tree'} ${request.path}`,exact:true}).click();await panel.getByRole("heading",{name:`${request.path} · ${request.staged?'Staged':'Working tree'}`,exact:true}).waitFor();await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent;return !!text&&!text.startsWith("Reading");});value=await panel.getByLabel("Git diff",{exact:true}).innerText();break;}
         case "review-stage":case "review-unstage": {const panel=page.getByRole("dialog",{name:"Repository changes",exact:true});await panel.getByRole("button",{name:request.action==="review-stage"?"Stage saved file":"Unstage file",exact:true}).click();await page.waitForFunction(()=>{const text=document.querySelector('[role="dialog"][aria-label="Repository changes"] [role="status"][aria-label="Repository change status"]')?.textContent??"";return text.startsWith("Saved paths ")||text.startsWith("Index result not confirmed");});value=await panel.getByRole("status",{name:"Repository change status",exact:true}).innerText();break;}

@@ -123,7 +123,7 @@ export class GitReviewModel {
  }
 
 }
-export function GitReviewView({visible,workspace,close,acquire,buffers,history,adopt,alive,agentChoice}:{agentChoice:()=>AgentChoice;visible:boolean;workspace:string;close:()=>void;acquire:(path:string)=>Promise<Buffer>;buffers?:Buffers;history?:WorkspaceChangeHistory;adopt?:(routes:ResourceEditorRoute<Buffer>[])=>void;alive?:()=>boolean}) {
+export function GitReviewView({visible,pane,workspace,close,acquire,buffers,history,adopt,alive,agentChoice}:{pane:HTMLElement|null;agentChoice:()=>AgentChoice;visible:boolean;workspace:string;close:()=>void;acquire:(path:string)=>Promise<Buffer>;buffers?:Buffers;history?:WorkspaceChangeHistory;adopt?:(routes:ResourceEditorRoute<Buffer>[])=>void;alive?:()=>boolean}) {
  const [,paint]=useReducer((n:number)=>n+1,0),model=useMemo(()=>new GitReviewModel({changes:()=>request('GET','/api/git/changes?commit=true'),commit:body=>request('POST','/api/git/commit',body),draft:body=>request('POST','/api/git/commit-message',body),push:expected=>request('POST','/api/git/push',{expected}),diff:(path,staged)=>api.gitDiff(path,staged),writeIndex:(paths,unstage)=>unstage?api.gitUnstage({paths}):api.gitStage({paths})},paint),[workspace]);
  const conflictCallbacks=useRef({acquire,adopt,alive});conflictCallbacks.current={acquire,adopt,alive};
  const resolution=useMemo(()=>buffers&&history&&adopt&&alive?browserConflictModel(buffers,history,path=>conflictCallbacks.current.acquire(path),routes=>conflictCallbacks.current.adopt?.(routes),()=>conflictCallbacks.current.alive?.()===true,paint):null,[buffers,history,buffers?.workspace]);
@@ -131,20 +131,28 @@ export function GitReviewView({visible,workspace,close,acquire,buffers,history,a
  const select=(path:string,staged:boolean)=>{if(model.selected!==path)resolution?.close();void model.select(path,staged);};
  const refresh=()=>{resolution?.close();void model.refresh();};
  const changeIndex=(path:string,unstage:boolean)=>{resolution?.close();void model.changeIndex(path,unstage);};
- useEffect(()=>{if(!visible)return;void model.refresh();panel.current?.focus();return()=>{model.close();resolution?.close();};},[visible,model,resolution]);
+ useEffect(() => {
+   if (!visible) return;
+   if (!model.indexPending) void model.refresh();
+   if (!pane) panel.current?.focus();
+   return () => {
+     if (!model.indexPending) model.close();
+     resolution?.close();
+   };
+ }, [visible, pane, model, resolution]);
  if(!visible)return null;
- return createPortal(<section ref={panel} tabIndex={-1} className="simple-workspace-problems simple-source-tests" role="dialog" aria-label="Repository changes" onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();if(!model.indexPending)close();}}}>
-  <header><strong>Repository changes {model.branch}</strong><button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} onClick={refresh}>Refresh</button><button disabled={model.indexPending} onClick={close}>Close</button></header>
+ return createPortal(<section ref={panel} tabIndex={-1} className={pane ? "workspace-commit-pane" : "simple-workspace-problems simple-source-tests"} role={pane ? "region" : "dialog"} aria-label={pane ? "Commit" : "Repository changes"} onKeyDown={event=>{if(!pane && event.key==='Escape'){event.preventDefault();if(!model.indexPending)close();}}}>
+  <header><strong>{pane ? model.branch : `Repository changes ${model.branch}`}</strong><button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} onClick={refresh}>Refresh</button>{!pane && <button disabled={model.indexPending} onClick={close}>Close</button>}</header>
   <p role="status" aria-label="Repository change status">{model.notice}</p><p>Saved working tree and index. Unsaved editor drafts are not included.</p>
-  <div aria-label="Changed files">{model.files.slice(model.page*20,(model.page+1)*20).map(file=><div key={file.path}><label>
+  <div aria-label="Changed files">{model.files.slice(model.page*20,(model.page+1)*20).map(file=><div key={file.path}>{pane ? <label>
     <input type="checkbox" aria-label={`Stage ${file.path}`} checked={isStaged(file)}
       disabled={model.indexPending || model.needsRefresh || conflicted(file)}
       onChange={event=>changeIndex(file.path,!event.currentTarget.checked)} />
-    {file.from ? `${file.from} → ` : ''}{file.path}</label> <button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} aria-label={`Working tree ${file.path}`} onClick={()=>select(file.path,false)}>Working tree {file.tree}</button> <button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} aria-label={`Staged ${file.path}`} onClick={()=>select(file.path,true)}>Staged {file.index}</button></div>)}</div>
+    {file.from ? `${file.from} → ` : ''}{file.path}</label> : <span>{file.from ? `${file.from} → ` : ''}{file.path}</span>} <button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} aria-label={`Working tree ${file.path}`} onClick={()=>select(file.path,false)}>Working tree {file.tree}</button> <button disabled={model.indexPending} title={model.indexPending ? "A Git index update is in progress." : undefined} aria-label={`Staged ${file.path}`} onClick={()=>select(file.path,true)}>Staged {file.index}</button></div>)}</div>
   <nav aria-label="Changed file pages"><button disabled={model.page===0} title={model.page===0 ? "You’re on the first page." : undefined} onClick={()=>{model.page--;paint();}}>Previous</button><span>{model.files.length} changed files · page {model.page+1}</span><button disabled={(model.page+1)*20>=model.files.length} title={(model.page+1)*20>=model.files.length ? "You’re on the last page." : undefined} onClick={()=>{model.page++;paint();}}>Next</button></nav>
   {model.needsRefresh&&!model.indexPending&&<p>Refresh Git state before another index action.</p>}
-  {model.needsRoot && <p>Open the repository root to review the complete index and commit.</p>}
-  {model.candidate && <fieldset className="simple-commit" disabled={model.indexPending}>
+  {pane && model.needsRoot && <p>Open the repository root to review the complete index and commit.</p>}
+  {pane && model.candidate && <fieldset className="simple-commit" disabled={model.indexPending}>
     <legend>Commit</legend>
     <label>Commit message
       <textarea rows={4} value={model.message} onChange={event=>{model.message=event.currentTarget.value;paint();}} />
@@ -161,8 +169,8 @@ export function GitReviewView({visible,workspace,close,acquire,buffers,history,a
         onClick={()=>void model.publish('push')}>Push</button>
     </div>
   </fieldset>}
-  {model.selected&&<><h3>{model.selected} · {model.staged?'Staged':'Working tree'}</h3><div><button disabled={model.indexPending||model.needsRefresh||![...model.files].some(file=>file.path===model.selected&&file.tree!==' ')} title={model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : ![...model.files].some(file=>file.path===model.selected&&file.tree!==' ') ? "The selected file has no saved changes to stage." : undefined} onClick={()=>changeIndex(model.selected!,false)}>Stage saved file</button><button disabled={model.indexPending||model.needsRefresh||!model.files.some(file=>file.path===model.selected&&![' ','?','!'].includes(file.index))} title={model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : !model.files.some(file=>file.path===model.selected&&![' ','?','!'].includes(file.index)) ? "The selected file has no staged changes to unstage." : undefined} onClick={()=>changeIndex(model.selected!,true)}>Unstage file</button></div><GitConflictView key={model.selected} path={model.selected} acquire={acquire} close={close}/></>}
+  {model.selected&&<><h3>{model.selected} · {model.staged?'Staged':'Working tree'}</h3><div><button disabled={model.indexPending||model.needsRefresh||![...model.files].some(file=>file.path===model.selected&&file.tree!==' ')} title={model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : ![...model.files].some(file=>file.path===model.selected&&file.tree!==' ') ? "The selected file has no saved changes to stage." : undefined} onClick={()=>changeIndex(model.selected!,false)}>Stage saved file</button><button disabled={model.indexPending||model.needsRefresh||!model.files.some(file=>file.path===model.selected&&![' ','?','!'].includes(file.index))} title={model.indexPending ? "A Git index update is in progress." : model.needsRefresh ? "Refresh repository changes after the previous Git operation." : !model.files.some(file=>file.path===model.selected&&![' ','?','!'].includes(file.index)) ? "The selected file has no staged changes to unstage." : undefined} onClick={()=>changeIndex(model.selected!,true)}>Unstage file</button></div><GitConflictView key={model.selected} path={model.selected} acquire={acquire} close={pane ? ()=>{} : close}/></>}
   {resolution&&(model.selected||resolution.pending)&&<GitResolutionView path={model.selected} model={resolution}/>}
   {model.selected&&<pre aria-label="Git diff" style={{maxHeight:'40vh',overflow:'auto',whiteSpace:'pre'}}>{model.detail}</pre>}
- </section>,document.body);
+ </section>,pane ?? document.body);
 }

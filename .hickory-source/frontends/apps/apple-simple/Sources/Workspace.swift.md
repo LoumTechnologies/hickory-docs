@@ -1632,8 +1632,8 @@ exercise these decisions.
             return isCurrent?() != false && paneInteraction == interaction && currentBuffer === existing
         }
         let current = generation
-        let target = layout.groups().first(where: { $0.id == focused && !$0.tabs.containsUtility(.files) })?.id
-            ?? layout.groups().first(where: { !$0.tabs.containsUtility(.files) })?.id ?? focused
+        let target = layout.groups().first(where: { $0.id == focused && !$0.tabs.containsUtility(.files) && $0.tabs != ["commit"] })?.id
+            ?? layout.groups().first(where: { !$0.tabs.containsUtility(.files) && $0.tabs != ["commit"] })?.id ?? focused
         let request = UUID(), startingInteraction = paneInteraction
         newestOpen[target] = request
         if isCurrent == nil {
@@ -1782,14 +1782,33 @@ exercise these decisions.
     }
     func showSource(_ path:String){show(nativeSourceTab(path))}
     func showUtility(_ utility:NativeUtilityTab){if utility == .agent {openConversation()} else {show(utility.rawValue)}}
+    func openCommitPane() {
+        showReview = false
+        showHistory = false
+        showAttribution = false
+        let tab = NativeUtilityTab.commit.rawValue
+        let groups = layout.groups()
+        if let existing = groups.first(where: { $0.tabs.containsUtility(.commit) }) {
+            show(tab, in: existing.id)
+            return
+        }
+        let editors = groups.filter { !$0.tabs.containsUtility(.files) && !$0.tabs.containsUtility(.agentHistory) }
+        guard let anchor = editors.first(where: { $0.id == focused }) ?? editors.first ?? groups.first else { return }
+        let destination = UUID().uuidString
+        var next = layout
+        guard next.split(anchor.id, axis: "vertical", newID: destination) != nil else { return }
+        next.activate(tab, in: destination)
+        adoptTabLayout(next, focus: destination)
+        tabRevealRequest = UUID()
+    }
     func show(_ tab: String, in group: String? = nil) {
         let history = tab == NativeUtilityTab.agentHistory.rawValue
         if tab == NativeUtilityTab.files.rawValue || history { hiddenFilesPane = nil }
         let groups = layout.groups()
         let target = group ?? groups.first(where: { $0.tabs.containsTab(tab) })?.id
             ?? (history ? groups.first(where: { $0.tabs.containsUtility(.files) })?.id ?? groups.first?.id : nil)
-            ?? (tab != "files" ? groups.first(where: { $0.id == focused && !$0.tabs.containsUtility(.files) && !$0.tabs.containsUtility(.agentHistory) })?.id
-                ?? groups.first(where: { !$0.tabs.containsUtility(.files) && !$0.tabs.containsUtility(.agentHistory) })?.id : nil) ?? focused
+            ?? (tab != "files" ? groups.first(where: { $0.id == focused && !$0.tabs.containsUtility(.files) && !$0.tabs.containsUtility(.agentHistory) && $0.tabs != ["commit"] })?.id
+                ?? groups.first(where: { !$0.tabs.containsUtility(.files) && !$0.tabs.containsUtility(.agentHistory) && $0.tabs != ["commit"] })?.id : nil) ?? focused
         guard groups.contains(where: { $0.id == target }) else { return }
         newestOpen.removeValue(forKey: target)
         paneInteraction = UUID()
@@ -1932,13 +1951,14 @@ exercise these decisions.
         switch NativeTabIdentity(address: tab).utility {
         case .files: return "folder"
         case .agentHistory: return "clock.arrow.circlepath"
+        case .commit: return "checkmark.circle"
         case .terminal, .debugTerminal: return "terminal"
         default: return Self.fileIcon
         }
     }
     func label(_ tab: String) -> String {
         if let session = agentSession(tab) { return session.title }
-        switch NativeTabIdentity(address:tab).utility{case .files:return "Files";case .agent:return "Agent";case .agentHistory:return "Agent History";case .terminal:return "Terminal";case .debugTerminal:return "Debug Terminal";case nil:break}
+        switch NativeTabIdentity(address:tab).utility{case .files:return "Files";case .agent:return "Agent";case .agentHistory:return "Agent History";case .commit:return "Commit";case .terminal:return "Terminal";case .debugTerminal:return "Debug Terminal";case nil:break}
         return (bufferForTab(tab)?.file.name ?? (tab as NSString).lastPathComponent) + (bufferForTab(tab)?.resourceDeleted == true ? " (retained)" : "") + (bufferForTab(tab)?.dirty == true ? " *" : "")
     }
     var savingAll = false

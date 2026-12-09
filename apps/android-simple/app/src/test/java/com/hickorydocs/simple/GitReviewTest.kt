@@ -3,6 +3,23 @@ import org.junit.Test
 import org.junit.Assert.*
 import kotlinx.coroutines.*
 class GitReviewTest {
+ @Test fun commitOpensOnePaneBesideTheSourceAndRetainsItsDraft() {
+    val workspace = Workspace()
+    workspace.show(sourceTab("sample.py"))
+    workspace.openCommitPane()
+    val commit = workspace.layout.groups().single { it.tabs == listOf("commit") }
+    assertEquals(commit.id, workspace.focused)
+    assertTrue(workspace.layout.groups().any { it.active == "sample.py" })
+    assertTrue(workspace.layout.groups().any { it.active == "files" })
+    assertEquals(SourceTabIdentity.Source("commit"), tabIdentity(sourceTab("commit")))
+    workspace.gitReview.message = "Draft message"
+    workspace.openCommitPane()
+    assertEquals(listOf(commit.id), workspace.layout.groups().filter { "commit" in it.tabs }.map { it.id })
+    workspace.close("commit")
+    workspace.openCommitPane()
+    assertEquals("Draft message", workspace.gitReview.message)
+ }
+
  @Test fun latestSideAndClosedRepliesRetainTheirOwnIdentity()=runBlocking {
   val model=GitReviewModel();model.refresh{ReviewChanges(true,"main",listOf("a.py","b.py").map{ReviewFile(it,null,"M","M")})}
   val held=CompletableDeferred<ReviewDiff>();val first=async(start=CoroutineStart.UNDISPATCHED){model.select("a.py",false){_,_->held.await()}}

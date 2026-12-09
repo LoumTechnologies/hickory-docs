@@ -808,6 +808,8 @@ struct PaneView: View {
                     }
                 }
             }
+        } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .commit {
+            GitReviewView(workspace: workspace, commitPane: true)
         } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .terminal {
             TerminalPane(engine: workspace.engine, session: workspace.terminal)
         } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .debugTerminal {
