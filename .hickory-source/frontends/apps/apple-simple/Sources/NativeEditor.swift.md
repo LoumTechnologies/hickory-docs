@@ -1020,6 +1020,11 @@ indirect enum NativeTableJSON: Decodable {
     configuration.userContentController.add(coordinator, name: "table")
     configuration.userContentController.addUserScript(WKUserScript(source: "globalThis.hickoryTableMode = true", injectionTime: .atDocumentStart, forMainFrameOnly: true))
     #if os(macOS)
+    configuration.userContentController.addUserScript(WKUserScript(source: """
+        const wheelContainment = document.createElement('style');
+        wheelContainment.textContent = 'html, body, .table-panel__scroll { overscroll-behavior: contain; }';
+        document.head.append(wheelContainment);
+        """, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
     let view = NativeTablePortalWebView(frame: .zero, configuration: configuration)
     view.underPageBackgroundColor = .clear
     #else
@@ -1496,6 +1501,20 @@ struct EditorNavigationSettings: View {
     }
 }
 </ui:copy>
+
+## Route wheel gestures through the Mac document and table
+
+The document keeps scrolling as a table passes beneath the pointer. A primary
+click arms one mounted grid, and leaving it disarms the next gesture. The
+router keeps the chosen recipient for AppKit's phased gesture and its momentum.
+A phase-less mouse wheel event makes a fresh decision using the same click
+requirement. Both Mac document editors install the router.
+
+Find the grid through the window's actual hit-test path. WebKit can move its
+view out of the SwiftUI host to align controls with source lines, so recognize
+the portal directly. Preserve its native scroll handling and contain its page
+overscroll. For the SwiftUI fallback, constrain the inner clip view to its own
+bounds so reaching an edge cannot move the document.
 
 ## Repaint the attached text view
 
@@ -2188,6 +2207,139 @@ private struct EquationLayout: Equatable {
     }
 }
 #if os(macOS)
+@MainActor final class MacDocumentWheelRouter {
+    enum Destination {
+        case system, discard, scroll(NSScrollView), table(NSView)
+    }
+
+    private weak var scroll: NSScrollView?
+    private weak var buffer: DocumentBuffer?
+    private weak var armedTable: NSView?
+    private weak var stationaryScroll: NSScrollView?
+    private var stationaryPoint: NSPoint?
+    private weak var gestureView: NSView?
+    private var gestureIsTable = false
+    private var ownsGesture = false
+    private var monitor: Any?
+
+    init(scroll: NSScrollView, buffer: DocumentBuffer) {
+        self.scroll = scroll
+        self.buffer = buffer
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [
+            .scrollWheel, .mouseMoved, .mouseExited, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown
+        ]) { [weak self] event in
+            guard let self else { return event }
+            return self.handle(event)
+        }
+    }
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+        switch destination(for: event.type, in: event.window, at: event.locationInWindow,
+                           phase: event.phase, momentum: event.momentumPhase) {
+        case .system: return event
+        case .discard: break
+        case .scroll(let view): view.scrollWheel(with: event)
+        case .table(let view):
+            if let inner = view as? NSScrollView {
+                let clip = inner.contentView
+                var bounds = clip.bounds
+                let x = event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1 : inner.horizontalLineScroll)
+                let y = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : inner.verticalLineScroll)
+                bounds.origin.x -= x
+                bounds.origin.y += clip.isFlipped ? -y : y
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                inner.reflectScrolledClipView(clip)
+            } else {
+                view.scrollWheel(with: event)
+            }
+        }
+        return nil
+    }
+
+    func destination(for type: NSEvent.EventType, in window: NSWindow?, at point: NSPoint,
+                     phase: NSEvent.Phase = [], momentum: NSEvent.Phase = []) -> Destination {
+        guard let scroll, let window, scroll.window === window else {
+            armedTable = nil
+            stationaryScroll = nil
+            ownsGesture = false
+            return .system
+        }
+
+        let hit = window.contentView.flatMap { $0.hitTest($0.superview?.convert(point, from: nil) ?? point) }
+        let inside = hit === scroll || hit?.isDescendant(of: scroll) == true
+        let form = buffer?.elementFormContainsWheel(at: point, in: window) == true
+        let nestedScroll = (hit as? NSScrollView) ?? hit?.enclosingScrollView
+        let table = inside && !form ? tableContaining(hit, before: scroll) : nil
+
+        if type == .leftMouseDown {
+            armedTable = table
+        } else if type == .mouseExited || armedTable !== table {
+            armedTable = nil
+        }
+        guard type == .scrollWheel else {
+            stationaryScroll = nil
+            return .system
+        }
+
+        // A fresh gesture may choose a new recipient. Its changed/end events
+        // and subsequent momentum use the same view even after pointer exit.
+        let continuing = !momentum.isEmpty || (!phase.isEmpty && !phase.contains(.began) && !phase.contains(.mayBegin))
+        if continuing && ownsGesture {
+            if momentum.contains(.ended) || phase.contains(.cancelled) { ownsGesture = false }
+            guard let view = gestureView, view.window === window, !view.isHiddenOrHasHiddenAncestor,
+                  view === scroll || view.isDescendant(of: scroll) else { return .discard }
+            if gestureIsTable { return .table(view) }
+            if let view = view as? NSScrollView { return .scroll(view) }
+            return .discard
+        }
+
+        ownsGesture = false
+        guard inside, !form else {
+            stationaryScroll = nil
+            return .system
+        }
+        if let table, armedTable === table {
+            // The WebView owns its DOM scroller. The fallback's AppKit
+            // scroller is a descendant of the SwiftUI grid host.
+            let target: NSView? = table is NativeTablePortalWebView ? table : nestedScroll
+            guard let target, target !== scroll else { return .discard }
+            retainGesture(target, table: true, phase: phase)
+            return .table(target)
+        }
+
+        if stationaryPoint != point { stationaryScroll = nil }
+        stationaryPoint = point
+        let hovered = table == nil ? nestedScroll ?? scroll : scroll
+        let owner = stationaryScroll.flatMap { $0.window === window && !$0.isHiddenOrHasHiddenAncestor ? $0 : nil } ?? hovered
+        stationaryScroll = owner
+        retainGesture(owner, table: false, phase: phase)
+        return owner === scroll || owner !== nestedScroll ? .scroll(owner) : .system
+    }
+
+    private func retainGesture(_ view: NSView, table: Bool, phase: NSEvent.Phase) {
+        ownsGesture = !phase.isEmpty
+        gestureView = view
+        gestureIsTable = table
+    }
+
+    private func tableContaining(_ hit: NSView?, before scroll: NSScrollView) -> NSView? {
+        var ancestor = hit
+        while let view = ancestor, view !== scroll {
+            if view is NativeTablePortalWebView || view is NSHostingView<NativeTableGrid> { return view }
+            #if canImport(HickoryRustEditor)
+            if view is NSHostingView<RustTableProjection> { return view }
+            #endif
+            ancestor = view.superview
+        }
+        return nil
+    }
+}
+
 @MainActor final class MacEditor: NSObject, NSTextViewDelegate {
     private let sourceEditorIdentity=UUID()
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
@@ -2220,9 +2372,7 @@ private struct EquationLayout: Equatable {
     private var tableViews: [Int: UIHostingController<NativeTableGrid>] = [:]
     #endif
     private var hadInlineFonts = false
-    private var wheelMonitor: Any?
-    private weak var wheelOwner: NSScrollView?
-    private var wheelPointer: NSPoint?
+    private var wheelRouter: MacDocumentWheelRouter?
     private var observer: NSObjectProtocol?
     private var viewportMeasureScheduled = false
     private var theme: IDEEditorTheme
@@ -2300,30 +2450,7 @@ private struct EquationLayout: Equatable {
         }
         scroll.hasVerticalScroller = true; scroll.documentView = text
         caretLanguage = MacCaretLanguage(buffer: buffer, input: text, scroll: scroll)
-        // Retain the wheel recipient across gestures until the pointer moves.
-        // Tables and WebKit previews can move under a stationary mouse.
-        wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self else { return event }
-            let pointer = NSEvent.mouseLocation
-            // Observe movement itself: moving away and returning to the same
-            // screen pixel must still release the previous wheel recipient.
-            if self.wheelPointer != pointer || event.type != .scrollWheel { self.wheelOwner = nil; self.wheelPointer = pointer }
-            guard event.type == .scrollWheel, event.window === self.scroll.window,
-                  self.scroll.bounds.contains(self.scroll.convert(event.locationInWindow, from: nil)) else { return event }
-            // The floating form overlaps TextKit's frame. Leave its wheel
-            // events to WebKit even if the editor held the stationary pointer.
-            if self.buffer.elementFormContainsWheel(at: event.locationInWindow, in: event.window) {
-                self.wheelOwner = nil
-                return event
-            }
-            let hit = self.scroll.hitTest(self.scroll.convert(event.locationInWindow, from: nil))
-            let target = (hit as? NSScrollView) ?? hit?.enclosingScrollView ?? self.scroll
-            if self.wheelOwner == nil { self.wheelOwner = target }
-            if let owner = self.wheelOwner, owner === self.scroll || owner !== target {
-                owner.scrollWheel(with: event); return nil
-            }
-            return event
-        }
+        wheelRouter = MacDocumentWheelRouter(scroll: scroll, buffer: buffer)
         buffer.navigate = { [weak self] fraction in
             guard let self else { return }
             self.unfoldAll()
@@ -2440,7 +2567,6 @@ private struct EquationLayout: Equatable {
         measureDebugLines()
     }
     deinit {
-        if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
     private func applyPairedSourceInput(_ input: String?) -> Bool {
@@ -4565,6 +4691,7 @@ content before updating the same view's source action.
     private var semanticTask: Task<Void, Never>?
     private var openingProjection: RustMarkupProjection?
     let surface: RustEditorSurface
+    private let wheelRouter: MacDocumentWheelRouter
     var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
     #if HICKORY_EDITOR_COLLABORATION
     private var room: RustEditorRoom?
@@ -4587,6 +4714,7 @@ content before updating the same view's source action.
         guard let surface = mounted else { return nil }
         self.buffer = buffer
         self.surface = surface
+        wheelRouter = MacDocumentWheelRouter(scroll: surface.scroll, buffer: buffer)
         revision = buffer.sourceEditIdentity
         source = current
         let editor = surface.editor

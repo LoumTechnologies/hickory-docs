@@ -4178,7 +4178,8 @@ Embedded diagrams, tables and equations use their content size; small content
 must not reserve a large empty preview rectangle. Oversized content may fit the
 available width or offer nested scrolling. Scrolling keeps its recipient across
 gestures while the pointer rests: content moving under the cursor cannot capture
-the next gesture. Actual pointer movement allows a new recipient.
+the next gesture. On macOS, clicking an embedded table gives it wheel input until
+the pointer leaves. Other wheel recipients can change when the pointer moves.
 
 Each embedded block offers a right-gutter source icon that toggles source and
 preview in both directions without changing saved text or the retained editor.
@@ -4283,7 +4284,14 @@ While paused on unchanged source, tint the next execution line independently of 
 
 An admitted Debug launch opens its retained session in a **Debug Terminal** tab using the workspace terminal. When another visible pane is available, the workspace can show the terminal beside the editor. Input goes to the debuggee through a pseudo-terminal, which puts stdout and stderr in one byte stream and makes prompts available while the program waits. A provider that only reports output events can supply a transcript in the terminal without accepting stdin. Existing-process Attach leaves the program’s I/O where it was connected. Debug launch output never adds editor rows. Closing or switching tabs leaves the terminal session and its scrollback available. Authored expectations, recorded execution output and explicit Run mirrors retain their existing presentations.
 
-Wheel input retains its document recipient across successive gestures while the pointer stays still. A table or diagram moving beneath that pointer must not steal the next wheel gesture. Moving the pointer allows the nested surface to become the wheel recipient. Touch scrolling retains platform behavior.
+Wheel input retains its document recipient across successive gestures while the pointer stays still. A table or diagram moving beneath that pointer must not steal the next wheel gesture. On macOS, click the embedded table to scroll its rows. Leaving the table returns the next gesture to the document and requires another click to resume table scrolling. A phased gesture and its momentum stay with their original recipient. The document stays in place at a table's scroll edges. Other nested surfaces can become the wheel recipient when the pointer moves. Touch scrolling retains platform behavior.
+
+On 2026-12-09, the focused macOS witnesses passed in the Rust-enabled build.
+The AppKit window fixture moved a WebKit table beneath a stationary pointer,
+then checked click admission, pointer exit, momentum and retirement of a
+detached recipient. The mounted spreadsheet verified WebKit's scroll
+containment, and the floating form retained its own wheel region. Physical
+wheel and trackpad delivery remain unverified.
 
 Every document has an interactive fixed-width minimap. Language services attach independently after readable text. Browser, Apple and Android use the existing engine LSP channel for semantic colors and completions. Native **Edit → Language tools** (Ctrl-Space) exposes diagnostics, hover, signatures and inlay information. Source, selection and connection guards reject obsolete replies. Native diagnostics without a matching version remain readable messages without navigation positions. Unsupported capabilities fail independently. Edits retain semantic colors on unchanged regions while background refresh runs; native UTF-16 caches resize a token containing a single-line edit and discard spans crossed by a replacement. Pending, null and failed semantic reads do not blank the cache. Cached language-tool results remain readable, but stale diagnostic navigation and completion edits are disabled and still guarded at application time. Fresh replies replace only their own capability. The browser already maps semantic decorations through editor transactions. Code-model bulk indexing can supply compiler facts for static TypeScript exports, but is not a cross-language replacement for this live LSP cache. Later completion and semantic-change extensions below provide retained resolution, import edits, navigation, rename and code actions. Snippet field interaction remains required.
 

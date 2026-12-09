@@ -27,6 +27,12 @@ These cases consume the same JSON as the browser tests. They check user-visible 
 
 The table replacement witnesses admit only prose cells, retain CRLF and Unicode source ranges, and inspect AppKit’s actual grid frame and following text geometry. The scanner callback must also refresh the measured line rail without a scroll event. Source reveal and native undo keep the same text storage. The anchor witness drives native backward/forward Delete at the table’s boundaries and in its cells, then checks that source mode and ordinary prose deletion still work. These are in-process geometry checks; they do not establish device gestures or screen-reader acceptance.
 
+The Mac wheel witness moves a mounted WebKit grid under a fixed point in the
+document viewport. It checks that only a primary click gives the grid wheel
+input, that pointer exit applies to the next gesture, and that the preceding
+trackpad gesture keeps its recipient through momentum. The mounted spreadsheet
+witness also checks WebKit's scroll containment style.
+
 The equation-range witness separates full presentation syntax from the editable
 body, including Unicode and CRLF. The live document witness uses real KaTeX inside
 an AppKit text view: it checks same-row placement and following punctuation for
@@ -222,6 +228,67 @@ final class ParityTests: XCTestCase {
     }
 
     #if os(macOS)
+    @MainActor func testMacWheelKeepsDocumentUntilTableClickAndRetainsGestureMomentum() throws {
+        let file = FileNode(name: "tracker.md", path: "tracker.md", dir: false)
+        let source = "| Task | Status |\n| --- | --- |\n| Review | Open |\n"
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let table = try XCTUnwrap(inlineTables(computeInlineMarkup(source, path: file.path)).first)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let scroll = NSScrollView(frame: NSRect(x: 24, y: 10, width: 430, height: 300))
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 900))
+        scroll.documentView = document
+        window.contentView?.addSubview(scroll)
+        let coordinator = NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: {})
+        let web = makeNativeTableView(coordinator)
+        web.frame = NSRect(x: 20, y: 90, width: 320, height: 180)
+        document.addSubview(web)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
+        let router = MacDocumentWheelRouter(scroll: scroll, buffer: buffer)
+        let point = scroll.convert(NSPoint(x: 140, y: 150), to: nil)
+        let outside = scroll.convert(NSPoint(x: 385, y: 150), to: nil)
+
+        func check(_ expected: NSView, at location: NSPoint = point,
+                   phase: NSEvent.Phase = [], momentum: NSEvent.Phase = [],
+                   line: UInt = #line) {
+            let destination = router.destination(for: .scrollWheel, in: window, at: location,
+                                                 phase: phase, momentum: momentum)
+            switch destination {
+            case .scroll(let owner): XCTAssertTrue(owner === expected && owner === scroll, line: line)
+            case .table(let owner): XCTAssertTrue(owner === expected && owner === web, line: line)
+            default: XCTFail("Expected a routed wheel event", line: line)
+            }
+        }
+
+        check(scroll)
+        scroll.contentView.scroll(to: .zero)
+        check(scroll) // The grid has moved under the stationary pointer.
+        _ = router.destination(for: .mouseMoved, in: window, at: point)
+        check(scroll) // Hover alone still scrolls the document.
+        _ = router.destination(for: .leftMouseDown, in: window, at: point)
+        check(web)
+        check(web, phase: .began)
+        _ = router.destination(for: .mouseMoved, in: window, at: outside)
+        check(web, at: outside, phase: .changed)
+        check(web, at: outside, phase: .ended)
+        check(web, at: outside, momentum: .began)
+        check(web, at: outside, momentum: .ended)
+        check(scroll, at: outside)
+        check(scroll)
+
+        check(scroll, phase: .began)
+        _ = router.destination(for: .leftMouseDown, in: window, at: point)
+        check(scroll, phase: .changed)
+        check(scroll, phase: .ended)
+        check(scroll, momentum: .began)
+        check(web, phase: .began)
+        web.removeFromSuperview()
+        if case .discard = router.destination(for: .scrollWheel, in: window, at: point, phase: .changed) {
+            // Retired recipients cannot move the document mid-gesture.
+        } else {
+            XCTFail("A detached table's gesture escaped into the document")
+        }
+    }
     @MainActor func testElementFormOwnsWheelInsideItsWindow() {
         // Contract: .hickory-source/frontends/contract.md
         let file = FileNode(name: "note.md", path: "note.md", dir: false)
@@ -838,6 +905,8 @@ final class ParityTests: XCTestCase {
         let visibleNumbers = buffer.visibleDebugLines.filter { !grid.replaces($0) }.map(\.line)
         XCTAssertTrue(visibleNumbers.contains(1) && visibleNumbers.contains(7))
         XCTAssertFalse(visibleNumbers.contains(2))
+        let containment = "getComputedStyle(document.querySelector('.table-panel__scroll')).overscrollBehaviorY"
+        XCTAssertEqual(try evaluate(web, containment) as? String, "contain")
         let css = "getComputedStyle(document.querySelector('.table-panel__gutter')).display"
         XCTAssertEqual(try evaluate(web, css) as? String, "none")
         let firstRow = try XCTUnwrap(
