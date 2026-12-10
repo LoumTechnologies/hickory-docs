@@ -136,10 +136,12 @@ export function useDired(onNotice: (text: string | null) => void): Dired {
             id: crypto.randomUUID(),
             label: `New ${what} in ${intent.dir || "the folder"}`,
             verb: "Create",
-            initial: "",
+            initial: intent.kind === "create" ? intent.template?.name ?? "" : "",
             run: async (value) => {
-              const path = intent.dir ? `${intent.dir}/${value ?? ""}` : (value ?? "");
-              await api.fileOp({ op: intent.kind, path });
+              if (!value?.trim() || value === "." || value === ".." || /[/\\]/.test(value)) throw Error("Enter a single file or folder name.");
+              const path = intent.dir ? `${intent.dir}/${value}` : value;
+              await api.fileOp({ op: intent.kind, path, ...(intent.workspace ? {workspace_id: intent.workspace} : {}),
+                ...(intent.kind === "create" && intent.template ? {template: intent.template.id} : {}) });
             },
           });
           return;

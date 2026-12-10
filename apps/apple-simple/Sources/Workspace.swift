@@ -908,6 +908,7 @@ struct StartupSourceObservation {
         return { self.paneInteraction == interaction && self.generation == scope }
     }
     var filesRoot = "Workspace"
+    var folderFileTemplates: [FolderFileTemplate] = []
     var filesRefreshing = false
     var filesRefreshError = ""
     @ObservationIgnored private var filesRefreshTicket = UUID()
@@ -1308,6 +1309,7 @@ struct StartupSourceObservation {
             if preview == nil { buffers = [:]; layout = PaneLayout.workspaceDefault(); focused = "document-group" }
             if requestedTabIsCurrent { requestedScope = generation; requestedInteraction = paneInteraction }
             filesRoot = tree.root
+            folderFileTemplates = tree.file_templates ?? []
             filesRefreshing = false
             filesRefreshError = ""
             status = tree.root
@@ -1384,6 +1386,7 @@ struct StartupSourceObservation {
             let tree = try await engine.files()
             guard current == generation, filesRefreshTicket == ticket else { return }
             filesRoot = tree.root
+            folderFileTemplates = tree.file_templates ?? []
             filesRefreshing = false
             sourceRootAddress = tree.root_path
             sourceWorkspaceID = tree.workspace_id
@@ -1875,6 +1878,16 @@ struct StartupSourceObservation {
     }
     var savingAll = false
     var fileCommand: String?
+    var folderCreationError = ""
+    var isCreatingFolderChild: Bool { folderCreation != nil }
+    private var folderCreation: (epoch: UUID, workspace: String, folder: String, directory: Bool, template: FolderFileTemplate?)?
+    func requestFolderCreation(_ folder: String, epoch: UUID, directory: Bool = false, template: FolderFileTemplate? = nil) {
+        guard generation == epoch, let identity = sourceWorkspaceID, !windowConnectionLost,
+              folder.isEmpty || workspaceFile(folder)?.dir == true else { return }
+        chooseFileCommand((directory ? "New folder" : "New " + (template?.label ?? "file")) + " in " + (folder.isEmpty ? filesRoot : folder))
+        folderCreation = (generation, identity, folder, directory, template)
+        filePath = template?.name ?? ""
+    }
     private var filePathKey=NativeSourceKey("")
     var filePath:String {get{filePathKey.string}set{filePathKey=NativeSourceKey(newValue)}}
     func newTab() {
@@ -1883,11 +1896,14 @@ struct StartupSourceObservation {
         showSource(path)
     }
     func chooseFileCommand(_ command: String) {
+        folderCreationError = ""
+        folderCreation = nil
         closeAfterSaveAs = nil
         filePath = ""
         fileCommand = command
     }
     func cancelFileCommand() {
+        folderCreation = nil
         closeAfterSaveAs = nil
         fileCommand = nil
         savingAll = false
@@ -1895,6 +1911,26 @@ struct StartupSourceObservation {
     func performFileCommand() async {
         guard let command = fileCommand, let engine else { status = "Connect to a workspace server first."; return }
         let path = filePath
+        if let creation = folderCreation {
+            guard creation.epoch == generation, creation.workspace == sourceWorkspaceID, !windowConnectionLost,
+                  creation.folder.isEmpty || workspaceFile(creation.folder)?.dir == true else {
+                cancelFileCommand(); status = "The workspace folder changed. Open its menu again."; return
+            }
+            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  path != ".", path != "..", !path.contains("/"), !path.contains("\\") else {
+                folderCreationError = "Enter a single file or folder name."; return
+            }
+            let destination = creation.folder.isEmpty ? path : creation.folder + "/" + path
+            var body: [String: Any] = ["op": creation.directory ? "mkdir" : "create", "path": destination, "workspace_id": creation.workspace]
+            if let template = creation.template { body["template"] = template.id }
+            cancelFileCommand()
+            do {
+                struct Receipt: Decodable { let path: String }
+                let _: Receipt = try await engine.request("POST", "/api/files/op", body: body)
+                if generation == creation.epoch { await refresh() }
+            } catch { if generation == creation.epoch { status = error.localizedDescription } }
+            return
+        }
         let closeRequest = closeAfterSaveAs
         closeAfterSaveAs = nil
         fileCommand = nil

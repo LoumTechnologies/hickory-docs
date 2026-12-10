@@ -85,8 +85,8 @@ export type TreeMenuAction =
   | { kind: "copy-to"; paths: string[] }
   | { kind: "delete"; paths: string[] }
   /** New file / new folder inside this directory (`""` for the root). */
-  | { kind: "create"; dir: string }
-  | { kind: "mkdir"; dir: string }
+  | { kind: "create"; dir: string; template?: import("../api/types").FileTemplate; workspace?: string }
+  | { kind: "mkdir"; dir: string; workspace?: string }
   // Ingest (docs/guarantees/authoring/a-file-is-ingested-from-the-tree.md).
   /** A new document beside the file, owning its bytes — "Make literate". */
   | { kind: "literate"; path: string }
@@ -196,6 +196,8 @@ export interface TreeMenuContext {
   /** Whether this row is a plain text file some document does not already
    * write — the only kind that can be made literate or ingested. */
   plainText?: boolean;
+  templates?: readonly import("../api/types").FileTemplate[];
+  workspace?: string;
 }
 
 </storycode:copy>
@@ -243,8 +245,12 @@ export function treeMenuItems(
     }
   }
   if (dir) {
-    items.push({ id: "new-file", label: "New file…", action: { kind: "create", dir: path }, group: items.length > 0 });
-    items.push({ id: "new-folder", label: "New folder…", action: { kind: "mkdir", dir: path } });
+    items.push({ id: "new-file", label: "New file…", action: { kind: "create", dir: path, ...(context.workspace ? {workspace: context.workspace} : {}) }, group: items.length > 0 });
+    items.push({ id: "new-folder", label: "New folder…", action: { kind: "mkdir", dir: path, ...(context.workspace ? {workspace: context.workspace} : {}) } });
+    for (const template of context.templates ?? []) {
+      items.push({ id: "template-" + template.id, label: "New " + template.label + "…",
+        action: { kind: "create", dir: path, template, workspace: context.workspace } });
+    }
   }
   if (path !== "") {
     items.push({ id: "rename", label: `Rename…${count}`, action: { kind: "rename", paths: many }, group: true });
@@ -478,6 +484,17 @@ describe("terminalMenuItems", () => {
 
 <storycode:copy id="f-f48c486ac3c1-expression_statement-4">
 describe("treeMenuItems", () => {
+  it("offers the same project templates at the root and nested folders, never on a file", () => {
+    const template = {id: "cs-class", label: "C# class", name: "NewClass.cs"};
+    const context = {templates: [template], workspace: "workspace"};
+    for (const path of ["", "src"]) {
+      const items = treeMenuItems(POSIX, path, true, context);
+      expect(items.find(item => item.id === "new-file")?.action).toEqual({kind: "create", dir: path, workspace: "workspace"});
+      expect(items.find(item => item.id === "new-folder")?.action).toEqual({kind: "mkdir", dir: path, workspace: "workspace"});
+      expect(items.find(item => item.id === "template-cs-class")?.action).toEqual({kind: "create", dir: path, template, workspace: "workspace"});
+    }
+    expect(treeMenuItems(POSIX, "src/Existing.cs", false, context).some(item => item.id === "template-cs-class")).toBe(false);
+  });
   it("offers the three copies, the file manager, and the default program for a file", () => {
     const items = treeMenuItems(POSIX, "src/main.rs", false);
     expect(items.map((i) => i.id)).toEqual([

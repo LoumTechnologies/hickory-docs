@@ -5,7 +5,7 @@ The read-only navigation epoch lets a fact reader reject work after a workspace 
 
 For maintainers iterating on the equivalent Apple, Android and browser editor frontends.
 
-The host launcher supplies `HICKORY_API_ORIGIN` for the initial connection and can name a file with `HICKORY_OPEN_FILE`. Race the independent source read and file tree. If source arrives first, mount a read-only buffer with its observed root identity. Only the exact tree entry and ordinary guarded source read can attach editing authority. The guarded read may find a newer revision after the preview mounted. When workspace and path match, update the same buffer before attaching editing authority. A failed or differently addressed read leaves the preview readable. Show the file's containing folder in Files while keeping the full root available to navigation, including relative diagram links that leave the displayed folder. A refresh keeps that folder selected while it exists. Language services attach independently. Without a launch address the manual Connect sheet remains available.
+The host launcher supplies `HICKORY_API_ORIGIN` for the initial connection and can name a file with `HICKORY_OPEN_FILE`. Race the independent source read and file tree. If source arrives first, mount a read-only buffer with its observed root identity. Only the exact tree entry and ordinary guarded source read can attach editing authority. The guarded read may find a newer revision after the preview mounted. When workspace and path match, update the same buffer before attaching editing authority. A failed or differently addressed read leaves the preview readable. Reveal the file's containing folder beneath the single workspace root in Files. Keep the selected directory as a navigation context, including relative diagram links that leave it. A refresh keeps that folder selected while it exists. For folder creation, capture the engine's workspace identity and current navigation epoch before opening the name prompt; validate the child name and parent, then submit the engine's no-clobber operation and refresh the tree without remounting the editor. Language services attach independently. Without a launch address the manual Connect sheet remains available.
 
 Opening a folder uses its listed immediate README as the default document.
 Select the folder in Files first, then acquire the README through the ordinary
@@ -967,6 +967,7 @@ struct StartupSourceObservation {
         return { self.paneInteraction == interaction && self.generation == scope }
     }
     var filesRoot = "Workspace"
+    var folderFileTemplates: [FolderFileTemplate] = []
     var filesRefreshing = false
     var filesRefreshError = ""
     @ObservationIgnored private var filesRefreshTicket = UUID()
@@ -1392,6 +1393,7 @@ preserve the native editor and its view state.
             if preview == nil { buffers = [:]; layout = PaneLayout.workspaceDefault(); focused = "document-group" }
             if requestedTabIsCurrent { requestedScope = generation; requestedInteraction = paneInteraction }
             filesRoot = tree.root
+            folderFileTemplates = tree.file_templates ?? []
             filesRefreshing = false
             filesRefreshError = ""
             status = tree.root
@@ -1468,6 +1470,7 @@ preserve the native editor and its view state.
             let tree = try await engine.files()
             guard current == generation, filesRefreshTicket == ticket else { return }
             filesRoot = tree.root
+            folderFileTemplates = tree.file_templates ?? []
             filesRefreshing = false
             sourceRootAddress = tree.root_path
             sourceWorkspaceID = tree.workspace_id
@@ -1992,6 +1995,16 @@ exercise these decisions.
     }
     var savingAll = false
     var fileCommand: String?
+    var folderCreationError = ""
+    var isCreatingFolderChild: Bool { folderCreation != nil }
+    private var folderCreation: (epoch: UUID, workspace: String, folder: String, directory: Bool, template: FolderFileTemplate?)?
+    func requestFolderCreation(_ folder: String, epoch: UUID, directory: Bool = false, template: FolderFileTemplate? = nil) {
+        guard generation == epoch, let identity = sourceWorkspaceID, !windowConnectionLost,
+              folder.isEmpty || workspaceFile(folder)?.dir == true else { return }
+        chooseFileCommand((directory ? "New folder" : "New " + (template?.label ?? "file")) + " in " + (folder.isEmpty ? filesRoot : folder))
+        folderCreation = (generation, identity, folder, directory, template)
+        filePath = template?.name ?? ""
+    }
     private var filePathKey=NativeSourceKey("")
     var filePath:String {get{filePathKey.string}set{filePathKey=NativeSourceKey(newValue)}}
     func newTab() {
@@ -2000,11 +2013,14 @@ exercise these decisions.
         showSource(path)
     }
     func chooseFileCommand(_ command: String) {
+        folderCreationError = ""
+        folderCreation = nil
         closeAfterSaveAs = nil
         filePath = ""
         fileCommand = command
     }
     func cancelFileCommand() {
+        folderCreation = nil
         closeAfterSaveAs = nil
         fileCommand = nil
         savingAll = false
@@ -2012,6 +2028,26 @@ exercise these decisions.
     func performFileCommand() async {
         guard let command = fileCommand, let engine else { status = "Connect to a workspace server first."; return }
         let path = filePath
+        if let creation = folderCreation {
+            guard creation.epoch == generation, creation.workspace == sourceWorkspaceID, !windowConnectionLost,
+                  creation.folder.isEmpty || workspaceFile(creation.folder)?.dir == true else {
+                cancelFileCommand(); status = "The workspace folder changed. Open its menu again."; return
+            }
+            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  path != ".", path != "..", !path.contains("/"), !path.contains("\\") else {
+                folderCreationError = "Enter a single file or folder name."; return
+            }
+            let destination = creation.folder.isEmpty ? path : creation.folder + "/" + path
+            var body: [String: Any] = ["op": creation.directory ? "mkdir" : "create", "path": destination, "workspace_id": creation.workspace]
+            if let template = creation.template { body["template"] = template.id }
+            cancelFileCommand()
+            do {
+                struct Receipt: Decodable { let path: String }
+                let _: Receipt = try await engine.request("POST", "/api/files/op", body: body)
+                if generation == creation.epoch { await refresh() }
+            } catch { if generation == creation.epoch { status = error.localizedDescription } }
+            return
+        }
         let closeRequest = closeAfterSaveAs
         closeAfterSaveAs = nil
         fileCommand = nil

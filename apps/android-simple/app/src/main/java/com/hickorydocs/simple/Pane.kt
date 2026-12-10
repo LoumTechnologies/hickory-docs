@@ -3197,7 +3197,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     when (tab) {
         "files" -> Column(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(5.dp)) {
-                FileRows(workspace.files, workspace, onOpenFile = onOpenFile)
+                key(workspace.sourceNavigationEpoch) { FileRows(listOf(FileNode(workspace.filesRoot, "", true, workspace.rootFiles, null, null)), workspace, onOpenFile = onOpenFile) }
             }
             PaneStatusBar {
                 PaneStatusText(workspace.directoryScope.ifEmpty { workspace.filesRoot }, Modifier.weight(1f))
@@ -3395,7 +3395,8 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
     val guide = MaterialTheme.colorScheme.outlineVariant
     nodes.forEachIndexed { index, node ->
         key(node.path) {
-            var expanded by remember { mutableStateOf(false) }
+            var expanded by remember(workspace.directoryScope) { mutableStateOf(node.path.isEmpty() ||
+                workspace.directoryScope == node.path || workspace.directoryScope.startsWith(node.path + "/")) }
             Column(Modifier.drawWithContent {
                 drawContent()
                 if (nested) {
@@ -3406,8 +3407,18 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                 }
             }.padding(start = if (nested) 12.dp else 0.dp)) {
                 val count = workspace.specificationCount(node.path)
-                var folderMenu by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth().then(if (node.dir) Modifier.combinedClickable(
+                var folderMenu by remember(workspace.sourceNavigationEpoch, node.path) { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth().then(if (node.dir) Modifier.pointerInput(workspace.sourceNavigationEpoch, node.path) {
+                    awaitPointerEventScope {
+                        var secondary = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val down = event.buttons.isSecondaryPressed
+                            if (down && !secondary) { event.changes.forEach { it.consume() }; folderMenu = true }
+                            secondary = down
+                        }
+                    }
+                }.combinedClickable(
                     onClick = { expanded = !expanded },
                     onLongClickLabel = "Folder actions",
                     onLongClick = { folderMenu = true }
@@ -3419,6 +3430,18 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                             Text((if (expanded) "▾ " else "▸ ") + node.name, fontSize = 13.sp,
                                 modifier = Modifier.padding(vertical = 4.dp))
                             DropdownMenu(folderMenu, onDismissRequest = { folderMenu = false }) {
+                                val writable = workspace.engine?.sourceWorkspaceID != null && !workspace.windowConnectionLost
+                                DropdownMenuItem(text = { Text("New file…") }, enabled = writable, onClick = {
+                                    folderMenu = false; expanded = true; workspace.requestFolderCreation(node.path)
+                                })
+                                DropdownMenuItem(text = { Text("New folder…") }, enabled = writable, onClick = {
+                                    folderMenu = false; expanded = true; workspace.requestFolderCreation(node.path, directory = true)
+                                })
+                                workspace.engine?.folderFileTemplates.orEmpty().forEach { template ->
+                                    DropdownMenuItem(text = { Text("New " + template.label + "…") }, enabled = writable, onClick = {
+                                        folderMenu = false; expanded = true; workspace.requestFolderCreation(node.path, template = template)
+                                    })
+                                }
                                 DropdownMenuItem(text = { Text("New Project Here…") }, onClick = {
                                     folderMenu = false
                                     workspace.requestProject(node.path)

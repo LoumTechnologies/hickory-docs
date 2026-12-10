@@ -9,6 +9,8 @@ import {SourceCoverageProvider,SOURCE_COVERAGE_INSPECTION} from "./SourceCoverag
 import {SimpleCoverageView} from "./SimpleCoverageView";
 import { createPortal } from "react-dom";
 import { ContextMenu } from "../components/ContextMenu";
+import { TreePrompt } from "../shell/TreePrompt";
+import type { FileTemplate } from "../api/types";
 import { copyText } from "../shell/treeMenu";
 import { fileRenameError } from "../shell/TreeRenameEditor";
 import { PerformancePanel, PerformanceTools, usePerformanceToggle } from "../performance/PerformanceTools";
@@ -390,6 +392,9 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
   const [filesFolder, setFilesFolder] = useState("");
   const [directoryPicker, setDirectoryPicker] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<FileNode[]>([]);
+  const [fileTemplates, setFileTemplates] = useState<FileTemplate[]>([]);
+  const [folderCreate, setFolderCreate] = useState<{scope: string; workspace: string; folder: string; kind: "create" | "mkdir"; template?: FileTemplate; x: number; y: number; opener: HTMLElement}>();
+  const [folderCreateError, setFolderCreateError] = useState("");
   const liveFiles = useRef(workspaceFiles);
   liveFiles.current = workspaceFiles;
   const [coverageMeasure, setCoverageMeasure] = useState<CoverageMeasure>("requirements");
@@ -671,6 +676,7 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
       buffers.workspace = response.root_path ?? "";
       buffers.workspaceId = response.workspace_id ?? "";
       setWorkspaceFiles(response.tree);
+      setFileTemplates(response.file_templates ?? []);
       setWorkspaceRoot(response.root);
       setStatus(response.root);
       acceptStartupFiles.current?.(response);
@@ -1178,7 +1184,7 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
       const root = filesFolder || workspaceRoot || "Workspace";
       const reading = filesReading === "failed" ? "Couldn’t refresh" : filesReading === "refreshing" ? "Refreshing…" : "";
       return <div className="pane-with-status">
-        <div className="file-tree" aria-label="Files"><Tree key={overlayScope} nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles}
+        <div className="file-tree" aria-label="Files"><Tree key={overlayScope} nodes={[{name: workspaceRoot || "Workspace", path: "", dir: true, children: workspaceFiles}]} expandedPath={filesFolder}
           open={file => {
             if (compact && !file.dir) dismissFiles();
             void openFileVisit(file);
@@ -1440,9 +1446,34 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
         </div>
       </>}
     </div>
+    {folderCreate && folderCreate.scope === overlayScope && <div className="simple-file-menu simple-folder-create"
+      style={{left: Math.max(4, Math.min(folderCreate.x, window.innerWidth - 324)), top: Math.max(4, Math.min(folderCreate.y, window.innerHeight - 180))}}>
+      <TreePrompt label={`New ${folderCreate.kind === "mkdir" ? "folder" : folderCreate.template?.label ?? "file"} in ${folderCreate.folder || workspaceRoot}`}
+        verb="Create" initial={folderCreate.template?.name ?? ""} error={folderCreateError}
+        onCancel={() => { setFolderCreate(undefined); folderCreate.opener.focus({preventScroll: true}); }} onSubmit={async name => {
+          try {
+            if (!overlayCurrent() || buffers.workspaceId !== folderCreate.workspace ||
+              (folderCreate.folder && !findPath(folderCreate.folder, liveFiles.current)?.dir)) throw Error("The selected workspace folder changed. Open its menu again.");
+            if (!name?.trim() || name === "." || name === ".." || /[/\\]/.test(name)) throw Error("Enter a single file or folder name.");
+            const path = folderCreate.folder ? folderCreate.folder + "/" + name : name;
+            await api.fileOp({op: folderCreate.kind, path, workspace_id: folderCreate.workspace,
+              ...(folderCreate.template ? {template: folderCreate.template.id} : {})});
+            if (overlayCurrent()) {
+              if (folderCreate.opener.parentElement instanceof HTMLDetailsElement) folderCreate.opener.parentElement.open = true;
+              setFolderCreate(undefined); folderCreate.opener.focus({preventScroll: true}); await loadFiles();
+            }
+            return true;
+          } catch (error) { setFolderCreateError(String(error)); return false; }
+        }} />
+    </div>}
     {fileMenu && fileMenu.scope === overlayScope && <ContextMenu className="simple-file-menu"
-      x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path}
-      items={fileMenu.file.dir ? [{id: "new-project", label: "New Project Here…"}] : [
+      x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path || fileMenu.file.name}
+      items={fileMenu.file.dir ? [
+        {id: "new-file", label: "New file…", disabled: !buffers.workspaceId},
+        {id: "new-folder", label: "New folder…", disabled: !buffers.workspaceId},
+        ...fileTemplates.map(template => ({id: "template-" + template.id, label: "New " + template.label + "…", disabled: !buffers.workspaceId})),
+        {id: "new-project", label: "New Project Here…"},
+      ] : [
         {id: "open", label: fileMenu.tab ? "Close tab" : "Open file"},
         {id: "copy", label: "Copy relative path"},
         {id: "history", label: "File history"},
@@ -1454,6 +1485,12 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
         if (id === "copy") await copyText(fileMenu.file.path);
         setFileMenu(undefined);
         if (id === "new-project") openProject(fileMenu.file.path);
+        if (id === "new-file" || id === "new-folder" || id.startsWith("template-")) {
+          if (!overlayCurrent() || !buffers.workspaceId || (fileMenu.file.path && findPath(fileMenu.file.path, liveFiles.current) !== fileMenu.file)) return;
+          setFolderCreateError("");
+          setFolderCreate({scope: overlayScope, workspace: buffers.workspaceId, folder: fileMenu.file.path, x: fileMenu.x, y: fileMenu.y, opener: fileMenu.opener,
+            kind: id === "new-folder" ? "mkdir" : "create", template: fileTemplates.find(template => id === "template-" + template.id)});
+        }
         if (id === "open") {
           if (fileMenu.tab) close(fileMenu.tab);
           else if (findPath(fileMenu.file.path) === fileMenu.file) void openFileVisit(fileMenu.file);
@@ -2205,7 +2242,8 @@ function FileRenameDialog({file, close, review}: {file: FileNode; close: () => v
   </dialog>;
 }
 
-function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }: {
+function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths, expandedPath }: {
+  expandedPath?: string;
   nodes: FileNode[];
   open: (file: FileNode) => void;
   projectActions: ProjectTreeActions;
@@ -2219,7 +2257,7 @@ function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }
     const badge = count ? <span className="spec-tree-count" aria-hidden="true">{count}</span> : null;
     const description = count ? `${count} matching coverage ${count === 1 ? "entry" : "entries"}` : undefined;
     return <li key={node.path}>{node.dir
-    ? <details><summary aria-description={description} onContextMenu={event => menu(event, node)}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} menu={menu} buffers={buffers} gitPaths={gitPaths} /></details>
+    ? <details open={node.path === "" || expandedPath === node.path || expandedPath?.startsWith(node.path + "/") || undefined}><summary aria-description={description} onContextMenu={event => menu(event, node)}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} expandedPath={expandedPath} open={open} projectActions={projectActions} coverage={coverage} menu={menu} buffers={buffers} gitPaths={gitPaths} /></details>
     : <span className={node.project_members || node.project_packages || node.project_profile ? "file-project-row" : undefined}>
       <button title={node.path} aria-description={description} onClick={() => open(node)} onContextMenu={event => menu(event, node)}>
         <FileName name={node.name} path={node.path} dirty={buffers.values.get(node.path)?.dirty} gitPaths={gitPaths} />{badge}

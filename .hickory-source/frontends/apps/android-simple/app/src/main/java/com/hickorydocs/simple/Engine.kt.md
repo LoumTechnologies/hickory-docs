@@ -73,6 +73,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 
+data class FolderFileTemplate(val id: String, val label: String, val name: String)
 data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false, val projectMembers: Boolean = false, val projectProfile: Boolean = false)
 data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
@@ -334,6 +335,7 @@ class Engine(address: String) {
     }
     var sourceRootAddress:String?=null;private set
     var sourceWorkspaceID:String?=null;private set
+    var folderFileTemplates: List<FolderFileTemplate> = emptyList(); private set
     suspend fun openWindowClaim(): SimpleWindowClaim {
         val endpoint = origin.resolve("/api/simple-window").toString().replaceFirst("http", "ws")
         val reply = CompletableDeferred<String>()
@@ -509,6 +511,9 @@ class Engine(address: String) {
         fun decode(array: JSONArray): List<FileNode> = array.objects().map {
             FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true, it.opt("project_members") == true, it.opt("project_profile") == true)
         }
+        folderFileTemplates = response.optJSONArray("file_templates")?.objects()?.map {
+            FolderFileTemplate(it.getString("id"), it.getString("label"), it.getString("name"))
+        } ?: emptyList()
         sourceRootAddress=response.optional("root_path")
         sourceWorkspaceID=response.optional("workspace_id")?.takeIf{it.matches(Regex("[a-f0-9]{32}"))}
         return response.getString("root") to decode(response.getJSONArray("tree"))

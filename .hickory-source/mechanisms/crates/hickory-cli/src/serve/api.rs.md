@@ -1611,7 +1611,20 @@ pub async fn files(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
             mark_held(&mut tree, &held);
         }
     }
+    fn extensions(nodes: &[TreeNode], result: &mut std::collections::BTreeSet<String>) {
+        for node in nodes {
+            if let Some(children) = &node.children { extensions(children, result); }
+            if !node.dir {
+                if let Some(ext) = std::path::Path::new(&node.name).extension().and_then(|ext| ext.to_str()) {
+                    result.insert(ext.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut present = std::collections::BTreeSet::new();
+    extensions(&tree, &mut present);
     Ok(Json(json!({
+        "file_templates": super::files_ops::file_templates(&present),
         "folder_open": state.folder_open,
         "root": root_name,
         // The absolute path, the separator that joins it to a node's path,

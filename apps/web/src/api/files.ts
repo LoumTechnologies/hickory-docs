@@ -8,4 +8,6 @@ export interface FileOpRequest {
   path: string;
   /** rename: the new name; move/copy: the destination directory. */
   to?: string;
+  template?: string;
+  workspace_id?: string;
 }

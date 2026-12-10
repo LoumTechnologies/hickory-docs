@@ -21,8 +21,8 @@ export type DiredIntent =
   | { kind: "rename"; paths: string[] }
   | { kind: "copy"; paths: string[] }
   | { kind: "move"; paths: string[] }
-  | { kind: "mkdir"; dir: string }
-  | { kind: "create"; dir: string };
+  | { kind: "mkdir"; dir: string; workspace?: string }
+  | { kind: "create"; dir: string; template?: import("../api/types").FileTemplate; workspace?: string };
 
 export type DiredKey = {
   key: string;

@@ -997,6 +997,8 @@ function FolderRoot({
             marked: dired.marked,
             activeDoc,
             plainText: menu.plainText,
+            templates: folder.file_templates,
+            workspace: folder.workspace_id ?? undefined,
           })}
           onPick={runItem}
           onClose={() => setMenu(null)}

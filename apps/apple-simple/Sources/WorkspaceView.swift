@@ -290,8 +290,11 @@ struct WorkspaceView: View {
         .sheet(isPresented: Binding(get: { workspace.fileCommand != nil }, set: { if !$0 { workspace.cancelFileCommand() } })) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(workspace.fileCommand ?? "File").font(.headline)
-                Text("Enter a path in the connected workspace. Save As requires an unused path.").font(.caption)
-                TextField("Workspace path", text: $workspace.filePath).textFieldStyle(.roundedBorder)
+                Text(workspace.isCreatingFolderChild ? "Enter an unused child name." : "Enter a path in the connected workspace. Save As requires an unused path.").font(.caption)
+                TextField(workspace.isCreatingFolderChild ? "Name" : "Workspace path", text: $workspace.filePath).textFieldStyle(.roundedBorder)
+                if workspace.isCreatingFolderChild && !workspace.folderCreationError.isEmpty {
+                    Text(workspace.folderCreationError).foregroundStyle(.red)
+                }
                 HStack { Button("Cancel") { workspace.cancelFileCommand() }; Spacer(); Button("OK") { Task { await workspace.performFileCommand() } } }
             }.padding().frame(minWidth: 320)
         }
@@ -1045,7 +1048,7 @@ struct PaneView: View {
         if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .files {
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 0) { FileRows(nodes: workspace.files, workspace: workspace, onOpenFile: onOpenFile) }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 0) { FileRows(nodes: [FileNode(name: workspace.filesRoot, path: "", dir: true, children: workspace.rootFiles)], workspace: workspace, onOpenFile: onOpenFile).id(workspace.sourceNavigationEpoch) }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
                 }.accessibilityLabel("Files")
                 let folder = workspace.openFolderPath.isEmpty ? workspace.filesRoot : workspace.openFolderPath
                 PaneStatusBar {
@@ -2333,6 +2336,7 @@ struct FileRows: View {
     var workspace: Workspace
     var nested = false
     var onOpenFile: (() -> Void)? = nil
+    @State private var expansion: [String: Bool] = [:]
     private func label(_ node: FileNode) -> some View {
         let count = workspace.specificationCount(node.path)
         let decoration = FileNameDecoration(workspace: workspace, path: node.dir ? nil : node.path)
@@ -2353,18 +2357,28 @@ struct FileRows: View {
             .filter { !$0.isEmpty }.joined(separator: ", "))
     }
     var body: some View {
+        let epoch = workspace.sourceNavigationEpoch
         ForEach(nodes) { node in
             VStack(alignment: .leading, spacing: 0) {
                 if node.dir {
-                    DisclosureGroup {
+                    DisclosureGroup(isExpanded: Binding(get: {
+                        expansion[node.path] ?? (node.path.isEmpty || workspace.openFolderPath == node.path || workspace.openFolderPath.hasPrefix(node.path + "/"))
+                    }, set: { expansion[node.path] = $0 })) {
                         AnyView(FileRows(nodes: node.children ?? [], workspace: workspace, nested: true, onOpenFile: onOpenFile))
                     } label: {
-                        label(node)
+                        label(node).contextMenu {
+                            Button("New file…") { expansion[node.path] = true; workspace.requestFolderCreation(node.path, epoch: epoch) }
+                                .disabled(workspace.sourceWorkspaceID == nil || workspace.windowConnectionLost)
+                            Button("New folder…") { expansion[node.path] = true; workspace.requestFolderCreation(node.path, epoch: epoch, directory: true) }
+                                .disabled(workspace.sourceWorkspaceID == nil || workspace.windowConnectionLost)
+                            ForEach(workspace.folderFileTemplates) { template in
+                                Button("New " + template.label + "…") { expansion[node.path] = true; workspace.requestFolderCreation(node.path, epoch: epoch, template: template) }
+                                    .disabled(workspace.sourceWorkspaceID == nil || workspace.windowConnectionLost)
+                            }
+                            Button("New Project Here…") { workspace.requestProject(in: node.path) }
+                        }
                     }
                     .padding(.vertical, 2)
-                    .contextMenu {
-                        Button("New Project Here…") { workspace.requestProject(in: node.path) }
-                    }
                 } else {
                     HStack(spacing: 4) {
                         Button {

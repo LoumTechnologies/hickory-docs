@@ -29,6 +29,10 @@ pub struct FileOp {
     /// destination directory.
     #[serde(default)]
     pub to: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 /// The absolute path `rel` names inside `root`, or why this surface will
@@ -163,12 +167,77 @@ fn publish_namespace(
     result
 }
 
+/// Small, dependency-free source starters. The engine owns both the menu
+/// descriptions and the emitted bytes so every frontend offers the same choices.
+const FILE_TEMPLATES: &[(&str, &str, &str, &str)] = &[
+    ("cs-class", "C# class", "NewClass.cs", "public class NewClass\n{\n}\n"),
+    ("cs-interface", "C# interface", "INewInterface.cs", "public interface INewInterface\n{\n}\n"),
+    ("rust", "Rust module", "module.rs", "pub fn run() {\n}\n"),
+    ("python", "Python module", "module.py", "def main():\n    pass\n\n\nif __name__ == \"__main__\":\n    main()\n"),
+    ("typescript", "TypeScript module", "module.ts", "export function run(): void {\n}\n"),
+    ("javascript", "JavaScript module", "module.js", "export function run() {\n}\n"),
+    ("java", "Java class", "NewClass.java", "public class NewClass {\n}\n"),
+    ("kotlin", "Kotlin file", "Main.kt", "fun main() {\n}\n"),
+    ("swift", "Swift file", "Module.swift", "import Foundation\n"),
+    ("go", "Go file", "main.go", "package main\n\nfunc main() {\n}\n"),
+    ("cpp", "C++ source", "main.cpp", "int main() {\n    return 0;\n}\n"),
+    ("c", "C source", "main.c", "int main(void) {\n    return 0;\n}\n"),
+    ("ruby", "Ruby file", "main.rb", "# frozen_string_literal: true\n"),
+    ("php", "PHP file", "main.php", "<?php\n"),
+    ("lua", "Lua file", "main.lua", "-- Module\n"),
+    ("fsharp", "F# module", "Module.fs", "module Module\n"),
+    ("shell", "Shell script", "script.sh", "#!/bin/sh\n"),
+    ("html", "HTML page", "index.html", "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>New page</title>\n</head>\n<body>\n</body>\n</html>\n"),
+    ("css", "CSS stylesheet", "style.css", "/* Styles */\n"),
+    ("sql", "SQL script", "query.sql", "-- Query\n"),
+    ("markdown", "Markdown document", "document.md", "# New document\n"),
+    ("json", "JSON file", "data.json", "{}\n"),
+];
+pub(super) fn file_templates(extensions: &std::collections::BTreeSet<String>) -> Vec<Value> {
+    FILE_TEMPLATES.iter().filter_map(|(id, label, name, _)| {
+        let extension = name.rsplit_once('.')?.1;
+        let present = extensions.contains(extension) || match *id {
+            "typescript" => extensions.contains("tsx"),
+            "javascript" => extensions.contains("jsx") || extensions.contains("mjs"),
+            "cpp" => ["cc", "cxx", "hpp"].iter().any(|ext| extensions.contains(*ext)),
+            "fsharp" => extensions.contains("fsx"),
+            "shell" => extensions.contains("bash"),
+            _ => false,
+        };
+        present.then(|| json!({"id":id,"label":label,"name":name}))
+    }).collect()
+}
+
+fn template_source(id: Option<&str>, path: &Path) -> ApiResult<String> {
+    let Some(id) = id else { return Ok(String::new()) };
+    let (_, _, name, source) = FILE_TEMPLATES.iter().find(|entry| entry.0 == id)
+        .ok_or_else(|| ApiError::bad_request("Unknown file template. Refresh Files and choose again."))?;
+    if Path::new(name).extension() != path.extension() {
+        return Err(ApiError::bad_request("The file name must use the template's extension."));
+    }
+    if matches!(id, "cs-class" | "cs-interface" | "java" | "fsharp") {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.is_empty() || !stem.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(ApiError::bad_request("Choose a file name that is a valid identifier."));
+        }
+        let original = Path::new(name).file_stem().unwrap().to_str().unwrap();
+        return Ok(source.replace(original, stem));
+    }
+    Ok((*source).to_string())
+}
+
 /// `POST /api/files/op` — one dired verb.
 pub async fn file_op(
     State(state): State<LocalState>,
     Json(body): Json<FileOp>,
 ) -> ApiResult<Json<Value>> {
     let root = state.index.root().to_path_buf();
+    if let Some(expected) = &body.workspace_id {
+        if !state.folder_open || state.resource_root.check(&root).map_err(ApiError::conflict)? != expected.as_str() {
+            return Err(ApiError::conflict("Workspace changed. Open the folder menu again."));
+        }
+    }
     let source = resolve(&root, &body.path)?;
     let op = body.op.as_str();
     let needs_source = matches!(op, "rename" | "move" | "copy" | "delete");
@@ -254,28 +323,41 @@ pub async fn file_op(
         })?,
         "mkdir" => publish_namespace(&state, &root, &[&source], || {
             vacant(&source, &body.path)?;
-            std::fs::create_dir_all(&source).map_err(|e| {
-                ApiError::unprocessable(format!("could not create the folder: {e}"))
-            })?;
+            let created = if body.workspace_id.is_some() { std::fs::create_dir(&source) }
+                else { std::fs::create_dir_all(&source) };
+            created.map_err(|e| ApiError::unprocessable(format!("could not create the folder: {e}")))?;
             Ok(json!({ "op": "mkdir", "path": body.path }))
         })?,
         "create" => {
-            if body.path.ends_with(".md") {
+            // Legacy unbound document creation still belongs to the room
+            // creator. A folder-menu request names the current workspace and
+            // publishes an empty source; normal file-tree discovery admits it.
+            if body.path.ends_with(".md") && body.workspace_id.is_none() {
                 return Err(ApiError::bad_request(
                     "a `.md` file is a document — File → New Document makes one, with a room to edit it in",
                 ));
             }
+            let content = template_source(body.template.as_deref(), &source)?;
             publish_namespace(&state, &root, &[&source], || {
                 vacant(&source, &body.path)?;
-                if let Some(parent) = source.parent() {
+                if let Some(parent) = source.parent().filter(|_| body.workspace_id.is_none()) {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         ApiError::unprocessable(format!("could not create the folder: {e}"))
                     })?;
                 }
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&source)
+                if body.template.is_none() {
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(&source)
+                        .map_err(|e| ApiError::unprocessable(format!("could not create the file: {e}")))?;
+                    return Ok(json!({ "op": "create", "path": body.path }));
+                }
+                // Stage the complete starter before publishing it; a competing
+                // destination must never be overwritten, even during a race.
+                let parent = source.parent().ok_or_else(|| ApiError::bad_request("Missing parent folder"))?;
+                let staged = tempfile::NamedTempFile::new_in(parent)
+                    .map_err(|e| ApiError::unprocessable(format!("could not stage the file: {e}")))?;
+                std::fs::write(staged.path(), content.as_bytes())
+                    .map_err(|e| ApiError::unprocessable(format!("could not write the starter: {e}")))?;
+                staged.persist_noclobber(&source)
                     .map_err(|e| ApiError::unprocessable(format!("could not create the file: {e}")))?;
                 Ok(json!({ "op": "create", "path": body.path }))
             })?

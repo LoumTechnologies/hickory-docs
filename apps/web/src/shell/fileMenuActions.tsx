@@ -25,8 +25,8 @@ export function runFileMenuItem(item: TreeMenuItem, dired: Dired, notice: (text:
     case "move":
     case "delete": dired.run({ kind: action.kind, paths: action.paths }); return true;
     case "copy-to": dired.run({ kind: "copy", paths: action.paths }); return true;
-    case "create":
-    case "mkdir": dired.run({ kind: action.kind, dir: action.dir }); return true;
+    case "create": dired.run(action); return true;
+    case "mkdir": dired.run(action); return true;
     default: return false;
   }
 }

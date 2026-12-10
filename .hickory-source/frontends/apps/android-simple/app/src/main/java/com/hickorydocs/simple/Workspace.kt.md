@@ -17,6 +17,13 @@ A guarded read of the same workspace path can advance a read-only startup
 preview to newer saved bytes. Apply the changed range to its existing Compose
 text state so the tab and scroll owner stay in place.
 
+A Files folder menu captures the current workspace identity and navigation epoch
+when it opens a child-name prompt. The full root remains visible, including the
+selected directory's expanded ancestors. Confirmation sends one namespace
+operation with the selected optional engine template; a missing parent or
+changed connection refuses creation. Refresh only after confirmed publication,
+retaining the editor state.
+
 File commands act on the connected workspace: path entry opens a file or directory, New Tab keeps an unnamed buffer, and Save As sends one strict, no-clobber complete-source request with captured construction ownership and physical guards. A confirmed receipt initializes its copy directly; no empty-create/read/legacy-write sequence remains. Existing destinations are never overwritten by Save As. Save All visits each named buffer; unnamed drafts ask for a path and failed saves retain their original edits. Refresh checks the current editor against the saved file. Apply an external change in place only for a clean, unchanged editor. A dirty editor keeps its draft and original save guard.
 
 Reconnect clears the terminal session identity; the current terminal renderer owns its replay and has no workspace `screen` buffer to reset.
@@ -1655,16 +1662,50 @@ Open the destination before checking a cross-file provider name. If the current 
     }
     var savingAll = false
     var fileCommand by mutableStateOf<String?>(null)
+    private data class FolderCreation(val epoch: UUID, val workspace: String, val folder: String, val directory: Boolean, val template: FolderFileTemplate?)
+    private var folderCreation: FolderCreation? = null
+    val isCreatingFolderChild: Boolean get() = folderCreation != null
+    var folderCreationError by mutableStateOf("")
+    fun cancelFileCommand() { folderCreation = null; folderCreationError = ""; fileCommand = null; savingAll = false }
+    fun requestFolderCreation(folder: String, directory: Boolean = false, template: FolderFileTemplate? = null) {
+        val identity = engine?.sourceWorkspaceID ?: return
+        if (windowConnectionLost || folder.isNotEmpty() && findFileNode(folder, rootFiles)?.dir != true) return
+        chooseFileCommand((if (directory) "New folder" else "New " + (template?.label ?: "file")) + " in " + folder.ifEmpty { filesRoot })
+        folderCreation = FolderCreation(generation, identity, folder, directory, template)
+        filePath = template?.name.orEmpty()
+    }
     var filePath by mutableStateOf("")
     fun newTab() {
         val path = "Untitled-" + UUID.randomUUID()
         buffers[path] = DocumentBuffer(FileNode("Untitled ${buffers.values.count { it.isUntitledDraft } + 1}", path, false, emptyList(), null, null), FileText("", ""),untitledDraft=true); show(sourceTab(path))
     }
-    fun chooseFileCommand(command: String) { filePath = ""; fileCommand = command }
+    fun chooseFileCommand(command: String) { folderCreation = null; folderCreationError = ""; filePath = ""; fileCommand = command }
     suspend fun performFileCommand() {
         val command = fileCommand ?: return
         val server = engine ?: run { status = "Connect to a workspace server first."; return }
-        val path = filePath; val source = currentBuffer; val sourceTab=active;fileCommand = null
+        val path = filePath
+        val creation = folderCreation
+        if (creation != null) {
+            if (generation != creation.epoch || server.sourceWorkspaceID != creation.workspace || windowConnectionLost ||
+                creation.folder.isNotEmpty() && findFileNode(creation.folder, rootFiles)?.dir != true) {
+                folderCreation = null; fileCommand = null; status = "The workspace folder changed. Open its menu again."; return
+            }
+            if (path.isBlank() || path == "." || path == ".." || '/' in path || '\\' in path) {
+                folderCreationError = "Enter a single file or folder name."; return
+            }
+            val destination = if (creation.folder.isEmpty()) path else creation.folder + "/" + path
+            val body = JSONObject().put("op", if (creation.directory) "mkdir" else "create")
+                .put("path", destination).put("workspace_id", creation.workspace)
+            creation.template?.let { body.put("template", it.id) }
+            folderCreation = null; fileCommand = null
+            try {
+                server.request("POST", "/api/files/op", body)
+                if (generation == creation.epoch) refresh()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { if (generation == creation.epoch) status = failure.message.orEmpty() }
+            return
+        }
+        val source = currentBuffer; val sourceTab=active;fileCommand = null
         if (command == "Save As") {
             if (source == null || source.saving || path.isEmpty()) return
             if (path == source.file.path) {

@@ -49,8 +49,8 @@ export type TreeMenuAction =
   | { kind: "copy-to"; paths: string[] }
   | { kind: "delete"; paths: string[] }
   /** New file / new folder inside this directory (`""` for the root). */
-  | { kind: "create"; dir: string }
-  | { kind: "mkdir"; dir: string }
+  | { kind: "create"; dir: string; template?: import("../api/types").FileTemplate; workspace?: string }
+  | { kind: "mkdir"; dir: string; workspace?: string }
   // Ingest (docs/guarantees/authoring/a-file-is-ingested-from-the-tree.md).
   /** A new document beside the file, owning its bytes — "Make literate". */
   | { kind: "literate"; path: string }
@@ -115,6 +115,8 @@ export interface TreeMenuContext {
   /** Whether this row is a plain text file some document does not already
    * write — the only kind that can be made literate or ingested. */
   plainText?: boolean;
+  templates?: readonly import("../api/types").FileTemplate[];
+  workspace?: string;
 }
 
 /** The rows a verb acts on: the marks when this row is one of them, else
@@ -147,8 +149,12 @@ export function treeMenuItems(
     }
   }
   if (dir) {
-    items.push({ id: "new-file", label: "New file…", action: { kind: "create", dir: path }, group: items.length > 0 });
-    items.push({ id: "new-folder", label: "New folder…", action: { kind: "mkdir", dir: path } });
+    items.push({ id: "new-file", label: "New file…", action: { kind: "create", dir: path, ...(context.workspace ? {workspace: context.workspace} : {}) }, group: items.length > 0 });
+    items.push({ id: "new-folder", label: "New folder…", action: { kind: "mkdir", dir: path, ...(context.workspace ? {workspace: context.workspace} : {}) } });
+    for (const template of context.templates ?? []) {
+      items.push({ id: "template-" + template.id, label: "New " + template.label + "…",
+        action: { kind: "create", dir: path, template, workspace: context.workspace } });
+    }
   }
   if (path !== "") {
     items.push({ id: "rename", label: `Rename…${count}`, action: { kind: "rename", paths: many }, group: true });

@@ -994,7 +994,7 @@ describe("simple background source loading", () => {
       expect(view.state.doc.toString()).toBe(source);
       expect(view.state.readOnly).toBe(true);
       expect(screen.getByRole("button", { name: "peer.txt" })).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "outside.txt" })).toBeNull();
+      expect(screen.getByRole("button", { name: "outside.txt" })).toBeTruthy();
       act(() => view.dispatch({ selection: { anchor: 10, head: 16 } }));
       view.scrollDOM.scrollTop = 125;
       await act(async () => finishRaw({ version: 1, path, content: source, root_path: namespace, workspace_id: workspace }));
@@ -1433,7 +1433,7 @@ describe("simple semantic navigation", () => {
     try {
       await screen.findByRole("button", { name: "other.py" });
       expect(api.file).not.toHaveBeenCalled();
-      const filesStatus = screen.container.querySelector('[aria-label="Files status"]')!;
+      const filesStatus = screen.container.querySelector('[aria-label="Files status"] .pane-status-label')!;
       expect(filesStatus.textContent).toBe("workspace");
       fireEvent.click(screen.getByText("File", { selector: "summary" }));
       fireEvent.click(screen.getByRole("button", { name: "Open Directory" }));
@@ -1442,7 +1442,7 @@ describe("simple semantic navigation", () => {
       expect(api.file).not.toHaveBeenCalled();
       fireEvent.click(picker.getByRole("button", { name: "Open this folder" }));
       expect(EditorView.findFromDOM(await screen.findByLabelText(readme))!.state.doc.toString()).toBe("# Source files");
-      expect(screen.queryByRole("button", { name: "other.py" })).toBeNull();
+      expect(screen.getByRole("button", { name: "other.py" })).toBeTruthy();
       expect(filesStatus.textContent).toBe("src");
       act(() => openLocation("other.py", 1, 2));
       await waitFor(() => expect(screen.container.querySelector('.cm-content[aria-label="other.py"]')).toBeTruthy());
@@ -1458,8 +1458,8 @@ describe("simple semantic navigation", () => {
       vi.mocked(api.files).mockRejectedValueOnce(Error("Connection lost"));
       fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
       const retry = await screen.findByRole("button", { name: "Retry Files refresh" });
-      expect(filesStatus.textContent).toContain("Couldn’t refresh");
-      expect(within(filesStatus.parentElement as HTMLElement).getByRole("button", { name: "a.py" })).toBeTruthy();
+      expect(filesStatus.parentElement?.textContent).toContain("Couldn’t refresh");
+      expect(screen.getByRole("button", { name: "a.py" })).toBeTruthy();
       expect(EditorView.findFromDOM(input)).toBe(editor);
       fireEvent.click(retry);
       await waitFor(() => expect(filesStatus.textContent).toBe("src"));
@@ -2423,6 +2423,34 @@ describe("simple closed saved source", () => {
       expect(original.text).toBe("retained draft");
     }
   });
+});
+it("creates a blank file, folder and project-language starter from a single workspace root", async () => {
+  const workspace = "e".repeat(32);
+  vi.mocked(api.files).mockResolvedValue({root: "Workspace fixture", root_path: "/owned", workspace_id: workspace,
+    file_templates: [{id: "cs-class", label: "C# class", name: "NewClass.cs"}],
+    tree: [{name: "src", path: "src", dir: true, children: [{name: "Existing.cs", path: "src/Existing.cs", dir: false}]}]});
+  vi.mocked(api.fileOp).mockClear();
+  vi.mocked(api.fileOp).mockResolvedValue({op: "create"});
+  const screen = render(createElement(App));
+  try {
+    const root = await screen.findByText("Workspace fixture", {selector: "summary"});
+    expect(root.closest("li")?.querySelector("summary")).toBe(root);
+    const folder = screen.getByText("src", {selector: "summary"});
+    expect(root.parentElement?.contains(folder)).toBe(true);
+    for (const [row, item, name, expected] of [
+      [root, "New file…", "empty.txt", {op: "create", path: "empty.txt", workspace_id: workspace}],
+      [folder, "New folder…", "Models", {op: "mkdir", path: "src/Models", workspace_id: workspace}],
+      [folder, "New C# class…", "Order.cs", {op: "create", path: "src/Order.cs", template: "cs-class", workspace_id: workspace}],
+    ] as const) {
+      fireEvent.contextMenu(row);
+      fireEvent.click(screen.getByRole("menuitem", {name: item}));
+      const input = screen.getByRole("textbox", {name: /New .* in/});
+      fireEvent.change(input, {target: {value: name}});
+      fireEvent.click(screen.getByRole("button", {name: "Create"}));
+      await waitFor(() => expect(api.fileOp).toHaveBeenLastCalledWith(expected));
+      await waitFor(() => expect(screen.queryByRole("button", {name: "Create"})).toBeNull());
+    }
+  } finally { screen.unmount(); vi.mocked(api.fileOp).mockReset(); }
 });
 it("shares file menu and separate status across the tree and file tab", async () => {
   const path = "notes.ts", source = "const note = true;\n";

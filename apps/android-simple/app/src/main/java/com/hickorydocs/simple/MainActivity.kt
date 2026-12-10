@@ -343,10 +343,12 @@ class MainActivity : ComponentActivity() {
             dismissButton = { TextButton(onClick = { directoryPicker = null }) { Text("Cancel") } },
         )
     }
-    if (workspace.fileCommand != null) AlertDialog(onDismissRequest = { workspace.fileCommand = null; workspace.savingAll = false }, title = { Text(workspace.fileCommand ?: "File") }, text = {
-        Column { Text("Enter a path in the connected workspace. Save As requires an unused path.", fontSize = 12.sp)
-            OutlinedTextField(workspace.filePath, { workspace.filePath = it }, label = { Text("Workspace path") }, singleLine = true) }
-    }, confirmButton = { TextButton(onClick = { scope.launch { workspace.performFileCommand() } }) { Text("OK") } }, dismissButton = { TextButton(onClick = { workspace.fileCommand = null; workspace.savingAll = false }) { Text("Cancel") } })
+    if (workspace.fileCommand != null) AlertDialog(onDismissRequest = { workspace.cancelFileCommand() }, title = { Text(workspace.fileCommand ?: "File") }, text = {
+        Column { Text(if (workspace.isCreatingFolderChild) "Enter an unused child name." else "Enter a path in the connected workspace. Save As requires an unused path.", fontSize = 12.sp)
+            OutlinedTextField(workspace.filePath, { workspace.filePath = it }, label = { Text(if (workspace.isCreatingFolderChild) "Name" else "Workspace path") }, singleLine = true)
+            if (workspace.isCreatingFolderChild && workspace.folderCreationError.isNotEmpty()) Text(workspace.folderCreationError, color = MaterialTheme.colorScheme.error)
+        }
+    }, confirmButton = { TextButton(onClick = { scope.launch { workspace.performFileCommand() } }) { Text("OK") } }, dismissButton = { TextButton(onClick = { workspace.cancelFileCommand() }) { Text("Cancel") } })
     workspace.performanceRequest?.let { request ->
         workspace.engine?.let { engine ->
             key(engine, request) {

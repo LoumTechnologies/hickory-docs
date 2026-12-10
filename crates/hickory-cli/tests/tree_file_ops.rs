@@ -121,6 +121,39 @@ async fn every_verb_does_one_thing_on_disk() {
 }
 
 #[tokio::test]
+async fn folder_creation_offers_and_publishes_language_templates_without_overwriting() {
+    let s = start().await;
+    std::fs::write(s.root.join("src/Existing.cs"), "class Existing {}").unwrap();
+    let listing: Value = reqwest::Client::new().get(format!("{}/api/files", s.base))
+        .send().await.unwrap().json().await.unwrap();
+    let templates = listing["file_templates"].as_array().unwrap();
+    assert!(templates.iter().any(|entry| entry["id"] == "cs-class"));
+    assert!(templates.iter().any(|entry| entry["id"] == "cs-interface"));
+    assert!(!templates.iter().any(|entry| entry["id"] == "rust"));
+    let workspace = listing["workspace_id"].as_str().unwrap();
+    let request = json!({"op":"create","path":"src/Order.cs","template":"cs-class","workspace_id":workspace});
+    assert_eq!(op(&s, request.clone()).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("src/Order.cs")).unwrap(), "public class Order\n{\n}\n");
+    assert_ne!(op(&s, request).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("src/Order.cs")).unwrap(), "public class Order\n{\n}\n");
+    assert_ne!(op(&s, json!({"op":"create","path":"src/Wrong.rs","template":"cs-class","workspace_id":workspace})).await.0, 200);
+    assert!(!s.root.join("src/Wrong.rs").exists());
+    assert_ne!(op(&s, json!({"op":"create","path":"missing/Order.cs","template":"cs-class","workspace_id":workspace})).await.0, 200);
+    assert!(!s.root.join("missing").exists());
+    assert_ne!(op(&s, json!({"op":"mkdir","path":"wrong-workspace","workspace_id":"wrong"})).await.0, 200);
+    assert!(!s.root.join("wrong-workspace").exists());
+    assert_eq!(op(&s, json!({"op":"mkdir","path":"src/Models","workspace_id":workspace})).await.0, 200);
+    assert!(s.root.join("src/Models").is_dir());
+    assert_eq!(op(&s, json!({"op":"create","path":"empty.txt","workspace_id":workspace})).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("empty.txt")).unwrap(), "");
+    assert_eq!(op(&s, json!({"op":"create","path":"NewNote.md","workspace_id":workspace})).await.0, 200);
+    let listing: Value = reqwest::Client::new().get(format!("{}/api/files", s.base))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(listing["tree"].as_array().unwrap().iter().any(|entry|
+        entry["path"] == "NewNote.md" && entry["doc_id"].is_string()));
+}
+
+#[tokio::test]
 async fn a_rename_to_an_indented_tree_destination_moves_a_root_file_on_disk() {
     let s = start().await;
     std::fs::write(s.root.join("test53.py"), "print('test')\n").unwrap();

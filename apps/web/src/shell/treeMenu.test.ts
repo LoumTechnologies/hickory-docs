@@ -51,6 +51,17 @@ describe("terminalMenuItems", () => {
 });
 
 describe("treeMenuItems", () => {
+  it("offers the same project templates at the root and nested folders, never on a file", () => {
+    const template = {id: "cs-class", label: "C# class", name: "NewClass.cs"};
+    const context = {templates: [template], workspace: "workspace"};
+    for (const path of ["", "src"]) {
+      const items = treeMenuItems(POSIX, path, true, context);
+      expect(items.find(item => item.id === "new-file")?.action).toEqual({kind: "create", dir: path, workspace: "workspace"});
+      expect(items.find(item => item.id === "new-folder")?.action).toEqual({kind: "mkdir", dir: path, workspace: "workspace"});
+      expect(items.find(item => item.id === "template-cs-class")?.action).toEqual({kind: "create", dir: path, template, workspace: "workspace"});
+    }
+    expect(treeMenuItems(POSIX, "src/Existing.cs", false, context).some(item => item.id === "template-cs-class")).toBe(false);
+  });
   it("offers the three copies, the file manager, and the default program for a file", () => {
     const items = treeMenuItems(POSIX, "src/main.rs", false);
     expect(items.map((i) => i.id)).toEqual([

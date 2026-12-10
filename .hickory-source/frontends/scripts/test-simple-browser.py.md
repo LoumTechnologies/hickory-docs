@@ -391,7 +391,7 @@ def early_source_acceptance(driver, folder):
             assert reply["status"] == 200, reply
         eventually(lambda: state()["readonly"], False)
         after = state()
-        assert after["siblingVisible"] and not after["outsidePresent"], after
+        assert after["siblingVisible"] and after["outsidePresent"], after
         assert driver.act("editor-is-retained", path=path)
         assert driver.act("editor-position", path=path) == before
         driver.act("source-text-type", path=path, text="draft ")
@@ -410,7 +410,7 @@ def delayed_capabilities_acceptance(driver, folder):
             return result["siblingVisible"] and result["readonly"] == readonly
         eventually(authority_ready, True)
         state = startup_state()
-        assert state["siblingVisible"] and not state["outsidePresent"] and state["readonly"] == readonly, state
+        assert state["siblingVisible"] and state["outsidePresent"] and state["readonly"] == readonly, state
         assert sorted(state["tabs"]) == sorted(["Files", Path(path).name]), state
         driver.act("remember-editor", path=path)
         return state

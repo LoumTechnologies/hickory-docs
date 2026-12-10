@@ -334,7 +334,12 @@ struct NativeProjectMembership: Decodable {
     }
 }
 
-struct FileTree: Decodable { var root: String; var root_path: String? = nil; var workspace_id: String? = nil; var tree: [FileNode] }
+struct FolderFileTemplate: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let name: String
+}
+struct FileTree: Decodable { var root: String; var root_path: String? = nil; var workspace_id: String? = nil; var tree: [FileNode]; var file_templates: [FolderFileTemplate]? = nil }
 struct NativeStartupSource: Decodable {
     var version: Int
     var path: String

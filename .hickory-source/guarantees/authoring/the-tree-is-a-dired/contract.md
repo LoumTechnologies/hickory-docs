@@ -55,6 +55,8 @@ export interface FileOpRequest {
   path: string;
   /** rename: the new name; move/copy: the destination directory. */
   to?: string;
+  template?: string;
+  workspace_id?: string;
 }
 </storycode:copy>
 
@@ -202,8 +204,8 @@ export type DiredIntent =
   | { kind: "rename"; paths: string[] }
   | { kind: "copy"; paths: string[] }
   | { kind: "move"; paths: string[] }
-  | { kind: "mkdir"; dir: string }
-  | { kind: "create"; dir: string };
+  | { kind: "mkdir"; dir: string; workspace?: string }
+  | { kind: "create"; dir: string; template?: import("../api/types").FileTemplate; workspace?: string };
 
 </storycode:copy>
 <a id="f-fabcac2ae554-DiredKey"></a>
@@ -371,8 +373,8 @@ export function runFileMenuItem(item: TreeMenuItem, dired: Dired, notice: (text:
     case "move":
     case "delete": dired.run({ kind: action.kind, paths: action.paths }); return true;
     case "copy-to": dired.run({ kind: "copy", paths: action.paths }); return true;
-    case "create":
-    case "mkdir": dired.run({ kind: action.kind, dir: action.dir }); return true;
+    case "create": dired.run(action); return true;
+    case "mkdir": dired.run(action); return true;
     default: return false;
   }
 }
@@ -604,10 +606,12 @@ export function useDired(onNotice: (text: string | null) => void): Dired {
             id: crypto.randomUUID(),
             label: `New ${what} in ${intent.dir || "the folder"}`,
             verb: "Create",
-            initial: "",
+            initial: intent.kind === "create" ? intent.template?.name ?? "" : "",
             run: async (value) => {
-              const path = intent.dir ? `${intent.dir}/${value ?? ""}` : (value ?? "");
-              await api.fileOp({ op: intent.kind, path });
+              if (!value?.trim() || value === "." || value === ".." || /[/\\]/.test(value)) throw Error("Enter a single file or folder name.");
+              const path = intent.dir ? `${intent.dir}/${value}` : value;
+              await api.fileOp({ op: intent.kind, path, ...(intent.workspace ? {workspace_id: intent.workspace} : {}),
+                ...(intent.kind === "create" && intent.template ? {template: intent.template.id} : {}) });
             },
           });
           return;
@@ -758,6 +762,10 @@ pub struct FileOp {
     /// destination directory.
     #[serde(default)]
     pub to: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 </storycode:copy>
@@ -910,6 +918,15 @@ destination because the original address survives. Alias and vacancy checks are
 repeated while holding the lease. If the workspace changes during an effect,
 the result is reported as unconfirmed.
 
+Folder creation uses the same namespace operation. The Files listing derives
+the available starter catalog from visible source extensions, not from a single
+guessed project type. A selected template sends its stable identifier and target
+name; the engine validates the extension and, for named declarations, substitutes
+the file stem. A workspace-bound creation refuses a missing parent rather than
+silently resurrecting a removed directory. A blank file keeps the older exclusive
+create operation; a populated starter is staged and published without clobbering
+an existing file.
+
 Copies are staged beside the destination so a refused child leaves no visible
 partial copy. The macOS and Linux engines use exclusive rename, including the
 last publication step for a copy. Other engines retain the vacancy check under
@@ -935,12 +952,77 @@ fn publish_namespace(
     result
 }
 
+/// Small, dependency-free source starters. The engine owns both the menu
+/// descriptions and the emitted bytes so every frontend offers the same choices.
+const FILE_TEMPLATES: &[(&str, &str, &str, &str)] = &[
+    ("cs-class", "C# class", "NewClass.cs", "public class NewClass\n{\n}\n"),
+    ("cs-interface", "C# interface", "INewInterface.cs", "public interface INewInterface\n{\n}\n"),
+    ("rust", "Rust module", "module.rs", "pub fn run() {\n}\n"),
+    ("python", "Python module", "module.py", "def main():\n    pass\n\n\nif __name__ == \"__main__\":\n    main()\n"),
+    ("typescript", "TypeScript module", "module.ts", "export function run(): void {\n}\n"),
+    ("javascript", "JavaScript module", "module.js", "export function run() {\n}\n"),
+    ("java", "Java class", "NewClass.java", "public class NewClass {\n}\n"),
+    ("kotlin", "Kotlin file", "Main.kt", "fun main() {\n}\n"),
+    ("swift", "Swift file", "Module.swift", "import Foundation\n"),
+    ("go", "Go file", "main.go", "package main\n\nfunc main() {\n}\n"),
+    ("cpp", "C++ source", "main.cpp", "int main() {\n    return 0;\n}\n"),
+    ("c", "C source", "main.c", "int main(void) {\n    return 0;\n}\n"),
+    ("ruby", "Ruby file", "main.rb", "# frozen_string_literal: true\n"),
+    ("php", "PHP file", "main.php", "<?php\n"),
+    ("lua", "Lua file", "main.lua", "-- Module\n"),
+    ("fsharp", "F# module", "Module.fs", "module Module\n"),
+    ("shell", "Shell script", "script.sh", "#!/bin/sh\n"),
+    ("html", "HTML page", "index.html", "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>New page</title>\n</head>\n<body>\n</body>\n</html>\n"),
+    ("css", "CSS stylesheet", "style.css", "/* Styles */\n"),
+    ("sql", "SQL script", "query.sql", "-- Query\n"),
+    ("markdown", "Markdown document", "document.md", "# New document\n"),
+    ("json", "JSON file", "data.json", "{}\n"),
+];
+pub(super) fn file_templates(extensions: &std::collections::BTreeSet<String>) -> Vec<Value> {
+    FILE_TEMPLATES.iter().filter_map(|(id, label, name, _)| {
+        let extension = name.rsplit_once('.')?.1;
+        let present = extensions.contains(extension) || match *id {
+            "typescript" => extensions.contains("tsx"),
+            "javascript" => extensions.contains("jsx") || extensions.contains("mjs"),
+            "cpp" => ["cc", "cxx", "hpp"].iter().any(|ext| extensions.contains(*ext)),
+            "fsharp" => extensions.contains("fsx"),
+            "shell" => extensions.contains("bash"),
+            _ => false,
+        };
+        present.then(|| json!({"id":id,"label":label,"name":name}))
+    }).collect()
+}
+
+fn template_source(id: Option<&str>, path: &Path) -> ApiResult<String> {
+    let Some(id) = id else { return Ok(String::new()) };
+    let (_, _, name, source) = FILE_TEMPLATES.iter().find(|entry| entry.0 == id)
+        .ok_or_else(|| ApiError::bad_request("Unknown file template. Refresh Files and choose again."))?;
+    if Path::new(name).extension() != path.extension() {
+        return Err(ApiError::bad_request("The file name must use the template's extension."));
+    }
+    if matches!(id, "cs-class" | "cs-interface" | "java" | "fsharp") {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.is_empty() || !stem.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(ApiError::bad_request("Choose a file name that is a valid identifier."));
+        }
+        let original = Path::new(name).file_stem().unwrap().to_str().unwrap();
+        return Ok(source.replace(original, stem));
+    }
+    Ok((*source).to_string())
+}
+
 /// `POST /api/files/op` — one dired verb.
 pub async fn file_op(
     State(state): State<LocalState>,
     Json(body): Json<FileOp>,
 ) -> ApiResult<Json<Value>> {
     let root = state.index.root().to_path_buf();
+    if let Some(expected) = &body.workspace_id {
+        if !state.folder_open || state.resource_root.check(&root).map_err(ApiError::conflict)? != expected.as_str() {
+            return Err(ApiError::conflict("Workspace changed. Open the folder menu again."));
+        }
+    }
     let source = resolve(&root, &body.path)?;
     let op = body.op.as_str();
     let needs_source = matches!(op, "rename" | "move" | "copy" | "delete");
@@ -1026,28 +1108,41 @@ pub async fn file_op(
         })?,
         "mkdir" => publish_namespace(&state, &root, &[&source], || {
             vacant(&source, &body.path)?;
-            std::fs::create_dir_all(&source).map_err(|e| {
-                ApiError::unprocessable(format!("could not create the folder: {e}"))
-            })?;
+            let created = if body.workspace_id.is_some() { std::fs::create_dir(&source) }
+                else { std::fs::create_dir_all(&source) };
+            created.map_err(|e| ApiError::unprocessable(format!("could not create the folder: {e}")))?;
             Ok(json!({ "op": "mkdir", "path": body.path }))
         })?,
         "create" => {
-            if body.path.ends_with(".md") {
+            // Legacy unbound document creation still belongs to the room
+            // creator. A folder-menu request names the current workspace and
+            // publishes an empty source; normal file-tree discovery admits it.
+            if body.path.ends_with(".md") && body.workspace_id.is_none() {
                 return Err(ApiError::bad_request(
                     "a `.md` file is a document — File → New Document makes one, with a room to edit it in",
                 ));
             }
+            let content = template_source(body.template.as_deref(), &source)?;
             publish_namespace(&state, &root, &[&source], || {
                 vacant(&source, &body.path)?;
-                if let Some(parent) = source.parent() {
+                if let Some(parent) = source.parent().filter(|_| body.workspace_id.is_none()) {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         ApiError::unprocessable(format!("could not create the folder: {e}"))
                     })?;
                 }
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&source)
+                if body.template.is_none() {
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(&source)
+                        .map_err(|e| ApiError::unprocessable(format!("could not create the file: {e}")))?;
+                    return Ok(json!({ "op": "create", "path": body.path }));
+                }
+                // Stage the complete starter before publishing it; a competing
+                // destination must never be overwritten, even during a race.
+                let parent = source.parent().ok_or_else(|| ApiError::bad_request("Missing parent folder"))?;
+                let staged = tempfile::NamedTempFile::new_in(parent)
+                    .map_err(|e| ApiError::unprocessable(format!("could not stage the file: {e}")))?;
+                std::fs::write(staged.path(), content.as_bytes())
+                    .map_err(|e| ApiError::unprocessable(format!("could not write the starter: {e}")))?;
+                staged.persist_noclobber(&source)
                     .map_err(|e| ApiError::unprocessable(format!("could not create the file: {e}")))?;
                 Ok(json!({ "op": "create", "path": body.path }))
             })?
@@ -1227,6 +1322,39 @@ async fn every_verb_does_one_thing_on_disk() {
 ### `a_rename_to_an_indented_tree_destination_moves_a_root_file_on_disk`
 
 <storycode:copy id="f-a981752cc448-a_rename_to_an_indented_tree_destination_moves_a_root_file_on_disk">
+#[tokio::test]
+async fn folder_creation_offers_and_publishes_language_templates_without_overwriting() {
+    let s = start().await;
+    std::fs::write(s.root.join("src/Existing.cs"), "class Existing {}").unwrap();
+    let listing: Value = reqwest::Client::new().get(format!("{}/api/files", s.base))
+        .send().await.unwrap().json().await.unwrap();
+    let templates = listing["file_templates"].as_array().unwrap();
+    assert!(templates.iter().any(|entry| entry["id"] == "cs-class"));
+    assert!(templates.iter().any(|entry| entry["id"] == "cs-interface"));
+    assert!(!templates.iter().any(|entry| entry["id"] == "rust"));
+    let workspace = listing["workspace_id"].as_str().unwrap();
+    let request = json!({"op":"create","path":"src/Order.cs","template":"cs-class","workspace_id":workspace});
+    assert_eq!(op(&s, request.clone()).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("src/Order.cs")).unwrap(), "public class Order\n{\n}\n");
+    assert_ne!(op(&s, request).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("src/Order.cs")).unwrap(), "public class Order\n{\n}\n");
+    assert_ne!(op(&s, json!({"op":"create","path":"src/Wrong.rs","template":"cs-class","workspace_id":workspace})).await.0, 200);
+    assert!(!s.root.join("src/Wrong.rs").exists());
+    assert_ne!(op(&s, json!({"op":"create","path":"missing/Order.cs","template":"cs-class","workspace_id":workspace})).await.0, 200);
+    assert!(!s.root.join("missing").exists());
+    assert_ne!(op(&s, json!({"op":"mkdir","path":"wrong-workspace","workspace_id":"wrong"})).await.0, 200);
+    assert!(!s.root.join("wrong-workspace").exists());
+    assert_eq!(op(&s, json!({"op":"mkdir","path":"src/Models","workspace_id":workspace})).await.0, 200);
+    assert!(s.root.join("src/Models").is_dir());
+    assert_eq!(op(&s, json!({"op":"create","path":"empty.txt","workspace_id":workspace})).await.0, 200);
+    assert_eq!(std::fs::read_to_string(s.root.join("empty.txt")).unwrap(), "");
+    assert_eq!(op(&s, json!({"op":"create","path":"NewNote.md","workspace_id":workspace})).await.0, 200);
+    let listing: Value = reqwest::Client::new().get(format!("{}/api/files", s.base))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(listing["tree"].as_array().unwrap().iter().any(|entry|
+        entry["path"] == "NewNote.md" && entry["doc_id"].is_string()));
+}
+
 #[tokio::test]
 async fn a_rename_to_an_indented_tree_destination_moves_a_root_file_on_disk() {
     let s = start().await;

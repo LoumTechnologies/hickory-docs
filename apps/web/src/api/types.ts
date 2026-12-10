@@ -261,7 +261,10 @@ export interface FileNode {
   diverged?: string;
 }
 
+export interface FileTemplate { id: string; label: string; name: string; }
+
 export interface FilesResponse {
+  file_templates?: FileTemplate[];
   /** False for a single-file window; its parent is only an execution base. */
   folder_open?: boolean;
   root: string;

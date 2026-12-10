@@ -20,6 +20,17 @@ Pin or unpin the active tab from the pane menu. On mobile and desktop, the
 pinned headers stay visible while the other headers scroll. The pinned
 region truncates long labels to leave space for the scrolling region.
 
+## Create children of the workspace tree
+
+Files displays the open workspace as one named root, with nested directories
+beneath it. The directory associated with the current view may be revealed
+without replacing the root. Right-click a folder (long-press on a touch screen),
+including the root, to create an empty file or folder. Offer the engine's source
+starter choices for the languages observed in that workspace; a mixed-language
+workspace offers choices for each observed language. The name is confirmed
+before creating a child, and an existing destination is never overwritten.
+Refresh the listing after a confirmed creation without replacing open editors.
+
 ## IDE parity required by the maintainer
 
 In the browser, **Run** beside a saved or Markdown-authored F# script starts

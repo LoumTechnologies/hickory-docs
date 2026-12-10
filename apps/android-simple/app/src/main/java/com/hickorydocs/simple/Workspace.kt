@@ -1531,16 +1531,50 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     }
     var savingAll = false
     var fileCommand by mutableStateOf<String?>(null)
+    private data class FolderCreation(val epoch: UUID, val workspace: String, val folder: String, val directory: Boolean, val template: FolderFileTemplate?)
+    private var folderCreation: FolderCreation? = null
+    val isCreatingFolderChild: Boolean get() = folderCreation != null
+    var folderCreationError by mutableStateOf("")
+    fun cancelFileCommand() { folderCreation = null; folderCreationError = ""; fileCommand = null; savingAll = false }
+    fun requestFolderCreation(folder: String, directory: Boolean = false, template: FolderFileTemplate? = null) {
+        val identity = engine?.sourceWorkspaceID ?: return
+        if (windowConnectionLost || folder.isNotEmpty() && findFileNode(folder, rootFiles)?.dir != true) return
+        chooseFileCommand((if (directory) "New folder" else "New " + (template?.label ?: "file")) + " in " + folder.ifEmpty { filesRoot })
+        folderCreation = FolderCreation(generation, identity, folder, directory, template)
+        filePath = template?.name.orEmpty()
+    }
     var filePath by mutableStateOf("")
     fun newTab() {
         val path = "Untitled-" + UUID.randomUUID()
         buffers[path] = DocumentBuffer(FileNode("Untitled ${buffers.values.count { it.isUntitledDraft } + 1}", path, false, emptyList(), null, null), FileText("", ""),untitledDraft=true); show(sourceTab(path))
     }
-    fun chooseFileCommand(command: String) { filePath = ""; fileCommand = command }
+    fun chooseFileCommand(command: String) { folderCreation = null; folderCreationError = ""; filePath = ""; fileCommand = command }
     suspend fun performFileCommand() {
         val command = fileCommand ?: return
         val server = engine ?: run { status = "Connect to a workspace server first."; return }
-        val path = filePath; val source = currentBuffer; val sourceTab=active;fileCommand = null
+        val path = filePath
+        val creation = folderCreation
+        if (creation != null) {
+            if (generation != creation.epoch || server.sourceWorkspaceID != creation.workspace || windowConnectionLost ||
+                creation.folder.isNotEmpty() && findFileNode(creation.folder, rootFiles)?.dir != true) {
+                folderCreation = null; fileCommand = null; status = "The workspace folder changed. Open its menu again."; return
+            }
+            if (path.isBlank() || path == "." || path == ".." || '/' in path || '\\' in path) {
+                folderCreationError = "Enter a single file or folder name."; return
+            }
+            val destination = if (creation.folder.isEmpty()) path else creation.folder + "/" + path
+            val body = JSONObject().put("op", if (creation.directory) "mkdir" else "create")
+                .put("path", destination).put("workspace_id", creation.workspace)
+            creation.template?.let { body.put("template", it.id) }
+            folderCreation = null; fileCommand = null
+            try {
+                server.request("POST", "/api/files/op", body)
+                if (generation == creation.epoch) refresh()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { if (generation == creation.epoch) status = failure.message.orEmpty() }
+            return
+        }
+        val source = currentBuffer; val sourceTab=active;fileCommand = null
         if (command == "Save As") {
             if (source == null || source.saving || path.isEmpty()) return
             if (path == source.file.path) {
