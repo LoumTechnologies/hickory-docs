@@ -10,6 +10,25 @@ limit. Snippets have no shell or CPython execution fallback. Hosted process
 lifetime, frame size and tool requests are independently bounded by Hickory.
 Output beyond 64 KiB is refused rather than silently treated as complete.
 
+A successful tool response must not end a hosted agent turn merely because its
+output exceeds a delivery budget. Workspace text reads return at most 2,000
+lines and 50 KiB of rendered text per page, with the exact delivered source
+span and revision. A continuation pinned to an old revision refuses if the
+file changes. A single over-budget line is explicitly refused, not represented
+as a complete line. The existing maximum readable file size still applies.
+Other oversized tool results retain their exact JSON in the session record
+and offer turn-local, UTF-8 byte pages through `tool_result_page`. The original
+operation and its success/failure remain recorded; fetching more output neither
+repeats the operation nor grants new capabilities. An oversized protocol
+response that cannot be delivered instead returns a bounded same-request
+refusal. The hard transport, cancellation and execution budgets remain in force.
+
+Implementation and focused witnesses: [file pages and read receipts](../../../mechanisms/crates/hickory-agent/src/tools/read_file.rs.md),
+[host result retention and frame fallback](../../../mechanisms/crates/hickory-cli/src/python_agent.rs.md),
+[post-review dispatch](../../verification/predictions-precede-managed-observation/implementation/crates/hickory-cli/src/python_agent/host.rs.md),
+[real hosted-worker regression witness](../../../mechanisms/crates/hickory-cli/tests/serve_python_agent.rs.md).
+These links identify the implementation; they are not evidence of a passing run.
+
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
 

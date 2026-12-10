@@ -210,8 +210,11 @@ class Agent:
                         result = {'ok': False, 'tool': name, 'error': str(exc)[:8192]}
                     else:
                         ok = not (isinstance(receipt, dict) and receipt.get('isError') is True)
-                        encoded = json.dumps(receipt)
-                        if len(encoded) > 65_536:
+                        # Hosted results already have a byte budget and explicit
+                        # continuation. Count UTF-8, not Python's ASCII escapes,
+                        # so an ordinary Unicode page is not truncated again.
+                        encoded = json.dumps(receipt, ensure_ascii=False, separators=(',', ':'))
+                        if len(encoded.encode()) > 65_536:
                             result = {'ok': ok, 'tool': name, 'kind': 'tool_result_truncated',
                                       'preview': encoded[:2048],
                                       'next': 'For details, use a narrower read or select a small part of its receipt in Monty. '

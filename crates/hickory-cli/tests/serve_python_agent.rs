@@ -374,6 +374,41 @@ async fn python_history_search_reads_exact_branch_bound_receipts() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
 
+// A fixture model reads a file whose former hashline response exceeded the
+// transport limit, then retrieves an oversized directory result without
+// invoking the directory read again. The real worker must reach completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_tool_results_do_not_end_the_python_turn() {
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    let text: String = (1..=8555).map(|i| format!("line {i:05}: {}\n", "x".repeat(60))).collect();
+    std::fs::write(app.root.join("large.txt"), text).unwrap();
+    let directory = app.root.join("many");
+    std::fs::create_dir(&directory).unwrap();
+    for i in 0..350 {
+        std::fs::write(directory.join(format!("{i:04}-{}.txt", "x".repeat(200))), "").unwrap();
+    }
+    let model = Model::new([
+        json!({"tool":"read_file","arguments":{"path":"large.txt","base":"workspace"}}),
+        json!({"tool":"read_file","arguments":{"path":"large.txt","base":"workspace","from":2,"revision":"old"}}),
+        json!({"python":"r = tool('read_file', {'path':'many','base':'workspace'})\np = tool('tool_result_page', {'result_id':r['result_id'], 'offset':r['next_offset']})\nprint('PAGED', r['original_is_error'], p['offset'], len(p['chunk']))"}),
+        json!({"done":"Read the bounded results."}),
+    ]);
+    app.state.agent.set_llm_override(model.clone());
+    let id = app.send("/plan Read the large workspace data", None).await;
+    let turn = app.wait(&id).await;
+    assert_eq!(turn["status"], "ok", "{turn}");
+    let requests = model.requests.lock().unwrap();
+    let observed: String = requests.iter().flatten().map(|m| m.content.as_str()).collect();
+    assert!(observed.contains("Page limited; continue with from="));
+    assert!(observed.contains("File revision changed for"));
+    assert!(observed.contains("PAGED False 8192 8192"), "Retained page must reach the real worker");
+    let session = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
+    assert!(session.contains("python-retained-tool-result"));
+    assert!(!session.contains("python-runtime-failure"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn planning_returns_prose_and_refuses_hidden_mutation_tools() {
     let Some(python) = python() else { return };

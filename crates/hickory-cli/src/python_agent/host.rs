@@ -696,6 +696,14 @@ impl Host<'_> {
                 Ok(json!({}))
             }
             "tool" => {
+                if params["name"] == RESULT_PAGE_TOOL {
+                    self.tools += 1;
+                    ensure!(self.tools <= self.config.max_turns * 64, "Tool budget exhausted");
+                    let args = &params["arguments"];
+                    let id = args["result_id"].as_str().context("Missing result_id")?;
+                    let offset = usize::try_from(args["offset"].as_u64().context("Missing nonnegative offset")?)?;
+                    return self.retained_results.page(id, offset);
+                }
                 let name = params["name"].as_str().unwrap_or("unknown").to_string();
                 (self.on_event)(AgentEvent::ToolStarted {
                     name: name.clone(),
@@ -725,6 +733,25 @@ impl Host<'_> {
                             "result":result.as_ref().ok(), "error":result.as_ref().err().map(|e| format!("{e:#}"))
                         }),
                     )?;
+                }
+                if let Ok(value) = &result {
+                    let encoded = value.to_string();
+                    if encoded.len() > TOOL_RESULT_BUDGET {
+                        let id = hick_context_store::fresh_id();
+                        let is_error = value["isError"] == true;
+                        self.retained_results.retain(&id, &encoded, is_error)?;
+                        metadata(&self.session, "python-retained-tool-result", &json!({"result_id":id,"name":name,"total_bytes":encoded.len(),"original_is_error":is_error}))?;
+                        let mut page = self.retained_results.page(&id, 0)?;
+                        page["isError"] = json!(is_error);
+                        if let Some(receipt) = value.get("structuredContent") {
+                            if receipt.to_string().len() <= RESULT_PAGE_BYTES {
+                                page["structuredContent"] = receipt.clone();
+                            }
+                        }
+                        page["kind"] = json!("tool_result_paginated");
+                        page["next"] = json!("Use tool_result_page with result_id and next_offset to retrieve more exact JSON. The original tool already ran; do not rerun it to obtain output.");
+                        result = Ok(page);
+                    }
                 }
                 (self.on_event)(AgentEvent::ToolFinished {
                     name,

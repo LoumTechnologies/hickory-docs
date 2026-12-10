@@ -15,6 +15,11 @@ Related contracts: [Host context observations are immutable and changes are sour
 
 Confined Python process supervisor and capability boundary. Python owns agent policy.
 
+Keep the hard frame limit for transport integrity, not for choosing how much
+output an agent should see. A retained result is an opaque, turn-local handle
+to exact JSON held by the host, not a path the worker can choose or a new
+permission to run a tool. Page retrieval never repeats the original operation.
+
 <storycode:copy id="f-609d98dd1fad-MAX_FRAME">
 //! Confined Python process supervisor and capability boundary. Python owns agent policy.
 use std::path::{Path, PathBuf};
@@ -34,6 +39,105 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::mcp::Server;
 const MAX_FRAME: usize = 1_048_576;
+const TOOL_RESULT_BUDGET: usize = 60 * 1024;
+const RESULT_PAGE_BYTES: usize = 8 * 1024;
+const RESULT_PAGE_TOOL: &str = "tool_result_page";
+
+#[derive(Default)]
+struct RetainedToolResults {
+    entries: std::collections::BTreeMap<String, (std::fs::File, usize, bool)>,
+}
+
+impl RetainedToolResults {
+    fn retain(&mut self, id: &str, encoded: &str, is_error: bool) -> Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(encoded.as_bytes())?;
+        self.entries.insert(id.to_owned(), (file, encoded.len(), is_error));
+        Ok(())
+    }
+
+    fn page(&mut self, id: &str, offset: usize) -> Result<Value> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (file, total, original_error) = self.entries.get_mut(id)
+            .context("Unknown retained result in this turn")?;
+        ensure!(offset < *total, "Offset is outside the retained result");
+        file.seek(SeekFrom::Start(offset as u64))?;
+        let mut bytes = vec![0; RESULT_PAGE_BYTES.min(*total - offset)];
+        file.read_exact(&mut bytes)?;
+        // End on a UTF-8 boundary. An arbitrary offset in a continuation byte
+        // is an invalid request, not a reason to silently discard content.
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()])?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let end = offset + text.len();
+        Ok(json!({"isError":false,"result_id":id,"offset":offset,"total_bytes":total,
+            "next_offset":(end < *total).then_some(end),"original_is_error":original_error,
+            "chunk":text}))
+    }
+}
+
+fn result_page_schema() -> Value {
+    json!({"name":RESULT_PAGE_TOOL,"description":"Retrieve the next UTF-8 byte page of a retained tool result's exact JSON in this turn. Follow next_offset; never rerun a side-effecting tool just to see its result.",
+        "inputSchema":{"type":"object","properties":{"result_id":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["result_id","offset"]}})
+}
+
+// The final serialized size includes the envelope and JSON escaping. Keep
+// request ordering intact even when a non-tool protocol result is too large.
+fn bounded_rpc_response(sequence: u64, method: &str, response: Value) -> String {
+    let output = format!("{response}\n");
+    if output.len() <= MAX_FRAME {
+        return output;
+    }
+    let message = "Response exceeds the transport budget; request a smaller page or narrower range. If an operation ran, inspect its retained result before retrying.";
+    let error = if method.starts_with("context.") {
+        json!(hick_context_store::host::protocol_error(&anyhow::anyhow!(message)))
+    } else {
+        json!(message)
+    };
+    format!("{}\n", json!({"id":sequence,"error":error}))
+}
+
+#[cfg(test)]
+mod result_budget_tests {
+    use super::*;
+
+    #[test]
+    fn retained_result_pages_reassemble_exact_json_without_reexecution() {
+        let original = json!({"isError":false,"structuredContent":{"receipt":"accepted"},"content":"é🙂\n".repeat(300_000)}).to_string();
+        let mut retained = RetainedToolResults::default();
+        retained.retain("result", &original, false).unwrap();
+        assert!(retained.page("other-turn", 0).is_err());
+        let mut output = String::new();
+        let mut offset = 0;
+        loop {
+            let page = retained.page("result", offset).unwrap();
+            assert!(page.to_string().len() < TOOL_RESULT_BUDGET);
+            output.push_str(page["chunk"].as_str().unwrap());
+            match page["next_offset"].as_u64() {
+                Some(next) => offset = next as usize,
+                None => break,
+            }
+        }
+        assert_eq!(output, original);
+    }
+
+    #[test]
+    fn oversize_rpc_response_is_a_same_request_refusal() {
+        let response = json!({"id":7,"result":"\u{0000}".repeat(MAX_FRAME)});
+        let output = bounded_rpc_response(7, "tool", response);
+        assert!(output.len() < MAX_FRAME);
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["id"], 7);
+        assert!(result["error"].is_string());
+        let next = bounded_rpc_response(8, "tool", json!({"id":8,"result":"ok"}));
+        assert_eq!(serde_json::from_str::<Value>(&next).unwrap()["result"], "ok");
+    }
+}
 </storycode:copy>
 <a id="f-609d98dd1fad-Config"></a>
 ### `Config`
@@ -591,6 +695,7 @@ struct Host<'a> {
     private_failure: Option<PrivateFailure>,
     require_private_verification: bool,
     context_store: hick_context_store::host::Service,
+    retained_results: RetainedToolResults,
     deliveries:
         std::collections::BTreeMap<String, (String, Option<std::result::Result<Value, String>>)>,
     active_delivery: Option<Value>,
@@ -913,6 +1018,7 @@ pub async fn run_conversation(
             tool["name"].as_str().is_some_and(planning_tool)
         });
     }
+    catalogue["tools"].as_array_mut().unwrap().push(result_page_schema());
     let external_tools = if private.is_none() && !read_only {
         let (tools, schemas, issues) = crate::serve::python_agent::ExternalTools::load(&config.root).await;
         catalogue["tools"].as_array_mut().unwrap().extend(schemas);
@@ -1083,6 +1189,7 @@ pub async fn run_conversation(
         private_failure: None,
         require_private_verification: conversation.require_private_verification,
         context_store,
+        retained_results: Default::default(),
         deliveries: Default::default(),
         active_delivery: None,
         session: session.clone(),
@@ -1163,11 +1270,7 @@ pub async fn run_conversation(
                 }
             };
             initial.check()?;
-            let output = format!("{response}\n");
-            ensure!(
-                output.len() <= MAX_FRAME,
-                "Tool response exceeds frame budget; inspect session"
-            );
+            let output = bounded_rpc_response(sequence, method, response);
             stdin.write_all(output.as_bytes()).await?;
             stdin.flush().await?;
         }

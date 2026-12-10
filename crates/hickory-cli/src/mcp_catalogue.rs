@@ -64,7 +64,9 @@ pub(super) fn tool_catalogue() -> Value {
                      workspace root when there is no document. They must stay \
                      in the workspace. A directory lists its entries. The read is \
                      recorded in the session as context: which file, at which hash and commit, \
-                     which lines were in front of the agent when it later wrote.",
+                     which lines were in front of the agent when it later wrote. Text reads are paginated \
+                     to at most 2000 lines and 50 KiB of rendered text. Follow the continuation \
+                     with from, to and revision to read the next page without mixing revisions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -72,7 +74,8 @@ pub(super) fn tool_catalogue() -> Value {
                         "path": { "type": "string", "description": "File or directory path interpreted using base." },
                         "base": { "type": "string", "enum": ["document", "workspace"], "description": "Use workspace for repository-root paths, regardless of the selected document." },
                         "from": { "type": "integer", "description": "First line (1-based)." },
-                        "to": { "type": "integer", "description": "Last line (1-based, inclusive)." }
+                        "to": { "type": "integer", "description": "Last requested line (1-based, inclusive; may span multiple pages)." },
+                        "revision": { "type": "string", "description": "SHA-256 from the preceding page; refuse if the file has changed." }
                     },
                     "required": ["path"]
                 }

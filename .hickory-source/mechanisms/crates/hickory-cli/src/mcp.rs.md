@@ -614,6 +614,16 @@ impl Server {
                 tool_args.push((key.to_string(), v.to_string()));
             }
         }
+        // A continuation must reach the actual file reader; dropping revision
+        // here would silently turn a pinned page into an unpinned read.
+        if name == "read_file" {
+            for key in ["base", "revision"] {
+                if let Some(value) = args.get(key) {
+                    let value = value.as_str().ok_or_else(|| format!("{key} must be a string"))?;
+                    tool_args.push((key.to_string(), value.to_string()));
+                }
+            }
+        }
         if let Some(n) = args.get("occurrence").and_then(Value::as_u64) {
             tool_args.push(("occurrence".into(), n.to_string()));
         }

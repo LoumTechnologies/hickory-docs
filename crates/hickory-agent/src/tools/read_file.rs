@@ -3,6 +3,8 @@ use super::*;
 pub fn read_file(root: &Path, base: &Path, inv: &ToolInvocation) -> ToolOutcome {
     const NAME: &str = "read_file";
     const MAX_BYTES: usize = 1 << 20;
+    const MAX_PAGE_BYTES: usize = 50 * 1024;
+    const MAX_PAGE_LINES: usize = 2000;
     let Some(rel) = inv.arg("path") else {
         return ToolOutcome::err(
             NAME,
@@ -87,6 +89,10 @@ pub fn read_file(root: &Path, base: &Path, inv: &ToolInvocation) -> ToolOutcome 
             format!("'{rel}' is not UTF-8 text; a cell can process it, read_file cannot show it"),
         );
     };
+    let revision = sha256_hex(&bytes);
+    if inv.arg("revision").is_some_and(|expected| expected != revision) {
+        return ToolOutcome::err(NAME, format!("File revision changed for '{rel}'; restart the read at the current revision"));
+    }
     let index = LineIndex::new(&text);
     let total = index.lines.len();
     let parse_line = |key: &str, default: usize| -> Result<usize, String> {
@@ -114,7 +120,25 @@ pub fn read_file(root: &Path, base: &Path, inv: &ToolInvocation) -> ToolOutcome 
     if last < first {
         return ToolOutcome::err(NAME, format!("to={last} is before from={first}"));
     }
-    let shown = index.render_range(first - 1, last - 1);
+    let requested_last = last;
+    let mut shown = String::new();
+    let mut serialized_bytes = 0;
+    let mut last = first - 1;
+    for i in first..=requested_last.min(first.saturating_add(MAX_PAGE_LINES - 1)) {
+        let line = index.render_range(i - 1, i - 1);
+        // Escaping quotes, control characters and backslashes can expand a
+        // page on the wire. Limit the escaped text before issuing its receipt.
+        let wire_bytes = serde_json::to_string(&line).expect("string serializes").len() - 2;
+        if shown.len() + line.len() > MAX_PAGE_BYTES || serialized_bytes + wire_bytes > MAX_PAGE_BYTES {
+            break;
+        }
+        serialized_bytes += wire_bytes;
+        shown.push_str(&line);
+        last = i;
+    }
+    if last < first {
+        return ToolOutcome::err(NAME, format!("Line {first} of '{rel}' exceeds the 50 KiB rendered page limit; use search or a command to inspect a smaller excerpt, or read from={}", first + 1));
+    }
     let excerpt: String = text
         .split_inclusive('\n')
         .skip(first - 1)
@@ -133,7 +157,7 @@ pub fn read_file(root: &Path, base: &Path, inv: &ToolInvocation) -> ToolOutcome 
             .replace('\\', "/"),
         source_path: Some(canonical.clone()),
         commit: head_commit_for(&canonical),
-        sha256: sha256_hex(&bytes),
+        sha256: revision.clone(),
         first_line: first,
         last_line: last,
         byte_span: (
@@ -151,7 +175,12 @@ pub fn read_file(root: &Path, base: &Path, inv: &ToolInvocation) -> ToolOutcome 
     } else {
         format!("file: {rel} lines {first}-{last} of {total}\n")
     };
-    ToolOutcome::ok(NAME, format!("{header}{shown}")).with_read(read)
+    let continuation = if last < requested_last {
+        format!("\nPage limited; continue with from={}, to={}, revision={revision}.\n", last + 1, requested_last)
+    } else {
+        String::new()
+    };
+    ToolOutcome::ok(NAME, format!("{header}revision: {revision}\n{shown}{continuation}")).with_read(read)
 }
 
 #[cfg(test)]
@@ -186,6 +215,33 @@ mod tests {
             (outcome.reads[0].first_line, outcome.reads[0].last_line),
             (2, 2)
         );
+    }
+
+    // A narrow page is evidence only for its delivered source span, even when
+    // the caller explicitly requests the entire file.
+    #[test]
+    fn large_reads_continue_with_exact_revision_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text: String = (1..=8555).map(|i| format!("line {i}: {}\n", "é".repeat(25))).collect();
+        std::fs::write(root.join("large.md"), &text).unwrap();
+        let read = |from: usize, revision: Option<&str>| {
+            let mut args = vec![("path".into(), "large.md".into()), ("from".into(), from.to_string()), ("to".into(), "8555".into())];
+            if let Some(revision) = revision { args.push(("revision".into(), revision.into())); }
+            read_file(root, root, &ToolInvocation::synthetic("read_file", args, None).unwrap())
+        };
+        let first = read(1, None);
+        assert!(first.ok && first.text.len() < 52 * 1024);
+        let receipt = &first.reads[0];
+        assert!(receipt.last_line < 2000);
+        assert_eq!(receipt.content, text[receipt.byte_span.0..receipt.byte_span.1]);
+        assert!(first.text.contains(&format!("from={}", receipt.last_line + 1)));
+        let next = read(receipt.last_line + 1, Some(&receipt.sha256));
+        assert!(next.ok);
+        assert_eq!(next.reads[0].byte_span.0, receipt.byte_span.1);
+        std::fs::write(root.join("large.md"), text.replace("line 1:", "changed:")).unwrap();
+        let stale = read(receipt.last_line + 1, Some(&receipt.sha256));
+        assert!(!stale.ok && stale.reads.is_empty());
     }
 
     #[test]
