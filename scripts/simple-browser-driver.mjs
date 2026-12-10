@@ -103,6 +103,73 @@ try {
           if (request.url) await page.goto(request.url);
           break;
         }
+        case "mobile-navigation": {
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.goto(new URL("?path=notes.txt", request.url).href);
+          const chrome = page.locator(".compact-workspace");
+          const bottom = page.locator(".mobile-navigation");
+          const drawer = page.locator("#mobile-files");
+          const files = bottom.getByRole("button", { name: "Files", exact: true });
+          const note = editor("notes.txt");
+          await expect(chrome).toBeVisible();
+          await expect(note).toHaveText("before");
+          await expect(drawer).toBeHidden();
+          await expect(page.locator(".pane").filter({ has: note }).getByText("Saved", { exact: true })).toBeVisible();
+          await note.press("End");
+          await page.keyboard.insertText("!");
+          await expect(note).toHaveText("before!");
+          await menu("View", "Pin active tab");
+          const pinned = bottom.locator(".pinned-tabs").getByRole("tab", { name: /notes.txt/ });
+          await expect(pinned).toBeVisible();
+          const original = await note.elementHandle();
+          const geometry = await note.boundingBox();
+          await files.click();
+          await expect(drawer.getByText("Files", { exact: true })).toBeVisible();
+          expect(await note.boundingBox()).toEqual(geometry);
+          expect(await note.evaluate((node, remembered) => node === remembered, original)).toBe(true);
+          await page.keyboard.press("Escape");
+          await expect(drawer).toBeHidden();
+          await expect(files).toBeFocused();
+
+          for (const name of request.paths) {
+            await files.click();
+            await drawer.getByRole("button", { name, exact: true }).click();
+            await expect(editor(name)).toBeVisible();
+            await expect(drawer).toBeHidden();
+          }
+          const checkFixed = async (fixed, scroller) => {
+            const before = await fixed.boundingBox();
+            await scroller.evaluate(element => { element.scrollLeft = 0; });
+            await scroller.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+            expect(await scroller.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+            expect(await fixed.boundingBox()).toEqual(before);
+          };
+          await checkFixed(pinned, bottom.locator(".scrolling-tabs"));
+          await bottom.getByRole("tab", { name: "Agent History", exact: true }).click();
+          await expect(page.getByRole("region", { name: "Agent History" })).toBeVisible();
+          await pinned.click();
+          await expect(note).toHaveText("before!");
+
+          const layoutSetting = async () => {
+            await page.getByText("View", { exact: true }).click();
+            await page.getByRole("menuitemcheckbox", { name: "Desktop layout" }).click();
+          };
+          await layoutSetting();
+          await expect(bottom).toHaveCount(0);
+          await expect(page.getByRole("separator", { name: "Resize panes" })).toBeVisible();
+          await expect(note).toHaveText("before!");
+          expect(await page.evaluate(() => localStorage.getItem("hickory.workspace.desktopLayout"))).toBe("true");
+          const desktopPin = page.locator(".pinned-tabs").getByRole("tab", { name: /notes.txt/ });
+          await expect(desktopPin).toBeVisible();
+          await checkFixed(desktopPin, page.locator(".group").filter({ has: desktopPin }).locator(".scrolling-tabs"));
+          await layoutSetting();
+          await expect(bottom).toBeVisible();
+          await expect(note).toHaveText("before!");
+          await menu("View", "Unpin active tab");
+          await expect(pinned).toHaveCount(0);
+          await expect(bottom.locator(".scrolling-tabs").getByRole("tab", { name: /notes.txt/ })).toHaveAttribute("aria-selected", "true");
+          break;
+        }
         case "workspace-media": {
           await page.goto(new URL("?path=notes/photo.png", request.url).href);
           const opened = page.locator(".workspace-media-pane img");
@@ -3564,7 +3631,8 @@ try {
           else await editor(request.path).waitFor(); break;
         case "dock-tab": {
           const source = page.getByRole("tab", { name: request.path, exact: true }).locator("..");
-          const pane = page.getByRole("tab", { name: request.target, exact: true }).locator("../..").locator("..").getByRole("tabpanel");
+          const target = page.getByRole("tab", { name: request.target, exact: true });
+          const pane = page.locator(".group").filter({ has: target }).getByRole("tabpanel");
           const box = await pane.boundingBox();
           if (!box) throw new Error("Target pane has no visible bounds");
           const position = { x: request.edge === "left" ? 5 : request.edge === "right" ? box.width - 5 : box.width / 2,
@@ -3577,7 +3645,7 @@ try {
           const target = page.getByRole("tab", { name: request.before, exact: true }).locator("..");
           await source.dragTo(target); break;
         }
-        case "tab-order": value = await page.getByRole("tab", { name: request.path, exact: true }).locator("../..").getByRole("tab").evaluateAll(nodes => nodes.map(node => { const copy=node.cloneNode(true); copy.querySelectorAll('[aria-hidden=true]').forEach(icon=>icon.remove()); return copy.textContent; })); break;
+        case "tab-order": value = await page.locator(".group").filter({ has: page.getByRole("tab", { name: request.path, exact: true }) }).getByRole("tab").evaluateAll(nodes => nodes.map(node => { const copy=node.cloneNode(true); copy.querySelectorAll('[aria-hidden=true]').forEach(icon=>icon.remove()); return copy.textContent; })); break;
         case "append":
           await editor(request.path).click();
           await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End");
@@ -5215,8 +5283,13 @@ try {
           await originalEntry.click();
           const first = page.getByRole('tab', {name:'First conversation',exact:true});
           const draft = editor('conversation/draft.md');
-          await draft.fill('Keep first'); await draft.press('End'); await draft.press('Enter'); await page.keyboard.insertText('next line');
-          const firstDraft = await draft.locator('.cm-line').allTextContents().then(lines=>lines.join('\n'));
+          await draft.fill('Keep first'); await draft.press('End'); await draft.press('Shift+Enter'); await page.keyboard.insertText('next line');
+          // The rich Markdown view can render a soft line break as a space.
+          const draftSource = () => draft.evaluate(async node => {
+            const { EditorView } = await import("/node_modules/@codemirror/view/dist/index.js");
+            return EditorView.findFromDOM(node).state.doc.toString();
+          });
+          const firstDraft = await draftSource();
           const firstUsage = await page.locator('.agent-pane-status').innerText();
           await history.getByRole('button', {name:'First conversation',exact:true}).click();
           const reused = await first.count() === 1;
@@ -5225,7 +5298,7 @@ try {
           await editor('conversation/draft.md').fill('Keep second');
           const secondUsage = await page.locator('.agent-pane-status').innerText();
           await first.click();
-          const restored = await editor('conversation/draft.md').locator('.cm-line').allTextContents().then(lines=>lines.join('\n'));
+          const restored = await draftSource();
           const answer = page.getByText('First answer', {exact:true});
           const branch = page.getByRole('button', {name:'Branch from assistant message',exact:true});
           const below = await branch.evaluate((node, answer) => !!(node.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_PRECEDING), await answer.elementHandle());
@@ -5249,7 +5322,8 @@ try {
           const zeroTokens = await page.locator('.agent-pane-status').innerText();
           const newButton = history.getByRole('button', {name:'New conversation',exact:true});
           const iconButton = await newButton.innerText() === '✎' && await newButton.evaluate(node=>parseFloat(getComputedStyle(node).borderTopWidth)>0);
-          const strip = first.first().locator('../..');
+          const pane = page.locator('.group').filter({has: first.first()});
+          const strip = pane.locator('.scrolling-tabs');
           const visibleInStrip = async node => node.evaluate(button=>{const box=button.parentElement.getBoundingClientRect(),strip=button.closest('[role=tablist]').getBoundingClientRect();return box.left>=strip.left-1&&box.right<=strip.right+1;});
           let openedVisible = true;
           for (let index=0;index<9;index++) {
@@ -5265,7 +5339,7 @@ try {
           const reopenedVisible = await visibleInStrip(first.first());
           const footerSettings = await page.locator('main > footer').getByRole('button', {name:'Agent settings',exact:true}).count();
           await first.first().click();
-          const target = first.first().locator('../..').locator('..').getByRole('tabpanel');
+          const target = pane.getByRole('tabpanel');
           const bounds = await target.boundingBox();
           await page.getByRole('tab', {name:'Second conversation',exact:true}).locator('..').dragTo(target, {targetPosition:{x:bounds.width - 5,y:bounds.height / 2}});
           const splitUsage = await page.locator('.agent-pane-status').allTextContents();

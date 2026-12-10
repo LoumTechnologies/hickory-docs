@@ -58,12 +58,14 @@ class MainActivity : ComponentActivity() {
         )
         val appearancePreferences = getSharedPreferences("workspace", MODE_PRIVATE)
         setContent {
+            var desktopLayout by remember { mutableStateOf(appearancePreferences.getBoolean("desktopLayout", false)) }
             var appearance by remember {
                 mutableStateOf(WorkspaceAppearance.fromPreference(appearancePreferences.getString("appearance", null)))
             }
             DisposableEffect(appearancePreferences) {
                 val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
                     if (key == "appearance") appearance = WorkspaceAppearance.fromPreference(prefs.getString(key, null))
+                    if (key == "desktopLayout") desktopLayout = prefs.getBoolean(key, false)
                 }
                 appearancePreferences.registerOnSharedPreferenceChangeListener(listener)
                 onDispose { appearancePreferences.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -81,9 +83,11 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 CompositionLocalProvider(LocalWorkspaceDark provides dark) {
                     Surface {
-                        SimpleWorkspace(workspace, intent.getStringExtra("hickory_suggested_origin"), appearance) { value ->
-                            appearancePreferences.edit().putString("appearance", value.name).apply()
-                        }
+                        SimpleWorkspace(workspace, intent.getStringExtra("hickory_suggested_origin"), appearance,
+                            onAppearance = { appearancePreferences.edit().putString("appearance", it.name).apply() },
+                            desktopLayout = desktopLayout,
+                            onDesktopLayout = { appearancePreferences.edit().putBoolean("desktopLayout", it).apply() },
+                        )
                     }
                 }
             }
@@ -96,8 +100,11 @@ class MainActivity : ComponentActivity() {
     suggestedServer: String?,
     appearance: WorkspaceAppearance,
     onAppearance: (WorkspaceAppearance) -> Unit,
+    desktopLayout: Boolean,
+    onDesktopLayout: (Boolean) -> Unit,
 ) {
     ObserveSimpleAgent(workspace)
+    val filesDrawer = rememberDrawerState(DrawerValue.Closed)
     var connection by remember { mutableStateOf(false) }
     var connectionError by remember { mutableStateOf("") }
     var projectAfterConnection by remember { mutableStateOf(false) }
@@ -147,7 +154,11 @@ class MainActivity : ComponentActivity() {
                 .putExtra("hickory_suggested_origin", workspace.engine?.origin?.toString() ?: suggestedServer)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
         },
-    ), enterRules)
+    ), enterRules).let { available ->
+        if (desktopLayout) available
+        else available.filter { it.id !in listOf("view.files", "view.toggleFiles", "view.splitRight", "view.splitBelow", "view.move") } +
+            WorkspaceCommand("view.files", "Files", "View", null) { scope.launch { filesDrawer.open() } }
+    }
     LaunchedEffect(workspace.engine) {
         if (workspace.engine != null) connection = false
     }
@@ -214,7 +225,16 @@ class MainActivity : ComponentActivity() {
                         WorkspaceProblemsView(workspace)
                     }
                 })
-                CommandMenu("View", commands.filter { it.group == "View" }, extraItems = {
+                val viewCommands = commands.filter { it.group == "View" }.toMutableList()
+                workspace.active?.takeIf { desktopLayout || it != "files" }?.let { tab ->
+                    val label = if (tab in workspace.pinnedTabs) "Unpin active tab" else "Pin active tab"
+                    viewCommands += WorkspaceCommand("view.pin", label, "View", null) { workspace.togglePin(tab) }
+                }
+                viewCommands += WorkspaceCommand("view.layout", if (desktopLayout) "Use mobile layout" else "Use desktop layout", "View", null) {
+                    if (filesDrawer.isOpen) scope.launch { filesDrawer.close() }
+                    onDesktopLayout(!desktopLayout)
+                }
+                CommandMenu("View", viewCommands, extraItems = {
                     HorizontalDivider()
                     Column(Modifier.widthIn(max = 300.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
                         if (workspace.status.isNotEmpty()) Text(workspace.status)
@@ -237,7 +257,9 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
             if (!workspace.windowConnectionLost && (workspace.engine != null || workspace.currentBuffer != null)) {
                 CompositionLocalProvider(LocalIDEEditorPalette provides ideEditorPalette(studio), LocalSansMarkdownProse provides sansProse) {
-                    Pane(workspace, workspace.layout.rootID)
+                    WorkspacePaneObservation(workspace)
+                    if (desktopLayout) Pane(workspace, workspace.layout.rootID)
+                    else MobilePane(workspace, filesDrawer)
                 }
             } else {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {

@@ -871,6 +871,12 @@ struct StartupSourceObservation {
         }
     }
     var navigationTrail = NavigationTrail()
+    // Use byte-exact tab addresses, including private tabs and utility names.
+    var pinnedTabs: Set<NativeSourceKey> = []
+    func togglePin(_ tab: String) {
+        let key = tab.nativeSourceKey
+        if pinnedTabs.remove(key) == nil { pinnedTabs.insert(key) }
+    }
     var layout = PaneLayout.workspaceDefault()
     private var hiddenFilesPane: String?
     private var visibleDocumentPane: PaneNode? {
@@ -1661,12 +1667,6 @@ struct StartupSourceObservation {
             if current(){status="Opened \(path); captured position is waiting for an editor. Readable text is retained."}
         }catch{if current(){status=error.localizedDescription+" Debug source could not be opened; other buffers are retained."}}
     }
-    func openTerminal() async {
-        guard let engine else { status = "Connect to a workspace server before opening Terminal."; return }
-        showUtility(.terminal); await terminal.open(using: engine)
-    }
-    func showSource(_ path:String){show(nativeSourceTab(path))}
-    func showUtility(_ utility:NativeUtilityTab){if utility == .agent {openConversation()} else {show(utility.rawValue)}}
     private func showDebugTerminal(_ id: String, source: DocumentBuffer?) {
         debugTerminal.id = id
         debugTerminal.error = ""
@@ -1687,6 +1687,12 @@ struct StartupSourceObservation {
         }
     }
 
+    func openTerminal() async {
+        guard let engine else { status = "Connect to a workspace server before opening Terminal."; return }
+        showUtility(.terminal); await terminal.open(using: engine)
+    }
+    func showSource(_ path:String){show(nativeSourceTab(path))}
+    func showUtility(_ utility:NativeUtilityTab){if utility == .agent {openConversation()} else {show(utility.rawValue)}}
     func openCommitPane() {
         showReview = false
         showHistory = false
@@ -1769,13 +1775,13 @@ struct StartupSourceObservation {
                                             needsPath: buffer.isUntitledDraft || buffer.resourceDeleted)
             return
         }
+        if let session = agentSession(tab) { debugger?.retireAgentDraft(session.draft) }
         removeTab(tab)
         conversations.removeValue(forKey: tab)
     }
 
     private func closeTarget(_ prompt: TabClosePrompt) -> DocumentBuffer? {
         guard layout.groups().contains(where: { $0.tabs.containsTab(prompt.tab) }),
-        if let session = agentSession(tab) { debugger?.retireAgentDraft(session.draft) }
               let buffer = bufferForTab(prompt.tab), buffer.id == prompt.bufferID,
               buffer.sourceEditIdentity == prompt.revision, !buffer.saving else {
             status = "The tab or its edits changed. Review the tab and try closing again."

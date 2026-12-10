@@ -28,6 +28,12 @@ preimage so review and publication use the same guards as other workspace
 changes. A deleted tab with unsaved changes retains its editor under a private
 address so Save As can recover the draft without recreating the original file. The Git read can finish independently of the Files listing.
 
+Compact navigation is a view of the split tree. Pane selection still goes
+through the owning group, so navigation and close guards use the same state
+in both layouts. The Files drawer overlays the workspace without displacing
+the current editor. Pinned headers share a fixed region beside the scroller,
+which keeps them reachable while revealing the selected unpinned header.
+
 Pane content mounts by group ID. When a split replaces the group's outer
 layout node, move its portal host into the new rectangle. The source editor
 and a recorded-fence debugger keep their mounted state during the split.
@@ -340,6 +346,17 @@ type OpenFileOptions = {
 };
 type OpenedFile = {buffer: Buffer; current: () => boolean};
 type NavigationPoint = SemanticLocation & { view?: SourceNavigationView };
+const compactViewport = window.matchMedia?.("(max-width: 700px), (hover: none) and (pointer: coarse)");
+const desktopLayoutPreference = "hickory.workspace.desktopLayout";
+function subscribeCompactViewport(onChange: () => void) {
+  compactViewport?.addEventListener("change", onChange);
+  return () => compactViewport?.removeEventListener("change", onChange);
+}
+function desktopLayoutRequested() {
+  try { return localStorage.getItem(desktopLayoutPreference) === "true"; }
+  catch { return false; }
+}
+
 const newFileActions = [
   ["file.new", "New Tab"], ["file.newProject", "New Project…"], ["file.window", "New Window"],
 ] as const;
@@ -434,6 +451,34 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
   const connectedNow = useRef(connected);
   connectedNow.current = connected;
   const [layout, setLayout] = useState<Layout>(() => initialLayout(true));
+  const narrow = useSyncExternalStore(subscribeCompactViewport, () => compactViewport?.matches ?? false);
+  const [desktopLayout, setDesktopLayout] = useState(desktopLayoutRequested);
+  const offersCompactLayout = narrow && !("hickoryDesktopFolderPicker" in window);
+  const compact = offersCompactLayout && !desktopLayout;
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const filesButton = useRef<HTMLButtonElement>(null);
+  const drawerClose = useRef<HTMLButtonElement>(null);
+  const [pins, setPins] = useState<ReadonlySet<string>>(() => new Set());
+  function togglePin(tab: string) {
+    setPins(current => {
+      const next = new Set(current);
+      if (!next.delete(tab)) next.add(tab);
+      return next;
+    });
+  }
+  function toggleDesktopLayout() {
+    const next = !desktopLayout;
+    setDesktopLayout(next);
+    try { localStorage.setItem(desktopLayoutPreference, String(next)); } catch { /* apply for this window */ }
+  }
+  function dismissFiles(restoreFocus = true) {
+    setDrawerOpen(false);
+    if (restoreFocus) filesButton.current?.focus();
+  }
+  useEffect(() => {
+    if (!compact) setDrawerOpen(false);
+    else if (drawerOpen) drawerClose.current?.focus();
+  }, [compact, drawerOpen]);
   const [hiddenFilesPane, setHiddenFilesPane] = useState<string | null>(null);
   const paneHosts = useRef(new Map<string, HTMLDivElement>());
   function paneHost(group: string): HTMLDivElement {
@@ -864,6 +909,7 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
     setFocused(group);
   }
   function openTab(tab: string) {
+    if (compact && tab === "files") { setDrawerOpen(true); return; }
     if (tab === "files" || tab === "agent-history") setHiddenFilesPane(null);
     const panes = groups(liveLayout.current);
     const owner = panes.find(group => group.tabs.includes(tab));
@@ -924,7 +970,7 @@ export function WorkspaceApp({ connected = true, sendDecision, initialAction }: 
     session.publish();
     if (debug) placeDebugTerminal(sourcePath, sourceGroup);
     else openTab("terminal");
-  }), [terminal, debugTerminal, currentGroup.id, hiddenFilesPane]);
+  }), [terminal, debugTerminal, currentGroup.id, hiddenFilesPane, compact]);
   async function open(file: FileNode, {current: isCurrent = () => true, originCurrent = () => true, foregroundOnly = false, observed, verify, startup}: OpenFileOptions = {}): Promise<OpenedFile | null> {
     if (!isCurrent() || !originCurrent()) return null;
     const path = file.path, tab = sourceTab(path), panes = groups(liveLayout.current);
@@ -1271,7 +1317,10 @@ reuses the current Files entry and the ordinary editor path.
       const reading = filesReading === "failed" ? "Couldn’t refresh" : filesReading === "refreshing" ? "Refreshing…" : "";
       return <div className="pane-with-status">
         <div className="file-tree" aria-label="Files"><Tree key={overlayScope} nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles}
-          open={openFileVisit} coverage={coverageTree} menu={showFileMenu} buffers={buffers} gitPaths={gitPaths} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
+          open={file => {
+            if (compact && !file.dir) dismissFiles();
+            void openFileVisit(file);
+          }} coverage={coverageTree} menu={showFileMenu} buffers={buffers} gitPaths={gitPaths} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
             acquire: file => buffers.open(file),
             built: setBuildProblems,
             openCoverage: (target, opener) => setCoverageRequest({scope:overlayScope,target,opener}),
@@ -1388,12 +1437,23 @@ reuses the current Files entry and the ordinary editor path.
     : undefined;
   const collapsedFilesPane = hiddenFilesPane === separateFilesPane ? hiddenFilesPane : null;
   function toggleFilesPane() {
+    if (compact) {
+      if (drawerOpen) dismissFiles();
+      else setDrawerOpen(true);
+      return;
+    }
     if (!separateFilesPane) return;
     setHiddenFilesPane(collapsedFilesPane ? null : separateFilesPane);
     if (!collapsedFilesPane && focused === separateFilesPane && visibleDocumentPane) setFocused(visibleDocumentPane.id);
   }
+  const compactGroup = active === "files"
+    ? groups(layout).find(group => group.active && group.active !== "files")?.id ?? currentGroup.id
+    : currentGroup.id;
+  useEffect(() => {
+    if (compact && active === "files" && compactGroup !== focused) setFocused(compactGroup);
+  }, [compact, active, compactGroup, focused]);
   const selectionTarget = buffer ?? (active && isAgentTab(active) ? (conversations.get(active) ?? agent).draft : undefined);
-  const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,commentEditor:!!selectionTarget&&!selectionTarget.readonly&&!selectionTarget.resourceDeleted&&!selectionTarget.saving,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
+  const context:CommandContext={separateFiles:compact || !!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,selectionEditor:!!selectionTarget,commentEditor:!!selectionTarget&&!selectionTarget.readonly&&!selectionTarget.resourceDeleted&&!selectionTarget.saving,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
   const contextRef=useRef(context);contextRef.current=context;
   useEffect(() => {
     if (initialAction) startupAction.current = initialAction;
@@ -1428,7 +1488,8 @@ reuses the current Files entry and the ordinary editor path.
     if (selectionTarget && !runEditorCommand(selectionTarget, command)) setNotice("Selection command unavailable. Focus the editor, then retry.");
   };
   const handlersRef=useRef(handlers);handlersRef.current=handlers;
-  const commands=workspaceCommands(()=>contextRef.current,Object.fromEntries(Object.keys(handlers).map(id=>[id,()=>handlersRef.current[id]?.()])));
+  const commands=workspaceCommands(()=>contextRef.current,Object.fromEntries(Object.keys(handlers).map(id=>[id,()=>handlersRef.current[id]?.()])))
+    .filter(command => !compact || !["view.splitRight", "view.splitBelow", "view.move"].includes(command.id));
   const focusCurrent = () => { if (buffer) focusSourceEditor(buffer); };
   const commandMenu = (group: string, include = (_id: string) => true) => commands
     .filter(command => command.group === group && command.id in handlers && include(command.id)).map(command => {
@@ -1452,7 +1513,7 @@ reuses the current Files entry and the ordinary editor path.
     }} />;
   }
   return <SimpleLanguages buffers={buffers}><SourceTestGutterProvider workspace={workspaceRoot}><SourceCoverageProvider workspace={overlayScope}><BuildProblemsProvider buffers={buffers}
-    build={buildProblems?.workspace_id === buffers.workspaceId ? buildProblems : undefined} setVisible={setShowProblems}><FileProblemNames buffers={buffers}><main>
+    build={buildProblems?.workspace_id === buffers.workspaceId ? buildProblems : undefined} setVisible={setShowProblems}><FileProblemNames buffers={buffers}><main className={compact ? "compact-workspace" : undefined}>
     {/* Shared gutter controls declare data-tip; mount their delegated reader here. */}
     <TooltipLayer />
     {[...conversations].map(([address, session]) => <AgentHistory key={address} session={session} visible={connected && (address === 'agent' || groups(layout).some(group => group.active === address))} />)}
@@ -1469,12 +1530,15 @@ reuses the current Files entry and the ordinary editor path.
       <EditorSettings />
     </div></details><details><summary>View</summary><div className="menu">
       {commandMenu("View")}
+      {active && (!compact || active !== "files") && <button onClick={() => togglePin(active)}>{pins.has(active) ? "Unpin active tab" : "Pin active tab"}</button>}
+      {offersCompactLayout && <button role="menuitemcheckbox" aria-checked={desktopLayout} onClick={toggleDesktopLayout}>Desktop layout</button>}
       <div className="workspace-menu-status" role="status" aria-label="Workspace status">
         {buffer ? <EditorStatus buffer={buffer} notice={notice} /> : [notice, status].filter(Boolean).join(" · ")}
       </div>
       {buildStamp && <DevBuildStatus ui={buildStamp} />}
     </div></details><span className="app-name">Hickory Simple</span><AppearanceMenu /></nav>
-    <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : (() => {
+    <div className="workspace"><LayoutView node={layout} compact={compact} compactGroup={compactGroup} pins={pins}
+      collapsedFilesPane={compact ? null : collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : (() => {
         if (tabIdentity(tab).kind !== "source") return label(tab);
         const source = bufferForTab(tab);
         return <FileName name={source ? source.file.name + (source.resourceDeleted ? " (deleted source)" : "") : label(tab)}
@@ -1491,10 +1555,28 @@ reuses the current Files entry and the ordinary editor path.
         if (next !== layout) { retireTabMove(tab, target); setLayout(next); setFocused(id); }
       }}
       resize={(id, ratio) => setLayout(current => update(current, id, node => isGroup(node) ? node : { ...node, ratio }))} />
-      {groups(layout).map(pane => pane.active && createPortal(
+      {groups(layout).map(pane => pane.active && !(compact && pane.active === "files") && createPortal(
         <div style={{ display: "contents" }} onFocusCapture={() => setFocused(pane.id)} onPointerDown={() => setFocused(pane.id)}>
           {content(pane.active)}
         </div>, paneHost(pane.id), pane.id))}
+
+      {compact && <>
+        <div className="mobile-navigation">
+          <button ref={filesButton} aria-expanded={drawerOpen} aria-controls="mobile-files" onClick={toggleFilesPane}>Files</button>
+          <MobileTabs layout={layout} active={active} pins={pins} label={label}
+            activate={(group, tab) => { dismissFiles(false); activateTab(group, tab); }} />
+        </div>
+        <div className="mobile-files-layer" data-open={drawerOpen}
+          onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); dismissFiles(); } }}>
+          <button className="mobile-files-backdrop" aria-label="Dismiss Files" tabIndex={-1} onClick={() => dismissFiles()} />
+          <aside id="mobile-files" aria-labelledby="mobile-files-title">
+            <header><h2 id="mobile-files-title">Files</h2>
+              <button ref={drawerClose} aria-label="Close Files" onClick={() => dismissFiles()}>×</button>
+            </header>
+            {content("files")}
+          </aside>
+        </div>
+      </>}
     </div>
     {fileMenu && fileMenu.scope === overlayScope && <ContextMenu className="simple-file-menu"
       x={fileMenu.x} y={fileMenu.y} subject={fileMenu.file.path}
@@ -2288,28 +2370,16 @@ function Tree({ nodes, open, projectActions, coverage, menu, buffers, gitPaths }
   })}</ul>;
 }
 interface LayoutProps {
-  node: Layout; collapsedFilesPane: string | null; focused: string; focus: (id: string) => void; label: (tab: string) => string; title: (tab: string) => import("react").ReactNode;
+  node: Layout; compact: boolean; compactGroup: string | undefined; pins: ReadonlySet<string>;
+  collapsedFilesPane: string | null; focused: string; focus: (id: string) => void; label: (tab: string) => string; title: (tab: string) => import("react").ReactNode;
   paneHost: (group: string) => HTMLDivElement; close: (tab: string) => void;
   fileMenu: (event: ReactMouseEvent<HTMLElement>, tab: string) => void;
   drop: (tab: string, target: string, before?: string) => void; activate: (group: string, tab: string) => void;
   dock: (tab: string, target: string, edge: Edge) => void;
   resize: (id: string, ratio: number) => void;
 }
-function LayoutView(props: LayoutProps) {
-  const { node } = props;
-  const host = useRef<HTMLDivElement>(null);
-  const panel = useRef<HTMLDivElement | null>(null);
-  const splitDrag = useRef<{ pointer: number; position: number; ratio: number; length: number } | null>(null);
-  const [edge, setEdge] = useState<Edge | null>(null);
-  const [overPane, setOverPane] = useState(false);
-  const [dropBefore, setDropBefore] = useState<string | null>(null);
-  useEffect(() => {
-    const clear = () => { setEdge(null); setOverPane(false); setDropBefore(null); };
-    window.addEventListener("dragend", clear);
-    return () => window.removeEventListener("dragend", clear);
-  }, []);
+function useRevealTab(layout: Layout, active: string | null, pins: ReadonlySet<string>) {
   const tabStrip = useRef<HTMLDivElement>(null);
-  const activeAddress = isGroup(node) ? node.active : null;
   useEffect(() => {
     const strip = tabStrip.current;
     if (!strip) return;
@@ -2324,7 +2394,39 @@ function LayoutView(props: LayoutProps) {
     const observer = new ResizeObserver(reveal); observer.observe(strip);
     const selected = strip.querySelector('[role="tab"][aria-selected="true"]')?.parentElement; if (selected) observer.observe(selected);
     return () => observer.disconnect();
-  }, [node, activeAddress]);
+  }, [layout, active, pins]);
+  return tabStrip;
+}
+
+function MobileTabs({ layout, active, pins, label, activate }: {
+  layout: Layout; active: string | null; pins: ReadonlySet<string>; label: LayoutProps["label"]; activate: LayoutProps["activate"];
+}) {
+  const scroll = useRevealTab(layout, active, pins);
+  const tabs = groups(layout).flatMap(group => group.tabs.filter(tab => tab !== "files").map(tab => ({ tab, group: group.id })));
+  const header = ({ tab, group }: typeof tabs[number]) =>
+    <div className="tab" key={tab} data-active={tab === active}>
+      <button role="tab" title={label(tab)} aria-selected={tab === active} onClick={() => activate(group, tab)}>{label(tab)}</button>
+    </div>;
+  return <div className="tabs" role="tablist" aria-label="Pane tabs">
+    <div className="pinned-tabs">{tabs.filter(({ tab }) => pins.has(tab)).map(header)}</div>
+    <div className="scrolling-tabs" ref={scroll}>{tabs.filter(({ tab }) => !pins.has(tab)).map(header)}</div>
+  </div>;
+}
+
+function LayoutView(props: LayoutProps) {
+  const { node } = props;
+  const host = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement | null>(null);
+  const splitDrag = useRef<{ pointer: number; position: number; ratio: number; length: number } | null>(null);
+  const [edge, setEdge] = useState<Edge | null>(null);
+  const [overPane, setOverPane] = useState(false);
+  const [dropBefore, setDropBefore] = useState<string | null>(null);
+  useEffect(() => {
+    const clear = () => { setEdge(null); setOverPane(false); setDropBefore(null); };
+    window.addEventListener("dragend", clear);
+    return () => window.removeEventListener("dragend", clear);
+  }, []);
+  const tabStrip = useRevealTab(node, isGroup(node) ? node.active : null, props.pins);
   useLayoutEffect(() => {
     const element = panel.current;
     if (!element || !isGroup(node)) return;
@@ -2365,24 +2467,34 @@ function LayoutView(props: LayoutProps) {
     };
   });
 
+  const tabHeader = (tab: string, group: string, active: boolean) => <div className="tab" data-active={active}
+    data-drop-before={dropBefore === tab} key={tab} draggable
+    onContextMenu={event => props.fileMenu(event, tab)}
+    onDragStart={event => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-hickory-tab", tab); }}
+    onDragEnd={() => setDropBefore(null)}
+    onDragLeave={() => setDropBefore(current => current === tab ? null : current)}
+    onDragOver={event => {
+      if (event.dataTransfer.types.includes("application/x-hickory-tab")) {
+        event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = "move"; setDropBefore(tab);
+      }
+    }}
+    onDrop={event => {
+      event.preventDefault(); event.stopPropagation(); setDropBefore(null);
+      props.drop(event.dataTransfer.getData("application/x-hickory-tab"), group, tab);
+    }}>
+    <button role="tab" title={props.label(tab)} aria-selected={active} onClick={() => props.activate(group, tab)}>{props.title(tab)}</button>
+    <button aria-label={`Close ${props.label(tab)}`} onClick={() => props.close(tab)}>×</button>
+  </div>;
 
   if (isGroup(node)) return <section className={`group ${props.focused === node.id ? "focused" : ""}`}
-    data-pane-group={node.id}
+    data-pane-group={node.id} data-compact-visible={props.compactGroup === node.id}
     style={props.collapsedFilesPane === node.id ? {visibility: "hidden"} : undefined} onFocusCapture={() => props.focus(node.id)}>
-    <div ref={tabStrip} className="tabs" role="tablist" aria-label="Pane tabs"
+    <div className="tabs" role="tablist" aria-label="Pane tabs"
       onDragOver={event => { if (event.dataTransfer.types.includes("application/x-hickory-tab")) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
       onDrop={event => { event.preventDefault(); setDropBefore(null); props.drop(event.dataTransfer.getData("application/x-hickory-tab"), node.id); }}>
 
-      {node.tabs.map(tab => <div className="tab" data-active={tab === node.active} data-drop-before={dropBefore === tab} key={tab} draggable
-        onContextMenu={event => props.fileMenu(event, tab)}
-        onDragStart={event => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-hickory-tab", tab); }}
-        onDragEnd={() => setDropBefore(null)}
-        onDragLeave={() => setDropBefore(current => current === tab ? null : current)}
-        onDragOver={event => { if (event.dataTransfer.types.includes("application/x-hickory-tab")) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = "move"; setDropBefore(tab); } }}
-        onDrop={event => { event.preventDefault(); event.stopPropagation(); setDropBefore(null); props.drop(event.dataTransfer.getData("application/x-hickory-tab"), node.id, tab); }}>
-        <button role="tab" aria-selected={tab === node.active} onClick={() => props.activate(node.id, tab)}>{props.title(tab)}</button>
-        <button aria-label={`Close ${props.label(tab)}`} onClick={() => props.close(tab)}>×</button>
-      </div>)}
+      <div className="pinned-tabs">{node.tabs.filter(tab => props.pins.has(tab)).map(tab => tabHeader(tab, node.id, tab === node.active))}</div>
+      <div ref={tabStrip} className="scrolling-tabs">{node.tabs.filter(tab => !props.pins.has(tab)).map(tab => tabHeader(tab, node.id, tab === node.active))}</div>
     </div>
     <div className="pane" role="tabpanel" ref={element => {
       panel.current = element;
@@ -2391,8 +2503,8 @@ function LayoutView(props: LayoutProps) {
         if (content.parentElement !== element) element.prepend(content);
       }
     }} data-drop-edge={overPane ? edge ?? "center" : undefined} onPointerDown={() => props.focus(node.id)}>
-      {!node.active && <div className="pane-with-status">
-        <p className="empty">Open a file or move a tab here</p><div className="pane-status" />
+      {(!node.active || (props.compact && node.active === "files")) && <div className="pane-with-status">
+        <p className="empty">{props.compact ? "Open a file from Files" : "Open a file or move a tab here"}</p><div className="pane-status" />
       </div>}
       {overPane && <div className={`pane-drop-preview ${edge ?? "center"}`} aria-hidden="true" />}
     </div>

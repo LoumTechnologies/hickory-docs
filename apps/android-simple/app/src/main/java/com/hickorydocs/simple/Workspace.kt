@@ -998,6 +998,11 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     val agentProposals = AgentProposalModel()
     val terminal = TerminalSession()
     val debugTerminal = TerminalSession()
+    var pinnedTabs by mutableStateOf<Set<String>>(emptySet())
+        private set
+    fun togglePin(tab: String) {
+        pinnedTabs = if (tab in pinnedTabs) pinnedTabs - tab else pinnedTabs + tab
+    }
     val active get() = layout.nodes[focused]?.active
     val currentBuffer get() = bufferForTab(active)
     val hasUnsavedChanges get() = allAgentSessions.any { it.prompt.isNotEmpty() || it.attachments.isNotEmpty() || it.preparingMedia || it.running } || resourceChanges.busy || resourceChanges.hasPending || gitResolution.hasPending || (buffers.values+retainedResourceEditors.values).any { it.dirty || it.saving } || debugger?.active == true || agent.debugger?.active == true

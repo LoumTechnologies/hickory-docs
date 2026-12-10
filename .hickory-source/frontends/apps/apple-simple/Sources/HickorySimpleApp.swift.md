@@ -112,6 +112,11 @@ let localScaffoldProviders: [any ScaffoldProvider] = [DotnetScaffoldProvider()]
             }
             CommandMenu("Panes") {
                 ForEach(menuCommands.filter {$0.group=="View"}) {WorkspaceCommandButton(command:$0)}
+                if let workspace = focusedWorkspace, let tab = workspace.activeTab {
+                    Button(workspace.pinnedTabs.contains(tab.nativeSourceKey) ? "Unpin active tab" : "Pin active tab") {
+                        workspace.togglePin(tab)
+                    }
+                }
                 if let focusedWorkspace { WorkspaceStatusMenu(workspace: focusedWorkspace) }
             }
         }

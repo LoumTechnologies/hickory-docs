@@ -112,12 +112,48 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .workspace { min-height: 0; overflow: auto; }
 .split { display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }
 .group { display: grid; grid-template-rows: 29px minmax(0,1fr); min-width: 0; min-height: 0; overflow: hidden; }
-.tabs { display: flex; overflow: auto; background: color-mix(in srgb, CanvasText 4%, Canvas); border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); min-height: 29px; }
+.tabs { display: flex; min-width: 0; overflow: hidden; background: color-mix(in srgb, CanvasText 4%, Canvas); border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); min-height: 29px; }
+.scrolling-tabs { display: flex; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: thin; }
+.pinned-tabs { display: flex; min-width: 0; max-width: 60%; flex: 0 1 auto; background: color-mix(in srgb, Highlight 8%, Canvas); }
+.pinned-tabs > .tab { min-width: 0; flex: 0 1 auto; }
+.pinned-tabs > .tab > [role="tab"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pinned-tabs > .tab > [role="tab"] > * { overflow: hidden; text-overflow: ellipsis; }
 .tab { position: relative; display: flex; flex: 0 0 auto; border-right: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); }
 .tab button { white-space: nowrap; padding: 3px 7px; }
 .tab[data-active=true] { background: Canvas; }
 .tab[data-active=true]::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: Highlight; pointer-events: none; z-index: 1; }
 .tab button { background: transparent; }
+.compact-workspace { grid-template-rows: 44px minmax(0, 1fr); }
+.compact-workspace > nav summary { display: flex; align-items: center; min-height: 44px; }
+.compact-workspace > nav { position: relative; }
+.compact-workspace > nav details:not(.appearance-menu) { position: static; }
+.compact-workspace > nav .menu { top: 100%; max-width: calc(100vw - 16px); }
+.compact-workspace > nav .menu button { white-space: normal; }
+.compact-workspace .workspace { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; }
+.compact-workspace .workspace .split { display: contents; }
+.compact-workspace .workspace .resize, .compact-workspace .group > .tabs { display: none; }
+.compact-workspace .workspace .group { display: none; }
+.compact-workspace .workspace .group[data-compact-visible=true] { display: block; }
+.mobile-navigation { display: flex; grid-row: 2; min-width: 0; padding-bottom: env(safe-area-inset-bottom); border-top: 1px solid GrayText; }
+.mobile-navigation > button { min-width: 52px; text-align: center; border-inline-end: 1px solid GrayText; }
+.mobile-navigation .tabs { flex: 1; border-bottom: 0; }
+.mobile-navigation .scrolling-tabs { scrollbar-width: none; }
+.mobile-navigation .tab button { min-height: 48px; max-width: 10rem; overflow: hidden; text-overflow: ellipsis; padding-inline: 12px; }
+.mobile-files-layer { position: absolute; inset: 0; z-index: 10; pointer-events: none; visibility: hidden; transition: visibility 160ms; }
+.mobile-files-layer[data-open=true] { pointer-events: auto; visibility: visible; transition: none; }
+.mobile-files-backdrop { position: absolute; inset: 0; width: 100%; background: #0006; opacity: 0; transition: opacity 160ms; }
+.mobile-files-backdrop:hover:not(:disabled) { background: #0006; }
+.mobile-files-layer aside { position: absolute; inset: 0 auto 0 0; width: min(85%, 22rem); background: Canvas;
+  display: grid; grid-template-rows: 48px minmax(0, 1fr); transform: translateX(-100%); transition: transform 160ms ease-out; }
+.mobile-files-layer[data-open=true] .mobile-files-backdrop { opacity: 1; }
+.mobile-files-layer[data-open=true] aside { transform: translateX(0); }
+.mobile-files-layer header { display: flex; align-items: center; justify-content: space-between; padding-inline: 12px 4px; border-bottom: 1px solid GrayText; }
+.mobile-files-layer h2 { margin: 0; font-size: 1rem; }
+.mobile-files-layer header button { min-width: 44px; min-height: 44px; text-align: center; font-size: 20px; }
+.mobile-files-layer .file-tree button { min-height: 40px; }
+@media (prefers-reduced-motion: reduce) {
+  .mobile-files-layer, .mobile-files-backdrop, .mobile-files-layer aside { transition: none; }
+}
 .pane, .document-body, .editor-host { min-height: 0; height: 100%; overflow: hidden; }
 .document-body { display: flex; flex-direction: column; position: relative; }
 .simple-semantic-results { position: absolute; z-index: 30; top: 4px; right: 46px; max-width: min(440px, calc(100% - 50px)); max-height: 65%; overflow: auto; padding: 6px; border: 1px solid GrayText; background: Canvas; box-shadow: 0 4px 12px #0003; }

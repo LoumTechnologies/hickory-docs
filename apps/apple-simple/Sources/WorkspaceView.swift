@@ -68,13 +68,24 @@ struct WorkspaceView: View {
     }
     #endif
     #if os(iOS)
+    @AppStorage("workspace.desktopLayout") private var desktopLayout = false
+    @State private var showFilesDrawer = false
     @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
     @State private var presentedWindow: SimpleWindowLaunch?
     @State private var selectionEdit: MobileSelectionEdit?
     @State private var selectionReplacement = ""
     #endif
     private var menuCommands:[WorkspaceCommand] {
-        workspace.commands(ui: ["file.window": newWindow, "file.connect": showServerConnection, "file.directory": openDirectory, "file.newProject": startProviderProject])
+        let commands = workspace.commands(ui: ["file.window": newWindow, "file.connect": showServerConnection, "file.directory": openDirectory, "file.newProject": startProviderProject])
+        #if os(iOS)
+        if !desktopLayout {
+            let splitCommands = ["view.files", "view.toggleFiles", "view.splitRight", "view.splitBelow", "view.move"]
+            return commands.filter { !splitCommands.contains($0.id) } + [
+                .init(id: "view.files", label: "Files", group: "View", reason: nil, run: { showFilesDrawer.toggle() })
+            ]
+        }
+        #endif
+        return commands
     }
 
     private func newWindow() {
@@ -128,7 +139,15 @@ struct WorkspaceView: View {
                 }
                 .disabled(workspace.windowConnectionLost)
                 Menu("View") {
-                    ForEach(menuCommands.filter {$0.group=="View"}) {WorkspaceCommandButton(command:$0)}
+                    #if os(iOS)
+                    ForEach(menuCommands.filter { $0.group == "View" }) { WorkspaceCommandButton(command: $0) }
+                    if let tab = workspace.activeTab, tab != "files" || desktopLayout {
+                        Button(workspace.pinnedTabs.contains(tab.nativeSourceKey) ? "Unpin active tab" : "Pin active tab") {
+                            workspace.togglePin(tab)
+                        }
+                    }
+                    Toggle("Desktop layout", isOn: $desktopLayout)
+                    #endif
                     WorkspaceStatusMenu(workspace: workspace)
                 }
                     .disabled(workspace.windowConnectionLost)
@@ -138,7 +157,15 @@ struct WorkspaceView: View {
             Divider()
             #endif
             if !workspace.windowConnectionLost && (workspace.engine != nil || workspace.currentBuffer != nil) {
+                #if os(iOS)
+                if desktopLayout {
+                    PaneView(workspace: workspace, id: workspace.layout.rootID)
+                } else {
+                    MobilePaneView(workspace: workspace, drawerOpen: $showFilesDrawer)
+                }
+                #else
                 PaneView(workspace: workspace, id: workspace.layout.rootID)
+                #endif
             } else {
                 welcome
             }
@@ -150,6 +177,7 @@ struct WorkspaceView: View {
         }
         #endif
         #if os(iOS)
+        .onChange(of: desktopLayout) { _, _ in showFilesDrawer = false }
         .fullScreenCover(item: $presentedWindow) { launch in
             SimpleWindowRoot(launch: launch, closeWindow: { presentedWindow = nil })
         }
@@ -711,6 +739,137 @@ private struct ResizeCursor: NSViewRepresentable {
 }
 #endif
 
+private struct PinnedPaneTabs: View {
+    var workspace: Workspace
+    let tabs: [String]
+    let active: String?
+    let height: CGFloat
+    let select: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(tabs, id: \.nativeSourceKey) { tab in
+                Button { select(tab) } label: {
+                    Label(workspace.label(tab), systemImage: "pin.fill")
+                        .font(.caption).lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: height)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(workspace.label(tab))
+                .accessibilityValue("Pinned")
+                .accessibilityAddTraits(exactUTF8(active, tab) ? .isSelected : [])
+                .background(exactUTF8(active, tab) ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08))
+                .contextMenu {
+                    Button("Unpin tab") { workspace.togglePin(tab) }
+                    Button("Close tab") { workspace.close(tab) }
+                }
+            }
+        }
+    }
+}
+
+#if os(iOS)
+private struct MobilePaneView: View {
+    var workspace: Workspace
+    @Binding var drawerOpen: Bool
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(reducedMotion ? nil : .easeOut(duration: 0.16)) { drawerOpen = open }
+    }
+
+    var body: some View {
+        let groups = workspace.layout.groups()
+        let destinations = groups.flatMap { group in group.tabs.filter { $0 != "files" }.map { (tab: $0, group: group.id) } }
+        let active = workspace.activeTab
+        let pinned = destinations.filter { workspace.pinnedTabs.contains($0.tab.nativeSourceKey) }
+        let unpinned = destinations.filter { !workspace.pinnedTabs.contains($0.tab.nativeSourceKey) }
+        let pane = PaneView(workspace: workspace, id: workspace.focused)
+        let select: (String) -> Void = { tab in
+            if let destination = destinations.first(where: { exactUTF8($0.tab, tab) }) {
+                workspace.show(tab, in: destination.group)
+            }
+        }
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                VStack(spacing: 0) {
+                    pane.content(active == "files" ? nil : active, compact: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
+                    HStack(spacing: 0) {
+                        Button { setDrawer(!drawerOpen) } label: {
+                            Label("Files", systemImage: "folder").labelStyle(.iconOnly)
+                                .frame(width: 52, height: 48)
+                        }
+                        .accessibilityLabel("Files")
+                        Divider().frame(height: 28)
+                        if !pinned.isEmpty {
+                            PinnedPaneTabs(workspace: workspace, tabs: pinned.map { $0.tab }, active: active, height: 48, select: select)
+                                .frame(width: min(max(0, geometry.size.width - 52) * 0.6, CGFloat(pinned.count) * 120))
+                        }
+                        ScrollViewReader { reader in
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 0) {
+                                    ForEach(unpinned.map { $0.tab }, id: \.nativeSourceKey) { tab in
+                                        Button { select(tab) } label: {
+                                            Text(workspace.label(tab)).lineLimit(1)
+                                                .padding(.horizontal, 12).frame(height: 48)
+                                                .frame(maxWidth: 170)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityAddTraits(exactUTF8(active, tab) ? .isSelected : [])
+                                        .background(exactUTF8(active, tab) ? Color.accentColor.opacity(0.15) : Color.clear)
+                                        .contextMenu {
+                                            Button("Pin tab") { workspace.togglePin(tab) }
+                                            Button("Close tab") { workspace.close(tab) }
+                                        }
+                                        .id(tab.nativeSourceKey)
+                                    }
+                                }
+                            }
+                            .scrollIndicators(.hidden)
+                            .onChange(of: active.map(NativeSourceKey.init), initial: true) { _, key in
+                                if let key { reader.scrollTo(key) }
+                            }
+                            .onChange(of: unpinned.map { $0.tab.nativeSourceKey }) { _, _ in
+                                if let active { reader.scrollTo(active.nativeSourceKey) }
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                }
+                .accessibilityHidden(drawerOpen)
+                if drawerOpen {
+                    Color.black.opacity(0.32).onTapGesture { setDrawer(false) }.accessibilityHidden(true)
+                        .transition(.opacity)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Files").font(.headline).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            Button { setDrawer(false) } label: {
+                                Image(systemName: "xmark").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Close Files")
+                        }.padding(.leading, 12)
+                        Divider()
+                        pane.content("files", onOpenFile: { setDrawer(false) })
+                    }
+                    .frame(width: min(geometry.size.width * 0.85, 352))
+                    .background(.background)
+                    .transition(.move(edge: .leading))
+                    .accessibilityAction(.escape) { setDrawer(false) }
+                }
+            }
+        }
+        .onChange(of: active.map(NativeSourceKey.init), initial: true) { _, _ in
+            if workspace.activeTab == "files", let group = groups.first(where: { $0.active != nil && $0.active != "files" }) {
+                workspace.focused = group.id
+            }
+        }
+    }
+}
+#endif
+
 struct PaneView: View {
     var workspace: Workspace
     let id: String
@@ -751,79 +910,90 @@ struct PaneView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    ScrollViewReader { tabs in
-                    ScrollView(.horizontal) {
+                    GeometryReader { geometry in
+                        let pinned = node.tabs.filter { workspace.pinnedTabs.contains($0.nativeSourceKey) }
+                        let unpinned = node.tabs.filter { !workspace.pinnedTabs.contains($0.nativeSourceKey) }
                         HStack(spacing: 0) {
-                            ForEach(node.tabs, id: \.nativeSourceKey) { tab in
-                                let file = workspace.fileTabTarget(tab)
-                                let decoration = FileNameDecoration(workspace: workspace, path: file?.path)
-                                let label = workspace.label(tab)
-                                let actions = file.map { fileMenuActions(workspace: workspace, file: $0, tab: tab) } ?? []
-                                HStack(spacing: 0) {
-                                    Image(systemName: workspace.tabIcon(tab)).imageScale(.small).accessibilityHidden(true)
-                                    #if os(macOS)
-                                    MacTabLabel(tab: tab, label: label, description: decoration.description, git: decoration.git,
-                                                problem: decoration.problem, actions: actions, activate: {
-                                        workspace.show(tab, in: id)
-                                    }, dragging: { workspace.draggingTab = $0 }).fixedSize(horizontal: true, vertical: false).frame(height: 28)
-                                    #else
-                                    Button { workspace.show(tab, in: id) } label: {
-                                        Text(label).underline(decoration.problem, color: .red)
-                                            .foregroundStyle(decoration.git ? Color.orange : Color.primary)
-                                    }
-                                        .accessibilityValue(decoration.description)
-                                        .contextMenu { FileMenuButtons(actions: actions) }
-                                        .accessibilityAddTraits(exactUTF8(node.active,tab) ? .isSelected : [])
-                                    #endif
-                                    Button("×") { workspace.close(tab) }.accessibilityLabel("Close \(workspace.label(tab))")
-                                }.padding(.horizontal, 5).frame(height: 28).id(tab.nativeSourceKey)
-                                    .animation(SimpleMotion.animation(100, reduced: reducedMotion)) {
-                                        $0.background(exactUTF8(node.active,tab) ? Color.accentColor.opacity(0.12) : Color.clear)
-                                    }
-                                    .overlay(alignment: .top) { if exactUTF8(node.active,tab) { Rectangle().fill(Color.accentColor).frame(height: 2) } }
-                                    .overlay(alignment: .leading) { if dropBefore==tab.nativeSourceKey { Rectangle().fill(Color.accentColor).frame(width: 2) } }
-                                    #if os(macOS)
-                                    .background(GeometryReader { geometry in
-                                        Color.clear.preference(key: TabFramePreference.self, value: [tab.nativeSourceKey: geometry.frame(in: .named("tabs-" + id))])
-                                    })
-                                    #else
-                                    .draggable(TabDrag(tab: tab))
-                                    .dropDestination(for: TabDrag.self) { tabs, _ in
-                                        dropBefore = nil
-                                        guard let dragged = tabs.first?.tab, workspace.layout.groups().contains(where: { $0.tabs.containsTab(dragged) }) else { return false }
-                                        workspace.moveTab(dragged, to: id, before: tab); return true
-                                    } isTargeted: { targeted in
-                                        if targeted { dropBefore = tab.nativeSourceKey } else if dropBefore==tab.nativeSourceKey { dropBefore = nil }
-                                    }
-                                    #endif
+                            if !pinned.isEmpty {
+                                PinnedPaneTabs(workspace: workspace, tabs: pinned, active: node.active, height: 28) {
+                                    workspace.show($0, in: id)
+                                }.frame(width: min(geometry.size.width * 0.6, CGFloat(pinned.count) * 120))
                             }
-                            Color.clear.frame(width: 20, height: 28).contentShape(Rectangle())
+                            ScrollViewReader { tabs in
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 0) {
+                                    ForEach(unpinned, id: \.nativeSourceKey) { tab in
+                                        let file = workspace.fileTabTarget(tab)
+                                        let decoration = FileNameDecoration(workspace: workspace, path: file?.path)
+                                        let label = workspace.label(tab)
+                                        let actions = file.map { fileMenuActions(workspace: workspace, file: $0, tab: tab) } ?? []
+                                        HStack(spacing: 0) {
+                                            Image(systemName: workspace.tabIcon(tab)).imageScale(.small).accessibilityHidden(true)
+                                            #if os(macOS)
+                                            MacTabLabel(tab: tab, label: label, description: decoration.description, git: decoration.git,
+                                                        problem: decoration.problem, actions: actions, activate: {
+                                                workspace.show(tab, in: id)
+                                            }, dragging: { workspace.draggingTab = $0 }).fixedSize(horizontal: true, vertical: false).frame(height: 28)
+                                            #else
+                                            Button { workspace.show(tab, in: id) } label: {
+                                                Text(label).underline(decoration.problem, color: .red)
+                                                    .foregroundStyle(decoration.git ? Color.orange : Color.primary)
+                                            }
+                                                .accessibilityValue(decoration.description)
+                                                .contextMenu { FileMenuButtons(actions: actions) }
+                                                .accessibilityAddTraits(exactUTF8(node.active,tab) ? .isSelected : [])
+                                            #endif
+                                            Button("×") { workspace.close(tab) }.accessibilityLabel("Close \(workspace.label(tab))")
+                                        }.padding(.horizontal, 5).frame(height: 28).id(tab.nativeSourceKey)
+                                            .animation(SimpleMotion.animation(100, reduced: reducedMotion)) {
+                                                $0.background(exactUTF8(node.active,tab) ? Color.accentColor.opacity(0.12) : Color.clear)
+                                            }
+                                            .overlay(alignment: .top) { if exactUTF8(node.active,tab) { Rectangle().fill(Color.accentColor).frame(height: 2) } }
+                                            .overlay(alignment: .leading) { if dropBefore==tab.nativeSourceKey { Rectangle().fill(Color.accentColor).frame(width: 2) } }
+                                            #if os(macOS)
+                                            .background(GeometryReader { geometry in
+                                                Color.clear.preference(key: TabFramePreference.self, value: [tab.nativeSourceKey: geometry.frame(in: .named("tabs-" + id))])
+                                            })
+                                            #else
+                                            .draggable(TabDrag(tab: tab))
+                                            .dropDestination(for: TabDrag.self) { tabs, _ in
+                                                dropBefore = nil
+                                                guard let dragged = tabs.first?.tab, workspace.layout.groups().contains(where: { $0.tabs.containsTab(dragged) }) else { return false }
+                                                workspace.moveTab(dragged, to: id, before: tab); return true
+                                            } isTargeted: { targeted in
+                                                if targeted { dropBefore = tab.nativeSourceKey } else if dropBefore==tab.nativeSourceKey { dropBefore = nil }
+                                            }
+                                            #endif
+                                    }
+                                    Color.clear.frame(width: 20, height: 28).contentShape(Rectangle())
+                                }
+                            }.frame(height: 29).background(.quaternary.opacity(0.4))
+                                .onChange(of: node.active.map(NativeSourceKey.init), initial: true) { _, active in if let active { tabs.scrollTo(active) } }
+                                .onChange(of: unpinned.map(NativeSourceKey.init)) { _, _ in if let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
+                                .onChange(of: workspace.tabRevealRequest) { _, _ in if workspace.focused == id, let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
+                                .onChange(of: node.active.map { workspace.label($0) }) { _, _ in if let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
+                                #if os(macOS)
+                                .coordinateSpace(name: "tabs-" + id)
+                                .onPreferenceChange(TabFramePreference.self) { tabFrames = $0 }
+                                .overlay {
+                                    MacDropSurface(hover: { point in
+                                            dropBefore = point.flatMap { point in node.tabs.first { tabFrames[$0.nativeSourceKey]?.contains(point) == true }?.nativeSourceKey }
+                                        }, drop: { tab, point in
+                                            let before = node.tabs.first { tabFrames[$0.nativeSourceKey]?.contains(point) == true }
+                                            workspace.moveTab(tab, to: id, before: before)
+                                            workspace.draggingTab = nil; dropBefore = nil; return true
+                                        })
+                                }
+                                #else
+                                .dropDestination(for: TabDrag.self) { tabs, _ in
+                                    guard let tab = tabs.first?.tab, workspace.layout.groups().contains(where: { $0.tabs.containsTab(tab) }) else { return false }
+                                    dropBefore = nil
+                                    workspace.moveTab(tab, to: id); return true
+                                }
+                                #endif
+                            }
                         }
-                    }.frame(height: 29).background(.quaternary.opacity(0.4))
-                        .onChange(of: node.active.map(NativeSourceKey.init), initial: true) { _, active in if let active { tabs.scrollTo(active) } }
-                        .onChange(of: node.tabs.map(NativeSourceKey.init)) { _, _ in if let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
-                        .onChange(of: workspace.tabRevealRequest) { _, _ in if workspace.focused == id, let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
-                        .onChange(of: node.active.map { workspace.label($0) }) { _, _ in if let active = node.active { tabs.scrollTo(active.nativeSourceKey) } }
-                        #if os(macOS)
-                        .coordinateSpace(name: "tabs-" + id)
-                        .onPreferenceChange(TabFramePreference.self) { tabFrames = $0 }
-                        .overlay {
-                            MacDropSurface(hover: { point in
-                                    dropBefore = point.flatMap { point in node.tabs.first { tabFrames[$0.nativeSourceKey]?.contains(point) == true }?.nativeSourceKey }
-                                }, drop: { tab, point in
-                                    let before = node.tabs.first { tabFrames[$0.nativeSourceKey]?.contains(point) == true }
-                                    workspace.moveTab(tab, to: id, before: before)
-                                    workspace.draggingTab = nil; dropBefore = nil; return true
-                                })
-                        }
-                        #else
-                        .dropDestination(for: TabDrag.self) { tabs, _ in
-                            guard let tab = tabs.first?.tab, workspace.layout.groups().contains(where: { $0.tabs.containsTab(tab) }) else { return false }
-                            dropBefore = nil
-                            workspace.moveTab(tab, to: id); return true
-                        }
-                        #endif
-                    }
+                    }.frame(height: 29)
                     Divider()
                     GeometryReader { geometry in
                         content(node.active).frame(width: geometry.size.width, height: geometry.size.height)
@@ -871,11 +1041,11 @@ struct PaneView: View {
                 workspace.layout.resize(id, ratio: node.ratio + (direction == .increment ? 0.05 : -0.05))
             }
     }
-    @ViewBuilder private func content(_ tab: String?) -> some View {
+    @ViewBuilder fileprivate func content(_ tab: String?, compact: Bool = false, onOpenFile: (() -> Void)? = nil) -> some View {
         if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .files {
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 0) { FileRows(nodes: workspace.files, workspace: workspace) }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 0) { FileRows(nodes: workspace.files, workspace: workspace, onOpenFile: onOpenFile) }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
                 }.accessibilityLabel("Files")
                 let folder = workspace.openFolderPath.isEmpty ? workspace.filesRoot : workspace.openFolderPath
                 PaneStatusBar {
@@ -948,7 +1118,7 @@ struct PaneView: View {
             }))
         } else {
             VStack(spacing: 0) {
-                Text("Open a file or move a tab here").foregroundStyle(.secondary).font(.callout)
+                Text(compact ? "Open a file from Files" : "Open a file or move a tab here").foregroundStyle(.secondary).font(.callout)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 PaneStatusBar { EmptyView() }
             }
@@ -2162,6 +2332,7 @@ struct FileRows: View {
     let nodes: [FileNode]
     var workspace: Workspace
     var nested = false
+    var onOpenFile: (() -> Void)? = nil
     private func label(_ node: FileNode) -> some View {
         let count = workspace.specificationCount(node.path)
         let decoration = FileNameDecoration(workspace: workspace, path: node.dir ? nil : node.path)
@@ -2186,7 +2357,7 @@ struct FileRows: View {
             VStack(alignment: .leading, spacing: 0) {
                 if node.dir {
                     DisclosureGroup {
-                        AnyView(FileRows(nodes: node.children ?? [], workspace: workspace, nested: true))
+                        AnyView(FileRows(nodes: node.children ?? [], workspace: workspace, nested: true, onOpenFile: onOpenFile))
                     } label: {
                         label(node)
                     }
@@ -2197,6 +2368,7 @@ struct FileRows: View {
                 } else {
                     HStack(spacing: 4) {
                         Button {
+                            onOpenFile?()
                             Task { await workspace.open(node) }
                         } label: {
                             label(node).frame(minHeight: 23)

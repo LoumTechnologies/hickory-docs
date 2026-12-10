@@ -55,11 +55,18 @@ including whitespace before an existing closer, passes the same hidden-source,
 composition and permission checks as other edits. Changing the persisted Enter
 mode affects open editors; the platform retains its own undo transaction.
 
+The phone view reads tab addresses from their existing pane groups and sends a
+selection back to that group. The modal drawer reuses Files, and opening it
+leaves pane content in place. The desktop and mobile bars give pinned headers
+a bounded region outside the horizontally scrolling row. Long labels truncate
+inside their header so they cannot take the width reserved for scrolling.
+
 <ui:copy id="simple-0d1e071614-0">
 package com.hickorydocs.simple
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.animation.animateColorAsState
@@ -227,18 +234,99 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
         }
 }
 
-@Composable fun Pane(workspace: Workspace, id: String) {
-    if (id == workspace.layout.rootID) {
-        LaunchedEffect(workspace.sourceNavigationEpoch, workspace.engine) {
-            val epoch = workspace.sourceNavigationEpoch
-            while (true) {
-                workspace.readFileGitChanges(epoch)
-                kotlinx.coroutines.delay(5000)
-            }
+@Composable internal fun WorkspacePaneObservation(workspace: Workspace) {
+    LaunchedEffect(workspace.sourceNavigationEpoch, workspace.engine) {
+        val epoch = workspace.sourceNavigationEpoch
+        while (true) {
+            workspace.readFileGitChanges(epoch)
+            kotlinx.coroutines.delay(5000)
         }
     }
     val clipboardContext=androidx.compose.ui.platform.LocalContext.current.applicationContext
     androidx.compose.runtime.SideEffect{workspace.engine?.let{engine->if(engine.snippetClipboardReader==null)engine.snippetClipboardReader={val manager=clipboardContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager;manager?.primaryClip?.let{clip->if(clip.itemCount>0)clip.getItemAt(0).text?.toString() else null}}}}
+}
+
+@Composable internal fun MobilePane(workspace: Workspace, drawer: DrawerState) {
+    val groups = workspace.layout.groups()
+    val destinations = groups.flatMap { group -> group.tabs.filter { it != "files" }.map { it to group.id } }
+    val active = workspace.active
+    LaunchedEffect(active) {
+        if (active == "files") {
+            groups.firstOrNull { it.active != null && it.active != "files" }?.let { workspace.focused = it.id }
+        }
+    }
+    val scope = rememberCoroutineScope()
+    fun dismissFiles() { scope.launch { drawer.close() } }
+    androidx.activity.compose.BackHandler(drawer.isOpen) { dismissFiles() }
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        gesturesEnabled = drawer.isOpen,
+        drawerContent = {
+            val width = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
+            ModalDrawerSheet(modifier = Modifier.width(minOf(width * .85f, 352.dp))) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Files", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { dismissFiles() }, modifier = Modifier.semantics { contentDescription = "Close Files" }) { Text("×") }
+                }
+                HorizontalDivider()
+                PaneContent(workspace, "files", workspace.focused, onOpenFile = { file ->
+                    dismissFiles()
+                    scope.launch { workspace.open(file) }
+                })
+            }
+        },
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                PaneContent(workspace, active?.takeUnless { it == "files" }, workspace.focused, compact = true)
+            }
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().height(48.dp).background(MaterialTheme.colorScheme.surfaceContainer)) {
+                TextButton(onClick = { scope.launch { drawer.open() } }, modifier = Modifier.width(58.dp).fillMaxHeight(),
+                    contentPadding = PaddingValues(0.dp)) { Text("Files") }
+                BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                    val pinned = destinations.filter { it.first in workspace.pinnedTabs }
+                    Row(Modifier.fillMaxSize()) {
+                        PinnedTabs(workspace, pinned, active, maxWidth * .6f, 48.dp)
+                        Row(Modifier.weight(1f).fillMaxHeight().horizontalScroll(rememberScrollState())) {
+                            destinations.filterNot { it.first in workspace.pinnedTabs }.forEach { (tab, group) ->
+                                key(tab) {
+                                    val reveal = remember { BringIntoViewRequester() }
+                                    LaunchedEffect(active, destinations) {
+                                        if (active == tab) { withFrameNanos { }; reveal.bringIntoView() }
+                                    }
+                                    PaneTabButton(workspace, tab, group, active, Modifier.widthIn(max = 160.dp).bringIntoViewRequester(reveal), 48.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun PinnedTabs(workspace: Workspace, tabs: List<Pair<String, String>>, active: String?, maxWidth: Dp, height: Dp) {
+    if (tabs.isEmpty()) return
+    Row(Modifier.width(minOf(maxWidth, 120.dp * tabs.size)).height(height)
+        .background(MaterialTheme.colorScheme.surfaceVariant)) {
+        tabs.forEach { (tab, group) ->
+            key(tab) { PaneTabButton(workspace, tab, group, active, Modifier.weight(1f).semantics { stateDescription = "Pinned" }, height) }
+        }
+    }
+}
+
+@Composable private fun PaneTabButton(workspace: Workspace, tab: String, group: String, active: String?, modifier: Modifier, height: Dp) {
+    val selected = active == tab
+    Box(modifier.height(height)
+        .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+        .selectable(selected, role = Role.Tab, onClick = { workspace.show(tab, group) })
+        .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+        Text(workspace.label(tab), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+    }
+}
+
+@Composable fun Pane(workspace: Workspace, id: String) {
     val node = workspace.layout.nodes[id] ?: return
     if (node.first != null && node.second != null) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -278,45 +366,51 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
     var dropBefore by remember { mutableStateOf<String?>(null) }
     val target = tabDropTarget(workspace, id, null) { if (it) dropBefore = null }
     Column(Modifier.fillMaxSize().onFocusChanged { if (it.hasFocus) workspace.focused = id }.focusGroup()) {
-        Row(Modifier.fillMaxWidth().height(29.dp).background(MaterialTheme.colorScheme.surfaceContainer)
-            .dragAndDropTarget(shouldStartDragAndDrop = { TAB_MIME in it.mimeTypes() }, target = target).horizontalScroll(rememberScrollState())) {
-            val palette = MaterialTheme.colorScheme
-            val activeColor = palette.primary
-            node.tabs.forEach { tab ->
-                key(tab, palette.onSurface) {
-                    val tabTarget = tabDropTarget(workspace, id, tab) { targeted ->
-                        if (targeted) dropBefore = tab else if (dropBefore == tab) dropBefore = null
-                    }
-                    val active = node.active == tab
-                    val reveal = remember { BringIntoViewRequester() }
-                    LaunchedEffect(active, node.tabs.size, workspace.tabRevealRequest, workspace.label(tab)) { if (active) { withFrameNanos { }; reveal.bringIntoView() } }
-                    val tabTextColor = if (active) palette.onSecondaryContainer else palette.onSurface
-                    val tabColor by animateColorAsState(
-                        if (active) palette.secondaryContainer else palette.surfaceContainer,
-                        animationSpec = tween(SIMPLE_EMPHASIS_MS, easing = SimpleMotionEasing), label = "Tab emphasis")
-                    Row(Modifier.bringIntoViewRequester(reveal).background(tabColor)
-                        .drawWithContent {
-                            drawContent()
-                            if (node.active == tab) drawRect(activeColor, size = Size(size.width, 2.dp.toPx()))
-                            if (dropBefore == tab) drawRect(activeColor, size = Size(2.dp.toPx(), size.height))
-                        }
-                        .dragAndDropTarget(shouldStartDragAndDrop = { TAB_MIME in it.mimeTypes() }, target = tabTarget)
-                        .dragAndDropSource { _ -> DragAndDropTransferData(ClipData(ClipDescription("hickory-tab", arrayOf(TAB_MIME)), ClipData.Item(tab))) }) {
-                        val file = workspace.fileTabTarget(tab)
-                        if (file == null) {
-                            Text(workspace.label(tab), fontSize = 13.sp, color = tabTextColor,
-                                modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
-                        } else {
-                            FileContextLabel(file, workspace, tab, open = { workspace.show(tab, id) }) { click, decoration ->
-                                DecoratedFileName(file.name, decoration, tabTextColor,
-                                    click.padding(horizontal = 7.dp, vertical = 5.dp))
+        BoxWithConstraints(Modifier.fillMaxWidth().height(29.dp).background(MaterialTheme.colorScheme.surfaceContainer)) {
+            val pinned = node.tabs.filter { it in workspace.pinnedTabs }.map { it to id }
+            Row(Modifier.fillMaxSize()) {
+                PinnedTabs(workspace, pinned, node.active, maxWidth * .6f, 29.dp)
+                Row(Modifier.weight(1f).fillMaxHeight()
+                    .dragAndDropTarget(shouldStartDragAndDrop = { TAB_MIME in it.mimeTypes() }, target = target).horizontalScroll(rememberScrollState())) {
+                    val palette = MaterialTheme.colorScheme
+                    val activeColor = palette.primary
+                    node.tabs.filterNot { it in workspace.pinnedTabs }.forEach { tab ->
+                        key(tab, palette.onSurface) {
+                            val tabTarget = tabDropTarget(workspace, id, tab) { targeted ->
+                                if (targeted) dropBefore = tab else if (dropBefore == tab) dropBefore = null
+                            }
+                            val active = node.active == tab
+                            val reveal = remember { BringIntoViewRequester() }
+                            LaunchedEffect(active, node.tabs.size, workspace.tabRevealRequest, workspace.label(tab)) { if (active) { withFrameNanos { }; reveal.bringIntoView() } }
+                            val tabTextColor = if (active) palette.onSecondaryContainer else palette.onSurface
+                            val tabColor by animateColorAsState(
+                                if (active) palette.secondaryContainer else palette.surfaceContainer,
+                                animationSpec = tween(SIMPLE_EMPHASIS_MS, easing = SimpleMotionEasing), label = "Tab emphasis")
+                            Row(Modifier.bringIntoViewRequester(reveal).background(tabColor)
+                                .drawWithContent {
+                                    drawContent()
+                                    if (node.active == tab) drawRect(activeColor, size = Size(size.width, 2.dp.toPx()))
+                                    if (dropBefore == tab) drawRect(activeColor, size = Size(2.dp.toPx(), size.height))
+                                }
+                                .dragAndDropTarget(shouldStartDragAndDrop = { TAB_MIME in it.mimeTypes() }, target = tabTarget)
+                                .dragAndDropSource { _ -> DragAndDropTransferData(ClipData(ClipDescription("hickory-tab", arrayOf(TAB_MIME)), ClipData.Item(tab))) }) {
+                                val file = workspace.fileTabTarget(tab)
+                                if (file == null) {
+                                    Text(workspace.label(tab), fontSize = 13.sp, color = tabTextColor,
+                                        modifier = Modifier.clickable { workspace.show(tab, id) }.padding(horizontal = 7.dp, vertical = 5.dp))
+                                } else {
+                                    FileContextLabel(file, workspace, tab, open = { workspace.show(tab, id) }) { click, decoration ->
+                                        DecoratedFileName(file.name, decoration, tabTextColor,
+                                            click.padding(horizontal = 7.dp, vertical = 5.dp))
+                                    }
+                                }
+                                Text("×", color = tabTextColor, modifier = Modifier.clickable { workspace.close(tab) }.semantics { contentDescription = "Close ${workspace.label(tab)}" }.padding(horizontal = 6.dp, vertical = 5.dp))
                             }
                         }
-                        Text("×", color = tabTextColor, modifier = Modifier.clickable { workspace.close(tab) }.semantics { contentDescription = "Close ${workspace.label(tab)}" }.padding(horizontal = 6.dp, vertical = 5.dp))
                     }
-                }
+                    Spacer(Modifier.width(20.dp).height(29.dp))
             }
-            Spacer(Modifier.width(20.dp).height(29.dp))
+            }
         }
         HorizontalDivider()
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -3318,7 +3412,9 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 }
 
-@Composable private fun PaneContent(workspace: Workspace, tab: String?, group: String) {
+@Composable private fun PaneContent(
+    workspace: Workspace, tab: String?, group: String, compact: Boolean = false, onOpenFile: ((FileNode) -> Unit)? = null,
+) {
     val conversation = workspace.agentSession(tab)
     if (conversation != null) { key(conversation) { AgentPane(workspace.engine, conversation, workspace) }; return }
     val path = (tab?.let(::tabIdentity) as? SourceTabIdentity.Source)?.path
@@ -3330,7 +3426,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     when (tab) {
         "files" -> Column(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(5.dp)) {
-                FileRows(workspace.files, workspace)
+                FileRows(workspace.files, workspace, onOpenFile = onOpenFile)
             }
             PaneStatusBar {
                 PaneStatusText(workspace.directoryScope.ifEmpty { workspace.filesRoot }, Modifier.weight(1f))
@@ -3362,7 +3458,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
         "agent" -> AgentPane(workspace.engine, workspace.agent, workspace)
         null -> Column(Modifier.fillMaxSize()) {
-            Text("Open a file or move a tab here", modifier = Modifier.weight(1f).padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (compact) "Open a file from Files" else "Open a file or move a tab here", modifier = Modifier.weight(1f).padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             PaneStatusBar()
         }
         else -> workspace.bufferForTab(tab)?.let { buffer ->
@@ -3521,7 +3617,9 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
 // Branches draw in child indentation, using the measured subtree height and Material outline color.
 // The final sibling ends at its first text line; decoration never adds an input target.
 @OptIn(ExperimentalFoundationApi::class)
-@Composable private fun FileRows(nodes: List<FileNode>, workspace: Workspace, nested: Boolean = false) {
+@Composable private fun FileRows(
+    nodes: List<FileNode>, workspace: Workspace, nested: Boolean = false, onOpenFile: ((FileNode) -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
     val guide = MaterialTheme.colorScheme.outlineVariant
     nodes.forEachIndexed { index, node ->
@@ -3558,7 +3656,7 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                         }
                     } else {
                         FileContextLabel(node, workspace, modifier = Modifier.weight(1f),
-                            open = { scope.launch { workspace.open(node) } }) { click, decoration ->
+                            open = { if (onOpenFile != null) onOpenFile(node) else scope.launch { workspace.open(node) } }) { click, decoration ->
                             DecoratedFileName(node.name, decoration, MaterialTheme.colorScheme.onSurface,
                                 click.fillMaxWidth().padding(vertical = 4.dp))
                         }
@@ -3567,7 +3665,7 @@ private data class FileNameDecoration(val dirty: Boolean, val git: Boolean, val 
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
                 }
-                if (node.dir && expanded) FileRows(node.children, workspace, nested = true)
+                if (node.dir && expanded) FileRows(node.children, workspace, nested = true, onOpenFile = onOpenFile)
             }
         }
     }

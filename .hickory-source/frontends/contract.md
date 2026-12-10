@@ -5,6 +5,21 @@ For maintainers implementing the complete IDE contract across browser, macOS,
 iOS, Android, KDE/Linux and Windows while preserving the compact editor. Earlier dated slice receipts
 retain their original limits; they do not narrow the required outcomes below.
 
+## Navigate panes on a phone
+
+iOS, Android and compact browser workspaces open with one main pane. The
+bottom tab bar switches among open sources and utilities. Files opens from
+the bottom bar as a left drawer over the current content. Tap a file to
+dismiss the drawer and open its source through the normal editor path.
+
+The View menu on mobile offers an opt-in desktop layout. The preference
+survives restarting the frontend. Changing navigation layouts uses the
+current workspace's tab groups and drafts from the same workspace model.
+
+Pin or unpin the active tab from the pane menu. On mobile and desktop, the
+pinned headers stay visible while the other headers scroll. The pinned
+region truncates long labels to leave space for the scrolling region.
+
 ## IDE parity required by the maintainer
 
 In the browser, **Run** beside a saved or Markdown-authored F# script starts
@@ -4947,6 +4962,17 @@ The language bridge requests versioned child diagnostics and rejects explicit ob
 
 Each simple UI compares available source with the outer engine evidence before enabling source positions. A coincidentally equal window counter cannot override contradictory hash evidence. Browser messages appear before asynchronous digest checking; obsolete hash replies cannot attach to edited or switched source. Each report retains its own evidence: an unknown contribution cannot disable a current contribution beside it. Unknown evidence leaves messages readable without granting positions. This is revision evidence for reported source, not a project-analysis completeness claim or proof that tests passed. Two focused Rust notification-path tests, four browser proof/Problems checks, three source-review compatibility checks, one hash/counter safety case each on Swift and Kotlin, TypeScript checking, iOS compilation, reconstruction and ownership audit passed. The rebuilt-engine real-provider Problems witness confirms current hash-bound locations, precise Next problem navigation, unchanged editor geometry, retained edits and unchanged disk. Native background reply gating is implemented; device-level IME, pointer and accessibility acceptance remains separate.
 
+## Place related panes beside their source
+
+An admitted debugger launch opens Debug Terminal below the pane containing its
+source. Find that pane from the launch source even if focus changed while the
+debugger started. Reuse the aligned group below it when the workspace is
+already split. Otherwise split the source group vertically, keep its active
+tab on top and open the terminal in the new bottom group. Repeated launches
+use one Debug Terminal tab. Compact layouts use the same tree for tab
+navigation.
+
+
 ## Acquire workspace source independently of panes
 
 The file tree exposes optional language-routing facts from the engine without parsing each file. Background discovery consumes those facts on all simple platforms, counts generated outputs and unclassified files separately, and never treats either omission as analysis success. Candidate enumeration uses the retained workspace root rather than the folder currently shown in Files.
@@ -4961,17 +4987,6 @@ HTTP fixture preserved the selected editor, draft and caret. The focused
 Android HTTP fixture also verified scroll, redo, active-tab close and focus
 across panes. See `target/apple-delayed-tab-open-focused.log` and
 `target/android-delayed-open-focused-receipt/` for the controller replays.
-
-## Place related panes beside their source
-
-An admitted debugger launch opens Debug Terminal below the pane containing its
-source. Find that pane from the launch source even if focus changed while the
-debugger started. Reuse the aligned group below it when the workspace is
-already split. Otherwise split the source group vertically, keep its active
-tab on top and open the terminal in the new bottom group. Repeated launches
-use one Debug Terminal tab. Compact layouts use the same tree for tab
-navigation.
-
 
 Android now carries the selected provider result's source and caret evidence
 through the destination read. The held HTTP regression changed the originating

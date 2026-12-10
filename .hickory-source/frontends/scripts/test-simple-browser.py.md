@@ -2046,6 +2046,11 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
+        mobile_paths = []
+        if "--mobile-navigation-only" in sys.argv:
+            mobile_paths = [f"workspace-file-{number:02d}.txt" for number in range(5)]
+            for path in mobile_paths:
+                (folder / path).write_text(path + "\n")
         if {"--standalone-build-only", "--standalone-rebuild-only", "--standalone-clean-only"}.intersection(sys.argv):
             standalone_build_fixture(folder)
         package_fixture = None
@@ -2507,7 +2512,7 @@ raise RuntimeError('wrong assistant fence')
             vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
                          cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
             driver = BrowserDriver(origin(vite) + ("/" if root_entry else "/simple.html"), navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not rust_occurrences and not rust_inline_reading and not rust_hover and not rust_navigation and not rust_everyday and not rust_grouped and not editor_commands and not any(
-                flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
+                flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only", "--mobile-navigation-only"]))
             if rust_room:
                 rust_workspace_room_acceptance(driver, folder)
                 print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
@@ -2606,6 +2611,10 @@ raise RuntimeError('wrong assistant fence')
             elif rust_source:
                 rust_workspace_source_acceptance(driver, folder, built=rust_built)
                 print("Browser: verified bounded Find, three source replacements for 350,000 touching matches, guarded saves, and cancellable regex search")
+            elif "--mobile-navigation-only" in sys.argv:
+                driver.act("mobile-navigation", url=driver.url, paths=mobile_paths)
+                assert (folder / "notes.txt").read_bytes() == b"before"
+                print("Browser: mobile drawer, fixed pins, desktop opt-in and draft retention passed")
             elif "--workspace-welcome-only" in sys.argv:
                 welcome_acceptance(driver)
                 print("Browser: direct workspace opening, explicit server address, directory browsing and cancellation passed")
