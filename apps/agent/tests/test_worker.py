@@ -11,7 +11,7 @@ from pathlib import Path
 
 from hickory_agent_worker.actions import parse_action
 from hickory_agent_worker.runtime import Broker, execute
-from hickory_agent_worker.core import Agent, Config
+from hickory_agent_worker.core import Agent, Config, StepLimitReached
 from hickory_agent_worker.cli import ReplayModel, DevelopmentTools, ToolBridge
 from hickory_agent_worker.hosted import monty, LIMITS, Tools as HostedTools
 
@@ -220,6 +220,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(model.calls, 2)
         with self.assertRaisesRegex(RuntimeError, 'iteration limit'):
             Agent(ReplayModel([{'done': 'Unverified'}]), Tools(False), None).run(Config('Task', max_turns=1))
+
+    def test_final_interactive_step_cannot_execute_or_complete(self):
+        for action in ({'python': 'edit()'}, {'tool': 'create_doc', 'arguments': {}},
+                       {'done': 'Claim completion'}):
+            with self.subTest(action=action):
+                tools = Tools()
+                calls = []
+                tools.call = lambda name, arguments: calls.append((name, arguments))
+                agent = Agent(ReplayModel([action]), tools,
+                              lambda code: self.fail('Final step executed a snippet'))
+                with self.assertRaises(StepLimitReached) as stopped:
+                    agent.run(Config('Task', max_turns=1, summarize_on_step_limit=True,
+                                     tools={'tools': [{'name': 'create_doc'}]}))
+                self.assertEqual(str(stopped.exception), '')
+                self.assertEqual(tools.completions, [])
+                self.assertEqual(calls, [])
 
     def test_cancellation_prevents_model_and_tool_calls(self):
         with self.assertRaisesRegex(RuntimeError, 'cancelled'):

@@ -8,7 +8,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use hickory_agent::{AgentEvent, LlmClient, PriorTurn, Usage};
+use hickory_agent::{AgentEvent, LlmClient, PriorTurn};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::{Path as FsPath, PathBuf}, sync::Arc, time::Duration};
@@ -1334,7 +1334,7 @@ pub(super) async fn run_turn(
     prompt: String,
     prior_turns: Vec<PriorTurn>,
     identity: TurnIdentity,
-) -> Result<(String, Usage), String> {
+) -> Result<crate::python_agent::Outcome, String> {
     let queue = queue(state, doc);
     {
         let mut inbox = queue.context.lock().unwrap();
@@ -1421,6 +1421,7 @@ pub(super) async fn run_turn(
     let conversation = crate::python_agent::Conversation {
         private_prediction: false,
         require_private_verification: false,
+        summarize_on_step_limit: true,
         session: Some(identity.session),
         session_storage: Some(storage),
         subject: Some(subject),
@@ -1485,11 +1486,11 @@ pub(super) async fn run_turn(
     drop(tx);
     let _ = forwarder.await;
     result
-        .map(|outcome| {
+        .map(|mut outcome| {
             if let Some(capture) = state.agent.projects.lock().unwrap().get_mut(&identity_turn) {
-                capture.artifact = outcome.artifact;
+                capture.artifact = outcome.artifact.take();
             }
-            (outcome.summary, outcome.usage)
+            outcome
         })
         .map_err(|e| format!("{e:#}"))
 }

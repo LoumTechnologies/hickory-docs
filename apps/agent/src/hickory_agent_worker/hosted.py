@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from pydantic_monty import Monty
 from .runtime import Broker, execute
-from .core import Agent, Config, ModelResponse
+from .core import Agent, Config, ModelResponse, StepLimitReached
 from .context import HostedContext
 
 
@@ -76,6 +76,10 @@ def main():
                     lambda kind, data: broker.call('record', {'kind': kind, 'data': data}),
                     context=HostedContext(broker, bootstrap.get('context_references', [])))
                 agent.run(Config(**bootstrap))
+    except StepLimitReached as stopped:
+        # This exit carries prose, not the acceptance receipt sent by complete.
+        broker.send({'method': 'exit', 'params': {'step_limit_summary': str(stopped)}})
+        return
     except Exception as exc:
         broker.send({'method': 'exit', 'params': {'error': str(exc)}})
         return

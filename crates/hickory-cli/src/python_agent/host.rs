@@ -809,27 +809,33 @@ impl Host<'_> {
                         .context("Accepted artifact entry missing")?
                         .clone();
                 }
-                append(
-                    &self.session,
-                    SessionEvent::Assistant {
-                        prose: &self.summary,
-                        action: None,
-                        reasoning: None,
-                    },
-                )?;
-                (self.on_event)(AgentEvent::Token {
-                    data: self.summary.clone(),
-                });
-                (self.on_event)(AgentEvent::ResponseComplete {
-                    text: self.summary.clone(),
-                });
-                (self.on_event)(AgentEvent::Done {
-                    summary: self.summary.clone(),
-                });
-                self.finished = true;
+                self.finish_response()?;
                 Ok(json!({"accepted":true}))
             }
             _ => bail!("Unknown agent protocol method {method}"),
         }
+    }
+
+    // Finishing an answer does not itself verify a changeset.
+    pub(super) fn finish_response(&mut self) -> Result<()> {
+        append(
+            &self.session,
+            SessionEvent::Assistant {
+                prose: &self.summary,
+                action: None,
+                reasoning: None,
+            },
+        )?;
+        (self.on_event)(AgentEvent::Token {
+            data: self.summary.clone(),
+        });
+        (self.on_event)(AgentEvent::ResponseComplete {
+            text: self.summary.clone(),
+        });
+        (self.on_event)(AgentEvent::Done {
+            summary: self.summary.clone(),
+        });
+        self.finished = true;
+        Ok(())
     }
 }

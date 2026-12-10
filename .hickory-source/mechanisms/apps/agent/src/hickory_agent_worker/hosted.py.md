@@ -46,7 +46,7 @@ from .runtime import Broker, execute
 ### `Agent`
 
 <storycode:copy id="f-0e03aa3e36b2-Agent">
-from .core import Agent, Config, ModelResponse
+from .core import Agent, Config, ModelResponse, StepLimitReached
 </storycode:copy>
 <a id="f-0e03aa3e36b2-HostedContext"></a>
 ### `HostedContext`
@@ -153,6 +153,10 @@ def main():
                     lambda kind, data: broker.call('record', {'kind': kind, 'data': data}),
                     context=HostedContext(broker, bootstrap.get('context_references', [])))
                 agent.run(Config(**bootstrap))
+    except StepLimitReached as stopped:
+        # This exit carries prose, not the acceptance receipt sent by complete.
+        broker.send({'method': 'exit', 'params': {'step_limit_summary': str(stopped)}})
+        return
     except Exception as exc:
         broker.send({'method': 'exit', 'params': {'error': str(exc)}})
         return

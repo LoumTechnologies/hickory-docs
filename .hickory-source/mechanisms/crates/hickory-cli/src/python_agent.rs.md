@@ -214,6 +214,7 @@ pub struct Conversation {
     /// Trusted host opt-in; requires an already bound engine workspace and fresh context.
     pub private_prediction: bool,
     pub require_private_verification: bool,
+    pub summarize_on_step_limit: bool,
     pub session: Option<PathBuf>,
     /// Host-selected storage root; never supplied by a model or worker.
     pub session_storage: Option<PathBuf>,
@@ -238,6 +239,7 @@ pub struct Outcome {
     pub summary: String,
     pub usage: Usage,
     pub artifact: Option<crate::changeset::Artifact>,
+    pub step_limit_reached: bool,
 }
 </storycode:copy>
 <a id="f-609d98dd1fad-Proposal"></a>
@@ -817,6 +819,11 @@ pub async fn run_with_context(
 <a id="f-609d98dd1fad-run_conversation"></a>
 ### `run_conversation`
 
+The worker can finish by reporting a step-limit summary instead of calling
+`complete`. Accept that exit only for a host-enabled conversation at its
+configured step limit. Record and display the summary as an answer without
+producing a verified changeset.
+
 At bootstrap, separate selected image bytes from the editor JSON and import them
 as immutable artifacts. Only those explicit references enter the worker's image
 selection policy. Text files stay readable UTF-8, while arbitrary binary files
@@ -1176,6 +1183,8 @@ pub async fn run_conversation(
     bootstrap["context_layout"] = json!(limits.context_layout);
     bootstrap["context_limit"] = json!(limits.context_bytes);
     bootstrap["document_handoff"] = json!(limits.document_handoff);
+    let summarize_on_step_limit = conversation.summarize_on_step_limit && private.is_none();
+    bootstrap["summarize_on_step_limit"] = json!(summarize_on_step_limit);
     let run_seconds = limits.run_seconds;
     let mut host = Host {
         limits,
@@ -1234,6 +1243,24 @@ pub async fn run_conversation(
                 .as_str()
                 .context("Missing protocol method")?;
             if method == "exit" {
+                if let Some(summary) = request["params"]["step_limit_summary"].as_str() {
+                    ensure!(
+                        summarize_on_step_limit && !host.finished && host.turns == config.max_turns,
+                        "Unexpected step-limit summary"
+                    );
+                    metadata(
+                        &session,
+                        "python-step-limit",
+                        &json!({"steps":host.turns,"verification":"unrun"}),
+                    )?;
+                    host.summary = "**Step limit reached.** Send a follow-up to continue.".into();
+                    if !summary.is_empty() {
+                        host.summary.push_str("\n\n");
+                        host.summary.push_str(summary);
+                    }
+                    host.finish_response()?;
+                    return Ok(true);
+                }
                 ensure!(
                     host.finished,
                     "Worker exited without model completion: {}",
@@ -1241,7 +1268,7 @@ pub async fn run_conversation(
                         .as_str()
                         .unwrap_or("No current accepted changeset")
                 );
-                return Ok(());
+                return Ok(false);
             }
             sequence += 1;
             ensure!(
@@ -1276,7 +1303,7 @@ pub async fn run_conversation(
         }
         bail!("Worker request budget exhausted")
     };
-    let result: Result<()> = tokio::select! {
+    let result: Result<bool> = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(run_seconds), worker_run) =>
             result.unwrap_or_else(|_| Err(anyhow::anyhow!("Python agent exceeded the configured runtime limit"))),
         _ = async {
@@ -1319,13 +1346,16 @@ pub async fn run_conversation(
             &json!({"error":format!("{error:#}"),"cancellation":if error.to_string() == hickory_agent::STOPPED_BY_USER { Some("Python agent cancelled") } else { None },"verification":"unrun"}),
         )?;
     }
-    if let Err(error) = result {
-        if let Some(failure) = host.private_failure {
-            return Err(failure.into());
+    let step_limit_reached = match result {
+        Ok(limited) => limited,
+        Err(error) => {
+            if let Some(failure) = host.private_failure {
+                return Err(failure.into());
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
-    let artifact = if host.private.is_some() || read_only {
+    };
+    let artifact = if host.private.is_some() || read_only || step_limit_reached {
         None
     } else {
         Some(host.server.agent_completion()?)
@@ -1335,6 +1365,7 @@ pub async fn run_conversation(
         session,
         summary: host.summary,
         usage: host.usage,
+        step_limit_reached,
     })
 }
 </storycode:copy>

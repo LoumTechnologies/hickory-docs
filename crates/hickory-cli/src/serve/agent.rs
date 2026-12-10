@@ -813,9 +813,12 @@ pub async fn start_turn(
             )
             .await
         };
+        // A step-limit summary is a normal conversation reply, but never an
+        // explanation that can complete a project capture.
+        let completion = outcome.as_ref().ok().filter(|reply| !reply.step_limit_reached);
         match project_capture {
             Ok(Some(mut capture)) => {
-                if outcome.is_ok()
+                if completion.is_some()
                     && let Some(artifact) = task_state
                         .agent
                         .projects
@@ -831,7 +834,7 @@ pub async fn start_turn(
                     &task_state,
                     &run_key,
                     capture,
-                    outcome.as_ref().ok().map(|(answer, _)| answer.as_str()),
+                    completion.map(|reply| reply.summary.as_str()),
                 )
                 .await
             }
@@ -846,7 +849,7 @@ pub async fn start_turn(
                 );
             }
         }
-        if outcome.is_ok() && !plan
+        if completion.is_some() && !plan
             && !task_state
                 .agent
                 .projects
@@ -883,7 +886,12 @@ pub async fn start_turn(
             status
         };
         let message_time = recorded_message_time(&record.path, &run_key);
-        task_state.agent.finish(&doc_id, &run_key, outcome, message_time);
+        task_state.agent.finish(
+            &doc_id,
+            &run_key,
+            outcome.map(|reply| (reply.summary, reply.usage)),
+            message_time,
+        );
         super::agent_projects::release(&task_state, &run_key);
 
         task_state
@@ -973,8 +981,7 @@ impl AgentHub {
 }
 
 /// Run one agent turn to completion, streaming its events on the run
-/// channel. Returns the final answer plus the turn's total token usage, or
-/// the error message to record.
+/// channel. Returns the answer and its completion state, or the error to record.
 /// Where a turn is recorded and how it is named in the file.
 pub(super) struct TurnIdentity {
     pub(super) changeset: Option<crate::changeset::Contract>,
@@ -1000,7 +1007,7 @@ async fn run_turn(
     prompt: String,
     prior_turns: Vec<PriorTurn>,
     identity: TurnIdentity,
-) -> Result<(String, Usage), String> {
+) -> Result<crate::python_agent::Outcome, String> {
     // Flush the live room to disk first: the agent's edit session reads the
     // file, and running against text missing the newest keystrokes would
     // edit a document the user is no longer looking at.

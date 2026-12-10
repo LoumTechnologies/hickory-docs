@@ -152,6 +152,7 @@ class Config:
     prior_turns: list[dict] = field(default_factory=list)
     tools: dict = field(default_factory=dict)
     context_references: list[str] = field(default_factory=list)
+    summarize_on_step_limit: bool = False
 
 
 </storycode:copy>
@@ -170,6 +171,11 @@ class State(TypedDict):
 <a id="f-afffc8ba20eb-Agent"></a>
 ### `Agent`
 
+Interactive turns reserve the last model step for a plain-text handoff. Keep
+the observations from the working steps, replace the action instructions for
+the final request, and leave the graph before parsing or executing any action.
+The hosted adapter reports this separately from accepted completion.
+
 At a successful submission, the trusted tool adapter asks the host to recheck freshness before replacing exploratory messages with the accepted document. The original task, prior user exchanges and editor selection remain; the immutable context ledger retains ancestry. A refused handoff keeps the exploration. Cut-off replies are recorded but cannot execute.
 
 A fresh request still needs its task stage. In the local pilot, acceptance followed by context replacement caused the model to restart tool work rather than finish. The host now adds an explicit finalization-stage instruction only after a current accepted artifact exists. It still requires assessing unmet task requirements; neither this instruction nor a model summary can bypass completion verification.
@@ -182,6 +188,10 @@ a narrower read or inspect current state before making another edit. The host
 records the tool result independently of this observation.
 
 <storycode:copy id="f-afffc8ba20eb-Agent">
+class StepLimitReached(Exception):
+    """Carries an optional handoff summary, with no completion receipt."""
+
+
 class Agent:
     def __init__(self, model: ModelClient, tools: ToolClient, execute,
                  record=lambda kind, data: None, cancelled=lambda: False, context: ContextClient | None = None):
@@ -206,6 +216,8 @@ class Agent:
                 '\nThis turn is in read-only planning mode. Inspect with the advertised tools. '
                 'Return a proposed plan in the done field. Do not submit a changeset or claim implementation.'
             )
+        if config.summarize_on_step_limit:
+            guidance += f'\nThe last of {config.max_turns} steps is reserved for a tool-free progress summary.'
         self.messages = [{'role': 'system', 'content': guidance +
                           '\nTool schemas:\n' + json.dumps(config.tools)}]
         for turn in config.prior_turns:
@@ -237,8 +249,9 @@ class Agent:
 
         def model(state):
             self.check_cancelled()
+            summarizing = config.summarize_on_step_limit and state['turns'] == config.max_turns - 1
             # Only the trusted adapter can request a current host-checked handoff.
-            if config.document_handoff and hasattr(self.tools, 'take_handoff'):
+            if not summarizing and config.document_handoff and hasattr(self.tools, 'take_handoff'):
                 try:
                     handoff = self.tools.take_handoff()
                 except Exception as exc:
@@ -270,6 +283,13 @@ class Agent:
                         'new edits still require review and a fresh accepted submission. '
                         'Source-output equality alone does not prove runtime correctness.')
             self.context.boundary(self.messages)
+            if summarizing:
+                self.messages[0]['content'] = (
+                    'The agent has reached its final step. Tools and completion submission are unavailable. '
+                    'Reply in plain text, without code or action objects. Briefly summarize what was actually done, '
+                    'what remains or is blocked, and the next useful step. Base the summary on the conversation '
+                    'and tool receipts. Do not claim completion or verification.'
+                )
             if len(json.dumps(self.messages).encode()) > config.context_limit:
                 raise RuntimeError('Conversation context budget exhausted; start a new turn')
             bundle = self.context.prepare(self.messages)
@@ -292,6 +312,12 @@ class Agent:
             self.record('inference-metrics', response.metrics)
             self.context.response(raw, bundle)
             self.messages.append({'role': 'assistant', 'content': raw})
+            if summarizing:
+                self.check_cancelled()
+                summary = raw.strip()
+                if response.finish_reason in ('length', 'max_tokens') or summary.startswith(('{', '```')):
+                    summary = ''
+                raise StepLimitReached(summary)
             if response.finish_reason in ('length', 'max_tokens'):
                 observe({'ok': False, 'kind': 'model_response_truncated',
                          'tool_execution_started': False,

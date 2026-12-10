@@ -1480,3 +1480,40 @@ async fn sandboxed_command_git_init_requires_its_own_agent_pane_grant() {
     );
     assert!(source.contains("\"exit_status\":0"), "{source}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn python_step_limit_keeps_an_unverified_reply_for_the_next_turn() {
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    let progress = "I located note.md. No edits were made.";
+    let model = Model::new(std::iter::repeat_n(json!({"tool":"list_docs","arguments":{}}), 19));
+    model.replies.lock().unwrap().push_back(progress.into());
+    model.replies.lock().unwrap().push_back(json!({"done":"Ready to continue."}).to_string());
+    app.state.agent.set_llm_override(model.clone());
+
+    let id = app.send("Find the note and improve it", None).await;
+    let turn = app.wait(&id).await;
+    assert_eq!(turn["status"], "ok", "{turn}");
+    let answer = turn["answer"].as_str().unwrap();
+    assert!(answer.contains("Step limit reached"));
+    assert!(answer.contains(progress));
+    let session = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
+    assert!(session.contains("python-step-limit"));
+    assert!(!session.contains("python-verified-changeset"));
+    assert!(!session.contains("python-runtime-failure"));
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 20);
+        assert!(requests[19][0].content.contains("Tools and completion submission are unavailable"));
+        assert!(!requests[19][0].content.contains("Tool schemas"));
+        assert!(requests[19].iter().any(|message| message.content.contains("Worker observation")));
+    }
+
+    let next = app.send("/plan Continue from the previous step", Some(&id)).await;
+    let resumed = app.wait(&next).await;
+    assert_eq!(resumed["answer"], "Ready to continue.", "{resumed}");
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 21);
+    assert!(requests[20].iter().any(|message| message.content.contains(progress)));
+}

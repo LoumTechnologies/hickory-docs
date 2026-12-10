@@ -1377,6 +1377,53 @@ async fn sandboxed_command_git_init_requires_its_own_agent_pane_grant() {
 }
 </storycode:copy>
 
-<storycode:file path="crates/hickory-cli/tests/serve_python_agent.rs"><storycode:paste select="#f-08f0cd3133cc-SUBMIT"/><storycode:paste select="#f-08f0cd3133cc-Model"/><storycode:paste select="#f-08f0cd3133cc-impl-Model"/><storycode:paste select="#f-08f0cd3133cc-impl-LlmClient-for-Model"/><storycode:paste select="#f-08f0cd3133cc-App"/><storycode:paste select="#f-08f0cd3133cc-impl-Drop-for-App"/><storycode:paste select="#f-08f0cd3133cc-impl-App"/><storycode:paste select="#f-08f0cd3133cc-python"/><storycode:paste select="#f-08f0cd3133cc-python_agent_uses_originating_window_ui_tools_with_retained_context"/><storycode:paste select="#f-08f0cd3133cc-python_literate_view_uses_ui_without_creating_a_synthetic_document"/><storycode:paste select="#f-08f0cd3133cc-python_agent_delivers_captured_ui_images_as_selected_provider_content"/><storycode:paste select="#f-08f0cd3133cc-ui_transport_case"/><storycode:paste select="#f-08f0cd3133cc-runtime_setup_refuses_invalid_installations_and_reserved_acp_ids"/><storycode:paste select="#f-08f0cd3133cc-python_turn_requires_review_streams_receipts_and_rehydrates_its_branch"/><storycode:paste select="#f-08f0cd3133cc-stop_cancels_a_pending_python_review_and_keeps_the_audit"/><storycode:paste select="#f-08f0cd3133cc-accepting_a_stale_proposal_preserves_live_human_typing"/><storycode:paste select="#f-08f0cd3133cc-cancelling_active_inference_records_uncertain_delivery"/><storycode:paste select="#f-08f0cd3133cc-review_investigation_links_real_response_refused_edits_and_cancellation"/><storycode:paste select="#f-08f0cd3133cc-explicit_context_updates_compare_actual_reads_and_deliver_only_on_child_boundary"/><storycode:paste select="#bounded-workspace-agent-http"/><storycode:paste select="#command-agent-pane-witness"/></storycode:file>
+### Continue after the Agent pane reaches its step limit
+
+Drive a normal editing turn through the real worker with a scripted model.
+The twentieth request still includes the earlier observations, with the tool
+schema replaced by the summary instructions. The reply survives in history
+and the follow-up can finish on a fresh budget.
+
+<storycode:copy id="interactive-python-step-limit">
+
+#[tokio::test(flavor = "multi_thread")]
+async fn python_step_limit_keeps_an_unverified_reply_for_the_next_turn() {
+    let Some(python) = python() else { return };
+    let app = App::start().await;
+    app.configure(&python).await;
+    let progress = "I located note.md. No edits were made.";
+    let model = Model::new(std::iter::repeat_n(json!({"tool":"list_docs","arguments":{}}), 19));
+    model.replies.lock().unwrap().push_back(progress.into());
+    model.replies.lock().unwrap().push_back(json!({"done":"Ready to continue."}).to_string());
+    app.state.agent.set_llm_override(model.clone());
+
+    let id = app.send("Find the note and improve it", None).await;
+    let turn = app.wait(&id).await;
+    assert_eq!(turn["status"], "ok", "{turn}");
+    let answer = turn["answer"].as_str().unwrap();
+    assert!(answer.contains("Step limit reached"));
+    assert!(answer.contains(progress));
+    let session = std::fs::read_to_string(app.root.join(turn["session"].as_str().unwrap())).unwrap();
+    assert!(session.contains("python-step-limit"));
+    assert!(!session.contains("python-verified-changeset"));
+    assert!(!session.contains("python-runtime-failure"));
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 20);
+        assert!(requests[19][0].content.contains("Tools and completion submission are unavailable"));
+        assert!(!requests[19][0].content.contains("Tool schemas"));
+        assert!(requests[19].iter().any(|message| message.content.contains("Worker observation")));
+    }
+
+    let next = app.send("/plan Continue from the previous step", Some(&id)).await;
+    let resumed = app.wait(&next).await;
+    assert_eq!(resumed["answer"], "Ready to continue.", "{resumed}");
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 21);
+    assert!(requests[20].iter().any(|message| message.content.contains(progress)));
+}
+</storycode:copy>
+
+<storycode:file path="crates/hickory-cli/tests/serve_python_agent.rs"><storycode:paste select="#f-08f0cd3133cc-SUBMIT"/><storycode:paste select="#f-08f0cd3133cc-Model"/><storycode:paste select="#f-08f0cd3133cc-impl-Model"/><storycode:paste select="#f-08f0cd3133cc-impl-LlmClient-for-Model"/><storycode:paste select="#f-08f0cd3133cc-App"/><storycode:paste select="#f-08f0cd3133cc-impl-Drop-for-App"/><storycode:paste select="#f-08f0cd3133cc-impl-App"/><storycode:paste select="#f-08f0cd3133cc-python"/><storycode:paste select="#f-08f0cd3133cc-python_agent_uses_originating_window_ui_tools_with_retained_context"/><storycode:paste select="#f-08f0cd3133cc-python_literate_view_uses_ui_without_creating_a_synthetic_document"/><storycode:paste select="#f-08f0cd3133cc-python_agent_delivers_captured_ui_images_as_selected_provider_content"/><storycode:paste select="#f-08f0cd3133cc-ui_transport_case"/><storycode:paste select="#f-08f0cd3133cc-runtime_setup_refuses_invalid_installations_and_reserved_acp_ids"/><storycode:paste select="#f-08f0cd3133cc-python_turn_requires_review_streams_receipts_and_rehydrates_its_branch"/><storycode:paste select="#f-08f0cd3133cc-stop_cancels_a_pending_python_review_and_keeps_the_audit"/><storycode:paste select="#f-08f0cd3133cc-accepting_a_stale_proposal_preserves_live_human_typing"/><storycode:paste select="#f-08f0cd3133cc-cancelling_active_inference_records_uncertain_delivery"/><storycode:paste select="#f-08f0cd3133cc-review_investigation_links_real_response_refused_edits_and_cancellation"/><storycode:paste select="#f-08f0cd3133cc-explicit_context_updates_compare_actual_reads_and_deliver_only_on_child_boundary"/><storycode:paste select="#bounded-workspace-agent-http"/><storycode:paste select="#command-agent-pane-witness"/><storycode:paste select="#interactive-python-step-limit"/></storycode:file>
 
 </storycode:doc>
